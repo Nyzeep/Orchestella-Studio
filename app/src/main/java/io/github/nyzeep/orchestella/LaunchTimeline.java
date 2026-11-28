@@ -98,6 +98,8 @@ public final class LaunchTimeline {
     private final String distroId;
     private final int guestMemoryMb;
     private final int vcpuCount;
+    /** W02·03: effective guest vCPU count resolved for the kernel payload profile; null until recorded. */
+    private Integer resolvedVcpuCount;
     private final Clock clock;
     private final LineSink sink;
     private final Map<Stage, Long> elapsedMillis = new EnumMap<>(Stage.class);
@@ -219,6 +221,22 @@ public final class LaunchTimeline {
         credentialsOnlyOutcome = outcome;
     }
 
+    /**
+     * W02·03: records the guest vCPU count resolved for the kernel payload profile
+     * ({@link UmlLaunchSpec#resolveVcpus}), so {@code vcpuCount} (the request) and
+     * {@code resolvedVcpuCount} (what argv/kernel actually use) stay distinguishable.
+     * The first recorded value wins; never marks a stage.
+     */
+    public synchronized void markResolvedVcpus(int resolvedVcpuCount) {
+        if (resolvedVcpuCount < 1 || this.resolvedVcpuCount != null) return;
+        this.resolvedVcpuCount = resolvedVcpuCount;
+    }
+
+    /** W02·03: the recorded effective guest vCPU count, or null before recording. */
+    public synchronized Integer resolvedVcpuCount() {
+        return resolvedVcpuCount;
+    }
+
     /** The observed credentials-only hit/miss reason, or null when not recorded. */
     public synchronized CredentialsOnlyOutcome credentialsOnlyOutcome() {
         return credentialsOnlyOutcome;
@@ -333,6 +351,8 @@ public final class LaunchTimeline {
                 .append("\",\"distroId\":\"").append(escape(distroId))
                 .append("\",\"guestMemoryMb\":").append(guestMemoryMb)
                 .append(",\"vcpuCount\":").append(vcpuCount)
+                .append(",\"resolvedVcpuCount\":")
+                .append(resolvedVcpuCount == null ? "null" : resolvedVcpuCount.toString())
                 .append(",\"stages\":[");
         boolean first = true;
         for (Stage stage : Stage.values()) {

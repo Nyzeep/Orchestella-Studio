@@ -701,6 +701,14 @@ public final class UmlInstanceRootfsProvisioner {
                 .kernelPath(request.kernelPath())
                 .stubExePath(request.stubExePath())
                 .memMb(provisionMemMb)
+                // W02·03 device evidence: the assembly boot intentionally keeps the
+                // pre-W02·03 argv — no ncpus knob, so the full-smp payload brings up its
+                // default (host-visible) CPU set and the assembly finishes inside the
+                // 600 s budget (W01·05 measured 435-465 s on this shape; an explicit
+                // ncpus=1 attempt timed out because single-CPU ext4 assembly is far
+                // slower). The assembly boot is a staging tool, not the calibrated
+                // instance launch: the instance path (UmlInstanceLauncher) is where the
+                // requested/resolved vCPU chain is enforced and recorded.
                 .rootMode(UmlLaunchSpec.RootMode.HOSTFS)
                 .ephemeralRootDir(stageDir)
                 .ubd0Path(tempVolume)

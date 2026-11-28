@@ -261,12 +261,30 @@ public final class LaunchTimelineTest {
         String line = timeline.toJsonLine();
 
         assertEquals(Set.of("schema", "instanceId", "distroId", "guestMemoryMb", "vcpuCount",
-                "stages", "rootfsBytes", "initramfsBytes", "credentialsOnly",
+                "resolvedVcpuCount", "stages", "rootfsBytes", "initramfsBytes", "credentialsOnly",
                 "credentialsOnlyReason", "stopResult",
                 "stopAttempt", "stopFinal", "diagnostics"), topLevelKeys(line));
         assertTrue("schema stays 2 for the W1-04 additive members", line.contains("\"schema\":2"));
         assertTrue(line.contains("\"stopAttempt\":1"));
         assertTrue(line.contains("\"stopFinal\":true"));
+    }
+
+    @Test
+    public void resolvedVcpuCountStaysNullUntilRecordedAndFirstValueWins() {
+        FakeClock clock = new FakeClock(Instant.parse("2026-11-28T08:00:00Z"));
+        RecordingSink sink = new RecordingSink();
+        LaunchTimeline timeline = new LaunchTimeline(INSTANCE_ID, DISTRO_ID, 2048, 2, clock, sink);
+        timeline.mark(LaunchTimeline.Stage.LAUNCH_START);
+        assertTrue("unresolved launches keep the nullable field",
+                timeline.toJsonLine().contains("\"resolvedVcpuCount\":null"));
+
+        timeline.markResolvedVcpus(1);
+        timeline.markResolvedVcpus(4);
+        assertTrue(timeline.finish());
+        assertTrue("the first resolved value wins so one launch keeps one honest answer",
+                sink.lines.get(0).contains("\"resolvedVcpuCount\":1"));
+        assertFalse("later calls never overwrite the resolved value",
+                sink.lines.get(0).contains("\"resolvedVcpuCount\":4"));
     }
 
     @Test

@@ -221,4 +221,154 @@ public class UmlLaunchSpecTest {
             assertTrue(expected.getMessage().contains("umInitPath"));
         }
     }
+
+    @Test
+    public void resolvesVcpusForUpAndSmpProfilesAndRejectsInvalidRequests() {
+        assertEquals(1, UmlLaunchSpec.resolveVcpus(false, 1));
+        assertEquals("an UP kernel resolves every request to its single CPU",
+                1, UmlLaunchSpec.resolveVcpus(false, 4));
+        assertEquals("a null request resolves to the payload profile default",
+                1, UmlLaunchSpec.resolveVcpus(false, null));
+        assertEquals("a null request stays meaningful only for the UP profile",
+                1, UmlLaunchSpec.resolveVcpus(false, null));
+        assertEquals(2, UmlLaunchSpec.resolveVcpus(true, 2));
+        assertEquals(16, UmlLaunchSpec.resolveVcpus(true, 16));
+        assertEquals("requests above the payload CONFIG_NR_CPUS clamp to the kernel limit",
+                16, UmlLaunchSpec.resolveVcpus(true, 32));
+
+        int[] belowSmpFloor = {1};
+        for (int requested : belowSmpFloor) {
+            try {
+                UmlLaunchSpec.resolveVcpus(true, requested);
+                fail("expected SMP floor rejection for requested vcpus " + requested);
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains("full-smp-arm64"));
+            }
+        }
+
+        int[] invalidRequests = {0, -1, -7};
+        for (int requested : invalidRequests) {
+            try {
+                UmlLaunchSpec.resolveVcpus(true, requested);
+                fail("expected SMP rejection for requested vcpus " + requested);
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains("requested vcpus"));
+            }
+            try {
+                UmlLaunchSpec.resolveVcpus(false, requested);
+                fail("expected UP rejection for requested vcpus " + requested);
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains("requested vcpus"));
+            }
+        }
+    }
+
+    @Test
+    public void fastProfileSpecOmitsNcpusKnobAndRejectsMultiVcpuSpecs() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-fast");
+        UmlLaunchSpec spec = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub.so")
+                .memMb(512)
+                .vcpus(1)
+                .smpKernel(false)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .build();
+        assertEquals(1, spec.vcpus());
+        assertFalse(spec.smpKernel());
+        assertTrue("the UP kernel must never see the ncpus knob",
+                spec.argv().stream().noneMatch(arg -> arg.startsWith("ncpus=")));
+
+        try {
+            UmlLaunchSpec.builder()
+                    .kernelPath("/k")
+                    .stubExePath("/s")
+                    .vcpus(2)
+                    .ephemeralRootDir(runtimeDir)
+                    .runtimeDir(runtimeDir)
+                    .build();
+            fail("expected UP kernel multi-vCPU rejection");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("fast-up-arm64"));
+        }
+    }
+
+    @Test
+    public void smpProfileSpecEmitsNcpusForTwoPlusVcpusAndRejectsBeyondPayloadLimit() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-smp");
+        UmlLaunchSpec spec = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .memMb(1024)
+                .vcpus(4)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .build();
+        assertEquals(4, spec.vcpus());
+        assertTrue(spec.argv().contains("ncpus=4"));
+
+        // W02·03 device evidence: ncpus=1 on the SMP payload hangs the systemd boot for
+        // the whole readiness budget, so a 1-vCPU SMP spec is refused fail-closed and a
+        // single-CPU guest belongs to the UP profile.
+        try {
+            UmlLaunchSpec.builder()
+                    .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                    .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                    .vcpus(1)
+                    .smpKernel(true)
+                    .ephemeralRootDir(runtimeDir)
+                    .runtimeDir(runtimeDir)
+                    .build();
+            fail("expected SMP single-vCPU rejection");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("fast-up-arm64"));
+        }
+
+        try {
+            UmlLaunchSpec.builder()
+                    .kernelPath("/k")
+                    .stubExePath("/s")
+                    .vcpus(17)
+                    .smpKernel(true)
+                    .ephemeralRootDir(runtimeDir)
+                    .runtimeDir(runtimeDir)
+                    .build();
+            fail("expected beyond-payload-limit rejection");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("16"));
+        }
+    }
+
+    @Test
+    public void smpProfileAlwaysCarriesNcpusKnob() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-smp-knob");
+        UmlLaunchSpec spec = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .build();
+        // W02·03 device evidence: without ncpus= the SMP payload defaults to every host
+        // CPU it can see (measured 7 online), so the knob is always explicit for SMP.
+        assertTrue(spec.argv().contains("ncpus=2"));
+    }
+
+    @Test
+    public void defaultBuilderKeepsLegacySingleCpuArgvWithoutKnob() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-legacy");
+        UmlLaunchSpec spec = UmlLaunchSpec.builder()
+                .kernelPath("/k")
+                .stubExePath("/s")
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .build();
+        assertEquals("builders that never request CPUs keep the pre-W02·03 default",
+                1, spec.vcpus());
+        assertFalse(spec.smpKernel());
+        assertTrue(spec.argv().stream().noneMatch(arg -> arg.startsWith("ncpus=")));
+    }
 }

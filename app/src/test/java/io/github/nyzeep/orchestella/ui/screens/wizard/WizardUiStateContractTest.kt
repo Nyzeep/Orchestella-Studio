@@ -4,6 +4,7 @@ import io.github.nyzeep.orchestella.DistroResourceRequirements
 import io.github.nyzeep.orchestella.ErrorCopy
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -359,6 +360,46 @@ class WizardUiStateContractTest {
         summary = "test-summary",
         details = "test-details",
         fallbackVisible = false,
+    )
+
+    // ---------- W02·03 UML vCPU 有效可选值提示 ----------
+
+    @Test
+    fun cpuUmlNoticeVisibleOnlyForSoftwareStrategyOnUmlCreatableDistro() {
+        // 软件策略 + UML 可建发行版 → 提示可见。
+        val software = strategyUi(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+        assertTrue(cpuUmlNoticeFor(software, "debian"))
+        assertTrue(cpuUmlNoticeFor(software, "alpine"))
+
+        // 硬件虚拟化策略走 AVF 单核专用提示，不显示 UML 档位说明。
+        assertFalse(cpuUmlNoticeFor(strategyUi(FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION), "debian"))
+
+        // 策略投影缺席（无执行策略卡）→ 不渲染。
+        assertFalse(cpuUmlNoticeFor(null, "debian"))
+
+        // UML 快启档不可建的发行版 → 不渲染（避免冒充不适用档位）。
+        val notCreatableId = "definitely-not-a-distro-id"
+        assertFalse(cpuUmlNoticeFor(software, notCreatableId))
+
+        // 裸 facts（无策略卡）的默认投影 → 提示隐藏，截图零漂移。
+        val bareState = WizardUiState.of(model, WizardFacts())
+        assertFalse(bareState.hardware.cpuUmlNotice)
+    }
+
+    private fun strategyUi(
+        selected: FullLinuxContract.ExecutionStrategy,
+    ): ExecutionStrategyUi = ExecutionStrategyUi(
+        offerMode = io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN,
+        defaultStrategy = selected,
+        selectedStrategy = selected,
+        selectableStrategies = listOf(selected),
+        activeCapabilityMatrix = FullLinuxContract.CapabilityMatrix.userModeKernelBaseline(),
+        umlCapabilityMatrix = FullLinuxContract.CapabilityMatrix.userModeKernelBaseline(),
+        preflightCode = io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.PreflightCode.READY,
+        fallbackReason = io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.FallbackReason.NONE,
+        notice = "",
+        unsupportedUmlCapabilities = emptyList(),
+        shouldShowCard = true,
     )
 
     companion object {

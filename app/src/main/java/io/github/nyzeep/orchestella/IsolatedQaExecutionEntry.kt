@@ -65,7 +65,10 @@ class IsolatedQaExecutionEntry(
 
     /**
      * Ensures one persistent Debian 13 (trixie) instance bound to [KernelProfile.FULL_SMP_ARM64]
-     * with the frozen W01-02 / W01-03 QA baseline (1 vCPU, 1024 MiB RAM, 4 GiB sparse ext4).
+     * with the W02·03 QA baseline (2 vCPU, 1024 MiB RAM, 4 GiB sparse ext4). W02·03 device
+     * evidence: the fixed full-smp payload cannot run a working userspace at ncpus=1 (the
+     * systemd boot hangs), and the pre-W02·03 "1 vCPU" runs actually brought up every
+     * host-default CPU, so the honest working floor is the 2-vCPU minimum.
      */
     @JvmOverloads
     @Throws(IOException::class)
@@ -77,6 +80,7 @@ class IsolatedQaExecutionEntry(
         ramMegabytes: Int = DEFAULT_DEBIAN_RAM_MB,
         diskCapacityBytes: Long = DEFAULT_DEBIAN_DISK_BYTES,
         hostname: String = DEFAULT_DEBIAN_QA_HOSTNAME,
+        cpuCores: Int = DEFAULT_DEBIAN_CPU_CORES,
     ): InstanceLifecycle.Instance = ensurePersistentUmlInstance(
         store = store,
         controller = controller,
@@ -87,6 +91,7 @@ class IsolatedQaExecutionEntry(
         ramMegabytes = ramMegabytes,
         diskCapacityBytes = diskCapacityBytes,
         hostname = hostname,
+        cpuCores = cpuCores,
     )
 
     /**
@@ -142,6 +147,7 @@ class IsolatedQaExecutionEntry(
         ramMegabytes: Int,
         diskCapacityBytes: Long,
         hostname: String,
+        cpuCores: Int = 1,
     ): InstanceLifecycle.Instance {
         check(isEnabled()) {
             "Isolated QA execution entry is disabled outside QA builds (buildChannel=${BuildConfig.BUILD_CHANNEL})"
@@ -207,7 +213,7 @@ class IsolatedQaExecutionEntry(
             distro = InstanceLifecycle.DistroReference(gateVerdict.distroId(), gateVerdict.version()),
             rootVolume = rootVolume,
             hardwareConfig = VmHardwareConfig.builder()
-                .cpuCores(1)
+                .cpuCores(cpuCores)
                 .ramMegabytes(ramMegabytes)
                 .diskCapacityBytes(diskCapacityBytes)
                 .build(),
@@ -396,6 +402,13 @@ class IsolatedQaExecutionEntry(
         @JvmField
         val DEFAULT_DEBIAN_QA_HOSTNAME: String = UmlInstanceLauncher.DEFAULT_DEBIAN_QA_HOSTNAME
         const val DEFAULT_DEBIAN_RAM_MB: Int = 1024
+
+        /**
+         * W02·03: the full-smp payload needs >= 2 vCPUs for a working userspace boot
+         * (ncpus=1 hangs systemd), so the QA Debian baseline moves to the honest 2-vCPU
+         * minimum; single-vCPU guests belong to the fast-up profile.
+         */
+        const val DEFAULT_DEBIAN_CPU_CORES: Int = 2
         const val DEFAULT_DEBIAN_DISK_BYTES: Long = 4L * 1024L * 1024L * 1024L
     }
 

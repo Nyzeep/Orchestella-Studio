@@ -541,6 +541,11 @@ def _check_row_provenance(
             "device_alias": expected_provenance["device_condition"]["device_alias"],
             "host_page_size": expected_provenance["device_condition"]["host_page_size"],
         }
+        # Compare qa_purpose only when the expected provenance declares it, keeping
+        # pre-W02.03 expected payloads readable.
+        qa_purpose_expected = expected_provenance.get("qa_target", {}).get("purpose")
+        if qa_purpose_expected is not None:
+            exp_checks["qa_purpose"] = qa_purpose_expected
         for key, expected_val in exp_checks.items():
             if row.get(key) != expected_val:
                 raise EvidenceProvenanceError(

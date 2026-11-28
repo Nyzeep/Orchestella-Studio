@@ -25,11 +25,29 @@ public final class UmlLaunchSpec {
     public static final int MIN_MEMORY_MB = 256;
     public static final int DEFAULT_CONTROL_IN_FD = 3;
     public static final int DEFAULT_CONTROL_OUT_FD = 4;
+    /** Guest vCPU count used when a launch does not request one (payload profile default). */
+    public static final int DEFAULT_VCPUS = 1;
+    /**
+     * Lower bound of guest vCPUs the full-smp-arm64 payload can run a working userspace
+     * with. W02·03 device evidence: an explicit ncpus=1 on the fixed um-arm64-v0.3.0 SMP
+     * kernel hangs the systemd boot for the whole readiness budget (multi-user never
+     * activates), matching the upstream release note that the SMP profile is documented
+     * for {@code ncpus=2 or more}; single-vCPU guests belong to the UP fast profile.
+     */
+    public static final int MIN_SMP_VCPUS = 2;
+    /**
+     * Upper bound of guest vCPUs the full-smp-arm64 payload can bring online; mirrors the
+     * fixed kernel's {@code CONFIG_NR_CPUS=16}. {@code ncpus=} is an upper-bound request the
+     * UML kernel clamps against this limit, so requests above it are resolved, not rejected.
+     */
+    public static final int MAX_SMP_VCPUS = 16;
     private static final String DEFAULT_PATH = "/system/bin:/system/xbin:/vendor/bin";
 
     private final String kernelPath;
     private final String stubExePath;
     private final int memMb;
+    private final int vcpus;
+    private final boolean smpKernel;
     private final RootMode rootMode;
     private final Path ephemeralRootDir;
     private final Path ubd0Path;
@@ -48,6 +66,27 @@ public final class UmlLaunchSpec {
                     "memMb must be >= " + MIN_MEMORY_MB + ", got: " + builder.memMb);
         }
         this.memMb = builder.memMb;
+        if (builder.vcpus < 1) {
+            throw new IllegalArgumentException(
+                    "vcpus must be >= " + DEFAULT_VCPUS + ", got: " + builder.vcpus);
+        }
+        if (!builder.smpKernel && builder.vcpus != 1) {
+            throw new IllegalArgumentException(
+                    "the fast-up-arm64 UP kernel runs exactly 1 vCPU, got: " + builder.vcpus);
+        }
+        if (builder.smpKernel && builder.vcpus < MIN_SMP_VCPUS) {
+            throw new IllegalArgumentException(
+                    "the full-smp-arm64 payload needs >= " + MIN_SMP_VCPUS
+                            + " vCPUs for a working userspace boot; use the fast-up-arm64 profile for a single CPU, got: "
+                            + builder.vcpus);
+        }
+        if (builder.smpKernel && builder.vcpus > MAX_SMP_VCPUS) {
+            throw new IllegalArgumentException(
+                    "vcpus must be <= " + MAX_SMP_VCPUS + " for the full-smp-arm64 payload, got: "
+                            + builder.vcpus);
+        }
+        this.vcpus = builder.vcpus;
+        this.smpKernel = builder.smpKernel;
         this.rootMode = Objects.requireNonNull(builder.rootMode, "rootMode");
         this.ephemeralRootDir = builder.ephemeralRootDir;
         this.ubd0Path = builder.ubd0Path;
@@ -104,6 +143,16 @@ public final class UmlLaunchSpec {
         return memMb;
     }
 
+    /** Resolved guest vCPU count actually passed to (or defaulted by) the kernel. */
+    public int vcpus() {
+        return vcpus;
+    }
+
+    /** Whether the kernel payload is the SMP-capable full-smp-arm64 profile. */
+    public boolean smpKernel() {
+        return smpKernel;
+    }
+
     public RootMode rootMode() {
         return rootMode;
     }
@@ -140,11 +189,42 @@ public final class UmlLaunchSpec {
         return extraArgs;
     }
 
+    /**
+     * Single validation point mapping the requested guest CPU count to the effective vCPU
+     * count for one kernel payload profile. A UP kernel always resolves to 1 regardless of
+     * the request; an SMP kernel clamps the request to {@link #MAX_SMP_VCPUS} (matching the
+     * kernel's own {@code uml_ncpus_setup()} clamp against {@code CONFIG_NR_CPUS}) and
+     * refuses requests below {@link #MIN_SMP_VCPUS} because the fixed payload cannot run a
+     * working userspace on a single CPU. A null request resolves to {@link #DEFAULT_VCPUS},
+     * which is only meaningful for the UP profile — an SMP launch without an explicit
+     * request is a caller bug and is rejected.
+     */
+    public static int resolveVcpus(boolean smpKernel, Integer requestedVcpus) {
+        int requested = requestedVcpus == null ? DEFAULT_VCPUS : requestedVcpus.intValue();
+        if (requested < 1) {
+            throw new IllegalArgumentException(
+                    "requested vcpus must be >= " + DEFAULT_VCPUS + ", got: " + requested);
+        }
+        if (smpKernel && requested < MIN_SMP_VCPUS) {
+            throw new IllegalArgumentException(
+                    "the full-smp-arm64 payload needs >= " + MIN_SMP_VCPUS
+                            + " vCPUs for a working userspace boot; requested: " + requested);
+        }
+        return smpKernel ? Math.min(requested, MAX_SMP_VCPUS) : DEFAULT_VCPUS;
+    }
+
     /** Builds the shell-free kernel command line arguments. */
     public List<String> argv() {
         List<String> args = new ArrayList<>(18 + extraArgs.size());
         args.add(kernelPath);
         args.add("mem=" + memMb + "M");
+        if (smpKernel) {
+            // W02·03 device evidence: without ncpus= the full-smp payload brings up every
+            // host CPU it can see (measured 7 online on the 4 KB candidate), so a 1-vCPU
+            // request MUST carry an explicit ncpus=1 — the face-channel "omit the knob for
+            // one vCPU" rule only holds for the UP kernel, which must never see the knob.
+            args.add("ncpus=" + vcpus);
+        }
         args.add("rw");
         args.add("loglevel=3");
         args.add("con=null");
@@ -195,6 +275,8 @@ public final class UmlLaunchSpec {
         private String kernelPath;
         private String stubExePath;
         private int memMb = DEFAULT_MEMORY_MB;
+        private int vcpus = DEFAULT_VCPUS;
+        private boolean smpKernel = false;
         private RootMode rootMode = RootMode.HOSTFS;
         private Path ephemeralRootDir;
         private Path ubd0Path;
@@ -219,6 +301,18 @@ public final class UmlLaunchSpec {
 
         public Builder memMb(int memMb) {
             this.memMb = memMb;
+            return this;
+        }
+
+        /** Sets the resolved guest vCPU count; must be 1 for an UP kernel payload. */
+        public Builder vcpus(int vcpus) {
+            this.vcpus = vcpus;
+            return this;
+        }
+
+        /** Marks the kernel payload as the SMP-capable full-smp-arm64 profile. */
+        public Builder smpKernel(boolean smpKernel) {
+            this.smpKernel = smpKernel;
             return this;
         }
 

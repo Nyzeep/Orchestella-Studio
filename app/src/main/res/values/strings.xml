@@ -150,6 +150,7 @@
     <!-- Step 3: Config & Download -->
     <string name="wizard_config_vcpu_info">虚拟 CPU：%1$d 核（宿主保留 1 核用于 UI 调度）</string>
     <string name="wizard_config_vcpu_avf_notice">AVF 硬件虚拟化当前仅支持 1 vCPU；此配置将回退到软件模拟。将 vCPU 设为 1 才能使用硬件虚拟化。</string>
+    <string name="wizard_config_vcpu_uml_notice">UML 快启档内核固定单核运行（多核请求解析为 1 并记录）；完整档最少 2 vCPU（单核会挂起引导，单核请用快启档），上限 16，实际可用受宿主核数约束。</string>
     <string name="wizard_config_ram_info">运存配额：%1$d MB（宿主保留 ≥2GB 防闪退线）</string>
     <string name="wizard_config_zone_green">安全推荐区间：宿主保留充裕内存</string>
     <string name="wizard_download_status_fetching">正在拉取 %1$s rootfs 镜像…</string>

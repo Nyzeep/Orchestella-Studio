@@ -166,6 +166,33 @@ public final class InstanceStrategyLauncherTest {
     }
 
     @Test
+    public void launchParametersRetainsRequestedVcpusAndKernelProfileForTheUmlLeg() {
+        io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig hardwareConfig =
+                new io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig(
+                        4, 2048, 8L * 1024L * 1024L * 1024L, false, null);
+        InstanceStrategyLauncher.LaunchParameters params =
+                new InstanceStrategyLauncher.LaunchParameters(
+                        "inst-uml", "token-1", "rootfs.tar.gz", "/root.raw", "/runtime", "/inputs",
+                        null, hardwareConfig, null, null, null, "orchestella", "root", false,
+                        null, "full-smp-arm64");
+        assertSame("the requested CPU selection must reach the engine seam unchanged",
+                hardwareConfig, params.hardwareConfig);
+        assertEquals(4, params.hardwareConfig.cpuCores());
+        assertEquals("full-smp-arm64", params.kernelProfile);
+
+        int[] outOfRangeCores = {0, -1, 9};
+        for (int cores : outOfRangeCores) {
+            try {
+                new io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig(
+                        cores, 2048, 8L * 1024L * 1024L * 1024L, false, null);
+                org.junit.Assert.fail("expected cpuCores=" + cores + " rejection");
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains("cpuCores"));
+            }
+        }
+    }
+
+    @Test
     public void transparentFallbackRetainsExactOrdinaryIdentityAndUnknownPassword() throws Exception {
         InstanceStrategyLauncher.LaunchParameters parameters = new InstanceStrategyLauncher.LaunchParameters(
                 "inst-1", "token-1", "rootfs.tar.gz", "/root.raw", "/runtime", "/inputs", "", null,

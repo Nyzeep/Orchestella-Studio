@@ -176,6 +176,22 @@ python -B tools/device-validation/run_w0105_full_validation.py `
   --evidence-dir "$EVIDENCE_ROOT/w01-05" --audit-only
 ```
 
+### W02·03 vCPU Calibration & Strict Aggregation Conventions
+
+- **Comparison metric**: equivalence comparisons and the formal cold/warm/reconnect percentiles are anchored on the `t0_to_shell_ready_ms` window (`compute_equivalent_comparison` default `metric_key`); every primary Debian/Alpine bucket hard-requires that window via `STRICT_BUCKET_REQUIRED_WINDOWS`, so a missing P95 fails the comparison instead of degrading to `null`.
+- **Measured-vs-requested consistency**: every PASS row that carries `resolved_vcpus` or `guest_online_cpu_count` must agree with the row's requested `vcpu`; any divergence records `measured_cpu_mismatch` in `invalid_rows` and forces the page verdict to `INCOMPLETE` (device evidence from W02·03: the full-smp payload brings up every visible host CPU when `ncpus=` is absent, so the launch path now always emits an explicit `ncpus=N` for SMP payloads).
+- **`pair_index` is the pair/cycle id**: one pair = one fast/full comparison cycle; duplicate `(variant, pair_index)` slots are poisoned (both rows dropped), wrong pairs surface as `pair_gaps`, and the 5-sample cold/warm block schedule only orders sampling (it does not carry identity).
+- **2/4-vCPU calibration** (manual, after a `debian_bench` run left the bench fixture provisioned and stopped; samples are captured as raw calibration evidence with `bucket=vcpu_calibration` and restored to the 1-vCPU baseline afterwards):
+
+```powershell
+adb -s <serial> shell am instrument -w `
+  -e action debian_vcpu_calibration -e vcpu 2 `
+  io.github.nyzeep.orchestella.qa.<purpose>.test/io.github.nyzeep.orchestella.W0105FullValidationProbe
+adb -s <serial> shell am instrument -w `
+  -e action debian_vcpu_calibration -e vcpu 4 `
+  io.github.nyzeep.orchestella.qa.<purpose>.test/io.github.nyzeep.orchestella.W0105FullValidationProbe
+```
+
 ### Package Cleanup & Device Mutation Audit (`tools/device-validation/`)
 
 | Script | Package Install / Uninstall Scope | Cleanup Scope & Guard Status |
