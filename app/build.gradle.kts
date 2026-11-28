@@ -365,6 +365,13 @@ android {
             manifest.srcFile("src/w0105Qa/AndroidManifest.xml")
             java.srcDir("src/w0105Qa/java")
         }
+    } else if (buildChannel == "qa" && buildPurpose == "w0203") {
+        // W02·03 reuses the W01·05 full-validation probe source set; the runner drives the
+        // same instrumentation class under the new isolated QA package name.
+        sourceSets.getByName("androidTest") {
+            manifest.srcFile("src/w0105Qa/AndroidManifest.xml")
+            java.srcDir("src/w0105Qa/java")
+        }
     }
 
     if (qemuNativeLibDir != null || qemuAssetsDir != null || qemuInitramfsDir != null) {

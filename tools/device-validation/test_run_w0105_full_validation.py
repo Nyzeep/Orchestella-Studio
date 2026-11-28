@@ -60,8 +60,9 @@ def _make_debian_bench_rows(
                 "status": "PASS",
                 "failure_reason": None,
                 "timeout_explained": False,
-                "t0_to_bridge_ready_ms": val - 300,
-                "t0_to_systemd_ready_ms": val - 10,
+                "stop_result": "CONFIRMED",
+                "t0_to_bridge_ready_ms": max(val - 300, 0),
+                "t0_to_systemd_ready_ms": max(val - 10, 0),
                 "t0_to_shell_ready_ms": val,
                 "t0_to_first_cmd_echo_ms": val + 45,
                 "t0_to_docker_daemon_ready_ms": val + 900,
@@ -113,7 +114,8 @@ def _make_paired_alpine_rows(
                     "status": "PASS",
                     "failure_reason": None,
                     "timeout_explained": False,
-                    "t0_to_bridge_ready_ms": ms - 120,
+                    "stop_result": "CONFIRMED",
+                    "t0_to_bridge_ready_ms": max(ms - 120, 0),
                     "t0_to_shell_ready_ms": ms,
                     "t0_to_first_cmd_echo_ms": ms + 25,
                     "residual_process_count": 0,
@@ -223,6 +225,533 @@ class TestEquivalentWorkloadGuard(unittest.TestCase):
         self.assertEqual(comp["paired_valid_count"], 30)
         self.assertEqual(comp["variants"]["fast"]["windows"]["shell_ready"]["p95_ms"], 2200)
         self.assertEqual(comp["variants"]["full"]["windows"]["shell_ready"]["p95_ms"], 2500)
+
+
+class TestStrictAggregationW0203(unittest.TestCase):
+    """W02.03 strict aggregation: per-row workload, pairing, and provenance anchoring."""
+
+    def test_first_row_valid_but_later_rows_differing_cpu_or_ram_are_rejected(self) -> None:
+        rows_vcpu = _make_paired_alpine_rows(bucket="cold_provisioned", count=10, fast_ms=2200, full_ms=2500)
+        fast_v = [r for r in rows_vcpu if r["variant"] == "fast"]
+        full_v = [r for r in rows_vcpu if r["variant"] == "full"]
+        full_v[2]["vcpu"] = 2
+        with self.assertRaises(w0105.WorkloadMismatchError) as vcpu_ctx:
+            w0105.compute_equivalent_comparison(
+                baseline_rows=fast_v,
+                candidate_rows=full_v,
+                metric_key="t0_to_shell_ready_ms",
+            )
+        self.assertIn(full_v[2]["sample_id"], str(vcpu_ctx.exception))
+        self.assertIn("vcpu=2", str(vcpu_ctx.exception))
+        self.assertIn("vcpu=1", str(vcpu_ctx.exception))
+
+        rows_ram = _make_paired_alpine_rows(bucket="warm_restart", count=10, fast_ms=2100, full_ms=2400)
+        fast_r = [r for r in rows_ram if r["variant"] == "fast"]
+        full_r = [r for r in rows_ram if r["variant"] == "full"]
+        full_r[5]["ram_mb"] = 2048
+        with self.assertRaises(w0105.WorkloadMismatchError) as ram_ctx:
+            w0105.compute_equivalent_comparison(
+                baseline_rows=fast_r,
+                candidate_rows=full_r,
+                metric_key="t0_to_shell_ready_ms",
+            )
+        self.assertIn(full_r[5]["sample_id"], str(ram_ctx.exception))
+        self.assertIn("ram_mb=2048", str(ram_ctx.exception))
+
+    def test_missing_p95_window_in_later_rows_invalidates_bucket_and_pair_comparison(self) -> None:
+        rows = _make_debian_bench_rows(bucket="cold_provisioned", count=10, shell_ms=4200)
+        rows[7]["t0_to_shell_ready_ms"] = None
+        stats = w0105.compute_debian_bucket_stats(rows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(stats["valid_pass_count"], 9)
+        self.assertEqual([r["sample_id"] for r in stats["invalid_rows"]], [rows[7]["sample_id"]])
+        self.assertEqual(stats["invalid_rows"][0]["reason"], "missing_required_window")
+        self.assertEqual(stats["invalid_rows"][0]["field"], "t0_to_shell_ready_ms")
+        self.assertEqual(stats["missing_sample_ids"], [8])
+        self.assertEqual(stats["windows"]["shell_ready"]["count"], 9)
+
+        prows = _make_paired_alpine_rows(bucket="cold_provisioned", count=10)
+        for r in prows:
+            if r["pair_index"] == 4 and r["variant"] == "full":
+                r["t0_to_shell_ready_ms"] = None
+        pstats = w0105.compute_paired_variant_stats(prows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(pstats["paired_valid_count"], 9)
+        self.assertEqual([r["sample_id"] for r in pstats["invalid_rows"]], [r["sample_id"] for r in prows if r["pair_index"] == 4 and r["variant"] == "full"])
+        self.assertTrue(any(g["pair_index"] == 4 and g["missing_variants"] == ["full"] for g in pstats["pair_gaps"]))
+        self.assertEqual(pstats["missing_sample_ids"], [4])
+        # comparison still runs on the valid segment but the gap is explicit
+        self.assertTrue(pstats["equivalent_workload"])
+        self.assertIsNotNone(pstats["p95_speedup_ratio_full_vs_fast"])
+
+    def test_wrong_pair_index_rows_are_refused_not_silently_dropped(self) -> None:
+        prows = _make_paired_alpine_rows(bucket="warm_restart", count=6)
+        orphan = dict(prows[0])
+        orphan["sample_id"] = "p4096-alpine-warm_restart-pair007-fast"
+        orphan["variant"] = "fast"
+        orphan["pair_index"] = 7
+        prows.append(orphan)
+        bad_idx = dict(prows[1])
+        bad_idx["sample_id"] = "p4096-alpine-warm_restart-pair000-full"
+        bad_idx["variant"] = "full"
+        bad_idx["pair_index"] = None
+        prows.append(bad_idx)
+        stats = w0105.compute_paired_variant_stats(prows, "warm_restart", host_page_size=4096)
+        self.assertEqual(stats["paired_valid_count"], 6)
+        self.assertTrue(any(g["pair_index"] == 7 and g["missing_variants"] == ["full"] for g in stats["pair_gaps"]))
+        self.assertEqual([r["reason"] for r in stats["invalid_rows"]], ["invalid_pair_index"])
+        self.assertEqual(stats["invalid_rows"][0]["sample_id"], bad_idx["sample_id"])
+        self.assertEqual(stats["missing_sample_ids"], [7])
+
+    def test_duplicate_sample_id_or_iteration_rows_fail_strict_selection(self) -> None:
+        prows = _make_paired_alpine_rows(bucket="cold_provisioned", count=10)
+        dup = dict(prows[8])  # pair 5 / fast
+        dup["sample_id"] = "p4096-alpine-cold_provisioned-pair005-fast-dup"
+        prows.append(dup)
+        stats = w0105.compute_paired_variant_stats(prows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(stats["paired_valid_count"], 9)
+        self.assertEqual(len(stats["duplicate_pair_keys"]), 1)
+        dup_key = stats["duplicate_pair_keys"][0]
+        self.assertEqual(dup_key["variant"], "fast")
+        self.assertEqual(dup_key["pair_index"], 5)
+        self.assertEqual(dup_key["sample_ids"], [prows[8]["sample_id"], dup["sample_id"]])
+        self.assertEqual(
+            sorted(r["sample_id"] for r in stats["invalid_rows"] if r["reason"] == "duplicate_pair_key"),
+            sorted([prows[8]["sample_id"], dup["sample_id"]]),
+        )
+        self.assertTrue(any(g["pair_index"] == 5 and g["missing_variants"] == ["fast"] for g in stats["pair_gaps"]))
+        self.assertEqual(stats["missing_sample_ids"], [5])
+
+        # identical sample_id with a second PASS row fails closed at strict selection
+        same_sid = dict(prows[9])
+        same_sid["run_id"] = "run-0002"
+        with self.assertRaises(prov.EvidenceProvenanceError) as prov_ctx:
+            w0105.compute_paired_variant_stats(prows + [same_sid], "cold_provisioned", host_page_size=4096)
+        self.assertEqual(prov_ctx.exception.code, "DUPLICATE_SAMPLE_KEY")
+
+    def test_negative_or_nonfinite_stage_times_are_rejected(self) -> None:
+        rows = _make_debian_bench_rows(bucket="cold_provisioned", count=8, shell_ms=4200)
+        rows[2]["t0_to_bridge_ready_ms"] = -5
+        rows[5]["t0_to_shell_ready_ms"] = float("inf")
+        rows[6]["temp_c_before"] = -1.0
+        stats = w0105.compute_debian_bucket_stats(rows, "cold_provisioned", host_page_size=4096)
+        invalid_by_sid = {r["sample_id"]: r for r in stats["invalid_rows"]}
+        self.assertEqual(invalid_by_sid[rows[2]["sample_id"]]["reason"], "invalid_window_value")
+        self.assertEqual(invalid_by_sid[rows[2]["sample_id"]]["field"], "t0_to_bridge_ready_ms")
+        self.assertEqual(invalid_by_sid[rows[5]["sample_id"]]["reason"], "invalid_window_value")
+        self.assertEqual(invalid_by_sid[rows[5]["sample_id"]]["field"], "t0_to_shell_ready_ms")
+        self.assertEqual(invalid_by_sid[rows[6]["sample_id"]]["reason"], "invalid_temperature")
+        self.assertEqual(stats["valid_pass_count"], 5)
+        with self.assertRaises(w0105.StrictValidationError) as direct_ctx:
+            w0105.validate_sample_row_strict(rows[2], suite="debian_full", bucket="cold_provisioned")
+        self.assertEqual(direct_ctx.exception.sample_id, rows[2]["sample_id"])
+        self.assertEqual(direct_ctx.exception.field, "t0_to_bridge_ready_ms")
+
+    def test_unknown_stop_result_rows_invalidate_sample_and_are_reported(self) -> None:
+        rows = _make_debian_bench_rows(bucket="cold_provisioned", count=6, shell_ms=4200)
+        rows[1]["stop_result"] = "UNCONFIRMED"
+        rows[3]["stop_result"] = None
+        stats = w0105.compute_debian_bucket_stats(rows, "cold_provisioned", host_page_size=4096)
+        invalid_by_sid = {r["sample_id"]: r["reason"] for r in stats["invalid_rows"]}
+        self.assertEqual(invalid_by_sid[rows[1]["sample_id"]], "stop_unconfirmed")
+        self.assertEqual(invalid_by_sid[rows[3]["sample_id"]], "stop_unconfirmed")
+        self.assertEqual(stats["valid_pass_count"], 4)
+        self.assertEqual(stats["missing_sample_ids"], [2, 4])
+        w0105.validate_sample_row_strict(rows[0], suite="debian_full", bucket="cold_provisioned")  # CONFIRMED stays valid
+        w0105.validate_sample_row_strict(rows[5], suite="debian_full", bucket="cold_provisioned")
+
+    def test_cross_apk_rows_rejected_against_candidate_manifest_in_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            ev_dir.mkdir()
+            manifest_bundle = TestEvidenceProvenanceAndResume._make_sample_provenance()
+            foreign_bundle = TestEvidenceProvenanceAndResume._make_sample_provenance(app_sha="9" * 64)
+            prov.atomic_write_json(
+                ev_dir / "candidate-manifest.json",
+                {
+                    "schema_version": prov.PROVENANCE_SCHEMA_VERSION,
+                    "provenance": manifest_bundle["provenance"],
+                    "provenance_digest": manifest_bundle["provenance_digest"],
+                    "candidate_digest": manifest_bundle["candidate_digest"],
+                },
+            )
+            foreign_row = _make_debian_bench_rows(bucket="cold_provisioned", count=1, shell_ms=4200)[0]
+            foreign_row.update(foreign_bundle["row_attribution"])
+            foreign_row["attempt_index"] = 1
+            foreign_row["attempt_key"] = f"{foreign_row['sample_id']}@run-0001#1"
+            foreign_ledger = ev_dir / "ledger-foreign.jsonl"
+            prov.append_jsonl_atomic(foreign_ledger, [foreign_row])
+
+            with self.assertRaises(prov.EvidenceProvenanceError) as ctx:
+                w0105._write_gate_summary(
+                    ev_dir,
+                    foreign_ledger,
+                    apk_verification={"passed": True},
+                    payload_gate_ok=True,
+                    compat_blocked=set(),
+                    min_debian_cold_warm=1,
+                    min_alpine_pairs=1,
+                    run_id="run-0001",
+                    mode="smoke",
+                    device_facts={"device_alias": "device-4k", "host_page_size": 4096},
+                )
+            self.assertEqual(ctx.exception.code, "MIXED_PROVENANCE_ROW")
+
+            anchored_row = _make_debian_bench_rows(bucket="cold_provisioned", count=1, shell_ms=4300)[0]
+            anchored_row.update(manifest_bundle["row_attribution"])
+            anchored_row["attempt_index"] = 1
+            anchored_row["attempt_key"] = f"{anchored_row['sample_id']}@run-0001#1"
+            anchored_ledger = ev_dir / "ledger.jsonl"
+            prov.append_jsonl_atomic(anchored_ledger, [anchored_row])
+            summary = w0105._write_gate_summary(
+                ev_dir,
+                anchored_ledger,
+                apk_verification={"passed": True},
+                payload_gate_ok=True,
+                compat_blocked=set(),
+                min_debian_cold_warm=1,
+                min_alpine_pairs=1,
+                run_id="run-0001",
+                mode="smoke",
+                device_facts={"device_alias": "device-4k", "host_page_size": 4096},
+            )
+            self.assertEqual(summary["manifest_anchor"], "anchored")
+            self.assertEqual(summary["provenance_digest"], manifest_bundle["provenance_digest"])
+
+            # missing manifest degrades to manifest_anchor="missing" without crashing
+            ev_dir2 = Path(tmp) / "ev_no_manifest"
+            ev_dir2.mkdir()
+            bare_ledger = ev_dir2 / "ledger.jsonl"
+            prov.append_jsonl_atomic(bare_ledger, [anchored_row])
+            summary_missing = w0105._write_gate_summary(
+                ev_dir2,
+                bare_ledger,
+                apk_verification={"passed": True},
+                payload_gate_ok=True,
+                compat_blocked=set(),
+                min_debian_cold_warm=1,
+                min_alpine_pairs=1,
+                run_id="run-0001",
+                mode="smoke",
+                device_facts={"device_alias": "device-4k", "host_page_size": 4096},
+            )
+            self.assertEqual(summary_missing["manifest_anchor"], "missing")
+
+    def test_equivalent_comparison_allows_only_declared_variable(self) -> None:
+        rows = _make_paired_alpine_rows(bucket="cold_provisioned", count=10, fast_ms=2200, full_ms=2500)
+        fast_rows = [r for r in rows if r["variant"] == "fast"]
+        full_rows = [r for r in rows if r["variant"] == "full"]
+        self.assertNotEqual(fast_rows[0]["profile"], full_rows[0]["profile"])
+        comp = w0105.compute_equivalent_comparison(
+            baseline_rows=fast_rows,
+            candidate_rows=full_rows,
+            metric_key="t0_to_shell_ready_ms",
+        )
+        self.assertTrue(comp["equivalent_workload"])
+        self.assertEqual(comp["signature"]["vcpu"], 1)
+        self.assertEqual(comp["signature"]["ram_mb"], 512)
+        self.assertEqual(comp["signature"]["distro"], "alpine")
+        self.assertEqual(comp["signature"]["undeclared_fields"], [])
+        self.assertEqual(comp["baseline_p95_ms"], 2200)
+        self.assertEqual(comp["candidate_p95_ms"], 2500)
+
+        # an extra undeclared difference (ram) refuses the comparison
+        full_rows[3]["ram_mb"] = 2048
+        with self.assertRaises(w0105.WorkloadMismatchError):
+            w0105.compute_equivalent_comparison(
+                baseline_rows=fast_rows,
+                candidate_rows=full_rows,
+                metric_key="t0_to_shell_ready_ms",
+            )
+
+        # undeclared (None) fields on both sides stay equivalent but are flagged
+        rows_undec = _make_paired_alpine_rows(bucket="warm_reconnect", count=6)
+        for r in rows_undec:
+            r["network_mode"] = None
+        comp_undec = w0105.compute_equivalent_comparison(
+            baseline_rows=[r for r in rows_undec if r["variant"] == "fast"],
+            candidate_rows=[r for r in rows_undec if r["variant"] == "full"],
+            metric_key="t0_to_shell_ready_ms",
+        )
+        self.assertTrue(comp_undec["equivalent_workload"])
+        self.assertEqual(comp_undec["signature"]["undeclared_fields"], ["network_mode"])
+
+        # declared on one side only is still a mismatch
+        rows_half = _make_paired_alpine_rows(bucket="warm_restart", count=6)
+        for r in rows_half:
+            if r["variant"] == "full":
+                r["network_mode"] = "nat"
+        with self.assertRaises(w0105.WorkloadMismatchError):
+            w0105.compute_equivalent_comparison(
+                baseline_rows=[r for r in rows_half if r["variant"] == "fast"],
+                candidate_rows=[r for r in rows_half if r["variant"] == "full"],
+                metric_key="t0_to_shell_ready_ms",
+            )
+
+    def test_insufficient_samples_report_gaps_failure_and_retry_records(self) -> None:
+        records = (
+            _passing_functional_rows(4096)
+            + _make_debian_bench_rows(bucket="first_provision", count=2, shell_ms=19000)
+            + _make_debian_bench_rows(bucket="cold_provisioned", count=27, shell_ms=4200)
+            + [
+                {
+                    "record_type": "perf_sample",
+                    "run_id": "run-0002",
+                    "sample_id": "p4096-debian-cold_provisioned-028",
+                    "timestamp_utc": "2026-11-27T14:20:00Z",
+                    "host_page_size": 4096,
+                    "device_alias": "device-4k",
+                    "suite": "debian_full",
+                    "bucket": "cold_provisioned",
+                    "iteration": 28,
+                    "status": "FAIL",
+                    "failure_reason": "transient_probe_crash",
+                    "attempt_index": 1,
+                    "attempt_key": "p4096-debian-cold_provisioned-028@run-0002#1",
+                    "residual_process_count": 0,
+                }
+            ]
+            + _make_debian_bench_rows(bucket="warm_restart", count=30, shell_ms=4100)
+            + _make_debian_bench_rows(bucket="warm_reconnect", count=30, shell_ms=35)
+            + _make_paired_alpine_rows(bucket="cold_provisioned", count=30)
+            + _make_paired_alpine_rows(bucket="warm_restart", count=30)
+            + _make_paired_alpine_rows(bucket="warm_reconnect", count=30)
+        )
+        summary = w0105.evaluate_w0105_gate(
+            records,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            min_debian_cold_warm=30,
+            min_alpine_pairs=30,
+        )
+        page = summary["by_page_size"]["4096"]
+        self.assertEqual(page["verdict"], "INCOMPLETE")
+        cold = page["debian_buckets"]["cold_provisioned"]
+        self.assertEqual(cold["valid_pass_count"], 27)
+        self.assertEqual(cold["missing_sample_ids"], [28, 29, 30])
+        self.assertEqual(len(cold["retry_records"]), 1)
+        retry = cold["retry_records"][0]
+        self.assertEqual(retry["attempt_key"], "p4096-debian-cold_provisioned-028@run-0002#1")
+        self.assertEqual(retry["status"], "FAIL")
+        self.assertEqual(retry["failure_reason"], "transient_probe_crash")
+        self.assertIsNone(retry["superseded_by"])
+        self.assertIsNone(retry["supersedes_run_id"])
+        gaps = page["gaps"]
+        self.assertEqual(gaps["debian_buckets"]["cold_provisioned"]["missing_count"], 3)
+        self.assertEqual(gaps["debian_buckets"]["cold_provisioned"]["invalid_count"], 0)
+        self.assertEqual(gaps["debian_buckets"]["cold_provisioned"]["retry_count"], 1)
+        self.assertEqual(gaps["debian_buckets"]["first_provision"]["missing_count"], 0)
+        self.assertEqual(gaps["alpine_paired"]["cold_provisioned"]["missing_count"], 0)
+        self.assertEqual(gaps["alpine_paired"]["cold_provisioned"]["pair_gap_count"], 0)
+
+        # supersession chain is reflected exactly in retry_records
+        chain_fail = _make_debian_bench_rows(bucket="cold_provisioned", count=1, shell_ms=4200, run_id="run-0001")[0]
+        chain_fail["status"] = "FAIL"
+        chain_fail["failure_reason"] = "first_attempt_crash"
+        chain_fail["attempt_index"] = 1
+        chain_fail["attempt_key"] = f"{chain_fail['sample_id']}@run-0001#1"
+        chain_pass = _make_debian_bench_rows(bucket="cold_provisioned", count=1, shell_ms=4300, run_id="run-0002")[0]
+        chain_pass.update(
+            {
+                "attempt_index": 2,
+                "attempt_key": f"{chain_pass['sample_id']}@run-0002#2",
+                "supersedes_run_id": "run-0001",
+                "supersedes_row_index": 0,
+            }
+        )
+        chain_stats = w0105.compute_debian_bucket_stats([chain_fail, chain_pass], "cold_provisioned", host_page_size=4096)
+        self.assertEqual(chain_stats["valid_pass_count"], 1)
+        self.assertEqual(len(chain_stats["retry_records"]), 1)
+        chain_retry = chain_stats["retry_records"][0]
+        self.assertEqual(chain_retry["status"], "FAIL")
+        self.assertEqual(chain_retry["failure_reason"], "first_attempt_crash")
+        self.assertEqual(chain_retry["superseded_by"], f"{chain_pass['sample_id']}@run-0002#2")
+        self.assertIsNone(chain_retry["supersedes_run_id"])
+
+    def test_synthetic_receipt_segments_percentiles_and_rejection_logic(self) -> None:
+        rows = _make_debian_bench_rows(bucket="cold_provisioned", count=12, shell_ms=list(range(4000, 4012)))
+        rows[0]["t0_to_bridge_ready_ms"] = -1
+        rows[11]["stop_result"] = "UNKNOWN"
+        stats = w0105.compute_debian_bucket_stats(rows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(stats["valid_pass_count"], 10)
+        self.assertEqual({r["reason"] for r in stats["invalid_rows"]}, {"invalid_window_value", "stop_unconfirmed"})
+        valid_shells = sorted(r["t0_to_shell_ready_ms"] for r in rows[1:11])
+        self.assertEqual(stats["windows"]["shell_ready"]["count"], 10)
+        self.assertEqual(stats["windows"]["shell_ready"]["p50_ms"], bench.nearest_rank_percentile(valid_shells, 0.50))
+        self.assertEqual(stats["windows"]["shell_ready"]["p95_ms"], bench.nearest_rank_percentile(valid_shells, 0.95))
+        self.assertEqual(stats["windows"]["shell_ready"]["p50_ms"], 4005)
+        self.assertEqual(stats["windows"]["shell_ready"]["p95_ms"], 4010)
+        # rejected rows never contribute window samples on any segment
+        self.assertEqual(stats["windows"]["bridge_ready"]["count"], 10)
+        self.assertEqual(stats["windows"]["docker_daemon_ready"]["count"], 10)
+        self.assertEqual(stats["missing_sample_ids"], [1, 12])
+
+    def test_probe_cpu_fields_pass_through_and_validate(self) -> None:
+        sample = {
+            "status": "PASS",
+            "iteration": 1,
+            "profile": "full-smp-arm64",
+            "distro": "debian",
+            "distro_version": "13",
+            "vcpu": 4,
+            "ram_mb": 2048,
+            "network_mode": "offline",
+            "t0_to_shell_ready_ms": 4200,
+            "t0_to_first_cmd_echo_ms": 4245,
+            "stop_result": "CONFIRMED",
+            "requested_vcpus": 4,
+            "resolved_vcpus": 4,
+            "guest_online_cpu_count": 4,
+            "guest_online_cpu_list": [0, 1, 2, 3],
+            "guest_affinity_cpu_list": [0, 1, 2, 3],
+            "cpu_possible_list": [0, 1, 2, 3],
+            "cpu_limit_source": "cgroup_cpu_quota",
+            "interception_mode": "firmware_intercept",
+            "clock_source": "kvm-clock",
+            "mem_total_mb": 2048,
+            "mem_available_mb": 1536,
+            "net_state_observed": "offline",
+        }
+        row = w0105._build_perf_row_from_sample(
+            sample=sample,
+            run_id="run-0001",
+            record_type="perf_sample",
+            suite="debian_full",
+            bucket="cold_provisioned",
+            sample_id="p4096-debian-cold_provisioned-001",
+            host_page_size=4096,
+            device_alias="device-4k",
+            temp_before=28.0,
+            temp_after=29.0,
+            host_duration_ms=6000,
+            residual_count=0,
+        )
+        self.assertEqual(row["requested_vcpus"], 4)
+        self.assertEqual(row["resolved_vcpus"], 4)
+        self.assertEqual(row["guest_online_cpu_count"], 4)
+        self.assertEqual(row["guest_online_cpu_list"], [0, 1, 2, 3])
+        self.assertEqual(row["guest_affinity_cpu_list"], [0, 1, 2, 3])
+        self.assertEqual(row["cpu_possible_list"], [0, 1, 2, 3])
+        self.assertEqual(row["cpu_limit_source"], "cgroup_cpu_quota")
+        self.assertEqual(row["interception_mode"], "firmware_intercept")
+        self.assertEqual(row["clock_source"], "kvm-clock")
+        self.assertEqual(row["mem_total_mb"], 2048)
+        self.assertEqual(row["mem_available_mb"], 1536)
+        self.assertEqual(row["net_state_observed"], "offline")
+        w0105.validate_sample_row_strict(row, suite="debian_full", bucket="cold_provisioned")
+
+        for field, bad_value in (
+            ("requested_vcpus", "4"),
+            ("guest_online_cpu_list", "0,1"),
+            ("mem_available_mb", -1),
+            ("cpu_limit_source", 7),
+            ("clock_source", 3.14),
+        ):
+            bad_row = dict(row)
+            bad_row[field] = bad_value
+            with self.assertRaises(w0105.StrictValidationError) as field_ctx:
+                w0105.validate_sample_row_strict(bad_row, suite="debian_full", bucket="cold_provisioned")
+            self.assertEqual(field_ctx.exception.field, field)
+
+        # legacy rows without the new optional keys stay readable
+        legacy_row = {
+            k: v
+            for k, v in row.items()
+            if k not in (w0105.STRICT_NEW_NUMERIC_FIELDS + w0105.STRICT_NEW_STRING_FIELDS + w0105.STRICT_NEW_LIST_FIELDS)
+        }
+        self.assertNotIn("requested_vcpus", legacy_row)
+        w0105.validate_sample_row_strict(legacy_row, suite="debian_full", bucket="cold_provisioned")
+
+        # explicit nulls on the new fields are accepted too
+        null_row = dict(row)
+        for fld in w0105.STRICT_NEW_NUMERIC_FIELDS + w0105.STRICT_NEW_STRING_FIELDS + w0105.STRICT_NEW_LIST_FIELDS:
+            null_row[fld] = None
+        w0105.validate_sample_row_strict(null_row, suite="debian_full", bucket="cold_provisioned")
+
+    def test_row_provenance_exp_checks_compare_qa_purpose(self) -> None:
+        bundle = TestEvidenceProvenanceAndResume._make_sample_provenance(qa_purpose="w0203")
+        row = _make_debian_bench_rows(bucket="cold_provisioned", count=1, shell_ms=4200)[0]
+        row.update(bundle["row_attribution"])
+        row["attempt_index"] = 1
+        row["attempt_key"] = f"{row['sample_id']}@run-0001#1"
+        sel = prov.validate_and_select_ledger(
+            [row],
+            expected_provenance=bundle["provenance"],
+            expected_provenance_digest=bundle["provenance_digest"],
+            require_provenance=True,
+        )
+        self.assertIn(row["sample_id"], sel["passed_sample_ids"])
+
+        wrong_purpose = dict(row)
+        wrong_purpose["qa_purpose"] = "w0105"
+        wrong_purpose["attempt_key"] = f"{row['sample_id']}@run-0002#1"
+        with self.assertRaises(prov.EvidenceProvenanceError) as ctx:
+            prov.validate_and_select_ledger(
+                [row, wrong_purpose],
+                expected_provenance=bundle["provenance"],
+                expected_provenance_digest=bundle["provenance_digest"],
+                require_provenance=True,
+            )
+        self.assertEqual(ctx.exception.code, "MIXED_PROVENANCE_ROW")
+        self.assertIn("qa_purpose", ctx.exception.detail)
+
+        # expected payloads without a declared qa_purpose stay backward compatible
+        legacy_expected = {
+            **bundle["provenance"],
+            "qa_target": {k: v for k, v in bundle["provenance"]["qa_target"].items() if k != "purpose"},
+        }
+        row_no_purpose = {k: v for k, v in row.items() if k != "qa_purpose"}
+        row_no_purpose["attempt_key"] = f"{row['sample_id']}@run-0003#1"
+        sel_legacy = prov.validate_and_select_ledger(
+            [row_no_purpose],
+            expected_provenance=legacy_expected,
+            expected_provenance_digest=bundle["provenance_digest"],
+            require_provenance=True,
+        )
+        self.assertIn(row_no_purpose["sample_id"], sel_legacy["passed_sample_ids"])
+
+    def test_measured_cpu_mismatch_with_requested_vcpu_invalidates_row(self) -> None:
+        # W02.03 (axis-2 G2): resolved/guest-online values that diverge from the requested
+        # vcpu make the row invalid, so a mis-pinned launch (e.g. an SMP guest that brought
+        # up every host CPU) can never pass as the declared workload.
+        rows = _make_debian_bench_rows(bucket="cold_provisioned", count=5, shell_ms=4200)
+        rows[2]["resolved_vcpus"] = 7
+        rows[2]["guest_online_cpu_count"] = 7
+        stats = w0105.compute_debian_bucket_stats(rows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(stats["valid_pass_count"], 4)
+        self.assertEqual([r["sample_id"] for r in stats["invalid_rows"]], [rows[2]["sample_id"]])
+        self.assertEqual(stats["invalid_rows"][0]["reason"], "measured_cpu_mismatch")
+        self.assertEqual(stats["invalid_rows"][0]["field"], "resolved_vcpus")
+
+        online_rows = _make_debian_bench_rows(bucket="cold_provisioned", count=5, shell_ms=4200)
+        online_rows[3]["guest_online_cpu_count"] = 7
+        online_stats = w0105.compute_debian_bucket_stats(
+            online_rows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(online_stats["invalid_rows"][0]["reason"], "measured_cpu_mismatch")
+        self.assertEqual(online_stats["invalid_rows"][0]["field"], "guest_online_cpu_count")
+
+        # Matching measured evidence keeps rows valid; absent fields stay readable.
+        ok_rows = _make_debian_bench_rows(bucket="cold_provisioned", count=3, shell_ms=4200)
+        for r in ok_rows:
+            r["resolved_vcpus"] = r["vcpu"]
+            r["guest_online_cpu_count"] = r["vcpu"]
+            r["guest_online_cpu_list"] = list(range(r["vcpu"]))
+        ok_stats = w0105.compute_debian_bucket_stats(ok_rows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(ok_stats["valid_pass_count"], 3)
+        self.assertEqual(ok_stats["invalid_rows"], [])
+
+    def test_clock_source_field_type_is_enforced_when_present(self) -> None:
+        # W02.03 (axis-2 G4): a present-but-invalid clock_source is rejected while legacy
+        # rows without the field remain readable.
+        rows = _make_debian_bench_rows(bucket="cold_provisioned", count=4, shell_ms=4200)
+        rows[1]["clock_source"] = 12345
+        stats = w0105.compute_debian_bucket_stats(rows, "cold_provisioned", host_page_size=4096)
+        self.assertEqual([r["reason"] for r in stats["invalid_rows"]], ["invalid_string_field"])
+        self.assertEqual(stats["invalid_rows"][0]["field"], "clock_source")
+
+        legacy = _make_debian_bench_rows(bucket="cold_provisioned", count=3, shell_ms=4200)
+        for r in legacy:
+            r.pop("clock_source", None)
+        legacy_stats = w0105.compute_debian_bucket_stats(legacy, "cold_provisioned", host_page_size=4096)
+        self.assertEqual(legacy_stats["invalid_rows"], [])
 
 
 class TestInterleavingAndClockWindows(unittest.TestCase):
@@ -1027,6 +1556,41 @@ class TestRunnerEndToEndAndGateIntegrity(unittest.TestCase):
                 self.assertEqual([a["action"] for a in actions], ["fresh", "resume"])
                 findings = check_sensitive_data.scan_text_lines(manifest_path.read_text(encoding="utf-8").splitlines())
                 self.assertEqual(findings, {})
+            finally:
+                w0105.DEBIAN_ROOTFS_SHA256 = fx["orig_debian_sha"]
+
+    def test_run_actions_records_qa_purpose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fx = self._create_workspace_fixtures(tmp_path)
+            try:
+                ev_dir = tmp_path / "ev_qa_purpose"
+                fake_adb = _EndToEndFakeAdb(
+                    app_sha=fx["app_info"]["sha256"],
+                    test_sha=fx["test_info"]["sha256"],
+                    staged_files=fx["staged_files"],
+                )
+                with contextlib.redirect_stdout(io.StringIO()):
+                    w0105.run_cli(
+                        [
+                            "--app-apk", str(fx["app_apk"]),
+                            "--test-apk", str(fx["test_apk"]),
+                            "--debian-tar", str(fx["debian_tar"]),
+                            "--fixtures-dir", str(fx["fixtures_dir"]),
+                            "--evidence-dir", str(ev_dir),
+                            "--mode", "smoke",
+                        ],
+                        adb_factory=lambda _serial: fake_adb,
+                        device_resolver=lambda _adb, _req: "fake-serial",
+                        apk_inspector=lambda p, **_: fx["app_info"] if p == fx["app_apk"] else fx["test_info"],
+                        payload_gate_runner=lambda *_: (True, {"status": "ok"}, {"status": "ok"}),
+                        apk_16kb_verifier=lambda *_a, **_k: {"passed": True, "so_count": 4},
+                    )
+                actions = prov.load_jsonl_strict(ev_dir / "run-actions.jsonl")
+                self.assertEqual(len(actions), 1)
+                self.assertEqual(actions[0]["action"], "fresh")
+                self.assertEqual(actions[0]["qa_purpose"], "w0105")
+                self.assertEqual(actions[0]["qa_package"], "io.github.nyzeep.orchestella.qa.w0105")
             finally:
                 w0105.DEBIAN_ROOTFS_SHA256 = fx["orig_debian_sha"]
 

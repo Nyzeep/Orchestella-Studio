@@ -612,6 +612,14 @@ fun HardwareStepContent(state: WizardUiState, controller: WizardScreenModel) {
                 color = colors.onSurfaceVariant.oe3Color(),
             )
         }
+        if (state.hardware.cpuUmlNotice) {
+            Text(
+                text = stringResource(R.string.wizard_config_vcpu_uml_notice),
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.onSurfaceVariant.oe3Color(),
+                modifier = Modifier.testTag("wizard:cpu-uml-notice"),
+            )
+        }
         Spacer(Modifier.height(Oe3Spacing.xxs))
         OeSlider(
             value = state.hardware.cpuCores.toFloat(),

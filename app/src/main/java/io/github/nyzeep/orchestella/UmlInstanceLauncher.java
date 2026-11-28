@@ -558,6 +558,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         parameters, plan.runtimeProfile(), plan.requireRootfsSeed());
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile =
                         binaries.runtimeProfile().profileDescriptor().profile();
+                // W02·03: single validated CPU selection point — requested (metadata) is
+                // resolved against the payload profile and recorded before any argv is built.
+                // A null hardwareConfig resolves to VmHardwareConfig.defaultConfig() (2 cores):
+                // on the full-smp profile that now emits ncpus=2 where pre-W02·03 launches
+                // silently ran 1 vCPU; the timeline records requested=2, resolved=2 so the
+                // change stays observable. UP launches still resolve to 1 regardless.
+                boolean smpKernel = binaries.runtimeProfile().profileDescriptor().smpCompiled();
+                int resolvedVcpus = UmlLaunchSpec.resolveVcpus(smpKernel, config.cpuCores());
+                timeline.markResolvedVcpus(resolvedVcpus);
 
                 if (plan.bootMode() == UmlBootPlan.BootMode.FIRST_PROVISION) {
                     timeline.markCredentialsOnly(LaunchTimeline.CredentialsOnlyOutcome.FIRST_PROVISION);
@@ -635,6 +644,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .kernelPath(binaries.kernelPath())
                         .stubExePath(binaries.stubExePath())
                         .memMb(requestedMemMb)
+                        .vcpus(resolvedVcpus)
+                        .smpKernel(smpKernel)
                         .rootMode(UmlLaunchSpec.RootMode.EXT4_UBD)
                         .ubd0Path(rootVolumePath)
                         .umInitPath(binaries.runtimeProfile().nativeInitPath())
@@ -647,6 +658,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile = resolveKernelProfile(parameters);
                 UmlDistroRuntimeProfile runtimeProfile =
                         UmlDistroCapabilityCatalog.resolveRuntimeProfile(distroId, kernelProfile);
+                // W02·03: same single validated CPU selection point for the ephemeral path.
+                // See the persistent-branch note: a null hardwareConfig resolves to the
+                // 2-core default and an SMP payload emits ncpus=2 for it.
+                boolean smpKernel = runtimeProfile.profileDescriptor().smpCompiled();
+                int resolvedVcpus = UmlLaunchSpec.resolveVcpus(smpKernel, config.cpuCores());
+                timeline.markResolvedVcpus(resolvedVcpus);
                 ResolvedLaunchBinaries binaries =
                         verifyAndResolveBinaries(parameters, runtimeProfile, false);
                 ephemeralRootDir = UmlEphemeralRootFixture.prepare(
@@ -658,6 +675,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .kernelPath(binaries.kernelPath())
                         .stubExePath(binaries.stubExePath())
                         .memMb(requestedMemMb)
+                        .vcpus(resolvedVcpus)
+                        .smpKernel(smpKernel)
                         .ephemeralRootDir(ephemeralRootDir)
                         .runtimeDir(runtimeDir)
                         .extraArgs(List.of("console=tty0"))

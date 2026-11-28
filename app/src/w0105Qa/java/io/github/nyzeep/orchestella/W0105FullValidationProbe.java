@@ -49,6 +49,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -108,7 +109,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private int iteration = 1;
     private int startIter = 1;
     private int pairIndex = 1;
-    private int count = 30;
+    private int count = 30;    private int calibrationVcpu = 2;
+
     private boolean warmup = true;
 
     @Override
@@ -121,6 +123,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             startIter = parsePositiveInt(arguments.getString("start_iter", "1"), 1);
             pairIndex = parsePositiveInt(arguments.getString("pair_index", "1"), 1);
             count = parsePositiveInt(arguments.getString("count", "30"), 30);
+            calibrationVcpu = parsePositiveInt(arguments.getString("vcpu", "2"), 2);
             warmup = !"false".equalsIgnoreCase(arguments.getString("warmup", "true"));
         }
         start();
@@ -132,8 +135,13 @@ public final class W0105FullValidationProbe extends Instrumentation {
         int code = Activity.RESULT_CANCELED;
         try {
             Context target = getTargetContext();
+            // W02·03: the guard stays fail-closed on the isolated QA channel while the QA
+            // purpose became a build parameter (W02·01), so any .qa.<purpose> package passes
+            // and non-QA packages (release/dev/foreign) are still refused.
             require(
-                    BuildConfig.IS_ISOLATED_QA_BUILD && target.getPackageName().endsWith(".qa.w0105"),
+                    BuildConfig.IS_ISOLATED_QA_BUILD
+                            && target.getPackageName().matches(
+                                    ".*\\.qa\\.[a-z0-9]{1,32}(?:\\.test)?"),
                     "w0105-build-guard");
             UmlInstanceLauncher.configureProcessBudget(target);
             switch (action) {
@@ -147,6 +155,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 case "debian_warm_restart" -> runDebianBenchBoot(target, "warm_restart");
                 case "debian_warm_restart_batch" -> runDebianWarmRestartBatch(target, result);
                 case "debian_warm_reconnect" -> runDebianWarmReconnect(target);
+                case "debian_vcpu_calibration" -> runDebianVcpuCalibration(target);
                 case "alpine_paired_prepare" -> runAlpinePairedPrepare(target, result);
                 case "alpine_paired_cold" -> runAlpinePairedCold(target);
                 case "alpine_paired_warm_pair" -> runAlpinePairedWarmPair(target);
@@ -170,9 +179,15 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
     private void runPreflight(Context target, Bundle out) throws Exception {
         reportStage("preflight");
+        // W02·03: pass the distro id explicitly. Since the W02·02 catalog convergence,
+        // a null distro resolves to "unknown" whose verdict carries no expected rootfs
+        // file name, so the staged-seed check would fail closed on a perfectly staged
+        // Debian seed (device regression W01·05 never re-ran).
         ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight fullPre =
                 StandaloneUmlPreflightProbe.forAndroid(
-                        target, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64).probe();
+                        target,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        "debian").probe();
         require(
                 fullPre.status() == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
                 "full preflight failed: " + fullPre.status() + " " + fullPre.detail());
@@ -180,7 +195,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
         ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight fastPre =
                 StandaloneUmlPreflightProbe.forAndroid(
-                        target, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64).probe();
+                        target,
+                        UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+                        "alpine").probe();
         require(
                 fastPre.status() == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
                 "fast preflight failed: " + fastPre.status() + " " + fastPre.detail());
@@ -1206,7 +1223,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
             boolean checkDockerAndHttp) {
         String gen = InstanceLaunchGuard.begin(inst.id());
         if (gen == null) {
-            return SampleData.failure("uml", "full-smp-arm64", "debian", "13", 1, 1024, "offline",
+            return SampleData.failure("uml", "full-smp-arm64", "debian", "13",
+                    inst.hardwareConfig().cpuCores(), inst.hardwareConfig().ramMegabytes(), "offline",
                     iter, 0, null, "launch_guard_busy", "guard busy");
         }
         ExecutionSession session = null;
@@ -1277,13 +1295,18 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String cred = tl != null && tl.credentialsOnlyOutcome() != null
                     ? tl.credentialsOnlyOutcome().name() : null;
 
+            // W02·03: collect guest CPU/memory calibration facts after every timed window,
+            // so the measurements above stay untouched by the extra guest commands.
+            GuestCpuFacts facts = collectGuestCpuFacts(live);
+
             session.terminate();
             stopRes = ((RuntimeOwnedSession) session).stopRuntime(STOP_GRACE_MS);
             ExecutionSessionRegistry.unregister(inst.id(), session);
             session = null;
             if (stopRes != RuntimeProcessSupervisor.StopResult.CONFIRMED
                     && stopRes != RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED) {
-                return SampleData.failure("uml", "full-smp-arm64", "debian", "13", 1, 1024, "offline",
+                return SampleData.failure("uml", "full-smp-arm64", "debian", "13",
+                        inst.hardwareConfig().cpuCores(), inst.hardwareConfig().ramMegabytes(), "offline",
                         iter, 0, bucketName, "stop_unconfirmed", "stop=" + stopRes);
             }
 
@@ -1293,8 +1316,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
             s.profile = "full-smp-arm64";
             s.distro = "debian";
             s.distroVersion = "13";
-            s.vcpu = 1;
-            s.ramMb = 1024;
+            s.vcpu = inst.hardwareConfig().cpuCores();
+            s.ramMb = inst.hardwareConfig().ramMegabytes();
+            s.requestedVcpus = inst.hardwareConfig().cpuCores();
+            s.resolvedVcpus = tl != null ? tl.resolvedVcpuCount() : null;
+            s.guestOnlineCpuCount = facts.onlineCount;
+            s.guestOnlineCpuList = facts.onlineCpus;
+            s.guestAffinityCpuList = facts.affinityCpus;
+            s.cpuPossibleList = facts.possibleCpus;
+            s.cpuLimitSource = deriveCpuLimitSource(facts.onlineList, facts.affinityList, facts.cpuMax);
+            s.interceptionMode = facts.interceptionMode;
+            s.memTotalMb = facts.memTotalMb;
+            s.memAvailableMb = facts.memAvailableMb;
+            s.clockSource = facts.clockSource;
             s.networkMode = "offline";
             s.iteration = iter;
             s.status = "PASS";
@@ -1311,7 +1345,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
         } catch (Throwable failure) {
             String msg = sanitizeDetail(failure.getMessage());
             boolean to = msg != null && msg.toLowerCase(Locale.ROOT).contains("timeout");
-            SampleData s = SampleData.failure("uml", "full-smp-arm64", "debian", "13", 1, 1024, "offline",
+            SampleData s = SampleData.failure("uml", "full-smp-arm64", "debian", "13",
+                    inst.hardwareConfig().cpuCores(), inst.hardwareConfig().ramMegabytes(), "offline",
                     iter, 0, bucketName, failure.getClass().getSimpleName(), msg);
             s.status = to ? "TIMEOUT" : "FAIL";
             return s;
@@ -1319,6 +1354,119 @@ public final class W0105FullValidationProbe extends Instrumentation {
             try {
                 if (fwdMgr != null) clearRules(fwdMgr);
             } catch (IOException ignored) {
+            }
+            cleanupSessionSafely(session, store, controller, inst.id(), gen, null);
+        }
+    }
+
+    /**
+     * W02·03: boots the assembled Debian bench disk with the requested vCPU override
+     * (2 or 4) so the requested/resolved/argv/guest-online chain is measured on the real
+     * device. Reuses the same assembled root volume via a hardware-config update (no
+     * re-provisioning), collects the same calibration facts as the timed buckets, stops
+     * with the observed StopResult, and restores the 2-vCPU baseline afterwards. Emitted
+     * samples carry bucket=vcpu_calibration and are consumed as raw calibration evidence.
+     */
+    private void runDebianVcpuCalibration(Context target) throws Exception {
+        reportStage("debian_vcpu_calibration");
+        int requestedVcpus = calibrationVcpu;
+        require(requestedVcpus == 2 || requestedVcpus == 4, "vcpu must be 2 or 4");
+        Path root = debianBenchRoot(target);
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(root.resolve("fixture.properties"))) {
+            p.load(in);
+        }
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(root.resolve("instances"));
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        controller.reconcileAfterHostDeath(InstanceLifecycle.State.STOPPED);
+        InstanceLifecycle.Instance inst = store.load(p.getProperty("instanceId"));
+        require(inst.state() == InstanceLifecycle.State.STOPPED, "bench instance not stopped");
+        Path distroInputsDir = target.getFilesDir().toPath().resolve("distro-inputs");
+        String gen = InstanceLaunchGuard.begin(inst.id());
+        require(gen != null, "calibration guard busy");
+        ExecutionSession session = null;
+        try {
+            VmHardwareConfig original = inst.hardwareConfig();
+            InstanceLifecycle.Instance tuned = controller.updateHardwareConfig(
+                    inst.id(),
+                    new VmHardwareConfig(
+                            requestedVcpus,
+                            original.ramMegabytes(),
+                            original.diskCapacityBytes(),
+                            false,
+                            null));
+            Path rtDir = Files.createDirectories(root.resolve("runtime").resolve(inst.id()));
+            long launchT0Ns = SystemClock.elapsedRealtimeNanos();
+            session = new UmlInstanceLauncher(target, store).launch(paramsForDebian(tuned, distroInputsDir, rtDir));
+            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(inst.id());
+            require(live != null, "calibration missing live session");
+            awaitPromptAndBridge(live, session, inst.bridgeToken(), REBOOT_PROMPT_TIMEOUT_MS,
+                    "w0105-vcpu-" + requestedVcpus);
+            awaitSystemdActive(live, SYSTEMD_ACTIVE_TIMEOUT_MS);
+            ((UmlInstanceLauncher.Session) session).markShellReady();
+            LaunchTimeline tl = ((UmlInstanceLauncher.Session) session).launchTimeline();
+            String echo = runGuestCmd(live, "echo W0105_VCPU_OK_" + requestedVcpus,
+                    "__W0105_VCPU_" + requestedVcpus + "__", 15_000L);
+            require(echo.contains("W0105_VCPU_OK_" + requestedVcpus), "calibration echo failed");
+
+            GuestCpuFacts facts = collectGuestCpuFacts(live);
+            long bootMs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - launchT0Ns) / 1_000_000L);
+
+            session.terminate();
+            RuntimeProcessSupervisor.StopResult stop =
+                    ((RuntimeOwnedSession) session).stopRuntime(STOP_GRACE_MS);
+            ExecutionSessionRegistry.unregister(inst.id(), session);
+            session = null;
+
+            SampleData s = new SampleData();
+            s.bucket = "vcpu_calibration";
+            s.engine = "uml";
+            s.profile = "full-smp-arm64";
+            s.distro = "debian";
+            s.distroVersion = "13";
+            s.vcpu = requestedVcpus;
+            s.ramMb = original.ramMegabytes();
+            s.requestedVcpus = requestedVcpus;
+            s.resolvedVcpus = tl != null ? tl.resolvedVcpuCount() : null;
+            s.guestOnlineCpuCount = facts.onlineCount;
+            s.guestOnlineCpuList = facts.onlineCpus;
+            s.guestAffinityCpuList = facts.affinityCpus;
+            s.cpuPossibleList = facts.possibleCpus;
+            s.cpuLimitSource = deriveCpuLimitSource(facts.onlineList, facts.affinityList, facts.cpuMax);
+            s.interceptionMode = facts.interceptionMode;
+            s.memTotalMb = facts.memTotalMb;
+            s.memAvailableMb = facts.memAvailableMb;
+            s.clockSource = facts.clockSource;
+            s.networkMode = "offline";
+            s.iteration = requestedVcpus;
+            s.t0ToFirstCmdEchoMs = bootMs;
+            boolean stopConfirmed = stop == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                    || stop == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED;
+            s.status = stopConfirmed ? "PASS" : "FAIL";
+            s.stopResult = stop.name();
+            s.detail = stopConfirmed ? "ok" : "stop=" + stop;
+            emitSampleJson(s);
+            require(stopConfirmed, "calibration stop unconfirmed: " + stop);
+        } finally {
+            try {
+                // W02·03: restore the 2-vCPU QA Debian baseline (the full-smp payload
+                // cannot run a working userspace at ncpus=1) so later tickets reuse the
+                // bench instance launchable.
+                InstanceLifecycle.Instance current = store.load(inst.id());
+                int baselineCores = IsolatedQaExecutionEntry.DEFAULT_DEBIAN_CPU_CORES;
+                if (current.state() == InstanceLifecycle.State.STOPPED
+                        && current.hardwareConfig().cpuCores() != baselineCores) {
+                    controller.updateHardwareConfig(
+                            inst.id(),
+                            new VmHardwareConfig(
+                                    baselineCores,
+                                    current.hardwareConfig().ramMegabytes(),
+                                    current.hardwareConfig().diskCapacityBytes(),
+                                    false,
+                                    null));
+                }
+            } catch (Exception ignored) {
+                // Restoration is best-effort; the calibration evidence stands on its own.
             }
             cleanupSessionSafely(session, store, controller, inst.id(), gen, null);
         }
@@ -1350,7 +1498,13 @@ public final class W0105FullValidationProbe extends Instrumentation {
             authenticateBridge(session, inst.bridgeToken());
             awaitSystemdActive(live, SYSTEMD_ACTIVE_TIMEOUT_MS);
             ((UmlInstanceLauncher.Session) session).markShellReady();
+            LaunchTimeline reconnectTimeline = ((UmlInstanceLauncher.Session) session).launchTimeline();
 
+            // W02·03: the 30 reconnect iterations share one boot, so the calibration
+            // facts are collected once per boot and stamped on every sample.
+            GuestCpuFacts facts = collectGuestCpuFacts(live);
+
+            List<SampleData> reconnectSamples = new ArrayList<>();
             int passed = 0;
             for (int i = 1; i <= count; i++) {
                 live.setOutputListener(null);
@@ -1375,8 +1529,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 s.profile = "full-smp-arm64";
                 s.distro = "debian";
                 s.distroVersion = "13";
-                s.vcpu = 1;
-                s.ramMb = 1024;
+                s.vcpu = inst.hardwareConfig().cpuCores();
+                s.ramMb = inst.hardwareConfig().ramMegabytes();
+                s.requestedVcpus = inst.hardwareConfig().cpuCores();
+                s.resolvedVcpus = reconnectTimeline != null ? reconnectTimeline.resolvedVcpuCount() : null;
+                s.guestOnlineCpuCount = facts.onlineCount;
+                s.guestOnlineCpuList = facts.onlineCpus;
+                s.guestAffinityCpuList = facts.affinityCpus;
+                s.cpuPossibleList = facts.possibleCpus;
+                s.cpuLimitSource = deriveCpuLimitSource(facts.onlineList, facts.affinityList, facts.cpuMax);
+                s.interceptionMode = facts.interceptionMode;
+                s.memTotalMb = facts.memTotalMb;
+                s.memAvailableMb = facts.memAvailableMb;
+                s.clockSource = facts.clockSource;
                 s.networkMode = "offline";
                 s.iteration = i;
                 s.status = ok ? "PASS" : "TIMEOUT";
@@ -1385,9 +1550,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 s.reattachMs = reattachMs;
                 s.roundtripMs = roundtripMs;
                 s.credentialsOnlyReason = "HIT";
-                s.stopResult = "CONFIRMED";
+                s.stopResult = null;
                 s.detail = ok ? "ok" : "reconnect_timeout";
-                emitSampleJson(s);
+                reconnectSamples.add(s);
                 if (ok) passed++;
             }
             session.terminate();
@@ -1397,6 +1562,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
             require(passed == count, "debian warm reconnect partial: " + passed + "/" + count);
             require(stop == RuntimeProcessSupervisor.StopResult.CONFIRMED
                     || stop == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED, "stop unconfirmed");
+            // W02·03: emit only after the shared boot's stop is actually observed, so every
+            // sample reports the real StopResult instead of a pre-stop claim. This is
+            // intentionally fail-closed on both edges: a thrown require() leaves the batch
+            // unemitted (zero rows instead of a partial claim), and an ALREADY_STOPPED stop
+            // stamps every row so the strict validator invalidates the whole bucket rather
+            // than letting an unverified stop pass as CONFIRMED.
+            for (SampleData s : reconnectSamples) {
+                s.stopResult = stop.name();
+                emitSampleJson(s);
+            }
         } finally {
             cleanupSessionSafely(session, store, controller, inst.id(), gen, null);
         }
@@ -1653,6 +1828,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String warmupEcho = runGuestCmd(live, "echo W0105_AREC_WARMUP", "__W0105_AWARM__", 15_000L);
             require(warmupEcho.contains("W0105_AREC_WARMUP"), "alpine rec warmup failed");
 
+            // W02·03 (axis-2 G1): the reconnect iterations share one boot, so the calibration
+            // facts are collected once and stamped on every sample of the block.
+            GuestCpuFacts facts = collectGuestCpuFacts(live);
+            LaunchTimeline recTimeline = ((UmlInstanceLauncher.Session) session).launchTimeline();
+
             for (int i = 0; i < blockCount; i++) {
                 int pIdx = startPairIdx + i;
                 live.setOutputListener(null);
@@ -1681,8 +1861,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 s.iteration = pIdx;
                 s.distro = "alpine";
                 s.distroVersion = "3.22.2";
-                s.vcpu = 1;
-                s.ramMb = 512;
+                s.vcpu = inst.hardwareConfig().cpuCores();
+                s.ramMb = inst.hardwareConfig().ramMegabytes();
+                s.requestedVcpus = inst.hardwareConfig().cpuCores();
+                s.resolvedVcpus = recTimeline != null ? recTimeline.resolvedVcpuCount() : null;
+                s.guestOnlineCpuCount = facts.onlineCount;
+                s.guestOnlineCpuList = facts.onlineCpus;
+                s.guestAffinityCpuList = facts.affinityCpus;
+                s.cpuPossibleList = facts.possibleCpus;
+                s.cpuLimitSource = deriveCpuLimitSource(facts.onlineList, facts.affinityList, facts.cpuMax);
+                s.interceptionMode = facts.interceptionMode;
+                s.memTotalMb = facts.memTotalMb;
+                s.memAvailableMb = facts.memAvailableMb;
+                s.clockSource = facts.clockSource;
                 s.networkMode = "offline";
                 s.status = ok ? "PASS" : "TIMEOUT";
                 s.t0ToShellReadyMs = roundtripMs;
@@ -1690,13 +1881,25 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 s.reattachMs = reattachMs;
                 s.roundtripMs = roundtripMs;
                 s.credentialsOnlyReason = "HIT";
-                s.stopResult = "CONFIRMED";
+                // W02·03 (axis-2 G1): the real stop result is stamped after stopRuntime below,
+                // never pre-written before the stop is observed.
+                s.stopResult = null;
                 s.detail = ok ? "ok" : "reconnect_timeout";
                 outSamples[i] = s;
             }
-            ((RuntimeOwnedSession) session).stopRuntime(STOP_GRACE_MS);
+            session.terminate();
+            RuntimeProcessSupervisor.StopResult recStop =
+                    ((RuntimeOwnedSession) session).stopRuntime(STOP_GRACE_MS);
             ExecutionSessionRegistry.unregister(inst.id(), session);
             session = null;
+            // W02·03 (axis-2 G1): stamp the observed stop on every sample of the block. An
+            // UNCONFIRMED stop therefore reaches the strict validator as-is and invalidates
+            // the block instead of passing as a pre-written CONFIRMED claim.
+            for (SampleData stamped : outSamples) {
+                if (stamped != null) {
+                    stamped.stopResult = recStop.name();
+                }
+            }
         } finally {
             cleanupSessionSafely(session, store, controller, inst.id(), gen, null);
         }
@@ -1816,12 +2019,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String cred = tl != null && tl.credentialsOnlyOutcome() != null
                     ? tl.credentialsOnlyOutcome().name() : null;
 
+            // W02·03: guest CPU/memory calibration facts after every timed window.
+            GuestCpuFacts facts = collectGuestCpuFacts(live);
+
             stopRes = stopAnySession(session);
             ExecutionSessionRegistry.unregister(inst.id(), session);
             session = null;
             if (stopRes != RuntimeProcessSupervisor.StopResult.CONFIRMED
                     && stopRes != RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED) {
-                return SampleData.failure(eng, profile, distroId, distroVer, 1, ramMb, "offline",
+                return SampleData.failure(eng, profile, distroId, distroVer,
+                        inst.hardwareConfig().cpuCores(), ramMb, "offline",
                         idx, idx, bucketName, "stop_unconfirmed", "stop=" + stopRes);
             }
 
@@ -1831,8 +2038,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
             s.bucket = bucketName;
             s.distro = distroId;
             s.distroVersion = distroVer;
-            s.vcpu = 1;
+            s.vcpu = inst.hardwareConfig().cpuCores();
             s.ramMb = ramMb;
+            s.requestedVcpus = inst.hardwareConfig().cpuCores();
+            s.resolvedVcpus = tl != null ? tl.resolvedVcpuCount() : null;
+            s.guestOnlineCpuCount = facts.onlineCount;
+            s.guestOnlineCpuList = facts.onlineCpus;
+            s.guestAffinityCpuList = facts.affinityCpus;
+            s.cpuPossibleList = facts.possibleCpus;
+            s.cpuLimitSource = deriveCpuLimitSource(facts.onlineList, facts.affinityList, facts.cpuMax);
+            s.interceptionMode = facts.interceptionMode;
+            s.memTotalMb = facts.memTotalMb;
+            s.memAvailableMb = facts.memAvailableMb;
+            s.clockSource = facts.clockSource;
             s.networkMode = "offline";
             s.iteration = idx;
             s.pairIndex = idx;
@@ -1847,7 +2065,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
         } catch (Throwable failure) {
             String msg = sanitizeDetail(failure.getMessage());
             boolean to = msg != null && msg.toLowerCase(Locale.ROOT).contains("timeout");
-            SampleData s = SampleData.failure(eng, profile, distroId, distroVer, 1, ramMb, "offline",
+            SampleData s = SampleData.failure(eng, profile, distroId, distroVer,
+                    inst.hardwareConfig().cpuCores(), ramMb, "offline",
                     idx, idx, bucketName, failure.getClass().getSimpleName(), msg);
             s.status = to ? "TIMEOUT" : "FAIL";
             return s;
@@ -2373,6 +2592,139 @@ public final class W0105FullValidationProbe extends Instrumentation {
         if (!cond) throw new AssertionError(msg);
     }
 
+    /** W02·03: guest CPU/memory facts collected inside one live boot's login context. */
+    private static final class GuestCpuFacts {
+        Integer onlineCount;
+        String onlineList;
+        String possibleList;
+        String affinityList;
+        String cpuMax;
+        Integer nproc;
+        Integer memTotalMb;
+        Integer memAvailableMb;
+        String interceptionMode;
+        String clockSource;
+        /** Expanded integer CPU sets so the sample JSON matches the strict-validator contract. */
+        java.util.List<Integer> onlineCpus;
+        java.util.List<Integer> affinityCpus;
+        java.util.List<Integer> possibleCpus;
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong GUEST_FACT_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Reads one guest fact through the live shell and returns the value tagged at line
+     * start, so the pty echo of the typed command can never be confused with the output.
+     * Any failure yields null: CPU facts are calibration evidence, never launch gates.
+     */
+    private String taggedGuestRead(ExecutionSessionRegistry.LiveSession live, String tag, String expr) {
+        try {
+            long seq = GUEST_FACT_SEQ.incrementAndGet();
+            String out = runGuestCmd(
+                    live,
+                    "echo \"" + tag + "=$(" + expr + ")\"",
+                    "__W0105_FACTS_" + seq + "__",
+                    15_000L);
+            if (out == null) return null;
+            java.util.regex.Matcher matcher = java.util.regex.Pattern
+                    .compile("^" + java.util.regex.Pattern.quote(tag) + "=(.*)$", java.util.regex.Pattern.MULTILINE)
+                    .matcher(out);
+            if (!matcher.find()) return null;
+            String value = matcher.group(1).trim();
+            return value.isEmpty() ? null : value;
+        } catch (Throwable failure) {
+            return null;
+        }
+    }
+
+    private GuestCpuFacts collectGuestCpuFacts(ExecutionSessionRegistry.LiveSession live) {
+        GuestCpuFacts facts = new GuestCpuFacts();
+        facts.onlineList = taggedGuestRead(live, "CPUFACTS_ONLINE",
+                "cat /sys/devices/system/cpu/online 2>/dev/null");
+        facts.possibleList = taggedGuestRead(live, "CPUFACTS_POSSIBLE",
+                "cat /sys/devices/system/cpu/possible 2>/dev/null");
+        facts.affinityList = taggedGuestRead(live, "CPUFACTS_ALLOWED",
+                "awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status 2>/dev/null");
+        String nprocOut = taggedGuestRead(live, "CPUFACTS_NPROC",
+                "nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null");
+        facts.nproc = parseIntSafe(nprocOut);
+        String memOut = taggedGuestRead(live, "CPUFACTS_MEM",
+                "awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{printf \"%d %d\", t, a}' /proc/meminfo 2>/dev/null");
+        if (memOut != null) {
+            String[] parts = memOut.split("\\s+");
+            Integer totalKb = parts.length >= 1 ? parseIntSafe(parts[0]) : null;
+            Integer availableKb = parts.length >= 2 ? parseIntSafe(parts[1]) : null;
+            facts.memTotalMb = totalKb != null ? Math.round(totalKb / 1024f) : null;
+            facts.memAvailableMb = availableKb != null ? Math.round(availableKb / 1024f) : null;
+        }
+        String modeOut = taggedGuestRead(live, "CPUFACTS_MODE",
+                "dmesg 2>/dev/null | grep -m1 'Userspace mode'");
+        if (modeOut != null && modeOut.contains("Userspace mode:")) {
+            String mode = modeOut.substring(modeOut.indexOf("Userspace mode:")
+                    + "Userspace mode:".length()).trim();
+            facts.interceptionMode = mode.isEmpty() ? null : mode;
+        }
+        facts.cpuMax = taggedGuestRead(live, "CPUFACTS_CPUMAX",
+                "cat /sys/fs/cgroup/cpu.max 2>/dev/null");
+        facts.clockSource = "SystemClock.elapsedRealtimeNanos";
+        java.util.Set<Integer> online = expandCpuRange(facts.onlineList);
+        facts.onlineCount = online.isEmpty() ? null : online.size();
+        // W02·03 axis-1 review: emit the expanded integer arrays (not the raw range strings)
+        // so every PASS row matches the strict validator's list-of-int contract.
+        facts.onlineCpus = java.util.List.copyOf(online);
+        facts.affinityCpus = java.util.List.copyOf(expandCpuRange(facts.affinityList));
+        facts.possibleCpus = java.util.List.copyOf(expandCpuRange(facts.possibleList));
+        return facts;
+    }
+
+    private static Integer parseIntSafe(String text) {
+        if (text == null) return null;
+        try {
+            return Integer.valueOf(text.trim());
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    /** Expands {@code "0-3,8"} into the concrete CPU set; unparseable input yields an empty set. */
+    private static java.util.Set<Integer> expandCpuRange(String spec) {
+        java.util.Set<Integer> cpus = new java.util.TreeSet<>();
+        if (spec == null || spec.isBlank()) return cpus;
+        try {
+            for (String part : spec.trim().split(",")) {
+                int dash = part.indexOf('-');
+                if (dash >= 0) {
+                    int lo = Integer.parseInt(part.substring(0, dash).trim());
+                    int hi = Integer.parseInt(part.substring(dash + 1).trim());
+                    if (lo >= 0 && hi >= lo && hi - lo < 4096) {
+                        for (int cpu = lo; cpu <= hi; cpu++) cpus.add(cpu);
+                    }
+                } else if (!part.isBlank()) {
+                    cpus.add(Integer.parseInt(part.trim()));
+                }
+            }
+        } catch (NumberFormatException ignored) {
+            return java.util.Set.of();
+        }
+        return cpus;
+    }
+
+    /**
+     * Derives the guest CPU limit source: the login-context affinity mask differing from
+     * the online list means affinity, a non-"max" cgroup v2 cpu.max quota means cgroup,
+     * and unknown inputs stay unknown instead of being silently called "none".
+     */
+    private static String deriveCpuLimitSource(String onlineList, String affinityList, String cpuMax) {
+        if (onlineList == null || affinityList == null) return null;
+        java.util.Set<Integer> online = expandCpuRange(onlineList);
+        java.util.Set<Integer> allowed = expandCpuRange(affinityList);
+        if (online.isEmpty() || allowed.isEmpty()) return "unknown";
+        if (!online.equals(allowed)) return "affinity";
+        if (cpuMax != null && !cpuMax.isBlank() && !cpuMax.trim().startsWith("max")) return "cgroup";
+        return "none";
+    }
+
     private static final class SampleData {
         String bucket;
         String variant;
@@ -2386,6 +2738,18 @@ public final class W0105FullValidationProbe extends Instrumentation {
         int ramMb;
         String networkMode;
         String status;
+        Integer requestedVcpus;
+        Integer resolvedVcpus;
+        Integer guestOnlineCpuCount;
+        java.util.List<Integer> guestOnlineCpuList;
+        java.util.List<Integer> guestAffinityCpuList;
+        java.util.List<Integer> cpuPossibleList;
+        String cpuLimitSource;
+        String interceptionMode;
+        String clockSource;
+        Integer memTotalMb;
+        Integer memAvailableMb;
+        String netStateObserved;
         Long t0ToBridgeReadyMs;
         Long t0ToSystemdReadyMs;
         Long t0ToShellReadyMs;
@@ -2432,6 +2796,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
             addStr(sb, "distro_version", distroVersion, false);
             addInt(sb, "vcpu", vcpu);
             addInt(sb, "ram_mb", ramMb);
+            addNum(sb, "requested_vcpus", requestedVcpus == null ? null : Long.valueOf(requestedVcpus));
+            addNum(sb, "resolved_vcpus", resolvedVcpus == null ? null : Long.valueOf(resolvedVcpus));
+            addNum(sb, "guest_online_cpu_count",
+                    guestOnlineCpuCount == null ? null : Long.valueOf(guestOnlineCpuCount));
+            addIntList(sb, "guest_online_cpu_list", guestOnlineCpuList);
+            addIntList(sb, "guest_affinity_cpu_list", guestAffinityCpuList);
+            addIntList(sb, "cpu_possible_list", cpuPossibleList);
+            addStr(sb, "cpu_limit_source", cpuLimitSource, false);
+            addStr(sb, "interception_mode", interceptionMode, false);
+            addStr(sb, "clock_source", clockSource, false);
+            addNum(sb, "mem_total_mb", memTotalMb == null ? null : Long.valueOf(memTotalMb));
+            addNum(sb, "mem_available_mb", memAvailableMb == null ? null : Long.valueOf(memAvailableMb));
+            addStr(sb, "net_state_observed", netStateObserved, false);
             addStr(sb, "network_mode", networkMode, false);
             addStr(sb, "status", status, false);
             addNum(sb, "t0_to_bridge_ready_ms", t0ToBridgeReadyMs);
@@ -2463,6 +2840,21 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
         private static void addNum(StringBuilder sb, String k, Long v) {
             sb.append(",\"").append(k).append("\":").append(v == null ? "null" : v.toString());
+        }
+
+        /** W02·03: serializes an integer CPU list as a JSON array (null when unobserved). */
+        private static void addIntList(StringBuilder sb, String k, java.util.List<Integer> v) {
+            sb.append(",\"").append(k).append("\":");
+            if (v == null) {
+                sb.append("null");
+                return;
+            }
+            sb.append('[');
+            for (int i = 0; i < v.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(v.get(i));
+            }
+            sb.append(']');
         }
 
         private static String esc(String text) {

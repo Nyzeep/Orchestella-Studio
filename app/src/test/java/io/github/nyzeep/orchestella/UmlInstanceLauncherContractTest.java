@@ -178,6 +178,12 @@ public final class UmlInstanceLauncherContractTest {
                 session.capabilityMatrix().performanceBadge());
         assertTrue("ephemeral root must be reserved while live", registry.isReserved(alpine.rootVolume()));
         assertTrue("spec must include console=tty0", capturedSpecs.get(0).argv().contains("console=tty0"));
+        // W02·03: the UP payload must never see the ncpus knob, even though the QA entry
+        // pins cpuCores=1 — the resolved value stays 1 and the argv keeps its legacy shape.
+        assertEquals(1, capturedSpecs.get(0).vcpus());
+        assertFalse(capturedSpecs.get(0).smpKernel());
+        assertTrue("the UP kernel argv must not carry the ncpus knob",
+                capturedSpecs.get(0).argv().stream().noneMatch(arg -> arg.startsWith("ncpus=")));
         assertTrue("ephemeral rootfs must exist while live", Files.isDirectory(session.ephemeralRootDir()));
         assertFalse("ride-along face directory must stay untouched",
                 Files.exists(filesDir.toPath().resolve("uml-rootfs")));
@@ -1535,6 +1541,14 @@ public final class UmlInstanceLauncherContractTest {
         InstanceLifecycle.Instance debian = qaEntry.ensurePersistentDebianInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
+        // W02·03: request 2 vCPUs so the launcher wiring is exercised end to end — the
+        // requested value must reach the argv as ncpus=2 and the timeline must record the
+        // resolved count instead of only the observation-only request. The updated record
+        // goes to a fresh effectively-final variable so the lambdas below stay valid.
+        InstanceLifecycle.Instance debianTwoCores = controller.updateHardwareConfig(
+                debian.id(),
+                new VmHardwareConfig(
+                        2, 1024, StorageContract.DEFAULT_ROOT_VOLUME_BYTES, false, null));
 
         byte[] fakeTarXz = "FAKE_DEBIAN_13_TAR_XZ".getBytes(StandardCharsets.UTF_8);
         Path seedTar = Files.createDirectories(filesDir.toPath().resolve("distro-inputs"))
@@ -1604,7 +1618,7 @@ public final class UmlInstanceLauncherContractTest {
 
         InstanceLaunchCoordinator coordinator = coordinator(
                 store, filesDir, true, launcher, new RecordingUmlFaceLane(), new RecordingUi());
-        InstanceLaunchCoordinator.LaunchOutcome boot1 = coordinator.launch(debian);
+        InstanceLaunchCoordinator.LaunchOutcome boot1 = coordinator.launch(debianTwoCores);
         assertTrue(boot1 instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
         awaitCondition(() -> isStopped(store, debian.id()) && !registry.isReserved(debian.rootVolume()),
                 5_000, "debian boot 1 did not finish cleanly");
@@ -1617,6 +1631,22 @@ public final class UmlInstanceLauncherContractTest {
         assertEquals(1024, firstBoot.memMb());
         assertTrue(firstBoot.argv().contains("uminit=/sbin/init"));
         assertTrue(firstBoot.argv().contains("umroot=/dev/ubda"));
+        // W02·03: the resolved vCPU selection must survive the whole wiring chain.
+        assertEquals("the SMP payload resolves the requested 2 cores", 2, firstBoot.vcpus());
+        assertTrue("the full-smp payload must be tagged as an SMP kernel", firstBoot.smpKernel());
+        assertTrue("the argv must carry the ncpus knob for a 2-vCPU SMP launch",
+                firstBoot.argv().contains("ncpus=2"));
+        Path timelineFile;
+        try (var timelineStream = java.nio.file.Files.walk(filesDir.toPath())) {
+            timelineFile = timelineStream
+                    .filter(p -> p.getFileName().toString().equals("launch-timeline.jsonl"))
+                    .findFirst()
+                    .orElse(null);
+        }
+        assertNotNull("a launch timeline must exist for the boot", timelineFile);
+        assertTrue("the timeline must record the resolved vCPU count",
+                new String(java.nio.file.Files.readAllBytes(timelineFile),
+                        StandardCharsets.UTF_8).contains("\"resolvedVcpuCount\":2"));
 
         // Launching Debian with FAST_UP_ARM64 on an unpersisted/un-stored launcher fails closed
         // with DistroNotCreatableException without falling back to FULL_SMP_ARM64.

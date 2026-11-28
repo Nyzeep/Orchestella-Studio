@@ -240,6 +240,11 @@ data class WizardUiState(
             val cpuAvfNotice = avfUi.severity == AvfSeverity.Green &&
                 AvfLaunchAdmission.cpuSupport(model.hardwareConfig.cpuCores()) ==
                 AvfLaunchAdmission.CpuSupport.NEEDS_SINGLE_VCPU
+            // W02·03: software launches run the UML kernel, whose CPU ceiling is the payload
+            // profile (UP = 1, SMP = 16) below the host core count; explain the effective
+            // values in the wizard so a multi-core request on the UP profile stops being a
+            // silent observation-only number.
+            val cpuUmlNotice = cpuUmlNoticeFor(executionStrategy, model.distroId)
             return HardwareUi(
                 cpuCores = model.hardwareConfig.cpuCores(),
                 cpuMax = model.hardwareProfile.totalCores().coerceAtLeast(1),
@@ -250,6 +255,7 @@ data class WizardUiState(
                 ramEnabled = ram.enabled,
                 minimumBootRamMb = minimum,
                 cpuAvfNotice = cpuAvfNotice,
+                cpuUmlNotice = cpuUmlNotice,
                 badge = badge,
                 needsAuthEntry = avfUi.needsAuthEntry,
                 executionStrategy = executionStrategy,
@@ -613,12 +619,35 @@ data class HardwareUi(
     val minimumBootRamMb: Int?,
     /** AVF 就绪但仅支持单 vCPU 时的专用提示（守卫测试锁定的可见性）。 */
     val cpuAvfNotice: Boolean,
+    /** W02·03：软件（UML）策略下按内核档位解释有效可选 vCPU 的提示可见性。 */
+    val cpuUmlNotice: Boolean = false,
     val badge: HardwareBadge,
     /** AVF 尚未授权时的「获取授权指引」入口可见性。 */
     val needsAuthEntry: Boolean,
     /** W3-05 (R-05) 执行策略准入与能力矩阵只读投影；缺席时不在硬件步渲染。 */
     val executionStrategy: ExecutionStrategyUi? = null,
 )
+
+/**
+ * W02·03：UML vCPU 有效可选值提示的可见性判定（守卫测试锁定）。
+ * 仅当执行策略投影存在、选中软件（UML）策略、且该发行版在 UML 任一内核档位
+ * （快启 UP 或完整 SMP）可建时显示——Debian 这类 systemd 发行版只在完整档可建，
+ * 故必须按「任一档可建」判定而不是只看快启档。AVF（硬件虚拟化）走单核专用提示。
+ */
+internal fun cpuUmlNoticeFor(
+    executionStrategy: ExecutionStrategyUi?,
+    distroId: String,
+): Boolean = executionStrategy != null &&
+    executionStrategy.selectedStrategy ==
+    FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION &&
+    (UmlDistroCapabilityCatalog.evaluate(
+        distroId,
+        UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+    ).isCreatable() ||
+        UmlDistroCapabilityCatalog.evaluate(
+            distroId,
+            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        ).isCreatable())
 
 /**
  * 新建实例向导硬件步的执行策略与能力矩阵投影（W3-05 / R-05）。

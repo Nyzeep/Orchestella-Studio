@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -181,15 +182,208 @@ def _collect_window_stats(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any
     return windows
 
 
-def _extract_workload_signature(rows: list[dict[str, Any]]) -> tuple[str | None, str | None, int | None, int | None]:
-    for row in rows:
-        return (
-            row.get("distro"),
-            row.get("network_mode"),
-            row.get("ram_mb"),
-            row.get("vcpu"),
+class WorkloadMismatchError(ValueError):
+    """Raised when per-row workload signatures conflict within or across comparison sides."""
+
+    def __init__(self, detail: str, *, conflicts: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(detail)
+        self.conflicts = list(conflicts or [])
+
+
+class StrictValidationError(ValueError):
+    """Raised when a PASS sample row fails strict W02.03 field validation."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        sample_id: str | None = None,
+        field: str | None = None,
+        reason: str = "invalid_row",
+    ) -> None:
+        super().__init__(detail)
+        self.sample_id = sample_id
+        self.field = field
+        self.reason = reason
+
+
+def _is_strict_number(value: Any) -> bool:
+    """Non-bool finite int/float check used by all strict numeric rules."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+STRICT_WINDOW_FIELDS: tuple[str, ...] = tuple(field for _, field in DEBIAN_CLOCK_WINDOWS)
+
+# PASS rows in these buckets must not omit the listed clock windows entirely.
+STRICT_BUCKET_REQUIRED_WINDOWS: dict[str, tuple[str, ...]] = {
+    "first_provision": ("t0_to_shell_ready_ms", "t0_to_first_cmd_echo_ms"),
+    "cold_provisioned": ("t0_to_shell_ready_ms", "t0_to_first_cmd_echo_ms"),
+    "warm_restart": ("t0_to_shell_ready_ms",),
+    "warm_reconnect": ("t0_to_shell_ready_ms",),
+}
+
+# Bucket-required window enforcement only applies to the primary perf suites;
+# auxiliary reference suites keep type/range validation without omission checks.
+STRICT_WINDOW_ENFORCED_SUITES: frozenset[str] = frozenset({"debian_full", "alpine_paired_fast_vs_full"})
+
+# Optional W02.03 probe passthrough fields (see _build_perf_row_from_sample).
+STRICT_NEW_NUMERIC_FIELDS: tuple[str, ...] = (
+    "requested_vcpus",
+    "resolved_vcpus",
+    "guest_online_cpu_count",
+    "mem_total_mb",
+    "mem_available_mb",
+)
+STRICT_NEW_STRING_FIELDS: tuple[str, ...] = (
+    "cpu_limit_source",
+    "interception_mode",
+    "clock_source",
+    "net_state_observed",
+)
+STRICT_NEW_LIST_FIELDS: tuple[str, ...] = (
+    "guest_online_cpu_list",
+    "guest_affinity_cpu_list",
+    "cpu_possible_list",
+)
+
+
+def validate_sample_row_strict(
+    row: dict[str, Any],
+    *,
+    suite: str | None = None,
+    bucket: str | None = None,
+) -> None:
+    """Strictly validate a PASS sample row; raise StrictValidationError on any violation.
+
+    Non-PASS rows and non-sample record types are accepted untouched. Legacy rows
+    that predate the optional W02.03 probe fields remain readable (absent keys are
+    never an error; keys present with invalid payloads are rejected).
+    """
+    if row.get("record_type") not in ("perf_sample", "paired_sample"):
+        return
+    if row.get("status") != "PASS":
+        return
+    sid = str(row.get("sample_id") or "<unnamed>")
+
+    def _reject(field: str, reason: str, detail: str) -> None:
+        raise StrictValidationError(f"sample {sid}: {detail}", sample_id=sid, field=field, reason=reason)
+
+    profile = row.get("profile")
+    if not isinstance(profile, str) or not profile.strip():
+        _reject("profile", "invalid_profile", f"profile must be a non-empty string, got {profile!r}")
+
+    for fld, minimum in (("vcpu", 1), ("ram_mb", 256)):
+        val = row.get(fld)
+        if not isinstance(val, int) or isinstance(val, bool) or val < minimum:
+            _reject(fld, "invalid_workload_field", f"{fld} must be int >= {minimum}, got {val!r}")
+
+    for fld in STRICT_WINDOW_FIELDS:
+        val = row.get(fld)
+        if val is None:
+            continue
+        if not _is_strict_number(val) or val < 0:
+            _reject(fld, "invalid_window_value", f"{fld} must be null or a finite number >= 0, got {val!r}")
+
+    if bucket is not None and (suite is None or suite in STRICT_WINDOW_ENFORCED_SUITES):
+        for fld in STRICT_BUCKET_REQUIRED_WINDOWS.get(bucket, ()):
+            if row.get(fld) is None:
+                _reject(fld, "missing_required_window", f"required window {fld} missing for bucket {bucket!r}")
+
+    stop = row.get("stop_result")
+    if stop != "CONFIRMED":
+        _reject("stop_result", "stop_unconfirmed", f"stop_result must be 'CONFIRMED' on PASS rows, got {stop!r}")
+
+    for fld in ("temp_c_before", "temp_c_after"):
+        val = row.get(fld)
+        if val is None:
+            continue
+        if not _is_strict_number(val) or val < 0:
+            _reject(fld, "invalid_temperature", f"{fld} must be null or a finite number >= 0, got {val!r}")
+
+    for fld in STRICT_NEW_NUMERIC_FIELDS:
+        val = row.get(fld)
+        if fld not in row or val is None:
+            continue
+        if not _is_strict_number(val) or val < 0:
+            _reject(fld, "invalid_numeric_field", f"{fld} must be null or a finite number >= 0, got {val!r}")
+
+    for fld in STRICT_NEW_STRING_FIELDS:
+        val = row.get(fld)
+        if fld not in row or val is None:
+            continue
+        if not isinstance(val, str):
+            _reject(fld, "invalid_string_field", f"{fld} must be null or a string, got {val!r}")
+
+    for fld in STRICT_NEW_LIST_FIELDS:
+        val = row.get(fld)
+        if fld not in row or val is None:
+            continue
+        if not isinstance(val, list) or any(not isinstance(item, int) or isinstance(item, bool) for item in val):
+            _reject(fld, "invalid_list_field", f"{fld} must be null or a list of ints, got {val!r}")
+
+    # W02·03 (axis-2 G2): when the row carries measured CPU evidence, it must agree with
+    # the requested value; any divergence makes the comparison invalid instead of letting
+    # a mis-pinned launch (e.g. an SMP guest that brought up every host CPU) pass as the
+    # declared workload. Absent fields stay readable for legacy rows.
+    vcpu = row.get("vcpu")
+    resolved = row.get("resolved_vcpus")
+    if resolved is not None and resolved != vcpu:
+        _reject(
+            "resolved_vcpus",
+            "measured_cpu_mismatch",
+            f"resolved_vcpus {resolved!r} does not match the requested vcpu {vcpu!r}",
         )
-    return (None, None, None, None)
+    online = row.get("guest_online_cpu_count")
+    if online is not None and online != vcpu:
+        _reject(
+            "guest_online_cpu_count",
+            "measured_cpu_mismatch",
+            f"guest_online_cpu_count {online!r} does not match the requested vcpu {vcpu!r}",
+        )
+
+
+WORKLOAD_SIGNATURE_FIELDS: tuple[str, ...] = ("distro", "distro_version", "network_mode", "ram_mb", "vcpu")
+
+
+def _extract_workload_signature(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Collect the per-row workload signature over ALL rows; require one unique value set.
+
+    Returns ``None`` for an empty row list. ``None`` and missing signature fields are
+    treated as the same "undeclared" value and surfaced via ``undeclared_fields`` so
+    undeclared-vs-undeclared equivalence never passes silently without a trace.
+    """
+    by_sig: dict[tuple[Any, ...], list[str]] = {}
+    for idx, row in enumerate(rows):
+        sig = tuple(row.get(f) for f in WORKLOAD_SIGNATURE_FIELDS)
+        sid = str(row.get("sample_id") or f"_row_{idx}")
+        by_sig.setdefault(sig, []).append(sid)
+    if not by_sig:
+        return None
+    if len(by_sig) > 1:
+        ordered = sorted(by_sig.items(), key=lambda kv: kv[1][0])
+        conflicts = [
+            {"sample_ids": sids, **dict(zip(WORKLOAD_SIGNATURE_FIELDS, sig))}
+            for sig, sids in ordered
+        ]
+        detail = "; ".join(
+            f"sample {sids[0]} has " + ", ".join(f"{f}={v!r}" for f, v in zip(WORKLOAD_SIGNATURE_FIELDS, sig))
+            for sig, sids in ordered
+        )
+        raise WorkloadMismatchError(
+            f"Workload signature differs across rows ({len(by_sig)} distinct sets): {detail}",
+            conflicts=conflicts,
+        )
+    sig = next(iter(by_sig))
+    return {
+        "values": sig,
+        "undeclared_fields": [f for f, v in zip(WORKLOAD_SIGNATURE_FIELDS, sig) if v is None],
+    }
+
+
+def _format_workload_signature(sig: dict[str, Any] | None) -> str:
+    if sig is None:
+        return "<no-rows>"
+    return "{" + ", ".join(f"{f}={v!r}" for f, v in zip(WORKLOAD_SIGNATURE_FIELDS, sig["values"])) + "}"
 
 
 def compute_equivalent_comparison(
@@ -197,42 +391,132 @@ def compute_equivalent_comparison(
     baseline_rows: list[dict[str, Any]],
     candidate_rows: list[dict[str, Any]],
     metric_key: str = "t0_to_shell_ready_ms",
+    suite: str | None = None,
+    bucket: str | None = None,
 ) -> dict[str, Any]:
+    # Strict per-row validation first (A): any invalid PASS row refuses the comparison.
+    for row in baseline_rows:
+        if row.get("status") == "PASS":
+            validate_sample_row_strict(row, suite=suite, bucket=bucket)
+    for row in candidate_rows:
+        if row.get("status") == "PASS":
+            validate_sample_row_strict(row, suite=suite, bucket=bucket)
+    # profile is the declared variable under test: it must be consistent within each
+    # side, but may differ across sides.
+    for label, rows in (("baseline", baseline_rows), ("candidate", candidate_rows)):
+        profiles = {row.get("profile") for row in rows if row.get("status") == "PASS"}
+        if len(profiles) > 1:
+            ref_profile = min(str(p) for p in profiles)
+            offender = next(
+                str(row.get("sample_id") or "<unnamed>")
+                for row in rows
+                if row.get("status") == "PASS" and str(row.get("profile")) != ref_profile
+            )
+            raise StrictValidationError(
+                f"{label} comparison side mixes profiles {sorted(str(p) for p in profiles)} (e.g. sample {offender})",
+                sample_id=offender,
+                field="profile",
+                reason="profile_mismatch",
+            )
     base_sig = _extract_workload_signature(baseline_rows)
     cand_sig = _extract_workload_signature(candidate_rows)
-    if base_sig != cand_sig:
-        raise ValueError(
-            f"Non-equivalent workload comparison refused: baseline={base_sig} vs candidate={cand_sig}"
+    if base_sig is None or cand_sig is None or base_sig["values"] != cand_sig["values"]:
+        raise WorkloadMismatchError(
+            f"Non-equivalent workload comparison refused: baseline={_format_workload_signature(base_sig)} "
+            f"vs candidate={_format_workload_signature(cand_sig)}"
         )
-    base_vals = [
-        r[metric_key]
-        for r in baseline_rows
-        if r.get("status") == "PASS"
-        and isinstance(r.get(metric_key), (int, float))
-        and not isinstance(r.get(metric_key), bool)
-    ]
-    cand_vals = [
-        r[metric_key]
-        for r in candidate_rows
-        if r.get("status") == "PASS"
-        and isinstance(r.get(metric_key), (int, float))
-        and not isinstance(r.get(metric_key), bool)
-    ]
+    base_vals: list[int | float] = []
+    for row in baseline_rows:
+        if row.get("status") != "PASS":
+            continue
+        val = row.get(metric_key)
+        if not _is_strict_number(val) or val < 0:
+            raise StrictValidationError(
+                f"sample {row.get('sample_id')}: metric {metric_key} must be a finite number >= 0, got {val!r}",
+                sample_id=str(row.get("sample_id") or "<unnamed>"),
+                field=metric_key,
+                reason="invalid_metric_value",
+            )
+        base_vals.append(val)
+    cand_vals: list[int | float] = []
+    for row in candidate_rows:
+        if row.get("status") != "PASS":
+            continue
+        val = row.get(metric_key)
+        if not _is_strict_number(val) or val < 0:
+            raise StrictValidationError(
+                f"sample {row.get('sample_id')}: metric {metric_key} must be a finite number >= 0, got {val!r}",
+                sample_id=str(row.get("sample_id") or "<unnamed>"),
+                field=metric_key,
+                reason="invalid_metric_value",
+            )
+        cand_vals.append(val)
+    if not base_vals or not cand_vals:
+        raise StrictValidationError(
+            f"P95 unavailable for metric {metric_key}: baseline_samples={len(base_vals)} "
+            f"candidate_samples={len(cand_vals)}; refusing silent null",
+            field=metric_key,
+            reason="missing_p95_window",
+        )
     base_p95 = nearest_rank_percentile(base_vals, 0.95)
     cand_p95 = nearest_rank_percentile(cand_vals, 0.95)
     speedup = compute_p95_speedup_ratio(cand_p95, base_p95)
     return {
         "equivalent_workload": True,
         "signature": {
-            "distro": base_sig[0],
-            "network_mode": base_sig[1],
-            "ram_mb": base_sig[2],
-            "vcpu": base_sig[3],
+            **dict(zip(WORKLOAD_SIGNATURE_FIELDS, base_sig["values"])),
+            "undeclared_fields": base_sig["undeclared_fields"],
         },
         "baseline_p95_ms": base_p95,
         "candidate_p95_ms": cand_p95,
         "p95_speedup_ratio": round(speedup, 8) if speedup is not None else None,
     }
+
+
+def _extract_retry_records(
+    records: list[dict[str, Any]],
+    *,
+    record_types: tuple[str, ...],
+    suite: str,
+    bucket: str,
+    host_page_size: int | None,
+) -> list[dict[str, Any]]:
+    """Extract FAIL/TIMEOUT attempts plus supersession links from the validated ledger.
+
+    Mirrors the per-key history rows that ``validate_and_select_ledger`` groups into
+    ``history_by_key`` (same row objects, same ledger order), keyed by ledger row
+    index so the supersession chain is exact.
+    """
+    superseded_by: dict[int, str] = {}
+    for idx, row in enumerate(records):
+        sup_idx = row.get("supersedes_row_index")
+        if isinstance(sup_idx, int) and not isinstance(sup_idx, bool) and 0 <= sup_idx < idx:
+            superseded_by[sup_idx] = str(row.get("attempt_key") or row.get("run_id") or "")
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(records):
+        if row.get("record_type") not in record_types:
+            continue
+        if row.get("suite") != suite or row.get("bucket") != bucket:
+            continue
+        st = row.get("status")
+        if st not in ("FAIL", "TIMEOUT"):
+            continue
+        if host_page_size is not None and row.get("host_page_size") != host_page_size:
+            continue
+        out.append(
+            {
+                "sample_id": row.get("sample_id"),
+                "attempt_key": row.get("attempt_key"),
+                "attempt_index": row.get("attempt_index"),
+                "run_id": row.get("run_id"),
+                "status": st,
+                "failure_reason": sanitize_text(row.get("failure_reason") or row.get("error"), max_len=160),
+                "supersedes_run_id": row.get("supersedes_run_id"),
+                "supersedes_row_index": row.get("supersedes_row_index"),
+                "superseded_by": superseded_by.get(idx),
+            }
+        )
+    return out
 
 
 def compute_debian_bucket_stats(
@@ -242,8 +526,14 @@ def compute_debian_bucket_stats(
     host_page_size: int | None = None,
     suite: str = "debian_full",
     require_provenance: bool = False,
+    expected_provenance_digest: str | None = None,
+    expected_iterations: int | None = None,
 ) -> dict[str, Any]:
-    selection = prov.validate_and_select_ledger(records, require_provenance=require_provenance)
+    selection = prov.validate_and_select_ledger(
+        records,
+        require_provenance=require_provenance,
+        expected_provenance_digest=expected_provenance_digest,
+    )
     scoped = [
         r
         for r in records
@@ -282,14 +572,52 @@ def compute_debian_bucket_stats(
             reason = sanitize_text(row.get("failure_reason") or row.get("error") or "fail", max_len=120) or "fail"
             failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
 
-    valid_rows = [
-        row
-        for skey, row in selection["passed_by_key"].items()
-        if skey[0] == "perf_sample"
-        and skey[1] == suite
-        and skey[2] == bucket
-        and (host_page_size is None or row.get("host_page_size") == host_page_size)
-    ]
+    valid_rows: list[dict[str, Any]] = []
+    invalid_rows: list[dict[str, Any]] = []
+    profile_ref: str | None = None
+    for skey, row in selection["passed_by_key"].items():
+        if skey[0] != "perf_sample" or skey[1] != suite or skey[2] != bucket:
+            continue
+        if host_page_size is not None and row.get("host_page_size") != host_page_size:
+            continue
+        try:
+            validate_sample_row_strict(row, suite=suite, bucket=bucket)
+        except StrictValidationError as exc:
+            invalid_rows.append(
+                {
+                    "sample_id": row.get("sample_id"),
+                    "reason": exc.reason,
+                    "field": exc.field,
+                    "detail": str(exc),
+                }
+            )
+            continue
+        prof = row.get("profile")
+        if profile_ref is None:
+            profile_ref = prof
+        elif prof != profile_ref:
+            invalid_rows.append(
+                {
+                    "sample_id": row.get("sample_id"),
+                    "reason": "profile_mismatch",
+                    "field": "profile",
+                    "detail": f"profile {prof!r} differs from bucket reference {profile_ref!r}",
+                }
+            )
+            continue
+        valid_rows.append(row)
+
+    valid_iterations = {r.get("iteration") for r in valid_rows if isinstance(r.get("iteration"), int)}
+    observed_iterations = {r.get("iteration") for r in scoped if isinstance(r.get("iteration"), int)}
+    expected_count = expected_iterations if expected_iterations is not None else max(observed_iterations, default=0)
+    missing_sample_ids = [i for i in range(1, max(expected_count, 0) + 1) if i not in valid_iterations]
+    retry_records = _extract_retry_records(
+        records,
+        record_types=("perf_sample",),
+        suite=suite,
+        bucket=bucket,
+        host_page_size=host_page_size,
+    )
     total_attempts = pass_count + fail_count + timeout_count
     failure_rate = ((fail_count + timeout_count) / total_attempts) if total_attempts > 0 else 0.0
 
@@ -313,6 +641,9 @@ def compute_debian_bucket_stats(
             "min_c": min(temps) if temps else None,
             "max_c": max(temps) if temps else None,
         },
+        "invalid_rows": invalid_rows,
+        "missing_sample_ids": missing_sample_ids,
+        "retry_records": retry_records,
     }
 
 
@@ -322,8 +653,14 @@ def compute_paired_variant_stats(
     *,
     host_page_size: int | None = None,
     require_provenance: bool = False,
+    expected_provenance_digest: str | None = None,
+    expected_pairs: int | None = None,
 ) -> dict[str, Any]:
-    selection = prov.validate_and_select_ledger(records, require_provenance=require_provenance)
+    selection = prov.validate_and_select_ledger(
+        records,
+        require_provenance=require_provenance,
+        expected_provenance_digest=expected_provenance_digest,
+    )
     scoped = [
         r
         for r in records
@@ -362,19 +699,143 @@ def compute_paired_variant_stats(
             reason = sanitize_text(row.get("failure_reason") or row.get("error") or "fail", max_len=120) or "fail"
             reasons_by_variant[var][reason] = reasons_by_variant[var].get(reason, 0) + 1
 
+    invalid_rows: list[dict[str, Any]] = []
+    duplicate_acc: dict[tuple[str, int], list[str]] = {}
+    poisoned_slots: set[tuple[str, int]] = set()
+    profile_refs: dict[str, str | None] = {"fast": None, "full": None}
     for skey, row in selection["passed_by_key"].items():
         if (
-            skey[0] == "paired_sample"
-            and skey[1] == "alpine_paired_fast_vs_full"
-            and skey[2] == bucket
-            and (host_page_size is None or row.get("host_page_size") == host_page_size)
+            skey[0] != "paired_sample"
+            or skey[1] != "alpine_paired_fast_vs_full"
+            or skey[2] != bucket
+            or (host_page_size is not None and row.get("host_page_size") != host_page_size)
         ):
-            var = row.get("variant")
-            p_idx = row.get("pair_index")
-            if var in by_variant_pair and isinstance(p_idx, int) and p_idx >= 1:
-                by_variant_pair[var][p_idx] = row
+            continue
+        sid = row.get("sample_id")
+        var = row.get("variant")
+        p_idx = row.get("pair_index")
+        try:
+            validate_sample_row_strict(row, suite="alpine_paired_fast_vs_full", bucket=bucket)
+        except StrictValidationError as exc:
+            invalid_rows.append(
+                {
+                    "sample_id": sid,
+                    "reason": exc.reason,
+                    "field": exc.field,
+                    "detail": str(exc),
+                }
+            )
+            continue
+        if var not in by_variant_pair:
+            invalid_rows.append(
+                {
+                    "sample_id": sid,
+                    "reason": "unknown_variant",
+                    "field": "variant",
+                    "detail": f"variant {var!r} outside paired comparison set",
+                }
+            )
+            continue
+        if not isinstance(p_idx, int) or isinstance(p_idx, bool) or p_idx < 1:
+            invalid_rows.append(
+                {
+                    "sample_id": sid,
+                    "reason": "invalid_pair_index",
+                    "field": "pair_index",
+                    "detail": f"pair_index must be int >= 1, got {p_idx!r}",
+                }
+            )
+            continue
+        prof = row.get("profile")
+        if profile_refs[var] is None:
+            profile_refs[var] = prof
+        elif prof != profile_refs[var]:
+            invalid_rows.append(
+                {
+                    "sample_id": sid,
+                    "reason": "profile_mismatch",
+                    "field": "profile",
+                    "detail": f"profile {prof!r} differs from variant {var!r} reference {profile_refs[var]!r}",
+                }
+            )
+            continue
+        slot_key = (var, p_idx)
+        if slot_key in poisoned_slots:
+            duplicate_acc[slot_key].append(str(sid))
+            invalid_rows.append(
+                {
+                    "sample_id": sid,
+                    "reason": "duplicate_pair_key",
+                    "field": "pair_index",
+                    "detail": f"duplicate PASS row for (variant={var!r}, pair_index={p_idx}); excluded, not overwritten",
+                }
+            )
+            continue
+        if p_idx in by_variant_pair[var]:
+            poisoned_slots.add(slot_key)
+            duplicate_acc[slot_key] = [str(by_variant_pair[var][p_idx].get("sample_id")), str(sid)]
+            dup_detail = f"duplicate PASS rows for (variant={var!r}, pair_index={p_idx}); all excluded from pairing"
+            invalid_rows.append(
+                {
+                    "sample_id": by_variant_pair[var][p_idx].get("sample_id"),
+                    "reason": "duplicate_pair_key",
+                    "field": "pair_index",
+                    "detail": dup_detail,
+                }
+            )
+            invalid_rows.append(
+                {
+                    "sample_id": sid,
+                    "reason": "duplicate_pair_key",
+                    "field": "pair_index",
+                    "detail": dup_detail,
+                }
+            )
+            del by_variant_pair[var][p_idx]
+            continue
+        by_variant_pair[var][p_idx] = row
 
-    common_pairs = sorted(set(by_variant_pair["fast"]) & set(by_variant_pair["full"]))
+    fast_pair_set = set(by_variant_pair["fast"])
+    full_pair_set = set(by_variant_pair["full"])
+    common_pairs = sorted(fast_pair_set & full_pair_set)
+    common_pair_set = set(common_pairs)
+    gap_pairs = sorted((fast_pair_set | full_pair_set) - common_pair_set)
+    pair_gaps = [
+        {
+            "pair_index": p,
+            "missing_variants": [v for v in ("fast", "full") if p not in by_variant_pair[v]],
+        }
+        for p in gap_pairs
+    ]
+    observed_pairs = {
+        r.get("pair_index")
+        for r in scoped
+        if isinstance(r.get("pair_index"), int)
+        and not isinstance(r.get("pair_index"), bool)
+        and r.get("pair_index") >= 1
+    }
+    expected_count = (
+        expected_pairs
+        if expected_pairs is not None
+        else max(observed_pairs | set(gap_pairs), default=0)
+    )
+    missing_sample_ids = [p for p in range(1, max(expected_count, 0) + 1) if p not in common_pair_set]
+    duplicate_pair_keys = [
+        {
+            "variant": var,
+            "pair_index": p_idx,
+            "sample_ids": sids,
+            "detail": f"duplicate PASS rows for (variant={var!r}, pair_index={p_idx}); all excluded from pairing",
+        }
+        for (var, p_idx), sids in sorted(duplicate_acc.items())
+    ]
+    retry_records = _extract_retry_records(
+        records,
+        record_types=("paired_sample",),
+        suite="alpine_paired_fast_vs_full",
+        bucket=bucket,
+        host_page_size=host_page_size,
+    )
     fast_rows = [by_variant_pair["fast"][p] for p in common_pairs]
     full_rows = [by_variant_pair["full"][p] for p in common_pairs]
     comparison = (
@@ -382,6 +843,8 @@ def compute_paired_variant_stats(
             baseline_rows=fast_rows,
             candidate_rows=full_rows,
             metric_key="t0_to_shell_ready_ms",
+            suite="alpine_paired_fast_vs_full",
+            bucket=bucket,
         )
         if common_pairs
         else {"equivalent_workload": True, "p95_speedup_ratio": None}
@@ -417,7 +880,29 @@ def compute_paired_variant_stats(
             "fast": _variant_payload("fast", fast_rows),
             "full": _variant_payload("full", full_rows),
         },
+        "pair_gaps": pair_gaps,
+        "duplicate_pair_keys": duplicate_pair_keys,
+        "invalid_rows": invalid_rows,
+        "missing_sample_ids": missing_sample_ids,
+        "retry_records": retry_records,
     }
+
+
+def _bucket_gap_summary(stats: dict[str, Any]) -> dict[str, Any]:
+    """Structured missing/invalid gap summary for one bucket (INCOMPLETE verdicts)."""
+    invalid = stats.get("invalid_rows") or []
+    payload: dict[str, Any] = {
+        "missing_count": len(stats.get("missing_sample_ids") or []),
+        "invalid_count": len(invalid),
+        "missing_sample_ids": list((stats.get("missing_sample_ids") or [])[:10]),
+        "invalid_sample_ids": [str(r.get("sample_id")) for r in invalid[:10]],
+        "retry_count": len(stats.get("retry_records") or []),
+    }
+    if "pair_gaps" in stats:
+        payload["pair_gap_count"] = len(stats["pair_gaps"])
+    if "duplicate_pair_keys" in stats:
+        payload["duplicate_pair_key_count"] = len(stats["duplicate_pair_keys"])
+    return payload
 
 
 def evaluate_w0105_gate(
@@ -430,8 +915,13 @@ def evaluate_w0105_gate(
     min_alpine_pairs: int = DEFAULT_ALPINE_PAIRS,
     missing_reasons_by_page_size: dict[int, str] | None = None,
     require_provenance: bool = False,
+    expected_provenance_digest: str | None = None,
 ) -> dict[str, Any]:
-    selection = prov.validate_and_select_ledger(records, require_provenance=require_provenance)
+    selection = prov.validate_and_select_ledger(
+        records,
+        require_provenance=require_provenance,
+        expected_provenance_digest=expected_provenance_digest,
+    )
     compat_set = compat_blocked_page_sizes or set()
     missing_overrides = missing_reasons_by_page_size or {}
 
@@ -564,16 +1054,45 @@ def evaluate_w0105_gate(
                 }
             )
 
+        min_fp_req = 2 if min_debian_cold_warm >= 2 else 0
+        debian_expected_iterations = {
+            "first_provision": min_fp_req,
+            "cold_provisioned": min_debian_cold_warm,
+            "warm_restart": min_debian_cold_warm,
+            "warm_reconnect": min_debian_cold_warm,
+        }
         debian_stats = {
-            b: compute_debian_bucket_stats(records, b, host_page_size=ps, suite="debian_full", require_provenance=require_provenance)
+            b: compute_debian_bucket_stats(
+                records,
+                b,
+                host_page_size=ps,
+                suite="debian_full",
+                require_provenance=require_provenance,
+                expected_provenance_digest=expected_provenance_digest,
+                expected_iterations=debian_expected_iterations[b],
+            )
             for b in DEBIAN_BUCKETS
         }
         alpine_stats = {
-            b: compute_paired_variant_stats(records, b, host_page_size=ps, require_provenance=require_provenance)
+            b: compute_paired_variant_stats(
+                records,
+                b,
+                host_page_size=ps,
+                require_provenance=require_provenance,
+                expected_provenance_digest=expected_provenance_digest,
+                expected_pairs=min_alpine_pairs,
+            )
             for b in ALPINE_PAIRED_BUCKETS
         }
         qemu_ref_stats = {
-            b: compute_debian_bucket_stats(records, b, host_page_size=ps, suite="qemu_debian_ref", require_provenance=require_provenance)
+            b: compute_debian_bucket_stats(
+                records,
+                b,
+                host_page_size=ps,
+                suite="qemu_debian_ref",
+                require_provenance=require_provenance,
+                expected_provenance_digest=expected_provenance_digest,
+            )
             for b in ("first_provision", "cold_provisioned", "warm_restart")
         }
 
@@ -600,7 +1119,9 @@ def evaluate_w0105_gate(
         ) + sum(
             alpine_stats[b]["unexplained_timeout_count"] for b in ALPINE_PAIRED_BUCKETS
         )
-        min_fp_req = 2 if min_debian_cold_warm >= 2 else 0
+        strict_invalid_total = sum(len(debian_stats[b]["invalid_rows"]) for b in DEBIAN_BUCKETS) + sum(
+            len(alpine_stats[b]["invalid_rows"]) for b in ALPINE_PAIRED_BUCKETS
+        )
         fp_ok = debian_stats["first_provision"]["valid_pass_count"] >= min_fp_req
         cold_ok = debian_stats["cold_provisioned"]["valid_pass_count"] >= min_debian_cold_warm
         warm_ok = debian_stats["warm_restart"]["valid_pass_count"] >= min_debian_cold_warm
@@ -614,13 +1135,13 @@ def evaluate_w0105_gate(
 
         if compat_blocked or func_failed or unresolved_residual_events > 0 or unexplained_timeouts > 0 or apk_failed or payload_failed:
             ps_verdict = "FAIL"
-        elif func_incomplete or not (fp_ok and cold_ok and warm_ok and rec_ok and alpine_cold_ok and alpine_warm_ok and alpine_rec_ok):
+        elif func_incomplete or strict_invalid_total > 0 or not (fp_ok and cold_ok and warm_ok and rec_ok and alpine_cold_ok and alpine_warm_ok and alpine_rec_ok):
             ps_verdict = "INCOMPLETE"
         else:
             ps_verdict = "PASS"
 
         page_verdicts[ps] = ps_verdict
-        by_page_size[str(ps)] = {
+        page_payload: dict[str, Any] = {
             "host_page_size": ps,
             "device_alias": PAGE_SIZE_ALIASES[ps],
             "verdict": ps_verdict,
@@ -633,6 +1154,12 @@ def evaluate_w0105_gate(
             "alpine_paired": alpine_stats,
             "qemu_ref": qemu_ref_stats,
         }
+        if ps_verdict == "INCOMPLETE":
+            page_payload["gaps"] = {
+                "debian_buckets": {b: _bucket_gap_summary(debian_stats[b]) for b in DEBIAN_BUCKETS},
+                "alpine_paired": {b: _bucket_gap_summary(alpine_stats[b]) for b in ALPINE_PAIRED_BUCKETS},
+            }
+        by_page_size[str(ps)] = page_payload
 
     v4 = page_verdicts[4096]
     v16 = page_verdicts[16384]
@@ -952,6 +1479,19 @@ def _build_perf_row_from_sample(
         "roundtrip_ms": sample.get("roundtrip_ms"),
         "credentials_only_reason": sample.get("credentials_only_reason"),
         "stop_result": sample.get("stop_result"),
+        # W02.03 optional probe passthrough (None when the probe/ledger path predates them).
+        "requested_vcpus": sample.get("requested_vcpus"),
+        "resolved_vcpus": sample.get("resolved_vcpus"),
+        "guest_online_cpu_count": sample.get("guest_online_cpu_count"),
+        "guest_online_cpu_list": sample.get("guest_online_cpu_list"),
+        "guest_affinity_cpu_list": sample.get("guest_affinity_cpu_list"),
+        "cpu_limit_source": sample.get("cpu_limit_source"),
+        "cpu_possible_list": sample.get("cpu_possible_list"),
+        "interception_mode": sample.get("interception_mode"),
+        "clock_source": sample.get("clock_source"),
+        "mem_total_mb": sample.get("mem_total_mb"),
+        "mem_available_mb": sample.get("mem_available_mb"),
+        "net_state_observed": sample.get("net_state_observed"),
         "residual_process_count": residual_count,
         "temp_c_before": temp_before,
         "temp_c_after": temp_after,
@@ -1110,6 +1650,20 @@ def _write_gate_summary(
     device_facts: dict[str, Any],
     require_provenance: bool = True,
 ) -> dict[str, Any]:
+    # Anchor aggregation to the candidate-manifest provenance digest for both fresh
+    # and resumed runs; a missing/unreadable manifest degrades to "missing" without
+    # crashing (the anchor then falls back to the first v2 ledger row).
+    expected_digest: str | None = None
+    manifest_anchor = "missing"
+    try:
+        manifest_obj = json.loads((evidence_dir / "candidate-manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest_obj = None
+    if isinstance(manifest_obj, dict):
+        manifest_digest = manifest_obj.get("provenance_digest")
+        if isinstance(manifest_digest, str) and manifest_digest:
+            expected_digest = manifest_digest
+            manifest_anchor = "anchored"
     summary = evaluate_w0105_gate(
         load_ledger(ledger_path),
         apk_verification=apk_verification,
@@ -1118,7 +1672,9 @@ def _write_gate_summary(
         min_debian_cold_warm=min_debian_cold_warm,
         min_alpine_pairs=min_alpine_pairs,
         require_provenance=require_provenance,
+        expected_provenance_digest=expected_digest,
     )
+    summary["manifest_anchor"] = manifest_anchor
     summary["run_id"] = run_id
     summary["mode"] = mode
     summary["device_facts"] = device_facts
@@ -1433,6 +1989,7 @@ def run_cli(
                         "device_alias": alias,
                         "host_page_size": ps,
                         "qa_package": target.app_package,
+                        "qa_purpose": target.purpose,
                         "provenance_digest": provenance_bundle["provenance_digest"],
                         "manifest_preserved": bool(session["is_resume"]),
                         "install_report": install_report,
