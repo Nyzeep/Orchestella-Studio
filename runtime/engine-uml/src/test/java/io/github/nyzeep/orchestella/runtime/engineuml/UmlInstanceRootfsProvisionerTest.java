@@ -660,6 +660,157 @@ public final class UmlInstanceRootfsProvisionerTest {
     }
 
     @Test
+    public void provisionsNativeSystemdWithFeatureBundleOrdinaryUserSudoAndSignedMirror()
+            throws Exception {
+        Path guestInit = Path.of("..", "..", "app", "src", "main", "resources", "guest_init");
+        if (!Files.isRegularFile(guestInit)) {
+            guestInit = Path.of("app", "src", "main", "resources", "guest_init");
+        }
+        GuestFeatureBundleExtractor.Bundle bundle;
+        try (InputStream in = Files.newInputStream(guestInit)) {
+            bundle = GuestFeatureBundleExtractor.extract(in);
+        }
+
+        Path workDir = tempFolder.newFolder("debian-features-user").toPath();
+        Path volumesDir = Files.createDirectories(workDir.resolve("root-volumes"));
+        Path runtimeDir = Files.createDirectories(workDir.resolve("runtime"));
+        Path targetVolume = volumesDir.resolve("deb-feat.raw");
+        Path seedTar = Files.createFile(workDir.resolve("debian-13-rootfs.tar.xz"));
+        byte[] tarBytes = "SYNTHETIC_DEBIAN_TAR_XZ_FEATURES".getBytes(StandardCharsets.UTF_8);
+        Files.write(seedTar, tarBytes);
+        String sha = sha256(tarBytes);
+
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        AtomicReference<String> provisionScript = new AtomicReference<>();
+        AtomicReference<String> provStateContent = new AtomicReference<>();
+        AtomicReference<String> readyUnitContent = new AtomicReference<>();
+        AtomicReference<String> instanceUserContent = new AtomicReference<>();
+        AtomicReference<String> bundleVersionContent = new AtomicReference<>();
+        AtomicReference<String> sourcesListContent = new AtomicReference<>();
+        AtomicBoolean profilectlStaged = new AtomicBoolean(false);
+        AtomicBoolean inputsJsonStaged = new AtomicBoolean(false);
+
+        UmlProcessFactory fakeFactory = (spec, cols, rows) -> {
+            Path stageDir = spec.ephemeralRootDir();
+            try {
+                provisionScript.set(Files.readString(stageDir.resolve("um-command.sh")));
+                Path ga = stageDir.resolve("guest-assets");
+                provStateContent.set(Files.readString(ga.resolve("var/lib/orchestella/provision/state")));
+                readyUnitContent.set(Files.readString(
+                        ga.resolve("etc/systemd/system/orchestella-systemd-ready.service")));
+                instanceUserContent.set(Files.readString(ga.resolve("etc/orchestella/instance-user")));
+                bundleVersionContent.set(Files.readString(
+                        ga.resolve("etc/orchestella/feature-bundle-version")));
+                sourcesListContent.set(Files.readString(ga.resolve("etc/apt/sources.list")));
+                profilectlStaged.set(Files.isRegularFile(ga.resolve("usr/local/lib/orchestella/profilectl")));
+                inputsJsonStaged.set(Files.isRegularFile(ga.resolve("usr/local/lib/orchestella/inputs.json")));
+                assertTrue(Files.isRegularFile(ga.resolve("etc/orchestella/.provision-chpasswd")));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+            writeValidExt4Magic(spec.ubd0Path(), 4L * 1024L * 1024L * 1024L);
+            String okLine = extractSuccessTokenFromScript(provisionScript.get());
+            return new FakeProvisionProcess(0, okLine + "\n", false, true);
+        };
+
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                fakeFactory,
+                registry,
+                debianToolchainStager(),
+                path -> 8L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        String signedMirror = "deb https://mirrors.tuna.tsinghua.edu.cn/debian/ trixie main\n";
+        UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec =
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        bundle,
+                        "orchdev",
+                        "orch-pass-1",
+                        true,
+                        "sources.list",
+                        signedMirror.getBytes(StandardCharsets.UTF_8));
+
+        UmlInstanceRootfsProvisioner.ProvisionRequest request =
+                new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-deb-feat",
+                        "gen-deb-feat",
+                        targetVolume,
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-debian",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "debian",
+                                "13",
+                                seedTar,
+                                null,
+                                null,
+                                sha,
+                                tarBytes.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null,
+                        "/system/lib/libuml_kernel_full.so",
+                        "/system/lib/libuml_stub_full.so",
+                        runtimeDir,
+                        new Object(),
+                        (id, gen) -> true,
+                        null,
+                        UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS,
+                        500L,
+                        500L,
+                        500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        guestSpec);
+
+        provisioner.provision(request);
+        assertTrue(profilectlStaged.get());
+        assertTrue(inputsJsonStaged.get());
+        assertEquals("version=2\nstatus=ready\nruntime=uml\n", provStateContent.get());
+        assertTrue(readyUnitContent.get().contains("runtime=uml"));
+        assertEquals("orchdev\n", instanceUserContent.get());
+        assertEquals("sha256=" + bundle.bundleSha256() + "\n", bundleVersionContent.get());
+        assertEquals(signedMirror, sourcesListContent.get());
+        String script = provisionScript.get();
+        assertTrue(script.contains("useradd -m -s /bin/bash 'orchdev'"));
+        assertTrue(script.contains("chpasswd"));
+        assertTrue(script.contains("99-orchestella-user"));
+        assertTrue(script.contains("NOPASSWD:ALL"));
+        assertTrue(script.contains("chmod 0700 /mnt/target/var/lib/orchestella/features"));
+        assertTrue(script.contains("chmod 0600 /mnt/target/etc/orchestella/instance-user"));
+        assertTrue(script.contains("cp /guest-assets/usr/local/lib/orchestella/profilectl"));
+        assertTrue(script.contains("cp /guest-assets/etc/apt/sources.list /mnt/target/etc/apt/sources.list"));
+    }
+
+    @Test
+    public void rejectsInsecureAptMirrorAndUnsafeUsernameBeforeTouchingDisk() {
+        byte[] trustedBypass = "deb [trusted=yes] https://example.com/debian trixie main\n"
+                .getBytes(StandardCharsets.UTF_8);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, "orchdev", null, false, "sources.list", trustedBypass));
+
+        byte[] allowInsecure = "Acquire::AllowInsecureRepositories \"true\";\n"
+                .getBytes(StandardCharsets.UTF_8);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, "orchdev", null, false, "sources.list", allowInsecure));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, "../root", null, false, null, null));
+
+        // Official signed http://deb.debian.org fallback generated by DistroMirrorProvisioner must remain valid.
+        byte[] officialFallback = "deb http://deb.debian.org/debian/ trixie main\n"
+                .getBytes(StandardCharsets.UTF_8);
+        UmlInstanceRootfsProvisioner.GuestProvisionSpec validSpec =
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, "orchdev", null, false, "sources.list", officialFallback);
+        assertTrue(validSpec.hasOrdinaryUser());
+        assertTrue(validSpec.hasMirrorConfig());
+    }
+
+    @Test
     public void rejectsUnsupportedArchiveFormatAndFastProfileDebianWithoutTouchingTarget()
             throws Exception {
         Path workDir = tempFolder.newFolder("deb-reject").toPath();

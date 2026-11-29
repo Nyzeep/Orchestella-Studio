@@ -106,6 +106,75 @@ public final class UmlInstanceRootfsProvisioner {
         }
     }
 
+    private static final Pattern SAFE_POSIX_USERNAME = Pattern.compile("^[a-z_][a-z0-9_-]{0,31}$");
+    private static final Pattern SAFE_MIRROR_FILENAME = Pattern.compile("^[A-Za-z0-9._-]+$");
+    private static final Pattern INSECURE_APT_DIRECTIVE = Pattern.compile(
+            "(?i)(\\[\\s*trusted\\s*=\\s*yes\\s*]|allow-insecure|allowinsecurerepositories|allowdowngradetoinsecurerepositories|check-valid-until\\s*=\\s*false|trusted\\s*=\\s*yes)");
+
+    /**
+     * Optional guest provisioning payload (feature bundle, ordinary user, sudo grant, mirror file)
+     * staged into native-systemd UML rootfs images (Debian now, Ubuntu in W02·05).
+     */
+    public record GuestProvisionSpec(
+            GuestFeatureBundleExtractor.Bundle featureBundle,
+            String defaultUser,
+            String guestPassword,
+            boolean hasSudo,
+            String mirrorConfigFileName,
+            byte[] mirrorConfigBytes) {
+        public GuestProvisionSpec {
+            if (defaultUser != null && defaultUser.isBlank()) {
+                defaultUser = null;
+            }
+            if (defaultUser != null && !SAFE_POSIX_USERNAME.matcher(defaultUser).matches()) {
+                throw new IllegalArgumentException("unsafe guest username: " + defaultUser);
+            }
+            if (guestPassword != null
+                    && (guestPassword.indexOf('\0') >= 0
+                            || guestPassword.indexOf('\r') >= 0
+                            || guestPassword.indexOf('\n') >= 0)) {
+                throw new IllegalArgumentException("guestPassword contains forbidden control characters");
+            }
+            if (mirrorConfigFileName != null && mirrorConfigFileName.isBlank()) {
+                mirrorConfigFileName = null;
+            }
+            if (mirrorConfigFileName != null
+                    && (!SAFE_MIRROR_FILENAME.matcher(mirrorConfigFileName).matches()
+                            || ".".equals(mirrorConfigFileName)
+                            || "..".equals(mirrorConfigFileName))) {
+                throw new IllegalArgumentException("unsafe mirrorConfigFileName: " + mirrorConfigFileName);
+            }
+            if (mirrorConfigBytes != null) {
+                if (mirrorConfigFileName == null) {
+                    throw new IllegalArgumentException("mirrorConfigFileName required when mirrorConfigBytes set");
+                }
+                mirrorConfigBytes = mirrorConfigBytes.clone();
+                for (byte b : mirrorConfigBytes) {
+                    if (b == 0) {
+                        throw new IllegalArgumentException("mirrorConfigBytes contains NUL byte");
+                    }
+                }
+                String mirrorText = new String(mirrorConfigBytes, StandardCharsets.UTF_8);
+                if (INSECURE_APT_DIRECTIVE.matcher(mirrorText).find()) {
+                    throw new IllegalArgumentException("refusing insecure APT directive in mirror config");
+                }
+            }
+        }
+
+        @Override
+        public byte[] mirrorConfigBytes() {
+            return mirrorConfigBytes == null ? null : mirrorConfigBytes.clone();
+        }
+
+        public boolean hasOrdinaryUser() {
+            return defaultUser != null && !"root".equals(defaultUser);
+        }
+
+        public boolean hasMirrorConfig() {
+            return mirrorConfigFileName != null && mirrorConfigBytes != null;
+        }
+    }
+
     public record ProvisionRequest(
             String instanceId,
             String generation,
@@ -125,7 +194,8 @@ public final class UmlInstanceRootfsProvisioner {
             long stopGraceMs,
             long forceWaitMs,
             long channelsCloseTimeoutMs,
-            UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
+            UmlDistroCapabilityCatalog.KernelProfile kernelProfile,
+            GuestProvisionSpec guestProvisionSpec) {
         public ProvisionRequest(
                 String instanceId,
                 String generation,
@@ -164,7 +234,51 @@ public final class UmlInstanceRootfsProvisioner {
                     stopGraceMs,
                     forceWaitMs,
                     channelsCloseTimeoutMs,
-                    UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+                    UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+                    null);
+        }
+
+        public ProvisionRequest(
+                String instanceId,
+                String generation,
+                Path targetRootVolume,
+                long capacityBytes,
+                String hostname,
+                SeedInput seedInput,
+                ProvisionMode mode,
+                String migrationReason,
+                String kernelPath,
+                String stubExePath,
+                Path runtimeDir,
+                Object instanceWriteLock,
+                GenerationGuard generationGuard,
+                PublishedCallback publishedCallback,
+                long guestTimeoutMs,
+                long stopGraceMs,
+                long forceWaitMs,
+                long channelsCloseTimeoutMs,
+                UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
+            this(
+                    instanceId,
+                    generation,
+                    targetRootVolume,
+                    capacityBytes,
+                    hostname,
+                    seedInput,
+                    mode,
+                    migrationReason,
+                    kernelPath,
+                    stubExePath,
+                    runtimeDir,
+                    instanceWriteLock,
+                    generationGuard,
+                    publishedCallback,
+                    guestTimeoutMs,
+                    stopGraceMs,
+                    forceWaitMs,
+                    channelsCloseTimeoutMs,
+                    kernelProfile,
+                    null);
         }
 
         public ProvisionRequest {
@@ -635,9 +749,56 @@ public final class UmlInstanceRootfsProvisioner {
                     false);
             writeUtf8(
                     systemdSystem.resolve("orchestella-systemd-ready.service"),
-                    UmlPersistentGuestScripts.debianSystemdReadyUnit(),
+                    UmlPersistentGuestScripts.nativeSystemdReadyUnit(),
                     0644,
                     false);
+            Path provisionVarDir = guestAssets.resolve("var/lib/orchestella/provision");
+            Files.createDirectories(provisionVarDir);
+            writeUtf8(
+                    provisionVarDir.resolve("state"),
+                    "version=2\nstatus=ready\nruntime=uml\n",
+                    0644,
+                    false);
+            GuestProvisionSpec guestSpec = request.guestProvisionSpec();
+            if (guestSpec != null && guestSpec.featureBundle() != null) {
+                Path featuresStageDir = guestAssets.resolve("usr/local/lib/orchestella");
+                Files.createDirectories(featuresStageDir);
+                for (GuestFeatureBundleExtractor.ExtractedFile file : guestSpec.featureBundle().files()) {
+                    writeRawBytes(
+                            featuresStageDir.resolve(file.fileName()),
+                            file.content(),
+                            file.modeOctal(),
+                            file.modeOctal() == 0755);
+                }
+                writeUtf8(
+                        etcOrch.resolve("feature-bundle-version"),
+                        "sha256=" + guestSpec.featureBundle().bundleSha256() + "\n",
+                        0644,
+                        false);
+            }
+            if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
+                writeUtf8(
+                        etcOrch.resolve("instance-user"),
+                        guestSpec.defaultUser() + "\n",
+                        0600,
+                        false);
+                if (guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty()) {
+                    writeUtf8(
+                            etcOrch.resolve(".provision-chpasswd"),
+                            guestSpec.defaultUser() + ":" + guestSpec.guestPassword() + "\n",
+                            0600,
+                            false);
+                }
+            }
+            if (guestSpec != null && guestSpec.hasMirrorConfig()) {
+                Path aptStageDir = guestAssets.resolve("etc/apt");
+                Files.createDirectories(aptStageDir);
+                writeRawBytes(
+                        aptStageDir.resolve(guestSpec.mirrorConfigFileName()),
+                        guestSpec.mirrorConfigBytes(),
+                        0644,
+                        false);
+            }
         } else {
             writeUtf8(
                     guestAssets.resolve("um-command.sh"),
@@ -679,11 +840,12 @@ public final class UmlInstanceRootfsProvisioner {
         Path seedTar = request.seedInput().verifiedTarPath().toAbsolutePath().normalize();
         String script = buildProvisionGuestScript(
                 request.instanceId(),
-                distroId,
+                runtimeProfile,
                 request.seedInput().expectedSha256().toLowerCase(Locale.ROOT),
                 volumeId,
                 seedTar.getParent(),
-                seedTar.getFileName().toString());
+                seedTar.getFileName().toString(),
+                request.guestProvisionSpec());
         writeUtf8(stageDir.resolve("um-command.sh"), script, 0755, true);
     }
 
@@ -789,16 +951,18 @@ public final class UmlInstanceRootfsProvisioner {
 
     private static String buildProvisionGuestScript(
             String instanceId,
-            String distroId,
+            UmlDistroRuntimeProfile runtimeProfile,
             String rootfsSha256,
             String volumeId,
             Path tarParentDir,
-            String tarFileName) {
-        String okLine = expectedSuccessLine(instanceId, distroId, rootfsSha256, volumeId);
+            String tarFileName,
+            GuestProvisionSpec guestSpec) {
+        String okLine = expectedSuccessLine(instanceId, runtimeProfile.distroId(), rootfsSha256, volumeId);
         String safeParent = shellQuote(tarParentDir.toAbsolutePath().toString());
         String safeSeedTar = shellQuote("/mnt/seed/" + tarFileName);
-        if ("debian".equals(distroId)) {
-            return buildDebianProvisionGuestScript(okLine, safeParent, safeSeedTar, tarFileName);
+        if (runtimeProfile.usesNativeSystemdInit()) {
+            return buildNativeSystemdProvisionGuestScript(
+                    okLine, safeParent, safeSeedTar, tarFileName, runtimeProfile, guestSpec);
         }
         return buildAlpineProvisionGuestScript(okLine, safeParent, safeSeedTar);
     }
@@ -832,94 +996,162 @@ public final class UmlInstanceRootfsProvisioner {
                 + buildProvisionFinish(okLine);
     }
 
-    private static String buildDebianProvisionGuestScript(
-            String okLine, String safeParent, String safeSeedTar, String tarFileName) {
+    private static String buildNativeSystemdProvisionGuestScript(
+            String okLine,
+            String safeParent,
+            String safeSeedTar,
+            String tarFileName,
+            UmlDistroRuntimeProfile runtimeProfile,
+            GuestProvisionSpec guestSpec) {
         String lower = tarFileName.toLowerCase(Locale.ROOT);
         String decompCmd;
         if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) {
             decompCmd = "\"$BB\" xzcat " + safeSeedTar;
         } else if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
             decompCmd = "\"$BB\" zcat " + safeSeedTar;
-        } else {
+        } else if (lower.endsWith(".tar")) {
             decompCmd = "\"$BB\" cat " + safeSeedTar;
+        } else {
+            decompCmd = switch (runtimeProfile.archiveFormat()) {
+                case TAR_XZ -> "\"$BB\" xzcat " + safeSeedTar;
+                case TAR_GZ -> "\"$BB\" zcat " + safeSeedTar;
+                case TAR -> "\"$BB\" cat " + safeSeedTar;
+            };
         }
-        return buildProvisionPreamble(safeParent, "acl,user_xattr", true)
-                + "stream_tar() {\n"
-                + "    rm -f /tmp/decomp.rc\n"
-                + "    " + decompCmd + "\n"
-                + "    printf '%s\\n' \"$?\" > /tmp/decomp.rc\n"
-                + "}\n"
-                + "check_decomp() {\n"
-                + "    decomp_rc=1\n"
-                + "    if [ -r /tmp/decomp.rc ]; then\n"
-                + "        read -r decomp_rc </tmp/decomp.rc || decomp_rc=1\n"
-                + "    fi\n"
-                + "    [ \"${decomp_rc:-1}\" -eq 0 ] || fail_prov decomp \"${decomp_rc:-1}\"\n"
-                + "}\n"
-                + "\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage1_gnutar'\n"
-                + "\"$BB\" mkdir -p /tmp/gnutar /tmp/gnutar/mnt/target\n"
-                + "stream_tar | \"$BB\" tar -xpf - -C /tmp/gnutar "
-                + "./bin ./lib ./sbin ./usr/bin/tar ./usr/lib/ld-linux-aarch64.so.1 ./usr/lib/aarch64-linux-gnu 2>/dev/null || :\n"
-                + "if [ ! -x /tmp/gnutar/usr/bin/tar ]; then\n"
-                + "    rm -rf /tmp/gnutar/*\n"
-                + "    \"$BB\" mkdir -p /tmp/gnutar/mnt/target\n"
-                + "    stream_tar | \"$BB\" tar -xpf - -C /tmp/gnutar "
-                + "bin lib sbin usr/bin/tar usr/lib/ld-linux-aarch64.so.1 usr/lib/aarch64-linux-gnu 2>/dev/null || :\n"
-                + "fi\n"
-                + "check_decomp\n"
-                + "[ -x /tmp/gnutar/usr/bin/tar ] || fail_prov gnutar_bootstrap 1\n"
-                + "\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'\n"
-                + "\"$BB\" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?\n"
-                + "stream_tar | \"$BB\" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - "
-                + "--acls --xattrs --xattrs-include='*' --keep-directory-symlink -C /mnt/target\n"
-                + "tar_rc=$?\n"
-                + "\"$BB\" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?\n"
-                + "check_decomp\n"
-                + "[ \"$tar_rc\" -eq 0 ] || fail_prov untar \"$tar_rc\"\n"
-                + "\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage2_done'\n"
-                + "\"$BB\" rm -rf /tmp/gnutar /tmp/decomp.rc\n"
-                + "\"$BB\" umount /mnt/seed || :\n"
-                + "\"$BB\" mkdir -p /mnt/target/etc/orchestella /mnt/target/usr/lib/orchestella "
-                + "/mnt/target/etc/profile.d /mnt/target/etc/systemd/system/multi-user.target.wants "
-                + "/mnt/target/etc/systemd/network /mnt/target/tmp /mnt/target/run /mnt/target/root "
-                + "/mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/dev/pts /mnt/target/sys/fs/cgroup\n"
-                + "\"$BB\" chmod 1777 /mnt/target/tmp 2>/dev/null || :\n"
-                + "\"$BB\" cp /bin/busybox /mnt/target/usr/lib/orchestella/busybox || fail_prov cp_busybox $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/busybox || fail_prov chmod_busybox $?\n"
-                + "\"$BB\" cp /opt/droidlayer/guest-agent /mnt/target/usr/bin/orchestella-guest-agent || fail_prov cp_agent $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/usr/bin/orchestella-guest-agent || fail_prov chmod_agent $?\n"
-                + "\"$BB\" cp /guest-assets/etc/orchestella/forward-connection.sh /mnt/target/etc/orchestella/forward-connection.sh || fail_prov cp_forward $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/etc/orchestella/forward-connection.sh || fail_prov chmod_forward $?\n"
-                + "\"$BB\" cp /guest-assets/etc/orchestella/login-shell.sh /mnt/target/etc/orchestella/login-shell.sh || fail_prov cp_login $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/etc/orchestella/login-shell.sh || fail_prov chmod_login $?\n"
-                + "\"$BB\" cp /guest-assets/usr/lib/orchestella/setup-creds.sh /mnt/target/usr/lib/orchestella/setup-creds.sh || fail_prov cp_creds $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/setup-creds.sh || fail_prov chmod_creds $?\n"
-                + "\"$BB\" cp /guest-assets/usr/lib/orchestella/guest-agent-launcher.sh /mnt/target/usr/lib/orchestella/guest-agent-launcher.sh || fail_prov cp_agent_launch $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/guest-agent-launcher.sh || fail_prov chmod_agent_launch $?\n"
-                + "\"$BB\" cp /guest-assets/usr/lib/orchestella/uml-network.sh /mnt/target/usr/lib/orchestella/uml-network.sh || fail_prov cp_net $?\n"
-                + "\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/uml-network.sh || fail_prov chmod_net $?\n"
-                + "\"$BB\" cp /guest-assets/etc/profile.d/20-orchestella-terminal-integration.sh /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh || fail_prov cp_prof $?\n"
-                + "\"$BB\" chmod 0644 /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh\n"
-                + "\"$BB\" cp /guest-assets/etc/systemd/network/10-orchestella-vec0.network /mnt/target/etc/systemd/network/10-orchestella-vec0.network || fail_prov cp_netd $?\n"
-                + "\"$BB\" chmod 0644 /mnt/target/etc/systemd/network/10-orchestella-vec0.network\n"
-                + "for unit in orchestella-uml-creds.service orchestella-guest-agent.service "
-                + "orchestella-uml-network.service orchestella-console.service orchestella-systemd-ready.service; do\n"
-                + "    \"$BB\" cp \"/guest-assets/etc/systemd/system/$unit\" \"/mnt/target/etc/systemd/system/$unit\" || fail_prov cp_unit $?\n"
-                + "    \"$BB\" chmod 0644 \"/mnt/target/etc/systemd/system/$unit\"\n"
-                + "    \"$BB\" ln -sf \"../$unit\" \"/mnt/target/etc/systemd/system/multi-user.target.wants/$unit\" || fail_prov link_unit $?\n"
-                + "done\n"
-                + "for masked in console-getty.service serial-getty@ttyS0.service getty@tty1.service systemd-networkd-wait-online.service; do\n"
-                + "    \"$BB\" ln -sf /dev/null \"/mnt/target/etc/systemd/system/$masked\" || :\n"
-                + "done\n"
-                + "\"$BB\" cp /guest-assets/etc/orchestella/provision-marker /mnt/target/etc/orchestella/provision-marker || fail_prov cp_marker $?\n"
-                + "\"$BB\" chmod 0644 /mnt/target/etc/orchestella/provision-marker\n"
-                + "\"$BB\" cp /guest-assets/etc/hostname /mnt/target/etc/hostname || fail_prov cp_host $?\n"
-                + "\"$BB\" chmod 0644 /mnt/target/etc/hostname\n"
-                + "[ -L /mnt/target/bin ] && [ -L /mnt/target/lib ] && [ -L /mnt/target/sbin ] || fail_prov verify_usrmerge 1\n"
-                + "[ -x /mnt/target/sbin/init ] || \"$BB\" chroot /mnt/target /usr/bin/test -x /sbin/init || fail_prov verify_init 1\n"
-                + "[ -x /mnt/target/usr/bin/orchestella-guest-agent ] || fail_prov verify_agent 1\n"
-                + "[ -x /mnt/target/usr/lib/orchestella/busybox ] || fail_prov verify_busybox 1\n"
-                + buildProvisionFinish(okLine);
+        StringBuilder sb = new StringBuilder();
+        sb.append(buildProvisionPreamble(safeParent, "acl,user_xattr", true))
+                .append("stream_tar() {\n")
+                .append("    rm -f /tmp/decomp.rc\n")
+                .append("    ").append(decompCmd).append("\n")
+                .append("    printf '%s\\n' \"$?\" > /tmp/decomp.rc\n")
+                .append("}\n")
+                .append("check_decomp() {\n")
+                .append("    decomp_rc=1\n")
+                .append("    if [ -r /tmp/decomp.rc ]; then\n")
+                .append("        read -r decomp_rc </tmp/decomp.rc || decomp_rc=1\n")
+                .append("    fi\n")
+                .append("    [ \"${decomp_rc:-1}\" -eq 0 ] || fail_prov decomp \"${decomp_rc:-1}\"\n")
+                .append("}\n")
+                .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage1_gnutar'\n")
+                .append("\"$BB\" mkdir -p /tmp/gnutar /tmp/gnutar/mnt/target\n")
+                .append("stream_tar | \"$BB\" tar -xpf - -C /tmp/gnutar ")
+                .append("./bin ./lib ./sbin ./usr/bin/tar ./usr/lib/ld-linux-aarch64.so.1 ./usr/lib/aarch64-linux-gnu 2>/dev/null || :\n")
+                .append("if [ ! -x /tmp/gnutar/usr/bin/tar ]; then\n")
+                .append("    rm -rf /tmp/gnutar/*\n")
+                .append("    \"$BB\" mkdir -p /tmp/gnutar/mnt/target\n")
+                .append("    stream_tar | \"$BB\" tar -xpf - -C /tmp/gnutar ")
+                .append("bin lib sbin usr/bin/tar usr/lib/ld-linux-aarch64.so.1 usr/lib/aarch64-linux-gnu 2>/dev/null || :\n")
+                .append("fi\n")
+                .append("check_decomp\n")
+                .append("[ -x /tmp/gnutar/usr/bin/tar ] || fail_prov gnutar_bootstrap 1\n")
+                .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'\n")
+                .append("\"$BB\" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?\n")
+                .append("stream_tar | \"$BB\" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - ")
+                .append("--acls --xattrs --xattrs-include='*' --keep-directory-symlink -C /mnt/target\n")
+                .append("tar_rc=$?\n")
+                .append("\"$BB\" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?\n")
+                .append("check_decomp\n")
+                .append("[ \"$tar_rc\" -eq 0 ] || fail_prov untar \"$tar_rc\"\n")
+                .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage2_done'\n")
+                .append("\"$BB\" rm -rf /tmp/gnutar /tmp/decomp.rc\n")
+                .append("\"$BB\" umount /mnt/seed || :\n")
+                .append("\"$BB\" mkdir -p /mnt/target/etc/orchestella /mnt/target/usr/lib/orchestella ")
+                .append("/mnt/target/usr/local/lib/orchestella /mnt/target/var/lib/orchestella/provision ")
+                .append("/mnt/target/var/lib/orchestella/features ")
+                .append("/mnt/target/etc/profile.d /mnt/target/etc/systemd/system/multi-user.target.wants ")
+                .append("/mnt/target/etc/systemd/network /mnt/target/tmp /mnt/target/run /mnt/target/root ")
+                .append("/mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/dev/pts /mnt/target/sys/fs/cgroup\n")
+                .append("\"$BB\" chmod 1777 /mnt/target/tmp 2>/dev/null || :\n")
+                .append("\"$BB\" chmod 0700 /mnt/target/var/lib/orchestella/features || fail_prov chmod_features_dir $?\n")
+                .append("\"$BB\" cp /bin/busybox /mnt/target/usr/lib/orchestella/busybox || fail_prov cp_busybox $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/busybox || fail_prov chmod_busybox $?\n")
+                .append("\"$BB\" cp /opt/droidlayer/guest-agent /mnt/target/usr/bin/orchestella-guest-agent || fail_prov cp_agent $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/usr/bin/orchestella-guest-agent || fail_prov chmod_agent $?\n")
+                .append("\"$BB\" cp /guest-assets/etc/orchestella/forward-connection.sh /mnt/target/etc/orchestella/forward-connection.sh || fail_prov cp_forward $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/etc/orchestella/forward-connection.sh || fail_prov chmod_forward $?\n")
+                .append("\"$BB\" cp /guest-assets/etc/orchestella/login-shell.sh /mnt/target/etc/orchestella/login-shell.sh || fail_prov cp_login $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/etc/orchestella/login-shell.sh || fail_prov chmod_login $?\n")
+                .append("\"$BB\" cp /guest-assets/usr/lib/orchestella/setup-creds.sh /mnt/target/usr/lib/orchestella/setup-creds.sh || fail_prov cp_creds $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/setup-creds.sh || fail_prov chmod_creds $?\n")
+                .append("\"$BB\" cp /guest-assets/usr/lib/orchestella/guest-agent-launcher.sh /mnt/target/usr/lib/orchestella/guest-agent-launcher.sh || fail_prov cp_agent_launch $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/guest-agent-launcher.sh || fail_prov chmod_agent_launch $?\n")
+                .append("\"$BB\" cp /guest-assets/usr/lib/orchestella/uml-network.sh /mnt/target/usr/lib/orchestella/uml-network.sh || fail_prov cp_net $?\n")
+                .append("\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/uml-network.sh || fail_prov chmod_net $?\n")
+                .append("\"$BB\" cp /guest-assets/etc/profile.d/20-orchestella-terminal-integration.sh /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh || fail_prov cp_prof $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh\n")
+                .append("\"$BB\" cp /guest-assets/etc/systemd/network/10-orchestella-vec0.network /mnt/target/etc/systemd/network/10-orchestella-vec0.network || fail_prov cp_netd $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/etc/systemd/network/10-orchestella-vec0.network\n")
+                .append("for unit in orchestella-uml-creds.service orchestella-guest-agent.service ")
+                .append("orchestella-uml-network.service orchestella-console.service orchestella-systemd-ready.service; do\n")
+                .append("    \"$BB\" cp \"/guest-assets/etc/systemd/system/$unit\" \"/mnt/target/etc/systemd/system/$unit\" || fail_prov cp_unit $?\n")
+                .append("    \"$BB\" chmod 0644 \"/mnt/target/etc/systemd/system/$unit\"\n")
+                .append("    \"$BB\" ln -sf \"../$unit\" \"/mnt/target/etc/systemd/system/multi-user.target.wants/$unit\" || fail_prov link_unit $?\n")
+                .append("done\n")
+                .append("for masked in console-getty.service serial-getty@ttyS0.service getty@tty1.service systemd-networkd-wait-online.service; do\n")
+                .append("    \"$BB\" ln -sf /dev/null \"/mnt/target/etc/systemd/system/$masked\" || :\n")
+                .append("done\n")
+                .append("\"$BB\" cp /guest-assets/var/lib/orchestella/provision/state /mnt/target/var/lib/orchestella/provision/state || fail_prov cp_prov_state $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/var/lib/orchestella/provision/state\n")
+                .append("\"$BB\" cp /guest-assets/etc/orchestella/provision-marker /mnt/target/etc/orchestella/provision-marker || fail_prov cp_marker $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/etc/orchestella/provision-marker\n")
+                .append("\"$BB\" cp /guest-assets/etc/hostname /mnt/target/etc/hostname || fail_prov cp_host $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/etc/hostname\n");
+
+        if (guestSpec != null && guestSpec.featureBundle() != null) {
+            for (GuestFeatureBundleExtractor.ExtractedFile file : guestSpec.featureBundle().files()) {
+                String safeName = file.fileName();
+                String modeStr = String.format(Locale.ROOT, "%04o", file.modeOctal());
+                sb.append("\"$BB\" cp /guest-assets/usr/local/lib/orchestella/").append(safeName)
+                        .append(" /mnt/target/usr/local/lib/orchestella/").append(safeName)
+                        .append(" || fail_prov cp_feature $?\n")
+                        .append("\"$BB\" chmod ").append(modeStr)
+                        .append(" /mnt/target/usr/local/lib/orchestella/").append(safeName)
+                        .append(" || fail_prov chmod_feature $?\n");
+            }
+            sb.append("\"$BB\" cp /guest-assets/etc/orchestella/feature-bundle-version /mnt/target/etc/orchestella/feature-bundle-version || fail_prov cp_bundle_ver $?\n")
+                    .append("\"$BB\" chmod 0644 /mnt/target/etc/orchestella/feature-bundle-version\n")
+                    .append("[ -x /mnt/target/usr/local/lib/orchestella/profilectl ] || fail_prov verify_profilectl 1\n")
+                    .append("[ -f /mnt/target/usr/local/lib/orchestella/inputs.json ] || fail_prov verify_inputs_json 1\n");
+        }
+        if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
+            String user = guestSpec.defaultUser();
+            String safeUser = shellQuote(user);
+            sb.append("if ! \"$BB\" chroot /mnt/target /bin/sh -c 'id -u ")
+                    .append(user).append(" >/dev/null 2>&1'; then\n")
+                    .append("    \"$BB\" chroot /mnt/target /usr/sbin/useradd -m -s /bin/bash ")
+                    .append(safeUser).append(" || fail_prov useradd $?\n")
+                    .append("fi\n");
+            if (guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty()) {
+                sb.append("\"$BB\" chroot /mnt/target /usr/sbin/chpasswd < /guest-assets/etc/orchestella/.provision-chpasswd || fail_prov chpasswd $?\n");
+            }
+            if (guestSpec.hasSudo()) {
+                sb.append("\"$BB\" mkdir -p /mnt/target/etc/sudoers.d\n")
+                        .append("\"$BB\" printf '# Orchestella owned sudo schema=1\\n%s ALL=(ALL) NOPASSWD:ALL\\n' ")
+                        .append(safeUser).append(" > /mnt/target/etc/sudoers.d/99-orchestella-user || fail_prov sudo_write $?\n")
+                        .append("\"$BB\" chmod 0440 /mnt/target/etc/sudoers.d/99-orchestella-user || fail_prov sudo_chmod $?\n")
+                        .append("if [ -x /mnt/target/usr/sbin/visudo ]; then\n")
+                        .append("    \"$BB\" chroot /mnt/target /usr/sbin/visudo -cf /etc/sudoers.d/99-orchestella-user || fail_prov visudo $?\n")
+                        .append("fi\n");
+            }
+            sb.append("\"$BB\" cp /guest-assets/etc/orchestella/instance-user /mnt/target/etc/orchestella/instance-user || fail_prov cp_inst_user $?\n")
+                    .append("\"$BB\" chmod 0600 /mnt/target/etc/orchestella/instance-user || fail_prov chmod_inst_user $?\n")
+                    .append("[ -f /mnt/target/etc/orchestella/instance-user ] && [ -d /mnt/target/home/")
+                    .append(user).append(" ] || fail_prov verify_user 1\n");
+        }
+        if (guestSpec != null && guestSpec.hasMirrorConfig()) {
+            String mirrorName = guestSpec.mirrorConfigFileName();
+            sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt\n")
+                    .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
+                    .append(" /mnt/target/etc/apt/").append(mirrorName)
+                    .append(" || fail_prov cp_mirror $?\n")
+                    .append("\"$BB\" chmod 0644 /mnt/target/etc/apt/").append(mirrorName).append("\n");
+        }
+        sb.append("[ -L /mnt/target/bin ] && [ -L /mnt/target/lib ] && [ -L /mnt/target/sbin ] || fail_prov verify_usrmerge 1\n")
+                .append("[ -x /mnt/target/sbin/init ] || \"$BB\" chroot /mnt/target /usr/bin/test -x /sbin/init || fail_prov verify_init 1\n")
+                .append("[ -x /mnt/target/usr/bin/orchestella-guest-agent ] || fail_prov verify_agent 1\n")
+                .append("[ -x /mnt/target/usr/lib/orchestella/busybox ] || fail_prov verify_busybox 1\n")
+                .append(buildProvisionFinish(okLine));
+        return sb.toString();
     }
 
     private static String buildProvisionPreamble(
@@ -1069,9 +1301,18 @@ public final class UmlInstanceRootfsProvisioner {
 
     private static void writeUtf8(Path target, String content, int mode, boolean executable)
             throws IOException {
-        Files.write(
+        writeRawBytes(
                 target,
                 content.replace("\r\n", "\n").getBytes(StandardCharsets.UTF_8),
+                mode,
+                executable);
+    }
+
+    private static void writeRawBytes(Path target, byte[] bytes, int mode, boolean executable)
+            throws IOException {
+        Files.write(
+                target,
+                bytes,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING,
                 StandardOpenOption.WRITE);

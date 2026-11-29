@@ -196,6 +196,37 @@ public final class DistroInstanceCreatorTest {
         assertEquals("DevPass2026", loaded.guestPassword());
         assertEquals("workstation", loaded.hostname());
     }
+
+    @Test
+    public void createsDebianInstanceWithPersistedFullProfileKernelId() throws Exception {
+        Path privateDirectory = temporaryFolder.newFolder("deb-kernel-profile").toPath();
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(privateDirectory.resolve("instances"));
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        DistroInstanceCreator creator = new DistroInstanceCreator(debianManifest(), controller, privateDirectory);
+
+        io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig userConfig =
+                new io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig("orchdev", "Pass1234", true, "qa-uml-debian");
+        io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.InstanceExecutionIdentity identity =
+                io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        io.github.nyzeep.orchestella.runtime.contract.StorageContract.RootVolumeFormat.RAW_SPARSE);
+
+        InstanceLifecycle.Instance created = creator.create(
+                new ByteArrayInputStream("valid-debian".getBytes(StandardCharsets.US_ASCII)),
+                12,
+                VmHardwareConfig.defaultConfig(),
+                userConfig,
+                null,
+                identity,
+                "full-smp-arm64");
+
+        InstanceLifecycle.Instance loaded = store.load(created.id());
+        assertEquals("full-smp-arm64", loaded.kernelProfile());
+        assertEquals(
+                io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                loaded.executionIdentity().strategy().strategy());
+        assertEquals("orchdev", loaded.defaultUser());
+    }
     private static DistroManifest debianManifest() {
         return new DistroManifest(
                 "debian",

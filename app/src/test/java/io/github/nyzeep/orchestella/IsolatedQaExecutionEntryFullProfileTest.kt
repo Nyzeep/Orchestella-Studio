@@ -73,7 +73,7 @@ class IsolatedQaExecutionEntryFullProfileTest {
     }
 
     @Test
-    fun ensurePersistentDebianInstanceBindsFullSmpProfileOneVcpuAndOneGibRam() {
+    fun ensurePersistentDebianInstanceBindsFullSmpProfileTwoVcpuAndOneGibRam() {
         val root = tmp.newFolder("qa-debian-instance").toPath()
         val filesDir = Files.createDirectories(root.resolve("files"))
         val store = io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.FileStore(
@@ -96,7 +96,9 @@ class IsolatedQaExecutionEntryFullProfileTest {
             instance.executionIdentity().strategy().strategy(),
         )
         assertEquals("full-smp-arm64", instance.kernelProfile())
-        assertEquals(1, instance.hardwareConfig().cpuCores())
+        // W02·03: the full-smp payload cannot boot systemd userspace with a
+        // single vCPU (ncpus=1 hangs), so the QA Debian baseline default is 2.
+        assertEquals(IsolatedQaExecutionEntry.DEFAULT_DEBIAN_CPU_CORES, instance.hardwareConfig().cpuCores())
         assertEquals(1024, instance.hardwareConfig().ramMegabytes())
         assertEquals(
             IsolatedQaExecutionEntry.DEFAULT_DEBIAN_DISK_BYTES,
@@ -208,5 +210,71 @@ class IsolatedQaExecutionEntryFullProfileTest {
         assertEquals("debian", receipt.distroId())
         assertEquals(768, observedMemMb)
         assertTrue(observedMarker.contains("kernel_profile=full-smp-arm64"))
+    }
+
+    @Test
+    fun guestComponentUpgradePreservesUserHomeAndFailsClosedOutsideQaOrOnAlpine() {
+        val root = tmp.newFolder("qa-upgrade").toPath()
+        val filesDir = Files.createDirectories(root.resolve("files"))
+        val store = io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.FileStore(
+            Files.createDirectories(filesDir.resolve("instances")),
+        )
+        val controller = io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Controller(
+            store,
+            java.time.Clock.systemUTC(),
+        )
+        val qaEntry = IsolatedQaExecutionEntry { true }
+        val nonQaEntry = IsolatedQaExecutionEntry { false }
+        val debianInstance = qaEntry.ensurePersistentDebianInstance(
+            store = store,
+            controller = controller,
+            qaRootsDir = Files.createDirectories(filesDir.resolve("qa-debian-roots")),
+        )
+        val alpineInstance = qaEntry.ensureEphemeralAlpineInstance(
+            store = store,
+            controller = controller,
+            qaRootsDir = Files.createDirectories(filesDir.resolve("qa-alpine-roots")),
+        )
+        val guestInitPath = listOf(
+            java.nio.file.Path.of("app/src/main/resources/guest_init"),
+            java.nio.file.Path.of("src/main/resources/guest_init"),
+        ).first { Files.isRegularFile(it) }
+        val bundle = io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor.extractUtf8(
+            guestInitPath.toFile().readText(),
+        )
+
+        assertThrows(IllegalStateException::class.java) {
+            nonQaEntry.buildGuestComponentUpgradePlan(debianInstance, bundle)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            qaEntry.buildGuestComponentUpgradePlan(alpineInstance, bundle)
+        }
+
+        val mountedRoot = tmp.newFolder("mounted-debian").toPath()
+        val homeFile = mountedRoot.resolve("home/orchdev/keep.txt")
+        Files.createDirectories(homeFile.parent)
+        homeFile.toFile().writeText("KEEP_HOME_PAYLOAD\n")
+        val idUser = mountedRoot.resolve("etc/orchestella/instance-user")
+        Files.createDirectories(idUser.parent)
+        idUser.toFile().writeText("orchdev\n")
+
+        val plan = qaEntry.buildGuestComponentUpgradePlan(debianInstance, bundle, includeGuestAgent = true)
+        assertTrue(plan.atomicUpgradeScript().contains("chmod 0700 \"/mnt/target/var/lib/orchestella/features\""))
+        qaEntry.applyGuestComponentUpgrade(
+            instance = debianInstance,
+            mountedRoot = mountedRoot,
+            featureBundle = bundle,
+            guestAgentBinary = "AGENT_BIN".toByteArray(),
+        )
+        assertEquals("KEEP_HOME_PAYLOAD\n", homeFile.toFile().readText())
+        assertEquals("orchdev\n", idUser.toFile().readText())
+        assertEquals(
+            "sha256=${bundle.bundleSha256()}\n",
+            mountedRoot.resolve("etc/orchestella/feature-bundle-version").toFile().readText(),
+        )
+        assertEquals(
+            "version=2\nstatus=ready\nruntime=uml\n",
+            mountedRoot.resolve("var/lib/orchestella/provision/state").toFile().readText(),
+        )
     }
 }

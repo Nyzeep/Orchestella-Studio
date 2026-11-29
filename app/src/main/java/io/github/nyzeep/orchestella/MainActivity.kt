@@ -1030,7 +1030,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshOe3Hardware() {
-        operations.execute {
+        submitOperation {
             val facts = HostUiFacts.probe(this)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1330,6 +1330,15 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== 快照与单实例展示事实 ====================
 
+    private fun submitOperation(task: () -> Unit) {
+        if (isFinishing || isDestroyed || operations.isShutdown) return
+        try {
+            operations.execute(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Activity is tearing down while an asynchronous callback arrived.
+        }
+    }
+
     /**
      * 后台取数：一次快照涵盖实例列表、主实例、SSH 规则预取、加速车道判定与
      * 硬件/存储读数。读取失败按空列表快照继续回调（页面按空态/失败文案呈现）。
@@ -1339,7 +1348,7 @@ class MainActivity : AppCompatActivity() {
         val lastActiveId = if (::settingsManager.isInitialized) settingsManager.lastActiveInstanceId else null
         val store = instanceStore
         val instancesPath = filesDir.path
-        operations.execute {
+        submitOperation {
             val instances = try {
                 store.list()
             } catch (_: IOException) {
@@ -2392,7 +2401,12 @@ class MainActivity : AppCompatActivity() {
 
     private val launchFeedback = object : InstanceLaunchCoordinator.LaunchUi {
         override fun runOnUi(update: Runnable) {
-            runOnUiThread(update)
+            if (isFinishing || isDestroyed) return
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    update.run()
+                }
+            }
         }
         // Compose 壳层没有「创建按钮组」；启动可玩性由快照数据驱动，复位为空操作。
         override fun resetCreateButtons() = Unit

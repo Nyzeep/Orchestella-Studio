@@ -3,10 +3,16 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 import signal
 import subprocess
+
+# The profile contract compares guest output byte-exactly (e.g. the docker
+# volume acceptance payload); Windows pipes would otherwise translate \n to
+# CRLF. No effect on POSIX hosts.
+sys.stdout.reconfigure(newline="\n")
 
 root = Path(sys.argv[1])
 args = sys.argv[2:]
@@ -125,6 +131,10 @@ elif command == "dpkg-query":
         sys.exit(1)
     print("install ok installed\t" + fixture["packages"][package])
 elif command == "dpkg":
+    if len(args) >= 5 and args[1] == "--compare-versions":
+        dpkg_bin = shutil.which("dpkg")
+        if dpkg_bin:
+            sys.exit(subprocess.run([dpkg_bin, *args[1:]], check=False).returncode)
     sys.exit(0)
 elif command == "useradd":
     file = path("/etc/passwd")

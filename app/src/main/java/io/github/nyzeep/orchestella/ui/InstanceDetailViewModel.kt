@@ -1,7 +1,9 @@
 package io.github.nyzeep.orchestella.ui
 
+import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceActionSafety
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
@@ -32,6 +34,8 @@ class InstanceDetailViewModel(
     val launchDiagnosticProvider: (String) -> ExecutionPolicyContract.LaunchDiagnostic? = {
         LaunchDiagnosticStore.latest(it)
     },
+    private val isolatedQaFullProfileEnabled: Boolean =
+        BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
 ) {
 
     sealed class UpdateHardwareResult {
@@ -81,6 +85,7 @@ class InstanceDetailViewModel(
         val unsupportedCapabilitiesSummary: String = "",
         val launchDiagnostic: ExecutionPolicyContract.LaunchDiagnostic? = null,
         val recoveryGuidance: String? = null,
+        val allowsFeatureControlPlaneEntry: Boolean = allowsDesktopEntry,
     )
 
     var uiState: InstanceDetailUiState? = null
@@ -248,6 +253,13 @@ class InstanceDetailViewModel(
         val unverified = ExecutionStrategyPresentation.unverifiedCapabilities(capabilityMatrix)
         val allowsDesktopEntry = liveMatrix?.supportsRfbDisplay()
             ?: ExecutionStrategyPresentation.strategySupportsGraphics(capabilityMatrix.executionStrategy())
+        val allowsFeatureControlPlaneEntry = allowsDesktopEntry ||
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                effectiveStrategy,
+                distroId,
+                instance.kernelProfile(),
+                isolatedQaFullProfileEnabled,
+            ).isNotEmpty()
         val unsupportedSummary = if (unverified.isNotEmpty() && !allowsDesktopEntry) {
             "当前策略未声明能力：${unverified.joinToString("、")}"
         } else {
@@ -303,6 +315,7 @@ class InstanceDetailViewModel(
             unsupportedCapabilitiesSummary = unsupportedSummary,
             launchDiagnostic = launchDiagnostic,
             recoveryGuidance = recoveryGuidance,
+            allowsFeatureControlPlaneEntry = allowsFeatureControlPlaneEntry,
         )
     }
 

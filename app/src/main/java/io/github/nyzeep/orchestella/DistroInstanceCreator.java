@@ -120,6 +120,17 @@ public class DistroInstanceCreator {
             io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig userConfig,
             DeviceCapabilityEvaluator.Assessment deviceFloor,
             ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity) throws IOException {
+        return create(archive, declaredSize, hardwareConfig, userConfig, deviceFloor, executionIdentity, null);
+    }
+
+    public InstanceLifecycle.Instance create(
+            InputStream archive,
+            long declaredSize,
+            VmHardwareConfig hardwareConfig,
+            io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig userConfig,
+            DeviceCapabilityEvaluator.Assessment deviceFloor,
+            ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
+            String kernelProfile) throws IOException {
         Objects.requireNonNull(archive, "archive");
         Objects.requireNonNull(hardwareConfig, "hardwareConfig");
         Objects.requireNonNull(userConfig, "userConfig");
@@ -197,7 +208,8 @@ public class DistroInstanceCreator {
                     volume,
                     hardwareConfig,
                     userConfig,
-                    resolvedIdentity);
+                    resolvedIdentity,
+                    kernelProfile);
         } catch (IOException | RuntimeException failure) {
             Files.deleteIfExists(volume);
             throw failure;

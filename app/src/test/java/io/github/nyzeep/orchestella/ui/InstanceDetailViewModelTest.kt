@@ -349,4 +349,50 @@ class InstanceDetailViewModelTest {
             LaunchDiagnosticStore.clear(instance.id())
         }
     }
+
+    @Test
+    fun umlDebianFullProfileAllowsFeatureControlPlaneOnlyInIsolatedQaWhileKeepingDesktopDisabled() {
+        val rootVol = tempDir.resolve("debian-uml-detail.raw")
+        Files.createFile(rootVol)
+        val instance = controller.create(
+            InstanceLifecycle.DistroReference("debian", "13"),
+            rootVol,
+            VmHardwareConfig.defaultConfig(),
+            InstanceUserConfig.defaultRoot(),
+            ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                StorageContract.RootVolumeFormat.RAW_SPARSE,
+            ),
+            "full-smp-arm64",
+        )
+        controller.beginProvisioning(instance.id())
+        controller.completeProvisioning(instance.id())
+        controller.start(instance.id())
+
+        val qaVm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeCapabilityMatrixProvider = { FullLinuxContract.CapabilityMatrix.userModeKernelBaseline() },
+            isolatedQaFullProfileEnabled = true,
+        )
+        val qaState = qaVm.loadInstance(instance.id())!!
+        assertFalse(qaState.canLaunchDesktop)
+        assertFalse(qaState.allowsDesktopEntry)
+        assertTrue(qaState.allowsFeatureControlPlaneEntry)
+
+        val stdVm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeCapabilityMatrixProvider = { FullLinuxContract.CapabilityMatrix.userModeKernelBaseline() },
+            isolatedQaFullProfileEnabled = false,
+        )
+        val stdState = stdVm.loadInstance(instance.id())!!
+        assertFalse(stdState.canLaunchDesktop)
+        assertFalse(stdState.allowsDesktopEntry)
+        assertFalse(stdState.allowsFeatureControlPlaneEntry)
+    }
 }

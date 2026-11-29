@@ -176,6 +176,60 @@ python -B tools/device-validation/run_w0105_full_validation.py `
   --evidence-dir "$EVIDENCE_ROOT/w01-05" --audit-only
 ```
 
+### W02·04 Real-Click Control-Plane Mode (`--mode w0204_control_plane`)
+
+Drives the production wizard and feature screens on the device with UI
+Automator taps (androidx.test.uiautomator, androidTest-only). Each of the four
+UI actions boots the wizard-created `USER_MODE_KERNEL` (`full-smp-arm64`)
+instance cleanly from `STOPPED` via the App UI (`开机`) and shuts it down
+cleanly via the App UI (`电源管理` → `正常关机 (Graceful)`) before returning,
+keeping `residual_allowance=0` throughout and persisting cross-action state
+under `files/w0204-evidence/w0204-state.properties`. The runner wakes/keeps the
+screen awake while testing, pulls `files/w0204-evidence/` into
+`device-w0204-evidence/`, and always restores original Wi-Fi and
+`stay_on_while_plugged_in` settings in `finally`.
+
+```powershell
+python -B tools/device-validation/run_w0105_full_validation.py `
+  --device-alias device-4k `
+  --qa-purpose w0204 `
+  --app-apk "$EVIDENCE_ROOT/app-debug-fullpkg.apk" `
+  --test-apk "$EVIDENCE_ROOT/app-debug-androidTest.apk" `
+  --debian-tar "$ARTIFACTS_ROOT/debian-13-rootfs.tar.xz" `
+  --fixtures-dir "$EVIDENCE_ROOT/fixtures" `
+  --evidence-dir "$EVIDENCE_ROOT/w02-04-run1" `
+  --mode w0204_control_plane
+```
+
+Action order and acceptance anchors (gate = `W0204_REQUIRED_FUNCTIONAL_CHECKS`,
+including `debian_full_chain`; no perf buckets in this mode):
+
+1. `preflight` — payload/seed/fixture preflight (`residual_allowance=0`).
+2. `w0204_wizard_create` — real-click wizard creation of a Debian 13 UML
+   full-profile instance (`USER_MODE_KERNEL`, `RAW_SPARSE`, `full-smp-arm64`,
+   `vCPU >= 2`, ordinary user `orchdev`), real UI launch, real terminal typing
+   through `ModernTerminalView`, instance detail inspection (`功能控制面`),
+   and clean UI stop.
+3. `w0204_feature_online` — UI start -> open `功能控制面` -> real-click Docker
+   Engine INSTALL + START (online apt, pinned-ARM64-digest registry pull,
+   package versions, background/foreground persistence, idempotent START,
+   STOP/START/CANCEL) -> clean UI stop.
+4. Wi-Fi **disable** (recorded in `run-actions.jsonl`) → `w0204_offline_leg` —
+   UI start -> STOP feature -> signed apt fail-closed check -> offline
+   digest container limits + named volume workload -> offline START `failed`
+   (`container-network-failed`) -> clean UI stop.
+5. Wi-Fi **enable** + connectivity wait → `w0204_recovery_cycle` — UI start ->
+   card recovery to ready -> UI stop -> W02·02 seed-cache clean -> seedless
+   UI reboot (`CredentialsOnlyOutcome.HIT`) -> second typed terminal echo,
+   Docker volume match & Android loopback HTTP 200 -> UI stop -> SAF archive
+   export/import round-trip & independent boot -> zero-state cleanup.
+6. Seed re-stage → Wi-Fi **disable** → `debian_full_chain` — offline 25-pkg
+   signed APT closure, `docker load`, TAG build/run, port forwarding → Wi-Fi
+   restore.
+
+Screenshot + JSON evidence lands under `files/w0204-evidence/` inside the QA
+package (pulled automatically to `device-w0204-evidence/` in `--evidence-dir`).
+
 ### W02·03 vCPU Calibration & Strict Aggregation Conventions
 
 - **Comparison metric**: equivalence comparisons and the formal cold/warm/reconnect percentiles are anchored on the `t0_to_shell_ready_ms` window (`compute_equivalent_comparison` default `metric_key`); every primary Debian/Alpine bucket hard-requires that window via `STRICT_BUCKET_REQUIRED_WINDOWS`, so a missing P95 fails the comparison instead of degrading to `null`.

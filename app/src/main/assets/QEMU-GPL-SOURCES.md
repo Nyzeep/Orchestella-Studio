@@ -77,7 +77,7 @@ distributed in the APK.
 ## 4. Guest assets shipped in the APK (Ticket 25 provenance)
 
 - `Image` (Linux kernel, GPL-2.0): SHA-256 `d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5`
-- `initramfs.cpio.gz`: SHA-256 `c96fe6e6d95b097b7b7509a669b8aaf19acf73de4541d4b4e069795213540361`
+- `initramfs.cpio.gz`: SHA-256 `cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974`
   (quality / Phase 5 integration, 2026-10-14). The input bundle was
   `0caf5f9a6e2334ce3608fb745b69983b2328b15fcee0b31b9a2eca5685636fba`.
   `guest-assets/scripts/repack-guest-agent.py` replaced only the unique

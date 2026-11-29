@@ -50,9 +50,12 @@ import java.util.concurrent.Executors
 class GuestFeaturesActivity : AppCompatActivity() {
 
     private val worker = Executors.newSingleThreadExecutor()
+    private val requestGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var id: String
+    private var id: String = ""
     private var token: String? = null
+    private var visibleProfiles by mutableStateOf<Map<String, String>>(emptyMap())
+    private var toolchainCommand by mutableStateOf(DEVTOOLCHAIN_COMMANDS.getValue("ubuntu"))
     private val statusMap = mutableStateMapOf<String, String>()
     private val recoveryRequiredMap = mutableStateMapOf<String, Boolean>()
     private var busy by mutableStateOf(false)
@@ -70,35 +73,10 @@ class GuestFeaturesActivity : AppCompatActivity() {
         ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
 
-        id = intent.getStringExtra("instanceId") ?: run {
+        if (!bindInstanceIntent(intent)) {
             finish()
             return
         }
-        token = intent.getStringExtra("bridgeToken")
-
-        val distro = try {
-            io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.FileStore(
-                filesDir.toPath().resolve("instances"),
-            ).load(id).distro().id()
-        } catch (_: Exception) {
-            "unknown"
-        }
-
-        val allProfiles = linkedMapOf(
-            "desktop-labwc" to "labwc 轻量 Wayland 桌面 · Debian 13",
-            "podman" to "Rootless Podman · 普通用户容器",
-            "code-server" to "code-server · 本机开发服务",
-            "docker-cli" to "Docker CLI · 仅客户端（未验证 daemon）",
-            "docker-engine" to "Docker Engine · systemd 守护进程与容器闭环",
-        )
-        val visibleProfiles = allProfiles.filterKeys { profile ->
-            if (profile in setOf("desktop-labwc", "docker-cli", "docker-engine")) distro == "debian" else distro in setOf("debian", "ubuntu")
-        }
-        visibleProfiles.keys.forEach { profile ->
-            statusMap[profile] = "尚未查询 guest 状态"
-        }
-
-        val toolchainCommand = DEVTOOLCHAIN_COMMANDS[distro] ?: DEVTOOLCHAIN_COMMANDS.getValue("ubuntu")
 
         setOe3HostContent {
             val session = ExecutionSessionRegistry.get(id)
@@ -146,24 +124,45 @@ class GuestFeaturesActivity : AppCompatActivity() {
         }
     }
 
+    private fun isHostOffline(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return false
+            val network = cm.activeNetwork ?: return true
+            val caps = cm.getNetworkCapabilities(network) ?: return true
+            !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun request(action: String, selected: String?) {
         if (busy || worker.isShutdown) return
+        val generation = requestGeneration.get()
         busy = true
         worker.execute {
             val result = mutableMapOf<String, String>()
             val recoveryUpdates = mutableMapOf<String, Boolean>()
+            val offline = isHostOffline()
             try {
                 val client = ExecutionSessionRegistry.get(id)?.bridgeClient()
                     ?: throw IllegalStateException("实例未运行，请先返回终端启动实例")
                 if (!client.isReady) throw IllegalStateException("控制连接尚未认证，请在终端等待启动完成")
                 val targets = if (selected == null) statusMap.keys.toList() else listOf(selected)
                 targets.forEach { profile ->
-                    if (isDestroyed || ExecutionSessionRegistry.get(id)?.bridgeClient() !== client || !client.isReady) {
+                    if (isDestroyed ||
+                        requestGeneration.get() != generation ||
+                        ExecutionSessionRegistry.get(id)?.bridgeClient() !== client ||
+                        !client.isReady
+                    ) {
                         throw IllegalStateException("会话已变更，请返回终端重新连接")
                     }
                     val response = client.feature(action, profile)
                     if (!response.accepted()) {
-                        result[profile] = "请求未受理：${response.responseKind()}"
+                        result[profile] = GuestFeatureSessionPolicy.formatBridgeRejection(
+                            response.responseKind(),
+                            offline,
+                        )
                         recoveryUpdates[profile] = false
                     } else {
                         val state = JSONObject(response.payload() ?: "{}")
@@ -173,20 +172,69 @@ class GuestFeaturesActivity : AppCompatActivity() {
                     }
                 }
             } catch (failure: Exception) {
+                val offlineHint = if (offline && action == "INSTALL") "（宿主网络离线）" else ""
                 (if (selected == null) statusMap.keys else setOf(selected)).forEach {
-                    result[it] = failure.message ?: "连接失败"
+                    result[it] = (failure.message ?: "连接失败") + offlineHint
                     recoveryUpdates[it] = false
                 }
             }
             main.post {
-                if (!isDestroyed) {
+                if (!isDestroyed && requestGeneration.get() == generation) {
                     result.forEach { (profile, text) -> statusMap[profile] = text }
                     recoveryUpdates.forEach { (profile, needsRecovery) ->
                         recoveryRequiredMap[profile] = needsRecovery
                     }
+                    busy = false
                 }
-                busy = false
             }
+        }
+    }
+
+    private fun bindInstanceIntent(targetIntent: Intent): Boolean {
+        val nextId = targetIntent.getStringExtra("instanceId") ?: return false
+        id = nextId
+        token = targetIntent.getStringExtra("bridgeToken")
+        requestGeneration.incrementAndGet()
+        busy = false
+
+        val loadedInstance = try {
+            io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.FileStore(
+                filesDir.toPath().resolve("instances"),
+            ).load(nextId)
+        } catch (_: Exception) {
+            null
+        }
+        val distro = loadedInstance?.distro()?.id() ?: "unknown"
+        val strategy = loadedInstance?.executionIdentity()?.strategy()?.strategy()
+        val allowedProfileIds = GuestFeatureSessionPolicy.supportedProfilesFor(
+            strategy = strategy,
+            distroId = distro,
+            kernelProfile = loadedInstance?.kernelProfile(),
+            isolatedQaFullProfileEnabled = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
+        ).toSet()
+
+        val filtered = ALL_PROFILES.filterKeys { profile -> profile in allowedProfileIds }
+        visibleProfiles = filtered
+        toolchainCommand = DEVTOOLCHAIN_COMMANDS[distro] ?: DEVTOOLCHAIN_COMMANDS.getValue("ubuntu")
+        statusMap.clear()
+        recoveryRequiredMap.clear()
+        filtered.keys.forEach { profile ->
+            statusMap[profile] = "尚未查询 guest 状态"
+            recoveryRequiredMap[profile] = false
+        }
+        return true
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!bindInstanceIntent(intent)) {
+            finish()
+            return
+        }
+        if (active) {
+            main.removeCallbacks(refresh)
+            main.post(refresh)
         }
     }
 
@@ -197,20 +245,31 @@ class GuestFeaturesActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        requestGeneration.incrementAndGet()
         active = false
+        busy = false
         main.removeCallbacks(refresh)
         super.onPause()
     }
 
     override fun onDestroy() {
+        requestGeneration.incrementAndGet()
         active = false
+        busy = false
         main.removeCallbacksAndMessages(null)
-        worker.shutdown()
+        worker.shutdownNow()
         super.onDestroy()
     }
 
     companion object {
         private const val POLL_INTERVAL_MS = 2500L
+        private val ALL_PROFILES = linkedMapOf(
+            "desktop-labwc" to "labwc 轻量 Wayland 桌面 · Debian 13",
+            "podman" to "Rootless Podman · 普通用户容器",
+            "code-server" to "code-server · 本机开发服务",
+            "docker-cli" to "Docker CLI · 仅客户端（未验证 daemon）",
+            "docker-engine" to "Docker Engine · systemd 守护进程与容器闭环",
+        )
         private val DEVTOOLCHAIN_COMMANDS = mapOf(
             "ubuntu" to "apt-get update && apt-get install -y --no-install-recommends build-essential python3 python3-venv vim",
             "debian" to "apt-get update && apt-get install -y --no-install-recommends build-essential python3 python3-venv vim",
@@ -240,7 +299,7 @@ internal object GuestFeaturesRecoveryPolicy {
     fun installButtonLabel(needsRecovery: Boolean): String =
         if (needsRecovery) "清理并重试安装" else "安装/重试"
 
-    fun formatStatus(state: String, phase: String, reason: String): Pair<String, Boolean> {
+    fun formatStatus(state: String, phase: String, reason: String, versionsLine: String? = null): Pair<String, Boolean> {
         val identityHint = if (reason in IDENTITY_REASONS) {
             "\n需要操作：请使用创建时配置的普通 Linux 用户。旧 root 实例可返回终端配置普通用户并显式设置身份；不会使用 root 替代或重置密码。"
         } else {
@@ -252,7 +311,10 @@ internal object GuestFeaturesRecoveryPolicy {
         } else {
             ""
         }
-        val text = "状态：$state\n阶段：$phase\n原因：$reason" + identityHint + recoveryHint
+        // W02·04: the card renders the exact guest package versions reported by the
+        // feature session (persisted by profilectl on install/start verification).
+        val versionSuffix = if (versionsLine.isNullOrBlank()) "" else "\n版本：$versionsLine"
+        val text = "状态：$state\n阶段：$phase\n原因：$reason" + versionSuffix + identityHint + recoveryHint
         return text to recovery
     }
 
@@ -260,7 +322,17 @@ internal object GuestFeaturesRecoveryPolicy {
         val state = stateJson.optString("state", "unknown")
         val phase = stateJson.optString("phase", stateJson.optString("stage", "未提供"))
         val reason = stateJson.optString("reason", "未提供")
-        return formatStatus(state, phase, reason)
+        return formatStatus(state, phase, reason, versionsLine(stateJson))
+    }
+
+    /** Deterministic "pkg version" list from the feature status payload; absent on old disks. */
+    private fun versionsLine(stateJson: JSONObject): String? {
+        val versions = stateJson.optJSONObject("versions") ?: return null
+        val rendered = versions.keys().asSequence()
+            .filter { versions.optString(it).isNotEmpty() }
+            .sorted()
+            .joinToString(" · ") { key -> "$key ${versions.optString(key)}" }
+        return rendered.ifEmpty { null }
     }
 }
 

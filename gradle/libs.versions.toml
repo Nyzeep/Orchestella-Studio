@@ -16,6 +16,9 @@ compose-bom = "2026.06.01"
 # 4.10+ (NATIVE graphics). Compose BOM 2026.06.01 pins Compose 1.11.4.
 roborazzi = "1.79.0"
 robolectric = "4.18"
+# W02·04: isolated-QA androidTest drives the production wizard/feature UI with
+# real clicks (androidTest-only; never referenced by main or release builds).
+uiautomator = "2.3.0"
 # Haze 2.1.0 is what UI3-10 asked for, but its Android artifact requires
 # Compose 1.12.1 (AGP 9.1.0+, compileSdk 37) and kotlin-stdlib 2.4.21, which
 # this AGP 8.13.2 / compileSdk 36 / Kotlin 2.2.21 build cannot consume.
@@ -48,6 +51,7 @@ roborazzi-compose = { module = "io.github.takahirom.roborazzi:roborazzi-compose"
 roborazzi-junit-rule = { module = "io.github.takahirom.roborazzi:roborazzi-junit-rule", version.ref = "roborazzi" }
 robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
+uiautomator = { module = "androidx.test.uiautomator:uiautomator", version.ref = "uiautomator" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

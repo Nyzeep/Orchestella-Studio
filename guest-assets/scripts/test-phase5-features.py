@@ -8,6 +8,7 @@ import socket
 import tarfile
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -36,7 +37,10 @@ class ProfileContracts(unittest.TestCase):
     def identity(self, username="orchestella", uid=1000, gid=1000):
         marker = self.root / "etc/orchestella/instance-user"
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(username + "\n", encoding="ascii")
+        # newline="\n" models the guest's printf-written marker byte-exactly on
+        # Windows hosts, where the default text-mode translation would inject
+        # CRLF and trip the identity regex.
+        marker.write_text(username + "\n", encoding="ascii", newline="\n")
         marker.chmod(0o600)
         home = "/home/" + username
         (self.root / "etc/passwd").write_text(
@@ -1308,6 +1312,13 @@ class ProfileContracts(unittest.TestCase):
             self.assertEqual("verified", ready[key], key)
         self.assertEqual("overlay2", ready["docker_storage"])
         self.assertEqual("v2", ready["docker_cgroup"])
+        # W02·04: the verified package versions persist and ride the status
+        # payload so the App feature card can render them.
+        versions = ready.get("versions")
+        self.assertIsInstance(versions, dict)
+        self.assertIn("docker.io", versions)
+        self.assertIn("docker-cli", versions)
+        self.assertIn("containerd", versions)
         fixture = json.loads((self.root / "fixture.json").read_text())
         self.assertEqual({}, fixture.get("docker_containers", {}))
         self.assertEqual({}, fixture.get("docker_volumes", {}))
@@ -1322,6 +1333,126 @@ class ProfileContracts(unittest.TestCase):
         stopped = self.wait("docker-engine", {"installed"})
         self.assertEqual("installed", stopped["state"])
         self.assertEqual("unverified", stopped["docker_daemon"])
+
+    def test_uml_runtime_baseline_accepts_dbus_and_guest_agent_without_ssh(self):
+        (self.root / "var/lib/orchestella/provision/state").write_text(
+            "version=2\nstatus=ready\nruntime=uml\n", encoding="utf-8", newline="\n")
+        self.fixture(services={"dbus.service": True, "orchestella-guest-agent.service": True})
+        rc, accepted = self.ctl("install", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installing", accepted["state"])
+        installed = self.wait("docker-engine", {"installed", "failed"})
+        self.assertEqual("installed", installed["state"], installed)
+
+    def test_uml_runtime_baseline_rejects_missing_guest_agent_or_failed_state(self):
+        (self.root / "var/lib/orchestella/provision/state").write_text(
+            "version=2\nstatus=ready\nruntime=uml\n", encoding="utf-8", newline="\n")
+        self.fixture(services={"dbus.service": True, "orchestella-guest-agent.service": False},
+                     base_wait_seconds=0.3)
+        self.ctl("install", "docker-engine")
+        failed = self.wait("docker-engine", {"failed"})
+        self.assertEqual("base-service-unavailable", failed["reason"])
+
+        (self.root / "var/lib/orchestella/provision/state").write_text(
+            "version=2\nstatus=failed\nruntime=uml\n", encoding="utf-8", newline="\n")
+        self.ctl("install", "docker-engine")
+        failed_base = self.wait("docker-engine", {"failed"})
+        self.assertEqual("base-provision-failed", failed_base["reason"])
+
+    def test_docker_engine_idempotent_retry_and_old_disk_version_backfill(self):
+        # Simulate an old Debian disk with pre-W02.04 installed state (no "versions" key)
+        features_dir = self.root / "var/lib/orchestella/features"
+        features_dir.mkdir(parents=True, exist_ok=True)
+        (features_dir / "docker-engine.json").write_text(json.dumps({
+            "version": 1, "profile": "docker-engine", "state": "installed",
+            "installed": True, "reason": "none", "phase": "complete",
+            "generation": "none", "units_version": 3, "user": "orchestella",
+            "input": {"keyboard": False, "unicodeText": False, "pointer": False},
+            "authenticationConfigured": False,
+        }), encoding="utf-8")
+        self.fixture(packages={
+            "docker.io": "26.1.5+dfsg1-9+deb13u1",
+            "docker-cli": "26.1.5+dfsg1-9+deb13u1",
+            "containerd": "1.7.24~ds1-6",
+            "runc": "1.1.15+ds1-2",
+            "iptables": "1.8.11-2",
+            "nftables": "1.1.3-1",
+            "ca-certificates": "20250419",
+            "python3": "3.13.3-1",
+        })
+        # Failure then recovery retry backfills versions and reaches ready
+        self.fixture(docker_network_fail=True)
+        self.ctl("start", "docker-engine")
+        failed = self.wait("docker-engine", {"failed"})
+        self.assertEqual("container-network-failed", failed["reason"])
+        self.assertIsInstance(failed.get("versions"), dict)
+        self.assertIn("docker.io", failed["versions"])
+
+        self.fixture(docker_network_fail=False)
+        self.ctl("start", "docker-engine")
+        ready = self.wait("docker-engine", {"ready", "failed"})
+        self.assertEqual("ready", ready["state"], ready)
+        self.assertIn("docker.io", ready.get("versions", {}))
+        # Idempotent start while already ready keeps the same generation
+        rc, repeated = self.ctl("start", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual(ready["generation"], repeated["generation"])
+
+    def test_bootstrap_handoff_failure_reports_failed_instead_of_stalling(self):
+        runner = FEATURES / "tests/fake-runner.py"
+        os.chmod(runner, 0o755)
+        features_dir = self.root / "var/lib/orchestella/features"
+        features_dir.mkdir(parents=True, exist_ok=True)
+        # Simulate pre-state failure during python3 -> profilectl handoff (no <profile>.json created).
+        (features_dir / "command.lock").symlink_to("missing-lock-target")
+        result = subprocess.run(
+            ["bash", str(FEATURES / "bootstrap-python.sh"),
+             "--test-root", self.root.as_posix(),
+             "--test-runner", runner.as_posix(),
+             "start", "docker-engine"],
+            capture_output=True, text=True, timeout=5,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        self.assertEqual(0, result.returncode)
+        deadline = time.monotonic() + 10
+        state = None
+        while time.monotonic() < deadline:
+            status_res = subprocess.run(
+                ["bash", str(FEATURES / "bootstrap-python.sh"),
+                 "--test-root", self.root.as_posix(),
+                 "--test-runner", runner.as_posix(),
+                 "status", "docker-engine"],
+                capture_output=True, text=True, timeout=5,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            state = json.loads(status_res.stdout)
+            if state["state"] == "failed":
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(state)
+        self.assertEqual("failed", state["state"], state)
+        self.assertEqual("profilectl-handoff-failed", state["reason"], state)
+        self.assertFalse((features_dir / "docker-engine.json").exists())
+
+    def test_docker_engine_version_pin_accepts_debian_tilde(self):
+        # Debian 13 trixie ships containerd 1.7.24~ds1-6+deb13u1; inputs.json must accept it.
+        self.fixture(package_versions={"containerd": "1.7.24~ds1-6+deb13u1"})
+        rc, _ = self.ctl("install", "docker-engine")
+        self.assertEqual(0, rc)
+        ok = self.wait("docker-engine", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", ok["state"], ok)
+        self.assertEqual("1.7.24~ds1-6+deb13u1", ok["versions"]["containerd"])
+
+    def test_docker_engine_version_pin_rejects_lower_tilde(self):
+        # Lower tilde / minor version must fail closed when real dpkg is present.
+        if not shutil.which("dpkg"):
+            self.skipTest("dpkg binary not available on host")
+        self.fixture(package_versions={"containerd": "1.7.24~ds0-1"})
+        rc, _ = self.ctl("install", "docker-engine")
+        self.assertEqual(0, rc)
+        bad = self.wait("docker-engine", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("failed", bad["state"], bad)
+        self.assertEqual("package-version-unsupported", bad["reason"])
 
 
 if __name__ == "__main__":

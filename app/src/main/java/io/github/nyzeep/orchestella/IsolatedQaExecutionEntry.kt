@@ -4,7 +4,10 @@ import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
+import io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGuestComponentUpgrader
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -462,5 +465,67 @@ class IsolatedQaExecutionEntry(
             inApkManifestDigests,
             expectedPins,
         )
+    }
+
+    /**
+     * Builds an explicit, recoverable component upgrade plan for an existing native-systemd UML
+     * instance without touching `/home` or `/etc/orchestella/instance-user` (W02·04).
+     */
+    @JvmOverloads
+    fun buildGuestComponentUpgradePlan(
+        instance: InstanceLifecycle.Instance,
+        featureBundle: GuestFeatureBundleExtractor.Bundle,
+        includeGuestAgent: Boolean = false,
+        mountRoot: String = "/mnt/target",
+    ): UmlGuestComponentUpgrader.UpgradePlan {
+        val runtimeProfile = requireNativeSystemdUmlProfile(instance)
+        return UmlGuestComponentUpgrader.buildUpgradePlan(
+            runtimeProfile,
+            featureBundle,
+            includeGuestAgent,
+            mountRoot,
+        )
+    }
+
+    /**
+     * Applies an explicit, atomic, rollback-safe component upgrade onto a mounted rootfs directory
+     * of a native-systemd UML instance while preserving ordinary-user home and identity files.
+     */
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun applyGuestComponentUpgrade(
+        instance: InstanceLifecycle.Instance,
+        mountedRoot: Path,
+        featureBundle: GuestFeatureBundleExtractor.Bundle,
+        guestAgentBinary: ByteArray? = null,
+    ) {
+        val runtimeProfile = requireNativeSystemdUmlProfile(instance)
+        UmlGuestComponentUpgrader.applyToMountedRoot(
+            mountedRoot,
+            runtimeProfile,
+            featureBundle,
+            guestAgentBinary,
+        )
+    }
+
+    private fun requireNativeSystemdUmlProfile(
+        instance: InstanceLifecycle.Instance,
+    ): UmlDistroRuntimeProfile {
+        check(isEnabled()) {
+            "Isolated QA execution entry is disabled outside QA builds (buildChannel=${BuildConfig.BUILD_CHANNEL})"
+        }
+        check(instance.executionIdentity().strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            "Guest component upgrade requires USER_MODE_KERNEL strategy, got ${instance.executionIdentity().strategy().strategy()}"
+        }
+        val kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.values().firstOrNull { candidate ->
+            io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
+                .descriptorFor(candidate)
+                .profileId() == instance.kernelProfile()
+        } ?: throw IllegalStateException("Missing kernelProfile on UML instance ${instance.id()}")
+        val runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(instance.distro().id(), kernelProfile)
+        check(runtimeProfile.usesNativeSystemdInit()) {
+            "Guest component upgrade requires native-systemd UML runtime profile, got ${instance.distro().id()}"
+        }
+        return runtimeProfile
     }
 }

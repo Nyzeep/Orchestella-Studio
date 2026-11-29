@@ -603,7 +603,8 @@ class Controller:
                 raise Failure("base-provision-failed")
             comm = self.path("/proc/1/comm")
             if values.get("version") == "2" and values.get("status") == "ready" and comm.is_file() and comm.read_text().strip() == "systemd" and not self.path("/run/orchestella-provision.lock").exists():
-                for unit in ("dbus.service", "ssh.service"):
+                required_units = ("dbus.service", "orchestella-guest-agent.service") if values.get("runtime") == "uml" else ("dbus.service", "ssh.service")
+                for unit in required_units:
                     self.run(["systemctl", "is-active", "--quiet", unit], timeout=2, reason="base-service-unavailable")
                 self.save(reason="none")
                 return
@@ -629,7 +630,9 @@ class Controller:
         if rc or audit.strip():
             self.run(["dpkg", "--configure", "--pending"], timeout=600, reason="package-recovery-failed")
         self.run(["apt-get", "--yes", "--no-install-recommends", *options, "install", *PACKAGES[self.profile]], timeout=1800, reason="package-install-failed")
-        self.installed_packages()
+        # W02·04: persist the verified package versions so the App feature card can
+        # render the exact runtime versions alongside the session state.
+        self.save(versions=self.installed_packages())
 
     def unit(self, name, content):
         path = self.path("/etc/systemd/system/" + name)
@@ -1797,7 +1800,10 @@ class Controller:
                 self.save(state="installed", installed=True, phase="complete", units_version=self.inputs()["units_version"], user=self.username, reason="none",
                           input_sha256=self.code_pin()["sha256"] if self.profile == "code-server" else "none")
             elif self.options.action == "start":
-                self.installed_packages()
+                # W02·04: re-verify and refresh the persisted package versions on
+                # every start so old disks gain version display via a recoverable
+                # guest-side (re)verification, never a forced rebuild.
+                self.save(versions=self.installed_packages())
                 self.runtime()
                 self.start_profile()
             elif self.options.action == "stop":

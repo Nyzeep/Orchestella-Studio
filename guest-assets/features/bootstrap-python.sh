@@ -115,8 +115,13 @@ while :; do
     if grep -Fqx 'version=2' "$ROOT/var/lib/orchestella/provision/state" 2>/dev/null \
         && grep -Fqx 'status=ready' "$ROOT/var/lib/orchestella/provision/state" \
         && grep -Fqx systemd "$ROOT/proc/1/comm" \
-        && [ ! -d "$ROOT/run/orchestella-provision.lock" ] \
-        && command_run systemctl is-active --quiet dbus.service ssh.service; then break; fi
+        && [ ! -d "$ROOT/run/orchestella-provision.lock" ]; then
+        if grep -Fqx 'runtime=uml' "$ROOT/var/lib/orchestella/provision/state" 2>/dev/null; then
+            if command_run systemctl is-active --quiet dbus.service orchestella-guest-agent.service; then break; fi
+        elif command_run systemctl is-active --quiet dbus.service ssh.service; then
+            break
+        fi
+    fi
     elapsed=$((elapsed + 1)); [ "$elapsed" -lt 600 ] || failure base-wait-timeout waiting-for-base
     sleep 1
 done
@@ -147,6 +152,12 @@ command -v python3 >/dev/null 2>&1 || failure python3-unavailable bootstrap
 cleanup
 trap - EXIT INT TERM HUP
 if [ -n "$ROOT" ]; then
-    exec python3 -B "$PAYLOAD/profilectl.py" --test-root "$ROOT" --test-runner "$RUNNER" install "$profile"
+    python3 -B "$PAYLOAD/profilectl.py" --test-root "$ROOT" --test-runner "$RUNNER" install "$profile" </dev/null >/dev/null 2>&1
+else
+    python3 -B "$PAYLOAD/profilectl.py" install "$profile" </dev/null >/dev/null 2>&1
 fi
-exec python3 -B "$PAYLOAD/profilectl.py" install "$profile"
+code="$?"
+if [ "$code" -ne 0 ] && [ ! -f "$DIR/$profile.json" ]; then
+    write_state failed profilectl-handoff-failed bootstrap-python
+fi
+exit "$code"

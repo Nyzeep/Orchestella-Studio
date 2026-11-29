@@ -14,6 +14,7 @@ import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.engineuml.CpioNewcToolExtractor;
+import io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlBootPlan;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlBootPlanResolver;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
@@ -579,6 +580,25 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     ? config.diskCapacityBytes()
                                     : StorageContract.DEFAULT_ROOT_VOLUME_BYTES);
                     long provisionTimeoutMs = binaries.runtimeProfile().provisionTimeoutMs();
+                    UmlInstanceRootfsProvisioner.GuestProvisionSpec guestProvisionSpec = null;
+                    if (binaries.runtimeProfile().usesNativeSystemdInit()) {
+                        GuestFeatureBundleExtractor.Bundle featureBundle;
+                        try (InputStream guestInitStream = context != null
+                                ? PackagedAssetStreams.openResource(context, "guest_init")
+                                : UmlInstanceLauncher.class.getResourceAsStream("/guest_init")) {
+                            if (guestInitStream == null) {
+                                throw new IOException("guest-init-unavailable");
+                            }
+                            featureBundle = GuestFeatureBundleExtractor.extract(guestInitStream);
+                        }
+                        guestProvisionSpec = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                featureBundle,
+                                parameters.guestUser,
+                                parameters.guestPassword,
+                                parameters.hasSudo,
+                                parameters.mirrorConfigFileName,
+                                parameters.mirrorConfigFileContent);
+                    }
                     UmlInstanceRootfsProvisioner.ProvisionRequest provRequest =
                             new UmlInstanceRootfsProvisioner.ProvisionRequest(
                                     parameters.instanceId,
@@ -614,7 +634,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     stopGraceMs,
                                     forceWaitMs,
                                     channelsCloseTimeoutMs,
-                                    kernelProfile);
+                                    kernelProfile,
+                                    guestProvisionSpec);
                     try {
                         instanceProvisioner.provisionWithHeldReservation(provRequest, reservation);
                         timeline.notePhase(
