@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.system.Os;
@@ -46,6 +47,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Clock;
@@ -105,6 +107,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
     private String stage = "init";
     private String action = "preflight";
+    /** W02·04: live evidence flushed even when the action fails mid-flight. */
+    private org.json.JSONObject w0204LiveEvidence;
     private String variant = "fast";
     private int iteration = 1;
     private int startIter = 1;
@@ -162,6 +166,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 case "alpine_paired_warm_batch" -> runAlpinePairedWarmBatch(target, result);
                 case "alpine_paired_reconnect" -> runAlpinePairedReconnect(target);
                 case "qemu_debian_ref" -> runQemuDebianRef(target, result);
+                case "w0204_wizard_create" -> runW0204WizardCreate(target, result);
+                case "w0204_feature_online" -> runW0204FeatureOnline(target, result);
+                case "w0204_offline_leg" -> runW0204OfflineLeg(target, result);
+                case "w0204_recovery_cycle" -> runW0204RecoveryCycle(target, result);
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
             result.putString("w0105_status", "PASS");
@@ -173,6 +181,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             result.putString(
                     "w0105_error",
                     sanitizeDetail(failure.getClass().getSimpleName() + ": " + failure.getMessage()));
+            w0204FlushFailureEvidence(getTargetContext(), failure);
         }
         finish(code, result);
     }
@@ -657,6 +666,1294 @@ public final class W0105FullValidationProbe extends Instrumentation {
         } finally {
             cleanupSessionSafely(session, store, controller, inst.id(), gen, target);
         }
+    }
+
+    // =====================================================================
+    // W02·04: Debian creation + Docker control plane through the real App UI.
+    // The probe drives the production wizard, instance detail and feature
+    // screens with UI Automator taps; the engineering probe entry
+    // (IsolatedQaExecutionEntry.ensurePersistentDebianInstance) stays as the
+    // diagnostic fallback path recorded in the evidence.
+    // =====================================================================
+
+    private static final String W0204_EVIDENCE_DIR = "w0204-evidence";
+    private static final String W0204_STATE_FILE = "w0204-state.properties";
+    private static final String W0204_DOCKER_CARD_TITLE = "Docker Engine · systemd 守护进程与容器闭环";
+    private static final String W0204_FEATURE_ENTRY_LABEL = "功能控制面";
+    private static final String W0204_ALPINE_DIGEST =
+            "docker.io/library/alpine@sha256:24bb3511a0db7b5114a4aee033c65a8a4148f39b7b80a398e548546db967a36f";
+    private static final String W0204_CREATE_CTA = "创建实例";
+    private static final String W0204_USERNAME = "orchdev";
+    private static final String W0204_HOSTNAME = "orchestella";
+    private static final long W0204_UI_TIMEOUT_MS = 45_000L;
+    private static final long W0204_STATUS_POLL_TIMEOUT_MS = 900_000L;
+
+    private static synchronized void w0204SaveState(Context target, String key, String value)
+            throws IOException {
+        Path evDir = w0204EvidenceDir(target);
+        Path stateFile = evDir.resolve(W0204_STATE_FILE);
+        Properties props = new Properties();
+        if (Files.isRegularFile(stateFile)) {
+            try (InputStream in = Files.newInputStream(stateFile)) {
+                props.load(in);
+            }
+        }
+        if (value == null) {
+            props.remove(key);
+        } else {
+            props.setProperty(key, value);
+        }
+        Path tmp = evDir.resolve(W0204_STATE_FILE + ".tmp");
+        try (OutputStream out = Files.newOutputStream(tmp)) {
+            props.store(out, "w0204 cross-action state");
+        }
+        Files.move(tmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private static synchronized String w0204LoadState(Context target, String key)
+            throws IOException {
+        Path stateFile = w0204EvidenceDir(target).resolve(W0204_STATE_FILE);
+        if (!Files.isRegularFile(stateFile)) {
+            return null;
+        }
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(stateFile)) {
+            props.load(in);
+        }
+        return props.getProperty(key);
+    }
+
+    private static String w0204ResolveInstanceId(Context target, Path storeDir) throws IOException {
+        String saved = w0204LoadState(target, "instance_id");
+        if (saved != null && !saved.isBlank() && Files.isRegularFile(storeDir.resolve(saved + ".properties"))) {
+            return saved.trim();
+        }
+        return w0204FindDebianOrchdevInstance(storeDir);
+    }
+
+    private static void w0204OpenDetailActivity(Context target, UiDeviceRef ui, String instanceId) {
+        W0204UiDriver.wakeAndUnlockDevice(ui.device);
+        Intent detail = new Intent(target, InstanceDetailActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(InstanceDetailActivity.EXTRA_INSTANCE_ID, instanceId);
+        target.startActivity(detail);
+        require(W0204UiDriver.awaitRes(ui.device, target.getPackageName(), "btn_detail_desktop",
+                W0204_UI_TIMEOUT_MS) != null, "instance detail did not open for " + instanceId);
+    }
+
+    private UmlInstanceLauncher.Session w0204OpenDetailAndStartUi(
+            Context target,
+            UiDeviceRef ui,
+            InstanceLifecycle.FileStore store,
+            String instanceId,
+            String stagePrefix) throws Exception {
+        InstanceLifecycle.Instance inst = store.load(instanceId);
+        require(inst.executionIdentity().strategy().strategy()
+                        == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "instance is not USER_MODE_KERNEL: " + inst.executionIdentity());
+        require("full-smp-arm64".equals(inst.kernelProfile()),
+                "instance kernelProfile is not full-smp-arm64: " + inst.kernelProfile());
+
+        ExecutionSession existing = ExecutionSessionRegistry.get(instanceId);
+        if (existing == null) {
+            if (inst.state() != InstanceLifecycle.State.STOPPED) {
+                new InstanceLifecycle.Controller(store, Clock.systemUTC())
+                        .reconcileAfterHostDeath(instanceId);
+                inst = store.load(instanceId);
+            }
+            w0204OpenDetailActivity(target, ui, instanceId);
+            androidx.test.uiautomator.UiObject2 startBtn =
+                    W0204UiDriver.awaitText(ui.device, "开机", W0204_UI_TIMEOUT_MS);
+            require(startBtn != null && startBtn.isEnabled(),
+                    "start button (开机) missing or disabled on detail screen");
+            startBtn.click();
+            reportStage(stagePrefix + "_starting");
+        }
+
+        long bootDeadline = SystemClock.elapsedRealtime() + 900_000L;
+        ExecutionSession session = null;
+        while (SystemClock.elapsedRealtime() < bootDeadline) {
+            session = ExecutionSessionRegistry.get(instanceId);
+            if (session != null) {
+                break;
+            }
+            SystemClock.sleep(500L);
+        }
+        require(session instanceof UmlInstanceLauncher.Session,
+                "expected UmlInstanceLauncher.Session, got "
+                        + (session == null ? "null" : session.getClass().getName()));
+        UmlInstanceLauncher.Session umlSession = (UmlInstanceLauncher.Session) session;
+        ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(instanceId);
+        require(live != null, "UI start missing LiveSession");
+        awaitPrompt(live, 900_000L);
+        awaitSystemdActive(live, 600_000L);
+        umlSession.markShellReady();
+        ensureBridgeReady(umlSession, inst.bridgeToken());
+        return umlSession;
+    }
+
+    private void w0204OpenFeaturesViaDetailUi(
+            Context target,
+            UiDeviceRef ui,
+            String instanceId,
+            org.json.JSONObject evidence) {
+        w0204OpenDetailActivity(target, ui, instanceId);
+        androidx.test.uiautomator.UiObject2 entryBtn = W0204UiDriver.awaitRes(
+                ui.device, target.getPackageName(), "btn_detail_desktop", W0204_UI_TIMEOUT_MS);
+        require(entryBtn != null && entryBtn.isEnabled(),
+                "feature control plane entry button disabled or missing");
+        String btnText = entryBtn.getText();
+        require(btnText != null && btnText.contains(W0204_FEATURE_ENTRY_LABEL),
+                "unexpected feature button label for UML Debian QA: " + btnText);
+        if (evidence != null) {
+            try {
+                evidence.put("feature_entry_label", btnText);
+            } catch (org.json.JSONException ignored) {
+            }
+        }
+        entryBtn.click();
+        require(W0204UiDriver.awaitTextContains(ui.device, W0204_DOCKER_CARD_TITLE, W0204_UI_TIMEOUT_MS) != null,
+                "Docker Engine feature card not rendered in GuestFeaturesActivity");
+        List<String> texts = W0204UiDriver.visibleTexts(ui.device, 80);
+        require(texts.stream().noneMatch(t -> t.contains("labwc") || t.contains("Rootless Podman")
+                        || t.contains("code-server") || t.contains("Docker CLI")),
+                "non-UML feature cards leaked into UML GuestFeaturesActivity: " + texts);
+    }
+
+    private void w0204StopViaDetailUi(
+            Context target,
+            UiDeviceRef ui,
+            InstanceLifecycle.FileStore store,
+            String instanceId,
+            String stageLabel) throws Exception {
+        ExecutionSession current = ExecutionSessionRegistry.get(instanceId);
+        if (current != null || store.load(instanceId).state() != InstanceLifecycle.State.STOPPED) {
+            w0204OpenDetailActivity(target, ui, instanceId);
+            if (W0204UiDriver.awaitText(ui.device, "电源管理", 10_000L) != null) {
+                W0204UiDriver.clickText(ui.device, "电源管理", W0204_UI_TIMEOUT_MS);
+                W0204UiDriver.clickText(ui.device, "正常关机 (Graceful)", 30_000L);
+                reportStage(stageLabel);
+            }
+        }
+        long stopDeadline = SystemClock.elapsedRealtime() + 180_000L;
+        while (SystemClock.elapsedRealtime() < stopDeadline) {
+            if (ExecutionSessionRegistry.get(instanceId) == null
+                    && store.load(instanceId).state() == InstanceLifecycle.State.STOPPED) {
+                break;
+            }
+            SystemClock.sleep(1_000L);
+        }
+        require(ExecutionSessionRegistry.get(instanceId) == null
+                        && store.load(instanceId).state() == InstanceLifecycle.State.STOPPED,
+                "UI stop did not settle to STOPPED");
+    }
+
+    /** Lists instance ids by scanning the real app instance store. */
+    private static List<String> w0204ListInstanceIds(Path storeDir) throws IOException {
+        List<String> ids = new ArrayList<>();
+        if (!Files.isDirectory(storeDir)) return ids;
+        try (var stream = Files.list(storeDir)) {
+            for (Path p : stream.collect(Collectors.toList())) {
+                String name = p.getFileName().toString();
+                if (name.endsWith(".properties")) {
+                    ids.add(name.substring(0, name.length() - ".properties".length()));
+                }
+            }
+        }
+        return ids;
+    }
+
+    private static Path w0204EvidenceDir(Context target) throws IOException {
+        return Files.createDirectories(target.getFilesDir().toPath().resolve(W0204_EVIDENCE_DIR));
+    }
+
+    private void w0204WriteEvidence(Context target, String action, org.json.JSONObject payload)
+            throws IOException {
+        Path file = w0204EvidenceDir(target).resolve(action + ".json");
+        Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Best-effort failure snapshot: UI texts + partial live evidence. Never masks the error. */
+    private void w0204FlushFailureEvidence(Context target, Throwable failure) {
+        try {
+            org.json.JSONObject payload = w0204LiveEvidence == null
+                    ? new org.json.JSONObject() : new org.json.JSONObject(w0204LiveEvidence.toString());
+            payload.put("failure", String.valueOf(failure));
+            w0204WriteEvidence(target, action + "-failure", payload);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void w0204PutShots(org.json.JSONObject payload, String key, List<Path> shots) {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        for (Path shot : shots) {
+            arr.put(shot.getFileName().toString());
+        }
+        try {
+            payload.put(key, arr);
+        } catch (org.json.JSONException ignored) {
+        }
+    }
+
+    private static org.json.JSONObject w0204UiSnapshot(UiDeviceRef ui) {
+        org.json.JSONObject snapshot = new org.json.JSONObject();
+        try {
+            org.json.JSONArray texts = new org.json.JSONArray();
+            for (String text : W0204UiDriver.visibleTexts(ui.device, 120)) {
+                texts.put(text);
+            }
+            snapshot.put("package", ui.device.getCurrentPackageName());
+            snapshot.put("visible_texts", texts);
+        } catch (Throwable ignored) {
+        }
+        return snapshot;
+    }
+
+    /** Single-slot holder so helper methods can pass the UiDevice around cleanly. */
+    private static final class UiDeviceRef {
+        final androidx.test.uiautomator.UiDevice device;
+        final Instrumentation instrumentation;
+        UiDeviceRef(Instrumentation instrumentation) {
+            this.instrumentation = instrumentation;
+            this.device = W0204UiDriver.deviceFor(instrumentation);
+        }
+    }
+
+    /**
+     * W02·04 action 1: real-click wizard creation of a Debian 13 full-profile
+     * instance, real UI launch, real terminal typing, and instance detail
+     * inspection. Leaves the session running for the feature actions.
+     */
+    private void runW0204WizardCreate(Context target, Bundle out) throws Exception {
+        reportStage("w0204_wizard_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path evDir = w0204EvidenceDir(target);
+        Path shotsDir = evDir.resolve("shots");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        w0204LiveEvidence = evidence;
+        List<Path> shots = new ArrayList<>();
+        UiDeviceRef ui = new UiDeviceRef(this);
+
+        require(Files.isRegularFile(filesDir.resolve("distro-inputs").resolve(DEBIAN_TAR)),
+                "w0204 wizard requires the staged Debian seed");
+        Path storeDir = filesDir.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        List<String> before = w0204ListInstanceIds(storeDir);
+        evidence.put("instances_before", before.size());
+
+        // Real App UI: launch the shell, walk to the 发行版 tab and open the
+        // wizard via the Debian card CTA (production entry, no test hooks).
+        // First launches surface system permission dialogs; dismiss them with
+        // user-equivalent taps before walking the shell tabs.
+        Intent main = new Intent(target, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        target.startActivity(main);
+        W0204UiDriver.dismissPermissionDialogs(ui.device, 6);
+        long tabDeadline = SystemClock.elapsedRealtime() + W0204_UI_TIMEOUT_MS;
+        while (SystemClock.elapsedRealtime() < tabDeadline) {
+            try {
+                if (ui.device.findObject(androidx.test.uiautomator.By.text("发行版")) != null) {
+                    break;
+                }
+            } catch (androidx.test.uiautomator.StaleObjectException stale) {
+                // Tree updated under us; re-query on the next poll.
+            }
+            W0204UiDriver.dismissPermissionDialogs(ui.device, 1);
+            SystemClock.sleep(500L);
+        }
+        W0204UiDriver.clickText(ui.device, "发行版", W0204_UI_TIMEOUT_MS);
+        // The distro grid is an accordion: the first real tap expands the
+        // Debian card, which composes the 创建实例 CTA inside it.
+        W0204UiDriver.clickText(ui.device, "Debian", W0204_UI_TIMEOUT_MS);
+        SystemClock.sleep(900L);
+        W0204UiDriver.clickChildByText(
+                W0204UiDriver.cardScope(ui.device, "Debian", W0204_CREATE_CTA, W0204_UI_TIMEOUT_MS),
+                W0204_CREATE_CTA);
+        // The shell destination title is "新建实例" (wizard_page_title).
+        require(W0204UiDriver.awaitTextContains(ui.device, "新建实例", W0204_UI_TIMEOUT_MS) != null,
+                "wizard did not open");
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-open"));
+        evidence.put("wizard_open_texts", w0204UiSnapshot(ui));
+
+        // Steps 1-3: storage → network → hardware (select OFFICIAL mirror + USER_MODE_KERNEL + vCPU >= 2).
+        for (String step : new String[]{"存储与挂载", "网络与镜像源", "硬件配额分配"}) {
+            require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
+                    "wizard step not visible: " + step);
+            if (step.equals("网络与镜像源")) {
+                SystemClock.sleep(600L);
+                W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-enter");
+                androidx.test.uiautomator.UiObject2 officialChip = null;
+                String scrollMethod = "direct_visible";
+                String a11yDiag = "";
+                int attempt = 0;
+                long chipDeadline = SystemClock.elapsedRealtime() + 25_000L;
+                while (SystemClock.elapsedRealtime() < chipDeadline) {
+                    try {
+                        officialChip = ui.device.findObject(
+                                androidx.test.uiautomator.By.textContains("官方上游默认源"));
+                        if (officialChip != null) {
+                            officialChip.click();
+                            break;
+                        }
+                        if (attempt < 2) {
+                            scrollMethod = "ui_scroll";
+                            androidx.test.uiautomator.UiObject2 container =
+                                    W0204UiDriver.scrollContainerOf(ui.device, "包管理器镜像软件源");
+                            if (container == null) {
+                                container = W0204UiDriver.scrollContainerOf(ui.device, "网络看板与镜像软件源");
+                            }
+                            if (container != null) {
+                                container.scroll(androidx.test.uiautomator.Direction.DOWN, 0.85f);
+                                SystemClock.sleep(300L);
+                                officialChip = ui.device.findObject(
+                                        androidx.test.uiautomator.By.textContains("官方上游默认源"));
+                                if (officialChip != null) {
+                                    officialChip.click();
+                                    break;
+                                }
+                                android.graphics.Rect cb = container.getVisibleBounds();
+                                int sx = cb.centerX();
+                                int sy = Math.max(cb.top + 80, cb.bottom - 80);
+                                int ey = Math.min(cb.bottom - 80, cb.top + 80);
+                                if (sy > ey) {
+                                    ui.device.swipe(sx, sy, sx, ey, 25);
+                                }
+                            } else {
+                                W0204UiDriver.swipeUp(ui.device);
+                            }
+                            for (int settle = 0; settle < 4 && SystemClock.elapsedRealtime() < chipDeadline; settle++) {
+                                SystemClock.sleep(300L);
+                                officialChip = ui.device.findObject(
+                                        androidx.test.uiautomator.By.textContains("官方上游默认源"));
+                                if (officialChip != null) {
+                                    officialChip.click();
+                                    break;
+                                }
+                            }
+                            if (officialChip != null) {
+                                break;
+                            }
+                        } else if (attempt == 2) {
+                            W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-after-ui-scroll");
+                            scrollMethod = "a11y_scroll";
+                            a11yDiag = W0204UiDriver.scrollTargetIntoViewViaA11y(
+                                    this, "包管理器镜像软件源", "官方上游默认源");
+                        } else {
+                            if (attempt % 2 == 1) {
+                                W0204UiDriver.swipeUp(ui.device);
+                            } else {
+                                a11yDiag = W0204UiDriver.scrollTargetIntoViewViaA11y(
+                                        this, "包管理器镜像软件源", "官方上游默认源");
+                            }
+                        }
+                        attempt++;
+                    } catch (androidx.test.uiautomator.StaleObjectException ignored) {
+                        // Retry after Compose recomposition settles.
+                    }
+                    SystemClock.sleep(600L);
+                }
+                if (officialChip == null) {
+                    W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-fail");
+                }
+                require(officialChip != null,
+                        "official mirror chip not found after scroll; method=" + scrollMethod
+                                + "; a11y=" + a11yDiag
+                                + "; visible=" + W0204UiDriver.visibleTexts(ui.device, 80));
+                evidence.put("step2_scroll_method", scrollMethod);
+                evidence.put("step2_a11y_diag", a11yDiag);
+                long previewDeadline = SystemClock.elapsedRealtime() + 5_000L;
+                boolean switched = false;
+                while (SystemClock.elapsedRealtime() < previewDeadline) {
+                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
+                    boolean hasDebian = vis.stream().anyMatch(t -> t.contains("deb.debian.org"));
+                    boolean hasAliyun = vis.stream().anyMatch(t -> t.contains("mirrors.aliyun.com"));
+                    if (hasDebian && !hasAliyun) {
+                        switched = true;
+                        break;
+                    }
+                    SystemClock.sleep(300L);
+                }
+                if (!switched) {
+                    W0204UiDriver.clickIfPresent(
+                            ui.device, androidx.test.uiautomator.By.textContains("官方上游默认源"));
+                    SystemClock.sleep(600L);
+                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
+                    switched = vis.stream().anyMatch(t -> t.contains("deb.debian.org"))
+                            && vis.stream().noneMatch(t -> t.contains("mirrors.aliyun.com"));
+                }
+                require(switched,
+                        "mirror preview did not switch to deb.debian.org without mirrors.aliyun.com; visible="
+                                + W0204UiDriver.visibleTexts(ui.device, 80));
+                evidence.put("mirror_source_selected", "OFFICIAL");
+                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-official"));
+            }
+            if (step.equals("硬件配额分配")) {
+                ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight umlPreflight =
+                        StandaloneUmlPreflightProbe.forAndroid(
+                                target,
+                                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                                "debian",
+                                false).probe();
+                evidence.put("wizard_uml_preflight_status", umlPreflight.status().name());
+                evidence.put("wizard_uml_preflight_detail", umlPreflight.detail());
+                // Check/set vCPU >= 2 first while the top of Step 3 is on-screen.
+                w0204EnsureVcpuAtLeastTwo(ui);
+                W0204UiDriver.scrollToAndClickText(
+                        ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
+                SystemClock.sleep(600L);
+                androidx.test.uiautomator.UiObject2 activeBadge =
+                        W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
+                if (activeBadge == null || activeBadge.getText() == null
+                        || activeBadge.getText().contains("软件模拟")) {
+                    W0204UiDriver.clickText(ui.device, "用户态内核（可选 CLI）", 10_000L);
+                    SystemClock.sleep(600L);
+                    activeBadge = W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
+                }
+                require(activeBadge != null && activeBadge.getText() != null
+                                && !activeBadge.getText().contains("软件模拟"),
+                        "UML strategy chip click did not switch active strategy: "
+                                + (activeBadge == null ? "null" : activeBadge.getText()));
+                evidence.put("uml_strategy_selected", true);
+                SystemClock.sleep(900L);
+                evidence.put("hardware_texts", w0204UiSnapshot(ui));
+                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-hardware"));
+            }
+            androidx.test.uiautomator.UiObject2 next = W0204UiDriver.awaitText(ui.device, "下一步", 20_000L);
+            require(next != null, "下一步 button missing on step: " + step);
+            next.click();
+            SystemClock.sleep(600L);
+        }
+
+        // Step 4: set the ordinary-user identity (the default draft is root and
+        // profilectl refuses root identity), then start creation.
+        require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
+                "startup step not visible");
+        // Compose inputs expose no resource ids; the default draft renders as
+        // the literal text "root" inside the username field. Set the ordinary
+        // user through the accessibility set-text action (a single recorded
+        // edit; every other interaction in this action is a real tap).
+        androidx.test.uiautomator.UiObject2 draft =
+                W0204UiDriver.awaitText(ui.device, "root", 15_000L);
+        boolean setViaA11y = false;
+        if (draft != null) {
+            try {
+                // UiObject2.setText is void in uiautomator 2.3.0; verify by
+                // reading the node back after the accessibility set-text.
+                draft.setText(W0204_USERNAME);
+                SystemClock.sleep(300L);
+                CharSequence applied = draft.getText();
+                setViaA11y = W0204_USERNAME.equals(applied == null ? null : applied.toString());
+            } catch (UnsupportedOperationException | androidx.test.uiautomator.StaleObjectException ignored) {
+                setViaA11y = false;
+            }
+        }
+        if (!setViaA11y) {
+            // Fallback: focus the labeled field and retype through the IME
+            // bridge (click-to-focus, DEL from the end, then sendStringSync).
+            // No pressBack here: with no IME open it arms the wizard exit
+            // confirmation and hides the create button.
+            W0204UiDriver.scrollToAndClickText(
+                    ui.device, "Linux 用户与主机名", "Linux 用户名", 30_000L);
+            SystemClock.sleep(400L);
+            for (int i = 0; i < 4; i++) {
+                ui.device.pressKeyCode(android.view.KeyEvent.KEYCODE_DEL);
+            }
+            W0204UiDriver.typeText(this, W0204_USERNAME);
+        }
+        SystemClock.sleep(300L);
+        evidence.put("username_typed", W0204_USERNAME);
+        evidence.put("username_set_via_a11y", setViaA11y);
+        evidence.put("hostname_kept", W0204_HOSTNAME);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-identity"));
+
+        String createLabel = W0204UiDriver.awaitTextContains(ui.device, "立即创建", 30_000L) == null
+                ? null : "立即创建";
+        require(createLabel != null, "create button missing on startup step");
+        W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);
+        reportStage("w0204_wizard_creating");
+        // Seed staged → the download fast-path skips fetching; provisioning
+        // (tee verify + sparse volume) takes tens of seconds. Wait for the
+        // shell to pop back to the instance list.
+        long deadline = SystemClock.elapsedRealtime() + 900_000L;
+        String createdCard = null;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            List<String> now = w0204ListInstanceIds(storeDir);
+            List<String> added = new ArrayList<>(now);
+            added.removeAll(before);
+            if (!added.isEmpty()) {
+                createdCard = added.get(0);
+                break;
+            }
+            SystemClock.sleep(1_000L);
+        }
+        require(createdCard != null, "wizard creation did not produce an instance");
+        evidence.put("created_instance_id", createdCard);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-created"));
+        InstanceLifecycle.Instance created = store.load(createdCard);
+        require("debian".equals(created.distro().id()), "wizard created a non-debian instance");
+        require(W0204_USERNAME.equals(created.defaultUser()),
+                "wizard identity was not the ordinary user");
+        require(created.executionIdentity().strategy().strategy()
+                        == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "wizard created non-UML strategy: " + created.executionIdentity());
+        require(created.executionIdentity().volumeFormat().format() == StorageContract.RootVolumeFormat.RAW_SPARSE,
+                "wizard created unexpected volume format: " + created.executionIdentity());
+        require("full-smp-arm64".equals(created.kernelProfile()),
+                "wizard did not persist full-smp-arm64 kernelProfile: " + created.kernelProfile());
+        require(created.hardwareConfig().cpuCores() >= 2,
+                "wizard created <2 vCPU: " + created.hardwareConfig().cpuCores());
+        Path mirrorFile = storeDir.resolve(createdCard + ".mirror");
+        if (Files.isRegularFile(mirrorFile)) {
+            String mirrorText = new String(Files.readAllBytes(mirrorFile), StandardCharsets.UTF_8);
+            require(mirrorText.contains("deb.debian.org") && !mirrorText.contains("mirrors.aliyun.com"),
+                    "wizard did not persist OFFICIAL mirror source: " + mirrorText);
+        }
+        w0204SaveState(target, "instance_id", createdCard);
+        out.putString("w0204_created_instance", createdCard);
+
+        // Real UI launch: the card's primary action for a stopped instance is
+        // 启动 ("name：启动" description), then the shell opens the terminal.
+        W0204UiDriver.awaitText(ui.device, "实例", W0204_UI_TIMEOUT_MS);
+        androidx.test.uiautomator.UiObject2 launch =
+                W0204UiDriver.awaitDescContains(ui.device, "：启动", W0204_UI_TIMEOUT_MS);
+        require(launch != null, "instance launch button missing");
+        launch.click();
+        reportStage("w0204_wizard_first_boot");
+        long bootDeadline = SystemClock.elapsedRealtime() + 900_000L;
+        ExecutionSession session = null;
+        while (SystemClock.elapsedRealtime() < bootDeadline) {
+            session = ExecutionSessionRegistry.get(createdCard);
+            if (session != null) break;
+            SystemClock.sleep(500L);
+        }
+        require(session instanceof UmlInstanceLauncher.Session,
+                "UI launch did not register UmlInstanceLauncher.Session, got "
+                        + (session == null ? "null" : session.getClass().getName()));
+        UmlInstanceLauncher.Session umlSession = (UmlInstanceLauncher.Session) session;
+        ExecutionSessionRegistry.LiveSession live =
+                ExecutionSessionRegistry.getLiveSession(createdCard);
+        require(live != null, "UI launch missing LiveSession");
+        long t0 = SystemClock.elapsedRealtime();
+        awaitPrompt(live, 900_000L);
+        long promptMs = SystemClock.elapsedRealtime() - t0;
+        awaitSystemdActive(live, 600_000L);
+        umlSession.markShellReady();
+        ensureBridgeReady(umlSession, created.bridgeToken());
+        LaunchTimeline timeline = umlSession.launchTimeline();
+        out.putLong("w0204_first_boot_prompt_ms", promptMs);
+        evidence.put("first_boot_prompt_ms", promptMs);
+        evidence.put("strategy", "USER_MODE_KERNEL");
+        evidence.put("kernel_profile", created.kernelProfile());
+        evidence.put("resolved_vcpus", timeline.resolvedVcpuCount());
+        evidence.put("t0_to_bridge_ready_ms", timeline.elapsedMs(LaunchTimeline.Stage.BRIDGE_READY));
+        evidence.put("t0_to_systemd_ready_ms", timeline.elapsedMs(LaunchTimeline.Stage.SYSTEMD_READY));
+        evidence.put("cred_outcome", timeline.credentialsOnlyOutcome().name());
+        evidence.put("instance_strategy",
+                created.executionIdentity().strategy().strategy().name());
+
+        evidence.put("host_page_size", android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE));
+        String guestVerify = runGuestCmd(
+                live,
+                "sh -ec '"
+                        + "UNAME_R=$(uname -r); NPROC=$(nproc); PID1=$(cat /proc/1/comm); "
+                        + "GPAGE=$(getconf PAGESIZE); IUSER=$(cat /etc/orchestella/instance-user); "
+                        + "test -x /usr/local/lib/orchestella/profilectl; "
+                        + "test -f /usr/local/lib/orchestella/inputs.json; "
+                        + "grep -q \"runtime=uml\" /var/lib/orchestella/provision/state; "
+                        + "printf \"GUEST_OK;UNAME=%s;NPROC=%s;GPAGE=%s;PID1=%s;IUSER=%s\\n\" "
+                        + "\"$UNAME_R\" \"$NPROC\" \"$GPAGE\" \"$PID1\" \"$IUSER\"'",
+                "__W0204_GVER__",
+                45_000L);
+        String gLine = extractResultLine(guestVerify, "GUEST_OK;");
+        require(!gLine.isEmpty(), "wizard guest baseline verify failed: " + guestVerify);
+        require("systemd".equals(extractField(gLine, "PID1=")), "PID1 is not systemd: " + gLine);
+        require(W0204_USERNAME.equals(extractField(gLine, "IUSER=")), "instance-user mismatch: " + gLine);
+        require(Integer.parseInt(extractField(gLine, "NPROC=")) >= 2, "nproc < 2: " + gLine);
+        evidence.put("guest_uname", extractField(gLine, "UNAME="));
+        evidence.put("guest_nproc", extractField(gLine, "NPROC="));
+        evidence.put("guest_page_size", Integer.parseInt(extractField(gLine, "GPAGE=")));
+
+        // Real terminal typing: focus the canvas terminal and type through the
+        // IME bridge; verify the echo on the same PTY via the bridge stream.
+        SystemClock.sleep(2_000L);
+        androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
+                ui.device,
+                androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
+                W0204_UI_TIMEOUT_MS);
+        if (terminal != null) {
+            terminal.click();
+            SystemClock.sleep(600L);
+        }
+        final StringBuilder typedCapture = new StringBuilder();
+        final CountDownLatch typedLatch = new CountDownLatch(1);
+        live.setOutputListener(chunk -> {
+            if (chunk == null) return;
+            synchronized (typedCapture) {
+                typedCapture.append(chunk);
+                if (typedCapture.indexOf("W0204_UI_TERMINAL_OK") >= 0) {
+                    typedLatch.countDown();
+                }
+            }
+        });
+        try {
+            W0204UiDriver.typeText(this, "echo W0204_UI_TERMINAL_OK");
+            ui.device.pressEnter();
+            require(typedLatch.await(20_000L, TimeUnit.MILLISECONDS),
+                    "typed terminal command did not echo");
+        } finally {
+            live.setOutputListener(null);
+        }
+        evidence.put("terminal_typed_echo", true);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "terminal-typed"));
+
+        // Instance detail via real UI: verify feature control plane entry is enabled and labelled 功能控制面.
+        w0204OpenDetailActivity(target, ui, createdCard);
+        androidx.test.uiautomator.UiObject2 detailEntry = W0204UiDriver.awaitRes(
+                ui.device, target.getPackageName(), "btn_detail_desktop", W0204_UI_TIMEOUT_MS);
+        require(detailEntry != null && detailEntry.isEnabled()
+                        && detailEntry.getText() != null
+                        && detailEntry.getText().contains(W0204_FEATURE_ENTRY_LABEL),
+                "instance detail did not expose 功能控制面 for UML Debian");
+        evidence.put("detail_open", true);
+        evidence.put("detail_feature_label", detailEntry.getText());
+        evidence.put("detail_texts", w0204UiSnapshot(ui));
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "instance-detail"));
+
+        // Leave STOPPED via real UI click so residual processes == 0 between actions.
+        w0204StopViaDetailUi(target, ui, store, createdCard, "w0204_wizard_ui_stop");
+        w0204PutShots(evidence, "shots", shots);
+        w0204WriteEvidence(target, "w0204_wizard_create", evidence);
+        out.putString("w0105_summary", "w0204_wizard_create_ui_ok");
+    }
+
+    /** Ensures the wizard vCPU stepper reaches >= 2 (full-smp needs ncpus>=2). */
+    private void w0204EnsureVcpuAtLeastTwo(UiDeviceRef ui) {
+        androidx.test.uiautomator.UiObject2 info =
+                W0204UiDriver.awaitTextContains(ui.device, "虚拟 CPU：", 15_000L);
+        require(info != null, "vcpu info text missing");
+        int guard = 0;
+        while (guard++ < 4) {
+            String text = info.getText();
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("虚拟 CPU：(\\d+) 核").matcher(text == null ? "" : text);
+            if (!m.find()) {
+                throw new IllegalStateException("vcpu info unparsable: " + text);
+            }
+            int cores = Integer.parseInt(m.group(1));
+            if (cores >= 2) {
+                return;
+            }
+            // The stepper is the closest sibling row after the slider; click the
+            // first visible "+" under the same scroll container.
+            androidx.test.uiautomator.UiObject2 plus = W0204UiDriver.awaitText(ui.device, "+", 10_000L);
+            require(plus != null, "vcpu stepper + not found");
+            plus.click();
+            SystemClock.sleep(500L);
+            info = W0204UiDriver.awaitTextContains(ui.device, "虚拟 CPU：", 10_000L);
+            require(info != null, "vcpu info text vanished after +");
+        }
+        throw new IllegalStateException("vcpu stepper did not reach 2 cores");
+    }
+
+    /** Best-effort session cleanup on W02·04 action exit so a failed action never leaves state=RUNNING. */
+    private static void w0204BestEffortStopAndReconcile(
+            Context target, InstanceLifecycle.FileStore store, String instanceId) {
+        if (instanceId == null || instanceId.isBlank()) {
+            return;
+        }
+        ExecutionSession live = ExecutionSessionRegistry.get(instanceId);
+        if (live != null) {
+            cleanupSessionSafely(
+                    live,
+                    store,
+                    new InstanceLifecycle.Controller(store, Clock.systemUTC()),
+                    instanceId,
+                    "",
+                    target);
+        } else {
+            reconcileStopState(
+                    store,
+                    new InstanceLifecycle.Controller(store, Clock.systemUTC()),
+                    instanceId);
+        }
+    }
+
+    /**
+     * W02·04 action 2 (device online): real-click Docker Engine install and
+     * start through the feature card. The online apt transaction and the
+     * registry pull of the pinned ARM64 digest are performed by the product
+     * path itself (profilectl), so the evidence comes from the App control
+     * plane, not from the engineering probe.
+     */
+    private void runW0204FeatureOnline(Context target, Bundle out) throws Exception {
+        reportStage("w0204_feature_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path evDir = w0204EvidenceDir(target);
+        Path shotsDir = evDir.resolve("shots");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        List<Path> shots = new ArrayList<>();
+        UiDeviceRef ui = new UiDeviceRef(this);
+
+        Path storeDir = filesDir.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        String instanceId = w0204ResolveInstanceId(target, storeDir);
+        InstanceLifecycle.Instance inst = store.load(instanceId);
+        out.putString("w0204_instance", instanceId);
+        evidence.put("instance_id", instanceId);
+
+        try {
+            UmlInstanceLauncher.Session umlSession =
+                    w0204OpenDetailAndStartUi(target, ui, store, instanceId, "w0204_feature");
+        ExecutionSessionRegistry.LiveSession live =
+                ExecutionSessionRegistry.getLiveSession(instanceId);
+        require(live != null, "feature action missing LiveSession");
+        BridgeClient bridge = ensureBridgeReady(umlSession, inst.bridgeToken());
+        require(bridge.ping().accepted(), "bridge ping failed before feature install");
+
+        w0204OpenFeaturesViaDetailUi(target, ui, instanceId, evidence);
+        androidx.test.uiautomator.UiObject2 scope =
+                W0204UiDriver.statusScope(ui.device, W0204_DOCKER_CARD_TITLE, W0204_UI_TIMEOUT_MS);
+        String initialStatus = w0204CardStatus(scope);
+        evidence.put("initial_status", initialStatus);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-initial"));
+
+        // Real click: INSTALL (product path → profilectl install → online apt).
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "安装/重试", W0204_UI_TIMEOUT_MS);
+        reportStage("w0204_feature_installing");
+        String statusAfterInstall = w0204AwaitStatusContains(ui, "状态：installed", 900_000L);
+        require(statusAfterInstall != null, "feature install never reached installed");
+        evidence.put("status_after_install", statusAfterInstall);
+        require(statusAfterInstall.contains("版本："),
+                "feature card did not render package versions: " + statusAfterInstall);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-installed"));
+
+        // Background/foreground resilience: pressHome and return to GuestFeaturesActivity, verifying persisted state & versions.
+        ui.device.pressHome();
+        SystemClock.sleep(1_500L);
+        target.startActivity(new Intent(target, GuestFeaturesActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("instanceId", instanceId)
+                .putExtra("bridgeToken", inst.bridgeToken()));
+        String bgStatus = w0204AwaitStatusContains(ui, "状态：installed", 30_000L);
+        require(bgStatus != null && bgStatus.contains("版本："),
+                "installed status/versions lost across background->foreground: " + bgStatus);
+        evidence.put("bg_fg_persisted", true);
+
+        // Real click: START (product path → start_docker_engine → registry pull).
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
+        reportStage("w0204_feature_starting");
+        String readyStatus = w0204AwaitStatusContains(ui, "状态：ready", 900_000L);
+        require(readyStatus != null, "feature start never reached ready");
+        evidence.put("status_ready", readyStatus);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-ready"));
+
+        // Idempotent START check: re-clicking START on an already-ready service remains ready.
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
+        SystemClock.sleep(2_000L);
+        String idempotentReady = w0204AwaitStatusContains(ui, "状态：ready", 60_000L);
+        require(idempotentReady != null, "idempotent START did not stay ready");
+        evidence.put("start_idempotent", true);
+
+        // Runtime facts through the same session bridge (diagnostic depth).
+        String dockerInfo = runGuestCmd(
+                live,
+                "docker info -f \"VER={{.ServerVersion}};DRV={{.Driver}};CG={{.CgroupVersion}}:{{.CgroupDriver}};RT={{.DefaultRuntime}}\"",
+                "__W0204_DINFO__",
+                45_000L);
+        require(dockerInfo.contains("DRV=overlay2") && dockerInfo.contains("CG=2:"),
+                "docker runtime facts degraded: " + dockerInfo);
+        out.putString("w0204_docker_info", extractResultLine(dockerInfo, "VER="));
+        evidence.put("docker_info", extractResultLine(dockerInfo, "VER="));
+
+        // The FEATURE start pulled the pinned ARM64 digest from the registry:
+        // RepoDigests on the local image must now carry it.
+        String digestRes = runGuestCmd(
+                live,
+                "docker image inspect --format '{{json .RepoDigests}}' "
+                        + W0204_ALPINE_DIGEST,
+                "__W0204_DIG__",
+                30_000L);
+        require(digestRes.contains("docker.io/library/alpine@sha256:24bb3511"),
+                "pinned digest not present after FEATURE registry pull: " + digestRes);
+        evidence.put("registry_digest", "docker.io/library/alpine@sha256:24bb3511");
+
+        // Exercise STOP -> START -> CANCEL safe control transitions on UI.
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "停止", W0204_UI_TIMEOUT_MS);
+        String stoppedStatus = w0204AwaitStatusContains(ui, "状态：installed", 60_000L);
+        require(stoppedStatus != null, "online feature STOP did not return to installed");
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
+        String restartedStatus = w0204AwaitStatusContains(ui, "状态：ready", 300_000L);
+        require(restartedStatus != null, "online feature re-START did not return to ready");
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "取消任务", W0204_UI_TIMEOUT_MS);
+        SystemClock.sleep(1_500L);
+        require(w0204AwaitStatusContains(ui, "状态：", 30_000L) != null,
+                "feature card vanished or crashed after CANCEL");
+        evidence.put("stop_start_cancel_cycle", true);
+
+        w0204StopViaDetailUi(target, ui, store, instanceId, "w0204_feature_ui_stop");
+        out.putString("w0105_summary", "w0204_feature_online_install_start_ready");
+        w0204PutShots(evidence, "shots", shots);
+        w0204WriteEvidence(target, "w0204_feature_online", evidence);
+        } finally {
+            w0204BestEffortStopAndReconcile(target, store, instanceId);
+        }
+    }
+
+    /**
+     * W02·04 action 3 (device offline; the runner disables Wi-Fi first): the
+     * offline signed-APT path, offline docker load, TAG-based workload suite,
+     * and the accurate failed feature state when the product START is attempted
+     * without network. Wi-Fi stays off until the runner re-enables it.
+     */
+    private void runW0204OfflineLeg(Context target, Bundle out) throws Exception {
+        reportStage("w0204_offline_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path evDir = w0204EvidenceDir(target);
+        Path shotsDir = evDir.resolve("shots");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        List<Path> shots = new ArrayList<>();
+        UiDeviceRef ui = new UiDeviceRef(this);
+
+        Path storeDir = filesDir.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        String instanceId = w0204ResolveInstanceId(target, storeDir);
+        InstanceLifecycle.Instance inst = store.load(instanceId);
+        try {
+        UmlInstanceLauncher.Session umlSession =
+                w0204OpenDetailAndStartUi(target, ui, store, instanceId, "w0204_offline");
+        require(umlSession.launchTimeline().credentialsOnlyOutcome()
+                        == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                "offline boot did not HIT credentials cache");
+        ExecutionSessionRegistry.LiveSession live =
+                ExecutionSessionRegistry.getLiveSession(instanceId);
+        require(live != null, "offline leg missing LiveSession");
+        ensureBridgeReady(umlSession, inst.bridgeToken());
+
+        // 1. Open feature control plane and STOP feature (bridge-local control works offline).
+        w0204OpenFeaturesViaDetailUi(target, ui, instanceId, evidence);
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "停止", W0204_UI_TIMEOUT_MS);
+        String stoppedStatus = w0204AwaitStatusContains(ui, "状态：installed", 60_000L);
+        require(stoppedStatus != null, "feature stop did not settle");
+        evidence.put("offline_feature_stop", stoppedStatus.replace("\n", "|"));
+
+        // 2. Offline honesty: with Wi-Fi down, the default signed sources must
+        // fail closed (no silent unauthenticated fallback), while the locally
+        // pulled digest image keeps the container workload fully offline.
+        String offlineAptRes = runGuestCmd(
+                live,
+                "sh -ec '"
+                        + "if timeout -k 5 90 apt-get update -o Acquire::ForceIPv4=true -o Acquire::Retries=0 "
+                        + "-o APT::Update::Error-Mode=any </dev/null >/tmp/w0204-offline-apt.log 2>&1; then "
+                        + "printf \"OFFLINE_APT_%s\\n\" \"UNEXPECTED_SUCCESS\"; else "
+                        + "printf \"OFFLINE_APT_%s\\n\" \"BLOCKED_AS_EXPECTED\"; fi'",
+                "__W0204_OAPT__",
+                120_000L);
+        require(offlineAptRes.contains("OFFLINE_APT_BLOCKED_AS_EXPECTED"),
+                "offline apt update unexpectedly succeeded: " + offlineAptRes);
+        out.putString("w0204_offline_apt", "BLOCKED_AS_EXPECTED");
+        evidence.put("offline_apt", "default signed sources fail closed without network");
+
+        // 3. Offline docker suite against the locally pulled digest image:
+        // limits, named volume write/read round trip (no registry access).
+        String offlineDocker = runGuestCmd(
+                live,
+                "sh -ec '"
+                        + "systemctl start containerd.service docker.service; "
+                        + "for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done; "
+                        + "docker run --rm --memory=64m --pids-limit=32 " + W0204_ALPINE_DIGEST
+                        + " sh -ec \"cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max\" >/dev/null; "
+                        + "docker volume create w0204-data >/dev/null 2>&1 || :; "
+                        + "docker run --rm -v w0204-data:/data " + W0204_ALPINE_DIGEST
+                        + " sh -ec \"printf 'W0204_OFFLINE_VOLUME_PAYLOAD\\n' >/data/persist.txt\"; "
+                        + "VSHA=$(docker run --rm -v w0204-data:/data " + W0204_ALPINE_DIGEST
+                        + " sha256sum /data/persist.txt | cut -d\" \" -f1); "
+                        + "printf \"%s;VSHA=%s\\n\" \"OFFLINE_WORKLOAD_OK\" \"$VSHA\"'",
+                "__W0204_ODKR__",
+                240_000L);
+        String wlLine = extractResultLine(offlineDocker, "OFFLINE_WORKLOAD_OK;");
+        require(!wlLine.isEmpty(), "offline docker workload failed: " + offlineDocker);
+        String volSha = extractField(wlLine, "VSHA=");
+        require(!volSha.isEmpty(), "offline volume sha missing");
+        w0204SaveState(target, "volume_sha", volSha);
+        out.putString("w0204_volume_sha", volSha);
+        evidence.put("offline_workload", "digest-image run+limits+volume ok (offline)");
+        evidence.put("volume_sha", volSha);
+
+        // 4. Accurate offline START failure: the product path stops at
+        // the container DNS/TLS boundary and the card reports it without crashing.
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
+        String failedStatus = w0204AwaitStatusContains(ui, "状态：failed", 240_000L);
+        require(failedStatus != null, "offline START did not surface the expected failure");
+        require(failedStatus.contains("container-network-failed"),
+                "offline START failed for the wrong reason: " + failedStatus);
+        evidence.put("offline_failed_status", failedStatus.replace("\n", "|"));
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-offline-failed"));
+        w0204StopViaDetailUi(target, ui, store, instanceId, "w0204_offline_ui_stop");
+        out.putString("w0105_summary", "w0204_offline_leg_ok");
+        w0204PutShots(evidence, "shots", shots);
+        w0204WriteEvidence(target, "w0204_offline_leg", evidence);
+        } finally {
+            w0204BestEffortStopAndReconcile(target, store, instanceId);
+        }
+    }
+
+    /**
+     * W02·04 action 4 (device online again): recover the failed feature to
+     * ready through the card, stop the instance from the App, clean the seed
+     * cache W02·02-style, boot the same volume without seed, type into the real
+     * terminal, re-verify Docker and the Android loopback, then stop and
+     * round-trip an archive export/import (SAF adapters) with an independent
+     * boot check of the restored copy.
+     */
+    private void runW0204RecoveryCycle(Context target, Bundle out) throws Exception {
+        reportStage("w0204_recovery_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path evDir = w0204EvidenceDir(target);
+        Path shotsDir = evDir.resolve("shots");
+        Path distroInputsDir = filesDir.resolve("distro-inputs");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        List<Path> shots = new ArrayList<>();
+        UiDeviceRef ui = new UiDeviceRef(this);
+
+        Path storeDir = filesDir.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        String instanceId = w0204ResolveInstanceId(target, storeDir);
+        String expectedVolSha = w0204LoadState(target, "volume_sha");
+        require(expectedVolSha != null && !expectedVolSha.isBlank(),
+                "volume_sha missing from w0204-state.properties");
+        InstanceLifecycle.Instance inst = store.load(instanceId);
+        evidence.put("instance_id", instanceId);
+
+        try {
+        UmlInstanceLauncher.Session firstSession =
+                w0204OpenDetailAndStartUi(target, ui, store, instanceId, "w0204_recovery");
+
+        // 1. Recover the failed feature via reinstall/retry, then start and verify ready.
+        w0204OpenFeaturesViaDetailUi(target, ui, instanceId, evidence);
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "清理并重试安装", W0204_UI_TIMEOUT_MS);
+        reportStage("w0204_recovery_feature_retry");
+        String retryInstalled = w0204AwaitStatusContains(ui, "状态：installed", 600_000L, true);
+        require(retryInstalled != null, "feature did not reach installed after cleanup retry");
+        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
+        String readyStatus = w0204AwaitStatusContains(ui, "状态：ready", 600_000L, true);
+        require(readyStatus != null, "feature did not return to ready after retry start");
+        evidence.put("feature_retry_status", readyStatus.replace("\n", "|"));
+
+        // 2. UI stop of the whole instance from the detail screen.
+        w0204StopViaDetailUi(target, ui, store, instanceId, "w0204_recovery_ui_stop");
+        require(firstSession.awaitPowerDownOrExit(30_000L)
+                        || ExecutionSessionRegistry.get(instanceId) == null,
+                "first recovery stop did not settle");
+        evidence.put("ui_stop", "STOPPED");
+        out.putString("w0204_ui_stop", "CONFIRMED");
+
+        // 3. Seed cache clean (W02·02 style): the assembled volume must boot
+        // without the staged seed tarball.
+        Path seedTar = distroInputsDir.resolve(DEBIAN_TAR);
+        require(Files.isRegularFile(seedTar), "seed tar missing before clean");
+        Files.delete(seedTar);
+        require(!Files.exists(seedTar), "seed clean failed");
+        evidence.put("seed_cleaned", true);
+
+        // 4. UI start of the same volume (ASSEMBLED_REBOOT without seed).
+        w0204OpenDetailActivity(target, ui, instanceId);
+        W0204UiDriver.clickText(ui.device, "开机", 30_000L);
+        reportStage("w0204_recovery_reboot");
+        long bootDeadline = SystemClock.elapsedRealtime() + 600_000L;
+        ExecutionSession bootSession = null;
+        while (SystemClock.elapsedRealtime() < bootDeadline) {
+            bootSession = ExecutionSessionRegistry.get(instanceId);
+            if (bootSession != null) break;
+            SystemClock.sleep(500L);
+        }
+        require(bootSession instanceof UmlInstanceLauncher.Session,
+                "UI reboot did not register UmlInstanceLauncher.Session");
+        UmlInstanceLauncher.Session umlSession = (UmlInstanceLauncher.Session) bootSession;
+        ExecutionSessionRegistry.LiveSession bootLive =
+                ExecutionSessionRegistry.getLiveSession(instanceId);
+        require(bootLive != null, "reboot missing LiveSession");
+        long t0 = SystemClock.elapsedRealtime();
+        awaitPrompt(bootLive, 900_000L);
+        long promptMs = SystemClock.elapsedRealtime() - t0;
+        awaitSystemdActive(bootLive, 600_000L);
+        umlSession.markShellReady();
+        ensureBridgeReady(umlSession, inst.bridgeToken());
+        out.putLong("w0204_reboot_prompt_ms", promptMs);
+        evidence.put("reboot_prompt_ms", promptMs);
+        require(umlSession.launchTimeline().credentialsOnlyOutcome()
+                        == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                "reboot without seed must HIT credentials cache");
+        out.putString("w0204_reboot_cred_outcome", "HIT");
+        evidence.put("reboot_cred_outcome", "HIT");
+
+        // 5. Real terminal typing again, then verify Docker and the volume
+        // payload survived on the same root disk.
+        SystemClock.sleep(2_000L);
+        androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
+                ui.device,
+                androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
+                W0204_UI_TIMEOUT_MS);
+        if (terminal != null) {
+            terminal.click();
+            SystemClock.sleep(600L);
+        }
+        final StringBuilder cap2 = new StringBuilder();
+        final CountDownLatch latch2 = new CountDownLatch(1);
+        bootLive.setOutputListener(chunk -> {
+            if (chunk == null) return;
+            synchronized (cap2) {
+                cap2.append(chunk);
+                if (cap2.indexOf("W0204_REBOOT_ECHO") >= 0) {
+                    latch2.countDown();
+                }
+            }
+        });
+        try {
+            W0204UiDriver.typeText(this, "echo W0204_REBOOT_ECHO");
+            ui.device.pressEnter();
+            require(latch2.await(20_000L, TimeUnit.MILLISECONDS), "reboot terminal echo failed");
+        } finally {
+            bootLive.setOutputListener(null);
+        }
+        evidence.put("reboot_terminal_typed", true);
+        String restartCheck = runGuestCmd(
+                bootLive,
+                "sh -ec '"
+                        + "test \"$(cat /proc/1/comm)\" = systemd; "
+                        + "test \"$(systemctl is-active docker.service)\" = active; "
+                        + "VSHA=$(docker run --rm -v w0204-data:/data " + W0204_ALPINE_DIGEST + " sha256sum /data/persist.txt | cut -d\" \" -f1); "
+                        + "printf \"REBOOT_OK;VSHA=%s\\n\" \"$VSHA\"'",
+                "__W0204_RB__",
+                90_000L);
+        String rbLine = extractResultLine(restartCheck, "REBOOT_OK;");
+        require(!rbLine.isEmpty(), "reboot check failed: " + restartCheck);
+        String rebootVolSha = extractField(rbLine, "VSHA=");
+        require(rebootVolSha.equals(expectedVolSha),
+                "volume payload changed across reboot: " + rebootVolSha);
+        evidence.put("reboot_volume_sha", rebootVolSha);
+
+        // 6. Android explicit loopback again (port rule persisted per instance).
+        int hostPort = pickFreeUserPort(instanceId);
+        PortForwardingManager fwdMgr =
+                PortForwardingManager.forInstance(instanceId, filesDir.resolve("network"));
+        clearRules(fwdMgr);
+        PortForwardingPresenter presenter = PortForwardingPresenter.forActiveSession(instanceId, fwdMgr);
+        // Handler script lives on the guest filesystem and is bind-mounted
+        // into the container, so the server runs from the locally pulled
+        // digest image without any registry access.
+        String handler = runGuestCmd(
+                bootLive,
+                "rm -rf /tmp/w0204-http.sh && cat >/tmp/w0204-http.sh <<'SH'\n"
+                        + "#!/bin/sh\n"
+                        + "read _r || true\n"
+                        + "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 12\\r\\n\\r\\nW0204_REBOOT'\n"
+                        + "SH\n"
+                        + "chmod +x /tmp/w0204-http.sh && test -f /tmp/w0204-http.sh && printf '%s%s\\n' 'HTTP_HANDLER_' 'OK'",
+                "__W0204_H__",
+                15_000L);
+        require(handler.contains("HTTP_HANDLER_OK"), "guest http handler write failed: " + handler);
+        String srv = runGuestCmd(
+                bootLive,
+                "sh -ec '"
+                        + "docker rm -f w0204-srv >/dev/null 2>&1 || :; "
+                        + "docker run -d --name w0204-srv -p 127.0.0.1:" + GUEST_CONTAINER_HOST_PORT + ":8080 "
+                        + "-v /tmp/w0204-http.sh:/tmp/h.sh:ro " + W0204_ALPINE_DIGEST
+                        + " nc -ll -p 8080 -e /tmp/h.sh >/dev/null; "
+                        + "for i in $(seq 1 15); do docker inspect -f \"{{.State.Running}}\" w0204-srv | grep -q true && break; sleep 1; done; "
+                        + "printf \"%s%s\\n\" \"HTTP_SRV_\" \"UP\"'",
+                "__W0204_SRV__",
+                90_000L);
+        require(srv.contains("HTTP_SRV_UP"), "reboot http server failed: " + srv);
+        presenter.addRule(Integer.toString(hostPort), Integer.toString(GUEST_CONTAINER_HOST_PORT), Protocol.TCP, "w0204-app");
+        String http = readHttpWithRetry(hostPort, 15_000L);
+        require(http.contains("HTTP/1.0 200 OK"), "android loopback failed after reboot: " + http);
+        evidence.put("reboot_android_http", "200");
+        clearRules(fwdMgr);
+
+        // 7. Write an ordinary-user home sentinel, then UI stop before SAF archive round-trip.
+        String homeSentinelRes = runGuestCmd(
+                bootLive,
+                "sh -ec 'printf \"%s\\n\" \"W0204_HOME_SENTINEL\" >/home/" + W0204_USERNAME
+                        + "/w0204-home-persist.txt && chown " + W0204_USERNAME + ":" + W0204_USERNAME
+                        + " /home/" + W0204_USERNAME + "/w0204-home-persist.txt && chmod 0644 /home/"
+                        + W0204_USERNAME + "/w0204-home-persist.txt && printf \"%s%s\\n\" \"HOME_SENTINEL_\" \"WRITTEN\"'",
+                "__W0204_HSW__",
+                15_000L);
+        require(homeSentinelRes.contains("HOME_SENTINEL_WRITTEN"),
+                "failed to write home sentinel before export: " + homeSentinelRes);
+        w0204StopViaDetailUi(target, ui, store, instanceId, "w0204_recovery_second_ui_stop");
+        require(umlSession.awaitPowerDownOrExit(30_000L)
+                        || ExecutionSessionRegistry.get(instanceId) == null,
+                "reboot stop unconfirmed");
+        evidence.put("second_stop_result", "CONFIRMED");
+
+        // 8. SAF adapter archive round trip (disk-streamed) + independent boot of the copy.
+        Path rootsDir = filesDir.resolve("w0204-restore");
+        deleteTreeBestEffort(rootsDir);
+        Files.createDirectories(rootsDir.resolve("roots"));
+        Path restoredVolume = rootsDir.resolve("roots").resolve("restored-" + UUID.randomUUID() + ".raw");
+        Path archiveZip = rootsDir.resolve("export-" + UUID.randomUUID() + ".zip");
+        InstanceLifecycle.Instance restored;
+        try {
+            try (OutputStream archiveOut = new java.io.BufferedOutputStream(Files.newOutputStream(archiveZip))) {
+                controller.exportToArchive(instanceId, archiveOut);
+            }
+            try (InputStream archiveIn = new java.io.BufferedInputStream(Files.newInputStream(archiveZip))) {
+                restored = controller.importFromArchive(archiveIn, restoredVolume, null);
+            }
+        } finally {
+            Files.deleteIfExists(archiveZip);
+        }
+        InstanceLifecycle.Instance reloadedMain = store.load(instanceId);
+        require(restored.executionIdentity().equals(reloadedMain.executionIdentity()),
+                "archive round trip altered execution identity");
+        require(java.util.Objects.equals(restored.kernelProfile(), reloadedMain.kernelProfile()),
+                "archive round trip altered kernelProfile");
+        evidence.put("archive_round_trip", "identity_preserved");
+        // Diagnostic boot of the restored copy to prove the exported disk runs.
+        Path rtDir = Files.createDirectories(rootsDir.resolve("runtime").resolve(restored.id()));
+        String rgen = InstanceLaunchGuard.begin(restored.id());
+        require(rgen != null, "restore guard busy");
+        InstanceLaunchSequence.beforeLaunch(
+                controller, restored, InstanceLifecycle.ConcurrencyPolicy.SINGLE_RUNNING_INSTANCE);
+        OrchestellaForegroundService.start(
+                target, restored.id(), "debian 13 restore", "FULL_SMP_ARM64", BatteryPolicy.BALANCED, rgen);
+        ExecutionSession rSession = null;
+        try {
+            rSession = new UmlInstanceLauncher(target, store).launch(
+                    paramsForDebian(restored, distroInputsDir, rtDir));
+            require(rSession instanceof UmlInstanceLauncher.Session,
+                    "restored copy did not launch under UmlInstanceLauncher");
+            UmlInstanceLauncher.Session rUml = (UmlInstanceLauncher.Session) rSession;
+            ExecutionSessionRegistry.LiveSession rLive =
+                    ExecutionSessionRegistry.getLiveSession(restored.id());
+            require(rLive != null, "restore boot missing live");
+            awaitPrompt(rLive, 900_000L);
+            authenticateBridge(rSession, restored.bridgeToken());
+            awaitSystemdActive(rLive, 600_000L);
+            rSession.markShellReady();
+            String restoreCheck = runGuestCmd(
+                    rLive,
+                    "sh -ec '"
+                            + "test \"$(systemctl is-active docker.service)\" = active; "
+                            + "HOME_VAL=$(cat /home/" + W0204_USERNAME + "/w0204-home-persist.txt); "
+                            + "HOME_OWN=$(stat -c \"%U:%G\" /home/" + W0204_USERNAME + "/w0204-home-persist.txt); "
+                            + "VSHA=$(docker run --rm -v w0204-data:/data " + W0204_ALPINE_DIGEST + " sha256sum /data/persist.txt | cut -d\" \" -f1); "
+                            + "printf \"RESTORE_OK;HOME=%s;OWN=%s;VSHA=%s\\n\" \"$HOME_VAL\" \"$HOME_OWN\" \"$VSHA\"'",
+                    "__W0204_RSTR__",
+                    120_000L);
+            String rsLine = extractResultLine(restoreCheck, "RESTORE_OK;");
+            require(!rsLine.isEmpty(), "restore check failed: " + restoreCheck);
+            require("W0204_HOME_SENTINEL".equals(extractField(rsLine, "HOME=")),
+                    "restored /home sentinel mismatch: " + rsLine);
+            require((W0204_USERNAME + ":" + W0204_USERNAME).equals(extractField(rsLine, "OWN=")),
+                    "restored /home ownership mismatch: " + rsLine);
+            require(extractField(rsLine, "VSHA=").equals(expectedVolSha),
+                    "restored volume payload mismatch");
+            evidence.put("restore_home_preserved", true);
+            evidence.put("restore_volume_sha", extractField(rsLine, "VSHA="));
+            rLive.sendBytes("systemctl poweroff\n".getBytes(StandardCharsets.UTF_8));
+            require(rUml.awaitPowerDownOrExit(90_000L), "restore poweroff timeout");
+            RuntimeProcessSupervisor.StopResult rStop =
+                    ((RuntimeOwnedSession) rSession).stopRuntime(STOP_GRACE_MS);
+            require(rStop == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                    || rStop == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED,
+                    "restore stop unconfirmed");
+            ExecutionSessionRegistry.unregister(restored.id(), rSession);
+            rSession = null;
+        } finally {
+            cleanupSessionSafely(rSession, store, controller, restored.id(), rgen, target);
+        }
+        controller.delete(restored.id());
+        deleteTreeBestEffort(rootsDir);
+        evidence.put("restore_cleanup", true);
+
+        // 9. Final zero-state on the main instance (kept, stopped, clean).
+        assertZeroState(instanceId, null);
+        evidence.put("main_instance_left_stopped", store.load(instanceId).state().name());
+        out.putString("w0105_summary", "w0204_recovery_cycle_ok");
+        w0204PutShots(evidence, "shots", shots);
+        w0204WriteEvidence(target, "w0204_recovery_cycle", evidence);
+        } finally {
+            w0204BestEffortStopAndReconcile(target, store, instanceId);
+        }
+    }
+
+    /** Finds the single wizard-created Debian instance (ordinary user orchdev). */
+    private static String w0204FindDebianOrchdevInstance(Path storeDir) throws IOException {
+        String found = null;
+        for (String id : w0204ListInstanceIds(storeDir)) {
+            InstanceLifecycle.Instance inst =
+                    new InstanceLifecycle.FileStore(storeDir).load(id);
+            if ("debian".equals(inst.distro().id()) && W0204_USERNAME.equals(inst.defaultUser())) {
+                if (found != null) {
+                    throw new IOException("multiple orchdev debian instances");
+                }
+                found = id;
+            }
+        }
+        require(found != null, "no wizard-created debian orchdev instance found");
+        return found;
+    }
+
+    /** Reads the current card status text (状态：… line) from a feature card scope. */
+    private static String w0204CardStatus(androidx.test.uiautomator.UiObject2 scope) {
+        androidx.test.uiautomator.UiObject2 status =
+                W0204UiDriver.findDescendantByTextContains(scope, "状态：");
+        return status == null ? "" : status.getText();
+    }
+
+    /**
+     * Polls the Docker feature card until its status contains {@code fragment};
+     * null on timeout. The card scope is re-resolved on every poll because
+     * Compose recomposition invalidates cached UiObject2 references.
+     */
+    private String w0204AwaitStatusContains(UiDeviceRef ui, String fragment, long timeoutMs) {
+        return w0204AwaitStatusContains(ui, fragment, timeoutMs, !fragment.contains("failed"));
+    }
+
+    private String w0204AwaitStatusContains(
+            UiDeviceRef ui, String fragment, long timeoutMs, boolean failFastOnFailed) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        boolean sawNonFailed = false;
+        String lastObserved = "";
+        while (SystemClock.elapsedRealtime() < deadline) {
+            try {
+                androidx.test.uiautomator.UiObject2 scope = W0204UiDriver.statusScope(
+                        ui.device, W0204_DOCKER_CARD_TITLE, 5_000L);
+                String status = w0204CardStatus(scope);
+                if (status != null && !status.isEmpty()) {
+                    lastObserved = status;
+                    if (!status.contains("状态：failed")) {
+                        sawNonFailed = true;
+                    }
+                    if (status.contains(fragment)) {
+                        return status;
+                    }
+                    if (failFastOnFailed && sawNonFailed && status.contains("状态：failed")) {
+                        throw new AssertionError(
+                                "feature entered failed state while awaiting '" + fragment + "': " + status);
+                    }
+                }
+            } catch (IllegalStateException stale) {
+                // The card tree is mid-recomposition; keep polling.
+            }
+            SystemClock.sleep(2_000L);
+        }
+        throw new AssertionError(
+                "timed out awaiting '" + fragment + "'; lastObserved=" + lastObserved);
+    }
+
+    /** Re-authenticates the bridge only when the session is not already ready. */
+    private static BridgeClient ensureBridgeReady(ExecutionSession session, String token)
+            throws IOException {
+        BridgeClient bridge = session.bridgeClient();
+        require(bridge != null, "bridge-null");
+        if (bridge.isReady()) {
+            return bridge;
+        }
+        return authenticateBridge(session, token);
     }
 
     private void runFaultAndCompat(Context target, Bundle out) throws Exception {

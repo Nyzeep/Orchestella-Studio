@@ -584,7 +584,12 @@ final class UmlPersistentGuestScripts {
                 """;
     }
 
-    static String debianSystemdReadyUnit() {
+    /**
+     * Multi-user readiness oneshot unit shared by native-systemd UML distributions (Debian now,
+     * Ubuntu in W02·05). Publishes both {@code /run/orchestella/systemd-ready} and the persistent
+     * {@code /var/lib/orchestella/provision/state} marker with {@code runtime=uml}.
+     */
+    static String nativeSystemdReadyUnit() {
         return """
                 [Unit]
                 Description=Orchestella Systemd Multi-User Readiness Marker
@@ -594,10 +599,14 @@ final class UmlPersistentGuestScripts {
                 [Service]
                 Type=oneshot
                 RemainAfterExit=yes
-                ExecStart=/usr/lib/orchestella/busybox sh -c 'mkdir -p /run/orchestella && printf "SYSTEMD_READY\\n" > /run/orchestella/systemd-ready && printf "\\nORCHESTELLA_SYSTEMD_READY target=multi-user.target pid1=%s\\n" "$(cat /proc/1/comm 2>/dev/null || printf unknown)" > /dev/kmsg 2>/dev/null || :'
+                ExecStart=/usr/lib/orchestella/busybox sh -c 'mkdir -p /run/orchestella /var/lib/orchestella/provision && printf "version=2\\nstatus=ready\\nruntime=uml\\n" > /var/lib/orchestella/provision/state.tmp && chmod 0644 /var/lib/orchestella/provision/state.tmp && mv /var/lib/orchestella/provision/state.tmp /var/lib/orchestella/provision/state && printf "SYSTEMD_READY\\n" > /run/orchestella/systemd-ready && printf "\\nORCHESTELLA_SYSTEMD_READY target=multi-user.target pid1=%s\\n" "$(cat /proc/1/comm 2>/dev/null || printf unknown)" > /dev/kmsg 2>/dev/null || :'
 
                 [Install]
                 WantedBy=multi-user.target
                 """;
+    }
+
+    static String debianSystemdReadyUnit() {
+        return nativeSystemdReadyUnit();
     }
 }

@@ -189,7 +189,9 @@ static int setup_bridge_ipc_socket(void) {
     }
 
     chmod(ORCHESTELLA_BRIDGE_SOCK, 0666);
-    symlink(ORCHESTELLA_BRIDGE_SOCK, DROIDLAYER_BRIDGE_SOCK);
+    if (symlink(ORCHESTELLA_BRIDGE_SOCK, DROIDLAYER_BRIDGE_SOCK) != 0) {
+        /* Best-effort legacy alias. */
+    }
 
     if (listen(server_fd, MAX_IPC_CLIENTS) != 0) {
         close(server_fd);
@@ -908,8 +910,11 @@ static int serve_control_requests(int read_fd, int write_fd, const char *termina
             }
             if (fifo_fd >= 0) {
                 size_t req_len = strlen(request);
-                write(fifo_fd, request, req_len);
-                write(fifo_fd, "\n", 1);
+                ssize_t wrote = write(fifo_fd, request, req_len);
+                if (wrote >= 0) {
+                    wrote = write(fifo_fd, "\n", 1);
+                }
+                (void)wrote;
                 close(fifo_fd);
             }
 #endif
@@ -1220,7 +1225,9 @@ int main(int argument_count, char **arguments) {
         } else if (strcmp(argument, "--vsock-display-port") == 0
                    && index + 1 < argument_count) {
             /* Handled / recognized for display channel */
-            (void)atoi(arguments[++index]);
+            if (atoi(arguments[++index]) < 0) {
+                /* Ignore invalid display port. */
+            }
         } else if (strcmp(argument, "--share-tag") == 0
                    && index + 1 < argument_count && arguments[index + 1][0] != '\0') {
             share_tag = arguments[++index];

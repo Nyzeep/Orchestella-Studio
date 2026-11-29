@@ -1022,7 +1022,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_6974CB089AF4C897
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_60B9D3E8D5628B55' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_DA7144A54C41FF6A' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -1628,7 +1628,8 @@ class Controller:
                 raise Failure("base-provision-failed")
             comm = self.path("/proc/1/comm")
             if values.get("version") == "2" and values.get("status") == "ready" and comm.is_file() and comm.read_text().strip() == "systemd" and not self.path("/run/orchestella-provision.lock").exists():
-                for unit in ("dbus.service", "ssh.service"):
+                required_units = ("dbus.service", "orchestella-guest-agent.service") if values.get("runtime") == "uml" else ("dbus.service", "ssh.service")
+                for unit in required_units:
                     self.run(["systemctl", "is-active", "--quiet", unit], timeout=2, reason="base-service-unavailable")
                 self.save(reason="none")
                 return
@@ -1654,7 +1655,9 @@ class Controller:
         if rc or audit.strip():
             self.run(["dpkg", "--configure", "--pending"], timeout=600, reason="package-recovery-failed")
         self.run(["apt-get", "--yes", "--no-install-recommends", *options, "install", *PACKAGES[self.profile]], timeout=1800, reason="package-install-failed")
-        self.installed_packages()
+        # W02·04: persist the verified package versions so the App feature card can
+        # render the exact runtime versions alongside the session state.
+        self.save(versions=self.installed_packages())
 
     def unit(self, name, content):
         path = self.path("/etc/systemd/system/" + name)
@@ -2822,7 +2825,10 @@ class Controller:
                 self.save(state="installed", installed=True, phase="complete", units_version=self.inputs()["units_version"], user=self.username, reason="none",
                           input_sha256=self.code_pin()["sha256"] if self.profile == "code-server" else "none")
             elif self.options.action == "start":
-                self.installed_packages()
+                # W02·04: re-verify and refresh the persisted package versions on
+                # every start so old disks gain version display via a recoverable
+                # guest-side (re)verification, never a forced rebuild.
+                self.save(versions=self.installed_packages())
                 self.runtime()
                 self.start_profile()
             elif self.options.action == "stop":
@@ -3118,10 +3124,10 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_60B9D3E8D5628B55
+ORCHESTELLA_FEATURE_DA7144A54C41FF6A
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_3202201EDD092A16' || return 1
+    cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_E89D6C5C7C5B3D0B' || return 1
 {
   "schema": 1,
   "units_version": 3,
@@ -3158,7 +3164,7 @@ ORCHESTELLA_FEATURE_60B9D3E8D5628B55
     "minimum_versions": {
       "docker.io": "26.1.5",
       "docker-cli": "26.1.5",
-      "containerd": "1.7.24",
+      "containerd": "1.7.24~ds1",
       "runc": "1.1.15"
     },
     "alpine": "docker.io/library/alpine@sha256:24bb3511a0db7b5114a4aee033c65a8a4148f39b7b80a398e548546db967a36f",
@@ -3167,10 +3173,10 @@ ORCHESTELLA_FEATURE_60B9D3E8D5628B55
     "evidence": "Debian 13 trixie arm64 signed package baseline and pinned linux/arm64 OCI digest"
   }
 }
-ORCHESTELLA_FEATURE_3202201EDD092A16
+ORCHESTELLA_FEATURE_E89D6C5C7C5B3D0B
     chmod 0644 "$1/usr/local/lib/orchestella/inputs.json.next" || return 1
     mv "$1/usr/local/lib/orchestella/inputs.json.next" "$1/usr/local/lib/orchestella/inputs.json" || return 1
-    cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_9C337F922D6B31C4' || return 1
+    cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_CFEC2F0E26607B05' || return 1
 #!/bin/sh
 # Bootstrap only Debian 13/Ubuntu 24.04 ARM64, after the mandatory baseline.
 # No init changes, host operations, service auto-enable, or unknown downloads.
@@ -3288,8 +3294,13 @@ while :; do
     if grep -Fqx 'version=2' "$ROOT/var/lib/orchestella/provision/state" 2>/dev/null \
         && grep -Fqx 'status=ready' "$ROOT/var/lib/orchestella/provision/state" \
         && grep -Fqx systemd "$ROOT/proc/1/comm" \
-        && [ ! -d "$ROOT/run/orchestella-provision.lock" ] \
-        && command_run systemctl is-active --quiet dbus.service ssh.service; then break; fi
+        && [ ! -d "$ROOT/run/orchestella-provision.lock" ]; then
+        if grep -Fqx 'runtime=uml' "$ROOT/var/lib/orchestella/provision/state" 2>/dev/null; then
+            if command_run systemctl is-active --quiet dbus.service orchestella-guest-agent.service; then break; fi
+        elif command_run systemctl is-active --quiet dbus.service ssh.service; then
+            break
+        fi
+    fi
     elapsed=$((elapsed + 1)); [ "$elapsed" -lt 600 ] || failure base-wait-timeout waiting-for-base
     sleep 1
 done
@@ -3320,10 +3331,16 @@ command -v python3 >/dev/null 2>&1 || failure python3-unavailable bootstrap
 cleanup
 trap - EXIT INT TERM HUP
 if [ -n "$ROOT" ]; then
-    exec python3 -B "$PAYLOAD/profilectl.py" --test-root "$ROOT" --test-runner "$RUNNER" install "$profile"
+    python3 -B "$PAYLOAD/profilectl.py" --test-root "$ROOT" --test-runner "$RUNNER" install "$profile" </dev/null >/dev/null 2>&1
+else
+    python3 -B "$PAYLOAD/profilectl.py" install "$profile" </dev/null >/dev/null 2>&1
 fi
-exec python3 -B "$PAYLOAD/profilectl.py" install "$profile"
-ORCHESTELLA_FEATURE_9C337F922D6B31C4
+code="$?"
+if [ "$code" -ne 0 ] && [ ! -f "$DIR/$profile.json" ]; then
+    write_state failed profilectl-handoff-failed bootstrap-python
+fi
+exit "$code"
+ORCHESTELLA_FEATURE_CFEC2F0E26607B05
     chmod 0755 "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" "$1/usr/local/lib/orchestella/bootstrap-python.sh" || return 1
     cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_1E6F2E180A2101BE' || return 1

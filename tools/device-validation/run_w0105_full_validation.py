@@ -48,6 +48,20 @@ REQUIRED_FUNCTIONAL_CHECKS: tuple[str, ...] = (
     "fault_and_compat",
 )
 
+# W02·04: real-click App control-plane mode. Each action boots cleanly from
+# STOPPED and shuts down cleanly via the App UI to STOPPED, so
+# residual_allowance stays 0 throughout and debian_full_chain is enforced in
+# the W02·04 required check gate.
+W0204_CONTROL_PLANE_MODE = "w0204_control_plane"
+W0204_REQUIRED_FUNCTIONAL_CHECKS: tuple[str, ...] = (
+    "preflight",
+    "w0204_wizard_create",
+    "w0204_feature_online",
+    "w0204_offline_leg",
+    "w0204_recovery_cycle",
+    "debian_full_chain",
+)
+
 DEBIAN_CLOCK_WINDOWS: tuple[tuple[str, str], ...] = (
     ("bridge_ready", "t0_to_bridge_ready_ms"),
     ("systemd_ready", "t0_to_systemd_ready_ms"),
@@ -916,7 +930,9 @@ def evaluate_w0105_gate(
     missing_reasons_by_page_size: dict[int, str] | None = None,
     require_provenance: bool = False,
     expected_provenance_digest: str | None = None,
+    required_checks: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
+    required = required_checks if required_checks is not None else REQUIRED_FUNCTIONAL_CHECKS
     selection = prov.validate_and_select_ledger(
         records,
         require_provenance=require_provenance,
@@ -989,7 +1005,7 @@ def evaluate_w0105_gate(
         func_summary: dict[str, Any] = {}
         func_failed = False
         func_incomplete = False
-        for req_name in REQUIRED_FUNCTIONAL_CHECKS:
+        for req_name in required:
             row = latest_func.get(req_name)
             if row is None:
                 func_incomplete = True
@@ -1028,7 +1044,7 @@ def evaluate_w0105_gate(
 
         # Optional functional / reference checks (e.g. debian_bench_prepare, qemu_debian_ref)
         for name, row in sorted(latest_func.items()):
-            if name in REQUIRED_FUNCTIONAL_CHECKS:
+            if name in required:
                 continue
             st = str(row.get("status") or "FAIL").upper()
             fail_att = func_attempts[name]["fail"]
@@ -1664,6 +1680,13 @@ def _write_gate_summary(
         if isinstance(manifest_digest, str) and manifest_digest:
             expected_digest = manifest_digest
             manifest_anchor = "anchored"
+    required_checks = REQUIRED_FUNCTIONAL_CHECKS
+    if mode == W0204_CONTROL_PLANE_MODE:
+        # The control-plane mode carries no perf buckets; its acceptance is the
+        # real-click action chain itself.
+        required_checks = W0204_REQUIRED_FUNCTIONAL_CHECKS
+        min_debian_cold_warm = 0
+        min_alpine_pairs = 0
     summary = evaluate_w0105_gate(
         load_ledger(ledger_path),
         apk_verification=apk_verification,
@@ -1673,6 +1696,7 @@ def _write_gate_summary(
         min_alpine_pairs=min_alpine_pairs,
         require_provenance=require_provenance,
         expected_provenance_digest=expected_digest,
+        required_checks=required_checks,
     )
     summary["manifest_anchor"] = manifest_anchor
     summary["run_id"] = run_id
@@ -1703,7 +1727,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         default="all",
-        choices=("smoke", "full_chain", "fault_and_compat", "debian_bench", "alpine_paired", "qemu_ref", "all"),
+        choices=(
+            "smoke",
+            "full_chain",
+            "fault_and_compat",
+            "debian_bench",
+            "alpine_paired",
+            "qemu_ref",
+            W0204_CONTROL_PLANE_MODE,
+            "all",
+        ),
     )
     parser.add_argument("--resume", action="store_true", help="Resume an existing v2 evidence dir after strict provenance diff")
     parser.add_argument("--skip-install", action="store_true", help="Skip install/staging and verify on-device APKs, instrumentation, and inputs")
@@ -2009,7 +2042,13 @@ def run_cli(
                     stamped.append(r)
                 append_ledger_records(ledger_path, stamped)
 
-            def exec_functional(check_name: str, action_name: str, timeout: int = 1800) -> dict[str, Any]:
+            def exec_functional(
+                check_name: str,
+                action_name: str,
+                timeout: int = 1800,
+                residual_allowance: int = 0,
+                cleanup_residuals: bool = True,
+            ) -> dict[str, Any]:
                 sid = f"p{ps}-func-{check_name}"
                 if args.resume and sid in passed_sids:
                     for existing_row in reversed(all_ledger_rows):
@@ -2025,11 +2064,15 @@ def run_cli(
                     instrumentation_component=target.instrumentation_component,
                 )
                 dur = int((time.monotonic() - t0) * 1000)
-                res_procs = _check_residual_processes(adb, qa_package=target.app_package)
+                res_procs = _check_residual_processes(
+                    adb,
+                    qa_package=target.app_package,
+                    cleanup=cleanup_residuals,
+                )
                 passed = (
                     proc.returncode == 0
                     and parsed["result"].get("w0105_status") == "PASS"
-                    and len(res_procs) == 0
+                    and len(res_procs) <= residual_allowance
                 )
                 detail = parsed["result"].get("w0105_summary") if passed else _instrument_failure_detail(proc, parsed)
                 if not detail:
@@ -2041,9 +2084,13 @@ def run_cli(
                     device_alias=alias,
                     status="PASS" if passed else "FAIL",
                     detail=detail,
-                    residual_count=len(res_procs),
+                    # Record only residuals beyond the action's allowance: a live
+                    # UML guest is expected across W02·04 control-plane actions.
+                    residual_count=max(0, len(res_procs) - residual_allowance),
                     extras={
                         "host_duration_ms": dur,
+                        "raw_residual_process_count": len(res_procs),
+                        "residual_allowance": residual_allowance,
                         "result_fields": {k: sanitize_text(v, max_len=240) for k, v in parsed["result"].items()},
                     },
                 )
@@ -2053,6 +2100,139 @@ def run_cli(
             if args.mode == "smoke":
                 exec_functional("preflight", "preflight", timeout=180)
                 exec_functional("normal_entry_check", "normal_entry_check", timeout=180)
+            elif args.mode == W0204_CONTROL_PLANE_MODE:
+                def _w0204_device_mutation(action: str) -> None:
+                    prov.append_jsonl_atomic(
+                        args.evidence_dir / "run-actions.jsonl",
+                        [{
+                            "kind": "device_mutation",
+                            "action": action,
+                            "at_utc": utc_now_iso(),
+                            "run_id": run_id,
+                            "mode": args.mode,
+                        }],
+                    )
+
+                def _read_global_setting(key: str) -> str:
+                    res = adb.run("shell", "settings", "get", "global", key, check=False, timeout=15)
+                    return (res.stdout or "").strip()
+
+                def _wake_and_unlock() -> None:
+                    adb.run("shell", "input", "keyevent", "KEYCODE_WAKEUP", check=False, timeout=15)
+                    adb.run("shell", "wm", "dismiss-keyguard", check=False, timeout=15)
+
+                def _wait_online(timeout_s: float = 30.0) -> None:
+                    deadline = time.monotonic() + timeout_s
+                    while time.monotonic() < deadline:
+                        res = adb.run(
+                            "shell", "ping", "-c", "1", "-W", "3", "223.5.5.5",
+                            check=False, timeout=10,
+                        )
+                        if res.returncode == 0:
+                            return
+                        time.sleep(1.5)
+
+                def _pull_w0204_evidence() -> None:
+                    dest_root = args.evidence_dir / "device-w0204-evidence"
+                    listing = adb.run(
+                        "shell", "run-as", target.app_package,
+                        "find", "files/w0204-evidence", "-type", "f",
+                        check=False, timeout=20,
+                    )
+                    if listing.returncode != 0:
+                        return
+                    for raw_line in (listing.stdout or "").splitlines():
+                        rel = raw_line.strip()
+                        if not rel.startswith("files/w0204-evidence/"):
+                            continue
+                        sub = rel[len("files/w0204-evidence/"):]
+                        if ".." in Path(sub).parts:
+                            continue
+                        out_file = dest_root / sub
+                        out_file.parent.mkdir(parents=True, exist_ok=True)
+                        proc = subprocess.run(
+                            [
+                                adb.adb_path, "-s", adb.serial,
+                                "exec-out", "run-as", target.app_package, "cat", rel,
+                            ],
+                            capture_output=True,
+                            check=False,
+                            timeout=30,
+                        )
+                        if proc.returncode == 0 and proc.stdout:
+                            out_file.write_bytes(proc.stdout)
+
+                orig_wifi_on = _read_global_setting("wifi_on")
+                orig_stay_on = _read_global_setting("stay_on_while_plugged_in")
+                try:
+                    adb.run(
+                        "shell", "settings", "put", "global", "stay_on_while_plugged_in", "3",
+                        check=False, timeout=15,
+                    )
+                    _wake_and_unlock()
+                    if orig_wifi_on == "0":
+                        _w0204_device_mutation("wifi_enable")
+                        adb.run("shell", "svc", "wifi", "enable", check=True, timeout=30)
+                        _wait_online(30.0)
+
+                    exec_functional(
+                        "preflight", "preflight", timeout=180,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0204_wizard_create", "w0204_wizard_create", timeout=1800,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0204_feature_online", "w0204_feature_online", timeout=1800,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _w0204_device_mutation("wifi_disable")
+                    adb.run("shell", "svc", "wifi", "disable", check=True, timeout=30)
+                    time.sleep(5.0)
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0204_offline_leg", "w0204_offline_leg", timeout=1500,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _w0204_device_mutation("wifi_enable")
+                    adb.run("shell", "svc", "wifi", "enable", check=True, timeout=30)
+                    _wait_online(30.0)
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0204_recovery_cycle", "w0204_recovery_cycle", timeout=1800,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _stage_inputs_on_device(adb, args.debian_tar, args.fixtures_dir, qa_package=target.app_package)
+                    _w0204_device_mutation("wifi_disable")
+                    adb.run("shell", "svc", "wifi", "disable", check=True, timeout=30)
+                    time.sleep(5.0)
+                    exec_functional(
+                        "debian_full_chain", "debian_full_chain", timeout=2400,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                finally:
+                    try:
+                        _pull_w0204_evidence()
+                    except Exception as pull_exc:
+                        print(
+                            f"WARN: failed to pull w0204-evidence: {pull_exc}",
+                            file=sys.stderr,
+                        )
+                    if orig_wifi_on == "0":
+                        _w0204_device_mutation("wifi_restore_disable")
+                        adb.run("shell", "svc", "wifi", "disable", check=False, timeout=30)
+                    else:
+                        _w0204_device_mutation("wifi_restore_enable")
+                        adb.run("shell", "svc", "wifi", "enable", check=False, timeout=30)
+                        _wait_online(20.0)
+                    if orig_stay_on.isdigit():
+                        adb.run(
+                            "shell", "settings", "put", "global", "stay_on_while_plugged_in", orig_stay_on,
+                            check=False, timeout=15,
+                        )
             else:
                 if args.mode in ("full_chain", "all"):
                     exec_functional("preflight", "preflight", timeout=180)

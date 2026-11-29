@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.nyzeep.orchestella.AvfHostFactsProbe
 import io.github.nyzeep.orchestella.BadgeCopy
+import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DistroInstanceCreator
 import io.github.nyzeep.orchestella.DistroMirrorCatalog
 import io.github.nyzeep.orchestella.DistroMirrorProvisioner
@@ -32,6 +33,7 @@ import io.github.nyzeep.orchestella.MirrorSpeedTester
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
+import io.github.nyzeep.orchestella.UmlKernelAssets
 import io.github.nyzeep.orchestella.UmlReleaseEvidenceCatalog
 import io.github.nyzeep.orchestella.WizardAvfDiagnostics
 import io.github.nyzeep.orchestella.WizardDraft
@@ -46,6 +48,9 @@ import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
 import io.github.nyzeep.orchestella.runtime.network.download.DownloadProgressCallback
 import io.github.nyzeep.orchestella.runtime.network.download.MirrorHealthProbe
@@ -55,6 +60,7 @@ import java.net.NetworkInterface
 import java.net.URI
 import java.util.Locale
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -208,6 +214,7 @@ class WizardController(
         deviceFloor = deviceFloorAssessment,
         umlPreflight = umlPreflightFacts,
         promotionEvidence = UmlReleaseEvidenceCatalog.current(),
+        isolatedQaFullProfileEnabled = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
     )
 
     // ------------------------------------------------------------------
@@ -231,6 +238,7 @@ class WizardController(
         WizardDraft.fromModel(previous).applyTo(model)
         refreshRamSuggestion()
         revalidateStorage()
+        probeStandaloneUmlPreflight()
         render()
     }
 
@@ -377,6 +385,13 @@ class WizardController(
         }
         val selectable = state.value.hardware.executionStrategy?.selectableStrategies.orEmpty()
         if (strategy !in selectable) return
+        if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+            state.value.hardware.executionStrategy?.resolvedUmlKernelProfile ==
+            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64 &&
+            model.hardwareConfig.cpuCores() < UmlLaunchSpec.MIN_SMP_VCPUS
+        ) {
+            model.updateCpuCores(UmlLaunchSpec.MIN_SMP_VCPUS)
+        }
         model.selectExecutionStrategy(strategy)
         render()
     }
@@ -563,17 +578,31 @@ class WizardController(
             try {
                 val targetPath = context.filesDir.toPath().resolve("distro-inputs")
                     .resolve(manifest.rootfsFileName())
-                val mirrors = DistroMirrorCatalog.mirrorsFor(manifest)
-                val engine = ResilientDownloadEngine()
-                // 先排序后拉第一字节：目录是 CN-first，VPN 用户不该陪死节点耗时间。
-                val ranked = withContext(Dispatchers.IO) { MirrorHealthProbe.rankMirrors(mirrors) }
-                liveCreationStatus = liveCreationStatus?.copy(
-                    speedEtaLine = context.getString(R.string.wizard_download_probing, mirrors.size),
-                    mirrorLine = "镜像节点：${ranked.firstOrNull() ?: "--"}",
-                )
-                render()
-                withContext(Dispatchers.IO) {
-                    engine.download(ranked, targetPath, manifest.sha256(), progressCallback())
+                val alreadyStagedVerified = withContext(Dispatchers.IO) {
+                    Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS) &&
+                        Files.size(targetPath) == manifest.sizeBytes() &&
+                        UmlKernelAssets.sha256Hex(targetPath.toFile())
+                            .equals(manifest.sha256(), ignoreCase = true)
+                }
+                if (alreadyStagedVerified) {
+                    liveCreationStatus = liveCreationStatus?.copy(
+                        speedEtaLine = "已验证本地发行版镜像（SHA-256 命中）",
+                        mirrorLine = "镜像节点：本地已暂存种子",
+                    )
+                    render()
+                } else {
+                    val mirrors = DistroMirrorCatalog.mirrorsFor(manifest)
+                    val engine = ResilientDownloadEngine()
+                    // 先排序后拉第一字节：目录是 CN-first，VPN 用户不该陪死节点耗时间。
+                    val ranked = withContext(Dispatchers.IO) { MirrorHealthProbe.rankMirrors(mirrors) }
+                    liveCreationStatus = liveCreationStatus?.copy(
+                        speedEtaLine = context.getString(R.string.wizard_download_probing, mirrors.size),
+                        mirrorLine = "镜像节点：${ranked.firstOrNull() ?: "--"}",
+                    )
+                    render()
+                    withContext(Dispatchers.IO) {
+                        engine.download(ranked, targetPath, manifest.sha256(), progressCallback())
+                    }
                 }
                 liveCreationPhase = CreationPhase.Provisioning
                 liveCreationStatus = liveCreationStatus?.copy(
@@ -698,6 +727,14 @@ class WizardController(
         } else {
             model.hardwareConfig
         }
+        val kernelProfileId = if (
+            executionIdentity.strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+            strategyUi?.resolvedUmlKernelProfile != null
+        ) {
+            UmlKernelPayloadContract.descriptorFor(strategyUi.resolvedUmlKernelProfile).profileId()
+        } else {
+            null
+        }
         val createdInstance = Files.newInputStream(targetPath).use { input ->
             creator.create(
                 input,
@@ -706,6 +743,7 @@ class WizardController(
                 model.userConfig,
                 deviceFloorAssessment,
                 executionIdentity,
+                kernelProfileId,
             )
         }
         GuestFeatureSelections.save(context, createdInstance.id(), selectedProfiles)
@@ -849,12 +887,34 @@ class WizardController(
      * 与编译伴跑面（UmlFaceStatusRegistry）完全解耦。
      */
     private fun probeStandaloneUmlPreflight() {
+        val targetDistro = model.distroId
+        val fullProfileQa = BuildConfig.IS_ISOLATED_QA_BUILD &&
+            BuildConfig.UML_BUNDLED_FULL_PROFILE &&
+            UmlDistroCapabilityCatalog.evaluate(
+                targetDistro,
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            ).isCreatable() &&
+            !UmlDistroCapabilityCatalog.evaluate(
+                targetDistro,
+                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+            ).isCreatable()
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                StandaloneUmlPreflightProbe.forAndroid(context).probe()
+                if (fullProfileQa) {
+                    StandaloneUmlPreflightProbe.forAndroid(
+                        context,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        targetDistro,
+                        false,
+                    ).probe()
+                } else {
+                    StandaloneUmlPreflightProbe.forAndroid(context).probe()
+                }
             }
-            umlPreflightFacts = result
-            render()
+            if (model.distroId == targetDistro) {
+                umlPreflightFacts = result
+                render()
+            }
         }
     }
 

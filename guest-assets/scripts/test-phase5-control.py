@@ -33,6 +33,8 @@ def main():
             ("fps-is-not-faked", "ORCHESTELLA/DISPLAY FPS 60", "display-fps-unavailable"),
             ("unsupported-feature-version", "ORCHESTELLA/FEATURES 2 PROBE podman", "unsupported-feature-version"),
             ("unknown-feature-rejected", "ORCHESTELLA/FEATURES 1 INSTALL shell", "unsupported-feature-command"),
+            ("docker-engine-accepted-profile", "ORCHESTELLA/FEATURES 1 STATUS docker-engine", "features-unavailable"),
+            ("docker-engine-expose-rejected", "ORCHESTELLA/FEATURES 1 EXPOSE docker-engine", "unsupported-feature-command"),
             ("arbitrary-action-rejected", "ORCHESTELLA/FEATURES 1 EXEC podman", "unsupported-feature-command"),
             ("extra-fields-rejected", "ORCHESTELLA/FEATURES 1 INSTALL podman anything", "malformed-command"),
             ("unknown-command-keeps-control", "ORCHESTELLA/UNKNOWN", "unsupported-command"),

@@ -145,6 +145,99 @@ def _passing_functional_rows(host_page_size: int = 4096) -> list[dict[str, Any]]
     ]
 
 
+def _w0204_functional_row(check_name: str, status: str = "PASS") -> dict[str, Any]:
+    return {
+        "record_type": "functional_check",
+        "run_id": "run-0001",
+        "sample_id": f"p4096-func-{check_name}",
+        "check_name": check_name,
+        "host_page_size": 4096,
+        "device_alias": w0105.PAGE_SIZE_ALIASES[4096],
+        "status": status,
+        "attempts": 1,
+        # Every W02·04 control-plane action starts from STOPPED and cleanly UI-stops
+        # to STOPPED, so residual_process_count must stay 0 (residual_allowance=0).
+        "residual_process_count": 0,
+        "timestamp_utc": "2026-11-28T09:00:00Z",
+    }
+
+
+class TestW0204ControlPlaneGate(unittest.TestCase):
+    def test_w0204_mode_gate_passes_with_only_its_action_chain(self) -> None:
+        self.assertIn("debian_full_chain", w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS)
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS
+        ]
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            required_checks=w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["by_page_size"]["4096"]["verdict"], "PASS")
+        self.assertEqual(summary["overall_verdict"], "PASS_4K_ONLY_PENDING_16K")
+        self.assertEqual(summary["wave_receipt"]["counts"]["FAIL"], 0)
+        self.assertEqual(summary["wave_receipt"]["counts"]["MISSING"], 1)
+
+    def test_w0204_gate_incomplete_without_debian_full_chain(self) -> None:
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS
+            if name != "debian_full_chain"
+        ]
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            required_checks=w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["by_page_size"]["4096"]["verdict"], "INCOMPLETE")
+        self.assertEqual(
+            summary["by_page_size"]["4096"]["functional_checks"]["debian_full_chain"]["status"],
+            "MISSING",
+        )
+
+    def test_w0204_rows_leave_default_chain_incomplete(self) -> None:
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS
+        ]
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["by_page_size"]["4096"]["verdict"], "INCOMPLETE")
+        self.assertEqual(
+            summary["by_page_size"]["4096"]["functional_checks"]["normal_entry_check"]["status"],
+            "MISSING",
+        )
+
+    def test_w0204_failed_offline_leg_fails_gate(self) -> None:
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS
+        ]
+        rows.append(_w0204_functional_row("w0204_offline_leg", status="FAIL"))
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            required_checks=w0105.W0204_REQUIRED_FUNCTIONAL_CHECKS,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["overall_verdict"], "FAIL")
+        self.assertEqual(summary["wave_receipt"]["counts"]["FAIL"], 1)
+
+
 class TestRerunPreservesHistory(unittest.TestCase):
     def test_rerun_does_not_erase_prior_fail_or_timeout_from_ledger_or_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -335,42 +335,22 @@ android {
         }
     }
 
-    if (buildChannel == "qa" && buildPurpose == "w303") {
+    // Isolated-QA androidTest source set per purpose. Later waves may reuse an
+    // earlier probe source set: W02·03 and W02·04 drive the W01·05
+    // full-validation probe instrumentation under their own applicationId.
+    val qaPurposeAndroidTestDir: String? = when (buildPurpose) {
+        "w303" -> "w303Qa"
+        "w304" -> "w304Qa"
+        "w305" -> "w305Qa"
+        "w0103" -> "w0103Qa"
+        "w0104" -> "w0104Qa"
+        "w0105", "w0203", "w0204" -> "w0105Qa"
+        else -> null
+    }
+    if (buildChannel == "qa" && qaPurposeAndroidTestDir != null) {
         sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w303Qa/AndroidManifest.xml")
-            java.srcDir("src/w303Qa/java")
-        }
-    } else if (buildChannel == "qa" && buildPurpose == "w304") {
-        sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w304Qa/AndroidManifest.xml")
-            java.srcDir("src/w304Qa/java")
-        }
-    } else if (buildChannel == "qa" && buildPurpose == "w305") {
-        sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w305Qa/AndroidManifest.xml")
-            java.srcDir("src/w305Qa/java")
-        }
-    } else if (buildChannel == "qa" && buildPurpose == "w0103") {
-        sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w0103Qa/AndroidManifest.xml")
-            java.srcDir("src/w0103Qa/java")
-        }
-    } else if (buildChannel == "qa" && buildPurpose == "w0104") {
-        sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w0104Qa/AndroidManifest.xml")
-            java.srcDir("src/w0104Qa/java")
-        }
-    } else if (buildChannel == "qa" && buildPurpose == "w0105") {
-        sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w0105Qa/AndroidManifest.xml")
-            java.srcDir("src/w0105Qa/java")
-        }
-    } else if (buildChannel == "qa" && buildPurpose == "w0203") {
-        // W02·03 reuses the W01·05 full-validation probe source set; the runner drives the
-        // same instrumentation class under the new isolated QA package name.
-        sourceSets.getByName("androidTest") {
-            manifest.srcFile("src/w0105Qa/AndroidManifest.xml")
-            java.srcDir("src/w0105Qa/java")
+            manifest.srcFile("src/$qaPurposeAndroidTestDir/AndroidManifest.xml")
+            java.srcDir("src/$qaPurposeAndroidTestDir/java")
         }
     }
 
@@ -996,6 +976,9 @@ dependencies {
     // DV-PVM-02: the QA instrumentation bridges the payload's vsock port with
     // the production DistccTcpVsockBridge instead of a second byte pump.
     androidTestImplementation(project(":runtime:fastlane-distcc"))
+    // W02·04: the QA full-validation probe drives the production wizard and
+    // feature screens with real clicks (androidTest-only; never on main).
+    androidTestImplementation(libs.uiautomator)
     testImplementation(libs.junit)
     // Zero-device UI verification (UI3-11): Roborazzi captures Compose trees
     // through Robolectric's NATIVE graphics on the JVM.

@@ -402,6 +402,74 @@ class WizardUiStateContractTest {
         shouldShowCard = true,
     )
 
+    // ---------- W02·04 QA Debian UML 完整档准入与 vCPU 门禁 ----------
+
+    @Test
+    fun qaFullProfileEnablesDebianUserModeKernelOptInAndEnforcesTwoVcpuMinimum() {
+        val debianManifest = DistroCatalogRegistry.getInstance().get("debian")!!
+        val debian = InstanceCreationWizardModel(
+            distroId = "debian",
+            distroVersion = debianManifest.version(),
+            hardwareProfile = profile,
+        ).apply {
+            nextStep()
+            nextStep()
+        }
+        debian.updateCpuCores(1)
+        val floor = io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.evaluate(
+            io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.DeviceProfile(
+                io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.MINIMUM_SDK,
+                listOf("arm64-v8a"),
+                8L * GB,
+                true,
+            ),
+        )
+        val readyPreflight = io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            4096,
+            25L,
+            "full-profile ready",
+        )
+
+        // 标准非 QA 构建必须严格 fail-closed：即使 4KB+preflight 就绪也不开放 USER_MODE_KERNEL。
+        val standardFacts = WizardFacts(
+            availableBytes = 64L * GB,
+            deviceFloor = floor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = false,
+        )
+        val standardStrategy = WizardUiState.of(debian, standardFacts).hardware.executionStrategy!!
+        assertFalse(standardStrategy.umlSelectable)
+        assertNull(standardStrategy.resolvedUmlKernelProfile)
+
+        // QA 完整档启用时，Debian 提供可选 USER_MODE_KERNEL，解析为 FULL_SMP_ARM64。
+        val qaFacts = standardFacts.copy(isolatedQaFullProfileEnabled = true)
+        val qaBeforeSelect = WizardUiState.of(debian, qaFacts)
+        assertTrue(qaBeforeSelect.hardware.executionStrategy!!.umlSelectable)
+        assertEquals(
+            io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            qaBeforeSelect.hardware.executionStrategy!!.resolvedUmlKernelProfile,
+        )
+
+        // 选中 USER_MODE_KERNEL 但 vCPU=1 时，徽标报 Error 且拦截下一步。
+        debian.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val qaSingleCore = WizardUiState.of(debian, qaFacts)
+        assertTrue(qaSingleCore.hardware.badge is HardwareBadge.Error)
+        assertFalse(qaSingleCore.canProceed)
+
+        // vCPU>=2 后允许创建。
+        debian.updateCpuCores(2)
+        val qaTwoCores = WizardUiState.of(debian, qaFacts)
+        assertTrue(qaTwoCores.hardware.badge !is HardwareBadge.Error)
+        assertTrue(qaTwoCores.canProceed)
+
+        // Podman 与 UML Debian 完整档互斥，勾选后须收紧回不可选。
+        debian.setOptionalProfiles(desktop = false, podman = true, editor = false)
+        val qaWithPodman = WizardUiState.of(debian, qaFacts)
+        assertFalse(qaWithPodman.hardware.executionStrategy!!.umlSelectable)
+        assertNull(qaWithPodman.hardware.executionStrategy!!.resolvedUmlKernelProfile)
+    }
+
     companion object {
         private const val GB = 1024L * 1024L * 1024L
         private const val MB = 1024L * 1024L

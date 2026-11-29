@@ -485,12 +485,20 @@ class InstanceDetailActivity : AppCompatActivity() {
         ipAddressText.text = "IP: ${state.ipAddress}"
 
         btnTerminal.isEnabled = state.canOpenTerminal && hasSession && !busy
-        btnDesktop.isEnabled = hasSession && !busy && state.allowsDesktopEntry
+        btnDesktop.isEnabled = hasSession && !busy && state.allowsFeatureControlPlaneEntry
         btnDesktop.text = getString(
-            if (state.allowsDesktopEntry) R.string.detail_btn_desktop_tools else R.string.detail_btn_cli_only,
+            when {
+                state.allowsDesktopEntry -> R.string.detail_btn_desktop_tools
+                state.allowsFeatureControlPlaneEntry -> R.string.detail_btn_feature_control
+                else -> R.string.detail_btn_cli_only
+            },
         )
         btnDesktop.contentDescription = getString(
-            if (state.allowsDesktopEntry) R.string.detail_cd_desktop_tools else R.string.detail_cd_no_graphics,
+            when {
+                state.allowsDesktopEntry -> R.string.detail_cd_desktop_tools
+                state.allowsFeatureControlPlaneEntry -> R.string.detail_cd_feature_control
+                else -> R.string.detail_cd_no_graphics
+            },
         )
         btnPower.isEnabled = !busy && (hasSession || (state.canPowerOn && !launching))
         if (powerOperationPending.get()) {
