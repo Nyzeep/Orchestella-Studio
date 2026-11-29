@@ -346,20 +346,23 @@ public final class DistroMirrorProvisioner {
                 + "deb " + securityBase + " " + codename + "-security main contrib non-free non-free-firmware\n";
     }
 
+    private static final String UBUNTU_ARCHIVE_SIGNED_BY =
+            "[signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg]";
+
     private static String generateUbuntuSources(String distroVersion, MirrorSource source) {
         String codename = parseUbuntuCodename(distroVersion);
         if (source == MirrorSource.MULTI_TIER) {
             return "# orchestella-mirror-policy=multi-tier\n# Orchestella Multi-Tier Mirror Configuration (Ubuntu)\n"
                     + "# Tier 1: Aliyun Cloud (国内极速云镜像)\n"
-                    + "deb https://mirrors.aliyun.com/ubuntu-ports/ " + codename + " main restricted universe multiverse\n"
-                    + "deb https://mirrors.aliyun.com/ubuntu-ports/ " + codename + "-updates main restricted universe multiverse\n"
-                    + "deb https://mirrors.aliyun.com/ubuntu-ports/ " + codename + "-security main restricted universe multiverse\n\n"
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " https://mirrors.aliyun.com/ubuntu-ports/ " + codename + " main restricted universe multiverse\n"
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " https://mirrors.aliyun.com/ubuntu-ports/ " + codename + "-updates main restricted universe multiverse\n"
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " https://mirrors.aliyun.com/ubuntu-ports/ " + codename + "-security main restricted universe multiverse\n\n"
                     + "# Tier 2: Tsinghua TUNA (教育网骨干加速)\n"
-                    + "deb https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ " + codename + " main restricted universe multiverse\n"
-                    + "deb https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ " + codename + "-updates main restricted universe multiverse\n\n"
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ " + codename + " main restricted universe multiverse\n"
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ " + codename + "-updates main restricted universe multiverse\n\n"
                     + "# Tier 3: Official Upstream (官方兜底保障)\n"
-                    + "deb http://ports.ubuntu.com/ubuntu-ports/ " + codename + " main restricted universe multiverse\n"
-                    + "deb http://ports.ubuntu.com/ubuntu-ports/ " + codename + "-security main restricted universe multiverse\n";
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " http://ports.ubuntu.com/ubuntu-ports/ " + codename + " main restricted universe multiverse\n"
+                    + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " http://ports.ubuntu.com/ubuntu-ports/ " + codename + "-security main restricted universe multiverse\n";
         }
 
         String base;
@@ -392,9 +395,9 @@ public final class DistroMirrorProvisioner {
                 break;
         }
 
-        return "deb " + base + " " + codename + " main restricted universe multiverse\n"
-                + "deb " + base + " " + codename + "-updates main restricted universe multiverse\n"
-                + "deb " + securityBase + " " + codename + "-security main restricted universe multiverse\n";
+        return "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " " + base + " " + codename + " main restricted universe multiverse\n"
+                + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " " + base + " " + codename + "-updates main restricted universe multiverse\n"
+                + "deb " + UBUNTU_ARCHIVE_SIGNED_BY + " " + securityBase + " " + codename + "-security main restricted universe multiverse\n";
     }
 
     private static String generateArchMirrorlist(MirrorSource source) {

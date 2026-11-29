@@ -49,7 +49,9 @@ public class DistroMirrorProvisionerTest {
         // Tier 3: Official
         assertTrue(multiTier.contains("ports.ubuntu.com/ubuntu-ports/"));
         assertTrue(multiTier.contains("noble-security"));
+        assertTrue(multiTier.contains("[signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg]"));
         assertFalse(multiTier.contains("archive.ubuntu.com"));
+        assertFalse(multiTier.contains("trusted=yes"));
     }
 
     @Test
@@ -112,6 +114,7 @@ public class DistroMirrorProvisionerTest {
         String ubuntu = DistroMirrorProvisioner.generateMirrorConfig("ubuntu", "22.04", DistroMirrorProvisioner.MirrorSource.OFFICIAL);
         assertTrue(ubuntu.contains("ports.ubuntu.com/ubuntu-ports/ jammy"));
         assertTrue(ubuntu.contains("jammy-security"));
+        assertTrue(ubuntu.contains("[signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg]"));
         assertFalse(ubuntu.contains("archive.ubuntu.com"));
         assertFalse(ubuntu.contains("trusted=yes"));
         String arch = DistroMirrorProvisioner.generateMirrorConfig("arch", "latest", DistroMirrorProvisioner.MirrorSource.OFFICIAL);

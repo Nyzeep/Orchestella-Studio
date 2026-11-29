@@ -1120,6 +1120,11 @@ public final class UmlInstanceRootfsProvisioner {
                     .append(user).append(" >/dev/null 2>&1'; then\n")
                     .append("    \"$BB\" chroot /mnt/target /usr/sbin/useradd -m -s /bin/bash ")
                     .append(safeUser).append(" || fail_prov useradd $?\n")
+                    .append("elif [ ! -d /mnt/target/home/").append(user).append(" ]; then\n")
+                    .append("    \"$BB\" chroot /mnt/target /bin/sh -c 'mkdir -p /home/")
+                    .append(user).append(" && chown \"$(id -u ").append(user)
+                    .append("):$(id -g ").append(user).append(")\" /home/").append(user)
+                    .append("' || fail_prov userhome $?\n")
                     .append("fi\n");
             if (guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty()) {
                 sb.append("\"$BB\" chroot /mnt/target /usr/sbin/chpasswd < /guest-assets/etc/orchestella/.provision-chpasswd || fail_prov chpasswd $?\n");
@@ -1140,13 +1145,22 @@ public final class UmlInstanceRootfsProvisioner {
         }
         if (guestSpec != null && guestSpec.hasMirrorConfig()) {
             String mirrorName = guestSpec.mirrorConfigFileName();
-            sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt\n")
+            sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt /mnt/target/var/lib/orchestella/apt-backup\n")
                     .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
                     .append(" /mnt/target/etc/apt/").append(mirrorName)
                     .append(" || fail_prov cp_mirror $?\n")
-                    .append("\"$BB\" chmod 0644 /mnt/target/etc/apt/").append(mirrorName).append("\n");
+                    .append("\"$BB\" chmod 0644 /mnt/target/etc/apt/").append(mirrorName).append("\n")
+                    .append("for deb822 in ubuntu.sources debian.sources; do\n")
+                    .append("    if [ -e \"/mnt/target/etc/apt/sources.list.d/$deb822\" ]; then\n")
+                    .append("        \"$BB\" mv \"/mnt/target/etc/apt/sources.list.d/$deb822\" ")
+                    .append("\"/mnt/target/var/lib/orchestella/apt-backup/$deb822\" || fail_prov backup_deb822 $?\n")
+                    .append("    fi\n")
+                    .append("done\n");
         }
-        sb.append("[ -L /mnt/target/bin ] && [ -L /mnt/target/lib ] && [ -L /mnt/target/sbin ] || fail_prov verify_usrmerge 1\n")
+        sb.append(": > /mnt/target/etc/machine-id 2>/dev/null || :\n")
+                .append("\"$BB\" chmod 0444 /mnt/target/etc/machine-id 2>/dev/null || :\n")
+                .append("\"$BB\" rm -f /mnt/target/var/lib/dbus/machine-id 2>/dev/null || :\n")
+                .append("[ -L /mnt/target/bin ] && [ -L /mnt/target/lib ] && [ -L /mnt/target/sbin ] || fail_prov verify_usrmerge 1\n")
                 .append("[ -x /mnt/target/sbin/init ] || \"$BB\" chroot /mnt/target /usr/bin/test -x /sbin/init || fail_prov verify_init 1\n")
                 .append("[ -x /mnt/target/usr/bin/orchestella-guest-agent ] || fail_prov verify_agent 1\n")
                 .append("[ -x /mnt/target/usr/lib/orchestella/busybox ] || fail_prov verify_busybox 1\n")

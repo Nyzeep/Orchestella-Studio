@@ -98,6 +98,34 @@ class IsolatedQaExecutionEntry(
     )
 
     /**
+     * Ensures one persistent Ubuntu 24.04 LTS (noble) instance bound to [KernelProfile.FULL_SMP_ARM64]
+     * with the >= 2-vCPU UML baseline.
+     */
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun ensurePersistentUbuntuInstance(
+        store: InstanceLifecycle.Store,
+        controller: InstanceLifecycle.Controller,
+        qaRootsDir: Path,
+        requestedId: String? = null,
+        ramMegabytes: Int = DEFAULT_DEBIAN_RAM_MB,
+        diskCapacityBytes: Long = DEFAULT_DEBIAN_DISK_BYTES,
+        hostname: String = DEFAULT_UBUNTU_QA_HOSTNAME,
+        cpuCores: Int = DEFAULT_DEBIAN_CPU_CORES,
+    ): InstanceLifecycle.Instance = ensurePersistentUmlInstance(
+        store = store,
+        controller = controller,
+        qaRootsDir = qaRootsDir,
+        requestedId = requestedId,
+        distroId = "ubuntu",
+        profile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        ramMegabytes = ramMegabytes,
+        diskCapacityBytes = diskCapacityBytes,
+        hostname = hostname,
+        cpuCores = cpuCores,
+    )
+
+    /**
      * Ensures one isolated QA Alpine instance configured with [FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL]
      * and [StorageContract.RootVolumeFormat.RAW_SPARSE] exists and is ready to launch.
      */
@@ -404,6 +432,8 @@ class IsolatedQaExecutionEntry(
         val DEFAULT_QA_HOSTNAME: String = UmlInstanceLauncher.DEFAULT_QA_HOSTNAME
         @JvmField
         val DEFAULT_DEBIAN_QA_HOSTNAME: String = UmlInstanceLauncher.DEFAULT_DEBIAN_QA_HOSTNAME
+        @JvmField
+        val DEFAULT_UBUNTU_QA_HOSTNAME: String = UmlInstanceLauncher.DEFAULT_UBUNTU_QA_HOSTNAME
         const val DEFAULT_DEBIAN_RAM_MB: Int = 1024
 
         /**

@@ -780,6 +780,130 @@ public final class UmlInstanceRootfsProvisionerTest {
     }
 
     @Test
+    public void provisionsUbuntu2404FullProfileWithTarGzNativeInitAndBackupOfDeb822Sources()
+            throws Exception {
+        Path workDir = tempFolder.newFolder("ubuntu-full").toPath();
+        Path volumesDir = Files.createDirectories(workDir.resolve("root-volumes"));
+        Path runtimeDir = Files.createDirectories(workDir.resolve("runtime"));
+        Path targetVolume = volumesDir.resolve("inst-ubu.raw");
+        Path seedTar = Files.createFile(workDir.resolve("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz"));
+        byte[] tarBytes = "SYNTHETIC_UBUNTU_TAR_GZ_PAYLOAD".getBytes(StandardCharsets.UTF_8);
+        Files.write(seedTar, tarBytes);
+        String sha = sha256(tarBytes);
+
+        Path guestInit = Path.of("..", "..", "app", "src", "main", "resources", "guest_init");
+        if (!Files.isRegularFile(guestInit)) {
+            guestInit = Path.of("app", "src", "main", "resources", "guest_init");
+        }
+        GuestFeatureBundleExtractor.Bundle bundle;
+        try (InputStream in = Files.newInputStream(guestInit)) {
+            bundle = GuestFeatureBundleExtractor.extract(in);
+        }
+
+        AtomicReference<String> provisionScript = new AtomicReference<>();
+        UmlProcessFactory fakeFactory = (spec, cols, rows) -> {
+            Path stageDir = spec.ephemeralRootDir();
+            try {
+                provisionScript.set(Files.readString(stageDir.resolve("um-command.sh")));
+                assertEquals(
+                        "deb http://ports.ubuntu.com/ubuntu-ports/ noble main restricted universe multiverse\n",
+                        Files.readString(stageDir.resolve("guest-assets/etc/apt/sources.list")));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+            writeValidExt4Magic(spec.ubd0Path(), 4L * 1024L * 1024L * 1024L);
+            String okLine = extractSuccessTokenFromScript(provisionScript.get());
+            return new FakeProvisionProcess(0, okLine + "\n", false, true);
+        };
+
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                fakeFactory,
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 8L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        String ubuntuSources =
+                "deb http://ports.ubuntu.com/ubuntu-ports/ noble main restricted universe multiverse\n";
+        UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec =
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        bundle,
+                        "orchdev",
+                        "orch-pass-u",
+                        true,
+                        "sources.list",
+                        ubuntuSources.getBytes(StandardCharsets.UTF_8));
+
+        UmlInstanceRootfsProvisioner.ProvisionRequest request =
+                new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-ubu",
+                        "gen-ubu",
+                        targetVolume,
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu",
+                                "24.04",
+                                seedTar,
+                                null,
+                                null,
+                                sha,
+                                tarBytes.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null,
+                        "/system/lib/libuml_kernel_full.so",
+                        "/system/lib/libuml_stub_full.so",
+                        runtimeDir,
+                        new Object(),
+                        (id, gen) -> true,
+                        null,
+                        UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS,
+                        500L,
+                        500L,
+                        500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        guestSpec);
+
+        UmlInstanceRootfsProvisioner.ProvisionReceipt receipt = provisioner.provision(request);
+        assertEquals("ubuntu", receipt.distroId());
+        String script = provisionScript.get();
+        assertTrue(script.contains("\"$BB\" zcat "));
+        assertTrue(script.contains("/mnt/target/var/lib/orchestella/apt-backup"));
+        assertTrue(script.contains("ubuntu.sources"));
+        assertTrue(script.contains("/mnt/target/etc/machine-id"));
+        assertTrue(script.contains("/mnt/target/var/lib/dbus/machine-id"));
+        assertTrue(script.contains("verify_init"));
+
+        // Wrong compression suffix (.tar.xz for TAR_GZ Ubuntu profile) must fail closed.
+        Path wrongFormat = workDir.resolve("ubuntu-24.04.5-uml-arm64-rootfs.tar.xz");
+        Files.write(wrongFormat, tarBytes);
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_UNSUPPORTED_ARCHIVE_FORMAT,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-ubu-badfmt",
+                        "gen-ubu-badfmt",
+                        volumesDir.resolve("bad-ubu.raw"),
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "24.04", wrongFormat, null, null, sha, tarBytes.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null,
+                        "/system/lib/libuml_kernel_full.so",
+                        "/system/lib/libuml_stub_full.so",
+                        runtimeDir,
+                        new Object(),
+                        (id, gen) -> true,
+                        null,
+                        5_000L,
+                        500L,
+                        500L,
+                        500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        guestSpec)));
+    }
+
+    @Test
     public void rejectsInsecureAptMirrorAndUnsafeUsernameBeforeTouchingDisk() {
         byte[] trustedBypass = "deb [trusted=yes] https://example.com/debian trixie main\n"
                 .getBytes(StandardCharsets.UTF_8);

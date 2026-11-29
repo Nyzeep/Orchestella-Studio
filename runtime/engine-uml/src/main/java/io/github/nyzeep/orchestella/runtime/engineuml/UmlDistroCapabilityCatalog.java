@@ -107,6 +107,25 @@ public final class UmlDistroCapabilityCatalog {
                             KernelRequirementGap.MISSING_PSI,
                             KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT),
                     "Debian 13 requires systemd (MEMCG/CGROUP_PIDS/USER_NS/PID_NS/AUTOFS_FS/BPF_SYSCALL/PSI) and lacks /bin/busybox for embedded init."),
+            "ubuntu",
+            new DistroGateVerdict(
+                    "ubuntu",
+                    "24.04",
+                    KernelProfile.FAST_UP_ARM64,
+                    DistroProfileStatus.REFUSED,
+                    "ubuntu-24.04.5-uml-arm64-rootfs.tar.gz",
+                    "73fc53a8659b8afddd6d7d095798ea69ec61b157def404fd518fbba4ff5fa6b7",
+                    50_108_016L,
+                    List.of(
+                            KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                            KernelRequirementGap.MISSING_CGROUP_PIDS,
+                            KernelRequirementGap.MISSING_USER_NS,
+                            KernelRequirementGap.MISSING_PID_NS,
+                            KernelRequirementGap.MISSING_AUTOFS_FS,
+                            KernelRequirementGap.MISSING_BPF_SYSCALL,
+                            KernelRequirementGap.MISSING_PSI,
+                            KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT),
+                    "Ubuntu 24.04 LTS requires systemd (MEMCG/CGROUP_PIDS/USER_NS/PID_NS/AUTOFS_FS/BPF_SYSCALL/PSI) and lacks /bin/busybox for embedded init."),
             "arch",
             new DistroGateVerdict(
                     "arch",
@@ -148,6 +167,17 @@ public final class UmlDistroCapabilityCatalog {
                     90_346_224L,
                     List.of(),
                     "Debian 13 (trixie) rootfs .tar.xz with native systemd /sbin/init is verified creatable on full-profile."),
+            "ubuntu",
+            new DistroGateVerdict(
+                    "ubuntu",
+                    "24.04",
+                    KernelProfile.FULL_SMP_ARM64,
+                    DistroProfileStatus.CREATABLE,
+                    "ubuntu-24.04.5-uml-arm64-rootfs.tar.gz",
+                    "73fc53a8659b8afddd6d7d095798ea69ec61b157def404fd518fbba4ff5fa6b7",
+                    50_108_016L,
+                    List.of(),
+                    "Ubuntu 24.04.5 LTS (noble) derived .tar.gz rootfs with native systemd /sbin/init is verified creatable on full-profile."),
             "arch",
             new DistroGateVerdict(
                     "arch",
@@ -199,6 +229,7 @@ public final class UmlDistroCapabilityCatalog {
         return List.of(
                 verdicts.get("alpine"),
                 verdicts.get("debian"),
+                verdicts.get("ubuntu"),
                 verdicts.get("arch"));
     }
 
@@ -230,6 +261,14 @@ public final class UmlDistroCapabilityCatalog {
             "debian",
             new DistroRuntimeSpec(
                     UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ,
+                    "/sbin/init",
+                    true,
+                    true,
+                    768,
+                    UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS),
+            "ubuntu",
+            new DistroRuntimeSpec(
+                    UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ,
                     "/sbin/init",
                     true,
                     true,

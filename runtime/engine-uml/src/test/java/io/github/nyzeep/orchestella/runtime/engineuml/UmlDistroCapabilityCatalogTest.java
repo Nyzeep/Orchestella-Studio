@@ -111,7 +111,7 @@ public final class UmlDistroCapabilityCatalogTest {
 
     @Test
     public void unverifiedOrUnknownDistrosAreRefused() {
-        for (String id : List.of("ubuntu", "fedora", "opensuse", "almalinux", "rocky", "gentoo")) {
+        for (String id : List.of("fedora", "opensuse", "almalinux", "rocky", "gentoo")) {
             UmlDistroCapabilityCatalog.DistroGateVerdict verdict =
                     UmlDistroCapabilityCatalog.evaluate(
                             id, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
@@ -122,6 +122,58 @@ public final class UmlDistroCapabilityCatalogTest {
                                     UmlDistroCapabilityCatalog.KernelRequirementGap
                                             .UNVERIFIED_ON_PROFILE));
         }
+    }
+
+    @Test
+    public void ubuntu2404IsRefusedOnFastProfileAndCreatableOnFullSmpProfile() throws Exception {
+        UmlDistroCapabilityCatalog.DistroGateVerdict fast =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "ubuntu", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, fast.status());
+        assertEquals("ubuntu", fast.distroId());
+        assertEquals("24.04", fast.version());
+        assertEquals("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz", fast.expectedFileName());
+        assertEquals(
+                "73fc53a8659b8afddd6d7d095798ea69ec61b157def404fd518fbba4ff5fa6b7",
+                fast.expectedSha256());
+        assertEquals(50_108_016L, fast.expectedSizeBytes());
+        assertTrue(
+                fast.missingRequirements()
+                        .containsAll(
+                                List.of(
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_PIDS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_USER_NS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_PID_NS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT)));
+
+        UmlDistroCapabilityCatalog.DistroGateVerdict full =
+                UmlDistroCapabilityCatalog.requireCreatable(
+                        "ubuntu", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE, full.status());
+        assertEquals("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz", full.expectedFileName());
+        assertTrue(full.missingRequirements().isEmpty());
+
+        UmlDistroRuntimeProfile runtime =
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        "ubuntu", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ, runtime.archiveFormat());
+        assertTrue(runtime.archiveFormat().matchesFileName("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz"));
+        assertFalse(runtime.archiveFormat().matchesFileName("ubuntu-24.04.5-uml-arm64-rootfs.tar.xz"));
+        assertTrue(runtime.usesNativeSystemdInit());
+        assertEquals("/sbin/init", runtime.nativeInitPath());
+        assertTrue(runtime.requiresGuestAgent());
+        assertEquals("qa-uml-ubuntu", runtime.defaultQaHostname());
+        assertEquals(768, runtime.provisionMemMb());
+        assertEquals(
+                UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS,
+                runtime.provisionTimeoutMs());
+        assertTrue(runtime.requiresIsolatedQaChannel());
+        assertTrue(
+                UmlDistroCapabilityCatalog.listKnownForProfile(
+                                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                        .stream()
+                        .anyMatch(v -> "ubuntu".equals(v.distroId()) && v.isCreatable()));
     }
 
     @Test

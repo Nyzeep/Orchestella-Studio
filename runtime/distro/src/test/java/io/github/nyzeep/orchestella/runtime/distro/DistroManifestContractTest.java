@@ -19,6 +19,7 @@ public final class DistroManifestContractTest {
         rejectsADeclaredSizeMismatchBeforeItCanBeProvisioned();
         rejectsAChangingOrNonHttpsSource();
         acceptsOfficialDebianManifest();
+        acceptsOfficialUbuntuUmlManifest();
         verifiesDebianInputWhenShaAndSizeMatch();
         rejectsTamperedDebianInputBeforeItCanBeProvisioned();
         rejectsDebianDeclaredSizeMismatchBeforeItCanBeProvisioned();
@@ -101,6 +102,22 @@ public final class DistroManifestContractTest {
                 debian.sha256(),
                 "official debian sha256");
         assertEquals(90_346_224L, debian.sizeBytes(), "official debian sizeBytes");
+    }
+
+    private static void acceptsOfficialUbuntuUmlManifest() {
+        DistroManifest ubuntuUml = OfficialUbuntuCatalog.ubuntuUmlFull();
+        assertEquals("ubuntu", ubuntuUml.id(), "official ubuntu uml id");
+        assertEquals("24.04", ubuntuUml.version(), "official ubuntu uml version");
+        assertEquals("aarch64", ubuntuUml.architecture(), "official ubuntu uml architecture");
+        assertEquals(
+                "ubuntu-24.04.5-uml-arm64-rootfs.tar.gz",
+                ubuntuUml.rootfsFileName(),
+                "official ubuntu uml rootfs file name");
+        assertEquals(
+                "73fc53a8659b8afddd6d7d095798ea69ec61b157def404fd518fbba4ff5fa6b7",
+                ubuntuUml.sha256(),
+                "official ubuntu uml sha256");
+        assertEquals(50_108_016L, ubuntuUml.sizeBytes(), "official ubuntu uml sizeBytes");
     }
 
     private static void verifiesDebianInputWhenShaAndSizeMatch() throws Exception {

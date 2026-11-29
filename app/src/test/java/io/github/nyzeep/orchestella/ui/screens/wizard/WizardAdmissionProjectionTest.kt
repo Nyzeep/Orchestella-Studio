@@ -311,4 +311,40 @@ class WizardAdmissionProjectionTest {
         assertEquals(ExecutionPolicyContract.FallbackReason.UML_PREFLIGHT_TIMEOUT, strategy.fallbackReason)
         assertTrue(strategy.notice.contains("超时"))
     }
+
+    @Test
+    fun alignsUbuntuRamProjectionBetweenUmlFullProfileAndQemuBase() {
+        val model = InstanceCreationWizardModel("ubuntu", "24.04", profile)
+        val qemuState = WizardUiState.of(
+            model,
+            WizardFacts(
+                availableBytes = 32L * 1024L * 1024L * 1024L,
+                deviceFloor = compliantFloor,
+                promotionEvidence = greenEvidence,
+                umlPreflight = readyPreflight,
+                isolatedQaFullProfileEnabled = true,
+            ),
+        )
+        val qemuMinimum = io.github.nyzeep.orchestella.DistroResourceRequirements.minimumBootRamMb(
+            io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu().sizeBytes(),
+        )
+        assertEquals(qemuMinimum, qemuState.hardware.minimumBootRamMb)
+
+        model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val umlFullState = WizardUiState.of(
+            model,
+            WizardFacts(
+                availableBytes = 32L * 1024L * 1024L * 1024L,
+                deviceFloor = compliantFloor,
+                promotionEvidence = greenEvidence,
+                umlPreflight = readyPreflight,
+                isolatedQaFullProfileEnabled = true,
+            ),
+        )
+        val umlMinimum = io.github.nyzeep.orchestella.DistroResourceRequirements.minimumBootRamMb(
+            io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntuUmlFull().sizeBytes(),
+        )
+        assertEquals(umlMinimum, umlFullState.hardware.minimumBootRamMb)
+        assertEquals(umlMinimum, umlFullState.hardware.ramMinMb)
+    }
 }

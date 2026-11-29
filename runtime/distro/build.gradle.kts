@@ -18,6 +18,11 @@ tasks.register<JavaExec>("officialDebianCatalogTest") {
     mainClass.set("io.github.nyzeep.orchestella.runtime.distro.OfficialDebianCatalogTest")
 }
 
+tasks.register<JavaExec>("officialUbuntuCatalogTest") {
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalogTest")
+}
+
 tasks.register<JavaExec>("officialAlmaLinuxCatalogTest") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("io.github.nyzeep.orchestella.runtime.distro.OfficialAlmaLinuxCatalogTest")
@@ -46,6 +51,7 @@ tasks.register<JavaExec>("distroCatalogRegistryTest") {
 val allCustomTestTasks = listOf(
     "distroManifestContractTest",
     "officialDebianCatalogTest",
+    "officialUbuntuCatalogTest",
     "officialAlmaLinuxCatalogTest",
     "officialRockyLinuxCatalogTest",
     "distroFlavorTest",

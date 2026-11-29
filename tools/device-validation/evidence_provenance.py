@@ -120,6 +120,8 @@ def build_inputs_provenance(
     debian_tar: Path,
     fixtures_dir: Path,
     fixtures_lock: dict[str, Any],
+    *,
+    ubuntu_tar: Path | None = None,
 ) -> dict[str, Any]:
     """Compute actual-byte digests for rootfs seed and W01.04 offline fixtures."""
     lock_path = fixtures_dir / "w0104-lock.json"
@@ -149,7 +151,7 @@ def build_inputs_provenance(
         pkg_digests.append({"filename": fname, "sha256": deb_sha})
         expected_staged[f"files/w0104-fixtures/apt-repo/{fname}"] = deb_sha
 
-    return {
+    result = {
         "debian_rootfs": {
             "name": debian_tar.name,
             "size_bytes": debian_tar.stat().st_size,
@@ -165,6 +167,15 @@ def build_inputs_provenance(
         },
         "expected_staged_files": expected_staged,
     }
+    if ubuntu_tar is not None:
+        ubuntu_sha = sha256_file(ubuntu_tar)
+        expected_staged[f"files/distro-inputs/{ubuntu_tar.name}"] = ubuntu_sha
+        result["ubuntu_rootfs"] = {
+            "name": ubuntu_tar.name,
+            "size_bytes": ubuntu_tar.stat().st_size,
+            "sha256": ubuntu_sha,
+        }
+    return result
 
 
 def build_provenance(
