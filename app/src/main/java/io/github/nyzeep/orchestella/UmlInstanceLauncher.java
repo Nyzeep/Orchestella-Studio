@@ -81,6 +81,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     static final String STUB_LIBRARY_NAME = "libuml_stub.so";
     static final String DEFAULT_QA_HOSTNAME = "qa-uml-alpine";
     static final String DEFAULT_DEBIAN_QA_HOSTNAME = "qa-uml-debian";
+    static final String DEFAULT_UBUNTU_QA_HOSTNAME = "qa-uml-ubuntu";
     static final int INITIAL_PTY_COLUMNS = 80;
     static final int INITIAL_PTY_ROWS = 24;
     static final long DEFAULT_STOP_GRACE_MS = 1_000L;
@@ -1232,6 +1233,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         if ("debian".equalsIgnoreCase(rootfsFileName.trim())
                 || rootfsFileName.toLowerCase(Locale.ROOT).startsWith("debian-")) {
             return "debian";
+        }
+        if ("ubuntu".equalsIgnoreCase(rootfsFileName.trim())
+                || rootfsFileName.toLowerCase(Locale.ROOT).startsWith("ubuntu-")) {
+            return "ubuntu";
         }
         return QemuLaunchEvidence.resolveDistroId(rootfsFileName);
     }

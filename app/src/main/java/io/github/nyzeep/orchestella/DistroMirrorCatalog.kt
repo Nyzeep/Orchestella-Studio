@@ -54,11 +54,15 @@ object DistroMirrorCatalog {
     fun mirrorsFor(manifest: DistroManifest): List<String> {
         val source = manifest.source().toString()
         val candidates = when (manifest.id()) {
-            "ubuntu" -> listOf(
-                substituteHost(source, "cdimage.ubuntu.com", "mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage"),
-                substituteHost(source, "cdimage.ubuntu.com", "mirrors.ustc.edu.cn/ubuntu-cdimage"),
-                source,
-            )
+            "ubuntu" -> if (source.startsWith("https://github.com/")) {
+                listOf(source) + githubMirrors(source)
+            } else {
+                listOf(
+                    substituteHost(source, "cdimage.ubuntu.com", "mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage"),
+                    substituteHost(source, "cdimage.ubuntu.com", "mirrors.ustc.edu.cn/ubuntu-cdimage"),
+                    source,
+                )
+            }
             "opensuse" -> listOf(
                 OPENSUSE_TUNA_MIRROR,
                 source,

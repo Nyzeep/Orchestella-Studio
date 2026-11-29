@@ -238,6 +238,60 @@ class TestW0204ControlPlaneGate(unittest.TestCase):
         self.assertEqual(summary["wave_receipt"]["counts"]["FAIL"], 1)
 
 
+class TestW0205UbuntuLtsGate(unittest.TestCase):
+    def test_w0205_mode_gate_passes_with_ubuntu_action_chain(self) -> None:
+        self.assertIn("w0205_ubuntu_wizard_create", w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS)
+        self.assertIn("w0205_ubuntu_reboot_and_saf", w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS)
+        self.assertIn("w0205_ubuntu_fault_states", w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS)
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS
+        ]
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            required_checks=w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["by_page_size"]["4096"]["verdict"], "PASS")
+        self.assertEqual(summary["overall_verdict"], "PASS_4K_ONLY_PENDING_16K")
+        self.assertEqual(summary["wave_receipt"]["counts"]["FAIL"], 0)
+
+    def test_w0205_gate_incomplete_without_reboot_and_saf(self) -> None:
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS
+            if name != "w0205_ubuntu_reboot_and_saf"
+        ]
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            required_checks=w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["by_page_size"]["4096"]["verdict"], "INCOMPLETE")
+
+    def test_w0205_failed_fault_state_fails_gate(self) -> None:
+        rows = [
+            _w0204_functional_row(name)
+            for name in w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS
+        ]
+        rows.append(_w0204_functional_row("w0205_ubuntu_fault_states", status="FAIL"))
+        summary = w0105.evaluate_w0105_gate(
+            rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            required_checks=w0105.W0205_REQUIRED_FUNCTIONAL_CHECKS,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+        )
+        self.assertEqual(summary["overall_verdict"], "FAIL")
+
+
 class TestRerunPreservesHistory(unittest.TestCase):
     def test_rerun_does_not_erase_prior_fail_or_timeout_from_ledger_or_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

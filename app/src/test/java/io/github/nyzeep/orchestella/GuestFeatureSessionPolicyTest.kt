@@ -46,6 +46,15 @@ class GuestFeatureSessionPolicyTest {
                 isolatedQaFullProfileEnabled = true,
             ).isEmpty(),
         )
+        // Ubuntu UML stays honest until Ubuntu guest container profiles are verified.
+        assertTrue(
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "ubuntu",
+                "full-smp-arm64",
+                isolatedQaFullProfileEnabled = true,
+            ).isEmpty(),
+        )
     }
 
     @Test

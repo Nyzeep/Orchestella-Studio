@@ -13,7 +13,6 @@ import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissio
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
-import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfLaunchAdmission
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
@@ -195,8 +194,11 @@ data class WizardUiState(
             val minimumBootMb: Int?,
         )
 
-        private fun ramRange(model: InstanceCreationWizardModel): RamRange {
-            val manifest = manifestOrNull(model)
+        private fun ramRange(
+            model: InstanceCreationWizardModel,
+            executionStrategy: ExecutionStrategyUi?,
+        ): RamRange {
+            val manifest = manifestOrNull(model, executionStrategy)
             if (manifest == null) {
                 return RamRange(minMb = 0, maxMb = 0, stepMb = 0, enabled = false, minimumBootMb = null)
             }
@@ -234,8 +236,8 @@ data class WizardUiState(
             avfUi: AvfCardUi,
             executionStrategy: ExecutionStrategyUi?,
         ): HardwareUi {
-            val ram = ramRange(model)
-            val manifest = manifestOrNull(model)
+            val ram = ramRange(model, executionStrategy)
+            val manifest = manifestOrNull(model, executionStrategy)
             val minimum = ram.minimumBootMb
             val badge = hardwareBadge(model, manifest, minimum, executionStrategy)
             val cpuAvfNotice = avfUi.severity == AvfSeverity.Green &&
@@ -512,8 +514,11 @@ data class WizardUiState(
             else -> AvfSeverity.Yellow
         }
 
-        private fun manifestOrNull(model: InstanceCreationWizardModel): DistroManifest? =
-            DistroCatalogRegistry.getInstance().get(model.distroId)
+        private fun manifestOrNull(
+            model: InstanceCreationWizardModel,
+            executionStrategy: ExecutionStrategyUi?,
+        ): DistroManifest? =
+            WizardController.resolveEffectiveManifest(model.distroId, executionStrategy)
     }
 }
 

@@ -2880,6 +2880,132 @@ public final class UmlInstanceLauncherContractTest {
                 kernelProfile);
     }
 
+    @Test(timeout = 60_000)
+    public void ubuntuFullProfileProvisionBootRebootWithoutSeedAndSafRoundTripContract() throws Exception {
+        assertEquals("ubuntu", UmlInstanceLauncher.resolveDistroIdOrNull("ubuntu"));
+        assertEquals(
+                "ubuntu",
+                UmlInstanceLauncher.resolveDistroIdOrNull("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz"));
+
+        Path root = tmp.newFolder("ubuntu-full-contract").toPath();
+        File filesDir = root.resolve("files").toFile();
+        File nativeDir = root.resolve("native").toFile();
+        assertTrue(new File(filesDir, "instances").mkdirs());
+        assertTrue(nativeDir.mkdirs());
+        Map<String, String> expectedFullPins = writeFullAndFastBinaries(nativeDir.toPath());
+        Map<String, String> manifestDigests = new LinkedHashMap<>(expectedFullPins);
+
+        Path storeDir = filesDir.toPath().resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        InstanceLifecycle.Instance ubuntu = qaEntry.ensurePersistentUbuntuInstance(
+                store, controller, filesDir.toPath().resolve("qa-uml-roots"));
+        cleanupInstanceIds.add(ubuntu.id());
+        assertEquals("ubuntu", ubuntu.distro().id());
+        assertEquals("24.04", ubuntu.distro().version());
+        assertEquals("full-smp-arm64", ubuntu.kernelProfile());
+
+        byte[] fakeTarGz = "FAKE_UBUNTU_2404_TAR_GZ_W0205".getBytes(StandardCharsets.UTF_8);
+        Path seedTar = Files.createDirectories(filesDir.toPath().resolve("distro-inputs"))
+                .resolve("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz");
+        Files.write(seedTar, fakeTarGz);
+        String seedSha = sha256Hex(fakeTarGz);
+
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        AtomicInteger provisionSpawns = new AtomicInteger();
+        List<UmlLaunchSpec> bootSpecs = new ArrayList<>();
+        UmlProcessFactory sharedFactory = fakePersistentExt4Factory(provisionSpawns, bootSpecs, 6200L);
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                sharedFactory, registry, stubProvisionToolchain(), path -> 8L * 1024L * 1024L * 1024L, FIXED_CLOCK);
+
+        AtomicBoolean allowSeedLookup = new AtomicBoolean(true);
+        AtomicLong mono = new AtomicLong(1_000_000L);
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir,
+                filesDir,
+                sharedFactory,
+                registry,
+                new UmlInstanceBudget(
+                        () -> new UmlInstanceBudget.HostMemorySnapshot(65536, 65536, false),
+                        () -> 0,
+                        UmlInstanceBudget.BudgetPolicy.defaults()),
+                new io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry(),
+                provisioner,
+                (params, distroId) -> {
+                    if (!allowSeedLookup.get() || !Files.isRegularFile(seedTar)) {
+                        throw new AssertionError("seed supplier must not be invoked after assembly");
+                    }
+                    return new UmlInstanceRootfsProvisioner.SeedInput(
+                            "ubuntu", "24.04", seedTar, null, null, seedSha, fakeTarGz.length);
+                },
+                store.stateMonitor(),
+                store,
+                FIXED_CLOCK,
+                () -> mono.addAndGet(1_000_000L),
+                200L,
+                200L,
+                200L,
+                () -> true,
+                (profile, distroId, requireRootfsSeed) ->
+                        StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                                profile,
+                                distroId,
+                                16384,
+                                nativeDir,
+                                manifestDigests,
+                                expectedFullPins,
+                                Files.isRegularFile(seedTar),
+                                requireRootfsSeed,
+                                true));
+
+        InstanceLaunchCoordinator qaCoordinator = coordinator(
+                store, filesDir, true, launcher, new RecordingUmlFaceLane(), new RecordingUi());
+        InstanceLaunchCoordinator.LaunchOutcome boot1 = qaCoordinator.launch(ubuntu);
+        assertTrue(boot1 instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, ubuntu.id()) && !registry.isReserved(ubuntu.rootVolume()),
+                5_000, "ubuntu first provision did not complete cleanly");
+        assertEquals(1, provisionSpawns.get());
+        assertEquals(1, bootSpecs.size());
+        assertNotNull(store.load(ubuntu.id()).provisioningEvidence());
+
+        // Delete cached rootfs seed and reboot assembled Ubuntu volume directly.
+        Files.deleteIfExists(seedTar);
+        allowSeedLookup.set(false);
+        InstanceLifecycle.Instance reloadedUbuntu = store.load(ubuntu.id());
+        InstanceLaunchCoordinator.LaunchOutcome boot2 = qaCoordinator.launch(reloadedUbuntu);
+        assertTrue("expected assembled Ubuntu reboot without seed to succeed, got " + boot2,
+                boot2 instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, ubuntu.id()) && !registry.isReserved(ubuntu.rootVolume()),
+                5_000, "ubuntu seedless reboot did not complete cleanly");
+        assertEquals(1, provisionSpawns.get());
+        assertEquals(2, bootSpecs.size());
+
+        // SAF archive export & restore preserves Ubuntu distro, execution identity, and kernelProfile.
+        Path archive = root.resolve("ubuntu-saf-backup.zip");
+        try (java.io.OutputStream archiveOut = new java.io.BufferedOutputStream(Files.newOutputStream(archive))) {
+            controller.exportToArchive(ubuntu.id(), archiveOut);
+        }
+        Path restoredVol = Files.createDirectories(root.resolve("restored-volumes")).resolve("restored.raw");
+        InstanceLifecycle.Instance restored;
+        try (java.io.InputStream archiveIn = new java.io.BufferedInputStream(Files.newInputStream(archive))) {
+            restored = controller.importFromArchive(archiveIn, restoredVol, null);
+        }
+        cleanupInstanceIds.add(restored.id());
+        assertEquals("ubuntu", restored.distro().id());
+        assertEquals("24.04", restored.distro().version());
+        assertEquals("full-smp-arm64", restored.kernelProfile());
+        assertEquals(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                restored.executionIdentity().strategy().strategy());
+        assertEquals(
+                StorageContract.RootVolumeFormat.RAW_SPARSE,
+                restored.executionIdentity().volumeFormat().format());
+        assertEquals(
+                UmlVolumeInspector.VolumeState.EXT4_READY,
+                UmlVolumeInspector.inspect(restored.rootVolume()).state());
+    }
+
     private static InstanceLaunchCoordinator.FactsSource unarmedFacts() {
         return () -> () -> AcceleratorFacts.builder()
                 .avfPresent(false)

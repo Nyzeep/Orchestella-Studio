@@ -116,18 +116,18 @@ class DistroCreatabilityProjectionTest {
         assertTrue(downloadDisabled.refusalReason?.contains("disabled") == true)
 
         // 2. Non-UML-catalogued DistroCatalogRegistry distro under USER_MODE_KERNEL uses real manifest metadata.
-        val ubuntuManifest = DistroCatalogRegistry.getInstance().require("ubuntu")
-        val ubuntuUnderUml = DistroCreatabilityProjection.evaluateForStrategy(
+        val fedoraManifest = DistroCatalogRegistry.getInstance().require("fedora")
+        val fedoraUnderUml = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
-            distroId = "ubuntu",
+            distroId = "fedora",
             filesDir = filesDir,
             isolatedQaEnabled = true,
             umlRootfsDownloadEnabled = true,
         )
-        assertFalse(ubuntuUnderUml.creatable)
-        assertEquals(ubuntuManifest.rootfsFileName(), ubuntuUnderUml.rootfsFileName)
-        assertEquals(ubuntuManifest.sha256(), ubuntuUnderUml.expectedSha256)
-        assertEquals(ubuntuManifest.sizeBytes(), ubuntuUnderUml.expectedSizeBytes)
+        assertFalse(fedoraUnderUml.creatable)
+        assertEquals(fedoraManifest.rootfsFileName(), fedoraUnderUml.rootfsFileName)
+        assertEquals(fedoraManifest.sha256(), fedoraUnderUml.expectedSha256)
+        assertEquals(fedoraManifest.sizeBytes(), fedoraUnderUml.expectedSizeBytes)
 
         // 3. Unregistered Alpine under SOFTWARE_VIRTUALIZATION fails closed without leaking UML summary.
         val alpineUnderQemu = DistroCreatabilityProjection.evaluateForStrategy(
@@ -158,6 +158,128 @@ class DistroCreatabilityProjectionTest {
             assertEquals(manifest.sha256(), verdict.expectedSha256())
             assertEquals(manifest.sizeBytes(), verdict.expectedSizeBytes())
         }
+        val ubuntuUmlManifest = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntuUmlFull()
+        val ubuntuFullVerdict = UmlDistroCapabilityCatalog.evaluate(
+            "ubuntu",
+            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertEquals(ubuntuUmlManifest.rootfsFileName(), ubuntuFullVerdict.expectedFileName())
+        assertEquals(ubuntuUmlManifest.sha256(), ubuntuFullVerdict.expectedSha256())
+        assertEquals(ubuntuUmlManifest.sizeBytes(), ubuntuFullVerdict.expectedSizeBytes())
+    }
+
+    @Test
+    fun fullSmpProfileProjectsUbuntu2404AsCreatableWhileKeepingFastProfileAndQemuBaseIntact() {
+        val filesDir = tempFolder.newFolder("ubuntu-full-profile").toPath()
+        val fastUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+        )
+        assertFalse(fastUbuntu.creatable)
+        assertTrue(
+            fastUbuntu.missingRequirements.contains(
+                UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_PIDS,
+            ),
+        )
+
+        val fullUbuntu = DistroCreatabilityProjection.project(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        ).first { it.distroId == "ubuntu" }
+        val ubuntuUmlManifest = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntuUmlFull()
+        assertTrue(fullUbuntu.creatable)
+        assertEquals("24.04", fullUbuntu.version)
+        assertEquals(ubuntuUmlManifest.rootfsFileName(), fullUbuntu.rootfsFileName)
+        assertEquals(ubuntuUmlManifest.sha256(), fullUbuntu.expectedSha256)
+        assertEquals(ubuntuUmlManifest.sizeBytes(), fullUbuntu.expectedSizeBytes)
+        assertTrue(fullUbuntu.missingRequirements.isEmpty())
+        assertEquals(DistroCreatabilityProjection.VerificationState.NOT_STAGED, fullUbuntu.verificationState)
+
+        val nonQaFullUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertFalse(nonQaFullUbuntu.creatable)
+
+        val inputsDir = Files.createDirectories(filesDir.resolve("distro-inputs"))
+        Files.write(inputsDir.resolve(ubuntuUmlManifest.rootfsFileName()), byteArrayOf(1, 2, 3))
+        val badUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertEquals(DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH, badUbuntu.verificationState)
+
+        val qemuUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+        )
+        val qemuBase = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu()
+        assertTrue(qemuUbuntu.creatable)
+        assertEquals(qemuBase.rootfsFileName(), qemuUbuntu.rootfsFileName)
+        assertEquals(qemuBase.sha256(), qemuUbuntu.expectedSha256)
+        assertEquals(qemuBase.sizeBytes(), qemuUbuntu.expectedSizeBytes)
+    }
+
+    @Test
+    fun wizardResolveEffectiveManifestSplitsUbuntuUmlFullFromQemuBase() {
+        val baseline = FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline()
+        val strategyUml = io.github.nyzeep.orchestella.ui.screens.wizard.ExecutionStrategyUi(
+            offerMode = io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN,
+            defaultStrategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            selectedStrategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            selectableStrategies = listOf(
+                FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            ),
+            activeCapabilityMatrix = baseline,
+            umlCapabilityMatrix = FullLinuxContract.CapabilityMatrix.userModeKernelBaseline(),
+            preflightCode = io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.PreflightCode.READY,
+            fallbackReason = io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.FallbackReason.NONE,
+            notice = "",
+            unsupportedUmlCapabilities = emptyList(),
+            shouldShowCard = true,
+            resolvedUmlKernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        val umlManifest = io.github.nyzeep.orchestella.ui.screens.wizard.WizardController
+            .resolveEffectiveManifest("ubuntu", strategyUml)
+        val expectedUml = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntuUmlFull()
+        assertEquals(expectedUml.id(), umlManifest?.id())
+        assertEquals(expectedUml.version(), umlManifest?.version())
+        assertEquals(expectedUml.rootfsFileName(), umlManifest?.rootfsFileName())
+        assertEquals(expectedUml.sha256(), umlManifest?.sha256())
+        assertEquals(expectedUml.sizeBytes(), umlManifest?.sizeBytes())
+        assertEquals(expectedUml.source(), umlManifest?.source())
+
+        val strategyQemu = strategyUml.copy(
+            selectedStrategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+        )
+        val qemuManifest = io.github.nyzeep.orchestella.ui.screens.wizard.WizardController
+            .resolveEffectiveManifest("ubuntu", strategyQemu)
+        val expectedQemu = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu()
+        assertEquals(expectedQemu.id(), qemuManifest?.id())
+        assertEquals(expectedQemu.version(), qemuManifest?.version())
+        assertEquals(expectedQemu.rootfsFileName(), qemuManifest?.rootfsFileName())
+        assertEquals(expectedQemu.sha256(), qemuManifest?.sha256())
+        assertEquals(expectedQemu.sizeBytes(), qemuManifest?.sizeBytes())
+        assertEquals(expectedQemu.source(), qemuManifest?.source())
     }
 
     @Test

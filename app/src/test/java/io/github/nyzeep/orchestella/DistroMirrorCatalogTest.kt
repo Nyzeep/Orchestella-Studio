@@ -23,6 +23,15 @@ class DistroMirrorCatalogTest {
     }
 
     @Test
+    fun ubuntuUmlFullMirrorsUseGitHubReleaseAndProxiesWhileKeepingBaseCatalogIntact() {
+        val umlFull = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntuUmlFull()
+        val pinned = umlFull.source().toString()
+        val expected = listOf(pinned) + proxies.map { "https://$it/$pinned" }
+
+        assertEquals(expected, DistroMirrorCatalog.mirrorsFor(umlFull))
+    }
+
+    @Test
     fun debianIsSelfHostedBecauseEveryPublisherArtifactIsARawDiskImage() {
         val manifest = OfficialDebianCatalog.debian()
         val pinned = manifest.source().toString()

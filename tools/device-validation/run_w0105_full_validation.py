@@ -28,6 +28,9 @@ INSTRUMENTATION = f"{QA_PACKAGE}.test/{INSTRUMENTATION_CLASS}"
 
 DEBIAN_ROOTFS_TAR = "debian-13-rootfs.tar.xz"
 DEBIAN_ROOTFS_SHA256 = "e4d504e13e43a384227639b74391ef164a67d916aa8f8a9871ecd73dc577db91"
+UBUNTU_UML_ROOTFS_TAR = "ubuntu-24.04.5-uml-arm64-rootfs.tar.gz"
+UBUNTU_UML_ROOTFS_SHA256 = "73fc53a8659b8afddd6d7d095798ea69ec61b157def404fd518fbba4ff5fa6b7"
+UBUNTU_UML_ROOTFS_SIZE_BYTES = 50108016
 
 PAGE_SIZE_ALIASES = dict(bench.PAGE_SIZE_ALIASES)
 DEFAULT_MAX_TEMP_C = 42.0
@@ -60,6 +63,14 @@ W0204_REQUIRED_FUNCTIONAL_CHECKS: tuple[str, ...] = (
     "w0204_offline_leg",
     "w0204_recovery_cycle",
     "debian_full_chain",
+)
+
+W0205_UBUNTU_LTS_MODE = "w0205_ubuntu_lts"
+W0205_REQUIRED_FUNCTIONAL_CHECKS: tuple[str, ...] = (
+    "preflight",
+    "w0205_ubuntu_wizard_create",
+    "w0205_ubuntu_reboot_and_saf",
+    "w0205_ubuntu_fault_states",
 )
 
 DEBIAN_CLOCK_WINDOWS: tuple[tuple[str, str], ...] = (
@@ -1337,18 +1348,38 @@ def _collect_device_facts(adb: _AdbClient, alias: str) -> dict[str, Any]:
     }
 
 
+def _verify_ubuntu_tar(ubuntu_tar: Path) -> None:
+    if not ubuntu_tar.is_file():
+        raise SystemExit(f"Missing Ubuntu UML tar: {ubuntu_tar}")
+    if ubuntu_tar.stat().st_size != UBUNTU_UML_ROOTFS_SIZE_BYTES:
+        raise SystemExit(
+            f"Ubuntu UML rootfs size mismatch: expected={UBUNTU_UML_ROOTFS_SIZE_BYTES} "
+            f"actual={ubuntu_tar.stat().st_size}"
+        )
+    if sha256_file(ubuntu_tar) != UBUNTU_UML_ROOTFS_SHA256:
+        raise SystemExit("Ubuntu UML rootfs SHA-256 mismatch")
+
+
 def _stage_inputs_on_device(
     adb: _AdbClient,
     debian_tar: Path,
     fixtures_dir: Path,
     *,
     qa_package: str = QA_PACKAGE,
+    ubuntu_tar: Path | None = None,
 ) -> None:
     remote_tmp = "/data/local/tmp/w0105-stage"
     adb.run("shell", f"rm -rf {remote_tmp} && mkdir -p {remote_tmp}", timeout=60)
     try:
         adb.run("push", str(debian_tar), f"{remote_tmp}/{DEBIAN_ROOTFS_TAR}", timeout=300)
         adb.run("push", str(fixtures_dir), f"{remote_tmp}/w0104-fixtures", timeout=300)
+        ubuntu_copy_cmd = ""
+        if ubuntu_tar is not None:
+            adb.run("push", str(ubuntu_tar), f"{remote_tmp}/{UBUNTU_UML_ROOTFS_TAR}", timeout=300)
+            ubuntu_copy_cmd = (
+                f" && cp {remote_tmp}/{UBUNTU_UML_ROOTFS_TAR} files/distro-inputs/{UBUNTU_UML_ROOTFS_TAR}"
+                f" && chmod 0644 files/distro-inputs/{UBUNTU_UML_ROOTFS_TAR}"
+            )
         adb.run(
             "shell",
             f"run-as {qa_package} sh -c '"
@@ -1357,6 +1388,7 @@ def _stage_inputs_on_device(
             f"cp -r {remote_tmp}/w0104-fixtures files/w0104-fixtures && "
             f"chmod -R a+rX files/w0104-fixtures && "
             f"chmod 0644 files/distro-inputs/{DEBIAN_ROOTFS_TAR}"
+            f"{ubuntu_copy_cmd}"
             f"'",
             timeout=180,
         )
@@ -1601,6 +1633,7 @@ def _verify_candidate_host_gates(
     apk_inspector: Any = None,
     payload_gate_runner: Any = None,
     apk_16kb_verifier: Any = None,
+    ubuntu_tar: Path | None = None,
 ) -> dict[str, Any]:
     app_info = apk_inspector(app_apk) if apk_inspector is not None else None
     test_info = apk_inspector(test_apk) if apk_inspector is not None else None
@@ -1631,7 +1664,12 @@ def _verify_candidate_host_gates(
             gate_obj["apk"] = app_apk.name
 
     builtin_payloads = prov.extract_apk_builtin_payload_digests(app_apk)
-    inputs_provenance = prov.build_inputs_provenance(debian_tar, fixtures_dir, fixtures_lock)
+    inputs_provenance = prov.build_inputs_provenance(
+        debian_tar,
+        fixtures_dir,
+        fixtures_lock,
+        ubuntu_tar=ubuntu_tar,
+    )
 
     git_sha = _run_cmd(["git", "-C", str(repo_root), "rev-parse", "HEAD"], check=False).stdout.strip() or "unknown"
     git_dirty = bool(_run_cmd(["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=no"], check=False).stdout.strip())
@@ -1687,6 +1725,10 @@ def _write_gate_summary(
         required_checks = W0204_REQUIRED_FUNCTIONAL_CHECKS
         min_debian_cold_warm = 0
         min_alpine_pairs = 0
+    elif mode == W0205_UBUNTU_LTS_MODE:
+        required_checks = W0205_REQUIRED_FUNCTIONAL_CHECKS
+        min_debian_cold_warm = 0
+        min_alpine_pairs = 0
     summary = evaluate_w0105_gate(
         load_ledger(ledger_path),
         apk_verification=apk_verification,
@@ -1722,6 +1764,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--app-apk", type=Path, default=None, help="Path to QA app APK")
     parser.add_argument("--test-apk", type=Path, default=None, help="Path to QA androidTest APK")
     parser.add_argument("--debian-tar", type=Path, default=None, help="Path to debian-13-rootfs.tar.xz")
+    parser.add_argument("--ubuntu-tar", type=Path, default=None, help="Path to ubuntu-24.04.5-uml-arm64-rootfs.tar.gz")
     parser.add_argument("--fixtures-dir", type=Path, default=None, help="Path to w0104-fixtures directory")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="External evidence directory")
     parser.add_argument(
@@ -1735,6 +1778,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "alpine_paired",
             "qemu_ref",
             W0204_CONTROL_PLANE_MODE,
+            W0205_UBUNTU_LTS_MODE,
             "all",
         ),
     )
@@ -1816,6 +1860,12 @@ def run_cli(
         if not p.is_file():
             return _emit_error("APK_MISSING", f"Missing APK: {p.name}")
     fixtures_lock = _verify_fixtures(args.debian_tar, args.fixtures_dir)
+    if args.mode == W0205_UBUNTU_LTS_MODE:
+        if args.ubuntu_tar is None:
+            parser.error(f"--ubuntu-tar is required when --mode={W0205_UBUNTU_LTS_MODE}")
+        _verify_ubuntu_tar(args.ubuntu_tar)
+    elif args.ubuntu_tar is not None:
+        _verify_ubuntu_tar(args.ubuntu_tar)
     repo_root = Path(__file__).resolve().parents[2]
 
     readelf_path = _find_tool(args.readelf, "READELF", ["llvm-readelf", "aarch64-linux-android-readelf", "readelf"])
@@ -1841,6 +1891,7 @@ def run_cli(
             apk_inspector=apk_inspector,
             payload_gate_runner=payload_gate_runner,
             apk_16kb_verifier=apk_16kb_verifier,
+            ubuntu_tar=args.ubuntu_tar,
         )
     except qa_guard.QaGuardError as exc:
         return _emit_error(exc.code, exc.detail)
@@ -1963,7 +2014,13 @@ def run_cli(
                     device_alias=alias,
                     clean_install=args.clean_install,
                 )
-                _stage_inputs_on_device(adb, args.debian_tar, args.fixtures_dir, qa_package=target.app_package)
+                _stage_inputs_on_device(
+                    adb,
+                    args.debian_tar,
+                    args.fixtures_dir,
+                    qa_package=target.app_package,
+                    ubuntu_tar=args.ubuntu_tar,
+                )
 
             pkg_dumpsys = adb.run("shell", "dumpsys", "package", target.app_package, timeout=30, check=False).stdout
             pkg_meta = parse_dumpsys_package_meta(pkg_dumpsys, device_facts["compat_props"])
@@ -2097,71 +2154,72 @@ def run_cli(
                 _record_rows([row])
                 return row
 
+            def _record_device_mutation(action: str) -> None:
+                prov.append_jsonl_atomic(
+                    args.evidence_dir / "run-actions.jsonl",
+                    [{
+                        "kind": "device_mutation",
+                        "action": action,
+                        "at_utc": utc_now_iso(),
+                        "run_id": run_id,
+                        "mode": args.mode,
+                    }],
+                )
+
+            def _read_global_setting(key: str) -> str:
+                res = adb.run("shell", "settings", "get", "global", key, check=False, timeout=15)
+                return (res.stdout or "").strip()
+
+            def _wake_and_unlock() -> None:
+                adb.run("shell", "input", "keyevent", "KEYCODE_WAKEUP", check=False, timeout=15)
+                adb.run("shell", "wm", "dismiss-keyguard", check=False, timeout=15)
+
+            def _wait_device_online(timeout_s: float = 30.0) -> None:
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    res = adb.run(
+                        "shell", "ping", "-c", "1", "-W", "3", "223.5.5.5",
+                        check=False, timeout=10,
+                    )
+                    if res.returncode == 0:
+                        return
+                    time.sleep(1.5)
+
+            def _pull_qa_evidence(remote_subdir: str, local_subdir: str) -> None:
+                dest_root = args.evidence_dir / local_subdir
+                prefix = f"files/{remote_subdir}/"
+                listing = adb.run(
+                    "shell", "run-as", target.app_package,
+                    "find", f"files/{remote_subdir}", "-type", "f",
+                    check=False, timeout=20,
+                )
+                if listing.returncode != 0:
+                    return
+                for raw_line in (listing.stdout or "").splitlines():
+                    rel = raw_line.strip()
+                    if not rel.startswith(prefix):
+                        continue
+                    sub = rel[len(prefix):]
+                    if ".." in Path(sub).parts:
+                        continue
+                    out_file = dest_root / sub
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    proc = subprocess.run(
+                        [
+                            adb.adb_path, "-s", adb.serial,
+                            "exec-out", "run-as", target.app_package, "cat", rel,
+                        ],
+                        capture_output=True,
+                        check=False,
+                        timeout=30,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        out_file.write_bytes(proc.stdout)
+
             if args.mode == "smoke":
                 exec_functional("preflight", "preflight", timeout=180)
                 exec_functional("normal_entry_check", "normal_entry_check", timeout=180)
             elif args.mode == W0204_CONTROL_PLANE_MODE:
-                def _w0204_device_mutation(action: str) -> None:
-                    prov.append_jsonl_atomic(
-                        args.evidence_dir / "run-actions.jsonl",
-                        [{
-                            "kind": "device_mutation",
-                            "action": action,
-                            "at_utc": utc_now_iso(),
-                            "run_id": run_id,
-                            "mode": args.mode,
-                        }],
-                    )
-
-                def _read_global_setting(key: str) -> str:
-                    res = adb.run("shell", "settings", "get", "global", key, check=False, timeout=15)
-                    return (res.stdout or "").strip()
-
-                def _wake_and_unlock() -> None:
-                    adb.run("shell", "input", "keyevent", "KEYCODE_WAKEUP", check=False, timeout=15)
-                    adb.run("shell", "wm", "dismiss-keyguard", check=False, timeout=15)
-
-                def _wait_online(timeout_s: float = 30.0) -> None:
-                    deadline = time.monotonic() + timeout_s
-                    while time.monotonic() < deadline:
-                        res = adb.run(
-                            "shell", "ping", "-c", "1", "-W", "3", "223.5.5.5",
-                            check=False, timeout=10,
-                        )
-                        if res.returncode == 0:
-                            return
-                        time.sleep(1.5)
-
-                def _pull_w0204_evidence() -> None:
-                    dest_root = args.evidence_dir / "device-w0204-evidence"
-                    listing = adb.run(
-                        "shell", "run-as", target.app_package,
-                        "find", "files/w0204-evidence", "-type", "f",
-                        check=False, timeout=20,
-                    )
-                    if listing.returncode != 0:
-                        return
-                    for raw_line in (listing.stdout or "").splitlines():
-                        rel = raw_line.strip()
-                        if not rel.startswith("files/w0204-evidence/"):
-                            continue
-                        sub = rel[len("files/w0204-evidence/"):]
-                        if ".." in Path(sub).parts:
-                            continue
-                        out_file = dest_root / sub
-                        out_file.parent.mkdir(parents=True, exist_ok=True)
-                        proc = subprocess.run(
-                            [
-                                adb.adb_path, "-s", adb.serial,
-                                "exec-out", "run-as", target.app_package, "cat", rel,
-                            ],
-                            capture_output=True,
-                            check=False,
-                            timeout=30,
-                        )
-                        if proc.returncode == 0 and proc.stdout:
-                            out_file.write_bytes(proc.stdout)
-
                 orig_wifi_on = _read_global_setting("wifi_on")
                 orig_stay_on = _read_global_setting("stay_on_while_plugged_in")
                 try:
@@ -2171,9 +2229,9 @@ def run_cli(
                     )
                     _wake_and_unlock()
                     if orig_wifi_on == "0":
-                        _w0204_device_mutation("wifi_enable")
+                        _record_device_mutation("wifi_enable")
                         adb.run("shell", "svc", "wifi", "enable", check=True, timeout=30)
-                        _wait_online(30.0)
+                        _wait_device_online(30.0)
 
                     exec_functional(
                         "preflight", "preflight", timeout=180,
@@ -2189,7 +2247,7 @@ def run_cli(
                         "w0204_feature_online", "w0204_feature_online", timeout=1800,
                         residual_allowance=0, cleanup_residuals=True,
                     )
-                    _w0204_device_mutation("wifi_disable")
+                    _record_device_mutation("wifi_disable")
                     adb.run("shell", "svc", "wifi", "disable", check=True, timeout=30)
                     time.sleep(5.0)
                     _wake_and_unlock()
@@ -2197,16 +2255,16 @@ def run_cli(
                         "w0204_offline_leg", "w0204_offline_leg", timeout=1500,
                         residual_allowance=0, cleanup_residuals=True,
                     )
-                    _w0204_device_mutation("wifi_enable")
+                    _record_device_mutation("wifi_enable")
                     adb.run("shell", "svc", "wifi", "enable", check=True, timeout=30)
-                    _wait_online(30.0)
+                    _wait_device_online(30.0)
                     _wake_and_unlock()
                     exec_functional(
                         "w0204_recovery_cycle", "w0204_recovery_cycle", timeout=1800,
                         residual_allowance=0, cleanup_residuals=True,
                     )
                     _stage_inputs_on_device(adb, args.debian_tar, args.fixtures_dir, qa_package=target.app_package)
-                    _w0204_device_mutation("wifi_disable")
+                    _record_device_mutation("wifi_disable")
                     adb.run("shell", "svc", "wifi", "disable", check=True, timeout=30)
                     time.sleep(5.0)
                     exec_functional(
@@ -2215,19 +2273,72 @@ def run_cli(
                     )
                 finally:
                     try:
-                        _pull_w0204_evidence()
+                        _pull_qa_evidence("w0204-evidence", "device-w0204-evidence")
                     except Exception as pull_exc:
                         print(
                             f"WARN: failed to pull w0204-evidence: {pull_exc}",
                             file=sys.stderr,
                         )
                     if orig_wifi_on == "0":
-                        _w0204_device_mutation("wifi_restore_disable")
+                        _record_device_mutation("wifi_restore_disable")
                         adb.run("shell", "svc", "wifi", "disable", check=False, timeout=30)
                     else:
-                        _w0204_device_mutation("wifi_restore_enable")
+                        _record_device_mutation("wifi_restore_enable")
                         adb.run("shell", "svc", "wifi", "enable", check=False, timeout=30)
-                        _wait_online(20.0)
+                        _wait_device_online(20.0)
+                    if orig_stay_on.isdigit():
+                        adb.run(
+                            "shell", "settings", "put", "global", "stay_on_while_plugged_in", orig_stay_on,
+                            check=False, timeout=15,
+                        )
+            elif args.mode == W0205_UBUNTU_LTS_MODE:
+                orig_wifi_on = _read_global_setting("wifi_on")
+                orig_stay_on = _read_global_setting("stay_on_while_plugged_in")
+                try:
+                    adb.run(
+                        "shell", "settings", "put", "global", "stay_on_while_plugged_in", "3",
+                        check=False, timeout=15,
+                    )
+                    _wake_and_unlock()
+                    if orig_wifi_on == "0":
+                        _record_device_mutation("wifi_enable")
+                        adb.run("shell", "svc", "wifi", "enable", check=True, timeout=30)
+                        _wait_device_online(30.0)
+
+                    exec_functional(
+                        "preflight", "preflight", timeout=180,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0205_ubuntu_wizard_create", "w0205_ubuntu_wizard_create", timeout=1800,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0205_ubuntu_reboot_and_saf", "w0205_ubuntu_reboot_and_saf", timeout=1800,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    _wake_and_unlock()
+                    exec_functional(
+                        "w0205_ubuntu_fault_states", "w0205_ubuntu_fault_states", timeout=1200,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                finally:
+                    try:
+                        _pull_qa_evidence("w0205-evidence", "device-w0205-evidence")
+                    except Exception as pull_exc:
+                        print(
+                            f"WARN: failed to pull w0205-evidence: {pull_exc}",
+                            file=sys.stderr,
+                        )
+                    if orig_wifi_on == "0":
+                        _record_device_mutation("wifi_restore_disable")
+                        adb.run("shell", "svc", "wifi", "disable", check=False, timeout=30)
+                    else:
+                        _record_device_mutation("wifi_restore_enable")
+                        adb.run("shell", "svc", "wifi", "enable", check=False, timeout=30)
+                        _wait_device_online(20.0)
                     if orig_stay_on.isdigit():
                         adb.run(
                             "shell", "settings", "put", "global", "stay_on_while_plugged_in", orig_stay_on,

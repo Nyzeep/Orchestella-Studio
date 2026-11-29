@@ -48,6 +48,7 @@ import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
@@ -393,6 +394,7 @@ class WizardController(
             model.updateCpuCores(UmlLaunchSpec.MIN_SMP_VCPUS)
         }
         model.selectExecutionStrategy(strategy)
+        refreshRamSuggestion()
         render()
     }
 
@@ -1147,7 +1149,7 @@ class WizardController(
     }
 
     private fun manifest(): DistroManifest? =
-        DistroCatalogRegistry.getInstance().get(model.distroId)
+        resolveEffectiveManifest(model.distroId, state.value.hardware.executionStrategy)
 
     private fun createInitialModel(distroId: String): InstanceCreationWizardModel {
         val targetManifest = DistroCatalogRegistry.getInstance().get(distroId.lowercase())
@@ -1217,5 +1219,26 @@ class WizardController(
     companion object {
         /** grand-optimization-20261109 §8 risk 4：键入防抖窗宽（原样迁移）。 */
         const val STORAGE_CHECK_DEBOUNCE_MS = 300L
+
+        /**
+         * Resolves the effective [DistroManifest] for wizard download, size preflight, and creation.
+         * Standard QEMU/AVF Ubuntu continues using [OfficialUbuntuCatalog.ubuntu] (29.9 MB Base),
+         * while isolated-QA UML full-profile selects [OfficialUbuntuCatalog.ubuntuUmlFull].
+         */
+        @JvmStatic
+        internal fun resolveEffectiveManifest(
+            distroId: String,
+            strategyUi: ExecutionStrategyUi?,
+        ): DistroManifest? {
+            if (strategyUi != null &&
+                strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+                strategyUi.umlSelectable &&
+                strategyUi.resolvedUmlKernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64 &&
+                distroId.equals("ubuntu", ignoreCase = true)
+            ) {
+                return OfficialUbuntuCatalog.ubuntuUmlFull()
+            }
+            return DistroCatalogRegistry.getInstance().get(distroId)
+        }
     }
 }

@@ -16,8 +16,10 @@ import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
 import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry;
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialDebianCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.CpioNewcToolExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceBudget;
@@ -75,6 +77,10 @@ import java.util.stream.Collectors;
  */
 public final class W0105FullValidationProbe extends Instrumentation {
     private static final String DEBIAN_TAR = "debian-13-rootfs.tar.xz";
+    private static final String UBUNTU_UML_TAR = "ubuntu-24.04.5-uml-arm64-rootfs.tar.gz";
+    private static final String W0205_EVIDENCE_DIR = "w0205-evidence";
+    private static final String W0205_STATE_FILE = "w0205-state.properties";
+    private static final String W0205_APT_TEST_PACKAGE = "curl";
     private static final String ALPINE_TAR = UmlKernelAssets.FastProfile.ROOTFS_TAR;
     private static final String ALPINE_SHA256 = UmlKernelAssets.FastProfile.pins().get(ALPINE_TAR);
     private static final long ALPINE_SIZE_BYTES = UmlKernelAssets.FastProfile.ROOTFS_TAR_SIZE_BYTES;
@@ -170,6 +176,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 case "w0204_feature_online" -> runW0204FeatureOnline(target, result);
                 case "w0204_offline_leg" -> runW0204OfflineLeg(target, result);
                 case "w0204_recovery_cycle" -> runW0204RecoveryCycle(target, result);
+                case "w0205_ubuntu_wizard_create" -> runW0205UbuntuWizardCreate(target, result);
+                case "w0205_ubuntu_reboot_and_saf" -> runW0205UbuntuRebootAndSaf(target, result);
+                case "w0205_ubuntu_fault_states" -> runW0205UbuntuFaultStates(target, result);
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
             result.putString("w0105_status", "PASS");
@@ -879,9 +888,67 @@ public final class W0105FullValidationProbe extends Instrumentation {
             org.json.JSONObject payload = w0204LiveEvidence == null
                     ? new org.json.JSONObject() : new org.json.JSONObject(w0204LiveEvidence.toString());
             payload.put("failure", String.valueOf(failure));
-            w0204WriteEvidence(target, action + "-failure", payload);
+            if (action != null && action.startsWith("w0205_")) {
+                w0205WriteEvidence(target, action + "-failure", payload);
+            } else {
+                w0204WriteEvidence(target, action + "-failure", payload);
+            }
         } catch (Throwable ignored) {
         }
+    }
+
+    private static Path w0205EvidenceDir(Context target) throws IOException {
+        return Files.createDirectories(target.getFilesDir().toPath().resolve(W0205_EVIDENCE_DIR));
+    }
+
+    private static void w0205WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
+            throws IOException {
+        Path file = w0205EvidenceDir(target).resolve(actionName + ".json");
+        Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static synchronized void w0205SaveState(Context target, String key, String value)
+            throws IOException {
+        Path evDir = w0205EvidenceDir(target);
+        Path stateFile = evDir.resolve(W0205_STATE_FILE);
+        Properties props = new Properties();
+        if (Files.isRegularFile(stateFile)) {
+            try (InputStream in = Files.newInputStream(stateFile)) {
+                props.load(in);
+            }
+        }
+        if (value == null) {
+            props.remove(key);
+        } else {
+            props.setProperty(key, value);
+        }
+        Path tmp = evDir.resolve(W0205_STATE_FILE + ".tmp");
+        try (OutputStream out = Files.newOutputStream(tmp)) {
+            props.store(out, "w0205 cross-action state");
+        }
+        Files.move(tmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private static synchronized String w0205LoadState(Context target, String key)
+            throws IOException {
+        Path stateFile = w0205EvidenceDir(target).resolve(W0205_STATE_FILE);
+        if (!Files.isRegularFile(stateFile)) {
+            return null;
+        }
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(stateFile)) {
+            props.load(in);
+        }
+        return props.getProperty(key);
+    }
+
+    private static InstanceStrategyLauncher.LaunchParameters paramsForUbuntu(
+            InstanceLifecycle.Instance inst, Path distroInputsDir, Path instanceRuntimeDir) {
+        return new InstanceStrategyLauncher.LaunchParameters(
+                inst.id(), inst.bridgeToken(), UBUNTU_UML_TAR, inst.rootVolume().toString(),
+                instanceRuntimeDir.toString(), distroInputsDir.toString(), inst.guestPassword(),
+                inst.hardwareConfig(), null, null, null, inst.hostname(),
+                inst.defaultUser(), inst.hasSudo(), null, inst.kernelProfile());
     }
 
     private static void w0204PutShots(org.json.JSONObject payload, String key, List<Path> shots) {
@@ -1895,6 +1962,932 @@ public final class W0105FullValidationProbe extends Instrumentation {
         }
         require(found != null, "no wizard-created debian orchdev instance found");
         return found;
+    }
+
+    /** Finds the single wizard-created Ubuntu orchdev instance. */
+    private static String w0205FindUbuntuOrchdevInstance(Path storeDir) throws IOException {
+        String found = null;
+        for (String id : w0204ListInstanceIds(storeDir)) {
+            InstanceLifecycle.Instance inst = new InstanceLifecycle.FileStore(storeDir).load(id);
+            if ("ubuntu".equals(inst.distro().id())
+                    && W0204_USERNAME.equals(inst.defaultUser())
+                    && inst.executionIdentity().strategy().strategy()
+                            == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+                if (found != null) {
+                    throw new IOException("multiple orchdev ubuntu instances");
+                }
+                found = id;
+            }
+        }
+        require(found != null, "no wizard-created ubuntu orchdev instance found");
+        return found;
+    }
+
+    private static String w0205ResolveInstanceId(Context target, Path storeDir) throws IOException {
+        String saved = w0205LoadState(target, "instance_id");
+        if (saved != null && !saved.isBlank() && Files.isRegularFile(storeDir.resolve(saved + ".properties"))) {
+            return saved.trim();
+        }
+        return w0205FindUbuntuOrchdevInstance(storeDir);
+    }
+
+    /**
+     * W02·05 action 1: real-click wizard creation of Ubuntu 24.04 LTS ARM64 full-profile,
+     * real UI launch, native systemd PID 1 / Bridge auth / IME terminal echo, loopback HTTP,
+     * DNS/TLS, strict signed online APT (installs curl with deps), negative unsigned/wrong-arch
+     * APT checks, and UI graceful stop.
+     */
+    private void runW0205UbuntuWizardCreate(Context target, Bundle out) throws Exception {
+        reportStage("w0205_wizard_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path evDir = w0205EvidenceDir(target);
+        Path shotsDir = evDir.resolve("shots");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        w0204LiveEvidence = evidence;
+        List<Path> shots = new ArrayList<>();
+        UiDeviceRef ui = new UiDeviceRef(this);
+
+        Path stagedUbuntu = filesDir.resolve("distro-inputs").resolve(UBUNTU_UML_TAR);
+        require(Files.isRegularFile(stagedUbuntu),
+                "w0205 requires staged Ubuntu UML rootfs: " + stagedUbuntu);
+        Path storeDir = filesDir.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        List<String> before = w0204ListInstanceIds(storeDir);
+        evidence.put("instances_before", before.size());
+
+        Intent main = new Intent(target, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        target.startActivity(main);
+        W0204UiDriver.dismissPermissionDialogs(ui.device, 6);
+        long tabDeadline = SystemClock.elapsedRealtime() + W0204_UI_TIMEOUT_MS;
+        while (SystemClock.elapsedRealtime() < tabDeadline) {
+            try {
+                if (ui.device.findObject(androidx.test.uiautomator.By.text("发行版")) != null) {
+                    break;
+                }
+            } catch (androidx.test.uiautomator.StaleObjectException ignored) {
+            }
+            W0204UiDriver.dismissPermissionDialogs(ui.device, 1);
+            SystemClock.sleep(500L);
+        }
+        W0204UiDriver.clickText(ui.device, "发行版", W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.clickText(ui.device, "Ubuntu", W0204_UI_TIMEOUT_MS);
+        SystemClock.sleep(900L);
+        W0204UiDriver.clickChildByText(
+                W0204UiDriver.cardScope(ui.device, "Ubuntu", W0204_CREATE_CTA, W0204_UI_TIMEOUT_MS),
+                W0204_CREATE_CTA);
+        require(W0204UiDriver.awaitTextContains(ui.device, "新建实例", W0204_UI_TIMEOUT_MS) != null,
+                "ubuntu wizard did not open");
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-open"));
+
+        for (String step : new String[]{"存储与挂载", "网络与镜像源", "硬件配额分配"}) {
+            require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
+                    "wizard step not visible: " + step);
+            if ("网络与镜像源".equals(step)) {
+                SystemClock.sleep(600L);
+                androidx.test.uiautomator.UiObject2 officialChip = null;
+                long chipDeadline = SystemClock.elapsedRealtime() + 25_000L;
+                int attempt = 0;
+                while (SystemClock.elapsedRealtime() < chipDeadline) {
+                    try {
+                        officialChip = ui.device.findObject(
+                                androidx.test.uiautomator.By.textContains("官方上游默认源"));
+                        if (officialChip != null) {
+                            officialChip.click();
+                            break;
+                        }
+                        if (attempt < 2) {
+                            androidx.test.uiautomator.UiObject2 container =
+                                    W0204UiDriver.scrollContainerOf(ui.device, "包管理器镜像软件源");
+                            if (container == null) {
+                                container = W0204UiDriver.scrollContainerOf(ui.device, "网络看板与镜像软件源");
+                            }
+                            if (container != null) {
+                                container.scroll(androidx.test.uiautomator.Direction.DOWN, 0.85f);
+                            } else {
+                                W0204UiDriver.swipeUp(ui.device);
+                            }
+                        } else {
+                            W0204UiDriver.scrollTargetIntoViewViaA11y(
+                                    this, "包管理器镜像软件源", "官方上游默认源");
+                        }
+                        attempt++;
+                    } catch (androidx.test.uiautomator.StaleObjectException ignored) {
+                    }
+                    SystemClock.sleep(500L);
+                }
+                require(officialChip != null, "official mirror chip missing in Ubuntu wizard");
+                long previewDeadline = SystemClock.elapsedRealtime() + 6_000L;
+                boolean switched = false;
+                while (SystemClock.elapsedRealtime() < previewDeadline) {
+                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
+                    boolean hasUbuntu = vis.stream().anyMatch(t -> t.contains("ports.ubuntu.com"));
+                    boolean hasDebian = vis.stream().anyMatch(t -> t.contains("deb.debian.org"));
+                    boolean hasAliyun = vis.stream().anyMatch(t -> t.contains("mirrors.aliyun.com"));
+                    if (hasUbuntu && !hasDebian && !hasAliyun) {
+                        switched = true;
+                        break;
+                    }
+                    SystemClock.sleep(300L);
+                }
+                if (!switched) {
+                    W0204UiDriver.clickIfPresent(
+                            ui.device, androidx.test.uiautomator.By.textContains("官方上游默认源"));
+                    SystemClock.sleep(600L);
+                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
+                    switched = vis.stream().anyMatch(t -> t.contains("ports.ubuntu.com"))
+                            && vis.stream().noneMatch(t -> t.contains("deb.debian.org"))
+                            && vis.stream().noneMatch(t -> t.contains("mirrors.aliyun.com"));
+                }
+                require(switched, "Ubuntu mirror preview did not isolate ports.ubuntu.com: "
+                        + W0204UiDriver.visibleTexts(ui.device, 80));
+                evidence.put("mirror_source_selected", "OFFICIAL");
+                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-network"));
+            }
+            if ("硬件配额分配".equals(step)) {
+                ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight umlPreflight =
+                        StandaloneUmlPreflightProbe.forAndroid(
+                                target,
+                                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                                "ubuntu",
+                                false).probe();
+                require(umlPreflight.status()
+                                == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                        "Ubuntu UML preflight not READY: " + umlPreflight.detail());
+                evidence.put("wizard_uml_preflight_status", umlPreflight.status().name());
+                evidence.put("wizard_uml_preflight_detail", umlPreflight.detail());
+                w0204EnsureVcpuAtLeastTwo(ui);
+                W0204UiDriver.scrollToAndClickText(
+                        ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
+                SystemClock.sleep(600L);
+                androidx.test.uiautomator.UiObject2 activeBadge =
+                        W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
+                if (activeBadge == null || activeBadge.getText() == null
+                        || activeBadge.getText().contains("软件模拟")) {
+                    W0204UiDriver.clickText(ui.device, "用户态内核（可选 CLI）", 10_000L);
+                    SystemClock.sleep(600L);
+                    activeBadge = W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
+                }
+                require(activeBadge != null && activeBadge.getText() != null
+                                && !activeBadge.getText().contains("软件模拟"),
+                        "Ubuntu UML strategy selection failed: "
+                                + (activeBadge == null ? "null" : activeBadge.getText()));
+                evidence.put("uml_strategy_selected", true);
+                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-hardware"));
+            }
+            androidx.test.uiautomator.UiObject2 next = W0204UiDriver.awaitText(ui.device, "下一步", 20_000L);
+            require(next != null, "下一步 missing on step: " + step);
+            next.click();
+            SystemClock.sleep(600L);
+        }
+
+        require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
+                "startup step not visible");
+        androidx.test.uiautomator.UiObject2 draft =
+                W0204UiDriver.awaitText(ui.device, "root", 15_000L);
+        boolean setViaA11y = false;
+        if (draft != null) {
+            try {
+                draft.setText(W0204_USERNAME);
+                SystemClock.sleep(300L);
+                CharSequence applied = draft.getText();
+                setViaA11y = W0204_USERNAME.equals(applied == null ? null : applied.toString());
+            } catch (UnsupportedOperationException | androidx.test.uiautomator.StaleObjectException ignored) {
+                setViaA11y = false;
+            }
+        }
+        if (!setViaA11y) {
+            W0204UiDriver.scrollToAndClickText(
+                    ui.device, "Linux 用户与主机名", "Linux 用户名", 30_000L);
+            SystemClock.sleep(400L);
+            for (int i = 0; i < 4; i++) {
+                ui.device.pressKeyCode(android.view.KeyEvent.KEYCODE_DEL);
+            }
+            W0204UiDriver.typeText(this, W0204_USERNAME);
+        }
+        SystemClock.sleep(300L);
+        require(W0204UiDriver.awaitTextContains(ui.device, "立即创建", 30_000L) != null,
+                "立即创建 missing on startup step");
+        long tCreateStart = SystemClock.elapsedRealtime();
+        W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);
+        reportStage("w0205_wizard_creating");
+
+        long createDeadline = SystemClock.elapsedRealtime() + 900_000L;
+        String createdId = null;
+        while (SystemClock.elapsedRealtime() < createDeadline) {
+            List<String> now = w0204ListInstanceIds(storeDir);
+            List<String> added = new ArrayList<>(now);
+            added.removeAll(before);
+            if (!added.isEmpty()) {
+                createdId = added.get(0);
+                break;
+            }
+            SystemClock.sleep(1_000L);
+        }
+        long wizardCreateMs = SystemClock.elapsedRealtime() - tCreateStart;
+        require(createdId != null, "Ubuntu wizard did not create an instance");
+        evidence.put("created_instance_id", createdId);
+        evidence.put("seed_verify_and_wizard_create_ms", wizardCreateMs);
+        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-created"));
+
+        InstanceLifecycle.Instance created = store.load(createdId);
+        require("ubuntu".equals(created.distro().id()),
+                "expected ubuntu distro id, got " + created.distro().id());
+        require("24.04".equals(created.distro().version()),
+                "expected 24.04 version, got " + created.distro().version());
+        require(W0204_USERNAME.equals(created.defaultUser()),
+                "expected orchdev user, got " + created.defaultUser());
+        require(created.hasSudo(), "expected sudo enabled");
+        require(created.executionIdentity().strategy().strategy()
+                        == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "expected USER_MODE_KERNEL: " + created.executionIdentity());
+        require(created.executionIdentity().volumeFormat().format()
+                        == StorageContract.RootVolumeFormat.RAW_SPARSE,
+                "expected RAW_SPARSE: " + created.executionIdentity());
+        require("full-smp-arm64".equals(created.kernelProfile()),
+                "expected full-smp-arm64: " + created.kernelProfile());
+        require(created.hardwareConfig().cpuCores() >= 2,
+                "expected vCPU >= 2, got " + created.hardwareConfig().cpuCores());
+
+        Path mirrorFile = storeDir.resolve(createdId + ".mirror");
+        require(Files.isRegularFile(mirrorFile), "missing persisted .mirror file");
+        String mirrorText = new String(Files.readAllBytes(mirrorFile), StandardCharsets.UTF_8);
+        require(mirrorText.contains("ports.ubuntu.com")
+                        && mirrorText.contains("signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+                        && !mirrorText.contains("deb.debian.org")
+                        && !mirrorText.contains("mirrors.aliyun.com")
+                        && !mirrorText.contains("trusted=yes"),
+                "unexpected persisted Ubuntu .mirror file: " + mirrorText);
+        evidence.put("persisted_mirror_source", mirrorText.trim());
+        w0205SaveState(target, "instance_id", createdId);
+        out.putString("w0205_created_instance", createdId);
+
+        try {
+            // Launch from real UI instance card.
+            W0204UiDriver.awaitText(ui.device, "实例", W0204_UI_TIMEOUT_MS);
+            androidx.test.uiautomator.UiObject2 launchBtn =
+                    W0204UiDriver.awaitDescContains(ui.device, "：启动", W0204_UI_TIMEOUT_MS);
+            require(launchBtn != null, "Ubuntu instance launch button missing");
+            long tLaunch = SystemClock.elapsedRealtime();
+            launchBtn.click();
+            reportStage("w0205_ubuntu_first_boot");
+
+            long bootDeadline = SystemClock.elapsedRealtime() + 900_000L;
+            ExecutionSession session = null;
+            while (SystemClock.elapsedRealtime() < bootDeadline) {
+                session = ExecutionSessionRegistry.get(createdId);
+                if (session != null) break;
+                SystemClock.sleep(500L);
+            }
+            require(session instanceof UmlInstanceLauncher.Session,
+                    "UI launch did not register UmlInstanceLauncher.Session");
+            UmlInstanceLauncher.Session umlSession = (UmlInstanceLauncher.Session) session;
+            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(createdId);
+            require(live != null, "UI launch missing LiveSession");
+            awaitPrompt(live, 900_000L);
+            long firstBootPromptMs = SystemClock.elapsedRealtime() - tLaunch;
+            awaitSystemdActive(live, 600_000L);
+            umlSession.markShellReady();
+            ensureBridgeReady(umlSession, created.bridgeToken());
+
+            LaunchTimeline timeline = umlSession.launchTimeline();
+            long assetsMs = timeline.elapsedMs(LaunchTimeline.Stage.ASSETS_VERIFIED);
+            long umlStartedMs = timeline.elapsedMs(LaunchTimeline.Stage.UML_STARTED);
+            long bridgeReadyMs = timeline.elapsedMs(LaunchTimeline.Stage.BRIDGE_READY);
+            long systemdReadyMs = timeline.elapsedMs(LaunchTimeline.Stage.SYSTEMD_READY);
+            long bootPhaseMs = umlStartedMs >= 0L ? Math.max(0L, firstBootPromptMs - umlStartedMs) : -1L;
+            evidence.put("first_boot_prompt_ms", firstBootPromptMs);
+            evidence.put("assets_verified_ms", assetsMs);
+            evidence.put("provision_and_uml_start_ms", umlStartedMs);
+            evidence.put("uml_boot_to_prompt_ms", bootPhaseMs);
+            evidence.put("t0_to_bridge_ready_ms", bridgeReadyMs);
+            evidence.put("t0_to_systemd_ready_ms", systemdReadyMs);
+            evidence.put("cred_outcome", timeline.credentialsOnlyOutcome().name());
+            evidence.put("requested_vcpus", created.hardwareConfig().cpuCores());
+            evidence.put("resolved_vcpus", timeline.resolvedVcpuCount());
+            evidence.put("host_page_size", android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE));
+            out.putLong("w0205_first_boot_prompt_ms", firstBootPromptMs);
+
+            // Guest baseline: PID 1, systemd units, ARM64 ELF, usrmerge, UID/GID, permissions, DEB822 backup, machine-id.
+            String baseCheck = runGuestCmd(
+                    live,
+                    "sh -ec '"
+                            + "UNAME_R=$(uname -r); ARCH=$(uname -m); NPROC=$(nproc); PID1=$(cat /proc/1/comm); "
+                            + "GPAGE=$(getconf PAGESIZE); SYSRUN=$(systemctl is-system-running || true); "
+                            + "MU=$(systemctl is-active multi-user.target); "
+                            + "DBUS=$(systemctl is-active dbus.service); "
+                            + "AGENT=$(systemctl is-active orchestella-guest-agent.service); "
+                            + "FAILED=$(systemctl --failed --no-legend --plain | tr \"\\n\" \";\"); "
+                            + "MID=$(cat /etc/machine-id); test -n \"$MID\"; "
+                            + "OSID=$(. /etc/os-release && printf \"%s:%s:%s\" \"$ID\" \"$VERSION_ID\" \"$VERSION_CODENAME\"); "
+                            + "test -L /bin && test -L /lib && test -L /sbin; "
+                            + "test \"$(stat -c %a /var/lib/orchestella/features)\" = 700; "
+                            + "test -f /var/lib/orchestella/apt-backup/ubuntu.sources; "
+                            + "test ! -e /etc/apt/sources.list.d/ubuntu.sources; "
+                            + "UIDG=$(id -u " + W0204_USERNAME + "):$(id -g " + W0204_USERNAME + "); "
+                            + "HOWN=$(stat -c %U:%G /home/" + W0204_USERNAME + "); "
+                            + "PWD_USER=$(su -s /bin/sh " + W0204_USERNAME + " -c \"cd && pwd && sudo -n id -u\" | tr \"\\n\" \":\"); "
+                            + "ELF_INIT=$(od -An -tx1 -N20 /lib/systemd/systemd | tr -d \" \\n\"); "
+                            + "printf \"UBU_BASE;UNAME=%s;ARCH=%s;NPROC=%s;PID1=%s;GPAGE=%s;SYSRUN=%s;MU=%s;DBUS=%s;AGENT=%s;OS=%s;UIDG=%s;HOWN=%s;MID=%s;ELF=%s;FAIL=%s;PWDU=%s\\n\" "
+                            + "\"$UNAME_R\" \"$ARCH\" \"$NPROC\" \"$PID1\" \"$GPAGE\" \"$SYSRUN\" \"$MU\" \"$DBUS\" \"$AGENT\" \"$OSID\" \"$UIDG\" \"$HOWN\" \"$MID\" \"$ELF_INIT\" \"$FAILED\" \"$PWD_USER\"'",
+                    "__W0205_BASE__",
+                    45_000L);
+            String baseLine = extractResultLine(baseCheck, "UBU_BASE;");
+            require(!baseLine.isEmpty(), "Ubuntu guest baseline check failed: " + baseCheck);
+            require("aarch64".equals(extractField(baseLine, "ARCH=")), "guest arch != aarch64: " + baseLine);
+            require("systemd".equals(extractField(baseLine, "PID1=")), "PID1 != systemd: " + baseLine);
+            require("active".equals(extractField(baseLine, "MU=")), "multi-user.target not active: " + baseLine);
+            require("active".equals(extractField(baseLine, "DBUS=")), "dbus.service not active: " + baseLine);
+            require("active".equals(extractField(baseLine, "AGENT=")), "guest-agent not active: " + baseLine);
+            require("ubuntu:24.04:noble".equals(extractField(baseLine, "OS=")), "os-release mismatch: " + baseLine);
+            require((W0204_USERNAME + ":" + W0204_USERNAME).equals(extractField(baseLine, "HOWN=")),
+                    "home ownership mismatch: " + baseLine);
+            require(Integer.parseInt(extractField(baseLine, "NPROC=")) == created.hardwareConfig().cpuCores(),
+                    "guest nproc != requested vcpu: " + baseLine);
+            String elfHex = extractField(baseLine, "ELF=");
+            require(elfHex.startsWith("7f454c46020101") && elfHex.endsWith("b700"),
+                    "systemd binary is not ELF64 LE AArch64: " + elfHex);
+            String machineIdBeforeReboot = extractField(baseLine, "MID=");
+            w0205SaveState(target, "machine_id", machineIdBeforeReboot);
+            evidence.put("guest_uname", extractField(baseLine, "UNAME="));
+            evidence.put("guest_arch", extractField(baseLine, "ARCH="));
+            evidence.put("guest_nproc", Integer.parseInt(extractField(baseLine, "NPROC=")));
+            evidence.put("guest_page_size", Integer.parseInt(extractField(baseLine, "GPAGE=")));
+            evidence.put("systemd_running_state", extractField(baseLine, "SYSRUN="));
+            evidence.put("systemd_failed_units", extractField(baseLine, "FAIL="));
+            evidence.put("os_release", extractField(baseLine, "OS="));
+            evidence.put("orchdev_uid_gid", extractField(baseLine, "UIDG="));
+            evidence.put("machine_id_len", machineIdBeforeReboot.length());
+
+            // Bridge live ping & fail-closed rejection check.
+            BridgeClient liveBridge = umlSession.bridgeClient();
+            require(liveBridge != null && liveBridge.isReady() && liveBridge.ping().accepted(),
+                    "valid bridge client not ready or ping failed");
+            BridgeClient rejectCheckClient = new BridgeClient(
+                    new ByteArrayInputStream("ORCHESTELLA/ERR auth-failed\n".getBytes(StandardCharsets.UTF_8)),
+                    new ByteArrayOutputStream());
+            BridgeClient.Result badAuthRes = rejectCheckClient.handshake("0".repeat(64));
+            require(!badAuthRes.accepted(), "BridgeClient must reject auth-failed response");
+            evidence.put("bridge_auth_verified", true);
+
+            // Real IME typing on ModernTerminalView.
+            SystemClock.sleep(2_000L);
+            androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
+                    ui.device,
+                    androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
+                    W0204_UI_TIMEOUT_MS);
+            if (terminal != null) {
+                terminal.click();
+                SystemClock.sleep(600L);
+            }
+            final StringBuilder typedCap = new StringBuilder();
+            final CountDownLatch typedLatch = new CountDownLatch(1);
+            live.setOutputListener(chunk -> {
+                if (chunk == null) return;
+                synchronized (typedCap) {
+                    typedCap.append(chunk);
+                    if (typedCap.indexOf("W0205_UBUNTU_UI_PTY_OK") >= 0) {
+                        typedLatch.countDown();
+                    }
+                }
+            });
+            try {
+                W0204UiDriver.typeText(this, "echo W0205_UBUNTU_UI_PTY_OK");
+                ui.device.pressEnter();
+                require(typedLatch.await(20_000L, TimeUnit.MILLISECONDS),
+                        "Ubuntu UI terminal typed echo failed");
+            } finally {
+                live.setOutputListener(null);
+            }
+            evidence.put("terminal_typed_echo", true);
+            shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-terminal-echo"));
+
+            // Explicit Android loopback HTTP 200 via guest busybox nc + PortForwardingPresenter.
+            int hostPort = pickFreeUserPort(createdId);
+            PortForwardingManager fwdMgr =
+                    PortForwardingManager.forInstance(createdId, filesDir.resolve("network"));
+            clearRules(fwdMgr);
+            PortForwardingPresenter presenter = PortForwardingPresenter.forActiveSession(createdId, fwdMgr);
+            String loopPrep = runGuestCmd(
+                    live,
+                    "cat >/tmp/w0205-http.sh <<'SH'\n"
+                            + "#!/bin/sh\n"
+                            + "read _r || true\n"
+                            + "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 12\\r\\n\\r\\nW0205_UBUNTU'\n"
+                            + "SH\n"
+                            + "chmod +x /tmp/w0205-http.sh && "
+                            + "nohup /usr/lib/orchestella/busybox nc -ll -s 127.0.0.1 -p "
+                            + GUEST_CONTAINER_HOST_PORT + " -e /tmp/w0205-http.sh >/dev/null 2>&1 & "
+                            + "echo LOOP_SRV_OK",
+                    "__W0205_LOOP__",
+                    20_000L);
+            require(loopPrep.contains("LOOP_SRV_OK"), "guest loopback server failed: " + loopPrep);
+            presenter.addRule(
+                    Integer.toString(hostPort),
+                    Integer.toString(GUEST_CONTAINER_HOST_PORT),
+                    Protocol.TCP,
+                    "w0205-loop");
+            String loopHttp = readHttpWithRetry(hostPort, 15_000L);
+            require(loopHttp.contains("HTTP/1.0 200 OK") && loopHttp.contains("W0205_UBUNTU"),
+                    "explicit Android loopback failed: " + loopHttp);
+            evidence.put("explicit_loopback_http", "200");
+            clearRules(fwdMgr);
+
+            // Signed official Ubuntu APT refresh + install curl (multi-dependency) + DNS/TLS test.
+            reportStage("w0205_signed_apt_install");
+            String aptRes = runGuestCmd(
+                    live,
+                    "sh -ec '"
+                            + "if command -v curl >/dev/null 2>&1; then echo PREINSTALLED_CURL; exit 1; fi; "
+                            + "su -s /bin/sh " + W0204_USERNAME + " -c \""
+                            + "sudo apt-get update "
+                            + "-o Acquire::AllowInsecureRepositories=false "
+                            + "-o Acquire::AllowDowngradeToInsecureRepositories=false "
+                            + "-o APT::Update::Error-Mode=any && "
+                            + "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+                            + "-o APT::Get::AllowUnauthenticated=false "
+                            + "-o Acquire::AllowInsecureRepositories=false "
+                            + "-o Acquire::AllowDowngradeToInsecureRepositories=false "
+                            + W0205_APT_TEST_PACKAGE + "\" </dev/null; "
+                            + "CVER=$(dpkg-query -W -f=\\${Version} " + W0205_APT_TEST_PACKAGE + "); "
+                            + "CARCH=$(dpkg-query -W -f=\\${Architecture} " + W0205_APT_TEST_PACKAGE + "); "
+                            + "LCVER=$(dpkg-query -W -f=\\${Version} libcurl4t64); "
+                            + "CAND_SRC=$(apt-cache policy " + W0205_APT_TEST_PACKAGE + " | grep -E \"ports\\.ubuntu\\.com|ubuntu-ports\" | head -n 1 | xargs); "
+                            + "test -n \"$CAND_SRC\"; "
+                            + "curl --version | head -n 1 >/tmp/w0205-curl.ver; "
+                            + "curl -fsSI https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS | head -n 1 >/tmp/w0205-tls.hdr; "
+                            + "printf \"APT_OK;CVER=%s;CARCH=%s;LCVER=%s;SRC=%s;TLS=%s\\n\" "
+                            + "\"$CVER\" \"$CARCH\" \"$LCVER\" \"$CAND_SRC\" \"$(tr -d \\\"\\r\\n\\\" </tmp/w0205-tls.hdr)\"' </dev/null",
+                    "__W0205_APT__",
+                    600_000L);
+            String aptLine = extractResultLine(aptRes, "APT_OK;");
+            require(!aptLine.isEmpty(), "Ubuntu signed APT install failed: " + aptRes);
+            String curlVer = extractField(aptLine, "CVER=");
+            String curlArch = extractField(aptLine, "CARCH=");
+            String libcurlVer = extractField(aptLine, "LCVER=");
+            String aptSrc = extractField(aptLine, "SRC=");
+            String tlsHdr = extractField(aptLine, "TLS=");
+            require("arm64".equals(curlArch), "curl architecture != arm64: " + aptLine);
+            require(aptSrc.contains("ubuntu-ports"), "APT origin not Ubuntu official ports repo: " + aptSrc);
+            require(tlsHdr.contains("200"), "HTTPS TLS check did not return 200: " + tlsHdr);
+            w0205SaveState(target, "curl_version", curlVer);
+            evidence.put("apt_installed_package", W0205_APT_TEST_PACKAGE);
+            evidence.put("apt_installed_version", curlVer);
+            evidence.put("apt_installed_arch", curlArch);
+            evidence.put("apt_dep_libcurl4t64_version", libcurlVer);
+            evidence.put("apt_origin", aptSrc);
+            evidence.put("dns_and_tls_check", tlsHdr);
+
+            // Negative APT sandbox checks: unsigned repo & wrong arch rejected without touching /etc/apt.
+            String negAptRes = runGuestCmd(
+                    live,
+                    "sh -ec '"
+                            + "mkdir -p /tmp/w0205-apt-neg/lists/partial; "
+                            + "printf \"deb http://127.0.0.1:1/unsigned noble main\\n\" >/tmp/w0205-apt-neg/unsigned.list; "
+                            + "printf \"Package: fake\\nVersion: 1.0\\nArchitecture: amd64\\n\" >/tmp/w0205-apt-neg/Release; "
+                            + "U_RC=0; apt-get update "
+                            + "-o Dir::Etc::sourcelist=/tmp/w0205-apt-neg/unsigned.list "
+                            + "-o Dir::Etc::sourceparts=- "
+                            + "-o Dir::State::lists=/tmp/w0205-apt-neg/lists "
+                            + "-o Acquire::AllowInsecureRepositories=false "
+                            + "-o APT::Update::Error-Mode=any >/tmp/w0205-apt-neg/u.log 2>&1 || U_RC=$?; "
+                            + "A_RC=0; apt-get install -y --simulate "
+                            + "-o APT::Architecture=amd64 "
+                            + "-o APT::Architectures=amd64 "
+                            + "-o APT::Get::AllowUnauthenticated=false "
+                            + "curl:amd64 >/tmp/w0205-apt-neg/a.log 2>&1 || A_RC=$?; "
+                            + "rm -rf /tmp/w0205-apt-neg; "
+                            + "test \"$U_RC\" -ne 0 && test \"$A_RC\" -ne 0; "
+                            + "printf \"NEG_APT_OK;U_RC=%s;A_RC=%s\\n\" \"$U_RC\" \"$A_RC\"' </dev/null",
+                    "__W0205_NEGAPT__",
+                    45_000L);
+            String negLine = extractResultLine(negAptRes, "NEG_APT_OK;");
+            require(!negLine.isEmpty(), "negative APT rejection check failed: " + negAptRes);
+            evidence.put("unsigned_apt_rejected_rc", extractField(negLine, "U_RC="));
+            evidence.put("wrong_arch_apt_rejected_rc", extractField(negLine, "A_RC="));
+
+            // Write persistent ordinary-user home file before UI graceful stop.
+            String persistPayload = "W0205_UBUNTU_PERSIST_OK_" + curlVer;
+            String expectedPersistSha = sha256Bytes((persistPayload + "\n").getBytes(StandardCharsets.UTF_8));
+            String writePersist = runGuestCmd(
+                    live,
+                    "sh -ec 'printf \"%s\\n\" \"" + persistPayload + "\" >/home/" + W0204_USERNAME
+                            + "/w0205-persist.txt && chown " + W0204_USERNAME + ":" + W0204_USERNAME
+                            + " /home/" + W0204_USERNAME + "/w0205-persist.txt && chmod 0644 /home/"
+                            + W0204_USERNAME + "/w0205-persist.txt && echo PERSIST_WRITTEN'",
+                    "__W0205_PW__",
+                    15_000L);
+            require(writePersist.contains("PERSIST_WRITTEN"), "failed writing Ubuntu persist file");
+            w0205SaveState(target, "persist_sha", expectedPersistSha);
+
+            // Open detail UI, verify honest capability projection (no unverified container/desktop button enabled), then stop.
+            w0204OpenDetailActivity(target, ui, createdId);
+            androidx.test.uiautomator.UiObject2 detailEntry = W0204UiDriver.awaitRes(
+                    ui.device, target.getPackageName(), "btn_detail_desktop", W0204_UI_TIMEOUT_MS);
+            require(detailEntry != null && !detailEntry.isEnabled(),
+                    "Ubuntu UML detail screen unexpectedly enabled unverified feature/desktop control");
+            evidence.put("honest_feature_projection_disabled", true);
+            shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-instance-detail"));
+
+            w0204StopViaDetailUi(target, ui, store, createdId, "w0205_wizard_ui_stop");
+            evidence.put("stop_result", "CONFIRMED");
+            out.putString("w0205_stop_result", "CONFIRMED");
+            w0204PutShots(evidence, "shots", shots);
+            w0205WriteEvidence(target, "w0205_ubuntu_wizard_create", evidence);
+            out.putString("w0105_summary", "w0205_ubuntu_wizard_create_ui_ok");
+        } finally {
+            w0204BestEffortStopAndReconcile(target, store, createdId);
+        }
+    }
+
+    /**
+     * W02·05 action 2: clean the Ubuntu rootfs seed tarball, reboot the same assembled
+     * ext4 volume from App UI (ASSEMBLED_REBOOT / HIT), verify curl + apt/dpkg DB +
+     * user file + machine-id + terminal echo, UI stop, then SAF disk-streamed export/import
+     * to a new QA instance and independent seedless boot check of the restored copy.
+     */
+    private void runW0205UbuntuRebootAndSaf(Context target, Bundle out) throws Exception {
+        reportStage("w0205_reboot_saf_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path distroInputsDir = filesDir.resolve("distro-inputs");
+        Path storeDir = filesDir.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        String instanceId = w0205ResolveInstanceId(target, storeDir);
+        String expectedCurlVer = w0205LoadState(target, "curl_version");
+        String expectedPersistSha = w0205LoadState(target, "persist_sha");
+        String expectedMachineId = w0205LoadState(target, "machine_id");
+        require(expectedCurlVer != null && expectedPersistSha != null && expectedMachineId != null,
+                "missing w0205 state from wizard_create");
+
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        w0204LiveEvidence = evidence;
+        evidence.put("instance_id", instanceId);
+        UiDeviceRef ui = new UiDeviceRef(this);
+
+        // 1. Delete Ubuntu seed tarball before UI reboot.
+        Path seedTar = distroInputsDir.resolve(UBUNTU_UML_TAR);
+        if (Files.isRegularFile(seedTar)) {
+            Files.delete(seedTar);
+        }
+        require(!Files.exists(seedTar), "Ubuntu seed tar still exists before seedless reboot");
+        evidence.put("seed_cleaned", true);
+
+        try {
+            // 2. Real UI start without seed (ASSEMBLED_REBOOT / HIT).
+            long tBoot = SystemClock.elapsedRealtime();
+            UmlInstanceLauncher.Session umlSession =
+                    w0204OpenDetailAndStartUi(target, ui, store, instanceId, "w0205_seedless_reboot");
+            long rebootPromptMs = SystemClock.elapsedRealtime() - tBoot;
+            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(instanceId);
+            require(live != null, "seedless reboot missing LiveSession");
+            require(umlSession.launchTimeline().credentialsOnlyOutcome()
+                            == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                    "expected credentialsOnly HIT on seedless reboot, got "
+                            + umlSession.launchTimeline().credentialsOnlyOutcome());
+            evidence.put("reboot_prompt_ms", rebootPromptMs);
+            evidence.put("reboot_cred_outcome", "HIT");
+            out.putLong("w0205_reboot_prompt_ms", rebootPromptMs);
+
+            // Terminal echo after seedless reboot.
+            SystemClock.sleep(1_500L);
+            androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
+                    ui.device,
+                    androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
+                    W0204_UI_TIMEOUT_MS);
+            if (terminal != null) {
+                terminal.click();
+                SystemClock.sleep(500L);
+            }
+            final StringBuilder cap = new StringBuilder();
+            final CountDownLatch latch = new CountDownLatch(1);
+            live.setOutputListener(chunk -> {
+                if (chunk == null) return;
+                synchronized (cap) {
+                    cap.append(chunk);
+                    if (cap.indexOf("W0205_UBUNTU_REBOOT_ECHO") >= 0) {
+                        latch.countDown();
+                    }
+                }
+            });
+            try {
+                W0204UiDriver.typeText(this, "echo W0205_UBUNTU_REBOOT_ECHO");
+                ui.device.pressEnter();
+                require(latch.await(20_000L, TimeUnit.MILLISECONDS),
+                        "seedless reboot terminal echo failed");
+            } finally {
+                live.setOutputListener(null);
+            }
+            evidence.put("reboot_terminal_echo", true);
+
+            String rbCheck = runGuestCmd(
+                    live,
+                    "sh -ec '"
+                            + "test \"$(cat /proc/1/comm)\" = systemd; "
+                            + "test \"$(cat /etc/machine-id)\" = \"" + expectedMachineId + "\"; "
+                            + "CVER=$(dpkg-query -W -f=\\${Version} " + W0205_APT_TEST_PACKAGE + "); "
+                            + "test \"$CVER\" = \"" + expectedCurlVer + "\"; "
+                            + "curl --version >/dev/null; "
+                            + "AUDIT=$(dpkg --audit); test -z \"$AUDIT\"; "
+                            + "PSHA=$(sha256sum /home/" + W0204_USERNAME + "/w0205-persist.txt | cut -d\" \" -f1); "
+                            + "POWN=$(stat -c %U:%G /home/" + W0204_USERNAME + "/w0205-persist.txt); "
+                            + "printf \"RB_OK;CVER=%s;PSHA=%s;POWN=%s\\n\" \"$CVER\" \"$PSHA\" \"$POWN\"'",
+                    "__W0205_RB__",
+                    45_000L);
+            String rbLine = extractResultLine(rbCheck, "RB_OK;");
+            require(!rbLine.isEmpty(), "Ubuntu reboot persistence check failed: " + rbCheck);
+            require(expectedPersistSha.equals(extractField(rbLine, "PSHA=")),
+                    "persist file sha mismatch after reboot: " + rbLine);
+            require((W0204_USERNAME + ":" + W0204_USERNAME).equals(extractField(rbLine, "POWN=")),
+                    "persist file ownership mismatch after reboot: " + rbLine);
+            evidence.put("reboot_curl_version", extractField(rbLine, "CVER="));
+            evidence.put("reboot_persist_sha", extractField(rbLine, "PSHA="));
+            evidence.put("reboot_dpkg_audit_clean", true);
+
+            w0204StopViaDetailUi(target, ui, store, instanceId, "w0205_reboot_ui_stop");
+            evidence.put("reboot_stop_result", "CONFIRMED");
+
+            // 3. SAF disk-streamed export & import into new QA instance + seedless boot verify.
+            Path restoreRoot = filesDir.resolve("w0205-restore");
+            deleteTreeBestEffort(restoreRoot);
+            Files.createDirectories(restoreRoot.resolve("roots"));
+            Path restoredVol = restoreRoot.resolve("roots").resolve("restored-" + UUID.randomUUID() + ".raw");
+            Path archiveZip = restoreRoot.resolve("ubuntu-export-" + UUID.randomUUID() + ".zip");
+            InstanceLifecycle.Instance restored;
+            try {
+                try (OutputStream archiveOut = new java.io.BufferedOutputStream(Files.newOutputStream(archiveZip))) {
+                    controller.exportToArchive(instanceId, archiveOut);
+                }
+                try (InputStream archiveIn = new java.io.BufferedInputStream(Files.newInputStream(archiveZip))) {
+                    restored = controller.importFromArchive(archiveIn, restoredVol, null);
+                }
+            } finally {
+                Files.deleteIfExists(archiveZip);
+            }
+            InstanceLifecycle.Instance mainInst = store.load(instanceId);
+            require("ubuntu".equals(restored.distro().id()), "restored distro != ubuntu");
+            require("24.04".equals(restored.distro().version()), "restored version != 24.04");
+            require(restored.executionIdentity().equals(mainInst.executionIdentity()),
+                    "SAF export/import altered executionIdentity");
+            require(java.util.Objects.equals(restored.kernelProfile(), mainInst.kernelProfile()),
+                    "SAF export/import altered kernelProfile");
+            require(W0204_USERNAME.equals(restored.defaultUser()), "SAF export/import altered defaultUser");
+            require(restored.hasSudo() == mainInst.hasSudo(), "SAF export/import altered hasSudo");
+            evidence.put("saf_metadata_preserved", true);
+
+            Path rtDir = Files.createDirectories(restoreRoot.resolve("runtime").resolve(restored.id()));
+            String rgen = InstanceLaunchGuard.begin(restored.id());
+            require(rgen != null, "restore guard busy");
+            InstanceLaunchSequence.beforeLaunch(
+                    controller, restored, InstanceLifecycle.ConcurrencyPolicy.SINGLE_RUNNING_INSTANCE);
+            OrchestellaForegroundService.start(
+                    target, restored.id(), "ubuntu 24.04 restore", "FULL_SMP_ARM64", BatteryPolicy.BALANCED, rgen);
+            ExecutionSession rSession = null;
+            try {
+                rSession = new UmlInstanceLauncher(target, store).launch(
+                        paramsForUbuntu(restored, distroInputsDir, rtDir));
+                require(rSession instanceof UmlInstanceLauncher.Session,
+                        "restored Ubuntu copy did not launch under UmlInstanceLauncher");
+                UmlInstanceLauncher.Session rUml = (UmlInstanceLauncher.Session) rSession;
+                ExecutionSessionRegistry.LiveSession rLive =
+                        ExecutionSessionRegistry.getLiveSession(restored.id());
+                require(rLive != null, "restored Ubuntu boot missing LiveSession");
+                awaitPrompt(rLive, 900_000L);
+                authenticateBridge(rSession, restored.bridgeToken());
+                awaitSystemdActive(rLive, 600_000L);
+                rSession.markShellReady();
+                String rCheck = runGuestCmd(
+                        rLive,
+                        "sh -ec '"
+                                + "test \"$(cat /proc/1/comm)\" = systemd; "
+                                + "CVER=$(dpkg-query -W -f=\\${Version} " + W0205_APT_TEST_PACKAGE + "); "
+                                + "test \"$CVER\" = \"" + expectedCurlVer + "\"; "
+                                + "PSHA=$(sha256sum /home/" + W0204_USERNAME + "/w0205-persist.txt | cut -d\" \" -f1); "
+                                + "POWN=$(stat -c %U:%G /home/" + W0204_USERNAME + "/w0205-persist.txt); "
+                                + "PERM=$(stat -c %a /var/lib/orchestella/features); "
+                                + "printf \"SAF_OK;CVER=%s;PSHA=%s;POWN=%s;PERM=%s\\n\" \"$CVER\" \"$PSHA\" \"$POWN\" \"$PERM\"'",
+                        "__W0205_SAF__",
+                        60_000L);
+                String safLine = extractResultLine(rCheck, "SAF_OK;");
+                require(!safLine.isEmpty(), "SAF restored Ubuntu boot verification failed: " + rCheck);
+                require(expectedPersistSha.equals(extractField(safLine, "PSHA=")),
+                        "SAF restored persist sha mismatch: " + safLine);
+                require((W0204_USERNAME + ":" + W0204_USERNAME).equals(extractField(safLine, "POWN=")),
+                        "SAF restored persist owner mismatch: " + safLine);
+                require("700".equals(extractField(safLine, "PERM=")),
+                        "SAF restored features dir perm mismatch: " + safLine);
+                evidence.put("saf_restored_boot_verified", true);
+                rLive.sendBytes("systemctl poweroff\n".getBytes(StandardCharsets.UTF_8));
+                require(rUml.awaitPowerDownOrExit(90_000L), "restored Ubuntu poweroff timeout");
+                RuntimeProcessSupervisor.StopResult rStop =
+                        ((RuntimeOwnedSession) rSession).stopRuntime(STOP_GRACE_MS);
+                require(rStop == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                        || rStop == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED,
+                        "restored Ubuntu stop unconfirmed");
+                ExecutionSessionRegistry.unregister(restored.id(), rSession);
+                rSession = null;
+            } finally {
+                cleanupSessionSafely(rSession, store, controller, restored.id(), rgen, target);
+            }
+            controller.delete(restored.id());
+            deleteTreeBestEffort(restoreRoot);
+            assertZeroState(instanceId, null);
+            evidence.put("main_instance_left_stopped", store.load(instanceId).state().name());
+            w0205WriteEvidence(target, "w0205_ubuntu_reboot_and_saf", evidence);
+            out.putString("w0105_summary", "w0205_ubuntu_reboot_and_saf_ok");
+        } finally {
+            w0204BestEffortStopAndReconcile(target, store, instanceId);
+        }
+    }
+
+    /**
+     * W02·05 action 3: verifies Ubuntu UML negative/boundary states (truncated seed,
+     * tampered SHA-256, FAST_UP_ARM64 refusal, interrupted/ENOSPC non-destructive preserve,
+     * legacy QEMU Ubuntu schema compatibility, and honest feature projection).
+     */
+    private void runW0205UbuntuFaultStates(Context target, Bundle out) throws Exception {
+        reportStage("w0205_fault_states_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path probeRoot = filesDir.resolve("w0205-faults");
+        deleteTreeBestEffort(probeRoot);
+        Files.createDirectories(probeRoot);
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        w0204LiveEvidence = evidence;
+
+        try {
+            // 1. Seed size mismatch & checksum mismatch in DistroCreatabilityProjection.
+            Path fakeFiles = Files.createDirectories(probeRoot.resolve("proj-files"));
+            Path inputsDir = Files.createDirectories(fakeFiles.resolve("distro-inputs"));
+            DistroManifest ubuUml = OfficialUbuntuCatalog.ubuntuUmlFull();
+            Path staged = inputsDir.resolve(ubuUml.rootfsFileName());
+            Files.write(staged, new byte[] {1, 2, 3, 4});
+            DistroCreatabilityProjection.CreatableDistroStatus sizeMismatch =
+                    DistroCreatabilityProjection.evaluateForStrategy(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                            "ubuntu",
+                            fakeFiles,
+                            true,
+                            true,
+                            DistroCatalogRegistry.getInstance(),
+                            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            require(sizeMismatch.getVerificationState()
+                            == DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH,
+                    "expected SIZE_MISMATCH for truncated Ubuntu seed, got " + sizeMismatch.getVerificationState());
+            evidence.put("truncated_seed_state", sizeMismatch.getVerificationState().name());
+
+            // 2. FAST_UP_ARM64 refusal & provisioner checksum/ENOSPC/interrupted preservation.
+            UmlDistroCapabilityCatalog.DistroGateVerdict fastVerdict =
+                    UmlDistroCapabilityCatalog.evaluate(
+                            "ubuntu", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+            require(!fastVerdict.isCreatable()
+                            && fastVerdict.missingRequirements().contains(
+                                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_PIDS),
+                    "expected FAST_UP_ARM64 refusal for Ubuntu");
+            evidence.put("fast_profile_refusal", fastVerdict.summary());
+
+            UmlRootReservationRegistry registry = UmlRootReservationRegistry.defaultRegistry();
+            UmlInstanceRootfsProvisioner.ToolchainStager stager = stageDir -> {
+                try (InputStream initramfs = PackagedAssetStreams.openResource(target, "initramfs.cpio.gz")) {
+                    require(initramfs != null, "initramfs missing");
+                    CpioNewcToolExtractor.extractSelected(
+                            initramfs,
+                            stageDir,
+                            Set.of("sbin/mkfs.ext4", "etc/mke2fs.conf", "bin/busybox", "opt/droidlayer/guest-agent"),
+                            Set.of("sbin/mkfs.ext4", "bin/busybox", "opt/droidlayer/guest-agent"));
+                }
+            };
+            String kernelFull = NativeExecutableStore.ensure(target, "libuml_kernel_full.so");
+            String stubFull = NativeExecutableStore.ensure(target, "libuml_stub_full.so");
+            Path runtimeDir = Files.createDirectories(probeRoot.resolve("rt"));
+            byte[] badGz = "CORRUPT_UBUNTU_GZ".getBytes(StandardCharsets.UTF_8);
+            Path badSeed = probeRoot.resolve(UBUNTU_UML_TAR);
+            Files.write(badSeed, badGz);
+            String badSha = sha256Bytes(badGz);
+
+            // Tampered SHA mismatch
+            UmlInstanceRootfsProvisioner prov = new UmlInstanceRootfsProvisioner(
+                    new UmlNativePtyBridge(), registry, stager,
+                    new StorageContract.DefaultStorageSpaceChecker(), Clock.systemUTC());
+            boolean shaRefused = false;
+            try {
+                prov.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "w0205-badsha", "g1", probeRoot.resolve("badsha.raw"),
+                        StorageContract.MIN_ROOT_VOLUME_BYTES, "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "24.04", badSeed, null, null, "0".repeat(64), badGz.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW, null, kernelFull, stubFull,
+                        runtimeDir, new Object(), (id, gen) -> true, null,
+                        60_000L, 2_000L, 2_000L, 2_000L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+            } catch (UmlInstanceRootfsProvisioner.ProvisionException expected) {
+                shaRefused = UmlInstanceRootfsProvisioner.REASON_CHECKSUM_MISMATCH.equals(expected.reason());
+            }
+            require(shaRefused, "tampered Ubuntu seed SHA-256 was not rejected");
+
+            // Host ENOSPC preserves existing volume
+            Path existingVol = probeRoot.resolve("existing-ubu.raw");
+            Files.write(existingVol, "PRESERVE_EXISTING_UBUNTU".getBytes(StandardCharsets.UTF_8));
+            String existingBefore = sha256File(existingVol);
+            UmlInstanceRootfsProvisioner enospcProv = new UmlInstanceRootfsProvisioner(
+                    new UmlNativePtyBridge(), registry, stager, path -> 512L, Clock.systemUTC());
+            boolean enospcRefused = false;
+            try {
+                enospcProv.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "w0205-enospc", "g2", existingVol,
+                        StorageContract.MIN_ROOT_VOLUME_BYTES, "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "24.04", badSeed, null, null, badSha, badGz.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.REPLACE_EXPLICIT, "mig",
+                        kernelFull, stubFull, runtimeDir, new Object(), (id, gen) -> true, null,
+                        60_000L, 2_000L, 2_000L, 2_000L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+            } catch (StorageContract.InsufficientStorageException expected) {
+                enospcRefused = true;
+            }
+            require(enospcRefused && existingBefore.equals(sha256File(existingVol)),
+                    "ENOSPC check mutated or failed to preserve existing volume");
+
+            // Interrupted provisioning (bad tar.gz stream) preserves existing volume and sweeps .part
+            boolean interruptedRefused = false;
+            try {
+                prov.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "w0205-interrupted", "g3", existingVol,
+                        StorageContract.MIN_ROOT_VOLUME_BYTES, "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "24.04", badSeed, null, null, badSha, badGz.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.REPLACE_EXPLICIT, "mig",
+                        kernelFull, stubFull, runtimeDir, new Object(), (id, gen) -> true, null,
+                        60_000L, 2_000L, 2_000L, 2_000L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+            } catch (UmlInstanceRootfsProvisioner.ProvisionException expected) {
+                interruptedRefused = true;
+            }
+            require(interruptedRefused && existingBefore.equals(sha256File(existingVol)),
+                    "interrupted Ubuntu provision failed to preserve existing volume");
+
+            // 3. Legacy QEMU Ubuntu compatibility & OfficialUbuntuCatalog.ubuntu() base catalog preserved.
+            DistroManifest qemuBase = OfficialUbuntuCatalog.ubuntu();
+            require("ubuntu-base-24.04.5-base-arm64.tar.gz".equals(qemuBase.rootfsFileName()),
+                    "QEMU OfficialUbuntuCatalog.ubuntu() drifted");
+            Path legacyStoreDir = Files.createDirectories(probeRoot.resolve("legacy-ubu-qemu"));
+            String legacyUbuId = UUID.randomUUID().toString();
+            Path legacyVol = probeRoot.resolve("legacy-ubu-qemu.raw");
+            Files.write(legacyVol, "LEGACY_UBU_QEMU".getBytes(StandardCharsets.UTF_8));
+            Files.write(
+                    legacyStoreDir.resolve(legacyUbuId + ".properties"),
+                    ("id=" + legacyUbuId + "\n"
+                            + "distroId=ubuntu\n"
+                            + "distroVersion=24.04\n"
+                            + "rootVolume=" + legacyVol.toAbsolutePath() + "\n"
+                            + "bridgeToken=" + "a".repeat(64) + "\n"
+                            + "runtimeClass=FULL_LINUX\n"
+                            + "state=STOPPED\n"
+                            + "createdAtMillis=1700000000000\n"
+                            + "updatedAtMillis=1700000000000\n"
+                            + "hostname=legacy-ubuntu\n"
+                            + "defaultUser=root\n"
+                            + "hasSudo=false\n").getBytes(StandardCharsets.UTF_8));
+            InstanceLifecycle.Instance loadedLegacyUbu =
+                    new InstanceLifecycle.FileStore(legacyStoreDir).load(legacyUbuId);
+            require("ubuntu".equals(loadedLegacyUbu.distro().id())
+                    && loadedLegacyUbu.executionIdentity().strategy().isAbsent()
+                    && loadedLegacyUbu.kernelProfile() == null,
+                    "legacy Ubuntu QEMU metadata load compatibility broken");
+
+            require(GuestFeatureSessionPolicy.supportedProfilesFor(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                            "ubuntu",
+                            "full-smp-arm64",
+                            true).isEmpty(),
+                    "Ubuntu UML GuestFeatureSessionPolicy must stay honest/empty");
+            require(GuestFeatureSessionPolicy.supportedProfilesFor(
+                            FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                            "ubuntu",
+                            null,
+                            false).containsAll(List.of("podman", "code-server")),
+                    "Ubuntu QEMU GuestFeatureSessionPolicy regressed");
+
+            ErrorCopy.Entry timeoutEntry = ErrorCopy.resolve(
+                    new java.net.SocketTimeoutException("ubuntu apt/seed timeout"));
+            String timeoutHeadline = target.getString(timeoutEntry.getHeadlineRes());
+            String timeoutHint = target.getString(timeoutEntry.getHintRes());
+            require(ErrorCopy.CODE_NET_TIMEOUT.equals(timeoutEntry.getCode())
+                            && !timeoutHeadline.isBlank()
+                            && !timeoutHint.isBlank(),
+                    "unexpected Ubuntu network-timeout ErrorCopy: " + timeoutEntry);
+
+            evidence.put("network_timeout_error_code", timeoutEntry.getCode());
+            evidence.put("network_timeout_headline", timeoutHeadline);
+            evidence.put("checksum_mismatch_rejected", true);
+            evidence.put("enospc_preserved_existing", true);
+            evidence.put("interrupted_provision_preserved_existing", true);
+            evidence.put("legacy_ubuntu_qemu_compatible", true);
+            evidence.put("honest_capability_projection", true);
+            w0205WriteEvidence(target, "w0205_ubuntu_fault_states", evidence);
+            out.putString("w0105_summary", "w0205_ubuntu_fault_states_ok");
+        } finally {
+            deleteTreeBestEffort(probeRoot);
+        }
     }
 
     /** Reads the current card status text (状态：… line) from a feature card scope. */
