@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "distro_id": "alpine",
+  "version": "3.22.2",
+  "branch": "v3.22",
+  "branch_eol": "2027-05-01",
+  "architecture": "aarch64",
+  "package_manager": {
+    "id": "alpine-apk",
+    "command": "apk",
+    "display_label": "Alpine apk (apk-tools)",
+    "config_path": "/etc/apk/repositories",
+    "expected_primary_repository": "https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
+    "default_signature_verification": true
+  },
+  "init_mode": {
+    "uml_init_script": "/um-command.sh",
+    "init_implementation": "busybox-sh",
+    "openrc_included": false,
+    "systemd_included": false
+  },
+  "artifact": {
+    "file_name": "alpine-minirootfs-3.22.2-aarch64.tar.gz",
+    "official_url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz",
+    "size_bytes": 3981043,
+    "sha256": "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489",
+    "sha512": "670fc5a0e33cec999e25ef894cfa5426ab03050647c6b5f15a2bc40ff8a565d8b9477996550eb7199a45c309dc1f9e09677451ba38075b65b3feab46ab8f7985"
+  },
+  "pgp_verification": {
+    "verified": true,
+    "expected_fingerprint": "0482D84022F52DF1C4E7CD43293ACD0907D9495A",
+    "verified_fingerprint": "0482D84022F52DF1C4E7CD43293ACD0907D9495A",
+    "goodsig_line": "[GNUPG:] GOODSIG 293ACD0907D9495A Natanael Copa <ncopa@alpinelinux.org>"
+  },
+  "rootfs_inspection": {
+    "alpine_release": "3.22.2",
+    "repositories": [
+      "https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
+      "https://dl-cdn.alpinelinux.org/alpine/v3.22/community"
+    ],
+    "has_expected_v322_main_repo": true,
+    "apk_keys": [
+      "alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
+      "alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
+      "alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub",
+      "alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub",
+      "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub"
+    ],
+    "installed_package_count": 16,
+    "apk_tools_version": "2.14.9-r3",
+    "busybox_version": "1.37.0-r19",
+    "musl_version": "1.2.5-r10",
+    "alpine_keys_version": "2.5-r0",
+    "ca_certificates_bundle_version": "20250911-r0",
+    "has_busybox": true,
+    "has_apk_bin": true,
+    "has_openrc": false
+  },
+  "verification_sources": {
+    "tarball": "alpine-minirootfs-3.22.2-aarch64.tar.gz",
+    "alpine-minirootfs-3.22.2-aarch64.tar.gz.sha256": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz.sha256",
+    "alpine-minirootfs-3.22.2-aarch64.tar.gz.sha512": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz.sha512",
+    "alpine-minirootfs-3.22.2-aarch64.tar.gz.asc": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz.asc",
+    "ncopa.asc": "https://alpinelinux.org/keys/ncopa.asc"
+  }
+}

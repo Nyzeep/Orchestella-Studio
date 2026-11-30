@@ -1925,6 +1925,133 @@ class TestRunnerEndToEndAndGateIntegrity(unittest.TestCase):
             finally:
                 w0105.DEBIAN_ROOTFS_SHA256 = fx["orig_debian_sha"]
 
+    def test_w0206_profile_bound_vcpu_alpine_pairing_reports_honest_non_equivalence_and_fast_budget(self) -> None:
+        rows: list[dict[str, Any]] = []
+        for idx in range(1, 31):
+            rows.append(
+                {
+                    "record_type": "paired_sample",
+                    "run_id": "run-0001",
+                    "sample_id": f"p4096-alpine-cold_provisioned-pair{idx:03d}-fast",
+                    "host_page_size": 4096,
+                    "device_alias": "device-4k",
+                    "suite": "alpine_paired_fast_vs_full",
+                    "bucket": "cold_provisioned",
+                    "pair_index": idx,
+                    "iteration": idx,
+                    "variant": "fast",
+                    "engine": "uml",
+                    "profile": "fast-up-arm64",
+                    "distro": "alpine",
+                    "distro_version": "3.22.2",
+                    "vcpu": 1,
+                    "requested_vcpus": 1,
+                    "resolved_vcpus": 1,
+                    "guest_online_cpu_count": 1,
+                    "guest_online_cpu_list": [0],
+                    "ram_mb": 512,
+                    "network_mode": "offline",
+                    "status": "PASS",
+                    "stop_result": "CONFIRMED",
+                    "t0_to_bridge_ready_ms": 2100 + idx,
+                    "t0_to_shell_ready_ms": 2300 + idx,
+                    "t0_to_first_cmd_echo_ms": 2600 + idx,
+                    "temp_c_before": 24.0,
+                    "temp_c_after": 24.5,
+                    "residual_process_count": 0,
+                }
+            )
+            rows.append(
+                {
+                    "record_type": "paired_sample",
+                    "run_id": "run-0001",
+                    "sample_id": f"p4096-alpine-cold_provisioned-pair{idx:03d}-full",
+                    "host_page_size": 4096,
+                    "device_alias": "device-4k",
+                    "suite": "alpine_paired_fast_vs_full",
+                    "bucket": "cold_provisioned",
+                    "pair_index": idx,
+                    "iteration": idx,
+                    "variant": "full",
+                    "engine": "uml",
+                    "profile": "full-smp-arm64",
+                    "distro": "alpine",
+                    "distro_version": "3.22.2",
+                    "vcpu": 2,
+                    "requested_vcpus": 2,
+                    "resolved_vcpus": 2,
+                    "guest_online_cpu_count": 2,
+                    "guest_online_cpu_list": [0, 1],
+                    "ram_mb": 512,
+                    "network_mode": "offline",
+                    "status": "PASS",
+                    "stop_result": "CONFIRMED",
+                    "t0_to_bridge_ready_ms": 2800 + idx,
+                    "t0_to_shell_ready_ms": 3100 + idx,
+                    "t0_to_first_cmd_echo_ms": 3400 + idx,
+                    "temp_c_before": 24.0,
+                    "temp_c_after": 24.5,
+                    "residual_process_count": 0,
+                }
+            )
+        stats = w0105.compute_paired_variant_stats(
+            rows, "cold_provisioned", host_page_size=4096, expected_pairs=30
+        )
+        self.assertEqual(stats["paired_valid_count"], 30)
+        self.assertFalse(stats["equivalent_workload"])
+        self.assertEqual(stats["comparison_kind"], "profile_bound_vcpu_paired")
+        self.assertEqual(stats["baseline_vcpu"], 1)
+        self.assertEqual(stats["candidate_vcpu"], 2)
+        self.assertIn("MIN_SMP_VCPUS=2", stats["non_equivalence_reason"])
+        self.assertIsNone(stats["p95_speedup_ratio_full_vs_fast"])
+        self.assertIsNotNone(stats["observed_p95_ratio_full_vs_fast"])
+        self.assertTrue(stats["fast_budget_assessment"]["p95_within_target"])
+        self.assertEqual(stats["fast_budget_assessment"]["target_ms"], 10_000)
+
+        # RAM mismatch MUST still raise WorkloadMismatchError even across fast/full profiles
+        bad_ram_rows = [dict(r) for r in rows[:2]]
+        bad_ram_rows[1]["ram_mb"] = 1024
+        with self.assertRaises(w0105.WorkloadMismatchError):
+            w0105.compute_paired_variant_stats(
+                bad_ram_rows, "cold_provisioned", host_page_size=4096, expected_pairs=1
+            )
+
+    def test_w0206_alpine_mode_gate_requires_all_four_functional_checks_and_pairs(self) -> None:
+        func_rows = [
+            {
+                "record_type": "functional_check",
+                "run_id": "run-0001",
+                "sample_id": f"p4096-func-{name}",
+                "check_name": name,
+                "host_page_size": 4096,
+                "device_alias": "device-4k",
+                "status": "PASS",
+                "attempts": 1,
+                "residual_process_count": 0,
+            }
+            for name in w0105.W0206_REQUIRED_FUNCTIONAL_CHECKS
+        ]
+        summary = w0105.evaluate_w0105_gate(
+            func_rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=0,
+            required_checks=w0105.W0206_REQUIRED_FUNCTIONAL_CHECKS,
+        )
+        self.assertEqual(summary["by_page_size"]["4096"]["verdict"], "PASS")
+        self.assertEqual(summary["overall_verdict"], "PASS_4K_ONLY_PENDING_16K")
+
+        summary_need_pairs = w0105.evaluate_w0105_gate(
+            func_rows,
+            apk_verification={"passed": True},
+            payload_gate_ok=True,
+            min_debian_cold_warm=0,
+            min_alpine_pairs=30,
+            required_checks=w0105.W0206_REQUIRED_FUNCTIONAL_CHECKS,
+        )
+        self.assertEqual(summary_need_pairs["by_page_size"]["4096"]["verdict"], "INCOMPLETE")
+
 
 if __name__ == "__main__":
     unittest.main()

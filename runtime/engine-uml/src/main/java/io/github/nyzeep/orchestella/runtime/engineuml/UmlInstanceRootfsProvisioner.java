@@ -110,6 +110,8 @@ public final class UmlInstanceRootfsProvisioner {
     private static final Pattern SAFE_MIRROR_FILENAME = Pattern.compile("^[A-Za-z0-9._-]+$");
     private static final Pattern INSECURE_APT_DIRECTIVE = Pattern.compile(
             "(?i)(\\[\\s*trusted\\s*=\\s*yes\\s*]|allow-insecure|allowinsecurerepositories|allowdowngradetoinsecurerepositories|check-valid-until\\s*=\\s*false|trusted\\s*=\\s*yes)");
+    private static final Pattern INSECURE_ALPINE_APK_DIRECTIVE = Pattern.compile(
+            "(?i)(--allow-untrusted|\\ballow-untrusted\\b|--no-check-certificate)");
 
     /**
      * Optional guest provisioning payload (feature bundle, ordinary user, sudo grant, mirror file)
@@ -157,6 +159,10 @@ public final class UmlInstanceRootfsProvisioner {
                 String mirrorText = new String(mirrorConfigBytes, StandardCharsets.UTF_8);
                 if (INSECURE_APT_DIRECTIVE.matcher(mirrorText).find()) {
                     throw new IllegalArgumentException("refusing insecure APT directive in mirror config");
+                }
+                if (INSECURE_ALPINE_APK_DIRECTIVE.matcher(mirrorText).find()) {
+                    throw new IllegalArgumentException(
+                            "refusing insecure Alpine apk directive in mirror config");
                 }
             }
         }
@@ -825,6 +831,16 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.ashRcScript(),
                     0644,
                     false);
+            GuestProvisionSpec alpineSpec = request.guestProvisionSpec();
+            if (alpineSpec != null && alpineSpec.hasMirrorConfig()) {
+                Path apkStageDir = guestAssets.resolve("etc/apk");
+                Files.createDirectories(apkStageDir);
+                writeRawBytes(
+                        apkStageDir.resolve(alpineSpec.mirrorConfigFileName()),
+                        alpineSpec.mirrorConfigBytes(),
+                        0644,
+                        false);
+            }
         }
         writeUtf8(
                 etcOrch.resolve("provision-marker"),
@@ -964,11 +980,25 @@ public final class UmlInstanceRootfsProvisioner {
             return buildNativeSystemdProvisionGuestScript(
                     okLine, safeParent, safeSeedTar, tarFileName, runtimeProfile, guestSpec);
         }
-        return buildAlpineProvisionGuestScript(okLine, safeParent, safeSeedTar);
+        return buildAlpineProvisionGuestScript(okLine, safeParent, safeSeedTar, guestSpec);
     }
 
     private static String buildAlpineProvisionGuestScript(
-            String okLine, String safeParent, String safeSeedTar) {
+            String okLine, String safeParent, String safeSeedTar, GuestProvisionSpec guestSpec) {
+        StringBuilder mirrorInjection = new StringBuilder();
+        if (guestSpec != null && guestSpec.hasMirrorConfig()) {
+            String safeMirrorName = shellQuote(guestSpec.mirrorConfigFileName());
+            mirrorInjection
+                    .append("\"$BB\" mkdir -p /mnt/target/etc/apk\n")
+                    .append("\"$BB\" cp /guest-assets/etc/apk/")
+                    .append(safeMirrorName)
+                    .append(" /mnt/target/etc/apk/")
+                    .append(safeMirrorName)
+                    .append(" || fail_prov cp_apk_mirror $?\n")
+                    .append("\"$BB\" chmod 0644 /mnt/target/etc/apk/")
+                    .append(safeMirrorName)
+                    .append("\n");
+        }
         return buildProvisionPreamble(safeParent, "umask=0000", false)
                 + "\"$BB\" tar -xzpf " + safeSeedTar + " -C /mnt/target || fail_prov untar $?\n"
                 + "\"$BB\" umount /mnt/seed || :\n"
@@ -988,6 +1018,7 @@ public final class UmlInstanceRootfsProvisioner {
                 + "\"$BB\" chmod 0644 /mnt/target/etc/orchestella/provision-marker\n"
                 + "\"$BB\" cp /guest-assets/etc/hostname /mnt/target/etc/hostname || fail_prov cp_host $?\n"
                 + "\"$BB\" chmod 0644 /mnt/target/etc/hostname\n"
+                + mirrorInjection
                 + "if [ -e /mnt/target/usr/bin/vi ] && [ ! -e /mnt/target/usr/bin/vim ]; then\n"
                 + "    \"$BB\" ln -s vi /mnt/target/usr/bin/vim 2>/dev/null || :\n"
                 + "fi\n"

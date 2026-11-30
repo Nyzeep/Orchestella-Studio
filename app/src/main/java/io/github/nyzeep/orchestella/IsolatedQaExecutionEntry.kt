@@ -168,6 +168,31 @@ class IsolatedQaExecutionEntry(
         hostname = DEFAULT_QA_HOSTNAME,
     )
 
+    /**
+     * Ensures one persistent per-instance UML Alpine entry on the {@code full-smp-arm64} profile
+     * (W02·06: requires at least 2 vCPU per W02·03 {@code MIN_SMP_VCPUS} contract).
+     */
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun ensurePersistentAlpineFullInstance(
+        store: InstanceLifecycle.Store,
+        controller: InstanceLifecycle.Controller,
+        qaRootsDir: Path,
+        requestedId: String? = null,
+        cpuCores: Int = 2,
+    ): InstanceLifecycle.Instance = ensurePersistentUmlInstance(
+        store = store,
+        controller = controller,
+        qaRootsDir = qaRootsDir,
+        requestedId = requestedId,
+        distroId = "alpine",
+        profile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        ramMegabytes = 512,
+        diskCapacityBytes = StorageContract.DEFAULT_ROOT_VOLUME_BYTES,
+        hostname = "qa-uml-alpine-full",
+        cpuCores = cpuCores,
+    )
+
     private fun ensurePersistentUmlInstance(
         store: InstanceLifecycle.Store,
         controller: InstanceLifecycle.Controller,

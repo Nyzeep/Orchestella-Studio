@@ -389,7 +389,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 ?.verdict()
                 ?.expectedFileName()
                 ?: DistroCatalogRegistry.getInstance().get(instance.distro().id())?.rootfsFileName()
-                ?: if (instance.distro().id() == "alpine") "alpine-minirootfs-3.24.1-aarch64.tar.gz"
+                ?: if (instance.distro().id() == "alpine") UmlKernelAssets.FastProfile.ROOTFS_TAR
                 else "${instance.distro().id()}-rootfs.tar.xz"
             val mirrorConfigFile = filesDir.resolve("instances").resolve("${instance.id()}.mirror")
             val firstbootFile = filesDir.resolve("instances").resolve("${instance.id()}.firstboot")

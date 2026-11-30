@@ -25,6 +25,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceBudget;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessHandle;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRuntimeSupervisor;
@@ -81,6 +82,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static final String W0205_EVIDENCE_DIR = "w0205-evidence";
     private static final String W0205_STATE_FILE = "w0205-state.properties";
     private static final String W0205_APT_TEST_PACKAGE = "curl";
+    private static final String W0206_EVIDENCE_DIR = "w0206-evidence";
+    private static final String W0206_APK_TEST_PACKAGE = "curl";
     private static final String ALPINE_TAR = UmlKernelAssets.FastProfile.ROOTFS_TAR;
     private static final String ALPINE_SHA256 = UmlKernelAssets.FastProfile.pins().get(ALPINE_TAR);
     private static final long ALPINE_SIZE_BYTES = UmlKernelAssets.FastProfile.ROOTFS_TAR_SIZE_BYTES;
@@ -179,6 +182,13 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 case "w0205_ubuntu_wizard_create" -> runW0205UbuntuWizardCreate(target, result);
                 case "w0205_ubuntu_reboot_and_saf" -> runW0205UbuntuRebootAndSaf(target, result);
                 case "w0205_ubuntu_fault_states" -> runW0205UbuntuFaultStates(target, result);
+                case "w0206_alpine_fast_e2e" -> runW0206AlpineProfileE2e(
+                        target, result, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64, 1,
+                        "w0206_alpine_fast_e2e");
+                case "w0206_alpine_full_e2e" -> runW0206AlpineProfileE2e(
+                        target, result, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, 2,
+                        "w0206_alpine_full_e2e");
+                case "w0206_alpine_fault_and_compat" -> runW0206AlpineFaultAndCompat(target, result);
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
             result.putString("w0105_status", "PASS");
@@ -219,6 +229,15 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(
                 fastPre.status() == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
                 "fast preflight failed: " + fastPre.status() + " " + fastPre.detail());
+
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight fullAlpinePre =
+                StandaloneUmlPreflightProbe.forAndroid(
+                        target,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        "alpine").probe();
+        require(
+                fullAlpinePre.status() == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                "full alpine preflight failed: " + fullAlpinePre.status() + " " + fullAlpinePre.detail());
 
         boolean fastDebianRefused = false;
         try {
@@ -890,6 +909,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
             payload.put("failure", String.valueOf(failure));
             if (action != null && action.startsWith("w0205_")) {
                 w0205WriteEvidence(target, action + "-failure", payload);
+            } else if (action != null && action.startsWith("w0206_")) {
+                w0206WriteEvidence(target, action + "-failure", payload);
             } else {
                 w0204WriteEvidence(target, action + "-failure", payload);
             }
@@ -904,6 +925,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static void w0205WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
             throws IOException {
         Path file = w0205EvidenceDir(target).resolve(actionName + ".json");
+        Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Path w0206EvidenceDir(Context target) throws IOException {
+        return Files.createDirectories(target.getFilesDir().toPath().resolve(W0206_EVIDENCE_DIR));
+    }
+
+    private static void w0206WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
+            throws IOException {
+        Path file = w0206EvidenceDir(target).resolve(actionName + ".json");
         Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
     }
 
@@ -2890,6 +2921,770 @@ public final class W0105FullValidationProbe extends Instrumentation {
         }
     }
 
+    /**
+     * W02·06 E2E functional baseline executed independently for Alpine 3.22.2 on both
+     * {@code FAST_UP_ARM64} (1 vCPU) and {@code FULL_SMP_ARM64} (2 vCPU):
+     * trusted pin creation, PID 1 / BusyBox / CPU inspection, Bridge auth + resize + reconnect,
+     * DNS/TLS preflight, official v3.22 main signed {@code Alpine apk} install & exec,
+     * offline signed + bad/untrusted signature fixture verification, clean stop, seedless
+     * generation-2 reboot (uid/gid, hardlink, data, package), SAF export/import independent boot,
+     * cross-profile disk protection, and (for fast) legacy Schema 0 upgrade boot.
+     */
+    private void runW0206AlpineProfileE2e(
+            Context target,
+            Bundle out,
+            UmlDistroCapabilityCatalog.KernelProfile profile,
+            int cpuCores,
+            String actionName) throws Exception {
+        reportStage(actionName + "_init");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        w0204LiveEvidence = evidence;
+        String profileId = UmlKernelPayloadContract.descriptorFor(profile).profileId();
+        String oppositeProfileId = UmlKernelPayloadContract.descriptorFor(
+                profile == UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64
+                        ? UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+                        : UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64).profileId();
+        evidence.put("action", actionName);
+        evidence.put("distro", "alpine");
+        evidence.put("distro_version", "3.22.2");
+        evidence.put("profile", profileId);
+        evidence.put("requested_vcpus", cpuCores);
+
+        Path filesDir = target.getFilesDir().toPath();
+        Path distroInputsDir = filesDir.resolve("distro-inputs");
+        Path alpineTarPath = distroInputsDir.resolve(ALPINE_TAR);
+        stageAlpineIfMissing(target, alpineTarPath);
+        require(Files.size(alpineTarPath) == ALPINE_SIZE_BYTES, "Alpine seed size mismatch");
+        require(ALPINE_SHA256.equals(sha256File(alpineTarPath)), "Alpine seed SHA-256 mismatch");
+        evidence.put("seed_file", ALPINE_TAR);
+        evidence.put("seed_sha256", ALPINE_SHA256);
+        evidence.put("seed_size_bytes", ALPINE_SIZE_BYTES);
+
+        Path apkFixturesDir = filesDir.resolve("w0206-apk-fixtures");
+        Path fixtureLockPath = apkFixturesDir.resolve("fixture-lock.json");
+        require(Files.isRegularFile(fixtureLockPath), "missing w0206-apk-fixtures/fixture-lock.json");
+        org.json.JSONObject fixtureLock = new org.json.JSONObject(
+                new String(Files.readAllBytes(fixtureLockPath), StandardCharsets.UTF_8));
+        org.json.JSONObject lockFiles = fixtureLock.getJSONObject("files");
+        for (java.util.Iterator<String> it = lockFiles.keys(); it.hasNext(); ) {
+            String rel = it.next();
+            org.json.JSONObject meta = lockFiles.getJSONObject(rel);
+            Path fp = apkFixturesDir.resolve(rel);
+            require(Files.isRegularFile(fp), "missing apk fixture file: " + rel);
+            require(Files.size(fp) == meta.getLong("size_bytes"), "apk fixture size mismatch: " + rel);
+            require(meta.getString("sha256").equals(sha256File(fp)), "apk fixture sha256 mismatch: " + rel);
+        }
+        evidence.put("offline_apk_fixture_id", fixtureLock.getString("fixture_id"));
+
+        Path probeRoot = filesDir.resolve("w0206-e2e-" + profileId);
+        deleteTreeBestEffort(probeRoot);
+        Files.createDirectories(probeRoot);
+        try {
+        Path instancesDir = Files.createDirectories(probeRoot.resolve("instances"));
+        Path rootsDir = Files.createDirectories(probeRoot.resolve("roots"));
+        Path rtRoot = Files.createDirectories(probeRoot.resolve("runtime"));
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(instancesDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        IsolatedQaExecutionEntry qa = new IsolatedQaExecutionEntry();
+
+        InstanceLifecycle.Instance inst =
+                profile == UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64
+                        ? qa.ensurePersistentAlpineInstance(store, controller, rootsDir)
+                        : qa.ensurePersistentAlpineFullInstance(store, controller, rootsDir, null, cpuCores);
+        require("alpine".equals(inst.distro().id()), "expected alpine distro");
+        require("3.22.2".equals(inst.distro().version()), "expected alpine 3.22.2");
+        require(profileId.equals(inst.kernelProfile()), "expected profile " + profileId);
+        require(inst.hardwareConfig().cpuCores() == cpuCores, "expected cpuCores=" + cpuCores);
+
+        String expectedCurlVer;
+        String expectedPersistSha;
+        String expectedHlinkInode;
+        String persistPayload = "w0206-alpine-" + profileId + "-persist-payload";
+
+        // ---- Generation 1: FIRST_PROVISION + online signed Alpine apk + offline fixture ----
+        reportStage(actionName + "_gen1");
+        String gen1 = InstanceLaunchGuard.begin(inst.id());
+        require(gen1 != null, "gen1 guard busy");
+        ExecutionSession session1 = null;
+        try {
+            InstanceLaunchSequence.beforeLaunch(
+                    controller, inst, InstanceLifecycle.ConcurrencyPolicy.SINGLE_RUNNING_INSTANCE);
+            Path rtDir = Files.createDirectories(rtRoot.resolve(inst.id()));
+            session1 = new UmlInstanceLauncher(target, store).launch(
+                    paramsForAlpine(inst, distroInputsDir, rtDir));
+            require(session1 instanceof UmlInstanceLauncher.Session, "expected UmlInstanceLauncher.Session");
+            UmlInstanceLauncher.Session uml1 = (UmlInstanceLauncher.Session) session1;
+            ExecutionSessionRegistry.LiveSession live1 = ExecutionSessionRegistry.getLiveSession(inst.id());
+            require(live1 != null, "gen1 missing live session");
+
+            awaitPromptAndBridge(live1, session1, inst.bridgeToken(), 180_000L, actionName + "-bridge1");
+            LaunchTimeline tl1 = uml1.launchTimeline();
+            evidence.put("gen1_cred_outcome",
+                    tl1.credentialsOnlyOutcome() != null ? tl1.credentialsOnlyOutcome().name() : "null");
+            evidence.put("gen1_t0_to_bridge_ready_ms", tl1.elapsedMs(LaunchTimeline.Stage.BRIDGE_READY));
+            evidence.put("gen1_t0_to_shell_ready_ms", tl1.elapsedMs(LaunchTimeline.Stage.SHELL_READY));
+            evidence.put("gen1_resolved_vcpus", tl1.resolvedVcpuCount());
+            require(tl1.credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.FIRST_PROVISION,
+                    "expected FIRST_PROVISION on gen1");
+            require(tl1.resolvedVcpuCount() == cpuCores, "resolved vcpus mismatch on gen1");
+
+            // Bridge auth rejection, live ping, PTY detach/reattach, and resize check
+            BridgeClient bridge1 = ensureBridgeReady(uml1, inst.bridgeToken());
+            require(bridge1.ping().accepted(), "bridge ping failed");
+            BridgeClient rejectCheckClient = new BridgeClient(
+                    new ByteArrayInputStream("ORCHESTELLA/ERR auth-failed\n".getBytes(StandardCharsets.UTF_8)),
+                    new ByteArrayOutputStream());
+            require(!rejectCheckClient.handshake("0".repeat(64)).accepted(),
+                    "BridgeClient must reject auth-failed");
+            live1.setOutputListener(null);
+            String reattachEcho = runGuestCmd(live1, "echo W0206_REATTACH_OK", "__W0206_REA__", 15_000L);
+            require(reattachEcho.contains("W0206_REATTACH_OK"), "reattach echo failed: " + reattachEcho);
+            require(bridge1.resize(104, 32).accepted(), "bridge.resize failed");
+            require(uml1.resizeTerminalHost(116, 34), "resizeTerminalHost failed");
+            String ttySize = runGuestCmd(
+                    live1, "printf 'TTY=%s\\n' \"$(stty size </dev/tty0)\"", "__W0206_TTY__", 15_000L);
+            require(ttySize.contains("TTY=34 116"), "tty resize mismatch: " + ttySize);
+            evidence.put("bridge_auth_and_resize_verified", true);
+            evidence.put("tty_resized_size", "34 116");
+
+            // PID 1, BusyBox init mode (non-OpenRC), guest CPU/mem, apk repositories & keys
+            GuestCpuFacts cpuFacts = collectGuestCpuFacts(live1);
+            require(cpuFacts.onlineCount != null && cpuFacts.onlineCount == cpuCores,
+                    "guest online CPU count mismatch: expected=" + cpuCores + " actual=" + cpuFacts.onlineCount);
+            evidence.put("guest_online_cpu_count", cpuFacts.onlineCount);
+            evidence.put("guest_online_cpu_list", new org.json.JSONArray(cpuFacts.onlineCpus));
+            evidence.put("guest_mem_total_mb", cpuFacts.memTotalMb);
+            evidence.put("guest_cpu_limit_source",
+                    deriveCpuLimitSource(cpuFacts.onlineList, cpuFacts.affinityList, cpuFacts.cpuMax));
+
+            String baseOut = runGuestCmd(
+                    live1,
+                    "sh -ec '"
+                            + "UNAME_R=$(uname -r); ARCH=$(uname -m); GPAGE=$(getconf PAGESIZE); "
+                            + "PID1_COMM=$(cat /proc/1/comm); "
+                            + "PID1_CMD=$(tr \"\\0\" \" \" </proc/1/cmdline | sed \"s/[[:space:]]*$//\"); "
+                            + "ALP_REL=$(cat /etc/alpine-release); "
+                            + "APK_VER=$(apk --version | head -n 1); "
+                            + "HAS_MAIN=$(grep -c \"https://dl-cdn.alpinelinux.org/alpine/v3.22/main\" /etc/apk/repositories || true); "
+                            + "KEY_CNT=$(ls -1 /etc/apk/keys/*.rsa.pub 2>/dev/null | wc -l); "
+                            + "HAS_OPENRC=0; [ -x /sbin/openrc ] && HAS_OPENRC=1; "
+                            + "LOGIN_PROMPT=$(printf \"%s@%s:%s#\" \"$(id -un)\" \"$(hostname)\" \"$PWD\"); "
+                            + "printf \"%s;UNAME=%s;ARCH=%s;GPAGE=%s;PID1_COMM=%s;PID1_CMD=%s;REL=%s;APK=%s;MAIN=%s;KEYS=%s;OPENRC=%s;PROMPT=%s\\n\" "
+                            + "\"ALP_BASE\" \"$UNAME_R\" \"$ARCH\" \"$GPAGE\" \"$PID1_COMM\" \"$PID1_CMD\" \"$ALP_REL\" \"$APK_VER\" \"$HAS_MAIN\" \"$KEY_CNT\" \"$HAS_OPENRC\" \"$LOGIN_PROMPT\"'",
+                    "__W0206_BASE__",
+                    30_000L);
+            String baseLine = extractResultLine(baseOut, "ALP_BASE;");
+            require(!baseLine.isEmpty(), "Alpine baseline inspection failed: " + baseOut);
+            require("aarch64".equals(extractField(baseLine, "ARCH=")), "guest arch != aarch64: " + baseLine);
+            require("3.22.2".equals(extractField(baseLine, "REL=")), "alpine-release != 3.22.2: " + baseLine);
+            require(extractField(baseLine, "PID1_CMD=").contains("/um-command.sh"),
+                    "PID 1 should be /um-command.sh: " + baseLine);
+            require("0".equals(extractField(baseLine, "OPENRC=")),
+                    "minirootfs unexpectedly contains /sbin/openrc: " + baseLine);
+            require(Integer.parseInt(extractField(baseLine, "MAIN=")) >= 1,
+                    "missing official v3.22/main repo: " + baseLine);
+            require(Integer.parseInt(extractField(baseLine, "KEYS=")) >= 1,
+                    "missing official /etc/apk/keys: " + baseLine);
+            evidence.put("guest_uname", extractField(baseLine, "UNAME="));
+            evidence.put("guest_arch", extractField(baseLine, "ARCH="));
+            evidence.put("guest_page_size", Integer.parseInt(extractField(baseLine, "GPAGE=")));
+            evidence.put("pid1_comm", extractField(baseLine, "PID1_COMM="));
+            evidence.put("pid1_cmdline", extractField(baseLine, "PID1_CMD="));
+            evidence.put("alpine_release", extractField(baseLine, "REL="));
+            evidence.put("alpine_apk_version", extractField(baseLine, "APK="));
+            evidence.put("official_apk_key_count", Integer.parseInt(extractField(baseLine, "KEYS=")));
+            evidence.put("openrc_present", false);
+            evidence.put("login_prompt", extractField(baseLine, "PROMPT="));
+
+            // Wait for background vec0 network + resolv.conf, then run DNS + TLS preflight
+            reportStage(actionName + "_dns_tls");
+            String netReady = runGuestCmd(
+                    live1,
+                    "sh -ec '"
+                            + "i=0; while [ $i -lt 30 ]; do "
+                            + "  if ip route 2>/dev/null | grep -q default && [ -s /etc/resolv.conf ]; then break; fi; "
+                            + "  sleep 1; i=$((i+1)); "
+                            + "done; "
+                            + "ip route | grep -q default; [ -s /etc/resolv.conf ]; "
+                            + "SHA_LINE=$(wget -q -T 25 -O - https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/" + ALPINE_TAR + ".sha256); "
+                            + "printf \"NET_TLS_OK;SHA=%s\\n\" \"$(echo \"$SHA_LINE\" | awk \"{print \\$1}\")\"'",
+                    "__W0206_NET__",
+                    90_000L);
+            String netLine = extractResultLine(netReady, "NET_TLS_OK;");
+            require(!netLine.isEmpty(), "DNS/TLS preflight failed: " + netReady);
+            require(ALPINE_SHA256.equals(extractField(netLine, "SHA=")),
+                    "DNS/TLS fetched sidecar sha mismatch: " + netLine);
+            evidence.put("dns_and_tls_verified", true);
+
+            // Online signed Alpine apk update & install from official v3.22/main (default signing policy, NO --allow-untrusted)
+            reportStage(actionName + "_online_signed_apk");
+            String onlineApkOut = runGuestCmd(
+                    live1,
+                    "sh -ec '"
+                            + "printf \"https://dl-cdn.alpinelinux.org/alpine/v3.22/main\\n\" > /etc/apk/repositories; "
+                            + "apk update </dev/null; "
+                            + "apk add " + W0206_APK_TEST_PACKAGE + " </dev/null; "
+                            + "CVER=$(apk info -v | grep -E \"^" + W0206_APK_TEST_PACKAGE + "-[0-9]\" | head -n 1); "
+                            + "DEPS=$(apk info -R " + W0206_APK_TEST_PACKAGE + " | tr \"\\n\" \",\"); "
+                            + "CEXEC=$(curl --version | head -n 1); "
+                            + "CHTTP=$(curl -fsSI --max-time 25 https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/" + ALPINE_TAR + ".sha256 | head -n 1 | tr -d \"\\r\"); "
+                            + "printf \"APK_ONLINE_OK;CVER=%s;DEPS=%s;CEXEC=%s;CHTTP=%s\\n\" \"$CVER\" \"$DEPS\" \"$CEXEC\" \"$CHTTP\"'",
+                    "__W0206_APK_ON__",
+                    300_000L);
+            String onlineLine = extractResultLine(onlineApkOut, "APK_ONLINE_OK;");
+            require(!onlineLine.isEmpty(), "Online signed Alpine apk install failed: " + onlineApkOut);
+            expectedCurlVer = extractField(onlineLine, "CVER=");
+            String cexec = extractField(onlineLine, "CEXEC=");
+            String chttp = extractField(onlineLine, "CHTTP=");
+            require(expectedCurlVer.startsWith("curl-"), "unexpected installed curl version: " + onlineLine);
+            require(cexec.contains("curl "), "curl --version execution failed: " + onlineLine);
+            require(chttp.contains("200"), "curl TLS HTTP check failed: " + onlineLine);
+            evidence.put("online_apk_repo", "https://dl-cdn.alpinelinux.org/alpine/v3.22/main");
+            evidence.put("online_apk_default_signature_policy", true);
+            evidence.put("online_apk_installed_pkg", expectedCurlVer);
+            evidence.put("online_apk_deps", extractField(onlineLine, "DEPS="));
+            evidence.put("online_apk_exec_output", cexec);
+            evidence.put("online_apk_tls_http_status", chttp);
+
+            // Offline signed apk fixture verification + bad/untrusted signature rejection
+            reportStage(actionName + "_offline_signed_apk");
+            runW0206OfflineSignedApkCheck(live1, apkFixturesDir, fixtureLock, evidence);
+
+            // Create persistence artifacts: uid/gid (1000:1000, 1001:1001), hard link, data file SHA-256
+            reportStage(actionName + "_persist_write");
+            String persistWrite = runGuestCmd(
+                    live1,
+                    "sh -ec '"
+                            + "printf \"%s\\n\" \"" + persistPayload + "\" > /root/w0206-persist.txt; "
+                            + "printf \"uid1000\\n\" > /root/w0206-uid1000.txt; chown 1000:1000 /root/w0206-uid1000.txt; "
+                            + "printf \"uid1001\\n\" > /root/w0206-uid1001.txt; chown 1001:1001 /root/w0206-uid1001.txt; "
+                            + "printf \"hardlink-data\\n\" > /root/w0206-hlink-a; ln /root/w0206-hlink-a /root/w0206-hlink-b; "
+                            + "sync; "
+                            + "PSHA=$(sha256sum /root/w0206-persist.txt | awk \"{print \\$1}\"); "
+                            + "INO_A=$(stat -c %i /root/w0206-hlink-a); INO_B=$(stat -c %i /root/w0206-hlink-b); "
+                            + "NLINK=$(stat -c %h /root/w0206-hlink-a); "
+                            + "test \"$INO_A\" = \"$INO_B\"; test \"$NLINK\" = 2; "
+                            + "U1=$(stat -c %u:%g /root/w0206-uid1000.txt); U2=$(stat -c %u:%g /root/w0206-uid1001.txt); "
+                            + "test \"$U1\" = 1000:1000; test \"$U2\" = 1001:1001; "
+                            + "printf \"PERSIST_W_OK;PSHA=%s;INO=%s;NLINK=%s\\n\" \"$PSHA\" \"$INO_A\" \"$NLINK\"'",
+                    "__W0206_PW__",
+                    30_000L);
+            String pwLine = extractResultLine(persistWrite, "PERSIST_W_OK;");
+            require(!pwLine.isEmpty(), "persist write failed: " + persistWrite);
+            expectedPersistSha = extractField(pwLine, "PSHA=");
+            expectedHlinkInode = extractField(pwLine, "INO=");
+            evidence.put("persist_data_sha256", expectedPersistSha);
+            evidence.put("persist_hardlink_inode", expectedHlinkInode);
+
+            // Clean stop gen1
+            RuntimeProcessSupervisor.StopResult stop1 = stopAnySession(session1);
+            ExecutionSessionRegistry.unregister(inst.id(), session1);
+            session1 = null;
+            require(stop1 == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                            || stop1 == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED,
+                    "gen1 stop unconfirmed: " + stop1);
+            evidence.put("gen1_stop_result", stop1.name());
+        } finally {
+            cleanupSessionSafely(session1, store, controller, inst.id(), gen1, null);
+        }
+
+        // ---- Generation 2: Seedless ASSEMBLED_REBOOT verifying uid/gid, hardlink, data, curl ----
+        reportStage(actionName + "_gen2_reboot");
+        Files.deleteIfExists(alpineTarPath);
+        InstanceLifecycle.Instance reloaded = store.load(inst.id());
+        String gen2 = InstanceLaunchGuard.begin(reloaded.id());
+        require(gen2 != null, "gen2 guard busy");
+        ExecutionSession session2 = null;
+        try {
+            InstanceLaunchSequence.beforeLaunch(
+                    controller, reloaded, InstanceLifecycle.ConcurrencyPolicy.SINGLE_RUNNING_INSTANCE);
+            Path rtDir2 = Files.createDirectories(rtRoot.resolve(reloaded.id()));
+            session2 = new UmlInstanceLauncher(target, store).launch(
+                    paramsForAlpine(reloaded, distroInputsDir, rtDir2));
+            require(session2 instanceof UmlInstanceLauncher.Session, "gen2 expected UML session");
+            UmlInstanceLauncher.Session uml2 = (UmlInstanceLauncher.Session) session2;
+            ExecutionSessionRegistry.LiveSession live2 = ExecutionSessionRegistry.getLiveSession(reloaded.id());
+            require(live2 != null, "gen2 missing live session");
+
+            awaitPromptAndBridge(live2, session2, reloaded.bridgeToken(), ALPINE_PROMPT_TIMEOUT_MS,
+                    actionName + "-bridge2");
+            LaunchTimeline tl2 = uml2.launchTimeline();
+            require(tl2.credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                    "gen2 expected CredentialsOnlyOutcome.HIT, got " + tl2.credentialsOnlyOutcome());
+            evidence.put("gen2_cred_outcome", tl2.credentialsOnlyOutcome().name());
+            evidence.put("gen2_t0_to_shell_ready_ms", tl2.elapsedMs(LaunchTimeline.Stage.SHELL_READY));
+
+            String rbCheck = runGuestCmd(
+                    live2,
+                    "sh -ec '"
+                            + "PSHA=$(sha256sum /root/w0206-persist.txt | awk \"{print \\$1}\"); "
+                            + "U1=$(stat -c %u:%g /root/w0206-uid1000.txt); U2=$(stat -c %u:%g /root/w0206-uid1001.txt); "
+                            + "INO_A=$(stat -c %i /root/w0206-hlink-a); INO_B=$(stat -c %i /root/w0206-hlink-b); "
+                            + "NLINK=$(stat -c %h /root/w0206-hlink-a); "
+                            + "CVER=$(apk info -v | grep -E \"^" + W0206_APK_TEST_PACKAGE + "-[0-9]\" | head -n 1); "
+                            + "curl --version >/dev/null; "
+                            + "test \"$U1\" = 1000:1000; test \"$U2\" = 1001:1001; "
+                            + "test \"$INO_A\" = \"$INO_B\"; test \"$NLINK\" = 2; "
+                            + "printf \"RB_OK;PSHA=%s;INO=%s;NLINK=%s;CVER=%s\\n\" \"$PSHA\" \"$INO_A\" \"$NLINK\" \"$CVER\"'",
+                    "__W0206_RB__",
+                    30_000L);
+            String rbLine = extractResultLine(rbCheck, "RB_OK;");
+            require(!rbLine.isEmpty(), "gen2 persistence check failed: " + rbCheck);
+            require(expectedPersistSha.equals(extractField(rbLine, "PSHA=")), "gen2 persist sha mismatch: " + rbLine);
+            require(expectedHlinkInode.equals(extractField(rbLine, "INO=")), "gen2 hardlink inode mismatch: " + rbLine);
+            require(expectedCurlVer.equals(extractField(rbLine, "CVER=")), "gen2 curl version mismatch: " + rbLine);
+            evidence.put("gen2_persistence_verified", true);
+
+            RuntimeProcessSupervisor.StopResult stop2 = stopAnySession(session2);
+            ExecutionSessionRegistry.unregister(reloaded.id(), session2);
+            session2 = null;
+            require(stop2 == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                            || stop2 == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED,
+                    "gen2 stop unconfirmed: " + stop2);
+            evidence.put("gen2_stop_result", stop2.name());
+        } finally {
+            cleanupSessionSafely(session2, store, controller, reloaded.id(), gen2, null);
+        }
+
+        // ---- Cross-profile refusal & disk preservation ----
+        reportStage(actionName + "_cross_profile_guard");
+        Path mainVol = store.load(inst.id()).rootVolume();
+        long volSizeBefore = Files.size(mainVol);
+        String volShaBefore = sha256File(mainVol);
+        boolean crossProfileRefused = false;
+        String crossProfileDetail = "";
+        ExecutionSession unexpectedCrossSession = null;
+        try {
+            InstanceStrategyLauncher.LaunchParameters badParams = new InstanceStrategyLauncher.LaunchParameters(
+                    inst.id(), inst.bridgeToken(), ALPINE_TAR, mainVol.toString(),
+                    rtRoot.resolve("cross-" + inst.id()).toString(), distroInputsDir.toString(),
+                    inst.guestPassword(), inst.hardwareConfig(), null, null, null, inst.hostname(),
+                    inst.defaultUser(), inst.hasSudo(), null, oppositeProfileId);
+            unexpectedCrossSession = new UmlInstanceLauncher(target, store).launch(badParams);
+        } catch (UmlInstanceLauncher.UmlLaunchAdmissionException expected) {
+            crossProfileDetail = sanitizeDetail(expected.getMessage());
+            crossProfileRefused = crossProfileDetail != null
+                    && crossProfileDetail.contains("Conflicting kernelProfile");
+        } finally {
+            if (unexpectedCrossSession != null) {
+                stopAnySession(unexpectedCrossSession);
+                ExecutionSessionRegistry.unregister(inst.id(), unexpectedCrossSession);
+            }
+        }
+        require(crossProfileRefused,
+                "Cross-profile launch (" + profileId + " -> " + oppositeProfileId
+                        + ") must be refused with Conflicting kernelProfile, got: " + crossProfileDetail);
+        require(Files.size(mainVol) == volSizeBefore && volShaBefore.equals(sha256File(mainVol)),
+                "Cross-profile refusal altered original ext4 volume");
+        evidence.put("cross_profile_refused", true);
+        evidence.put("cross_profile_refusal_detail", crossProfileDetail);
+        evidence.put("cross_profile_disk_unchanged", true);
+
+        // ---- SAF export / import & independent seedless boot ----
+        reportStage(actionName + "_saf_restore");
+        Path safRoot = Files.createDirectories(probeRoot.resolve("saf"));
+        Path archiveZip = safRoot.resolve("alpine-" + profileId + ".zip");
+        Path restoredVol = safRoot.resolve("restored-" + UUID.randomUUID() + ".raw");
+        InstanceLifecycle.Instance restored;
+        try {
+            try (OutputStream archiveOut = new java.io.BufferedOutputStream(Files.newOutputStream(archiveZip))) {
+                controller.exportToArchive(inst.id(), archiveOut);
+            }
+            try (InputStream archiveIn = new java.io.BufferedInputStream(Files.newInputStream(archiveZip))) {
+                restored = controller.importFromArchive(archiveIn, restoredVol, null);
+            }
+        } finally {
+            Files.deleteIfExists(archiveZip);
+        }
+        InstanceLifecycle.Instance mainInst = store.load(inst.id());
+        require("alpine".equals(restored.distro().id()), "SAF restored distro != alpine");
+        require("3.22.2".equals(restored.distro().version()), "SAF restored version != 3.22.2");
+        require(restored.executionIdentity().equals(mainInst.executionIdentity()), "SAF altered executionIdentity");
+        require(java.util.Objects.equals(restored.kernelProfile(), mainInst.kernelProfile()),
+                "SAF altered kernelProfile");
+        evidence.put("saf_metadata_preserved", true);
+
+        String rgen = InstanceLaunchGuard.begin(restored.id());
+        require(rgen != null, "saf restore guard busy");
+        ExecutionSession rSession = null;
+        try {
+            InstanceLaunchSequence.beforeLaunch(
+                    controller, restored, InstanceLifecycle.ConcurrencyPolicy.SINGLE_RUNNING_INSTANCE);
+            Path rRtDir = Files.createDirectories(safRoot.resolve("runtime").resolve(restored.id()));
+            rSession = new UmlInstanceLauncher(target, store).launch(
+                    paramsForAlpine(restored, distroInputsDir, rRtDir));
+            require(rSession instanceof UmlInstanceLauncher.Session, "SAF restored expected UML session");
+            UmlInstanceLauncher.Session rUml = (UmlInstanceLauncher.Session) rSession;
+            ExecutionSessionRegistry.LiveSession rLive = ExecutionSessionRegistry.getLiveSession(restored.id());
+            require(rLive != null, "SAF restored missing live session");
+            awaitPromptAndBridge(rLive, rSession, restored.bridgeToken(), ALPINE_PROMPT_TIMEOUT_MS,
+                    actionName + "-saf-bridge");
+            require(rUml.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                    "SAF restored expected CredentialsOnlyOutcome.HIT");
+            String safCheck = runGuestCmd(
+                    rLive,
+                    "sh -ec '"
+                            + "PSHA=$(sha256sum /root/w0206-persist.txt | awk \"{print \\$1}\"); "
+                            + "U1=$(stat -c %u:%g /root/w0206-uid1000.txt); U2=$(stat -c %u:%g /root/w0206-uid1001.txt); "
+                            + "INO_A=$(stat -c %i /root/w0206-hlink-a); INO_B=$(stat -c %i /root/w0206-hlink-b); "
+                            + "NLINK=$(stat -c %h /root/w0206-hlink-a); "
+                            + "CVER=$(apk info -v | grep -E \"^" + W0206_APK_TEST_PACKAGE + "-[0-9]\" | head -n 1); "
+                            + "curl --version >/dev/null; "
+                            + "test \"$U1\" = 1000:1000; test \"$U2\" = 1001:1001; "
+                            + "test \"$INO_A\" = \"$INO_B\"; test \"$NLINK\" = 2; "
+                            + "printf \"SAF_OK;PSHA=%s;CVER=%s\\n\" \"$PSHA\" \"$CVER\"'",
+                    "__W0206_SAF__",
+                    30_000L);
+            String safLine = extractResultLine(safCheck, "SAF_OK;");
+            require(!safLine.isEmpty(), "SAF restored verification failed: " + safCheck);
+            require(expectedPersistSha.equals(extractField(safLine, "PSHA=")), "SAF persist sha mismatch");
+            require(expectedCurlVer.equals(extractField(safLine, "CVER=")), "SAF curl version mismatch");
+            evidence.put("saf_restored_boot_verified", true);
+
+            RuntimeProcessSupervisor.StopResult rStop = stopAnySession(rSession);
+            ExecutionSessionRegistry.unregister(restored.id(), rSession);
+            rSession = null;
+            require(rStop == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                            || rStop == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED,
+                    "SAF restored stop unconfirmed");
+        } finally {
+            cleanupSessionSafely(rSession, store, controller, restored.id(), rgen, null);
+        }
+        controller.delete(restored.id());
+
+        // ---- Legacy Schema 0 Alpine fast upgrade boot verification ----
+        if (profile == UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64) {
+            reportStage(actionName + "_legacy_upgrade_boot");
+            Path legacyRoot = Files.createDirectories(probeRoot.resolve("legacy-upgrade"));
+            Path legacyStoreDir = Files.createDirectories(legacyRoot.resolve("instances"));
+            Path legacyVol = legacyRoot.resolve("legacy-alpine-fast.raw");
+            Files.copy(mainVol, legacyVol, StandardCopyOption.REPLACE_EXISTING);
+            String legacyId = UUID.randomUUID().toString();
+            String legacyProps = "id=" + legacyId + "\n"
+                    + "distroId=alpine\n"
+                    + "distroVersion=3.22.2\n"
+                    + "runtimeClass=FULL_LINUX\n"
+                    + "state=STOPPED\n"
+                    + "rootVolume=" + legacyVol.toAbsolutePath().toString().replace("\\", "\\\\") + "\n"
+                    + "bridgeToken=" + "b".repeat(64) + "\n"
+                    + "cpuCores=1\n"
+                    + "ramMegabytes=512\n"
+                    + "diskCapacityBytes=" + StorageContract.DEFAULT_ROOT_VOLUME_BYTES + "\n"
+                    + "gpuAccelerationEnabled=false\n"
+                    + "defaultUser=root\n"
+                    + "hasSudo=false\n"
+                    + "hostname=legacy-alp-fast\n"
+                    + "createdAtMillis=1700000000000\n"
+                    + "updatedAtMillis=1700000000000\n";
+            Files.write(
+                    legacyStoreDir.resolve(legacyId + ".properties"),
+                    legacyProps.getBytes(StandardCharsets.UTF_8));
+
+            InstanceLifecycle.FileStore legacyStore = new InstanceLifecycle.FileStore(legacyStoreDir);
+            InstanceLifecycle.Controller legacyCtrl = new InstanceLifecycle.Controller(legacyStore, Clock.systemUTC());
+            InstanceLifecycle.Instance legacyInst = legacyStore.load(legacyId);
+            require(legacyInst.kernelProfile() == null, "legacy Schema 0 should have null kernelProfile");
+            require(legacyInst.executionIdentity().strategy().isAbsent(),
+                    "legacy Schema 0 should have ABSENT_LEGACY strategy");
+
+            // Schema 0 legacy Alpine fast volume must refuse explicit full-smp-arm64 override
+            boolean legacyCrossRefused = false;
+            ExecutionSession unexpectedLegacyCross = null;
+            try {
+                InstanceStrategyLauncher.LaunchParameters badLegacyParams =
+                        new InstanceStrategyLauncher.LaunchParameters(
+                                legacyInst.id(), legacyInst.bridgeToken(), ALPINE_TAR, legacyVol.toString(),
+                                legacyRoot.resolve("cross-rt").toString(), distroInputsDir.toString(),
+                                legacyInst.guestPassword(), legacyInst.hardwareConfig(), null, null, null,
+                                legacyInst.hostname(), legacyInst.defaultUser(), legacyInst.hasSudo(), null,
+                                "full-smp-arm64");
+                unexpectedLegacyCross = new UmlInstanceLauncher(target, legacyStore).launch(badLegacyParams);
+            } catch (UmlInstanceLauncher.UmlLaunchAdmissionException expected) {
+                legacyCrossRefused = expected.getMessage() != null
+                        && expected.getMessage().contains("fast-up-arm64");
+            } finally {
+                if (unexpectedLegacyCross != null) {
+                    stopAnySession(unexpectedLegacyCross);
+                    ExecutionSessionRegistry.unregister(legacyInst.id(), unexpectedLegacyCross);
+                }
+            }
+            require(legacyCrossRefused, "Legacy Schema 0 Alpine fast must refuse full-smp-arm64 override");
+            evidence.put("legacy_schema0_cross_profile_refused", true);
+
+            String lgen = InstanceLaunchGuard.begin(legacyInst.id());
+            require(lgen != null, "legacy guard busy");
+            ExecutionSession lSession = null;
+            try {
+                InstanceLaunchSequence.beforeLaunch(
+                        legacyCtrl, legacyInst, InstanceLifecycle.ConcurrencyPolicy.SINGLE_RUNNING_INSTANCE);
+                Path lRtDir = Files.createDirectories(legacyRoot.resolve("runtime"));
+                lSession = new UmlInstanceLauncher(target, legacyStore).launch(
+                        paramsForAlpine(legacyInst, distroInputsDir, lRtDir));
+                require(lSession instanceof UmlInstanceLauncher.Session, "legacy boot expected UML session");
+                UmlInstanceLauncher.Session lUml = (UmlInstanceLauncher.Session) lSession;
+                ExecutionSessionRegistry.LiveSession lLive = ExecutionSessionRegistry.getLiveSession(legacyInst.id());
+                require(lLive != null, "legacy missing live session");
+                awaitPromptAndBridge(lLive, lSession, legacyInst.bridgeToken(), ALPINE_PROMPT_TIMEOUT_MS,
+                        actionName + "-legacy-bridge");
+                require(lUml.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                        "legacy boot expected CredentialsOnlyOutcome.HIT");
+                require(lUml.launchTimeline().resolvedVcpuCount() == 1,
+                        "legacy Schema 0 Alpine fast must resolve 1 vCPU");
+                String lCheck = runGuestCmd(
+                        lLive,
+                        "sh -ec '"
+                                + "PSHA=$(sha256sum /root/w0206-persist.txt | awk \"{print \\$1}\"); "
+                                + "CVER=$(apk info -v | grep -E \"^" + W0206_APK_TEST_PACKAGE + "-[0-9]\" | head -n 1); "
+                                + "printf \"%s;PSHA=%s;CVER=%s\\n\" \"LEG_OK\" \"$PSHA\" \"$CVER\"'",
+                        "__W0206_LEG__",
+                        30_000L);
+                String legLine = extractResultLine(lCheck, "LEG_OK;");
+                require(!legLine.isEmpty(), "legacy upgrade boot check failed: " + lCheck);
+                require(expectedPersistSha.equals(extractField(legLine, "PSHA=")),
+                        "legacy persist sha mismatch: expected=" + expectedPersistSha + " line=" + legLine);
+                require(expectedCurlVer.equals(extractField(legLine, "CVER=")),
+                        "legacy curl version mismatch: expected=" + expectedCurlVer + " line=" + legLine);
+                evidence.put("legacy_schema0_fast_upgrade_boot_verified", true);
+
+                RuntimeProcessSupervisor.StopResult lStop = stopAnySession(lSession);
+                ExecutionSessionRegistry.unregister(legacyInst.id(), lSession);
+                lSession = null;
+                require(lStop == RuntimeProcessSupervisor.StopResult.CONFIRMED
+                                || lStop == RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED,
+                        "legacy stop unconfirmed");
+            } finally {
+                cleanupSessionSafely(lSession, legacyStore, legacyCtrl, legacyInst.id(), lgen, null);
+            }
+        }
+
+        assertZeroState(inst.id(), mainVol);
+        w0206WriteEvidence(target, actionName, evidence);
+        out.putString("w0105_summary", actionName + "_ok");
+        } finally {
+            // Always restore verified Alpine seed and sweep temporary raw volumes even on failure.
+            try {
+                stageAlpineIfMissing(target, alpineTarPath);
+            } catch (Throwable ignored) {
+            }
+            deleteTreeBestEffort(probeRoot);
+        }
+    }
+
+    private void runW0206OfflineSignedApkCheck(
+            ExecutionSessionRegistry.LiveSession live,
+            Path apkFixturesDir,
+            org.json.JSONObject fixtureLock,
+            org.json.JSONObject evidence) throws Exception {
+        String keyName = fixtureLock.getString("trusted_key_name");
+        String pkgName = fixtureLock.getString("package_name");
+        String pkgVer = fixtureLock.getString("package_version");
+        String probeBin = fixtureLock.getString("probe_binary");
+        String expectedProbeOut = fixtureLock.getString("probe_expected_output");
+
+        String initRes = runGuestCmd(
+                live,
+                "rm -rf /tmp/w0206-apk-fix && mkdir -p /tmp/w0206-apk-fix/keys /tmp/w0206-apk-fix/repo/aarch64 /tmp/w0206-apk-fix/bad && echo INIT_OK",
+                "__W0206_FIX_INIT__",
+                20_000L);
+        require(initRes.contains("INIT_OK"), "failed initializing /tmp/w0206-apk-fix: " + initRes);
+        org.json.JSONObject lockFiles = fixtureLock.getJSONObject("files");
+        int fileIdx = 0;
+        for (java.util.Iterator<String> it = lockFiles.keys(); it.hasNext(); ) {
+            String rel = it.next();
+            fileIdx++;
+            byte[] raw = Files.readAllBytes(apkFixturesDir.resolve(rel));
+            String b64 = android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP);
+            String tmpB64 = "/tmp/w0206-apk-fix/.f" + fileIdx + ".b64";
+            String clr = runGuestCmd(live, ": > " + tmpB64 + " && echo C_OK", "__W0206_C_" + fileIdx + "__", 15_000L);
+            require(clr.contains("C_OK"), "failed clearing temp b64: " + clr);
+            int chunkIdx = 0;
+            for (int off = 0; off < b64.length(); off += 512) {
+                chunkIdx++;
+                String part = b64.substring(off, Math.min(b64.length(), off + 512));
+                String chOut = runGuestCmd(
+                        live,
+                        "printf '%s' '" + part + "' >> " + tmpB64 + " && echo P_OK",
+                        "__W0206_P_" + fileIdx + "_" + chunkIdx + "__",
+                        15_000L);
+                require(chOut.contains("P_OK"), "failed writing b64 chunk " + rel + "#" + chunkIdx);
+            }
+            String decOut = runGuestCmd(
+                    live,
+                    "base64 -d " + tmpB64 + " > \"/tmp/w0206-apk-fix/" + rel + "\" && rm -f " + tmpB64 + " && echo D_OK",
+                    "__W0206_D_" + fileIdx + "__",
+                    15_000L);
+            require(decOut.contains("D_OK"), "failed decoding fixture file " + rel + ": " + decOut);
+        }
+        String stageRes = runGuestCmd(
+                live,
+                "printf '/tmp/w0206-apk-fix/repo\\n' > /tmp/w0206-apk-fix/repositories && echo FIX_STAGED",
+                "__W0206_FIX_STAGE__",
+                15_000L);
+        require(stageRes.contains("FIX_STAGED"), "failed finalizing offline apk fixture: " + stageRes);
+
+        // Positive: install valid signed package from signed local APKINDEX WITHOUT --allow-untrusted
+        String posOut = runGuestCmd(
+                live,
+                "sh -ec '"
+                        + "apk --no-network --no-cache --repositories-file /tmp/w0206-apk-fix/repositories "
+                        + "--keys-dir /tmp/w0206-apk-fix/keys add " + pkgName + " </dev/null; "
+                        + "POUT=$(" + probeBin + "); "
+                        + "PVER=$(apk info -v | grep -E \"^" + pkgName + "-[0-9]\" | head -n 1); "
+                        + "printf \"OFF_POS_OK;POUT=%s;PVER=%s\\n\" \"$POUT\" \"$PVER\"'",
+                "__W0206_OFF_POS__",
+                30_000L);
+        String posLine = extractResultLine(posOut, "OFF_POS_OK;");
+        require(!posLine.isEmpty(), "offline signed apk install failed: " + posOut);
+        require(expectedProbeOut.equals(extractField(posLine, "POUT=")),
+                "offline signed apk probe output mismatch: " + posLine);
+        require((pkgName + "-" + pkgVer).equals(extractField(posLine, "PVER=")),
+                "offline signed apk version mismatch: " + posLine);
+
+        // Negative 1 (tampered bad signature) & Negative 2 (untrusted key) & verify neither installed
+        String negOut = runGuestCmd(
+                live,
+                "sh -c '"
+                        + "TAMPER_OUT=$(apk --no-network --no-cache --repositories-file /dev/null "
+                        + "--keys-dir /tmp/w0206-apk-fix/keys add /tmp/w0206-apk-fix/bad/" + pkgName + "-tampered-" + pkgVer + ".apk 2>&1); "
+                        + "TAMPER_RC=$?; "
+                        + "UNTRUST_OUT=$(apk --no-network --no-cache --repositories-file /dev/null "
+                        + "--keys-dir /tmp/w0206-apk-fix/keys add /tmp/w0206-apk-fix/bad/" + pkgName + "-untrusted-" + pkgVer + ".apk 2>&1); "
+                        + "UNTRUST_RC=$?; "
+                        + "T_NOT_INST=0; apk info -e " + pkgName + "-tampered >/dev/null 2>&1 || T_NOT_INST=1; "
+                        + "U_NOT_INST=0; apk info -e " + pkgName + "-untrusted >/dev/null 2>&1 || U_NOT_INST=1; "
+                        + "apk --no-network --repositories-file /dev/null del " + pkgName + " >/dev/null 2>&1 || :; "
+                        + "rm -rf /tmp/w0206-apk-fix; "
+                        + "T_BAD=0; echo \"$TAMPER_OUT\" | grep -qi \"BAD signature\" && T_BAD=1; "
+                        + "U_BAD=0; echo \"$UNTRUST_OUT\" | grep -qi \"UNTRUSTED signature\" && U_BAD=1; "
+                        + "printf \"%s;TRC=%s;TBAD=%s;TNI=%s;URC=%s;UBAD=%s;UNI=%s\\n\" \"OFF_NEG_OK\" \"$TAMPER_RC\" \"$T_BAD\" \"$T_NOT_INST\" \"$UNTRUST_RC\" \"$U_BAD\" \"$U_NOT_INST\"'",
+                "__W0206_OFF_NEG__",
+                30_000L);
+        String negLine = extractResultLine(negOut, "OFF_NEG_OK;");
+        require(!negLine.isEmpty(), "offline bad-signature check failed: " + negOut);
+        int tamperRc = Integer.parseInt(extractField(negLine, "TRC="));
+        int untrustRc = Integer.parseInt(extractField(negLine, "URC="));
+        require(tamperRc != 0 && "1".equals(extractField(negLine, "TBAD="))
+                        && "1".equals(extractField(negLine, "TNI=")),
+                "tampered apk was not rejected with BAD signature / absent from db: " + negOut);
+        require(untrustRc != 0 && "1".equals(extractField(negLine, "UBAD="))
+                        && "1".equals(extractField(negLine, "UNI=")),
+                "untrusted apk was not rejected with UNTRUSTED signature / absent from db: " + negOut);
+
+        evidence.put("offline_signed_apk_installed_and_executed", true);
+        evidence.put("offline_signed_apk_key_name", keyName);
+        evidence.put("offline_signed_apk_pkg", pkgName + "-" + pkgVer);
+        evidence.put("offline_tampered_apk_rejected_rc", tamperRc);
+        evidence.put("offline_untrusted_apk_rejected_rc", untrustRc);
+    }
+
+    /**
+     * W02·06 fault, capability disambiguation, and cross-distro compatibility verification.
+     */
+    private void runW0206AlpineFaultAndCompat(Context target, Bundle out) throws Exception {
+        reportStage("w0206_alpine_fault_and_compat");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        w0204LiveEvidence = evidence;
+        Path filesDir = target.getFilesDir().toPath();
+        Path probeRoot = filesDir.resolve("w0206-faults");
+        deleteTreeBestEffort(probeRoot);
+        Files.createDirectories(probeRoot);
+        try {
+            // 1. Package manager capability & Android APK vs Alpine apk disambiguation
+            UmlDistroCapabilityCatalog.PackageManagerSpec pm =
+                    UmlDistroCapabilityCatalog.packageManagerSpecFor("alpine");
+            require(pm != null && "alpine-apk".equals(pm.id())
+                            && "apk".equals(pm.commandName())
+                            && pm.displayLabel().contains("Alpine apk")
+                            && !pm.displayLabel().contains("Android APK")
+                            && "https://dl-cdn.alpinelinux.org/alpine/v3.22/main".equals(pm.expectedPrimaryRepository())
+                            && pm.defaultSignatureVerificationRequired(),
+                    "unexpected Alpine PackageManagerSpec: " + pm);
+            evidence.put("alpine_package_manager_id", pm.id());
+            evidence.put("alpine_package_manager_label", pm.displayLabel());
+            evidence.put("alpine_expected_main_repo", pm.expectedPrimaryRepository());
+
+            // 2. Honest GuestFeatureSessionPolicy (no OpenRC/Docker leaked on Alpine UML fast/full)
+            require(GuestFeatureSessionPolicy.supportedProfilesFor(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                            "alpine", "fast-up-arm64", true).isEmpty(),
+                    "Alpine fast-up-arm64 must expose empty feature set");
+            require(GuestFeatureSessionPolicy.supportedProfilesFor(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                            "alpine", "full-smp-arm64", true).isEmpty(),
+                    "Alpine full-smp-arm64 must expose empty feature set");
+            evidence.put("alpine_honest_feature_policy_empty", true);
+
+            // 3. Cross-distro creatability projection regression check (Debian 13 & Ubuntu 24.04 intact)
+            DistroCreatabilityProjection.CreatableDistroStatus alpFast =
+                    DistroCreatabilityProjection.evaluateForStrategy(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, "alpine", filesDir,
+                            true, BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+                            DistroCatalogRegistry.getInstance(),
+                            UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+            DistroCreatabilityProjection.CreatableDistroStatus alpFull =
+                    DistroCreatabilityProjection.evaluateForStrategy(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, "alpine", filesDir,
+                            true, BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+                            DistroCatalogRegistry.getInstance(),
+                            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            DistroCreatabilityProjection.CreatableDistroStatus debFull =
+                    DistroCreatabilityProjection.evaluateForStrategy(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, "debian", filesDir,
+                            true, BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+                            DistroCatalogRegistry.getInstance(),
+                            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            DistroCreatabilityProjection.CreatableDistroStatus ubuFull =
+                    DistroCreatabilityProjection.evaluateForStrategy(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, "ubuntu", filesDir,
+                            true, BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+                            DistroCatalogRegistry.getInstance(),
+                            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            DistroCreatabilityProjection.CreatableDistroStatus ubuFast =
+                    DistroCreatabilityProjection.evaluateForStrategy(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, "ubuntu", filesDir,
+                            true, BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+                            DistroCatalogRegistry.getInstance(),
+                            UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+            require(alpFast.getCreatable() && alpFull.getCreatable(), "Alpine must be creatable on fast & full");
+            require(debFull.getCreatable() && ubuFull.getCreatable(), "Debian/Ubuntu full projection regressed");
+            require(!ubuFast.getCreatable(), "Ubuntu must remain refused on fast-up-arm64");
+            evidence.put("cross_distro_projection_verified", true);
+
+            // 4. Reject insecure Alpine apk mirror directive (--allow-untrusted)
+            boolean insecureMirrorRefused = false;
+            try {
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, null, null, false, "repositories",
+                        "https://dl-cdn.alpinelinux.org/alpine/v3.22/main --allow-untrusted\n"
+                                .getBytes(StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException expected) {
+                insecureMirrorRefused = true;
+            }
+            require(insecureMirrorRefused, "GuestProvisionSpec must reject --allow-untrusted");
+            evidence.put("insecure_apk_mirror_refused", true);
+
+            // 5. Reject Alpine full-smp with 1 vCPU (W02·03 MIN_SMP_VCPUS=2 contract)
+            boolean smpOneVcpuRefused = false;
+            try {
+                UmlLaunchSpec.resolveVcpus(true, 1);
+            } catch (IllegalArgumentException expected) {
+                smpOneVcpuRefused = true;
+            }
+            require(smpOneVcpuRefused, "full-smp-arm64 must refuse 1 vCPU");
+            evidence.put("full_smp_min_vcpu_2_enforced", true);
+
+            // 6. QEMU Alpine compatibility regression check
+            reportStage("w0206_compat_qemu_alpine");
+            runQemuAlpineRegression(target, probeRoot);
+            evidence.put("compat_qemu_alpine", true);
+
+            w0206WriteEvidence(target, "w0206_alpine_fault_and_compat", evidence);
+            out.putString("w0105_summary", "w0206_alpine_fault_and_compat_ok");
+        } finally {
+            deleteTreeBestEffort(probeRoot);
+        }
+    }
+
     /** Reads the current card status text (状态：… line) from a feature card scope. */
     private static String w0204CardStatus(androidx.test.uiautomator.UiObject2 scope) {
         androidx.test.uiautomator.UiObject2 status =
@@ -3924,18 +4719,21 @@ public final class W0105FullValidationProbe extends Instrumentation {
         Path rootsDir = Files.createDirectories(root.resolve("roots"));
         Path rtDir = Files.createDirectories(root.resolve("runtime"));
         Path distroInputsDir = target.getFilesDir().toPath().resolve("distro-inputs");
-        stageAlpineIfMissing(target, distroInputsDir.resolve(ALPINE_TAR));
+        Path alpineTar = distroInputsDir.resolve(ALPINE_TAR);
+        stageAlpineIfMissing(target, alpineTar);
+        require(ALPINE_SHA256.equals(sha256File(alpineTar)), "paired Alpine seed SHA-256 mismatch");
 
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(instancesDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        // W02·06: fast-up-arm64 is UP-locked to 1 vCPU; full-smp-arm64 enforces MIN_SMP_VCPUS=2 (W02·03).
         InstanceLifecycle.Instance fastInst = createBenchInstance(
                 controller, rootsDir, "uml", "alpine", "3.22.2", 512,
                 VmHardwareConfig.MIN_DISK_CAPACITY_BYTES, "w0105-alp-fast",
-                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64, 1);
         InstanceLifecycle.Instance fullInst = createBenchInstance(
                 controller, rootsDir, "uml", "alpine", "3.22.2", 512,
                 VmHardwareConfig.MIN_DISK_CAPACITY_BYTES, "w0105-alp-full",
-                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, 2);
 
         SampleData fPrep = runSingleEngineBoot(
                 target, store, controller, distroInputsDir, rtDir,
@@ -4177,9 +4975,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 s.detail = ok ? "ok" : "reconnect_timeout";
                 outSamples[i] = s;
             }
-            session.terminate();
-            RuntimeProcessSupervisor.StopResult recStop =
-                    ((RuntimeOwnedSession) session).stopRuntime(STOP_GRACE_MS);
+            RuntimeProcessSupervisor.StopResult recStop = stopAnySession(session);
             ExecutionSessionRegistry.unregister(inst.id(), session);
             session = null;
             // W02·03 (axis-2 G1): stamp the observed stop on every sample of the block. An
@@ -4387,6 +5183,21 @@ public final class W0105FullValidationProbe extends Instrumentation {
             long diskBytes,
             String hostname,
             UmlDistroCapabilityCatalog.KernelProfile profile) throws IOException {
+        return createBenchInstance(
+                controller, rootsDir, eng, distroId, distroVersion, ramMb, diskBytes, hostname, profile, 1);
+    }
+
+    private static InstanceLifecycle.Instance createBenchInstance(
+            InstanceLifecycle.Controller controller,
+            Path rootsDir,
+            String eng,
+            String distroId,
+            String distroVersion,
+            int ramMb,
+            long diskBytes,
+            String hostname,
+            UmlDistroCapabilityCatalog.KernelProfile profile,
+            int cpuCores) throws IOException {
         Files.createDirectories(rootsDir);
         Path volume = rootsDir.resolve(hostname + "-" + UUID.randomUUID() + ".raw");
         if ("qemu".equals(eng)) {
@@ -4407,7 +5218,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 new InstanceLifecycle.DistroReference(distroId, distroVersion),
                 volume,
                 VmHardwareConfig.builder()
-                        .cpuCores(1)
+                        .cpuCores(cpuCores)
                         .ramMegabytes(ramMb)
                         .diskCapacityBytes(diskBytes)
                         .gpuAccelerationEnabled(false)

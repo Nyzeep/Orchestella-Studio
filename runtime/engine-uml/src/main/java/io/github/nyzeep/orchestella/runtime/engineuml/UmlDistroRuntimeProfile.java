@@ -69,4 +69,8 @@ public record UmlDistroRuntimeProfile(
     public String markerInitPath() {
         return nativeInitPath != null ? nativeInitPath : "/um-command.sh";
     }
+
+    public UmlDistroCapabilityCatalog.PackageManagerSpec packageManagerSpec() {
+        return UmlDistroCapabilityCatalog.packageManagerSpecFor(distroId);
+    }
 }

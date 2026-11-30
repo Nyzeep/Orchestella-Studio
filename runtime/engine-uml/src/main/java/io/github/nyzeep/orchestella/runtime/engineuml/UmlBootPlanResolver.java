@@ -189,6 +189,24 @@ public final class UmlBootPlanResolver {
                                     + persistedProfile,
                             ""));
         }
+        if (meta.present()
+                && persistedProfile == null
+                && explicitProfile != null
+                && !UmlKernelPayloadContract.descriptorFor(
+                                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
+                        .profileId()
+                        .equals(explicitProfile)) {
+            return new ProfileResolution(
+                    null,
+                    false,
+                    refused(
+                            UmlBootPlan.ResolutionKind.REFUSED_DETERMINISTIC,
+                            UmlBootPlan.RefusalCode.CONFIG_MISMATCH,
+                            null,
+                            "Legacy instance without persisted kernelProfile is bound to fast-up-arm64; refusing request="
+                                    + explicitProfile,
+                            ""));
+        }
         String effectiveProfileId = explicitProfile != null ? explicitProfile : persistedProfile;
         if (effectiveProfileId == null) {
             return new ProfileResolution(

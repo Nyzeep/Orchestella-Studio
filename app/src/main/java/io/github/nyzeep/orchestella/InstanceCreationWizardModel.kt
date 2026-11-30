@@ -378,6 +378,7 @@ class InstanceCreationWizardModel(
     fun resolveUpdateCommand(targetDistro: String = distroId): String {
         val id = targetDistro.trim().lowercase(Locale.ROOT)
         return when (id) {
+            "alpine" -> "apk update && apk upgrade"
             "debian", "ubuntu", "kali" -> "DEBIAN_FRONTEND=noninteractive apt-get update && apt-get upgrade -y"
             "arch" -> "pacman -Sy --noconfirm && pacman -Su --noconfirm"
             "fedora", "almalinux", "rocky" -> "dnf upgrade -y --refresh"

@@ -250,4 +250,38 @@ public final class UmlDistroCapabilityCatalogTest {
         assertFalse(debianFast.verdict().isCreatable());
         assertEquals("/sbin/init", debianFast.nativeInitPath());
     }
+
+    @Test
+    public void alpinePackageManagerSpecDistinguishesAlpineApkFromAndroidApkOnBothProfiles() {
+        UmlDistroRuntimeProfile fast = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "alpine", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        UmlDistroRuntimeProfile full = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "alpine", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+
+        for (UmlDistroRuntimeProfile profile : List.of(fast, full)) {
+            assertEquals("3.22.2", profile.version());
+            assertEquals("alpine-minirootfs-3.22.2-aarch64.tar.gz", profile.verdict().expectedFileName());
+            assertEquals(
+                    "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489",
+                    profile.verdict().expectedSha256());
+            assertEquals(3_981_043L, profile.verdict().expectedSizeBytes());
+            assertEquals("/um-command.sh", profile.markerInitPath());
+            assertFalse(profile.usesNativeSystemdInit());
+            assertTrue(profile.verdict().summary().contains("Alpine apk"));
+            assertTrue(profile.verdict().summary().contains("non-OpenRC"));
+            assertFalse(profile.verdict().summary().contains("Android APK"));
+
+            UmlDistroCapabilityCatalog.PackageManagerSpec pm = profile.packageManagerSpec();
+            assertEquals("alpine-apk", pm.id());
+            assertEquals("apk", pm.commandName());
+            assertEquals("Alpine apk (apk-tools)", pm.displayLabel());
+            assertEquals("/etc/apk/repositories", pm.configPath());
+            assertEquals("https://dl-cdn.alpinelinux.org/alpine/v3.22/main", pm.expectedPrimaryRepository());
+            assertTrue(pm.defaultSignatureVerificationRequired());
+        }
+        assertFalse(fast.requiresIsolatedQaChannel());
+        assertTrue(full.requiresIsolatedQaChannel());
+        // Unverified UML distros must not enter the verified package manager matrix.
+        assertEquals(null, UmlDistroCapabilityCatalog.packageManagerSpecFor("arch"));
+    }
 }

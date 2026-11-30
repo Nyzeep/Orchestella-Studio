@@ -135,9 +135,13 @@ public final class DistroMirrorProvisioner {
         switch (id) {
             case "alpine":
                 String branch = alpineBranch(distroVersion);
+                // Alpine apk fetches every repository line on `apk update` rather than treating
+                // extra lines as fallback tiers, so MULTI_TIER stays anchored on official HTTPS.
                 String base = source == MirrorSource.TUNA ? "https://mirrors.tuna.tsinghua.edu.cn/alpine/"
                         : source == MirrorSource.USTC ? "https://mirrors.ustc.edu.cn/alpine/"
                         : source == MirrorSource.ALIYUN ? "https://mirrors.aliyun.com/alpine/"
+                        : source == MirrorSource.HUAWEICLOUD ? "https://repo.huaweicloud.com/alpine/"
+                        : source == MirrorSource.TENCENT ? "https://mirrors.cloud.tencent.com/alpine/"
                         : "https://dl-cdn.alpinelinux.org/alpine/";
                 list.add(base + branch + "/main");
                 list.add(base + branch + "/community");
@@ -253,9 +257,16 @@ public final class DistroMirrorProvisioner {
         return Collections.unmodifiableList(list);
     }
 
+    public static String resolveAlpineOfficialMainUrl(String distroVersion) {
+        return "https://dl-cdn.alpinelinux.org/alpine/" + alpineBranch(distroVersion) + "/main";
+    }
+
     private static String alpineBranch(String version) {
-        if (version == null || "latest".equalsIgnoreCase(version)) return "v3.24";
-        String normalized = version.startsWith("v") ? version.substring(1) : version;
+        if (version == null || version.trim().isEmpty() || "latest".equalsIgnoreCase(version.trim())) {
+            return "v3.22";
+        }
+        String normalized = version.trim();
+        normalized = normalized.startsWith("v") ? normalized.substring(1) : normalized;
         if (!normalized.matches("3\\.[0-9]+(\\.[0-9]+)?")) {
             throw new IllegalArgumentException("unsupported Alpine version");
         }
