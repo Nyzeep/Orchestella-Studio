@@ -35,9 +35,8 @@ class AlpinePinAndSignedApkFixtureTest(unittest.TestCase):
         self.assertTrue(info["has_busybox"])
         self.assertTrue(info["has_apk_bin"])
         self.assertFalse(info["has_openrc"])
-        self.assertTrue(
-            any(k.startswith("alpine-devel@lists.alpinelinux.org-") and k.endswith(".rsa.pub") for k in info["apk_keys"])
-        )
+        self.assertGreaterEqual(info["apk_key_count"], 5)
+        self.assertTrue(all(len(kid) == 8 for kid in info["apk_key_ids"]))
         self.assertIsNotNone(info["apk_tools_version"])
 
     def test_fetch_with_retry_retries_transient_error_and_succeeds(self) -> None:

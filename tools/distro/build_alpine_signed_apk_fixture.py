@@ -31,8 +31,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-TRUSTED_KEY_NAME = "orchestella-w0206-test@orchestella.local.rsa.pub"
-UNTRUSTED_KEY_NAME = "orchestella-w0206-untrusted@orchestella.local.rsa.pub"
+TRUSTED_KEY_NAME = "orchestella-w0206-test.rsa.pub"
+UNTRUSTED_KEY_NAME = "orchestella-w0206-untrusted.rsa.pub"
 PKG_NAME = "orchestella-probe"
 PKG_VERSION = "1.0.0-r0"
 PKG_ARCH = "aarch64"
@@ -168,7 +168,7 @@ def _build_signed_apk(
         f"pkgdesc = Orchestella W02.06 signed offline Alpine apk probe package\n"
         f"url = https://orchestella.local/w0206\n"
         f"builddate = {FIXED_MTIME}\n"
-        f"packager = Orchestella QA <qa@orchestella.local>\n"
+        f"packager = Orchestella QA\n"
         f"size = {installed_size}\n"
         f"arch = {PKG_ARCH}\n"
         f"origin = {pkg_name}\n"
@@ -201,7 +201,7 @@ def _build_signed_apkindex(
         f"U:https://orchestella.local/w0206\n"
         f"L:MIT\n"
         f"o:{PKG_NAME}\n"
-        f"m:Orchestella QA <qa@orchestella.local>\n"
+        f"m:Orchestella QA\n"
         f"t:{FIXED_MTIME}\n"
         f"\n"
     ).encode("utf-8")
