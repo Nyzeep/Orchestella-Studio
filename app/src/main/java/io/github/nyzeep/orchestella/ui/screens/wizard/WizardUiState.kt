@@ -87,7 +87,7 @@ data class WizardUiState(
                 storage = storageUi,
                 network = networkUi(model, facts),
                 hardware = hardwareUi,
-                startup = startupUi(model),
+                startup = startupUi(model, strategyProjection.strategyUi),
                 creation = creationUi(model, facts),
                 avf = avfUi,
                 isCreating = model.isCreating,
@@ -332,7 +332,9 @@ data class WizardUiState(
             val qaFullProfileEligible = facts.isolatedQaFullProfileEnabled &&
                 !distroVerdict.isCreatable() &&
                 fullProfileVerdict != null &&
-                fullProfileVerdict.isCreatable() &&
+                fullProfileVerdict.canRunInQa(facts.distroCandidateValidationEnabled) &&
+                fullProfileVerdict.allowsHostPageSize(facts.umlPreflight?.hostPageSizeBytes() ?: -1) &&
+                (fullProfileVerdict.requiredHostPageSizeBytes() == 0 || floor.emulatorNotice() == null) &&
                 floor.canCreateFullLinuxInstance() &&
                 facts.umlPreflight?.status() ==
                 ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY &&
@@ -368,10 +370,14 @@ data class WizardUiState(
             } else {
                 verdict.existingStrategyCapabilities()
             }
-            val notice = if (qaFullProfileEligible) {
-                "QA 隔离通道已就绪（full-smp-arm64）：可选用独立用户态内核（需 >= 2 vCPU，支持原生 systemd 与 Docker Engine 功能控制面）。"
-            } else {
-                verdict.userVisibleNotice()
+            val notice = when {
+                qaFullProfileEligible && fullProfileVerdict?.distroId() == "arch" ->
+                    "Arch Linux ARM ${fullProfileVerdict.signedSnapshot().id()} 候选，仅供 4 KB 真机隔离验收。"
+                qaFullProfileEligible ->
+                    "QA 隔离通道已就绪（full-smp-arm64）：可选用独立用户态内核（需 >= 2 vCPU，支持原生 systemd 与 Docker Engine 功能控制面）。"
+                fullProfileVerdict?.requiredHostPageSizeBytes() == 4096 ->
+                    "Arch Linux ARM 的 UML 完整档需要 4 KB 物理真机和隔离验收通道。${facts.umlPreflight?.detail().orEmpty()}"
+                else -> verdict.userVisibleNotice()
             }
             val strategyUi = ExecutionStrategyUi(
                 offerMode = offerMode,
@@ -448,13 +454,16 @@ data class WizardUiState(
 
         // ---------- 启动任务步 ----------
 
-        private fun startupUi(model: InstanceCreationWizardModel): StartupUi {
+        private fun startupUi(model: InstanceCreationWizardModel, strategyUi: ExecutionStrategyUi?): StartupUi {
             val debianOnly = model.distroId == "debian"
             val aptFamily = model.distroId in setOf("debian", "ubuntu")
+            val archUml = model.distroId == "arch" &&
+                strategyUi?.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
             return StartupUi(
                 username = model.guestUsernameDraft,
                 hostname = model.guestHostnameDraft,
-                sudo = model.guestSudoDraft,
+                sudo = !archUml && model.guestSudoDraft,
+                sudoSupported = !archUml,
                 desktopEnabled = debianOnly && !model.isCreating,
                 desktopSelected = model.desktopSelected,
                 podmanEnabled = aptFamily && !model.isCreating,
@@ -649,6 +658,7 @@ data class WizardFacts(
     val requiresSystemdOverride: Boolean? = null,
     val requiresGpuOverride: Boolean? = null,
     val isolatedQaFullProfileEnabled: Boolean = false,
+    val distroCandidateValidationEnabled: Boolean = false,
 )
 
 data class StorageUi(
@@ -746,6 +756,7 @@ data class StartupUi(
     val username: String,
     val hostname: String,
     val sudo: Boolean,
+    val sudoSupported: Boolean = true,
     val desktopEnabled: Boolean,
     val desktopSelected: Boolean,
     val podmanEnabled: Boolean,

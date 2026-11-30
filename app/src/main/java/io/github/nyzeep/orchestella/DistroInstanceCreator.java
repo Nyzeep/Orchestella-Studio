@@ -14,6 +14,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -131,6 +132,37 @@ public class DistroInstanceCreator {
             DeviceCapabilityEvaluator.Assessment deviceFloor,
             ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
             String kernelProfile) throws IOException {
+        return create(archive, declaredSize, hardwareConfig, userConfig, deviceFloor,
+                executionIdentity, kernelProfile, false);
+    }
+
+    /** Verifies the private download in place, without allocating a second copy of the archive. */
+    public InstanceLifecycle.Instance createFromStagedArchive(
+            VmHardwareConfig hardwareConfig,
+            io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig userConfig,
+            DeviceCapabilityEvaluator.Assessment deviceFloor,
+            ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
+            String kernelProfile) throws IOException {
+        Path archive = privateDirectory.resolve("distro-inputs").resolve(manifest.rootfsFileName());
+        if (!Files.isRegularFile(archive, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("staged rootfs archive missing or invalid");
+        }
+        long size = Files.size(archive);
+        try (InputStream input = Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS)) {
+            return create(input, size, hardwareConfig, userConfig, deviceFloor,
+                    executionIdentity, kernelProfile, true);
+        }
+    }
+
+    private InstanceLifecycle.Instance create(
+            InputStream archive,
+            long declaredSize,
+            VmHardwareConfig hardwareConfig,
+            io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig userConfig,
+            DeviceCapabilityEvaluator.Assessment deviceFloor,
+            ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
+            String kernelProfile,
+            boolean alreadyStaged) throws IOException {
         Objects.requireNonNull(archive, "archive");
         Objects.requireNonNull(hardwareConfig, "hardwareConfig");
         Objects.requireNonNull(userConfig, "userConfig");
@@ -155,6 +187,41 @@ public class DistroInstanceCreator {
                             System.currentTimeMillis());
             throw new ExecutionPolicyContract.ExecutionPolicyRefusalException(refusalDiagnostic);
         }
+        if (alreadyStaged) {
+            manifest.requireVerified(archive, declaredSize);
+        } else {
+            stageVerifiedArchive(archive, declaredSize);
+        }
+
+        Path volumes = privateDirectory.resolve("root-volumes");
+        Files.createDirectories(volumes);
+        StorageContract.StoragePreflight.checkCreationSpace(spaceChecker, volumes, rootVolumeBytes);
+        Path volume = volumes.resolve(UUID.randomUUID() + ".raw");
+        try {
+            try (SeekableByteChannel channel = Files.newByteChannel(volume, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                byte[] creationSignature = GuestRuntimeProvisioner.ROOT_VOLUME_CREATION_SIGNATURE
+                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                if (rootVolumeBytes <= creationSignature.length) {
+                    throw new IOException("root-volume-too-small-for-creation-signature");
+                }
+                channel.write(ByteBuffer.wrap(creationSignature));
+                channel.position(rootVolumeBytes - 1L);
+                channel.write(ByteBuffer.wrap(new byte[] {0}));
+            }
+            return controller.create(
+                    new InstanceLifecycle.DistroReference(manifest.id(), manifest.version()),
+                    volume,
+                    hardwareConfig,
+                    userConfig,
+                    resolvedIdentity,
+                    kernelProfile);
+        } catch (IOException | RuntimeException | Error failure) {
+            Files.deleteIfExists(volume);
+            throw failure;
+        }
+    }
+
+    private void stageVerifiedArchive(InputStream archive, long declaredSize) throws IOException {
         manifest.requireExpectedSize(declaredSize);
         Path inputs = privateDirectory.resolve("distro-inputs");
         Files.createDirectories(inputs);
@@ -186,33 +253,6 @@ public class DistroInstanceCreator {
             }
         } finally {
             Files.deleteIfExists(partial);
-        }
-
-        Path volumes = privateDirectory.resolve("root-volumes");
-        Files.createDirectories(volumes);
-        StorageContract.StoragePreflight.checkCreationSpace(spaceChecker, volumes, rootVolumeBytes);
-        Path volume = volumes.resolve(UUID.randomUUID() + ".raw");
-        try {
-            try (SeekableByteChannel channel = Files.newByteChannel(volume, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                byte[] creationSignature = GuestRuntimeProvisioner.ROOT_VOLUME_CREATION_SIGNATURE
-                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-                if (rootVolumeBytes <= creationSignature.length) {
-                    throw new IOException("root-volume-too-small-for-creation-signature");
-                }
-                channel.write(ByteBuffer.wrap(creationSignature));
-                channel.position(rootVolumeBytes - 1L);
-                channel.write(ByteBuffer.wrap(new byte[] {0}));
-            }
-            return controller.create(
-                    new InstanceLifecycle.DistroReference(manifest.id(), manifest.version()),
-                    volume,
-                    hardwareConfig,
-                    userConfig,
-                    resolvedIdentity,
-                    kernelProfile);
-        } catch (IOException | RuntimeException failure) {
-            Files.deleteIfExists(volume);
-            throw failure;
         }
     }
 }

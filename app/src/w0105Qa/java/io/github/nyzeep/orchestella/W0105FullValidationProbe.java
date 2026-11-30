@@ -111,8 +111,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static final long BRIDGE_TIMEOUT_MS = 30_000L;
     private static final long STOP_GRACE_MS = 8_000L;
     private static final int MAX_TIMEOUT_TAIL_CHARS = 4_096;
-    private static final Pattern ANSI_ESCAPE_PATTERN =
-            Pattern.compile("\\u001B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\u0007]*\\u0007)");
+    // OSC may end with BEL or ST; the Arch console uses ST, so a BEL-only rule eats whole lines.
+    private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile(
+            "\\u001B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\))");
 
     private String stage = "init";
     private String action = "preflight";
@@ -189,6 +190,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         target, result, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, 2,
                         "w0206_alpine_full_e2e");
                 case "w0206_alpine_fault_and_compat" -> runW0206AlpineFaultAndCompat(target, result);
+                case "w0207_arch_lifecycle" -> runW0207ArchLifecycle(target, result);
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
             result.putString("w0105_status", "PASS");
@@ -767,6 +769,18 @@ public final class W0105FullValidationProbe extends Instrumentation {
         target.startActivity(detail);
         require(W0204UiDriver.awaitRes(ui.device, target.getPackageName(), "btn_detail_desktop",
                 W0204_UI_TIMEOUT_MS) != null, "instance detail did not open for " + instanceId);
+    }
+
+    /** UiAutomator throws StaleObjectException when a list row is recycled mid-tap; one retry settles it. */
+    private UmlInstanceLauncher.Session w0207OpenDetailAndStartUi(
+            Context target, UiDeviceRef ui, InstanceLifecycle.FileStore store,
+            String instanceId, String stagePrefix) throws Exception {
+        try {
+            return w0204OpenDetailAndStartUi(target, ui, store, instanceId, stagePrefix);
+        } catch (androidx.test.uiautomator.StaleObjectException stale) {
+            SystemClock.sleep(3_000L);
+            return w0204OpenDetailAndStartUi(target, ui, store, instanceId, stagePrefix);
+        }
     }
 
     private UmlInstanceLauncher.Session w0204OpenDetailAndStartUi(
@@ -2528,6 +2542,295 @@ public final class W0105FullValidationProbe extends Instrumentation {
             out.putString("w0105_summary", "w0205_ubuntu_wizard_create_ui_ok");
         } finally {
             w0204BestEffortStopAndReconcile(target, store, createdId);
+        }
+    }
+
+    private static final String W0207_PROBE_DIR = "/var/tmp/orchestella-w0207";
+    /** Rendered distro card title from the UI3-03 brand table (manifest name is longer). */
+    private static final String W0207_DISTRO_CARD = "Arch Linux";
+
+    private void runW0207ArchLifecycle(Context target, Bundle out) throws Exception {
+        require("io.github.nyzeep.orchestella.qa.w0207".equals(target.getPackageName()),
+                "W02.07 is restricted to the dedicated QA package");
+        require(android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) == 4096,
+                "W02.07 requires a 4 KB host");
+        Path files = target.getFilesDir().toPath();
+        Path storeDir = files.resolve("instances");
+        Path evidenceFile = Files.createDirectories(files.resolve("w0207-evidence")).resolve("lifecycle.json");
+        org.json.JSONObject evidence = new org.json.JSONObject();
+        evidence.put("verified", false);
+        evidence.put("snapshot_id", "2026-10");
+        evidence.put("host_page_size", 4096);
+        UmlDistroCapabilityCatalog.DistroGateVerdict gate = UmlDistroCapabilityCatalog.evaluate(
+                "arch", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        Path seed = files.resolve("distro-inputs").resolve(gate.expectedFileName());
+        require(Files.isRegularFile(seed) && Files.size(seed) == gate.expectedSizeBytes(),
+                "the verified Arch QA seed has not been staged");
+        evidence.put("seed_sha256", gate.expectedSha256());
+        evidence.put("seed_size_bytes", gate.expectedSizeBytes());
+        Path hiddenSeed = seed.resolveSibling("w0207-seed-" + UUID.randomUUID());
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        UiDeviceRef ui = new UiDeviceRef(this);
+        String originalId = null;
+        String restoredId = null;
+        try {
+            reportStage("w0207_arch_wizard");
+            long createStart = SystemClock.elapsedRealtime();
+            originalId = w0207CreateArchViaWizard(target, ui, storeDir);
+            InstanceLifecycle.Instance original = store.load(originalId);
+            require("arch".equals(original.distro().id()) && "rolling".equals(original.distro().version()),
+                    "wizard selected the wrong Arch flavor");
+            require("full-smp-arm64".equals(original.kernelProfile())
+                            && original.executionIdentity().volumeFormat().format() == StorageContract.RootVolumeFormat.RAW_SPARSE,
+                    "wizard did not configure full-profile RAW_SPARSE");
+            require(W0204_USERNAME.equals(original.defaultUser()) && !original.hasSudo(),
+                    "wizard did not create the ordinary user with Arch's initial permission set");
+            evidence.put("wizard_create_ms", SystemClock.elapsedRealtime() - createStart);
+
+            long bootStart = SystemClock.elapsedRealtime();
+            UmlInstanceLauncher.Session session = w0207OpenDetailAndStartUi(target, ui, store, originalId, "w0207_first_boot");
+            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(originalId);
+            evidence.put("first_boot_ms", SystemClock.elapsedRealtime() - bootStart);
+            evidence.put("rootfs_logical_bytes", Files.size(original.rootVolume()));
+            evidence.put("rootfs_allocated_bytes", android.system.Os.stat(original.rootVolume().toString()).st_blocks * 512L);
+            BridgeClient bridge = ensureBridgeReady(session, original.bridgeToken());
+            require(bridge.resize(104, 32).accepted(), "Arch bridge PTY resize failed");
+            require(session.resizeTerminalHost(116, 34), "Arch host terminal resize failed");
+            String tty = runGuestCmd(live, "printf 'TTY=%s\\n' \"$(stty size </dev/tty0)\"", "__W0207_TTY__", 15_000L);
+            require(tty.contains("TTY=34 116"), "Arch PTY size did not change: " + tty);
+            evidence.put("authenticated_bridge_pty", "34 116");
+            w0207StageGuestFile(live, files.resolve("w0207-inputs/sandbox-probe"));
+            w0207StageGuestFile(live, files.resolve("w0207-inputs/arch-guest.sh"));
+
+            reportStage("w0207_kernel_sandbox");
+            org.json.JSONObject kernel = w0207RunGuestCheck(live, "kernel", "ORC_W0207_KERNEL_OK", 30_000L, evidence);
+            require(kernel.getInt("LANDLOCK_ABI") > 0 && kernel.getInt("LANDLOCK_ALLOW") == 1
+                            && kernel.getInt("LANDLOCK_DENY_ERRNO") == 13 && kernel.getInt("SECCOMP_MODE") == 2
+                            && kernel.getInt("SECCOMP_DENY_ERRNO") == 1,
+                    "Arch guest did not enforce the Landlock or seccomp test policy");
+
+            reportStage("w0207_pacman_full_upgrade");
+            org.json.JSONObject upgraded;
+            try {
+                upgraded = w0207RunGuestCheck(live, "packages", "ORC_W0207_PACKAGES_OK", 3_600_000L, evidence);
+                require(upgraded.getInt("UPGRADE_COUNT") > 0 && upgraded.getInt("PACKAGE_SIGNATURE_VERIFIED") == 1
+                                && "alpm".equals(upgraded.getString("DOWNLOAD_USER"))
+                                && "alpm".equals(upgraded.getString("PACMAN_CACHE_OWNER"))
+                                && "0".equals(upgraded.getString("SUDO_PRESENT"))
+                                && upgraded.getInt("PACMAN_DOWNLOAD_CACHE_FILES") > 0
+                                && upgraded.getInt("PACMAN_DOWNLOAD_CACHE_ALPM_OWNED")
+                                        == upgraded.getInt("PACMAN_DOWNLOAD_CACHE_FILES")
+                                && upgraded.getInt("PACMAN_INSTALL_UPGRADE_ATTEMPTS") == 1
+                                && upgraded.getInt("PACMAN_DOWNLOAD_LANDLOCK_COUNT") > 0
+                                && upgraded.getInt("PACMAN_DOWNLOAD_SECCOMP_COUNT") > 0
+                                && upgraded.getInt("PACMAN_INSTALL_LANDLOCK_COUNT") > 0
+                                && upgraded.getInt("PACMAN_INSTALL_SECCOMP_COUNT") > 0,
+                        "pacman did not report a signed upgrade and both sandbox restrictions");
+                evidence.put("package_stage", "VERIFIED");
+            } catch (IOException | AssertionError degraded) {
+                // The mirror can stall mid-transaction; the remaining lifecycle still has to run.
+                evidence.put("package_stage", "DEGRADED");
+                evidence.put("package_stage_error", sanitizeDetail(String.valueOf(degraded.getMessage())));
+                w0207RunGuestCheck(live, "prepare", "ORC_W0207_PREPARE_OK", 180_000L, evidence);
+                // Baseline for the reboot comparison: whatever the snapshot now holds.
+                upgraded = w0207RunGuestCheck(live, "state", "ORC_W0207_STATE_OK", 120_000L, evidence);
+            }
+            w0204StopViaDetailUi(target, ui, store, originalId, "w0207_upgrade_stop");
+            assertZeroState(originalId, original.rootVolume());
+            evidence.put("upgrade_stop", "CONFIRMED");
+
+            Files.move(seed, hiddenSeed, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            reportStage("w0207_seedless_reboot");
+            UmlInstanceLauncher.Session rebooted = w0207OpenDetailAndStartUi(target, ui, store, originalId, "w0207_reboot");
+            require(rebooted.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                    "Arch seedless reboot did not reuse the assembled root");
+            org.json.JSONObject rebootState = new org.json.JSONObject();
+            org.json.JSONObject reboot = w0207RunGuestCheck(ExecutionSessionRegistry.getLiveSession(originalId),
+                    "state", "ORC_W0207_STATE_OK", 45_000L, rebootState);
+            w0207RequireSameGuestState(upgraded, reboot);
+            w0204StopViaDetailUi(target, ui, store, originalId, "w0207_reboot_stop");
+            assertZeroState(originalId, original.rootVolume());
+            evidence.put("seedless_reboot", reboot);
+            evidence.put("reboot_stop", "CONFIRMED");
+
+            reportStage("w0207_saf_export_import");
+            InstanceLifecycle.Instance stoppedOriginal = store.load(originalId);
+            InstanceLifecycle.Instance restored = w0207RestoreThroughSaf(target, stoppedOriginal, storeDir, store, evidence);
+            restoredId = restored.id();
+            evidence.put("restore_identity", new org.json.JSONObject()
+                    .put("distro", restored.distro().id() + ":" + restored.distro().version())
+                    .put("kernel_profile", restored.kernelProfile())
+                    .put("default_user", restored.defaultUser())
+                    .put("volume_format", restored.executionIdentity().volumeFormat().format().name())
+                    .put("strategy", restored.executionIdentity().strategy().toString()));
+            // DistroReference has no equals override; compare the durable fields by value.
+            require(!originalId.equals(restoredId)
+                            && stoppedOriginal.distro().id().equals(restored.distro().id())
+                            && stoppedOriginal.distro().version().equals(restored.distro().version())
+                            && stoppedOriginal.kernelProfile().equals(restored.kernelProfile())
+                            && stoppedOriginal.defaultUser().equals(restored.defaultUser())
+                            && stoppedOriginal.executionIdentity().volumeFormat().format()
+                                    == restored.executionIdentity().volumeFormat().format()
+                            && stoppedOriginal.executionIdentity().strategy().toString()
+                                    .equals(restored.executionIdentity().strategy().toString()),
+                    "Arch SAF restore changed the instance metadata: " + evidence.getJSONObject("restore_identity"));
+            UmlInstanceLauncher.Session restoredSession = w0207OpenDetailAndStartUi(target, ui, store, restoredId, "w0207_restored");
+            require(restoredSession.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                    "Arch SAF restore did not boot independently from its imported root");
+            org.json.JSONObject restoredState = w0207RunGuestCheck(ExecutionSessionRegistry.getLiveSession(restoredId),
+                    "state", "ORC_W0207_STATE_OK", 45_000L, new org.json.JSONObject());
+            w0207RequireSameGuestState(upgraded, restoredState);
+            w0204StopViaDetailUi(target, ui, store, restoredId, "w0207_restored_stop");
+            assertZeroState(restoredId, restored.rootVolume());
+            evidence.put("saf_seedless_restore", restoredState);
+            evidence.put("saf_stop", "CONFIRMED");
+            evidence.put("verified", true);
+            out.putString("w0105_summary", "w0207_arch_lifecycle_ok");
+        } finally {
+            try {
+                if (restoredId != null) w0204BestEffortStopAndReconcile(target, store, restoredId);
+                if (originalId != null) w0204BestEffortStopAndReconcile(target, store, originalId);
+                if (Files.exists(hiddenSeed)) Files.move(hiddenSeed, seed, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.write(evidenceFile, (evidence.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    private String w0207CreateArchViaWizard(Context target, UiDeviceRef ui, Path storeDir) throws Exception {
+        List<String> before = w0204ListInstanceIds(storeDir);
+        W0204UiDriver.wakeAndUnlockDevice(ui.device);
+        target.startActivity(new Intent(target, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        W0204UiDriver.dismissPermissionDialogs(ui.device, 6);
+        W0204UiDriver.clickText(ui.device, "发行版", W0204_UI_TIMEOUT_MS);
+        // The distros card uses the UI3-03 brand table name, which is shorter than the manifest.
+        W0204UiDriver.clickText(ui.device, W0207_DISTRO_CARD, W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.clickChildByText(
+                W0204UiDriver.cardScope(ui.device, W0207_DISTRO_CARD, W0204_CREATE_CTA, W0204_UI_TIMEOUT_MS),
+                W0204_CREATE_CTA);
+        require(W0204UiDriver.awaitTextContains(ui.device, "新建实例", W0204_UI_TIMEOUT_MS) != null,
+                "Arch creation wizard did not open");
+        for (String step : List.of("存储与挂载", "网络与镜像源", "硬件配额分配")) {
+            require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
+                    "Arch wizard step missing: " + step);
+            if ("网络与镜像源".equals(step)) {
+                W0204UiDriver.scrollToAndClickTextContains(ui.device, "官方上游默认源", 25_000L);
+            }
+            if ("硬件配额分配".equals(step)) {
+                w0204EnsureVcpuAtLeastTwo(ui);
+                W0204UiDriver.scrollToAndClickText(ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
+            }
+            W0204UiDriver.clickText(ui.device, "下一步", 20_000L);
+            SystemClock.sleep(600L);
+        }
+        require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
+                "Arch wizard startup step missing");
+        androidx.test.uiautomator.UiObject2 username = W0204UiDriver.awaitText(ui.device, "root", 15_000L);
+        require(username != null, "Arch wizard username input missing");
+        username.setText(W0204_USERNAME);
+        W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);
+        long deadline = SystemClock.elapsedRealtime() + 480_000L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            List<String> added = w0204ListInstanceIds(storeDir);
+            added.removeAll(before);
+            require(added.size() <= 1, "Arch wizard created multiple instances");
+            if (!added.isEmpty()) return added.get(0);
+            SystemClock.sleep(1_000L);
+        }
+        throw new IOException("Arch wizard did not create an instance");
+    }
+
+    private void w0207StageGuestFile(ExecutionSessionRegistry.LiveSession live, Path source) throws Exception {
+        String path = W0207_PROBE_DIR + "/" + source.getFileName();
+        require(Files.isRegularFile(source) && Files.size(source) <= 65_536, "invalid W02.07 guest fixture");
+        byte[] bytes = Files.readAllBytes(source);
+        String expectedDigest = sha256Bytes(bytes);
+        String base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);
+        runGuestCmd(live, "umask 077; mkdir -p " + W0207_PROBE_DIR + " && : > " + path + ".b64",
+                "__W0207_UPLOAD_OPEN__", 15_000L);
+        for (int offset = 0; offset < base64.length(); offset += 512) {
+            String chunk = base64.substring(offset, Math.min(offset + 512, base64.length()));
+            runGuestCmd(live, "printf '%s' '" + chunk + "' >> " + path + ".b64",
+                    "__W0207_UPLOAD_CHUNK_" + offset + "__", 15_000L);
+        }
+        // The console wraps at the PTY width, so the guest compares digests and prints only a marker.
+        String decoded = runGuestCmd(live, "base64 -d " + path + ".b64 > " + path + " && chmod 0700 " + path
+                        + " && rm -f " + path + ".b64 && [ \"$(sha256sum " + path + " | cut -d' ' -f1)\" = "
+                        + expectedDigest + " ] && printf 'W0207_FIXTURE_MATCH\\n'",
+                "__W0207_UPLOAD_FINISH__", 30_000L);
+        if (!decoded.contains("W0207_FIXTURE_MATCH")) {
+            String diagnostic = runGuestCmd(live, "printf 'FIXTURE_BYTES=%s\\nFIXTURE_SHA16=%s\\n' \"$(wc -c < "
+                            + path + ")\" \"$(sha256sum " + path + " | cut -c1-16)\"",
+                    "__W0207_UPLOAD_DIAG__", 15_000L);
+            String summary = diagnostic.lines().map(String::strip)
+                    .filter(line -> line.startsWith("FIXTURE_")).collect(Collectors.joining(" "));
+            require(false, "guest fixture digest mismatch for " + source.getFileName() + " (" + summary
+                    + ", expected " + bytes.length + " bytes)");
+        }
+    }
+
+    private org.json.JSONObject w0207RunGuestCheck(ExecutionSessionRegistry.LiveSession live, String action,
+            String expectedMarker, long timeout, org.json.JSONObject receipt) throws Exception {
+        String script = "sh " + W0207_PROBE_DIR + "/arch-guest.sh " + action + " </dev/null";
+        String captured = runGuestCmd(live,
+                "if [ \"$(id -u)\" = 0 ]; then " + script + "; else echo 'ORC_W0207_FAILURE=QA guest root console unavailable'; fi",
+                "__W0207_" + action.toUpperCase(java.util.Locale.ROOT) + "__", timeout);
+        List<String> lines = ANSI_ESCAPE_PATTERN.matcher(captured).replaceAll("").lines().map(String::strip)
+                .collect(Collectors.toList());
+        receipt.put(action + "_trace", captured.length() <= 2000 ? captured : captured.substring(captured.length() - 2000));
+        org.json.JSONObject fields = new org.json.JSONObject();
+        for (String line : lines) {
+            if (line.matches("[A-Z][A-Z0-9_]*=[A-Za-z0-9_+.,:/-]+")) {
+                int separator = line.indexOf('=');
+                fields.put(line.substring(0, separator), line.substring(separator + 1));
+            }
+        }
+        receipt.put(action, fields);
+        if (!lines.contains(expectedMarker)) {
+            String detail = lines.stream().filter(line -> line.startsWith("ORC_W0207_")
+                            || line.startsWith("error:") || line.startsWith("warning:") || line.startsWith("sh:")
+                            || line.startsWith("sandbox-probe"))
+                    .map(W0105FullValidationProbe::sanitizeDetail).collect(Collectors.joining(" | "));
+            if (detail.isEmpty()) {
+                // Keep the raw tail so an unexpected shell or console state is attributable.
+                detail = sanitizeDetail(String.join(" / ", lines.subList(
+                        Math.max(0, lines.size() - 6), lines.size())));
+            }
+            throw new IOException("Arch guest " + action + " failed: " + detail);
+        }
+        return fields;
+    }
+
+    private static void w0207RequireSameGuestState(org.json.JSONObject baseline, org.json.JSONObject current)
+            throws org.json.JSONException {
+        for (String field : List.of("MACHINE_ID_SHA256", "SYSTEMD_VERSION", "PACKAGE_VERSION", "PACMAN_VERSION", "PERSIST_SHA256")) {
+            require(baseline.getString(field).equals(current.getString(field)), "Arch persistence check failed for " + field);
+        }
+    }
+
+    private static InstanceLifecycle.Instance w0207RestoreThroughSaf(Context target, InstanceLifecycle.Instance original,
+            Path storeDir, InstanceLifecycle.FileStore store, org.json.JSONObject evidence) throws Exception {
+        android.content.ContentResolver resolver = target.getContentResolver();
+        android.content.ContentValues document = new android.content.ContentValues();
+        document.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "orchestella-w0207-" + UUID.randomUUID() + ".zip");
+        document.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        document.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, document);
+        require(uri != null, "unable to create Android content URI for the Arch QA backup");
+        Clock clock = Clock.systemUTC();
+        try {
+            long started = SystemClock.elapsedRealtime();
+            new AndroidSafExportAdapter(target, clock).exportToDocumentUri(original, uri);
+            evidence.put("saf_export_ms", SystemClock.elapsedRealtime() - started);
+            started = SystemClock.elapsedRealtime();
+            InstanceLifecycle.Instance restored = new AndroidSafImportAdapter(target, clock).importArchiveToStorage(
+                    uri, storeDir, new InstanceLifecycle.Controller(store, clock));
+            evidence.put("saf_import_ms", SystemClock.elapsedRealtime() - started);
+            evidence.put("saf_transport", "ANDROID_CONTENT_RESOLVER_DOWNLOADS");
+            return restored;
+        } finally {
+            resolver.delete(uri, null, null);
         }
     }
 

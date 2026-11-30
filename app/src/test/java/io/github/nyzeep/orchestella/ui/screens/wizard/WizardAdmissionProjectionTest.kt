@@ -347,4 +347,33 @@ class WizardAdmissionProjectionTest {
         assertEquals(umlMinimum, umlFullState.hardware.minimumBootRamMb)
         assertEquals(umlMinimum, umlFullState.hardware.ramMinMb)
     }
+
+    @Test
+    fun archCandidateIsAvailableOnlyForTheQualifiedQaRun() {
+        val model = InstanceCreationWizardModel("arch", "rolling", profile)
+        val regularQa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+        )
+        assertFalse(WizardUiState.of(model, regularQa).hardware.executionStrategy!!.umlSelectable)
+
+        val candidateQa = regularQa.copy(distroCandidateValidationEnabled = true)
+        val strategy = WizardUiState.of(model, candidateQa).hardware.executionStrategy!!
+        assertTrue(strategy.umlSelectable)
+        assertTrue(strategy.notice.contains("候选"))
+
+        model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val archUml = WizardUiState.of(model, candidateQa).startup
+        assertFalse(archUml.sudoSupported)
+        assertFalse(archUml.sudo)
+
+        val host16k = candidateQa.copy(umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            16384,
+            18L,
+            "ready",
+        ))
+        assertFalse(WizardUiState.of(model, host16k).hardware.executionStrategy!!.umlSelectable)
+    }
 }

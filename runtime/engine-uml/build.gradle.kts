@@ -4,6 +4,7 @@ plugins {
 
 dependencies {
     api(project(":runtime:contract"))
+    api(project(":runtime:distro"))
     testImplementation(libs.junit)
 }
 

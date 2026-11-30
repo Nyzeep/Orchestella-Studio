@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "distro_id": "arch",
+  "snapshot_id": "2026-10",
+  "architecture": "aarch64",
+  "first_verified_on": "2026-11-30",
+  "artifact": {
+    "file_name": "ArchLinuxARM-aarch64-latest.tar.gz",
+    "size_bytes": 829367415,
+    "sha256": "42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319",
+    "frozen_url": "https://github.com/Nyzeep/Orchestella-Studio/releases/download/distro-catalog-v1/ArchLinuxARM-aarch64-latest.tar.gz",
+    "upstream_discovery_url": "https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
+  },
+  "pgp_verification": {
+    "verified": true,
+    "verified_fingerprint": "68B3537F39A313B3E574D06777193F152BDBE6A6",
+    "signing_fingerprint": "68B3537F39A313B3E574D06777193F152BDBE6A6",
+    "signature_created_on": "2026-08-05",
+    "signature_sha256": "0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11",
+    "signature_expires_at_utc": null,
+    "signer_key_expires_at_utc": null,
+    "primary_key_expires_at_utc": null,
+    "keyring_sha256": "50a08f82ce3cd524a552da4bfa37f3e04b2c9da468e2fce5783474b58a34c518",
+    "signing_identity_source_url": "https://archlinuxarm.org/about/downloads",
+    "keyring_source_url": "https://raw.githubusercontent.com/archlinuxarm/archlinuxarm-keyring/91e6b11698f8df66042d56aaa56fbe9c9263847d/archlinuxarm.gpg",
+    "signature_discovery_url": "https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz.sig"
+  },
+  "rootfs_inspection": {
+    "entry_count": 49104,
+    "file_payload_bytes": 2112939831,
+    "file_payload_aligned_4k_bytes": 2193645568,
+    "hardlink_count": 1833,
+    "symlink_count": 10994,
+    "has_extended_attributes": true,
+    "has_acls": true,
+    "package_versions": {
+      "archlinuxarm-keyring": "20240419-2",
+      "pacman": "7.1.0.r9.g54d9411-2",
+      "systemd": "261.2-1"
+    },
+    "installed_package_count": 165,
+    "installed_package_manifest_sha256": "36c299c7040c54be4f002dfa3e88e6c82e60a8bf48968b80e94c0f80e5cf81dc",
+    "installed_package_validation_records": {
+      "sha256": 165
+    },
+    "download_user": "alpm",
+    "alpm_uid": 970,
+    "alpm_gid": 970,
+    "signature_policy": "Required DatabaseOptional",
+    "local_file_signature_policy": "Optional",
+    "enabled_repositories": [
+      "core",
+      "extra",
+      "alarm",
+      "aur"
+    ],
+    "archive_mirror_servers": [
+      "http://mirror.archlinuxarm.org/$arch/$repo"
+    ]
+  },
+  "repositories": {
+    "source": "https://ca.us.mirror.archlinuxarm.org/$arch/$repo",
+    "kind": "rolling",
+    "package_signing_policy_url": "https://archlinuxarm.org/about/package-signing",
+    "database_signatures_required": false
+  }
+}

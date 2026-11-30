@@ -177,7 +177,7 @@ public final class UmlDistroCapabilityCatalogTest {
     }
 
     @Test
-    public void fullSmpArm64SupportsAlpineAndDebianWhileRefusingArch()
+    public void fullSmpArm64SupportsAlpineAndDebianAndIdentifiesTheArchQaCandidate()
             throws Exception {
         UmlDistroCapabilityCatalog.DistroGateVerdict alpine =
                 UmlDistroCapabilityCatalog.requireCreatable(
@@ -200,7 +200,16 @@ public final class UmlDistroCapabilityCatalogTest {
         UmlDistroCapabilityCatalog.DistroGateVerdict arch =
                 UmlDistroCapabilityCatalog.evaluate(
                         "arch", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
-        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, arch.status());
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, arch.status());
+        assertEquals("2026-10", arch.signedSnapshot().id());
+        assertFalse(arch.canRunInQa(false));
+        assertTrue(arch.canRunInQa(true));
+        assertTrue(arch.allowsHostPageSize(4096));
+        assertFalse(arch.allowsHostPageSize(16384));
+        assertFalse(arch.isCreatable());
+        assertThrows(
+                UmlDistroCapabilityCatalog.DistroNotCreatableException.class,
+                () -> UmlDistroCapabilityCatalog.requireCreatable("arch", arch.profile()));
         assertEquals(
                 List.of(UmlDistroCapabilityCatalog.KernelRequirementGap.UNVERIFIED_ON_PROFILE),
                 arch.missingRequirements());

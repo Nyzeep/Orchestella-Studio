@@ -50,6 +50,7 @@ import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
@@ -216,6 +217,7 @@ class WizardController(
         umlPreflight = umlPreflightFacts,
         promotionEvidence = UmlReleaseEvidenceCatalog.current(),
         isolatedQaFullProfileEnabled = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
+        distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(),
     )
 
     // ------------------------------------------------------------------
@@ -414,7 +416,7 @@ class WizardController(
     }
 
     override fun onSudoChange(enabled: Boolean) {
-        if (model.isCreating) return
+        if (model.isCreating || !state.value.startup.sudoSupported) return
         model.updateGuestIdentityDraft(model.guestUsernameDraft, model.guestHostnameDraft, enabled)
         render()
     }
@@ -510,7 +512,7 @@ class WizardController(
             return
         }
         val userConfig = try {
-            InstanceUserConfig(username, model.userConfig.password(), model.guestSudoDraft, hostname)
+            InstanceUserConfig(username, model.userConfig.password(), state.value.startup.sudo, hostname)
         } catch (invalid: IllegalArgumentException) {
             _identityError.value = IdentityError.HostnameInvalid
             render()
@@ -535,6 +537,15 @@ class WizardController(
         val manifest = manifest()
         if (manifest == null) {
             toast(WizardCopy.MANIFEST_MISSING)
+            return
+        }
+        val strategyUi = state.value.hardware.executionStrategy
+        val archUml = manifest.id() == "arch" &&
+            strategyUi?.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        if (archUml && model.requestedDiskBytes < UmlInstanceRootfsProvisioner.ARCH_MIN_ROOT_VOLUME_BYTES) {
+            model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_STORAGE)
+            render()
+            toast("Arch Linux ARM 的 UML 根盘至少需要 8 GiB，以预留滚动升级空间。")
             return
         }
         val availableBytes = StatFs(context.filesDir.path).availableBytes
@@ -567,10 +578,14 @@ class WizardController(
             mirrorLine = context.getString(R.string.wizard_download_mirror_pending),
         )
         render()
-        launchCreationPipeline(manifest)
+        launchCreationPipeline(manifest, strategyUi, archUml)
     }
 
-    private fun launchCreationPipeline(manifest: DistroManifest) {
+    private fun launchCreationPipeline(
+        manifest: DistroManifest,
+        strategyUi: ExecutionStrategyUi?,
+        archUml: Boolean,
+    ) {
         val selectedProfiles = buildSet {
             if (model.desktopSelected) add("desktop-labwc")
             if (model.podmanSelected) add("podman")
@@ -612,7 +627,9 @@ class WizardController(
                     progressPercent = null,
                 )
                 render()
-                provisionInstance(manifest, targetPath, selectedProfiles)
+                withContext(Dispatchers.IO) {
+                    provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, archUml)
+                }
                 if (!settingsManager.isOnboardingCompleted()) {
                     settingsManager.setOnboardingCompleted(true)
                 }
@@ -693,6 +710,8 @@ class WizardController(
         manifest: DistroManifest,
         targetPath: java.nio.file.Path,
         selectedProfiles: Set<String>,
+        strategyUi: ExecutionStrategyUi?,
+        archUml: Boolean,
     ): InstanceLifecycle.Instance {
         val instancesDir = context.filesDir.toPath().resolve("instances")
         val instanceStore = InstanceLifecycle.FileStore(instancesDir)
@@ -703,7 +722,6 @@ class WizardController(
             context.filesDir.toPath(),
             model.requestedDiskBytes,
         )
-        val strategyUi = state.value.hardware.executionStrategy
         val executionIdentity = if (
             strategyUi != null &&
             strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
@@ -737,18 +755,29 @@ class WizardController(
         } else {
             null
         }
-        val createdInstance = Files.newInputStream(targetPath).use { input ->
-            creator.create(
-                input,
-                manifest.sizeBytes(),
+        val createdInstance = if (archUml) {
+            creator.createFromStagedArchive(
                 effectiveHardware,
                 model.userConfig,
                 deviceFloorAssessment,
                 executionIdentity,
                 kernelProfileId,
             )
+        } else {
+            Files.newInputStream(targetPath).use { input ->
+                creator.create(
+                    input,
+                    manifest.sizeBytes(),
+                    effectiveHardware,
+                    model.userConfig,
+                    deviceFloorAssessment,
+                    executionIdentity,
+                    kernelProfileId,
+                )
+            }
         }
         GuestFeatureSelections.save(context, createdInstance.id(), selectedProfiles)
+        if (archUml) return createdInstance
         val payload = FirstBootProvisionPipeline.create(
             model.distroId,
             manifest.version(),
@@ -895,7 +924,7 @@ class WizardController(
             UmlDistroCapabilityCatalog.evaluate(
                 targetDistro,
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-            ).isCreatable() &&
+            ).canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild()) &&
             !UmlDistroCapabilityCatalog.evaluate(
                 targetDistro,
                 UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
@@ -1158,7 +1187,13 @@ class WizardController(
             distroId = targetManifest?.id() ?: "ubuntu",
             distroVersion = targetManifest?.version() ?: "24.04",
             hardwareProfile = hostProfile,
-        )
+        ).apply {
+            if (distroId.equals("arch", ignoreCase = true) &&
+                StandaloneUmlPreflightProbe.isDistroValidationBuild()
+            ) {
+                setCustomDiskSizeGb((UmlInstanceRootfsProvisioner.ARCH_DEFAULT_ROOT_VOLUME_BYTES ushr 30).toInt())
+            }
+        }
     }
 
     private fun toast(resId: Int) = toast(context.getString(resId))

@@ -48,6 +48,15 @@ public final class UmlBootPlanResolver {
             PersistedMetadata persisted,
             UmlVolumeInspector.VolumeInspection volumeInspection,
             boolean isolatedQaChannelAllowed) {
+        return resolve(request, persisted, volumeInspection, isolatedQaChannelAllowed, false);
+    }
+
+    public static UmlBootPlan resolve(
+            RequestInputs request,
+            PersistedMetadata persisted,
+            UmlVolumeInspector.VolumeInspection volumeInspection,
+            boolean isolatedQaChannelAllowed,
+            boolean candidateValidationAllowed) {
         Objects.requireNonNull(request, "request");
         PersistedMetadata meta = persisted != null ? persisted : PersistedMetadata.absent();
         Objects.requireNonNull(volumeInspection, "volumeInspection");
@@ -83,7 +92,7 @@ public final class UmlBootPlanResolver {
                     "完整档内核仅允许在隔离 QA 通道运行，已保留实例元数据与原盘。");
         }
 
-        if (!runtimeProfile.verdict().isCreatable()) {
+        if (!runtimeProfile.verdict().canRunInQa(isolatedQaChannelAllowed && candidateValidationAllowed)) {
             return refused(
                     UmlBootPlan.ResolutionKind.REFUSED_DETERMINISTIC,
                     UmlBootPlan.RefusalCode.DISTRO_UNSUPPORTED_ON_PROFILE,
