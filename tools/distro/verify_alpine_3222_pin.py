@@ -107,6 +107,7 @@ def inspect_alpine_tarball(tar_path: Path) -> dict[str, Any]:
     release_text = ""
     repos: list[str] = []
     apk_keys: list[str] = []
+    apk_key_ids: list[str] = []
     installed_pkgs: dict[str, str] = {}
     has_busybox = False
     has_apk_bin = False
@@ -128,7 +129,11 @@ def inspect_alpine_tarball(tar_path: Path) -> dict[str, Any]:
                         if line.strip() and not line.strip().startswith("#")
                     ]
             elif norm.startswith("etc/apk/keys/") and norm.endswith(".rsa.pub") and member.isfile():
-                apk_keys.append(Path(norm).name)
+                fname = Path(norm).name
+                apk_keys.append(fname)
+                stem = fname[: -len(".rsa.pub")]
+                key_id = stem.rsplit("-", 1)[-1] if "-" in stem else stem
+                apk_key_ids.append(key_id)
             elif norm == "lib/apk/db/installed" and member.isfile():
                 f = tf.extractfile(member)
                 if f is not None:
@@ -159,7 +164,8 @@ def inspect_alpine_tarball(tar_path: Path) -> dict[str, Any]:
         "has_expected_v322_main_repo": any(
             r.rstrip("/") == ALPINE_EXPECTED_MAIN_REPO for r in repos
         ),
-        "apk_keys": sorted(apk_keys),
+        "apk_key_count": len(apk_keys),
+        "apk_key_ids": sorted(apk_key_ids),
         "installed_package_count": len(installed_pkgs),
         "apk_tools_version": installed_pkgs.get("apk-tools"),
         "busybox_version": installed_pkgs.get("busybox"),
@@ -223,7 +229,7 @@ def verify_gpg_signature(
             "verified": True,
             "expected_fingerprint": norm_expected,
             "verified_fingerprint": primary_fpr,
-            "goodsig_line": goodsig,
+            "goodsig_verified": True,
         }
 
 
@@ -318,7 +324,7 @@ def verify_pin(
         )
     if not inspection["has_busybox"] or not inspection["has_apk_bin"]:
         raise ValueError("Missing /bin/busybox or /sbin/apk inside Alpine minirootfs")
-    if not inspection["apk_keys"]:
+    if inspection["apk_key_count"] < 1:
         raise ValueError("No official /etc/apk/keys/*.rsa.pub keys found in Alpine minirootfs")
 
     return {

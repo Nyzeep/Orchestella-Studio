@@ -30,7 +30,7 @@
     "verified": true,
     "expected_fingerprint": "0482D84022F52DF1C4E7CD43293ACD0907D9495A",
     "verified_fingerprint": "0482D84022F52DF1C4E7CD43293ACD0907D9495A",
-    "goodsig_line": "[GNUPG:] GOODSIG 293ACD0907D9495A Natanael Copa <ncopa@alpinelinux.org>"
+    "goodsig_verified": true
   },
   "rootfs_inspection": {
     "alpine_release": "3.22.2",
@@ -39,12 +39,13 @@
       "https://dl-cdn.alpinelinux.org/alpine/v3.22/community"
     ],
     "has_expected_v322_main_repo": true,
-    "apk_keys": [
-      "alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub",
-      "alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub",
-      "alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub",
-      "alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub",
-      "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub"
+    "apk_key_count": 5,
+    "apk_key_ids": [
+      "524d27bb",
+      "58199dcc",
+      "616a9724",
+      "616adfeb",
+      "616ae350"
     ],
     "installed_package_count": 16,
     "apk_tools_version": "2.14.9-r3",
