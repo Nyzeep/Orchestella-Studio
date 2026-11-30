@@ -122,6 +122,8 @@ def build_inputs_provenance(
     fixtures_lock: dict[str, Any],
     *,
     ubuntu_tar: Path | None = None,
+    alpine_apk_fixtures_dir: Path | None = None,
+    alpine_apk_fixtures_lock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute actual-byte digests for rootfs seed and W01.04 offline fixtures."""
     lock_path = fixtures_dir / "w0104-lock.json"
@@ -175,6 +177,22 @@ def build_inputs_provenance(
             "size_bytes": ubuntu_tar.stat().st_size,
             "sha256": ubuntu_sha,
         }
+    if alpine_apk_fixtures_dir is not None and alpine_apk_fixtures_lock is not None:
+        apk_lock_path = alpine_apk_fixtures_dir / "fixture-lock.json"
+        apk_lock_sha = sha256_file(apk_lock_path)
+        expected_staged["files/w0206-apk-fixtures/fixture-lock.json"] = apk_lock_sha
+        apk_file_digests: list[dict[str, str]] = []
+        for rel in sorted((alpine_apk_fixtures_lock.get("files") or {}).keys()):
+            fp = alpine_apk_fixtures_dir / rel
+            fsha = sha256_file(fp)
+            apk_file_digests.append({"rel": rel, "sha256": fsha})
+            expected_staged[f"files/w0206-apk-fixtures/{rel}"] = fsha
+        result["w0206_alpine_apk_fixtures"] = {
+            "fixture_id": alpine_apk_fixtures_lock.get("fixture_id"),
+            "lock_sha256": apk_lock_sha,
+            "files_manifest_sha256": compute_digest(apk_file_digests),
+            "file_count": len(apk_file_digests),
+        }
     return result
 
 
@@ -201,10 +219,14 @@ def build_provenance(
     }
     runner_sha = sha256_file(runner_path) if runner_path.is_file() else ""
 
-    inputs_clean = {
+    inputs_clean: dict[str, Any] = {
         "debian_rootfs": inputs_provenance["debian_rootfs"],
         "w0104_fixtures": inputs_provenance["w0104_fixtures"],
     }
+    if "ubuntu_rootfs" in inputs_provenance:
+        inputs_clean["ubuntu_rootfs"] = inputs_provenance["ubuntu_rootfs"]
+    if "w0206_alpine_apk_fixtures" in inputs_provenance:
+        inputs_clean["w0206_alpine_apk_fixtures"] = inputs_provenance["w0206_alpine_apk_fixtures"]
     inputs_digest = compute_digest(inputs_clean)
     builtin_payloads_digest = compute_digest(builtin_payloads)
 

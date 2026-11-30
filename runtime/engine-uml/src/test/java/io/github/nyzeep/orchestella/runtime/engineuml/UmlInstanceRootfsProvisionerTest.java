@@ -1112,6 +1112,118 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertFalse(netScript.contains("[ ! -s /etc/resolv.conf ]"));
     }
 
+    @Test
+    public void alpineGuestProvisionSpecRejectsAllowUntrustedAndStagesSignedRepositoriesOnBothProfiles()
+            throws Exception {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null,
+                        null,
+                        null,
+                        false,
+                        "repositories",
+                        "https://dl-cdn.alpinelinux.org/alpine/v3.22/main --allow-untrusted\n"
+                                .getBytes(StandardCharsets.UTF_8)));
+
+        byte[] officialRepoBytes =
+                ("https://dl-cdn.alpinelinux.org/alpine/v3.22/main\n"
+                                + "https://dl-cdn.alpinelinux.org/alpine/v3.22/community\n")
+                        .getBytes(StandardCharsets.UTF_8);
+        UmlInstanceRootfsProvisioner.GuestProvisionSpec alpineSpec =
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, null, null, false, "repositories", officialRepoBytes);
+
+        for (UmlDistroCapabilityCatalog.KernelProfile profile :
+                new UmlDistroCapabilityCatalog.KernelProfile[] {
+                    UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+                    UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+                }) {
+            Path work = tempFolder.newFolder("alpine-mirror-" + profile.name()).toPath();
+            Path volume = work.resolve("alpine.raw");
+            Path runtimeDir = Files.createDirectories(work.resolve("rt"));
+            Path seed = work.resolve("alpine-minirootfs-3.22.2-aarch64.tar.gz");
+            byte[] seedBytes = ("alpine-seed-" + profile.name()).getBytes(StandardCharsets.UTF_8);
+            Files.write(seed, seedBytes);
+
+            String[] capturedScript = new String[1];
+            byte[][] capturedStagedRepo = new byte[1][];
+            UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                    (spec, cols, rows) -> {
+                        Path stageDir = spec.ephemeralRootDir();
+                        capturedScript[0] = Files.readString(
+                                stageDir.resolve("um-command.sh"), StandardCharsets.UTF_8);
+                        capturedStagedRepo[0] = Files.readAllBytes(
+                                stageDir.resolve("guest-assets/etc/apk/repositories"));
+                        writeValidExt4Magic(spec.ubd0Path(), StorageContract.MIN_ROOT_VOLUME_BYTES);
+                        String okLine = extractSuccessTokenFromScript(capturedScript[0]);
+                        return new FakeProvisionProcess(0, okLine + "\n", false, true);
+                    },
+                    new UmlRootReservationRegistry(),
+                    noopToolchainStager(),
+                    path -> 4L * 1024L * 1024L * 1024L,
+                    FIXED_CLOCK);
+
+            UmlInstanceRootfsProvisioner.ProvisionReceipt receipt = provisioner.provision(
+                    new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                            "inst-alp-" + profile.name(),
+                            "gen-1",
+                            volume,
+                            StorageContract.MIN_ROOT_VOLUME_BYTES,
+                            "qa-uml-alpine",
+                            new UmlInstanceRootfsProvisioner.SeedInput(
+                                    "alpine", "3.22.2", seed, null, null, sha256(seedBytes), seedBytes.length),
+                            UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                            null,
+                            "/tmp/kernel",
+                            "/tmp/stub",
+                            runtimeDir,
+                            new Object(),
+                            (i, g) -> true,
+                            null,
+                            5_000L,
+                            500L,
+                            500L,
+                            500L,
+                            profile,
+                            alpineSpec));
+
+            assertEquals("alpine", receipt.distroId());
+            assertEquals("3.22.2", receipt.distroVersion());
+            assertEquals(
+                    new String(officialRepoBytes, StandardCharsets.UTF_8),
+                    new String(capturedStagedRepo[0], StandardCharsets.UTF_8));
+            assertTrue(capturedScript[0].contains("/guest-assets/etc/apk/'repositories'"));
+            assertTrue(capturedScript[0].contains("/mnt/target/etc/apk/'repositories'"));
+
+            // Existing assembled volume must be rejected under CREATE_NEW
+            assertReason(
+                    UmlInstanceRootfsProvisioner.REASON_EXISTING_VOLUME_REQUIRES_EXPLICIT_MIGRATION,
+                    () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                            "inst-alp-" + profile.name(),
+                            "gen-2",
+                            volume,
+                            StorageContract.MIN_ROOT_VOLUME_BYTES,
+                            "qa-uml-alpine",
+                            new UmlInstanceRootfsProvisioner.SeedInput(
+                                    "alpine", "3.22.2", seed, null, null, sha256(seedBytes), seedBytes.length),
+                            UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                            null,
+                            "/tmp/kernel",
+                            "/tmp/stub",
+                            runtimeDir,
+                            new Object(),
+                            (i, g) -> true,
+                            null,
+                            5_000L,
+                            500L,
+                            500L,
+                            500L,
+                            profile,
+                            alpineSpec)));
+        }
+    }
+
     private static String sha256(byte[] bytes) throws Exception {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
         StringBuilder sb = new StringBuilder(digest.length * 2);

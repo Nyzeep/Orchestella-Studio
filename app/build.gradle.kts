@@ -344,7 +344,7 @@ android {
         "w305" -> "w305Qa"
         "w0103" -> "w0103Qa"
         "w0104" -> "w0104Qa"
-        "w0105", "w0203", "w0204", "w0205" -> "w0105Qa"
+        "w0105", "w0203", "w0204", "w0205", "w0206" -> "w0105Qa"
         else -> null
     }
     if (buildChannel == "qa" && qaPurposeAndroidTestDir != null) {

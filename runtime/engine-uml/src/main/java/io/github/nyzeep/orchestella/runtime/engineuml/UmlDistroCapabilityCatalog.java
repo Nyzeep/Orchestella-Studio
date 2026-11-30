@@ -76,6 +76,53 @@ public final class UmlDistroCapabilityCatalog {
         }
     }
 
+    public record PackageManagerSpec(
+            String id,
+            String commandName,
+            String displayLabel,
+            String configPath,
+            String expectedPrimaryRepository,
+            boolean defaultSignatureVerificationRequired) {
+        public PackageManagerSpec {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(commandName, "commandName");
+            Objects.requireNonNull(displayLabel, "displayLabel");
+            Objects.requireNonNull(configPath, "configPath");
+            Objects.requireNonNull(expectedPrimaryRepository, "expectedPrimaryRepository");
+        }
+    }
+
+    private static final Map<String, PackageManagerSpec> PACKAGE_MANAGER_SPECS = Map.of(
+            "alpine",
+            new PackageManagerSpec(
+                    "alpine-apk",
+                    "apk",
+                    "Alpine apk (apk-tools)",
+                    "/etc/apk/repositories",
+                    "https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
+                    true),
+            "debian",
+            new PackageManagerSpec(
+                    "debian-apt",
+                    "apt-get",
+                    "Debian APT",
+                    "/etc/apt/sources.list",
+                    "http://deb.debian.org/debian/",
+                    true),
+            "ubuntu",
+            new PackageManagerSpec(
+                    "ubuntu-apt",
+                    "apt-get",
+                    "Ubuntu APT",
+                    "/etc/apt/sources.list",
+                    "http://ports.ubuntu.com/ubuntu-ports/",
+                    true));
+
+    public static PackageManagerSpec packageManagerSpecFor(String distroId) {
+        String normalized = distroId == null ? "" : distroId.trim().toLowerCase(Locale.ROOT);
+        return PACKAGE_MANAGER_SPECS.get(normalized);
+    }
+
     private static final Map<String, DistroGateVerdict> FAST_UP_VERDICTS = Map.of(
             "alpine",
             new DistroGateVerdict(
@@ -87,7 +134,7 @@ public final class UmlDistroCapabilityCatalog {
                     "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489",
                     3_981_043L,
                     List.of(),
-                    "Alpine 3.22.2 minirootfs passes BusyBox init + ext4 ubd0 + apk offline verification on fast-profile."),
+                    "Alpine 3.22.2 minirootfs uses BusyBox /um-command.sh init (non-OpenRC) + ext4 ubd0 + signed Alpine apk (apk-tools, v3.22/main) on fast-up-arm64."),
             "debian",
             new DistroGateVerdict(
                     "debian",
@@ -155,7 +202,7 @@ public final class UmlDistroCapabilityCatalog {
                     "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489",
                     3_981_043L,
                     List.of(),
-                    "Alpine 3.22.2 minirootfs passes BusyBox init + ext4 ubd0 verification on full-profile."),
+                    "Alpine 3.22.2 minirootfs uses BusyBox /um-command.sh init (non-OpenRC) + ext4 ubd0 + signed Alpine apk (apk-tools, v3.22/main) on full-smp-arm64."),
             "debian",
             new DistroGateVerdict(
                     "debian",

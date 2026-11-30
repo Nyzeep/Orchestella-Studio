@@ -233,6 +233,97 @@ public final class UmlBootPlanResolverTest {
         assertEquals("fast-up-arm64", legacyFast.runtimeProfile().profileDescriptor().profileId());
     }
 
+    @Test
+    public void alpineRefusesCrossProfileSwitchInBothDirectionsAndRebootsExistingVolumeWithoutSeed() {
+        UmlBootPlanResolver.PersistedMetadata persistedAlpineFast =
+                new UmlBootPlanResolver.PersistedMetadata(
+                        true,
+                        "alpine",
+                        "fast-up-arm64",
+                        VOL_A,
+                        ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                                StorageContract.RootVolumeFormat.RAW_SPARSE),
+                        true);
+        UmlBootPlanResolver.PersistedMetadata persistedAlpineFull =
+                new UmlBootPlanResolver.PersistedMetadata(
+                        true,
+                        "alpine",
+                        "full-smp-arm64",
+                        VOL_A,
+                        ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                                StorageContract.RootVolumeFormat.RAW_SPARSE),
+                        true);
+        UmlVolumeInspector.VolumeInspection ext4Ready =
+                new UmlVolumeInspector.VolumeInspection(
+                        UmlVolumeInspector.VolumeState.EXT4_READY, 4096L, "ext4");
+
+        // fast-up-arm64 persisted volume must refuse explicit full-smp-arm64 override
+        UmlBootPlan fastToFull = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("alpine", "full-smp-arm64", VOL_A),
+                persistedAlpineFast,
+                ext4Ready,
+                true);
+        assertEquals(UmlBootPlan.Status.REFUSED, fastToFull.status());
+        assertEquals(UmlBootPlan.RefusalCode.CONFIG_MISMATCH, fastToFull.refusalCode());
+
+        // full-smp-arm64 persisted volume must refuse explicit fast-up-arm64 override
+        UmlBootPlan fullToFast = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("alpine", "fast-up-arm64", VOL_A),
+                persistedAlpineFull,
+                ext4Ready,
+                true);
+        assertEquals(UmlBootPlan.Status.REFUSED, fullToFast.status());
+        assertEquals(UmlBootPlan.RefusalCode.CONFIG_MISMATCH, fullToFast.refusalCode());
+
+        // Same-profile reboot works without seed on both profiles
+        UmlBootPlan fastReboot = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("alpine", null, VOL_A),
+                persistedAlpineFast,
+                ext4Ready,
+                false);
+        assertTrue(fastReboot.isAllowed());
+        assertEquals(UmlBootPlan.BootMode.ASSEMBLED_REBOOT, fastReboot.bootMode());
+        assertFalse(fastReboot.requireRootfsSeed());
+        assertEquals("fast-up-arm64", fastReboot.runtimeProfile().profileDescriptor().profileId());
+
+        UmlBootPlan fullReboot = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("alpine", null, VOL_A),
+                persistedAlpineFull,
+                ext4Ready,
+                true);
+        assertTrue(fullReboot.isAllowed());
+        assertEquals(UmlBootPlan.BootMode.ASSEMBLED_REBOOT, fullReboot.bootMode());
+        assertFalse(fullReboot.requireRootfsSeed());
+        assertEquals("full-smp-arm64", fullReboot.runtimeProfile().profileDescriptor().profileId());
+
+        // full-smp-arm64 Alpine is refused outside isolated QA channel
+        UmlBootPlan fullOutsideQa = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("alpine", "full-smp-arm64", VOL_A),
+                persistedAlpineFull,
+                ext4Ready,
+                false);
+        assertEquals(UmlBootPlan.Status.REFUSED, fullOutsideQa.status());
+        assertEquals(UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, fullOutsideQa.refusalCode());
+
+        // Legacy Schema 0 Alpine (persistedProfile == null) is bound to fast-up-arm64 and
+        // must refuse explicit full-smp-arm64 override with CONFIG_MISMATCH.
+        UmlBootPlan legacyToFull = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("alpine", "full-smp-arm64", VOL_A),
+                new UmlBootPlanResolver.PersistedMetadata(
+                        true,
+                        "alpine",
+                        null,
+                        VOL_A,
+                        ExecutionPolicyContract.InstanceExecutionIdentity.legacyAbsent(),
+                        false),
+                ext4Ready,
+                true);
+        assertEquals(UmlBootPlan.Status.REFUSED, legacyToFull.status());
+        assertEquals(UmlBootPlan.RefusalCode.CONFIG_MISMATCH, legacyToFull.refusalCode());
+    }
+
     private static UmlBootPlanResolver.PersistedMetadata persistedDebianFull(
             Path rootVolume, boolean hasProvisioningEvidence) {
         return new UmlBootPlanResolver.PersistedMetadata(

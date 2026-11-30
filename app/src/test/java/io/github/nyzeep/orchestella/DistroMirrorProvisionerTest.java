@@ -158,6 +158,24 @@ public class DistroMirrorProvisionerTest {
         assertTrue(alpine.contains("/v3.23/main"));
         assertTrue(alpine.contains("/v3.23/community"));
         assertFalse(alpine.contains("/edge/"));
+
+        assertEquals(
+                "https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
+                DistroMirrorProvisioner.resolveAlpineOfficialMainUrl("3.22.2"));
+        assertEquals(
+                "https://dl-cdn.alpinelinux.org/alpine/v3.22/main",
+                DistroMirrorProvisioner.resolveAlpineOfficialMainUrl("latest"));
+        String alpine322Official = DistroMirrorProvisioner.generateMirrorConfig(
+                "alpine", "3.22.2", DistroMirrorProvisioner.MirrorSource.OFFICIAL);
+        assertTrue(alpine322Official.contains("https://dl-cdn.alpinelinux.org/alpine/v3.22/main"));
+        assertFalse(alpine322Official.contains("--allow-untrusted"));
+        String alpine322Multi = DistroMirrorProvisioner.generateMirrorConfig(
+                "alpine", "3.22.2", DistroMirrorProvisioner.MirrorSource.MULTI_TIER);
+        assertEquals(
+                "https://dl-cdn.alpinelinux.org/alpine/v3.22/main\n"
+                        + "https://dl-cdn.alpinelinux.org/alpine/v3.22/community\n",
+                alpine322Multi);
+        assertFalse(alpine322Multi.contains("--allow-untrusted"));
     }
 
     @Test

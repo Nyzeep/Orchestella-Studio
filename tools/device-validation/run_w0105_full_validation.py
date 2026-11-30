@@ -73,6 +73,18 @@ W0205_REQUIRED_FUNCTIONAL_CHECKS: tuple[str, ...] = (
     "w0205_ubuntu_fault_states",
 )
 
+W0206_ALPINE_MODE = "w0206_alpine"
+W0206_REQUIRED_FUNCTIONAL_CHECKS: tuple[str, ...] = (
+    "preflight",
+    "w0206_alpine_fast_e2e",
+    "w0206_alpine_full_e2e",
+    "w0206_alpine_fault_and_compat",
+)
+ALPINE_FAST_TARGET_COLD_MS = 10_000
+ALPINE_FAST_TARGET_WARM_MS = 3_000
+ALPINE_ROOTFS_TAR = "alpine-minirootfs-3.22.2-aarch64.tar.gz"
+ALPINE_ROOTFS_SHA256 = "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489"
+
 DEBIAN_CLOCK_WINDOWS: tuple[tuple[str, str], ...] = (
     ("bridge_ready", "t0_to_bridge_ready_ms"),
     ("systemd_ready", "t0_to_systemd_ready_ms"),
@@ -863,17 +875,87 @@ def compute_paired_variant_stats(
     )
     fast_rows = [by_variant_pair["fast"][p] for p in common_pairs]
     full_rows = [by_variant_pair["full"][p] for p in common_pairs]
-    comparison = (
-        compute_equivalent_comparison(
-            baseline_rows=fast_rows,
-            candidate_rows=full_rows,
-            metric_key="t0_to_shell_ready_ms",
-            suite="alpine_paired_fast_vs_full",
-            bucket=bucket,
-        )
-        if common_pairs
-        else {"equivalent_workload": True, "p95_speedup_ratio": None}
-    )
+    comparison: dict[str, Any]
+    if common_pairs:
+        try:
+            comparison = compute_equivalent_comparison(
+                baseline_rows=fast_rows,
+                candidate_rows=full_rows,
+                metric_key="t0_to_shell_ready_ms",
+                suite="alpine_paired_fast_vs_full",
+                bucket=bucket,
+            )
+            comparison["comparison_kind"] = "equivalent_workload"
+            comparison["non_equivalence_reason"] = None
+            comparison["observed_p95_ratio_full_vs_fast"] = comparison.get("p95_speedup_ratio")
+        except WorkloadMismatchError:
+            # W02.06: fast-up-arm64 is UP-locked to 1 vCPU whereas full-smp-arm64
+            # enforces MIN_SMP_VCPUS=2 (W02.03 um-arm64-v0.3.0 SMP ncpus=1 hang).
+            # Allow profile-bound vCPU pairing ONLY when every non-vCPU workload
+            # dimension (distro, distro_version, network_mode, ram_mb) is strictly
+            # identical and each side is internally consistent + measured-CPU valid.
+            base_sig = _extract_workload_signature(fast_rows)
+            cand_sig = _extract_workload_signature(full_rows)
+            if base_sig is None or cand_sig is None:
+                raise
+            non_vcpu_idx = [i for i, f in enumerate(WORKLOAD_SIGNATURE_FIELDS) if f != "vcpu"]
+            vcpu_idx = WORKLOAD_SIGNATURE_FIELDS.index("vcpu")
+            base_non_vcpu = tuple(base_sig["values"][i] for i in non_vcpu_idx)
+            cand_non_vcpu = tuple(cand_sig["values"][i] for i in non_vcpu_idx)
+            base_vcpu = base_sig["values"][vcpu_idx]
+            cand_vcpu = cand_sig["values"][vcpu_idx]
+            base_profiles = {r.get("profile") for r in fast_rows if r.get("status") == "PASS"}
+            cand_profiles = {r.get("profile") for r in full_rows if r.get("status") == "PASS"}
+            is_profile_bound_vcpu = (
+                base_non_vcpu == cand_non_vcpu
+                and base_profiles == {"fast-up-arm64"}
+                and cand_profiles == {"full-smp-arm64"}
+                and base_vcpu == 1
+                and isinstance(cand_vcpu, int)
+                and not isinstance(cand_vcpu, bool)
+                and cand_vcpu >= 2
+            )
+            if not is_profile_bound_vcpu:
+                raise
+            fast_metric_vals = [
+                r["t0_to_shell_ready_ms"]
+                for r in fast_rows
+                if _is_strict_number(r.get("t0_to_shell_ready_ms"))
+            ]
+            full_metric_vals = [
+                r["t0_to_shell_ready_ms"]
+                for r in full_rows
+                if _is_strict_number(r.get("t0_to_shell_ready_ms"))
+            ]
+            fast_p95 = nearest_rank_percentile(fast_metric_vals, 0.95) if fast_metric_vals else None
+            full_p95 = nearest_rank_percentile(full_metric_vals, 0.95) if full_metric_vals else None
+            obs_ratio = (
+                compute_p95_speedup_ratio(full_p95, fast_p95)
+                if fast_p95 is not None and full_p95 is not None and fast_p95 > 0
+                else None
+            )
+            comparison = {
+                "equivalent_workload": False,
+                "comparison_kind": "profile_bound_vcpu_paired",
+                "baseline_vcpu": base_vcpu,
+                "candidate_vcpu": cand_vcpu,
+                "non_equivalence_reason": (
+                    f"fast-up-arm64 is UP-locked to {base_vcpu} vCPU while full-smp-arm64 enforces "
+                    f"MIN_SMP_VCPUS=2 (measured {cand_vcpu} vCPU; W02.03 um-arm64-v0.3.0 SMP ncpus=1 "
+                    "userspace hang). Device, Android APK, Alpine 3.22.2 rootfs seed, RAM, network "
+                    "mode, and AB/BA thermal schedule are strictly matched."
+                ),
+                "p95_speedup_ratio": None,
+                "observed_p95_ratio_full_vs_fast": obs_ratio,
+            }
+    else:
+        comparison = {
+            "equivalent_workload": True,
+            "comparison_kind": "empty",
+            "non_equivalence_reason": None,
+            "p95_speedup_ratio": None,
+            "observed_p95_ratio_full_vs_fast": None,
+        }
 
     def _variant_payload(var: str, valid_rows: list[dict[str, Any]]) -> dict[str, Any]:
         att = attempts_by_variant[var]
@@ -894,16 +976,48 @@ def compute_paired_variant_stats(
             "windows": _collect_window_stats(valid_rows),
         }
 
+    fast_payload = _variant_payload("fast", fast_rows)
+    full_payload = _variant_payload("full", full_rows)
+    fast_shell_win = (fast_payload.get("windows") or {}).get("shell_ready") or {}
+    fast_target_ms = (
+        ALPINE_FAST_TARGET_COLD_MS
+        if bucket == "cold_provisioned"
+        else (ALPINE_FAST_TARGET_WARM_MS if bucket == "warm_restart" else None)
+    )
+    fast_budget = None
+    if fast_target_ms is not None:
+        p50_val = fast_shell_win.get("p50_ms")
+        p95_val = fast_shell_win.get("p95_ms")
+        fast_budget = {
+            "target_ms": fast_target_ms,
+            "metric": "t0_to_shell_ready_ms",
+            "fast_p50_ms": p50_val,
+            "fast_p95_ms": p95_val,
+            "p50_within_target": (p50_val is not None and p50_val <= fast_target_ms),
+            "p95_within_target": (p95_val is not None and p95_val <= fast_target_ms),
+        }
+
     return {
         "bucket": bucket,
         "host_page_size": host_page_size,
         "paired_valid_count": len(common_pairs),
         "equivalent_workload": comparison["equivalent_workload"],
+        "comparison_kind": comparison.get("comparison_kind"),
+        "non_equivalence_reason": comparison.get("non_equivalence_reason"),
+        "baseline_vcpu": comparison.get("baseline_vcpu"),
+        "candidate_vcpu": comparison.get("candidate_vcpu"),
+        "rootfs_seed_provenance": {
+            "file_name": ALPINE_ROOTFS_TAR,
+            "sha256": ALPINE_ROOTFS_SHA256,
+            "same_origin_for_both_profiles": True,
+        },
         "p95_speedup_ratio_full_vs_fast": comparison.get("p95_speedup_ratio"),
+        "observed_p95_ratio_full_vs_fast": comparison.get("observed_p95_ratio_full_vs_fast"),
+        "fast_budget_assessment": fast_budget,
         "unexplained_timeout_count": unexp_by_variant["fast"] + unexp_by_variant["full"],
         "variants": {
-            "fast": _variant_payload("fast", fast_rows),
-            "full": _variant_payload("full", full_rows),
+            "fast": fast_payload,
+            "full": full_payload,
         },
         "pair_gaps": pair_gaps,
         "duplicate_pair_keys": duplicate_pair_keys,
@@ -1360,6 +1474,23 @@ def _verify_ubuntu_tar(ubuntu_tar: Path) -> None:
         raise SystemExit("Ubuntu UML rootfs SHA-256 mismatch")
 
 
+def _verify_alpine_apk_fixtures(fixtures_dir: Path) -> dict[str, Any]:
+    lock_file = fixtures_dir / "fixture-lock.json"
+    if not lock_file.is_file():
+        raise SystemExit(f"Missing Alpine apk fixture lock: {lock_file}")
+    lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    files = lock.get("files")
+    if not isinstance(files, dict) or not files:
+        raise SystemExit(f"Invalid Alpine apk fixture lock: {lock_file}")
+    for rel, meta in files.items():
+        fp = fixtures_dir / rel
+        if not fp.is_file():
+            raise SystemExit(f"Missing Alpine apk fixture file: {rel}")
+        if fp.stat().st_size != meta.get("size_bytes") or sha256_file(fp) != meta.get("sha256"):
+            raise SystemExit(f"Corrupt Alpine apk fixture file: {rel}")
+    return lock
+
+
 def _stage_inputs_on_device(
     adb: _AdbClient,
     debian_tar: Path,
@@ -1367,6 +1498,7 @@ def _stage_inputs_on_device(
     *,
     qa_package: str = QA_PACKAGE,
     ubuntu_tar: Path | None = None,
+    alpine_apk_fixtures_dir: Path | None = None,
 ) -> None:
     remote_tmp = "/data/local/tmp/w0105-stage"
     adb.run("shell", f"rm -rf {remote_tmp} && mkdir -p {remote_tmp}", timeout=60)
@@ -1380,6 +1512,14 @@ def _stage_inputs_on_device(
                 f" && cp {remote_tmp}/{UBUNTU_UML_ROOTFS_TAR} files/distro-inputs/{UBUNTU_UML_ROOTFS_TAR}"
                 f" && chmod 0644 files/distro-inputs/{UBUNTU_UML_ROOTFS_TAR}"
             )
+        alpine_apk_copy_cmd = ""
+        if alpine_apk_fixtures_dir is not None:
+            adb.run("push", str(alpine_apk_fixtures_dir), f"{remote_tmp}/w0206-apk-fixtures", timeout=180)
+            alpine_apk_copy_cmd = (
+                f" && rm -rf files/w0206-apk-fixtures"
+                f" && cp -r {remote_tmp}/w0206-apk-fixtures files/w0206-apk-fixtures"
+                f" && chmod -R a+rX files/w0206-apk-fixtures"
+            )
         adb.run(
             "shell",
             f"run-as {qa_package} sh -c '"
@@ -1389,6 +1529,7 @@ def _stage_inputs_on_device(
             f"chmod -R a+rX files/w0104-fixtures && "
             f"chmod 0644 files/distro-inputs/{DEBIAN_ROOTFS_TAR}"
             f"{ubuntu_copy_cmd}"
+            f"{alpine_apk_copy_cmd}"
             f"'",
             timeout=180,
         )
@@ -1634,6 +1775,8 @@ def _verify_candidate_host_gates(
     payload_gate_runner: Any = None,
     apk_16kb_verifier: Any = None,
     ubuntu_tar: Path | None = None,
+    alpine_apk_fixtures_dir: Path | None = None,
+    alpine_apk_fixtures_lock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     app_info = apk_inspector(app_apk) if apk_inspector is not None else None
     test_info = apk_inspector(test_apk) if apk_inspector is not None else None
@@ -1669,6 +1812,8 @@ def _verify_candidate_host_gates(
         fixtures_dir,
         fixtures_lock,
         ubuntu_tar=ubuntu_tar,
+        alpine_apk_fixtures_dir=alpine_apk_fixtures_dir,
+        alpine_apk_fixtures_lock=alpine_apk_fixtures_lock,
     )
 
     git_sha = _run_cmd(["git", "-C", str(repo_root), "rev-parse", "HEAD"], check=False).stdout.strip() or "unknown"
@@ -1729,6 +1874,9 @@ def _write_gate_summary(
         required_checks = W0205_REQUIRED_FUNCTIONAL_CHECKS
         min_debian_cold_warm = 0
         min_alpine_pairs = 0
+    elif mode == W0206_ALPINE_MODE:
+        required_checks = W0206_REQUIRED_FUNCTIONAL_CHECKS
+        min_debian_cold_warm = 0
     summary = evaluate_w0105_gate(
         load_ledger(ledger_path),
         apk_verification=apk_verification,
@@ -1766,6 +1914,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--debian-tar", type=Path, default=None, help="Path to debian-13-rootfs.tar.xz")
     parser.add_argument("--ubuntu-tar", type=Path, default=None, help="Path to ubuntu-24.04.5-uml-arm64-rootfs.tar.gz")
     parser.add_argument("--fixtures-dir", type=Path, default=None, help="Path to w0104-fixtures directory")
+    parser.add_argument("--alpine-apk-fixtures-dir", type=Path, default=None, help="Path to w0206-apk-fixtures directory")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="External evidence directory")
     parser.add_argument(
         "--mode",
@@ -1779,6 +1928,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "qemu_ref",
             W0204_CONTROL_PLANE_MODE,
             W0205_UBUNTU_LTS_MODE,
+            W0206_ALPINE_MODE,
             "all",
         ),
     )
@@ -1866,6 +2016,13 @@ def run_cli(
         _verify_ubuntu_tar(args.ubuntu_tar)
     elif args.ubuntu_tar is not None:
         _verify_ubuntu_tar(args.ubuntu_tar)
+    alpine_apk_lock: dict[str, Any] | None = None
+    if args.mode == W0206_ALPINE_MODE:
+        if args.alpine_apk_fixtures_dir is None:
+            parser.error(f"--alpine-apk-fixtures-dir is required when --mode={W0206_ALPINE_MODE}")
+        alpine_apk_lock = _verify_alpine_apk_fixtures(args.alpine_apk_fixtures_dir)
+    elif args.alpine_apk_fixtures_dir is not None:
+        alpine_apk_lock = _verify_alpine_apk_fixtures(args.alpine_apk_fixtures_dir)
     repo_root = Path(__file__).resolve().parents[2]
 
     readelf_path = _find_tool(args.readelf, "READELF", ["llvm-readelf", "aarch64-linux-android-readelf", "readelf"])
@@ -1892,6 +2049,8 @@ def run_cli(
             payload_gate_runner=payload_gate_runner,
             apk_16kb_verifier=apk_16kb_verifier,
             ubuntu_tar=args.ubuntu_tar,
+            alpine_apk_fixtures_dir=args.alpine_apk_fixtures_dir,
+            alpine_apk_fixtures_lock=alpine_apk_lock,
         )
     except qa_guard.QaGuardError as exc:
         return _emit_error(exc.code, exc.detail)
@@ -2020,6 +2179,7 @@ def run_cli(
                     args.fixtures_dir,
                     qa_package=target.app_package,
                     ubuntu_tar=args.ubuntu_tar,
+                    alpine_apk_fixtures_dir=args.alpine_apk_fixtures_dir,
                 )
 
             pkg_dumpsys = adb.run("shell", "dumpsys", "package", target.app_package, timeout=30, check=False).stdout
@@ -2344,7 +2504,61 @@ def run_cli(
                             "shell", "settings", "put", "global", "stay_on_while_plugged_in", orig_stay_on,
                             check=False, timeout=15,
                         )
-            else:
+            elif args.mode == W0206_ALPINE_MODE:
+                orig_wifi_on = _read_global_setting("wifi_on")
+                orig_stay_on = _read_global_setting("stay_on_while_plugged_in")
+                try:
+                    adb.run(
+                        "shell", "settings", "put", "global", "stay_on_while_plugged_in", "3",
+                        check=False, timeout=15,
+                    )
+                    _wake_and_unlock()
+                    if orig_wifi_on == "0":
+                        _record_device_mutation("wifi_enable")
+                        adb.run("shell", "svc", "wifi", "enable", check=True, timeout=30)
+                        _wait_device_online(30.0)
+
+                    exec_functional(
+                        "preflight", "preflight", timeout=180,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    exec_functional(
+                        "w0206_alpine_fast_e2e", "w0206_alpine_fast_e2e", timeout=900,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    exec_functional(
+                        "w0206_alpine_full_e2e", "w0206_alpine_full_e2e", timeout=900,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                    exec_functional(
+                        "w0206_alpine_fault_and_compat", "w0206_alpine_fault_and_compat", timeout=600,
+                        residual_allowance=0, cleanup_residuals=True,
+                    )
+                finally:
+                    try:
+                        _pull_qa_evidence("w0206-evidence", "device-w0206-evidence")
+                    except Exception as pull_exc:
+                        print(
+                            f"WARN: failed to pull w0206-evidence: {pull_exc}",
+                            file=sys.stderr,
+                        )
+                    if orig_wifi_on == "0":
+                        _record_device_mutation("wifi_restore_disable")
+                        adb.run("shell", "svc", "wifi", "disable", check=False, timeout=30)
+                    else:
+                        _record_device_mutation("wifi_restore_enable")
+                        adb.run("shell", "svc", "wifi", "enable", check=False, timeout=30)
+                        _wait_device_online(20.0)
+                    if orig_stay_on.isdigit():
+                        adb.run(
+                            "shell", "settings", "put", "global", "stay_on_while_plugged_in", orig_stay_on,
+                            check=False, timeout=15,
+                        )
+            if args.mode not in (
+                "smoke",
+                W0204_CONTROL_PLANE_MODE,
+                W0205_UBUNTU_LTS_MODE,
+            ):
                 if args.mode in ("full_chain", "all"):
                     exec_functional("preflight", "preflight", timeout=180)
                     exec_functional("normal_entry_check", "normal_entry_check", timeout=180)
@@ -2544,7 +2758,9 @@ def run_cli(
                                 )
                         _record_rows(rows_to_add)
 
-                if args.mode in ("alpine_paired", "all"):
+                if args.mode in ("alpine_paired", "all") or (
+                    args.mode == W0206_ALPINE_MODE and args.alpine_pairs > 0
+                ):
                     def _run_alp_prep(_attempt: int) -> dict[str, Any]:
                         adb.run("shell", "am", "force-stop", target.app_package, check=False, timeout=20)
                         time.sleep(1.0)

@@ -599,6 +599,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                 parameters.hasSudo,
                                 parameters.mirrorConfigFileName,
                                 parameters.mirrorConfigFileContent);
+                    } else if (parameters.mirrorConfigFileName != null
+                            && parameters.mirrorConfigFileContent != null) {
+                        guestProvisionSpec = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null,
+                                null,
+                                null,
+                                false,
+                                parameters.mirrorConfigFileName,
+                                parameters.mirrorConfigFileContent);
                     }
                     UmlInstanceRootfsProvisioner.ProvisionRequest provRequest =
                             new UmlInstanceRootfsProvisioner.ProvisionRequest(
