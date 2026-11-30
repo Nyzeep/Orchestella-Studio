@@ -55,14 +55,28 @@ public final class UmlInstanceRootfsProvisioner {
     public static final String REASON_GUEST_TIMEOUT = "uml-provision-guest-timeout";
     public static final String REASON_GUEST_STOP_UNCONFIRMED =
             "uml-provision-guest-stop-unconfirmed";
+    public static final String REASON_CANCELLED = "uml-provision-cancelled";
     public static final String REASON_EXT4_VERIFICATION_FAILED =
             "uml-provision-ext4-verification-failed";
     public static final String REASON_UNSUPPORTED_ARCHIVE_FORMAT =
             "uml-provision-unsupported-archive-format";
+    public static final String REASON_ARCH_MIRROR_OVERRIDE = "uml-provision-arch-mirror-override";
+    public static final String REASON_ARCH_SUDO_UNAVAILABLE = "uml-provision-arch-sudo-unavailable";
 
     public static final long DEFAULT_PROVISION_TIMEOUT_MS = 120_000L;
     public static final long DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS = 600_000L;
+    /** Arch assembles a 49k-entry libarchive rootfs and then an upgrade-capable ext4 tree. */
+    public static final long DEFAULT_ARCH_PROVISION_TIMEOUT_MS = 1_500_000L;
     public static final long DEFAULT_STAGING_HEADROOM_BYTES = 16L * 1024L * 1024L;
+    public static final long ARCH_MIN_ROOT_VOLUME_BYTES = 8L * 1024L * 1024L * 1024L;
+    public static final long ARCH_DEFAULT_ROOT_VOLUME_BYTES = 12L * 1024L * 1024L * 1024L;
+    // 49,104 entries in the verified 2026-10 image, with regular payload rounded to 4 KiB.
+    private static final long ARCH_ARCHIVE_DATA_BLOCK_BYTES = 2_193_645_568L;
+    private static final long ARCH_MIN_EXT4_HEADROOM_BYTES = 512L * 1024L * 1024L;
+    private static final long ARCH_UPGRADE_HEADROOM_BYTES = 4L * 1024L * 1024L * 1024L;
+    private static final long CANCELLATION_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+    private static final String PROVISION_STEP_PREFIX = "ORCHESTELLA_PROVISION_STEP=";
+    private static final String PROVISION_FAILURE_PREFIX = "ORCHESTELLA_UML_PROVISION_FAIL ";
     private static final int PROVISION_MARKER_VERSION = 1;
     private static final int MAX_GUEST_OUTPUT_BYTES = 256 * 1024;
     private static final Pattern SAFE_HOST_SEGMENT = Pattern.compile("[A-Za-z0-9._-]{1,80}");
@@ -70,6 +84,16 @@ public final class UmlInstanceRootfsProvisioner {
     public enum ProvisionMode {
         CREATE_NEW,
         REPLACE_EXPLICIT
+    }
+
+    public enum ProvisionPhase {
+        VERIFYING_SEED,
+        CHECKING_STORAGE,
+        STAGING_TOOLS,
+        BOOTSTRAPPING_EXTRACTOR,
+        EXTRACTING,
+        SYNCING,
+        PUBLISHED
     }
 
     @FunctionalInterface
@@ -201,7 +225,54 @@ public final class UmlInstanceRootfsProvisioner {
             long forceWaitMs,
             long channelsCloseTimeoutMs,
             UmlDistroCapabilityCatalog.KernelProfile kernelProfile,
-            GuestProvisionSpec guestProvisionSpec) {
+            GuestProvisionSpec guestProvisionSpec,
+            /* Set only by the launcher that already admitted this build and device. */
+            boolean candidateValidationAllowed) {
+        public ProvisionRequest(
+                String instanceId,
+                String generation,
+                Path targetRootVolume,
+                long capacityBytes,
+                String hostname,
+                SeedInput seedInput,
+                ProvisionMode mode,
+                String migrationReason,
+                String kernelPath,
+                String stubExePath,
+                Path runtimeDir,
+                Object instanceWriteLock,
+                GenerationGuard generationGuard,
+                PublishedCallback publishedCallback,
+                long guestTimeoutMs,
+                long stopGraceMs,
+                long forceWaitMs,
+                long channelsCloseTimeoutMs,
+                UmlDistroCapabilityCatalog.KernelProfile kernelProfile,
+                GuestProvisionSpec guestProvisionSpec) {
+            this(
+                    instanceId,
+                    generation,
+                    targetRootVolume,
+                    capacityBytes,
+                    hostname,
+                    seedInput,
+                    mode,
+                    migrationReason,
+                    kernelPath,
+                    stubExePath,
+                    runtimeDir,
+                    instanceWriteLock,
+                    generationGuard,
+                    publishedCallback,
+                    guestTimeoutMs,
+                    stopGraceMs,
+                    forceWaitMs,
+                    channelsCloseTimeoutMs,
+                    kernelProfile,
+                    guestProvisionSpec,
+                    false);
+        }
+
         public ProvisionRequest(
                 String instanceId,
                 String generation,
@@ -241,7 +312,8 @@ public final class UmlInstanceRootfsProvisioner {
                     forceWaitMs,
                     channelsCloseTimeoutMs,
                     UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
-                    null);
+                    null,
+                    false);
         }
 
         public ProvisionRequest(
@@ -284,7 +356,8 @@ public final class UmlInstanceRootfsProvisioner {
                     forceWaitMs,
                     channelsCloseTimeoutMs,
                     kernelProfile,
-                    null);
+                    null,
+                    false);
         }
 
         public ProvisionRequest {
@@ -361,14 +434,20 @@ public final class UmlInstanceRootfsProvisioner {
 
     /** Provisions a target root volume while acquiring and releasing an exclusive reservation. */
     public ProvisionReceipt provision(ProvisionRequest request) throws IOException {
+        return provision(request, ignored -> {});
+    }
+
+    public ProvisionReceipt provision(
+            ProvisionRequest request, Consumer<ProvisionPhase> progress) throws IOException {
         Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(progress, "progress");
         Path normalizedTarget = validateTargetPath(request.targetRootVolume());
         UmlRootReservationRegistry.Reservation reservation =
                 reservationRegistry.acquire(
                         normalizedTarget, request.instanceId(), request.generation());
         boolean retainReservationOnUnconfirmedStop = false;
         try {
-            return executeProvision(request, normalizedTarget, reservation);
+            return executeProvision(request, normalizedTarget, progress);
         } catch (ProvisionException failure) {
             if (REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason())) {
                 retainReservationOnUnconfirmedStop = true;
@@ -388,24 +467,34 @@ public final class UmlInstanceRootfsProvisioner {
     public ProvisionReceipt provisionWithHeldReservation(
             ProvisionRequest request, UmlRootReservationRegistry.Reservation heldReservation)
             throws IOException {
+        return provisionWithHeldReservation(request, heldReservation, ignored -> {});
+    }
+
+    /** Reports host and guest assembly phases. Guest phases can arrive on the console thread. */
+    public ProvisionReceipt provisionWithHeldReservation(
+            ProvisionRequest request,
+            UmlRootReservationRegistry.Reservation heldReservation,
+            Consumer<ProvisionPhase> progress)
+            throws IOException {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(heldReservation, "heldReservation");
+        Objects.requireNonNull(progress, "progress");
         Path normalizedTarget = validateTargetPath(request.targetRootVolume());
         if (!normalizedTarget.equals(heldReservation.normalizedPath())
                 || heldReservation.isReleased()) {
             throw new IllegalArgumentException(
                     "heldReservation does not match active target volume: " + normalizedTarget);
         }
-        return executeProvision(request, normalizedTarget, heldReservation);
+        return executeProvision(request, normalizedTarget, progress);
     }
 
     private ProvisionReceipt executeProvision(
             ProvisionRequest request,
             Path normalizedTarget,
-            UmlRootReservationRegistry.Reservation reservation)
+            Consumer<ProvisionPhase> progress)
             throws IOException {
-        validateDistroAndSeed(request);
-        validateCurrentGeneration(request);
+        reportProgress(progress, ProvisionPhase.VERIFYING_SEED);
+        UmlDistroRuntimeProfile runtimeProfile = validateDistroAndSeed(request);
 
         UmlVolumeInspector.VolumeInspection existing =
                 validateTargetEligibility(normalizedTarget, request.mode(), request.migrationReason());
@@ -414,11 +503,11 @@ public final class UmlInstanceRootfsProvisioner {
         if (targetDir == null) {
             throw new ProvisionException(REASON_INVALID_PATH, "target volume must have a parent dir");
         }
+        reportProgress(progress, ProvisionPhase.CHECKING_STORAGE);
+        long requiredHostBytes = requiredHostStorageBytes(request, runtimeProfile);
         Files.createDirectories(targetDir);
-        StorageContract.StoragePreflight.checkCreationSpace(
-                spaceChecker,
-                targetDir,
-                Math.addExact(request.capacityBytes(), DEFAULT_STAGING_HEADROOM_BYTES));
+        StorageContract.StoragePreflight.checkCreationSpace(spaceChecker, targetDir, requiredHostBytes);
+        validateCurrentGeneration(request);
 
         Path runtimeDir = request.runtimeDir().toAbsolutePath().normalize();
         Files.createDirectories(runtimeDir);
@@ -432,13 +521,15 @@ public final class UmlInstanceRootfsProvisioner {
         boolean keepTempForUnconfirmedStop = false;
 
         try {
+            reportProgress(progress, ProvisionPhase.STAGING_TOOLS);
             deleteRecursively(tempVolume);
             deleteRecursively(stageDir);
 
             createSparseFile(tempVolume, request.capacityBytes());
             prepareProvisionStageDir(request, stageDir, volumeId);
+            validateCurrentGeneration(request);
 
-            runProvisionGuest(request, stageDir, tempVolume, volumeId, reservation);
+            runProvisionGuest(request, stageDir, tempVolume, volumeId, progress);
 
             UmlVolumeInspector.VolumeInspection built = UmlVolumeInspector.inspect(tempVolume);
             if (!built.isExt4Ready()) {
@@ -480,6 +571,7 @@ public final class UmlInstanceRootfsProvisioner {
                     }
                     deleteQuietly(backupVolume);
                     backupVolume = null;
+                    reportProgress(progress, ProvisionPhase.PUBLISHED);
                     return receipt;
                 } catch (IOException | RuntimeException | Error publishFailure) {
                     if (swapped) {
@@ -521,6 +613,27 @@ public final class UmlInstanceRootfsProvisioner {
                 deleteQuietly(tempVolume);
             }
         }
+    }
+
+    private static long requiredHostStorageBytes(
+            ProvisionRequest request, UmlDistroRuntimeProfile runtimeProfile) throws ProvisionException {
+        long sparseCapacityBytes = request.capacityBytes();
+        if (!"arch".equals(runtimeProfile.distroId())) {
+            return Math.addExact(sparseCapacityBytes, DEFAULT_STAGING_HEADROOM_BYTES);
+        }
+        // Budget for metadata, journal, ACLs and xattrs, plus free space for a full upgrade.
+        // The verified gzip is already cached and mounted read-only; the provisioner makes no copy.
+        long metadataBytes = Math.max(ARCH_MIN_EXT4_HEADROOM_BYTES, sparseCapacityBytes / 32L);
+        long upgradeReadyBytes =
+                ARCH_ARCHIVE_DATA_BLOCK_BYTES + metadataBytes + ARCH_UPGRADE_HEADROOM_BYTES;
+        long minimumVolumeBytes = Math.max(ARCH_MIN_ROOT_VOLUME_BYTES, upgradeReadyBytes);
+        if (sparseCapacityBytes < minimumVolumeBytes) {
+            throw new ProvisionException(
+                    REASON_INSUFFICIENT_SPACE,
+                    "Arch requires a guest disk of at least " + minimumVolumeBytes
+                            + " bytes including " + ARCH_UPGRADE_HEADROOM_BYTES + " bytes for upgrade");
+        }
+        return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
     }
 
     private static Path validateTargetPath(Path rawTarget) throws ProvisionException {
@@ -575,11 +688,13 @@ public final class UmlInstanceRootfsProvisioner {
         return inspection;
     }
 
-    private static void validateDistroAndSeed(ProvisionRequest request) throws IOException {
+    private static UmlDistroRuntimeProfile validateDistroAndSeed(ProvisionRequest request) throws IOException {
         SeedInput seed = request.seedInput();
         try {
-            UmlDistroCapabilityCatalog.requireCreatable(
-                    seed.distroId(), request.kernelProfile());
+            UmlDistroCapabilityCatalog.requireProvisionable(
+                    seed.distroId(),
+                    request.kernelProfile(),
+                    request.candidateValidationAllowed());
         } catch (UmlDistroCapabilityCatalog.DistroNotCreatableException refused) {
             throw new ProvisionException(REASON_DISTRO_REFUSED, refused.getMessage(), refused);
         }
@@ -599,6 +714,18 @@ public final class UmlInstanceRootfsProvisioner {
         }
         UmlDistroRuntimeProfile runtimeProfile =
                 UmlDistroCapabilityCatalog.resolveRuntimeProfile(seed.distroId(), request.kernelProfile());
+        GuestProvisionSpec guestSpec = request.guestProvisionSpec();
+        if ("arch".equals(runtimeProfile.distroId()) && guestSpec != null) {
+            if (guestSpec.hasMirrorConfig()) {
+                throw new ProvisionException(
+                        REASON_ARCH_MIRROR_OVERRIDE,
+                        "Arch provisioning requires the signed snapshot's pacman configuration");
+            }
+            if (guestSpec.hasOrdinaryUser() && guestSpec.hasSudo()) {
+                throw new ProvisionException(
+                        REASON_ARCH_SUDO_UNAVAILABLE, "the signed Arch snapshot does not provide sudo");
+            }
+        }
         if (!runtimeProfile.archiveFormat().matchesFileName(tarName)) {
             throw new ProvisionException(
                     REASON_UNSUPPORTED_ARCHIVE_FORMAT,
@@ -614,7 +741,7 @@ public final class UmlInstanceRootfsProvisioner {
                     REASON_PARTIAL_INPUT,
                     "rootfs size mismatch: expected=" + seed.expectedSizeBytes() + ", actual=" + actualSize);
         }
-        String actualSha = sha256Hex(normalizedTar);
+        String actualSha = sha256Hex(normalizedTar, request);
         if (!MessageDigest.isEqual(
                 seed.expectedSha256().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII),
                 actualSha.getBytes(StandardCharsets.US_ASCII))) {
@@ -640,10 +767,14 @@ public final class UmlInstanceRootfsProvisioner {
                         REASON_SEED_UNVERIFIED, "hostfs seed sidecar pin mismatch");
             }
         }
+        return runtimeProfile;
     }
 
     private static void validateCurrentGeneration(ProvisionRequest request)
             throws ProvisionException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new ProvisionException(REASON_CANCELLED, "provisioning interrupted");
+        }
         if (!request.generationGuard().isCurrent(request.instanceId(), request.generation())) {
             throw new ProvisionException(
                     REASON_STALE_GENERATION,
@@ -659,6 +790,7 @@ public final class UmlInstanceRootfsProvisioner {
         UmlDistroRuntimeProfile runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                 request.seedInput().distroId(), request.kernelProfile());
         String distroId = runtimeProfile.distroId();
+        boolean arch = "arch".equals(distroId);
         boolean usesSystemd = runtimeProfile.usesNativeSystemdInit();
         List<String> requiredTools = runtimeProfile.requiresGuestAgent()
                 ? List.of("sbin/mkfs.ext4", "etc/mke2fs.conf", "bin/busybox", "opt/droidlayer/guest-agent")
@@ -766,6 +898,13 @@ public final class UmlInstanceRootfsProvisioner {
                     0644,
                     false);
             GuestProvisionSpec guestSpec = request.guestProvisionSpec();
+            if (arch) {
+                writeUtf8(
+                        guestAssets.resolve("etc/machine-id"),
+                        UUID.randomUUID().toString().replace("-", "") + "\n",
+                        0444,
+                        false);
+            }
             if (guestSpec != null && guestSpec.featureBundle() != null) {
                 Path featuresStageDir = guestAssets.resolve("usr/local/lib/orchestella");
                 Files.createDirectories(featuresStageDir);
@@ -788,13 +927,13 @@ public final class UmlInstanceRootfsProvisioner {
                         guestSpec.defaultUser() + "\n",
                         0600,
                         false);
-                if (guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty()) {
-                    writeUtf8(
-                            etcOrch.resolve(".provision-chpasswd"),
-                            guestSpec.defaultUser() + ":" + guestSpec.guestPassword() + "\n",
-                            0600,
-                            false);
-                }
+            }
+            if (hasProvisionPassword(guestSpec, arch)) {
+                writeUtf8(
+                        etcOrch.resolve(".provision-chpasswd"),
+                        guestSpec.defaultUser() + ":" + guestSpec.guestPassword() + "\n",
+                        0600,
+                        false);
             }
             if (guestSpec != null && guestSpec.hasMirrorConfig()) {
                 Path aptStageDir = guestAssets.resolve("etc/apt");
@@ -870,7 +1009,7 @@ public final class UmlInstanceRootfsProvisioner {
             Path stageDir,
             Path tempVolume,
             String volumeId,
-            UmlRootReservationRegistry.Reservation reservation)
+            Consumer<ProvisionPhase> progress)
             throws IOException {
         UmlDistroRuntimeProfile runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                 request.seedInput().distroId(), request.kernelProfile());
@@ -908,29 +1047,34 @@ public final class UmlInstanceRootfsProvisioner {
                 null);
 
         ByteArrayOutputStream captured = new ByteArrayOutputStream();
-        Thread drain = new Thread(() -> drainStream(handle, captured), "uml-provision-console");
+        Thread drain = new Thread(() -> drainStream(handle, captured, progress), "uml-provision-console");
         drain.setDaemon(true);
         drain.start();
 
-        boolean timedOut = false;
+        boolean timedOut;
         try {
             long defaultTimeoutMs = runtimeProfile.provisionTimeoutMs();
             long timeoutMs = request.guestTimeoutMs() > 0L
                     ? request.guestTimeoutMs()
                     : defaultTimeoutMs;
-            if (!handle.waitFor(timeoutMs, TimeUnit.MILLISECONDS) && handle.isAlive()) {
-                timedOut = true;
-            }
+            timedOut = !awaitProvisionExit(handle, request, timeoutMs);
         } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            UmlRuntimeSupervisor.StopEvidence evidence = supervisor.stop(request.stopGraceMs());
-            if (evidence.result() == UmlRuntimeSupervisor.StopResult.UNCONFIRMED) {
-                throw new ProvisionException(
-                        REASON_GUEST_STOP_UNCONFIRMED,
-                        "interrupted while stopping provision guest (pid=" + evidence.pid() + ")",
-                        interrupted);
+            try {
+                throw stopCancelledGuest(supervisor, request, new ProvisionException(
+                        REASON_CANCELLED, "provisioning interrupted", interrupted));
+            } finally {
+                Thread.currentThread().interrupt();
             }
-            throw new ProvisionException(REASON_GUEST_FAILED, "provisioning interrupted", interrupted);
+        } catch (ProvisionException cancelled) {
+            // Clear a pending interrupt during the bounded stop. Restore it after reaping.
+            boolean interrupted = Thread.interrupted();
+            try {
+                throw stopCancelledGuest(supervisor, request, cancelled);
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
 
         UmlRuntimeSupervisor.StopEvidence stopEvidence = supervisor.stop(request.stopGraceMs());
@@ -950,7 +1094,7 @@ public final class UmlInstanceRootfsProvisioner {
             throw new ProvisionException(
                     REASON_GUEST_TIMEOUT,
                     "provision guest timed out before finishing ext4 assembly (tail="
-                            + lastNonEmptyLine(consoleLog) + ")");
+                            + provisionDiagnostic(consoleLog) + ")");
         }
         String expectedToken = expectedSuccessLine(
                 request.instanceId(),
@@ -961,8 +1105,39 @@ public final class UmlInstanceRootfsProvisioner {
             throw new ProvisionException(
                     REASON_GUEST_FAILED,
                     "provision guest did not emit verified OK marker (exitCode="
-                            + stopEvidence.exitCode() + "): " + lastNonEmptyLine(consoleLog));
+                            + stopEvidence.exitCode() + "): " + provisionDiagnostic(consoleLog));
         }
+    }
+
+    private static boolean awaitProvisionExit(
+            UmlProcessHandle handle, ProvisionRequest request, long timeoutMs)
+            throws InterruptedException, ProvisionException {
+        long start = System.nanoTime();
+        long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (handle.isAlive()) {
+            validateCurrentGeneration(request);
+            long remaining = timeoutNanos - (System.nanoTime() - start);
+            if (remaining <= 0L) {
+                return !handle.isAlive();
+            }
+            if (handle.waitFor(Math.min(remaining, CANCELLATION_POLL_NANOS), TimeUnit.NANOSECONDS)) {
+                break;
+            }
+        }
+        return true;
+    }
+
+    private static ProvisionException stopCancelledGuest(
+            UmlRuntimeSupervisor supervisor, ProvisionRequest request, ProvisionException cancelled) {
+        UmlRuntimeSupervisor.StopEvidence evidence = supervisor.stop(request.stopGraceMs());
+        if (evidence.result() == UmlRuntimeSupervisor.StopResult.UNCONFIRMED) {
+            return new ProvisionException(
+                    REASON_GUEST_STOP_UNCONFIRMED,
+                    "cancelled provision guest failed to stop at stage=" + evidence.stage()
+                            + " pid=" + evidence.pid(),
+                    cancelled);
+        }
+        return cancelled;
     }
 
     private static String buildProvisionGuestScript(
@@ -999,7 +1174,7 @@ public final class UmlInstanceRootfsProvisioner {
                     .append(safeMirrorName)
                     .append("\n");
         }
-        return buildProvisionPreamble(safeParent, "umask=0000", false)
+        return buildProvisionPreamble(safeParent, "umask=0000", false, false)
                 + "\"$BB\" tar -xzpf " + safeSeedTar + " -C /mnt/target || fail_prov untar $?\n"
                 + "\"$BB\" umount /mnt/seed || :\n"
                 + "\"$BB\" mkdir -p /mnt/target/etc/orchestella /mnt/target/tmp /mnt/target/run /mnt/target/root /mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/dev/pts /mnt/target/sys/fs/cgroup\n"
@@ -1034,6 +1209,7 @@ public final class UmlInstanceRootfsProvisioner {
             String tarFileName,
             UmlDistroRuntimeProfile runtimeProfile,
             GuestProvisionSpec guestSpec) {
+        boolean arch = "arch".equals(runtimeProfile.distroId());
         String lower = tarFileName.toLowerCase(Locale.ROOT);
         String decompCmd;
         if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) {
@@ -1050,7 +1226,7 @@ public final class UmlInstanceRootfsProvisioner {
             };
         }
         StringBuilder sb = new StringBuilder();
-        sb.append(buildProvisionPreamble(safeParent, "acl,user_xattr", true))
+        sb.append(buildProvisionPreamble(safeParent, "acl,user_xattr", true, arch))
                 .append("stream_tar() {\n")
                 .append("    rm -f /tmp/decomp.rc\n")
                 .append("    ").append(decompCmd).append("\n")
@@ -1063,29 +1239,12 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("    fi\n")
                 .append("    [ \"${decomp_rc:-1}\" -eq 0 ] || fail_prov decomp \"${decomp_rc:-1}\"\n")
                 .append("}\n")
-                .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage1_gnutar'\n")
-                .append("\"$BB\" mkdir -p /tmp/gnutar /tmp/gnutar/mnt/target\n")
-                .append("stream_tar | \"$BB\" tar -xpf - -C /tmp/gnutar ")
-                .append("./bin ./lib ./sbin ./usr/bin/tar ./usr/lib/ld-linux-aarch64.so.1 ./usr/lib/aarch64-linux-gnu 2>/dev/null || :\n")
-                .append("if [ ! -x /tmp/gnutar/usr/bin/tar ]; then\n")
-                .append("    rm -rf /tmp/gnutar/*\n")
-                .append("    \"$BB\" mkdir -p /tmp/gnutar/mnt/target\n")
-                .append("    stream_tar | \"$BB\" tar -xpf - -C /tmp/gnutar ")
-                .append("bin lib sbin usr/bin/tar usr/lib/ld-linux-aarch64.so.1 usr/lib/aarch64-linux-gnu 2>/dev/null || :\n")
-                .append("fi\n")
-                .append("check_decomp\n")
-                .append("[ -x /tmp/gnutar/usr/bin/tar ] || fail_prov gnutar_bootstrap 1\n")
-                .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'\n")
-                .append("\"$BB\" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?\n")
-                .append("stream_tar | \"$BB\" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - ")
-                .append("--acls --xattrs --xattrs-include='*' --keep-directory-symlink -C /mnt/target\n")
-                .append("tar_rc=$?\n")
-                .append("\"$BB\" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?\n")
-                .append("check_decomp\n")
-                .append("[ \"$tar_rc\" -eq 0 ] || fail_prov untar \"$tar_rc\"\n")
+                .append(arch ? archTarExtraction() : gnuTarExtraction())
                 .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage2_done'\n")
                 .append("\"$BB\" rm -rf /tmp/gnutar /tmp/decomp.rc\n")
-                .append("\"$BB\" umount /mnt/seed || :\n")
+                .append(arch
+                        ? "\"$BB\" umount /mnt/seed || fail_prov unmount_seed $?\n"
+                        : "\"$BB\" umount /mnt/seed || :\n")
                 .append("\"$BB\" mkdir -p /mnt/target/etc/orchestella /mnt/target/usr/lib/orchestella ")
                 .append("/mnt/target/usr/local/lib/orchestella /mnt/target/var/lib/orchestella/provision ")
                 .append("/mnt/target/var/lib/orchestella/features ")
@@ -1144,12 +1303,23 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("[ -x /mnt/target/usr/local/lib/orchestella/profilectl ] || fail_prov verify_profilectl 1\n")
                     .append("[ -f /mnt/target/usr/local/lib/orchestella/inputs.json ] || fail_prov verify_inputs_json 1\n");
         }
+        if (arch) {
+            sb.append(prepareArchGuest());
+        }
+        String accountTools = arch ? "/usr/bin/" : "/usr/sbin/";
         if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
             String user = guestSpec.defaultUser();
             String safeUser = shellQuote(user);
+            if (arch) {
+                sb.append("if \"$BB\" chroot /mnt/target /usr/bin/id -u ")
+                        .append(safeUser).append(" >/dev/null 2>&1; then\n")
+                        .append("    fail_prov account_conflict 1\n")
+                        .append("fi\n");
+            }
             sb.append("if ! \"$BB\" chroot /mnt/target /bin/sh -c 'id -u ")
                     .append(user).append(" >/dev/null 2>&1'; then\n")
-                    .append("    \"$BB\" chroot /mnt/target /usr/sbin/useradd -m -s /bin/bash ")
+                    .append("    \"$BB\" chroot /mnt/target ").append(accountTools)
+                    .append("useradd -m -s /bin/bash ")
                     .append(safeUser).append(" || fail_prov useradd $?\n")
                     .append("elif [ ! -d /mnt/target/home/").append(user).append(" ]; then\n")
                     .append("    \"$BB\" chroot /mnt/target /bin/sh -c 'mkdir -p /home/")
@@ -1157,16 +1327,14 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("):$(id -g ").append(user).append(")\" /home/").append(user)
                     .append("' || fail_prov userhome $?\n")
                     .append("fi\n");
-            if (guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty()) {
-                sb.append("\"$BB\" chroot /mnt/target /usr/sbin/chpasswd < /guest-assets/etc/orchestella/.provision-chpasswd || fail_prov chpasswd $?\n");
-            }
             if (guestSpec.hasSudo()) {
                 sb.append("\"$BB\" mkdir -p /mnt/target/etc/sudoers.d\n")
                         .append("\"$BB\" printf '# Orchestella owned sudo schema=1\\n%s ALL=(ALL) NOPASSWD:ALL\\n' ")
                         .append(safeUser).append(" > /mnt/target/etc/sudoers.d/99-orchestella-user || fail_prov sudo_write $?\n")
                         .append("\"$BB\" chmod 0440 /mnt/target/etc/sudoers.d/99-orchestella-user || fail_prov sudo_chmod $?\n")
-                        .append("if [ -x /mnt/target/usr/sbin/visudo ]; then\n")
-                        .append("    \"$BB\" chroot /mnt/target /usr/sbin/visudo -cf /etc/sudoers.d/99-orchestella-user || fail_prov visudo $?\n")
+                        .append("if [ -x /mnt/target").append(accountTools).append("visudo ]; then\n")
+                        .append("    \"$BB\" chroot /mnt/target ").append(accountTools)
+                        .append("visudo -cf /etc/sudoers.d/99-orchestella-user || fail_prov visudo $?\n")
                         .append("fi\n");
             }
             sb.append("\"$BB\" cp /guest-assets/etc/orchestella/instance-user /mnt/target/etc/orchestella/instance-user || fail_prov cp_inst_user $?\n")
@@ -1174,7 +1342,15 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("[ -f /mnt/target/etc/orchestella/instance-user ] && [ -d /mnt/target/home/")
                     .append(user).append(" ] || fail_prov verify_user 1\n");
         }
-        if (guestSpec != null && guestSpec.hasMirrorConfig()) {
+        if (hasProvisionPassword(guestSpec, arch)) {
+            sb.append("\"$BB\" chroot /mnt/target ").append(accountTools)
+                    .append("chpasswd < /guest-assets/etc/orchestella/.provision-chpasswd || fail_prov chpasswd $?\n");
+        }
+        if (arch) {
+            sb.append("\"$BB\" rm -f /mnt/target/etc/shadow- /mnt/target/etc/gshadow- ")
+                    .append("/mnt/target/etc/passwd- /mnt/target/etc/group- || fail_prov clear_account_backups $?\n");
+        }
+        if (!arch && guestSpec != null && guestSpec.hasMirrorConfig()) {
             String mirrorName = guestSpec.mirrorConfigFileName();
             sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt /mnt/target/var/lib/orchestella/apt-backup\n")
                     .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
@@ -1188,10 +1364,12 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("    fi\n")
                     .append("done\n");
         }
-        sb.append(": > /mnt/target/etc/machine-id 2>/dev/null || :\n")
-                .append("\"$BB\" chmod 0444 /mnt/target/etc/machine-id 2>/dev/null || :\n")
-                .append("\"$BB\" rm -f /mnt/target/var/lib/dbus/machine-id 2>/dev/null || :\n")
-                .append("[ -L /mnt/target/bin ] && [ -L /mnt/target/lib ] && [ -L /mnt/target/sbin ] || fail_prov verify_usrmerge 1\n")
+        if (!arch) {
+            sb.append(": > /mnt/target/etc/machine-id 2>/dev/null || :\n")
+                    .append("\"$BB\" chmod 0444 /mnt/target/etc/machine-id 2>/dev/null || :\n")
+                    .append("\"$BB\" rm -f /mnt/target/var/lib/dbus/machine-id 2>/dev/null || :\n");
+        }
+        sb.append("[ -L /mnt/target/bin ] && [ -L /mnt/target/lib ] && [ -L /mnt/target/sbin ] || fail_prov verify_usrmerge 1\n")
                 .append("[ -x /mnt/target/sbin/init ] || \"$BB\" chroot /mnt/target /usr/bin/test -x /sbin/init || fail_prov verify_init 1\n")
                 .append("[ -x /mnt/target/usr/bin/orchestella-guest-agent ] || fail_prov verify_agent 1\n")
                 .append("[ -x /mnt/target/usr/lib/orchestella/busybox ] || fail_prov verify_busybox 1\n")
@@ -1199,8 +1377,101 @@ public final class UmlInstanceRootfsProvisioner {
         return sb.toString();
     }
 
+    private static boolean hasProvisionPassword(GuestProvisionSpec guestSpec, boolean arch) {
+        return guestSpec != null
+                && (guestSpec.hasOrdinaryUser() || (arch && "root".equals(guestSpec.defaultUser())))
+                && guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty();
+    }
+
+    private static String gnuTarExtraction() {
+        return """
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=stage1_gnutar'
+                "$BB" mkdir -p /tmp/gnutar /tmp/gnutar/mnt/target
+                stream_tar | "$BB" tar -xpf - -C /tmp/gnutar ./bin ./lib ./sbin ./usr/bin/tar ./usr/lib/ld-linux-aarch64.so.1 ./usr/lib/aarch64-linux-gnu 2>/dev/null || :
+                if [ ! -x /tmp/gnutar/usr/bin/tar ]; then
+                    rm -rf /tmp/gnutar/*
+                    "$BB" mkdir -p /tmp/gnutar/mnt/target
+                    stream_tar | "$BB" tar -xpf - -C /tmp/gnutar bin lib sbin usr/bin/tar usr/lib/ld-linux-aarch64.so.1 usr/lib/aarch64-linux-gnu 2>/dev/null || :
+                fi
+                check_decomp
+                [ -x /tmp/gnutar/usr/bin/tar ] || fail_prov gnutar_bootstrap 1
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'
+                "$BB" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?
+                stream_tar | "$BB" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - --acls --xattrs --xattrs-include='*' --keep-directory-symlink -C /mnt/target
+                tar_rc=$?
+                "$BB" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?
+                check_decomp
+                [ "$tar_rc" -eq 0 ] || fail_prov untar "$tar_rc"
+                """;
+    }
+
+    private static String archTarExtraction() {
+        // Arch's bsdtar reads both libarchive and SCHILY metadata from the signed rootfs.
+        // Keep just the loader and extractor dependencies in tmpfs during the second pass.
+        return """
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=stage1_bsdtar'
+                "$BB" mkdir -p /tmp/gnutar/mnt/target || fail_prov prepare_bsdtar $?
+                bootstrap_bsdtar() {
+                    local prefix="$1"
+                    stream_tar | "$BB" tar -xpf - -C /tmp/gnutar \\
+                        "${prefix}lib" "${prefix}usr/bin/bsdtar" \\
+                        "${prefix}usr/lib/ld-linux-aarch64.so.1" \\
+                        "${prefix}usr/lib/libarchive.so.*" "${prefix}usr/lib/libc.so.*" \\
+                        "${prefix}usr/lib/libacl.so.*" "${prefix}usr/lib/libattr.so.*" \\
+                        "${prefix}usr/lib/libcrypto.so.*" "${prefix}usr/lib/libbrotli*.so.*" \\
+                        "${prefix}usr/lib/libz.so.*" "${prefix}usr/lib/libzstd.so.*" \\
+                        "${prefix}usr/lib/liblz4.so.*" "${prefix}usr/lib/liblzma.so.*" \\
+                        "${prefix}usr/lib/libbz2.so.*" "${prefix}usr/lib/libxml2.so.*" \\
+                        "${prefix}usr/lib/libicu*.so.*" "${prefix}usr/lib/libm.so.*" \\
+                        "${prefix}usr/lib/libstdc++.so.*" "${prefix}usr/lib/libgcc_s.so.*"
+                }
+                bootstrap_bsdtar ./ 2>/dev/null || :
+                if [ ! -x /tmp/gnutar/usr/bin/bsdtar ]; then
+                    "$BB" rm -rf /tmp/gnutar
+                    "$BB" mkdir -p /tmp/gnutar/mnt/target || fail_prov prepare_bsdtar $?
+                    bootstrap_bsdtar '' 2>/dev/null || :
+                fi
+                check_decomp
+                "$BB" chroot /tmp/gnutar /usr/bin/bsdtar --version >/dev/null || fail_prov bsdtar_bootstrap $?
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'
+                "$BB" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?
+                stream_tar | "$BB" chroot /tmp/gnutar /usr/bin/bsdtar --numeric-owner -xpf - --acls --xattrs --fflags -C /mnt/target
+                tar_rc=$?
+                "$BB" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?
+                check_decomp
+                [ "$tar_rc" -eq 0 ] || fail_prov untar "$tar_rc"
+                """;
+    }
+
+    private static String prepareArchGuest() {
+        return """
+                alpm_uid=$("$BB" chroot /mnt/target /usr/bin/id -u alpm) || fail_prov alpm_account $?
+                [ "$alpm_uid" -gt 0 ] || fail_prov alpm_account 1
+                download_user=$("$BB" chroot /mnt/target /usr/bin/pacman-conf DownloadUser) || fail_prov pacman_download_user $?
+                [ "$download_user" = alpm ] || fail_prov pacman_download_user 1
+                "$BB" chroot /mnt/target /usr/bin/usermod -p '!' root || fail_prov lock_snapshot_root $?
+                if "$BB" chroot /mnt/target /usr/bin/id -u alarm >/dev/null 2>&1; then
+                    "$BB" chroot /mnt/target /usr/bin/userdel -r alarm || fail_prov remove_snapshot_login $?
+                fi
+                for unit in sshd.service sshd.socket; do
+                    for target in /mnt/target/etc/systemd/system/*.wants /mnt/target/etc/systemd/system/*.requires; do
+                        [ -d "$target" ] || continue
+                        "$BB" rm -f "$target/$unit" || fail_prov disable_snapshot_ssh $?
+                    done
+                done
+                "$BB" rm -f /mnt/target/root/.ssh/authorized_keys /mnt/target/root/.ssh/authorized_keys2 /mnt/target/etc/ssh/ssh_host_* || fail_prov reset_snapshot_ssh $?
+                "$BB" rm -f /mnt/target/etc/machine-id /mnt/target/var/lib/dbus/machine-id || fail_prov clear_machine_id $?
+                "$BB" cp /guest-assets/etc/machine-id /mnt/target/etc/machine-id || fail_prov copy_machine_id $?
+                "$BB" chmod 0444 /mnt/target/etc/machine-id || fail_prov chmod_machine_id $?
+                "$BB" mkdir -p /mnt/target/var/lib/dbus || fail_prov prepare_dbus_id $?
+                "$BB" ln -s ../../../etc/machine-id /mnt/target/var/lib/dbus/machine-id || fail_prov link_dbus_id $?
+                available_kib=$("$BB" df -Pk /mnt/target | "$BB" awk 'NR == 2 {print $4}')
+                [ "$available_kib" -ge %d ] || fail_prov upgrade_headroom 1
+                """.formatted(ARCH_UPGRADE_HEADROOM_BYTES / 1024L);
+    }
+
     private static String buildProvisionPreamble(
-            String safeParent, String ext4MountOpts, boolean mountTmpfs) {
+            String safeParent, String ext4MountOpts, boolean mountTmpfs, boolean readOnlySeed) {
         return "#!/bin/busybox sh\n"
                 + "set -u\n"
                 + "BB=/bin/busybox\n"
@@ -1224,12 +1495,14 @@ public final class UmlInstanceRootfsProvisioner {
                 + ("umask=0000".equals(ext4MountOpts)
                         ? "\"$BB\" mount -t ext4 /dev/ubda /mnt/target || fail_prov mount_target $?\n"
                         : "\"$BB\" mount -t ext4 -o " + ext4MountOpts + " /dev/ubda /mnt/target || fail_prov mount_target $?\n")
-                + "\"$BB\" mount -t hostfs -o " + safeParent + " none /mnt/seed || fail_prov mount_seed $?\n";
+                + "\"$BB\" mount -t hostfs -o " + (readOnlySeed ? "ro," : "") + safeParent
+                + " none /mnt/seed || fail_prov mount_seed $?\n";
     }
 
     private static String buildProvisionFinish(String okLine) {
         return "\"$BB\" printf 'probe' >/mnt/target/tmp/.w302-hl-a && \"$BB\" chown 1000:1000 /mnt/target/tmp/.w302-hl-a && \"$BB\" ln /mnt/target/tmp/.w302-hl-a /mnt/target/tmp/.w302-hl-b || fail_prov verify_posix 1\n"
                 + "\"$BB\" rm -f /mnt/target/tmp/.w302-hl-a /mnt/target/tmp/.w302-hl-b\n"
+                + "\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=syncing'\n"
                 + "\"$BB\" sync\n"
                 + "\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=sync_done'\n"
                 + "\"$BB\" umount /mnt/target || fail_prov umount_target $?\n"
@@ -1264,10 +1537,24 @@ public final class UmlInstanceRootfsProvisioner {
     }
 
     private static void createSparseFile(Path path, long sizeBytes) throws IOException {
+        try {
+            writeSparseFile(path, sizeBytes, true);
+        } catch (UnsupportedOperationException unsupported) {
+            // Not every host file system advertises sparse files; the volume stays correct.
+            writeSparseFile(path, sizeBytes, false);
+        }
+    }
+
+    private static void writeSparseFile(Path path, long sizeBytes, boolean sparse) throws IOException {
         try (SeekableByteChannel channel = Files.newByteChannel(
                 path,
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE)) {
+                sparse
+                        ? new StandardOpenOption[] {
+                                StandardOpenOption.CREATE_NEW,
+                                StandardOpenOption.SPARSE,
+                                StandardOpenOption.WRITE}
+                        : new StandardOpenOption[] {
+                                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE})) {
             channel.position(sizeBytes - 1L);
             channel.write(ByteBuffer.wrap(new byte[] {0}));
         }
@@ -1297,7 +1584,7 @@ public final class UmlInstanceRootfsProvisioner {
         return false;
     }
 
-    private static String sha256Hex(Path path) throws IOException {
+    private static String sha256Hex(Path path, ProvisionRequest request) throws IOException {
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
@@ -1308,6 +1595,7 @@ public final class UmlInstanceRootfsProvisioner {
         try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             int n;
             while ((n = in.read(buf)) != -1) {
+                validateCurrentGeneration(request);
                 digest.update(buf, 0, n);
             }
         }
@@ -1319,17 +1607,50 @@ public final class UmlInstanceRootfsProvisioner {
         return sb.toString();
     }
 
-    private static void drainStream(UmlProcessHandle handle, ByteArrayOutputStream out) {
+    private static void drainStream(
+            UmlProcessHandle handle, ByteArrayOutputStream out, Consumer<ProvisionPhase> progress) {
         try (InputStream in = handle.terminalOutput()) {
             byte[] buf = new byte[4096];
+            ByteArrayOutputStream line = new ByteArrayOutputStream(96);
             int n;
             while ((n = in.read(buf)) != -1) {
                 int remaining = MAX_GUEST_OUTPUT_BYTES - out.size();
                 if (remaining > 0) {
                     out.write(buf, 0, Math.min(n, remaining));
                 }
+                for (int i = 0; i < n; i++) {
+                    if (buf[i] == '\n') {
+                        reportGuestProgress(progress, line.toString(StandardCharsets.US_ASCII).trim());
+                        line.reset();
+                    } else if (line.size() < 96) {
+                        line.write(buf[i]);
+                    }
+                }
             }
         } catch (IOException ignored) {
+        }
+    }
+
+    private static void reportGuestProgress(Consumer<ProvisionPhase> progress, String line) {
+        if (!line.startsWith(PROVISION_STEP_PREFIX)) {
+            return;
+        }
+        ProvisionPhase phase = switch (line.substring(PROVISION_STEP_PREFIX.length())) {
+            case "stage1_gnutar", "stage1_bsdtar" -> ProvisionPhase.BOOTSTRAPPING_EXTRACTOR;
+            case "bind_and_stage2" -> ProvisionPhase.EXTRACTING;
+            case "syncing" -> ProvisionPhase.SYNCING;
+            default -> null;
+        };
+        if (phase != null) {
+            reportProgress(progress, phase);
+        }
+    }
+
+    private static void reportProgress(Consumer<ProvisionPhase> progress, ProvisionPhase phase) {
+        try {
+            progress.accept(phase);
+        } catch (RuntimeException ignored) {
+            // An observer cannot change whether a verified root volume is published.
         }
     }
 
@@ -1443,13 +1764,23 @@ public final class UmlInstanceRootfsProvisioner {
         return "'" + value.replace("'", "'\\''") + "'";
     }
 
-    private static String lastNonEmptyLine(String log) {
+    private static String provisionDiagnostic(String log) {
         String last = "";
+        String lastFailure = "";
+        String lastStep = "";
         for (String line : log.split("\\r?\\n")) {
             if (!line.isBlank()) {
                 last = line.trim();
+                if (last.startsWith(PROVISION_FAILURE_PREFIX)) {
+                    lastFailure = last;
+                } else if (last.startsWith(PROVISION_STEP_PREFIX)) {
+                    lastStep = last;
+                }
             }
         }
-        return last;
+        if (!lastFailure.isEmpty()) {
+            return lastFailure;
+        }
+        return lastStep.isEmpty() ? last : lastStep;
     }
 }

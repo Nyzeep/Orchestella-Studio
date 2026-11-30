@@ -645,9 +645,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     forceWaitMs,
                                     channelsCloseTimeoutMs,
                                     kernelProfile,
-                                    guestProvisionSpec);
+                                    guestProvisionSpec,
+                                    StandaloneUmlPreflightProbe.isDistroValidationBuild());
                     try {
-                        instanceProvisioner.provisionWithHeldReservation(provRequest, reservation);
+                        instanceProvisioner.provisionWithHeldReservation(
+                                provRequest,
+                                reservation,
+                                phase -> timeline.notePhase(
+                                        "uml-provision-to-" + phase.name().toLowerCase(Locale.ROOT),
+                                        (monotonicNanos.getAsLong() - provisionStartNanos) / 1_000_000L));
                         timeline.notePhase(
                                 "uml-provision",
                                 Math.max(0L, (monotonicNanos.getAsLong() - provisionStartNanos) / 1_000_000L));
@@ -849,7 +855,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         distroId, parameters.kernelProfile, rootVolumePath),
                 persisted,
                 volInspection,
-                isolatedQaChannelAllowed.getAsBoolean());
+                isolatedQaChannelAllowed.getAsBoolean(),
+                StandaloneUmlPreflightProbe.isDistroValidationBuild());
         if (!plan.isAllowed()) {
             if (plan.refusalCode() == UmlBootPlan.RefusalCode.DISTRO_UNSUPPORTED_ON_PROFILE
                     && plan.runtimeProfile() != null) {
@@ -1052,7 +1059,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             Path filesDir,
             UmlDistroRuntimeProfile runtimeProfile) throws IOException {
         UmlDistroCapabilityCatalog.DistroGateVerdict verdict = runtimeProfile.verdict();
-        if (!verdict.isCreatable()) {
+        if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild())) {
             throw new UmlDistroCapabilityCatalog.DistroNotCreatableException(verdict);
         }
         if (!"alpine".equals(verdict.distroId())) {

@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.distro;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 
 /** Strategy-neutral, fail-closed rootfs input contract. */
 public final class DistroManifestContractTest {
@@ -20,6 +21,7 @@ public final class DistroManifestContractTest {
         rejectsAChangingOrNonHttpsSource();
         acceptsOfficialDebianManifest();
         acceptsOfficialUbuntuUmlManifest();
+        identifiesTheSignedArchSnapshotWithoutChangingTheRollingVersion();
         verifiesDebianInputWhenShaAndSizeMatch();
         rejectsTamperedDebianInputBeforeItCanBeProvisioned();
         rejectsDebianDeclaredSizeMismatchBeforeItCanBeProvisioned();
@@ -118,6 +120,23 @@ public final class DistroManifestContractTest {
                 ubuntuUml.sha256(),
                 "official ubuntu uml sha256");
         assertEquals(50_108_016L, ubuntuUml.sizeBytes(), "official ubuntu uml sizeBytes");
+    }
+
+    private static void identifiesTheSignedArchSnapshotWithoutChangingTheRollingVersion() {
+        DistroManifest arch = OfficialArchCatalog.arch();
+        assertEquals("rolling", arch.version(), "legacy Arch version");
+        assertEquals("2026-10", arch.signedSnapshot().id(), "frozen Arch input identity");
+        assertEquals(LocalDate.of(2026, 8, 5), arch.signedSnapshot().signedOn(), "upstream signing date");
+        assertEquals(
+                "68B3537F39A313B3E574D06777193F152BDBE6A6",
+                arch.signedSnapshot().signerFingerprint(),
+                "official Arch rootfs signing key");
+        assertEquals(
+                "https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+                arch.signedSnapshot().upstreamArchive().toString(),
+                "official archive discovery source");
+        assertEquals(829_367_415L, arch.sizeBytes(), "frozen archive byte count");
+        assertEquals(null, OfficialUbuntuCatalog.ubuntu().signedSnapshot(), "non-snapshot manifest");
     }
 
     private static void verifiesDebianInputWhenShaAndSizeMatch() throws Exception {

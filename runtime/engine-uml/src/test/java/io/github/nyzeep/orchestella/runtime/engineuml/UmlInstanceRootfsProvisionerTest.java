@@ -23,12 +23,14 @@ import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.GZIPOutputStream;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -975,6 +977,215 @@ public final class UmlInstanceRootfsProvisionerTest {
                         500L,
                         500L,
                         UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)));
+    }
+
+    @Test
+    public void provisionsArchWithNativeLibarchiveAndFreshInstanceAccounts() throws Exception {
+        Path workDir = tempFolder.newFolder("arch").toPath();
+        Path seed = workDir.resolve("ArchLinuxARM-aarch64.tar.gz");
+        try (var gzip = new GZIPOutputStream(Files.newOutputStream(seed))) {
+            gzip.write(new byte[1024]);
+        }
+        Path volume = workDir.resolve("arch.raw");
+        long capacity = 8L * 1024L * 1024L * 1024L;
+        AtomicReference<String> machineId = new AtomicReference<>();
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    Path stage = spec.ephemeralRootDir();
+                    String script = Files.readString(stage.resolve("um-command.sh"));
+                    assertTrue(script.contains("/usr/bin/bsdtar --numeric-owner"));
+                    assertTrue(script.contains("mount -t hostfs -o ro,"));
+                    assertTrue(script.contains("/usr/bin/userdel -r alarm"));
+                    assertTrue(script.contains("/usr/bin/usermod -p '!' root"));
+                    assertTrue(script.contains("sshd.service sshd.socket"));
+                    assertTrue(script.contains("/usr/bin/useradd -m -s /bin/bash"));
+                    assertTrue(script.contains("/usr/bin/chpasswd"));
+                    assertFalse(script.contains("/etc/apt"));
+                    assertFalse(Files.exists(stage.resolve("guest-assets/etc/pacman.conf")));
+                    assertTrue(Files.isRegularFile(stage.resolve(
+                            "guest-assets/etc/systemd/system/orchestella-guest-agent.service")));
+                    String newId = Files.readString(stage.resolve("guest-assets/etc/machine-id")).trim();
+                    assertTrue(newId.matches("[0-9a-f]{32}"));
+                    if (machineId.get() != null) {
+                        assertFalse(machineId.get().equals(newId));
+                    }
+                    machineId.set(newId);
+                    writeValidExt4Magic(spec.ubd0Path(), capacity);
+                    return new FakeProvisionProcess(
+                            0,
+                            "ORCHESTELLA_PROVISION_STEP=stage1_bsdtar\r\n"
+                                    + "ORCHESTELLA_PROVISION_STEP=bind_and_stage2\r\n"
+                                    + "ORCHESTELLA_PROVISION_STEP=syncing\r\n"
+                                    + extractSuccessTokenFromScript(script) + "\n",
+                            false,
+                            true);
+                },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+        var guestSpec = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                null, "operator", "test-value", false, null, null);
+
+        var phases = new ArrayList<UmlInstanceRootfsProvisioner.ProvisionPhase>();
+        var receipt = provisioner.provision(
+                archRequest(workDir, seed, volume, capacity, "arch-1", (id, gen) -> true, guestSpec),
+                phases::add);
+        assertEquals("arch", receipt.distroId());
+        assertEquals(sha256File(seed), receipt.rootfsSha256());
+        assertEquals(
+                List.of(
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.VERIFYING_SEED,
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.CHECKING_STORAGE,
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.STAGING_TOOLS,
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.BOOTSTRAPPING_EXTRACTOR,
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.EXTRACTING,
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.SYNCING,
+                        UmlInstanceRootfsProvisioner.ProvisionPhase.PUBLISHED),
+                phases);
+        provisioner.provision(archRequest(
+                workDir, seed, workDir.resolve("other.raw"), capacity, "arch-2",
+                (id, gen) -> true, guestSpec));
+    }
+
+    @Test
+    public void archPreflightSeparatesGuestUpgradeRoomFromHostStorage() throws Exception {
+        Path workDir = tempFolder.newFolder("arch-capacity").toPath();
+        Path seed = Files.writeString(workDir.resolve("arch.tar.gz"), "FAKE_ARCH_TAR");
+        Path volume = workDir.resolve("arch.raw");
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> { throw new AssertionError("preflight must refuse before spawn"); },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 3L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+        long gib = 1024L * 1024L * 1024L;
+
+        var guest = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class,
+                () -> provisioner.provision(archRequest(
+                        workDir, seed, volume, 2 * gib, "guest-small", (id, gen) -> true, null)));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_INSUFFICIENT_SPACE, guest.reason());
+        assertTrue(guest.getMessage().contains("upgrade"));
+        var host = assertThrows(StorageContract.InsufficientStorageException.class,
+                () -> provisioner.provision(archRequest(
+                        workDir, seed, volume, 8 * gib, "host-small", (id, gen) -> true, null)));
+        assertTrue(host.requiredBytes() > 6 * gib);
+        assertTrue(host.requiredBytes() < 8 * gib);
+        assertFalse(Files.exists(volume));
+        assertFalse(Files.exists(workDir.resolve("runtime")));
+    }
+
+    @Test
+    public void cancellingArchAssemblyStopsTheGuestAndPreservesTheVolumeBeingReplaced() throws Exception {
+        Path workDir = tempFolder.newFolder("arch-cancel").toPath();
+        Path seed = Files.writeString(workDir.resolve("arch.tar.gz"), "FAKE_ARCH_TAR");
+        Path volume = workDir.resolve("existing.raw");
+        writeValidExt4Magic(volume, 4096L);
+        byte[] original = Files.readAllBytes(volume);
+        AtomicBoolean current = new AtomicBoolean(true);
+        var runningGuest = new FakeProvisionProcess(0, "started\n", true, true);
+        var registry = new UmlRootReservationRegistry();
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    current.set(false);
+                    return runningGuest;
+                },
+                registry,
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        assertReason(UmlInstanceRootfsProvisioner.REASON_STALE_GENERATION,
+                () -> provisioner.provision(archRequest(
+                        workDir, seed, volume, 8L * 1024L * 1024L * 1024L, "cancelled",
+                        (id, gen) -> current.get(), null, true)));
+        assertFalse(runningGuest.isAlive());
+        assertFalse(registry.isReserved(volume));
+        assertArrayEquals(original, Files.readAllBytes(volume));
+        assertFalse(Files.exists(workDir.resolve("existing.raw.provision-cancelled.part")));
+        assertFalse(Files.exists(workDir.resolve("runtime/uml-provision-stage-cancelled")));
+    }
+
+    @Test
+    public void archAssemblyRequiresAnAuthorizedQaCandidate() throws Exception {
+        Path workDir = tempFolder.newFolder("arch-gate").toPath();
+        Path seed = Files.writeString(workDir.resolve("arch.tar.gz"), "FAKE_ARCH_TAR");
+        Path volume = workDir.resolve("arch.raw");
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    throw new AssertionError("an unauthorized Arch candidate must not be assembled");
+                },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        var refused = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class,
+                () -> provisioner.provision(archRequest(
+                        workDir, seed, volume, 8L * 1024L * 1024L * 1024L, "unauthorized",
+                        (id, gen) -> true, null, false, false)));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_DISTRO_REFUSED, refused.reason());
+        assertFalse(Files.exists(volume));
+    }
+
+    private static UmlInstanceRootfsProvisioner.ProvisionRequest archRequest(
+            Path workDir,
+            Path seed,
+            Path volume,
+            long capacity,
+            String generation,
+            UmlInstanceRootfsProvisioner.GenerationGuard guard,
+            UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec) throws Exception {
+        return archRequest(workDir, seed, volume, capacity, generation, guard, guestSpec, false);
+    }
+
+    private static UmlInstanceRootfsProvisioner.ProvisionRequest archRequest(
+            Path workDir,
+            Path seed,
+            Path volume,
+            long capacity,
+            String generation,
+            UmlInstanceRootfsProvisioner.GenerationGuard guard,
+            UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec,
+            boolean replaceExplicitly) throws Exception {
+        return archRequest(
+                workDir, seed, volume, capacity, generation, guard, guestSpec, replaceExplicitly, true);
+    }
+
+    private static UmlInstanceRootfsProvisioner.ProvisionRequest archRequest(
+            Path workDir,
+            Path seed,
+            Path volume,
+            long capacity,
+            String generation,
+            UmlInstanceRootfsProvisioner.GenerationGuard guard,
+            UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec,
+            boolean replaceExplicitly,
+            boolean candidateValidationAllowed) throws Exception {
+        return new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                "arch-fixture",
+                generation,
+                volume,
+                capacity,
+                "qa-uml-arch",
+                new UmlInstanceRootfsProvisioner.SeedInput(
+                        "arch", "2026-10", seed, null, null, sha256File(seed), Files.size(seed)),
+                replaceExplicitly ? UmlInstanceRootfsProvisioner.ProvisionMode.REPLACE_EXPLICIT
+                        : UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                replaceExplicitly ? "test an explicit migration" : null,
+                "/k",
+                "/s",
+                workDir.resolve("runtime"),
+                new Object(),
+                guard,
+                null,
+                5_000L,
+                500L,
+                500L,
+                500L,
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                guestSpec,
+                candidateValidationAllowed);
     }
 
     private UmlInstanceRootfsProvisioner.ProvisionRequest baseRequest(

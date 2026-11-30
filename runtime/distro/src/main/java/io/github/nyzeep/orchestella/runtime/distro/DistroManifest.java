@@ -7,6 +7,7 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.LocalDate;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Pattern;
@@ -20,6 +21,7 @@ import java.util.regex.Pattern;
 public final class DistroManifest {
     private static final Pattern ID = Pattern.compile("[a-z][a-z0-9-]{0,31}");
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
+    private static final Pattern OPENPGP_FINGERPRINT = Pattern.compile("[0-9A-F]{40}");
 
     private final String id;
     private final String version;
@@ -28,6 +30,7 @@ public final class DistroManifest {
     private final String rootfsFileName;
     private final String sha256;
     private final long sizeBytes;
+    private final SignedSnapshot signedSnapshot;
 
     public DistroManifest(
             String id,
@@ -37,6 +40,18 @@ public final class DistroManifest {
             String rootfsFileName,
             String sha256,
             long sizeBytes) {
+        this(id, version, architecture, source, rootfsFileName, sha256, sizeBytes, null);
+    }
+
+    public DistroManifest(
+            String id,
+            String version,
+            String architecture,
+            String source,
+            String rootfsFileName,
+            String sha256,
+            long sizeBytes,
+            SignedSnapshot signedSnapshot) {
         this.id = requirePattern("id", id, ID);
         this.version = requireNonBlank("version", version);
         this.architecture = requireArchitecture(architecture);
@@ -47,6 +62,10 @@ public final class DistroManifest {
             throw new IllegalArgumentException("sizeBytes must be positive");
         }
         this.sizeBytes = sizeBytes;
+        if (signedSnapshot != null) {
+            requireFixedHttpsSource(signedSnapshot.upstreamArchive().toString(), this.rootfsFileName);
+        }
+        this.signedSnapshot = signedSnapshot;
     }
 
     public String id() {
@@ -75,6 +94,27 @@ public final class DistroManifest {
 
     public long sizeBytes() {
         return sizeBytes;
+    }
+
+    /** Upstream signature evidence for this digest, when the catalog records a signed snapshot. */
+    public SignedSnapshot signedSnapshot() {
+        return signedSnapshot;
+    }
+
+    /** The discovery URL is for provenance. Assembly verifies the pinned size and SHA-256. */
+    public record SignedSnapshot(
+            String id,
+            URI upstreamArchive,
+            LocalDate signedOn,
+            String signerFingerprint,
+            String signatureSha256) {
+        public SignedSnapshot {
+            requireNonBlank("snapshot id", id);
+            Objects.requireNonNull(upstreamArchive, "upstreamArchive");
+            Objects.requireNonNull(signedOn, "signedOn");
+            requirePattern("signerFingerprint", signerFingerprint, OPENPGP_FINGERPRINT);
+            requirePattern("signatureSha256", signatureSha256, SHA256);
+        }
     }
 
     /**

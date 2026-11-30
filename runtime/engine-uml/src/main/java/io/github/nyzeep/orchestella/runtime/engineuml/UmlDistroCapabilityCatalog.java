@@ -1,5 +1,7 @@
 package io.github.nyzeep.orchestella.runtime.engineuml;
 
+import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialArchCatalog;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
@@ -22,6 +24,7 @@ public final class UmlDistroCapabilityCatalog {
 
     public enum DistroProfileStatus {
         CREATABLE,
+        QA_CANDIDATE,
         REFUSED
     }
 
@@ -47,7 +50,9 @@ public final class UmlDistroCapabilityCatalog {
             String expectedSha256,
             long expectedSizeBytes,
             List<KernelRequirementGap> missingRequirements,
-            String summary) {
+            String summary,
+            DistroManifest.SignedSnapshot signedSnapshot,
+            int requiredHostPageSizeBytes) {
         public DistroGateVerdict {
             Objects.requireNonNull(distroId, "distroId");
             Objects.requireNonNull(version, "version");
@@ -57,8 +62,30 @@ public final class UmlDistroCapabilityCatalog {
             summary = summary == null ? "" : summary;
         }
 
+        public DistroGateVerdict(
+                String distroId,
+                String version,
+                KernelProfile profile,
+                DistroProfileStatus status,
+                String expectedFileName,
+                String expectedSha256,
+                long expectedSizeBytes,
+                List<KernelRequirementGap> missingRequirements,
+                String summary) {
+            this(distroId, version, profile, status, expectedFileName, expectedSha256,
+                    expectedSizeBytes, missingRequirements, summary, null, 0);
+        }
+
         public boolean isCreatable() {
             return status == DistroProfileStatus.CREATABLE;
+        }
+
+        public boolean canRunInQa(boolean candidateValidationAllowed) {
+            return isCreatable() || (candidateValidationAllowed && status == DistroProfileStatus.QA_CANDIDATE);
+        }
+
+        public boolean allowsHostPageSize(int pageSizeBytes) {
+            return requiredHostPageSizeBytes == 0 || requiredHostPageSizeBytes == pageSizeBytes;
         }
     }
 
@@ -174,14 +201,10 @@ public final class UmlDistroCapabilityCatalog {
                             KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT),
                     "Ubuntu 24.04 LTS requires systemd (MEMCG/CGROUP_PIDS/USER_NS/PID_NS/AUTOFS_FS/BPF_SYSCALL/PSI) and lacks /bin/busybox for embedded init."),
             "arch",
-            new DistroGateVerdict(
-                    "arch",
-                    "rolling",
+            archVerdict(
                     KernelProfile.FAST_UP_ARM64,
                     DistroProfileStatus.REFUSED,
-                    "ArchLinuxARM-aarch64-latest.tar.gz",
-                    "42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319",
-                    829_367_415L,
+                    0,
                     List.of(
                             KernelRequirementGap.MISSING_SECURITY_LANDLOCK,
                             KernelRequirementGap.MISSING_CGROUP_MEMCG,
@@ -226,16 +249,24 @@ public final class UmlDistroCapabilityCatalog {
                     List.of(),
                     "Ubuntu 24.04.5 LTS (noble) derived .tar.gz rootfs with native systemd /sbin/init is verified creatable on full-profile."),
             "arch",
-            new DistroGateVerdict(
-                    "arch",
-                    "rolling",
+            archVerdict(
                     KernelProfile.FULL_SMP_ARM64,
-                    DistroProfileStatus.REFUSED,
-                    "ArchLinuxARM-aarch64-latest.tar.gz",
-                    "42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319",
-                    829_367_415L,
+                    DistroProfileStatus.QA_CANDIDATE,
+                    4096,
                     List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
-                    "Arch Linux ARM kernel requirements are compiled in full-profile; rootfs provisioning and runtime verification remain unverified."));
+                    "Arch Linux ARM is a signed 4 KB full-profile QA candidate pending default pacman sandbox, upgrade, and restore validation."));
+
+    private static DistroGateVerdict archVerdict(
+            KernelProfile profile,
+            DistroProfileStatus status,
+            int requiredHostPageSizeBytes,
+            List<KernelRequirementGap> gaps,
+            String summary) {
+        DistroManifest arch = OfficialArchCatalog.arch();
+        return new DistroGateVerdict(
+                arch.id(), arch.version(), profile, status, arch.rootfsFileName(), arch.sha256(),
+                arch.sizeBytes(), gaps, summary, arch.signedSnapshot(), requiredHostPageSizeBytes);
+    }
 
     private UmlDistroCapabilityCatalog() {}
 
@@ -264,6 +295,17 @@ public final class UmlDistroCapabilityCatalog {
             throws DistroNotCreatableException {
         DistroGateVerdict verdict = evaluate(distroId, profile);
         if (!verdict.isCreatable()) {
+            throw new DistroNotCreatableException(verdict);
+        }
+        return verdict;
+    }
+
+    /** For the assembler, after the caller authorizes the build and device. */
+    public static DistroGateVerdict requireProvisionable(
+            String distroId, KernelProfile profile, boolean candidateValidationAllowed)
+            throws DistroNotCreatableException {
+        DistroGateVerdict verdict = evaluate(distroId, profile);
+        if (!verdict.canRunInQa(candidateValidationAllowed)) {
             throw new DistroNotCreatableException(verdict);
         }
         return verdict;
@@ -327,8 +369,8 @@ public final class UmlDistroCapabilityCatalog {
                     "/sbin/init",
                     true,
                     true,
-                    UmlLaunchSpec.DEFAULT_MEMORY_MB,
-                    UmlInstanceRootfsProvisioner.DEFAULT_PROVISION_TIMEOUT_MS));
+                    768,
+                    UmlInstanceRootfsProvisioner.DEFAULT_ARCH_PROVISION_TIMEOUT_MS));
 
     /**
      * Resolves the converged runtime profile (rootfs archive format, native init path, provisioning

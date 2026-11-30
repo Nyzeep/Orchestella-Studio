@@ -8,12 +8,15 @@ import static org.junit.Assert.fail;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.time.Clock;
 import java.util.List;
 import org.junit.Rule;
@@ -70,6 +73,37 @@ public final class DistroInstanceCreatorTest {
 
         assertFalse(Files.exists(privateDirectory.resolve("distro-inputs")));
         assertTrue(store.list().isEmpty());
+    }
+
+    @Test
+    public void stagedInputIsVerifiedWithoutReplacingTheDownload() throws Exception {
+        Path privateDirectory = temporaryFolder.newFolder("staged-private").toPath();
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(privateDirectory.resolve("instances"));
+        DistroInstanceCreator creator = new DistroInstanceCreator(
+                debianManifest(), new InstanceLifecycle.Controller(store, Clock.systemUTC()), privateDirectory);
+        Path inputs = Files.createDirectory(privateDirectory.resolve("distro-inputs"));
+        Path archive = inputs.resolve("rootfs.tar.xz");
+        Files.write(archive, "wrong-debian".getBytes(StandardCharsets.UTF_8));
+
+        try {
+            creator.createFromStagedArchive(VmHardwareConfig.defaultConfig(),
+                    InstanceUserConfig.defaultRoot(), null, null, null);
+            fail("a same-size invalid staged archive must be rejected");
+        } catch (DistroManifest.InputRejectedException expected) {
+            assertEquals("rootfs-checksum-mismatch", expected.reason());
+        }
+        assertFalse(Files.exists(privateDirectory.resolve("root-volumes")));
+        assertTrue(store.list().isEmpty());
+
+        Files.write(archive, "valid-debian".getBytes(StandardCharsets.UTF_8));
+        FileTime downloadTime = FileTime.from(Instant.parse("2026-10-01T00:00:00Z"));
+        Files.setLastModifiedTime(archive, downloadTime);
+        InstanceLifecycle.Instance created = creator.createFromStagedArchive(
+                VmHardwareConfig.defaultConfig(), InstanceUserConfig.defaultRoot(), null, null, null);
+
+        assertEquals(downloadTime, Files.getLastModifiedTime(archive));
+        assertEquals("valid-debian", new String(Files.readAllBytes(archive), StandardCharsets.UTF_8));
+        assertEquals(created.id(), store.load(created.id()).id());
     }
 
     @Test

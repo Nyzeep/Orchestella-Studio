@@ -29,6 +29,7 @@ import java.util.function.LongSupplier;
 public final class StandaloneUmlPreflightProbe {
     public static final long DEFAULT_TIMEOUT_MS = 1_500L;
     public static final long FULL_PROFILE_TIMEOUT_MS = 5_000L;
+    private static final long ARCH_SEED_PREFLIGHT_TIMEOUT_MS = 30_000L;
     private static final List<String> REQUIRED_LIBRARIES = List.of(
             "libuml_kernel.so",
             "libuml_stub.so",
@@ -79,6 +80,10 @@ public final class StandaloneUmlPreflightProbe {
         long timeoutMs = profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
                 ? FULL_PROFILE_TIMEOUT_MS
                 : DEFAULT_TIMEOUT_MS;
+        if (profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+                && requireRootfsSeed && "arch".equalsIgnoreCase(distroId)) {
+            timeoutMs = ARCH_SEED_PREFLIGHT_TIMEOUT_MS;
+        }
         return new StandaloneUmlPreflightProbe(
                 () -> probeAndroid(appContext, profile, distroId, requireRootfsSeed),
                 timeoutMs,
@@ -145,6 +150,11 @@ public final class StandaloneUmlPreflightProbe {
         return Math.max(0L, (monotonicNanos.getAsLong() - startNanos) / 1_000_000L);
     }
 
+    public static boolean isDistroValidationBuild() {
+        return BuildConfig.IS_ISOLATED_QA_BUILD
+                && "io.github.nyzeep.orchestella.qa.w0207".equals(BuildConfig.APPLICATION_ID);
+    }
+
     private static ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight probeAndroid(
             Context appContext,
             UmlDistroCapabilityCatalog.KernelProfile profile,
@@ -178,6 +188,13 @@ public final class StandaloneUmlPreflightProbe {
                     0L,
                     "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH
                             + "] 完整档 UML 内核仅允许在隔离 QA 通道运行");
+        }
+        if ("arch".equals(runtimeProfile.distroId())) {
+            ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight distroCheck =
+                    checkDistroProfile(runtimeProfile.verdict(), pageSize, isDistroValidationBuild());
+            if (distroCheck != null) {
+                return distroCheck;
+            }
         }
         String nativeDir = appContext.getApplicationInfo().nativeLibraryDir;
         if (nativeDir == null || nativeDir.isBlank()) {
@@ -347,15 +364,10 @@ public final class StandaloneUmlPreflightProbe {
                     "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH
                             + "] 完整档 UML 内核仅允许在隔离 QA 通道运行");
         }
-        try {
-            UmlDistroCapabilityCatalog.requireCreatable(distroId, profile);
-        } catch (UmlDistroCapabilityCatalog.DistroNotCreatableException refused) {
-            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
-                    hostPageSize,
-                    0L,
-                    "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH + "] "
-                            + refused.getMessage());
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight distroCheck =
+                checkDistroProfile(runtimeProfile.verdict(), hostPageSize, false);
+        if (distroCheck != null) {
+            return distroCheck;
         }
         return evaluateProfilePreflight(
                 profile,
@@ -366,6 +378,29 @@ public final class StandaloneUmlPreflightProbe {
                 hasRootfsSeed,
                 requireRootfsSeed,
                 isolatedQaChannelAllowed);
+    }
+
+    private static ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight checkDistroProfile(
+            UmlDistroCapabilityCatalog.DistroGateVerdict verdict,
+            int hostPageSize,
+            boolean candidateValidationAllowed) {
+        if (!verdict.canRunInQa(candidateValidationAllowed)) {
+            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
+                    hostPageSize,
+                    0L,
+                    "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH + "] "
+                            + new UmlDistroCapabilityCatalog.DistroNotCreatableException(verdict).getMessage());
+        }
+        if (!verdict.allowsHostPageSize(hostPageSize)) {
+            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
+                    hostPageSize,
+                    0L,
+                    verdict.distroId() + " 在此 UML 内核档位要求 "
+                            + verdict.requiredHostPageSizeBytes() + " B 宿主页");
+        }
+        return null;
     }
 
     /** Pure-JVM profile preflight check returning explicit failure codes without fallback. */

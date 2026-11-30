@@ -909,10 +909,13 @@ private fun IdentityCard(state: WizardUiState, controller: WizardScreenModel) {
                 .testTag("wizard:hostname-input"),
         )
         Oe3SwitchRow(
-            title = stringResource(R.string.wizard_identity_sudo),
+            title = stringResource(
+                if (state.startup.sudoSupported) R.string.wizard_identity_sudo
+                else R.string.wizard_identity_sudo_arch_unavailable,
+            ),
             checked = state.startup.sudo,
             onCheckedChange = controller::onSudoChange,
-            enabled = !state.isCreating,
+            enabled = !state.isCreating && state.startup.sudoSupported,
         )
     }
 }

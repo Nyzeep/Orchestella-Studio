@@ -384,6 +384,7 @@
     <string name="wizard_identity_username_hint">Linux 用户名</string>
     <string name="wizard_identity_hostname_hint">主机名</string>
     <string name="wizard_identity_sudo">允许此用户使用 sudo</string>
+    <string name="wizard_identity_sudo_arch_unavailable">Arch Linux ARM 快照未预装 sudo</string>
     <string name="wizard_identity_username_error">用户名须以小写字母或下划线开头，仅包含小写字母、数字、下划线和连字符。</string>
     <string name="wizard_identity_hostname_blank">请填写主机名。</string>
     <string name="wizard_identity_hostname_invalid">主机名须为有效的字母、数字或连字符标签。</string>
