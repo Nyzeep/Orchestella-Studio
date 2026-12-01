@@ -741,21 +741,22 @@ data class HardwareUi(
 )
 
 /**
- * W02·03：UML vCPU 有效可选值提示的可见性判定（守卫测试锁定）。
- * 仅当执行策略投影存在、选中软件（UML）策略、且该发行版在 UML 任一内核档位
- * （快启 UP 或完整 SMP）可建时显示——Debian 这类 systemd 发行版只在完整档可建，
- * 故必须按「任一档可建」判定而不是只看快启档。AVF（硬件虚拟化）走单核专用提示。
+ * W02·03 / W02·11：UML vCPU 有效可选值提示的可见性判定（守卫测试锁定）。
+ * 仅当执行策略投影存在、实际选中独立 UML（USER_MODE_KERNEL）策略、且该发行版在 UML
+ * 任一内核档位可建或已解析到 QA 候选档位时显示；公开版默认的 QEMU（SOFTWARE_VIRTUALIZATION）
+ * 与 AVF（HARDWARE_VIRTUALIZATION）均不暴露 UML 提示。
  */
 internal fun cpuUmlNoticeFor(
     executionStrategy: ExecutionStrategyUi?,
     distroId: String,
 ): Boolean = executionStrategy != null &&
     executionStrategy.selectedStrategy ==
-    FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION &&
-    (UmlDistroCapabilityCatalog.evaluate(
-        distroId,
-        UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
-    ).isCreatable() ||
+    FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+    (executionStrategy.resolvedUmlKernelProfile != null ||
+        UmlDistroCapabilityCatalog.evaluate(
+            distroId,
+            UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+        ).isCreatable() ||
         UmlDistroCapabilityCatalog.evaluate(
             distroId,
             UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,

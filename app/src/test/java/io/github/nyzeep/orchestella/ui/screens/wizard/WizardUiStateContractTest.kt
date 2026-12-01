@@ -365,11 +365,16 @@ class WizardUiStateContractTest {
     // ---------- W02·03 UML vCPU 有效可选值提示 ----------
 
     @Test
-    fun cpuUmlNoticeVisibleOnlyForSoftwareStrategyOnUmlCreatableDistro() {
-        // 软件策略 + UML 可建发行版 → 提示可见。
-        val software = strategyUi(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
-        assertTrue(cpuUmlNoticeFor(software, "debian"))
-        assertTrue(cpuUmlNoticeFor(software, "alpine"))
+    fun cpuUmlNoticeVisibleOnlyForUmlStrategyOnUmlCreatableDistro() {
+        // 独立 UML 策略 + UML 可建发行版 → 提示可见。
+        val uml = strategyUi(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        assertTrue(cpuUmlNoticeFor(uml, "debian"))
+        assertTrue(cpuUmlNoticeFor(uml, "alpine"))
+
+        // 公开默认 QEMU（软件虚拟化）策略绝不向用户暴露 UML vCPU 提示。
+        val qemu = strategyUi(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+        assertFalse(cpuUmlNoticeFor(qemu, "debian"))
+        assertFalse(cpuUmlNoticeFor(qemu, "alpine"))
 
         // 硬件虚拟化策略走 AVF 单核专用提示，不显示 UML 档位说明。
         assertFalse(cpuUmlNoticeFor(strategyUi(FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION), "debian"))
@@ -377,9 +382,9 @@ class WizardUiStateContractTest {
         // 策略投影缺席（无执行策略卡）→ 不渲染。
         assertFalse(cpuUmlNoticeFor(null, "debian"))
 
-        // UML 快启档不可建的发行版 → 不渲染（避免冒充不适用档位）。
+        // UML 不可建的发行版 → 不渲染（避免冒充不适用档位）。
         val notCreatableId = "definitely-not-a-distro-id"
-        assertFalse(cpuUmlNoticeFor(software, notCreatableId))
+        assertFalse(cpuUmlNoticeFor(uml, notCreatableId))
 
         // 裸 facts（无策略卡）的默认投影 → 提示隐藏，截图零漂移。
         val bareState = WizardUiState.of(model, WizardFacts())
