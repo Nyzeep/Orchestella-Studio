@@ -1116,9 +1116,9 @@ public final class UmlInstanceRootfsProvisionerTest {
 
     @Test
     public void rpmAssemblyRequiresNativeInitFromTheStagedSeedWithoutPackageTransactions() throws Exception {
-        for (String distroId : List.of("almalinux", "rocky")) {
+        for (String distroId : List.of("almalinux", "rocky", "fedora")) {
             Path workDir = tempFolder.newFolder("rpm-" + distroId).toPath();
-            Path seed = Files.writeString(workDir.resolve(distroId + "-9.9.tar.gz"), "FAKE_RPM_TAR");
+            Path seed = Files.writeString(workDir.resolve(distroId + "-seed.tar.gz"), "FAKE_RPM_TAR");
             AtomicReference<String> script = new AtomicReference<>();
             UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
                     (spec, cols, rows) -> {
@@ -1144,11 +1144,45 @@ public final class UmlInstanceRootfsProvisionerTest {
             // The bootstrap must carry the glibc loader closure of the distro's own tar.
             assertTrue(distroId, generated.contains("usr/lib64/libselinux.so.*"));
             assertTrue(distroId, generated.contains("usr/lib64/libc.so.*"));
+            // Fedora 45 builds libselinux against libsepol.so.2 and libgcc_s; without them the
+            // chrooted GNU tar cannot start (found on device 2026-12-01).
+            assertTrue(distroId, generated.contains("usr/lib64/libsepol.so.*"));
+            // libgcc_s.so.1 links to libgcc_s-16-*.so.1, so the family glob is required.
+            assertTrue(distroId, generated.contains("usr/lib64/libgcc_s*"));
             assertTrue(distroId, generated.contains("usermod -p '!' root"));
             assertTrue(distroId, generated.contains("var/lib/rpm/rpmdb.sqlite"));
             assertTrue(distroId, generated.contains("test -x /sbin/init"));
             assertFalse(distroId, generated.contains("dnf install"));
+            // The shared RPM guest accepts either RPM database location and either dnf5
+            // repository directory, so Fedora 45 never needs a separate script branch.
+            assertTrue(distroId, generated.contains("/mnt/target/usr/lib/sysimage/rpm/rpmdb.sqlite"));
+            assertTrue(distroId, generated.contains("/mnt/target/etc/yum.repos.d"));
+            assertTrue(distroId, generated.contains("/mnt/target/usr/share/dnf5/repos.d"));
+            assertTrue(distroId, generated.contains("verify_dnf_repos"));
         }
+    }
+
+    @Test
+    public void fedoraPayloadBudgetRaisesHostStorageAboveTheRockyFloor() throws Exception {
+        Path workDir = tempFolder.newFolder("rpm-fedora-budget").toPath();
+        Path seed = Files.writeString(workDir.resolve("fedora-seed.tar.gz"), "FAKE_RPM_TAR");
+        Path volume = workDir.resolve("fedora.raw");
+        long gib = 1024L * 1024L * 1024L;
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> { throw new AssertionError("preflight must refuse before spawn"); },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 5L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        // 600 MiB of Fedora payload + 512 MiB metadata + the 4 GiB upgrade reserve exceed a
+        // 5 GiB host budget, while Rocky's 280 MiB block still fits inside it.
+        var host = assertThrows(StorageContract.InsufficientStorageException.class,
+                () -> provisioner.provision(rpmRequest(
+                        "fedora", workDir, seed, volume, 8 * gib, "host-small", (id, gen) -> true)));
+        assertTrue(host.requiredBytes() > 5 * gib);
+        assertTrue(host.requiredBytes() < 6 * gib);
+        assertFalse(Files.exists(volume));
     }
 
     @Test
@@ -1171,6 +1205,126 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertEquals(UmlInstanceRootfsProvisioner.REASON_DISTRO_REFUSED, refused.reason());
     }
 
+    @Test
+    public void rpmBootstrapUsesSinglePassClosureCapturesRealExitCodeAndExcludesSelinuxXattrs()
+            throws Exception {
+        Path workDir = tempFolder.newFolder("rpm-bootstrap-single-pass").toPath();
+        Path seed = Files.writeString(workDir.resolve("fedora-seed.tar.gz"), "FAKE_RPM_TAR");
+        AtomicReference<String> script = new AtomicReference<>();
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    String generated = Files.readString(spec.ephemeralRootDir().resolve("um-command.sh"));
+                    script.set(generated);
+                    writeValidExt4Magic(spec.ubd0Path(), 8L * 1024L * 1024L * 1024L);
+                    return new FakeProvisionProcess(
+                            0, extractSuccessTokenFromScript(generated) + "\n", false, true);
+                },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        provisioner.provision(rpmRequest(
+                "fedora", workDir, seed, workDir.resolve("fedora.raw"),
+                8L * 1024L * 1024L * 1024L, "rpm-single-pass", (id, gen) -> true));
+
+        String generated = script.get();
+        int fnStart = generated.indexOf("bootstrap_gnutar() {");
+        assertTrue("missing bootstrap_gnutar function", fnStart >= 0);
+        int fnEnd = generated.indexOf("\n}\n", fnStart);
+        assertTrue("unterminated bootstrap_gnutar function", fnEnd > fnStart);
+        String bootstrapBody = generated.substring(fnStart, fnEnd);
+
+        int tarPasses = 0;
+        int searchFrom = 0;
+        String tarPipe = "stream_tar | \"$BB\" tar";
+        while ((searchFrom = bootstrapBody.indexOf(tarPipe, searchFrom)) >= 0) {
+            tarPasses++;
+            searchFrom += tarPipe.length();
+        }
+        assertEquals("bootstrap_gnutar must extract the closure in a single tar pass", 1, tarPasses);
+        assertTrue("single-pass closure must include libgcc_s*",
+                bootstrapBody.contains("\"${prefix}usr/lib64/libgcc_s*\""));
+        assertTrue("bootstrap check must capture the real exit code",
+                generated.contains("bs_rc=$?"));
+        assertTrue("bootstrap failure must propagate bs_rc",
+                generated.contains("fail_prov gnutar_bootstrap \"$bs_rc\""));
+        assertFalse("bootstrap failure must not hardcode exit code 1",
+                generated.contains("fail_prov gnutar_bootstrap 1"));
+        assertTrue("stage2 extraction must gate security.selinux exclusion on kernel SELinux LSM",
+                generated.contains("selinux_xattr_opt='--xattrs-exclude=security.selinux'")
+                        && generated.contains("/sys/fs/selinux")
+                        && generated.contains("/sys/kernel/security/lsm")
+                        && generated.contains("$selinux_xattr_opt"));
+    }
+
+    @Test
+    public void rpmProvisioningNeverWritesAptMirrorConfigEvenWhenGuestSpecCarriesOne()
+            throws Exception {
+        byte[] aptMirror = "deb https://mirrors.example.com/debian/ trixie main\n"
+                .getBytes(StandardCharsets.UTF_8);
+        UmlInstanceRootfsProvisioner.GuestProvisionSpec mirrorSpec =
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        null, null, null, false, "sources.list", aptMirror);
+
+        for (String distroId : List.of("almalinux", "rocky", "fedora")) {
+            Path workDir = tempFolder.newFolder("rpm-no-apt-" + distroId).toPath();
+            Path seed = Files.writeString(workDir.resolve(distroId + "-seed.tar.gz"), "FAKE_RPM_TAR");
+            AtomicReference<String> script = new AtomicReference<>();
+            AtomicBoolean aptStaged = new AtomicBoolean(false);
+            UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                    (spec, cols, rows) -> {
+                        Path stageDir = spec.ephemeralRootDir();
+                        aptStaged.set(Files.exists(stageDir.resolve("guest-assets/etc/apt")));
+                        String generated = Files.readString(stageDir.resolve("um-command.sh"));
+                        script.set(generated);
+                        writeValidExt4Magic(spec.ubd0Path(), 8L * 1024L * 1024L * 1024L);
+                        return new FakeProvisionProcess(
+                                0, extractSuccessTokenFromScript(generated) + "\n", false, true);
+                    },
+                    new UmlRootReservationRegistry(),
+                    debianToolchainStager(),
+                    path -> 16L * 1024L * 1024L * 1024L,
+                    FIXED_CLOCK);
+
+            provisioner.provision(rpmRequest(
+                    distroId, workDir, seed, workDir.resolve(distroId + ".raw"),
+                    8L * 1024L * 1024L * 1024L, "rpm-no-apt-" + distroId,
+                    (id, gen) -> true, true, mirrorSpec));
+
+            assertFalse(distroId + " must not stage guest-assets/etc/apt", aptStaged.get());
+            assertFalse(distroId + " script must not touch /etc/apt/", script.get().contains("/etc/apt/"));
+        }
+    }
+
+    @Test
+    public void provisionFailureExtractsOrcProvDetailLinesCleanly() throws Exception {
+        Path workDir = tempFolder.newFolder("rpm-prov-detail").toPath();
+        Path seed = Files.writeString(workDir.resolve("fedora-seed.tar.gz"), "FAKE_RPM_TAR");
+        String guestOutput = String.join("\n",
+                "ORCHESTELLA_PROVISION_STEP=stage1_gnutar",
+                "ORC_PROV_DETAIL=loader:/usr/bin/tar: error while loading shared libraries: libgcc_s.so.1",
+                "ORC_PROV_DETAIL=lib64:libc.so.6,libselinux.so.1",
+                "ORCHESTELLA_UML_PROVISION_FAIL step=gnutar_bootstrap rc=127") + "\n";
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> new FakeProvisionProcess(1, guestOutput, false, true),
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        var failure = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class,
+                () -> provisioner.provision(rpmRequest(
+                        "fedora", workDir, seed, workDir.resolve("fedora.raw"),
+                        8L * 1024L * 1024L * 1024L, "rpm-detail", (id, gen) -> true)));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_GUEST_FAILED, failure.reason());
+        assertTrue("expected failure step and ORC_PROV_DETAIL in diagnostic: " + failure.getMessage(),
+                failure.getMessage().contains(
+                        "ORCHESTELLA_UML_PROVISION_FAIL step=gnutar_bootstrap rc=127 "
+                                + "[loader:/usr/bin/tar: error while loading shared libraries: libgcc_s.so.1 "
+                                + "| lib64:libc.so.6,libselinux.so.1]"));
+    }
+
     private static UmlInstanceRootfsProvisioner.ProvisionRequest rpmRequest(
             String distroId,
             Path workDir,
@@ -1179,7 +1333,7 @@ public final class UmlInstanceRootfsProvisionerTest {
             long capacity,
             String generation,
             UmlInstanceRootfsProvisioner.GenerationGuard guard) throws Exception {
-        return rpmRequest(distroId, workDir, seed, volume, capacity, generation, guard, true);
+        return rpmRequest(distroId, workDir, seed, volume, capacity, generation, guard, true, null);
     }
 
     private static UmlInstanceRootfsProvisioner.ProvisionRequest rpmRequest(
@@ -1191,6 +1345,20 @@ public final class UmlInstanceRootfsProvisionerTest {
             String generation,
             UmlInstanceRootfsProvisioner.GenerationGuard guard,
             boolean candidateValidationAllowed) throws Exception {
+        return rpmRequest(
+                distroId, workDir, seed, volume, capacity, generation, guard, candidateValidationAllowed, null);
+    }
+
+    private static UmlInstanceRootfsProvisioner.ProvisionRequest rpmRequest(
+            String distroId,
+            Path workDir,
+            Path seed,
+            Path volume,
+            long capacity,
+            String generation,
+            UmlInstanceRootfsProvisioner.GenerationGuard guard,
+            boolean candidateValidationAllowed,
+            UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec) throws Exception {
         return new UmlInstanceRootfsProvisioner.ProvisionRequest(
                 distroId + "-fixture",
                 generation,
@@ -1198,7 +1366,13 @@ public final class UmlInstanceRootfsProvisionerTest {
                 capacity,
                 "qa-uml-" + distroId,
                 new UmlInstanceRootfsProvisioner.SeedInput(
-                        distroId, "9.9", seed, null, null, sha256File(seed), Files.size(seed)),
+                        distroId,
+                        "fedora".equals(distroId) ? "45" : "9.9",
+                        seed,
+                        null,
+                        null,
+                        sha256File(seed),
+                        Files.size(seed)),
                 UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
                 null,
                 "/k",
@@ -1212,7 +1386,7 @@ public final class UmlInstanceRootfsProvisionerTest {
                 500L,
                 500L,
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-                null,
+                guestSpec,
                 candidateValidationAllowed);
     }
 

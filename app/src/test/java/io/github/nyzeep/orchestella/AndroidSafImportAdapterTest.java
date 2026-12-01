@@ -9,6 +9,7 @@ import static org.junit.Assert.fail;
 import android.net.Uri;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
@@ -199,6 +200,37 @@ public class AndroidSafImportAdapterTest {
         assertTrue(restored.isProvisionedFor(legacy.sha256()));
         assertFalse(restored.isProvisionedFor(OfficialRockyLinuxCatalog.rockyUmlFull().sha256()));
         assertSameFileBytes(originalVolume, restored.rootVolume());
+        assertEquals(LaunchTimeline.CredentialsOnlyOutcome.HIT, QemuLaunchEvidence.credentialsOnlyOutcome(
+                workDir.resolve("metadata"), restored.id(), legacy.rootfsFileName()));
+    }
+
+    @Test
+    public void restoresFedora43WithItsOwnEvidenceAndNotTheFortyFiveUmlSeed() throws Exception {
+        var legacy = OfficialFedoraCatalog.fedora();
+        Path originalVolume = workDir.resolve("fedora-43.raw");
+        createSparseFile(originalVolume, 512L * 1024L, "FEDORA_43_USER_DATA".getBytes(StandardCharsets.UTF_8));
+        InstanceLifecycle.Instance original = controller.create(
+                new InstanceLifecycle.DistroReference("fedora", "43"), originalVolume);
+        controller.beginProvisioning(original.id());
+        controller.completeProvisioning(original.id());
+        original = controller.recordProvisioning(original.id(),
+                new InstanceLifecycle.ProvisioningEvidence(1, legacy.sha256(), CLOCK.millis()));
+
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new AndroidSafExportAdapter(uri -> archive, CLOCK).exportToDocumentUri(original, dummyUri());
+        InstanceLifecycle.Instance restored = new AndroidSafImportAdapter(
+                uri -> new ByteArrayInputStream(archive.toByteArray()), CLOCK)
+                .importArchiveToStorage(dummyUri(), workDir, controller);
+
+        assertEquals("fedora", restored.distro().id());
+        assertEquals("43", restored.distro().version());
+        assertFalse(original.id().equals(restored.id()));
+        assertTrue(restored.isProvisionedFor(legacy.sha256()));
+        assertFalse(restored.isProvisionedFor(OfficialFedoraCatalog.fedoraUmlFull().sha256()));
+        assertSameFileBytes(originalVolume, restored.rootVolume());
+        // The UML 45 seed is a different immutable input; restoring a 43 volume must not
+        // inherit the QA candidate's identity.
+        assertFalse(legacy.sha256().equals(OfficialFedoraCatalog.fedoraUmlFull().sha256()));
         assertEquals(LaunchTimeline.CredentialsOnlyOutcome.HIT, QemuLaunchEvidence.credentialsOnlyOutcome(
                 workDir.resolve("metadata"), restored.id(), legacy.rootfsFileName()));
     }

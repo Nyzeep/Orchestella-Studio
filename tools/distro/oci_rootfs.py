@@ -61,6 +61,20 @@ WHITEOUT_PREFIX = ".wh."
 OPAQUE_MARKER = ".wh..wh..opq"
 MAX_METADATA_BYTES = 8 * 1024 * 1024
 
+# RPM moved its sqlite database out of /var/lib/rpm in Fedora 41; both locations
+# are still valid across the pinned catalog (Alma/Rocky use the legacy path).
+RPMDB_ENTRY_PATHS = ("usr/lib/sysimage/rpm/rpmdb.sqlite", "var/lib/rpm/rpmdb.sqlite")
+
+# Repository definition directories the package managers actually read. dnf4 and
+# dnf5 both use /etc/yum.repos.d; dnf5 adds /usr/share/dnf5/repos.d, which is the
+# only place Fedora >= 41 keeps its distribution repositories.
+REPO_DIRECTORIES = ("etc/yum.repos.d/", "usr/share/dnf5/repos.d/")
+
+# dnf5 (Fedora 41+) still exports ``/usr/bin/dnf`` as a symlink; the three paths
+# below are the only entry points the pinned catalog installs.
+PACKAGE_MANAGER_PATHS = ("usr/bin/dnf", "usr/bin/dnf5", "usr/bin/microdnf")
+SELINUX_POLICY_STORE = "usr/share/selinux/targeted"
+
 # PAX records that tarfile regenerates from TarInfo fields; replaying the stale
 # copies would duplicate or contradict the freshly written values.
 _MANAGED_PAX_KEYS = frozenset({"path", "linkpath", "size", "mtime", "uid", "gid", "uname", "gname"})
@@ -169,28 +183,55 @@ class RegistryBlobStore(BlobStore):
         self._token: str | None = None
 
     # -- auth & transport -------------------------------------------------- #
-    def _pull_token(self) -> str:
-        if self._token is None:
-            query = urllib.parse.urlencode(
-                {"service": self.registry, "scope": f"repository:{self.repository}:pull"}
-            )
-            url = f"https://{self.registry}/v2/auth?{query}"
-            try:
-                with urllib.request.urlopen(url, timeout=60) as response:
-                    self._token = json.load(response)["token"]
-            except (urllib.error.URLError, OSError, KeyError, ValueError) as error:
-                raise OciError("REGISTRY_AUTH_FAILED", str(error)) from error
-        return self._token
+    @staticmethod
+    def _parse_challenge(header: str | None) -> dict[str, str] | None:
+        """Split a ``WWW-Authenticate: Bearer realm="...",service="..."`` header."""
+        if not header:
+            return None
+        scheme, _, rest = header.partition(" ")
+        if scheme.strip().lower() != "bearer":
+            return None
+        fields = dict(re.findall(r'([A-Za-z_]+)\s*=\s*"([^"]*)"', rest))
+        return fields or None
+
+    def _token_from_challenge(self, challenge: dict[str, str]) -> str:
+        realm = challenge.get("realm")
+        if not realm:
+            raise OciError("REGISTRY_AUTH_FAILED", "challenge without realm")
+        query = {key: challenge[key] for key in ("service", "scope") if key in challenge}
+        url = f"{realm}?{urllib.parse.urlencode(query)}" if query else realm
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                payload = json.load(response)
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise OciError("REGISTRY_AUTH_FAILED", str(error)) from error
+        token = payload.get("token") or payload.get("access_token")
+        if not token:
+            raise OciError("REGISTRY_AUTH_FAILED", "token absent from auth response")
+        return token
 
     def _request(self, path: str, accept: str) -> urllib.response.addinfourl:  # type: ignore[name-defined]
-        request = urllib.request.Request(
-            f"https://{self.registry}/v2/{self.repository}/{path}",
-            headers={"Authorization": f"Bearer {self._pull_token()}", "Accept": accept},
-        )
-        try:
-            return urllib.request.urlopen(request, timeout=300)
-        except (urllib.error.URLError, OSError) as error:
-            raise OciError("REGISTRY_REQUEST_FAILED", f"{path}: {error}") from error
+        url = f"https://{self.registry}/v2/{self.repository}/{path}"
+        for attempt in (0, 1):
+            headers = {"Accept": accept}
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
+            try:
+                return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=300)
+            except urllib.error.HTTPError as error:
+                # Anonymous reads (registry.fedoraproject.org) never challenge; a token
+                # realm is only consulted when the registry actually asks for one.
+                if error.code != 401 or attempt:
+                    raise OciError("REGISTRY_REQUEST_FAILED", f"{path}: {error}") from error
+                challenge = self._parse_challenge(error.headers.get("WWW-Authenticate"))
+                if challenge is None:
+                    raise OciError("REGISTRY_REQUEST_FAILED", f"{path}: {error}") from error
+                challenge.setdefault("scope", f"repository:{self.repository}:pull")
+                challenge.setdefault("service", self.registry)
+                self._token = self._token_from_challenge(challenge)
+            except (urllib.error.URLError, OSError) as error:
+                raise OciError("REGISTRY_REQUEST_FAILED", f"{path}: {error}") from error
+        raise OciError("REGISTRY_REQUEST_FAILED", f"{path}: unauthorized")
 
     def fetch_manifest(self, reference: str) -> tuple[bytes, str, str]:
         accept = ", ".join(sorted(INDEX_MEDIA_TYPES | MANIFEST_MEDIA_TYPES))
@@ -745,6 +786,107 @@ def write_rootfs(image: OciImage, output: Path) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Rootfs archives shipped as a release artifact (no OCI envelope)
+# --------------------------------------------------------------------------- #
+@dataclass
+class RootfsTarImage:
+    """A bootable rootfs ``tar.gz`` published as a signed release artifact.
+
+    Fedora supplies its full userspace (systemd, SELinux labels, DNF5, repo
+    definitions) only as a release tarball; the OCI container base variants ship
+    no init.  Provenance for this shape is the release ``-CHECKSUM`` plus the
+    archive digest, so the object carries those instead of a layer chain.
+    """
+
+    source_kind: str
+    reference: str
+    archive_sha256: str
+    archive_size_bytes: int
+    layers: tuple = ()
+    diff_ids: tuple = ()
+    index_digest: str | None = None
+    manifest_digest: str = ""
+    config_digest: str = ""
+    config_size: int = 0
+    config: dict | None = None
+    origin_path: str | None = None
+
+    class _NullStore:
+        def close(self) -> None:
+            return None
+
+    @property
+    def store(self) -> "RootfsTarImage._NullStore":
+        return RootfsTarImage._NullStore()
+
+
+def load_rootfs_tar(path: Path) -> RootfsTarImage:
+    if not path.is_file():
+        raise OciError("ROOTFS_TAR_MISSING", path.name)
+    return RootfsTarImage(
+        source_kind="rootfs-tar",
+        reference=path.name,
+        archive_sha256=sha256_file(path),
+        archive_size_bytes=path.stat().st_size,
+        config={"rootfs": {"type": "archive"}},
+        origin_path=path.name,
+    )
+
+
+def reemit_rootfs_tar(source: Path, output: Path) -> dict:
+    """Re-emit a rootfs ``tar.gz`` deterministically without touching its content.
+
+    Entry order, ownership, modes, timestamps, ACLs and extended attributes
+    (including ``security.selinux``) are preserved exactly; only the gzip
+    envelope is normalised (no name, no mtime, fixed level) so the same signed
+    input always produces the same output bytes.
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    entries = 0
+    tar_payload_bytes = 0
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".rootfs-tar-") as scratch:
+        temporary = Path(scratch) / "rootfs.tar.gz"
+        with tarfile.open(source, mode="r|gz", bufsize=1024 * 1024) as archive:
+            with temporary.open("wb") as raw_output:
+                counting = _CountingWriter(raw_output)
+                with gzip.GzipFile(
+                    filename="", mode="wb", fileobj=counting, mtime=0, compresslevel=GZIP_COMPRESSLEVEL
+                ) as compressed:
+                    with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as emitted:
+                        for member in archive:
+                            name = _normalise(member.name)
+                            if not name or name == ".":
+                                continue
+                            if name == ".." or name.startswith("../") or "/../" in name or name.endswith("/.."):
+                                raise OciError("ROOTFS_TAR_PATH_INVALID", member.name)
+                            member.name = name
+                            if member.islnk():
+                                link = _normalise(member.linkname)
+                                if (not link or link == ".." or link.startswith("../")
+                                        or "/../" in link or link.endswith("/..")):
+                                    raise OciError("ROOTFS_TAR_PATH_INVALID", member.linkname)
+                                member.linkname = link
+                            if member.pax_headers:
+                                member.pax_headers = {
+                                    key: value
+                                    for key, value in member.pax_headers.items()
+                                    if key not in _MANAGED_PAX_KEYS
+                                }
+                            stream = None
+                            if member.isreg():
+                                stream = archive.extractfile(member)
+                            try:
+                                emitted.addfile(member, stream)
+                            finally:
+                                if stream is not None:
+                                    stream.close()
+                            entries += 1
+                tar_payload_bytes = counting.count
+        os.replace(temporary, output)
+    return {"entry_count": entries, "entries_read": entries, "tar_payload_bytes": tar_payload_bytes}
+
+
+# --------------------------------------------------------------------------- #
 # Inspection (shared by builder and verifier)
 # --------------------------------------------------------------------------- #
 def _resolve(entries: dict[str, dict], path: str) -> dict:
@@ -866,6 +1008,7 @@ def _parse_repo_file(text: str, source: str) -> list[dict]:
             "gpgkey": _split_list(repo.get("gpgkey", "")),
             "baseurl": _split_list(repo.get("baseurl", "")),
             "mirrorlist": _split_list(repo.get("mirrorlist", "")),
+            "metalink": _split_list(repo.get("metalink", "")),
         })
     return parsed
 
@@ -1082,6 +1225,98 @@ def _utc_date(timestamp: str) -> str | None:
     return datetime.fromtimestamp(int(timestamp), timezone.utc).date().isoformat() if timestamp else None
 
 
+CLEARSIGNED_BANNER = "-----BEGIN PGP SIGNED MESSAGE-----"
+
+
+def checksum_entry(checksum_text: str, archive_name: str) -> tuple[str, int | None]:
+    """Return the ``SHA256 (name) = digest`` line and its optional byte count."""
+    digest = None
+    for line in checksum_text.splitlines():
+        match = re.match(r"SHA256 \((.+)\) = ([0-9a-fA-F]{64})$", line.strip())
+        if match and match.group(1) == archive_name:
+            digest = match.group(2).lower()
+            break
+    if digest is None:
+        raise OciError("CHECKSUM_ENTRY_MISSING", archive_name)
+    size = None
+    for line in checksum_text.splitlines():
+        size_match = re.match(r"# (.+): ([0-9]+) bytes$", line.strip())
+        if size_match and size_match.group(1) == archive_name:
+            size = int(size_match.group(2))
+            break
+    return digest, size
+
+
+def _gpg_statuses(output: str) -> list[list[str]]:
+    return [
+        line.removeprefix("[GNUPG:] ").split()
+        for line in output.splitlines()
+        if line.startswith("[GNUPG:] ")
+    ]
+
+
+def _gpg_accept(status_rows: list[list[str]], *, expected_fingerprint: str, returncode: int) -> dict:
+    states = {row[0] for row in status_rows}
+    rejected = {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "KEYREVOKED", "NO_PUBKEY", "NODATA"}
+    valid = [row for row in status_rows if row[:1] == ["VALIDSIG"]]
+    if returncode or "GOODSIG" not in states or len(valid) != 1 or states & rejected:
+        raise OciError("CHECKSUM_SIGNATURE_INVALID", ", ".join(sorted(states)))
+    signer = valid[0][1]
+    primary = valid[0][10] if len(valid[0]) > 10 else signer
+    if primary != expected_fingerprint.upper():
+        raise OciError("RELEASE_SIGNER_MISMATCH", primary)
+    return {"signer_fingerprint": signer, "primary_fingerprint": primary,
+            "signed_on": _utc_date(valid[0][3])}
+
+
+def verify_clearsigned_checksum(
+    archive: Path, checksum: Path, release_key: Path, *, expected_fingerprint: str
+) -> dict:
+    """Verify a clearsigned CHECKSUM file and the entry it makes for ``archive``.
+
+    Fedora signs its release ``-CHECKSUM`` files in place (RFC 4880 clearsigned
+    message) instead of publishing a detached ``.asc``, so the payload is compared
+    after GnuPG has authenticated the same bytes it hands back.
+    """
+    archive_sha256 = sha256_file(archive)
+    checksum_bytes = checksum.read_bytes()
+    if not checksum_bytes.lstrip().startswith(CLEARSIGNED_BANNER.encode("utf-8")):
+        raise OciError("CHECKSUM_NOT_CLEARSIGNED", checksum.name)
+
+    with tempfile.TemporaryDirectory(prefix="orchestella-fedora-gpg-") as directory:
+        home = Path(directory)
+        (home / "CHECKSUM").write_bytes(checksum_bytes)
+        (home / "release.key").write_bytes(release_key.read_bytes())
+        command = _gpg_command(home)
+        imported = subprocess.run(command + ["--import", "release.key"], cwd=home, capture_output=True)
+        if imported.returncode:
+            raise OciError("RELEASE_KEY_IMPORT_FAILED", "release key")
+        checked = subprocess.run(
+            # ``--decrypt`` on a clearsigned file writes the authenticated plaintext to
+            # stdout while ``--status-fd 2`` reports GOODSIG/VALIDSIG on stderr.
+            command + ["--status-fd", "2", "--decrypt", "CHECKSUM"],
+            cwd=home, capture_output=True, encoding="utf-8", errors="replace",
+        )
+
+    accepted = _gpg_accept(_gpg_statuses(checked.stderr), expected_fingerprint=expected_fingerprint,
+                           returncode=checked.returncode)
+    declared, declared_size = checksum_entry(checked.stdout, archive.name)
+    if declared != archive_sha256:
+        raise OciError("CHECKSUM_MISMATCH", f"{archive_sha256} != {declared}")
+    if declared_size is not None and declared_size != archive.stat().st_size:
+        raise OciError("CHECKSUM_SIZE_MISMATCH", f"{archive.stat().st_size} != {declared_size}")
+    return {
+        "verified": True,
+        "format": "clearsigned",
+        **accepted,
+        "signature_sha256": sha256_bytes(checksum_bytes),
+        "checksum_sha256": sha256_bytes(checksum_bytes),
+        "release_key_sha256": sha256_file(release_key),
+        "archive_sha256": archive_sha256,
+        "archive_size_bytes": archive.stat().st_size,
+    }
+
+
 def key_fingerprints(data: bytes, name: str) -> dict:
     """Primary-key fingerprints for a public key file, inside a throwaway home."""
     with tempfile.TemporaryDirectory(prefix="orchestella-gpg-") as directory:
@@ -1173,6 +1408,68 @@ def verify_detached_checksum(
 # --------------------------------------------------------------------------- #
 # Full inspection
 # --------------------------------------------------------------------------- #
+def _package_manager_facts(entries: dict[str, dict]) -> dict:
+    """Which implementation backs ``dnf``: dnf4 (Alma/Rocky 9) or dnf5 (Fedora 41+)."""
+    resolutions = {}
+    for path in PACKAGE_MANAGER_PATHS:
+        resolution = _resolve(entries, "/" + path)
+        resolutions[path] = {
+            "present": resolution["present"],
+            "resolved": resolution["resolved"],
+            "terminal_type": resolution.get("terminal_type"),
+        }
+    resolved = resolutions["usr/bin/dnf"]["resolved"]
+    return {
+        "dnf_resolved_to": resolved,
+        "dnf5_is_default": resolved == "/usr/bin/dnf5",
+        "binary_resolutions": resolutions,
+    }
+
+
+def _labeling_granularity(label_count: int, regular_file_count: int) -> str:
+    """Bucket a tree by how much of it carries a ``security.selinux`` xattr.
+
+    An SELinux-labelled filesystem labels *every* entry it contains: directories,
+    symlinks, device nodes and regular files all get a context.  Regular files
+    are the dominant population of a distro userspace and are always a subset of
+    the labelled set, so ``label_count >= regular_file_count`` is a conservative
+    lower bound for "the whole tree is labelled".  Anything strictly between zero
+    and that bound means part of the archive lost its xattrs (a repack without
+    ``--xattrs`` is the usual cause), which is exactly the silent degradation the
+    lock has to be able to pin, so it gets its own bucket instead of being
+    rounded up to "full".
+    """
+    if label_count == 0:
+        return "none"
+    if regular_file_count == 0 or label_count >= regular_file_count:
+        return "full"
+    return "partial"
+
+
+def distro_policy_facts(inspection: dict) -> dict:
+    """Project the SELinux readiness facts a lock declares as its ``distro_policy``.
+
+    Shared by the builder (which records the block) and the verifier (which
+    recomputes it from the artifact), so a declared policy is always compared
+    against the same derivation.
+    """
+    policy = inspection["selinux_policy"]
+    return {
+        "selinux_config": {
+            "present": policy["config_present"],
+            "SELINUX": policy["selinux"],
+            "SELINUXTYPE": policy["selinux_type"],
+        },
+        "selinux_policy_store": {
+            "path": policy["policy_store_path"],
+            "present": policy["policy_store_present"],
+            "policy_files": policy["policy_files"],
+        },
+        "label_count": policy["label_count"],
+        "labeling_granularity": policy["labeling_granularity"],
+    }
+
+
 def inspect_rootfs(path: Path) -> dict:
     """Recompute every verifiable fact about a frozen rootfs tar.gz."""
     entries: dict[str, dict] = {}
@@ -1186,11 +1483,13 @@ def inspect_rootfs(path: Path) -> dict:
     repo_files: dict[str, str] = {}
     key_files: dict[str, bytes] = {}
     rpmdb_path: Path | None = None
+    rpmdb_entry: str | None = None
 
     wanted_text = {"usr/lib/os-release", "etc/os-release", "etc/selinux/config"}
     rpm_database: dict | None = None
     executable_arm64_init = False
     selinux_label_count = 0
+    selinux_policy_files: list[dict] = []
     with tarfile.open(path, mode="r|gz", bufsize=1024 * 1024) as archive:
         for member in archive:
             entry_count += 1
@@ -1216,24 +1515,35 @@ def inspect_rootfs(path: Path) -> dict:
             }
             if name in wanted_text and member.isfile():
                 texts[name] = _read_member(archive, member).decode("utf-8", "replace")
+            if (member.isfile() and name.startswith("etc/selinux/targeted/policy/")
+                    and name.rsplit("/", 1)[-1].startswith("policy.")):
+                selinux_policy_files.append({"path": name, "size_bytes": member.size})
             if name == "usr/lib/systemd/systemd" and member.isfile():
                 elf = _read_member(archive, member, 20)
                 executable_arm64_init = (bool(member.mode & 0o111)
                                          and elf.startswith(b"\x7fELF\x02\x01")
                                          and elf[18:20] == b"\xb7\x00")
-            if name.startswith("etc/yum.repos.d/") and name.endswith(".repo") and member.isfile():
+            # dnf5 reads /usr/share/dnf5/repos.d as a default reposdir, which is
+            # where Fedora >= 41 ships the distribution repository definitions.
+            if name.startswith(REPO_DIRECTORIES) and name.endswith(".repo") and member.isfile():
                 repo_files[name] = _read_member(archive, member).decode("utf-8", "replace")
             if name.startswith("etc/pki/rpm-gpg/") and member.isfile() and name.rsplit("/", 1)[-1].startswith("RPM-GPG-KEY"):
                 key_files[name] = _read_member(archive, member)
-            if name == "var/lib/rpm/rpmdb.sqlite" and member.isfile():
+            # Fedora >= 41 ships the distribution keys under /usr/share/pki/rpm-gpg.
+            if name.startswith("usr/share/pki/rpm-gpg/") and member.isfile() \
+                    and name.rsplit("/", 1)[-1].startswith("RPM-GPG-KEY"):
+                key_files[name] = _read_member(archive, member)
+            if name in RPMDB_ENTRY_PATHS and member.isfile() and rpm_database is None:
                 with tempfile.TemporaryDirectory(prefix="orchestella-rpmdb-") as directory:
                     database_file = Path(directory) / "rpmdb.sqlite"
                     with archive.extractfile(member) as stream, database_file.open("wb") as sink:  # type: ignore[arg-type]
                         shutil.copyfileobj(stream, sink)
                     rpm_database = _read_rpm_database(database_file)
+                    rpmdb_entry = name
 
     if rpm_database is None:
-        raise OciError("RPMDB_MISSING", "var/lib/rpm/rpmdb.sqlite")
+        raise OciError("RPMDB_MISSING", " or ".join(RPMDB_ENTRY_PATHS))
+    rpm_database["database_path"] = rpmdb_entry
 
     init_mode = _resolve(entries, "/sbin/init")
     if init_mode["present"]:
@@ -1274,7 +1584,7 @@ def inspect_rootfs(path: Path) -> dict:
     for name, path_ in (
         ("usr/bin/dnf", "/usr/bin/dnf"),
         ("usr/bin/rpm", "/usr/bin/rpm"),
-        ("var/lib/rpm/rpmdb.sqlite", "/var/lib/rpm/rpmdb.sqlite"),
+        (rpmdb_entry or RPMDB_ENTRY_PATHS[1], "/" + (rpmdb_entry or RPMDB_ENTRY_PATHS[1])),
     ):
         resolution = _resolve(entries, path_)
         required[name] = {
@@ -1283,12 +1593,14 @@ def inspect_rootfs(path: Path) -> dict:
             "terminal_type": resolution.get("terminal_type"),
         }
 
+    selinux = _parse_selinux(texts.get("etc/selinux/config", ""))
+    regular_file_count = file_types.get(tarfile.REGTYPE, 0)
     return {
         "entry_count": entry_count,
         "file_payload_bytes": file_payload_bytes,
         "tar_payload_bytes": tar_payload_bytes,
         "gzip_member_count": _gzip_member_count(path),
-        "regular_file_count": file_types.get(tarfile.REGTYPE, 0),
+        "regular_file_count": regular_file_count,
         "directory_count": file_types.get(tarfile.DIRTYPE, 0),
         "symlink_count": file_types.get(tarfile.SYMTYPE, 0),
         "hardlink_count": file_types.get(tarfile.LNKTYPE, 0),
@@ -1298,8 +1610,21 @@ def inspect_rootfs(path: Path) -> dict:
         "init_mode": init_mode,
         "required_entries": required,
         "os_release": os_release,
-        "selinux": _parse_selinux(texts.get("etc/selinux/config", "")),
+        "selinux": selinux,
         "selinux_label_count": selinux_label_count,
+        "selinux_policy": {
+            "config_path": "etc/selinux/config",
+            "config_present": "etc/selinux/config" in texts,
+            "selinux": selinux.get("SELINUX"),
+            "selinux_type": selinux.get("SELINUXTYPE"),
+            "policy_files": sorted(selinux_policy_files, key=lambda item: item["path"]),
+            "policy_store_path": SELINUX_POLICY_STORE,
+            "policy_store_present": SELINUX_POLICY_STORE in entries or any(
+                name.startswith(SELINUX_POLICY_STORE + "/") for name in entries),
+            "label_count": selinux_label_count,
+            "labeling_granularity": _labeling_granularity(selinux_label_count, regular_file_count),
+        },
+        "package_manager_facts": _package_manager_facts(entries),
         "repositories": repositories,
         "repository_manifest_sha256": sha256_bytes(repository_manifest),
         "gpg_keys": [key_fingerprints(key_files[name], name) for name in sorted(key_files)],

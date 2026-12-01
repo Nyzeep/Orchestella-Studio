@@ -114,6 +114,17 @@ public final class W0105FullValidationProbe extends Instrumentation {
     // OSC may end with BEL or ST; the Arch console uses ST, so a BEL-only rule eats whole lines.
     private static final Pattern ANSI_ESCAPE_PATTERN = Pattern.compile(
             "\\u001B(?:\\[[0-9;?]*[A-Za-z]|\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\))");
+    /** Guest KEY=VALUE lines: W02·08's emit() strips URL/query punctuation. */
+    private static final Pattern GUEST_FIELD_PATTERN =
+            Pattern.compile("[A-Z][A-Z0-9_]*=[A-Za-z0-9_+.,:/-]+");
+    /** Fedora's emit() keeps ? & @ % = so metalink/baseurl repository evidence survives the PTY. */
+    private static final Pattern GUEST_FIELD_URL_PATTERN =
+            Pattern.compile("[A-Z][A-Z0-9_]*=[A-Za-z0-9_+.,:/?&@%=-]+");
+    /** Matches PTY resize evidence even when OSC 3008 shell integration shares the same line. */
+    private static final Pattern PTY_TARGET_SIZE_PATTERN =
+            Pattern.compile("(PTY_[A-Z0-9]+)=34 116");
+    private static final Pattern PTY_ANY_SIZE_PATTERN =
+            Pattern.compile("PTY_[A-Z0-9]+=[0-9]+ [0-9]+");
 
     private String stage = "init";
     private String action = "preflight";
@@ -146,7 +157,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
             warmup = !"false".equalsIgnoreCase(arguments.getString("warmup", "true"));
             w0208SkipSaf = "true".equalsIgnoreCase(arguments.getString("skip_saf", "false"));
             w0208Distro = arguments.getString("distro", "almalinux");
-            w0208RunToken = arguments.getString("w0208_run_token", "");
+            // W02·08 passes w0208_run_token, W02·09 passes w0209_run_token; either one seeds the
+            // shared 32-hex run token the evidence file is keyed by.
+            w0208RunToken = arguments.getString("w0209_run_token",
+                    arguments.getString("w0208_run_token", ""));
         }
         start();
     }
@@ -199,7 +213,12 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         "w0206_alpine_full_e2e");
                 case "w0206_alpine_fault_and_compat" -> runW0206AlpineFaultAndCompat(target, result);
                 case "w0207_arch_lifecycle" -> runW0207ArchLifecycle(target, result);
-                case "w0208_rpm_lifecycle" -> runW0208RpmLifecycle(target, result, w0208Distro);
+                case "w0208_rpm_lifecycle" -> runRpmLifecycle(target, result, w0208Profile(w0208Distro), w0208Distro);
+                case "w0209_fedora_lifecycle" -> {
+                    require("fedora".equals(w0208Distro),
+                            "W02.09 only drives the fedora lifecycle, got: " + w0208Distro);
+                    runRpmLifecycle(target, result, W0209_FEDORA, "fedora");
+                }
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
             result.putString("w0105_status", "PASS");
@@ -859,7 +878,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
             reportStage(stagePrefix + "_starting");
         }
 
-        long bootDeadline = SystemClock.elapsedRealtime() + 900_000L;
+        // Fedora 45's 460 MB userspace needs ~9 minutes to land on a 4 KB device before the
+        // session exists; 900 s timed out mid-provision (2026-12-01). This is a deadline,
+        // not an assertion: every gate below still has to pass on its own evidence.
+        long bootDeadline = SystemClock.elapsedRealtime() + W0204_FIRST_BOOT_DEADLINE_MS;
         ExecutionSession session = null;
         while (SystemClock.elapsedRealtime() < bootDeadline) {
             session = ExecutionSessionRegistry.get(instanceId);
@@ -870,7 +892,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
         }
         require(session instanceof UmlInstanceLauncher.Session,
                 "expected UmlInstanceLauncher.Session, got "
-                        + (session == null ? "null" : session.getClass().getName()));
+                        + (session == null ? "null" : session.getClass().getName())
+                        + "; screen=" + String.join("|", W0204UiDriver.visibleTexts(ui.device, 120)));
         UmlInstanceLauncher.Session umlSession = (UmlInstanceLauncher.Session) session;
         ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(instanceId);
         require(live != null, "UI start missing LiveSession");
@@ -981,6 +1004,12 @@ public final class W0105FullValidationProbe extends Instrumentation {
                     default -> "invalid";
                 };
                 w0208WriteEvidence(target, "lifecycle-" + distro + "-failure", payload);
+            } else if (action != null && action.startsWith("w0209_")) {
+                payload.put("distro_id", w0208Distro);
+                payload.put("run_token", w0208RunToken);
+                payload.put("stage", stage);
+                String distro = "fedora".equals(w0208Distro) ? "fedora" : "invalid";
+                w0209WriteEvidence(target, "lifecycle-" + distro + "-failure", payload);
             } else {
                 w0204WriteEvidence(target, action + "-failure", payload);
             }
@@ -1009,6 +1038,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static void w0208WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
             throws IOException {
         Path file = w0208EvidenceDir(target).resolve(actionName + ".json");
+        Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Path w0209EvidenceDir(Context target) throws IOException {
+        return Files.createDirectories(target.getFilesDir().toPath().resolve(W0209_EVIDENCE_DIR));
+    }
+
+    private static void w0209WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
+            throws IOException {
+        Path file = w0209EvidenceDir(target).resolve(actionName + ".json");
         Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
     }
 
@@ -2625,13 +2664,289 @@ public final class W0105FullValidationProbe extends Instrumentation {
             "MACHINE_ID_SHA256", "SYSTEMD_VERSION", "RPMDB_SHA256", "RPM_COUNT",
             "TREE_VERSION", "CROND_ACTIVE", "CROND_ENABLED", "PERSIST_SHA256");
 
+    private static final long W0204_FIRST_BOOT_DEADLINE_MS = 1_800_000L;
+
+    /** Visible hardware-step texts, kept so a flavor mismatch explains itself. */
+    private static volatile java.util.List<String> lastWizardHardwareTexts = java.util.List.of();
+
+    private static final String W0209_PROBE_DIR = "/var/tmp/orchestella-w0209";
+    private static final String W0209_EVIDENCE_DIR = "w0209-evidence";
+    private static final String W0209_GUEST_SCRIPT = "fedora-guest.sh";
+    private static final String W0209_QA_PACKAGE = "io.github.nyzeep.orchestella.qa.w0209";
+    /**
+     * Fedora state fields that must survive the seedless restart and the SAF round trip unchanged.
+     * BOOT_ID has to change across a restart (proved by BOOT_ID_SHA256), and UPTIME_SECONDS /
+     * DISK_AVAIL_MB drift every boot, so they sit outside the equality set exactly like
+     * {@link #W0208_STATE_FIELDS} leaves out the volatile W02·08 observations.
+     */
+    private static final List<String> W0209_STATE_FIELDS = List.of(
+            "MACHINE_ID_SHA256", "RPMDB_SHA256", "RPM_COUNT", "TREE_NEVRA", "TREE_QF_SHA256",
+            "TREE_HEADER_SHA256", "TREE_VERIFY_CLEAN", "DNF_CACHE_BYTES", "DNF_CACHE_ENTRIES",
+            "AGENT_ACTIVE", "AGENT_ENABLED");
+
     /** Rendered distro card title from the UI3-03 brand table (manifest name is longer). */
     private static String w0208DisplayName(String distroId) {
         return switch (distroId) {
             case "almalinux" -> "AlmaLinux";
             case "rocky" -> "Rocky Linux";
-            default -> throw new IllegalArgumentException("unsupported W02.08 distro: " + distroId);
+            case "fedora" -> "Fedora";
+            default -> throw new IllegalArgumentException("unsupported W02.08/W02.09 distro: " + distroId);
         };
+    }
+
+    /** One guest-script step: its name, success marker, budget and any extra assertions. */
+    private static final class GuestStep {
+        final String name;
+        final String marker;
+        final long timeoutMs;
+        final boolean recordsStage;
+        final String stageName;
+        /** Evidence key for the measured step duration, or {@code null} to skip timing. */
+        final String timingKey;
+        final GuestStepVerifier verifier;
+
+        GuestStep(
+                String name,
+                String marker,
+                long timeoutMs,
+                boolean recordsStage,
+                String stageName,
+                String timingKey,
+                GuestStepVerifier verifier) {
+            this.name = name;
+            this.marker = marker;
+            this.timeoutMs = timeoutMs;
+            this.recordsStage = recordsStage;
+            this.stageName = stageName;
+            this.timingKey = timingKey;
+            this.verifier = verifier;
+        }
+    }
+
+    @FunctionalInterface
+    private interface GuestStepVerifier {
+        void verify(org.json.JSONObject fields, RpmStepContext context) throws Exception;
+    }
+
+    /** Per-run facts a step verifier needs but that only exist once the instance has booted. */
+    private static final class RpmStepContext {
+        final String distroId;
+        final String version;
+        final String display;
+        final int resolvedVcpus;
+
+        RpmStepContext(String distroId, String version, String display, int resolvedVcpus) {
+            this.distroId = distroId;
+            this.version = version;
+            this.display = display;
+            this.resolvedVcpus = resolvedVcpus;
+        }
+    }
+
+    /**
+     * Everything that differs between the RPM-9.9 and Fedora 45 full-profile lifecycles.
+     * {@link #runRpmLifecycle(Context, Bundle, RpmLifecycleProfile, String)} is one orchestrator
+     * over this descriptor, so both waves share the wizard, boot, Bridge/PTY, signed-package,
+     * SELinux, seed-eviction, restart and SAF machinery without a forked copy.
+     */
+    private record RpmLifecycleProfile(
+            String actionName,
+            String qaPackage,
+            String evidenceDir,
+            String inputsDir,
+            String guestScriptName,
+            String probeDir,
+            String markerPrefix,
+            String tag,
+            String label,
+            String stagePrefix,
+            String displayName,
+            List<GuestStep> preStopSteps,
+            String comparisonStep,
+            List<String> stateFields,
+            /** Evidence key for the pre-stop comparison state, or {@code null} to omit it. */
+            String preStopStateKey,
+            /** Evidence key for the post-restart state block. */
+            String rebootStateKey,
+            String successSummary,
+            /** Fedora's emit() keeps ?&=; W02·08's strips them, so only W02·09 opts in. */
+            boolean acceptsUrlValues,
+            boolean capturesScreenshots,
+            String safLabel,
+            /** Optional verifier applied to post-restart and SAF-restored state snapshots. */
+            GuestStepVerifier postRestartStateVerifier,
+            /** Whether BOOT_ID_SHA256 must change across pre-stop -> reboot -> SAF restore. */
+            boolean requiresFreshBootId) {
+    }
+
+    /** W02·08 keeps its exact strings, evidence naming and stage names; only almalinux/rocky pass. */
+    private static RpmLifecycleProfile w0208Profile(String distroId) {
+        if (!"almalinux".equals(distroId) && !"rocky".equals(distroId)) {
+            throw new IllegalArgumentException("unsupported W02.08 distro: " + distroId);
+        }
+        String display = w0208DisplayName(distroId);
+        return new RpmLifecycleProfile(
+                "w0208_rpm_lifecycle", W0208_QA_PACKAGE, W0208_EVIDENCE_DIR, "w0208-inputs",
+                W0208_GUEST_SCRIPT, W0208_PROBE_DIR, "ORC_W0208_", "W0208", "W02.08", "w0208_",
+                display,
+                List.of(
+                        new GuestStep("baseline", "ORC_W0208_BASELINE_OK", 120_000L, true,
+                                "w0208_baseline", null, W0105FullValidationProbe::verifyW0208Baseline),
+                        new GuestStep("selinux", "ORC_W0208_SELINUX_OK", 120_000L, true,
+                                "w0208_selinux", null, W0105FullValidationProbe::verifySelinuxReported),
+                        new GuestStep("packages", "ORC_W0208_PACKAGES_OK", 1_800_000L, true,
+                                "w0208_dnf_install", null, W0105FullValidationProbe::verifyW0208Packages)),
+                "packages", W0208_STATE_FIELDS, null, "seedless_reboot",
+                "w0208_rpm_lifecycle_ok", false, false, "w0208", null, false);
+    }
+
+    /**
+     * W02·09 Fedora 45. The DNF5 step keeps W02·08's 30-minute headroom: the guest script runs a
+     * cold makecache + download + install + verify + clean against real Fedora mirrors, which needs
+     * well over the 900 s floor it documents, and the 157 MB seed makes first boot slow too. The
+     * pre-stop state is the restart/SAF baseline; it is evidence but not a stage, because the runner
+     * pins ACTION_NAMES to exactly (baseline, dnf5, selinux, state, state) = restart + SAF.
+     */
+    private static final RpmLifecycleProfile W0209_FEDORA = new RpmLifecycleProfile(
+            "w0209_fedora_lifecycle", W0209_QA_PACKAGE, W0209_EVIDENCE_DIR, "w0209-inputs",
+            W0209_GUEST_SCRIPT, W0209_PROBE_DIR, "ORC_W0209_", "W0209", "W02.09", "w0209_",
+            "Fedora",
+            List.of(
+                    new GuestStep("baseline", "ORC_W0209_BASELINE_OK", 180_000L, true,
+                            "w0209_baseline", null, W0105FullValidationProbe::verifyW0209Baseline),
+                    new GuestStep("dnf5", "ORC_W0209_DNF5_OK", 1_800_000L, true,
+                            "w0209_dnf5", "dnf5_step_ms", W0105FullValidationProbe::verifyW0209Dnf5),
+                    new GuestStep("selinux", "ORC_W0209_SELINUX_OK", 120_000L, true,
+                            "w0209_selinux", null, W0105FullValidationProbe::verifyW0209Selinux),
+                    new GuestStep("state", "ORC_W0209_STATE_OK", 180_000L, false,
+                            "w0209_state_before_stop", null, W0105FullValidationProbe::verifyW0209State)),
+            "state", W0209_STATE_FIELDS, "state_before_stop", "state_after_restart",
+            "w0209_fedora_lifecycle_ok", true, true, "w0209",
+            W0105FullValidationProbe::verifyW0209State, true);
+
+    private static void verifyW0208Baseline(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        verifySharedBaseline(fields, ctx);
+        require("1".equals(fields.getString("DNF_CONF_GPGCHECK")), "DNF gpgcheck is not enforced");
+    }
+
+    private static void verifyW0209Baseline(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        verifySharedBaseline(fields, ctx);
+        require("/usr/lib/systemd/systemd".equals(fields.getString("INIT_TARGET")),
+                "Fedora /sbin/init does not resolve to the native systemd");
+        require("1".equals(fields.getString("NATIVE_INIT")),
+                "Fedora PID 1 is not the native systemd executable");
+        require("running".equals(fields.getString("SYSTEM_STATE")),
+                "Fedora systemd did not settle to running");
+        require("enabled".equals(fields.getString("AGENT_ENABLED")), "guest agent is not enabled");
+        require("ext4".equals(fields.getString("ROOT_FSTYPE")), "Fedora root is not ext4");
+        require("1".equals(fields.getString("ROOT_UID0_COUNT")),
+                "Fedora rootfs has extra uid-0 accounts");
+        require("0".equals(fields.getString("UID_GID_ANOMALY_COUNT")),
+                "Fedora rootfs carries uid/gid orphans");
+    }
+
+    /** Assertions that hold for both the W02·08 RPM-9.9 and the W02·09 Fedora baseline steps. */
+    private static void verifySharedBaseline(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        require(ctx.distroId.equals(fields.getString("OS_ID")), "guest is not " + ctx.display);
+        require(ctx.version.equals(fields.getString("VERSION_ID")),
+                "guest version is not " + ctx.version);
+        require("systemd".equals(fields.getString("PID1_COMM")), "guest PID 1 is not systemd");
+        require("/usr/lib/systemd/systemd".equals(fields.getString("PID1_EXE")),
+                "guest PID 1 does not use the native systemd executable");
+        require(fields.getInt("GUEST_NPROC") == ctx.resolvedVcpus, "guest vCPU count mismatch");
+        require(fields.getInt("GUEST_PAGE_SIZE") == 16384, "full-smp-arm64 guest page size mismatch");
+        require(fields.getLong("GUEST_MEMTOTAL_KIB") > 0, "guest memory observation missing");
+        require("active".equals(fields.getString("MULTI_USER_ACTIVE")), "multi-user.target inactive");
+        require("active".equals(fields.getString("AGENT_ACTIVE")), "guest agent inactive");
+        require("1".equals(fields.getString("ROOT_SHELL_LOCKED")), "guest root shell is not locked");
+        require(W0204_USERNAME.equals(fields.getString("INSTANCE_USER")), "instance user missing");
+        require(Integer.parseInt(fields.getString("INSTANCE_USER_UID")) >= 1000,
+                "unexpected UID for the instance account");
+    }
+
+    private static void verifySelinuxReported(org.json.JSONObject fields, RpmStepContext ctx) {
+        require(fields.has("GETENFORCE") && fields.has("LSM_LIST"),
+                "SELinux probe produced no verdict");
+    }
+
+    private static void verifyW0209Selinux(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        verifySelinuxReported(fields, ctx);
+        String policyPkg = fields.getString("POLICY_PKG");
+        require(!policyPkg.toLowerCase(Locale.ROOT).contains("notinstalled"),
+                "POLICY_PKG contains rpm not-installed output: " + policyPkg);
+        String expectedPresent = "absent".equals(policyPkg) ? "0" : "1";
+        require(expectedPresent.equals(fields.getString("SELINUX_POLICY_PRESENT")),
+                "SELINUX_POLICY_PRESENT=" + fields.optString("SELINUX_POLICY_PRESENT")
+                        + " does not match POLICY_PKG=" + policyPkg);
+    }
+
+    private static void verifyW0208Packages(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        require("1".equals(fields.getString("PKG_CHECKSIG_OK")),
+                "dnf download was not signature-verified");
+        require("1".equals(fields.getString("TREE_RUNS_OK")),
+                "the installed leaf package does not run: " + fields.optString("PKG_LEAF"));
+        require("1".equals(fields.getString("RPM_VERIFY_CLEAN")),
+                "rpm -V reported drift for " + fields.optString("PKG_LEAF"));
+        require("active".equals(fields.getString("CROND_ACTIVE")), "crond is not active");
+        require("enabled".equals(fields.getString("CROND_ENABLED")), "crond is not enabled");
+        require(Integer.parseInt(fields.getString("CROND_PID")) > 0, "crond has no main PID");
+        require("0".equals(fields.getString("DNF_CACHE_ENTRIES")), "dnf cache was not cleaned");
+        require(fields.getString("PERSIST_SHA256").matches("[0-9a-f]{64}"),
+                "persisted marker digest missing");
+    }
+
+    private static void verifyW0209Dnf5(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        String resolved = fields.getString("DNF5_RESOLVED");
+        require(resolved.startsWith("/") && resolved.endsWith("/dnf5"),
+                "the guest `dnf` does not resolve to a dnf5 binary: " + resolved);
+        String dnf5Version = fields.getString("DNF5_VERSION");
+        require(dnf5Version.matches("[0-9]+(\\.[0-9A-Za-z.]+)*"),
+                "DNF5_VERSION is not a version string: " + dnf5Version);
+        String treeRepo = fields.getString("TREE_REPO");
+        require(Set.of("fedora", "fedora-cisco-openh264", "updates").contains(treeRepo),
+                "TREE_REPO is not a recognized Fedora repository id: " + treeRepo);
+        require("1".equals(fields.getString("RPMKEYS_OK")),
+                "downloaded RPMs were not signature-verified");
+        require(fields.getInt("DOWNLOAD_RPM_COUNT") > 0, "dnf downloaded no RPM");
+        require("1".equals(fields.getString("RPM_TRANSACTION_VERIFIED")),
+                "the installed NEVRA does not match the resolved candidate");
+        require("1".equals(fields.getString("TREE_RUNS_OK")), "installed tree does not run");
+        require("1".equals(fields.getString("RPM_VERIFY_CLEAN")), "rpm -V tree reported drift");
+        require("0".equals(fields.getString("DNF_CACHE_ENTRIES")), "dnf cache was not cleaned");
+        require(fields.getString("RPMDB_SHA256").matches("[0-9a-f]{64}"),
+                "rpm database digest missing after the transaction");
+    }
+
+    private static void verifyW0209State(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        for (String field : List.of(
+                "MACHINE_ID_SHA256", "RPMDB_SHA256", "TREE_QF_SHA256", "TREE_HEADER_SHA256")) {
+            require(fields.getString(field).matches("[0-9a-f]{64}"),
+                    "state block lacks the " + field + " digest");
+        }
+        // The transaction leaf is chosen at run time (Fedora already ships `tree`), so the
+        // shape is asserted instead of one hardcoded package name.
+        String stateNevra = fields.optString("TREE_NEVRA");
+        require(stateNevra.matches("[a-z0-9][a-z0-9._+-]*-[0-9]+:[^ ]+\\.aarch64"),
+                "state block lacks a well-formed installed package NEVRA: " + stateNevra);
+        String bootId = fields.getString("BOOT_ID");
+        require(!bootId.isBlank()
+                        && sha256Bytes(bootId.getBytes(StandardCharsets.UTF_8))
+                                .equals(fields.getString("BOOT_ID_SHA256")),
+                "BOOT_ID does not hash to its recorded digest");
+        require("1".equals(fields.getString("TREE_VERIFY_CLEAN")), "rpm database reports drift");
+        require("active".equals(fields.getString("AGENT_ACTIVE")), "guest agent is inactive");
+        require(fields.getString("DNF_CACHE_BYTES").matches("[0-9]{1,15}"),
+                "state block lacks the dnf cache byte count");
+        require(Integer.parseInt(fields.getString("DISK_AVAIL_MB")) > 0,
+                "state block lacks free space evidence");
+        require(!fields.getString("UPTIME_SECONDS").isBlank(), "state block lacks uptime evidence");
     }
 
     private void runW0207ArchLifecycle(Context target, Bundle out) throws Exception {
@@ -2787,22 +3102,27 @@ public final class W0105FullValidationProbe extends Instrumentation {
     }
 
     /**
-     * W02·08 action: RPM 9.9 full-profile lifecycle for {@code distroId} (AlmaLinux or Rocky Linux)
-     * -- wizard creation, signed DNF install of tree + cronie, SELinux reporting, seedless reboot,
-     * and SAF export/import restore. The guest script is pushed through the console (base64) exactly
-     * like W02·07's Arch fixture; each distro writes its own {@code lifecycle-<distro>.json}.
+     * Shared RPM full-profile lifecycle driven by a {@link RpmLifecycleProfile}: wizard creation,
+     * first boot, Bridge/PTY auth, the profile's guest steps (signed package transaction + SELinux
+     * reporting), seed eviction + same-disk restart, and the SAF export/import restore. W02·08
+     * (AlmaLinux/Rocky Linux 9.9) and W02·09 (Fedora 45) both run through this one orchestrator;
+     * every per-distro string, marker and budget lives in the profile. The guest script is pushed
+     * through the console (base64) exactly like W02·07's Arch fixture.
      */
-    private void runW0208RpmLifecycle(Context target, Bundle out, String distroId) throws Exception {
-        String display = w0208DisplayName(distroId);
-        require(W0208_QA_PACKAGE.equals(target.getPackageName()),
-                "W02.08 is restricted to the dedicated QA package");
-        require(w0208RunToken.matches("[0-9a-f]{32}"), "W02.08 requires a 32-hex run token");
+    private void runRpmLifecycle(Context target, Bundle out, RpmLifecycleProfile profile, String distroId)
+            throws Exception {
+        String display = profile.displayName();
+        require(profile.qaPackage().equals(target.getPackageName()),
+                profile.label() + " is restricted to the dedicated QA package");
+        require(w0208RunToken.matches("[0-9a-f]{32}"), profile.label() + " requires a 32-hex run token");
         long hostPageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
-        require(hostPageSize == 4096, "W02.08 requires a 4 KB host");
+        require(hostPageSize == 4096, profile.label() + " requires a 4 KB host");
         Path files = target.getFilesDir().toPath();
         Path storeDir = files.resolve("instances");
-        Path evidenceFile = Files.createDirectories(files.resolve(W0208_EVIDENCE_DIR))
-                .resolve("lifecycle-" + distroId + ".json");
+        Path evidenceDir = Files.createDirectories(files.resolve(profile.evidenceDir()));
+        Path evidenceFile = evidenceDir.resolve("lifecycle-" + distroId + ".json");
+        Path shotsDir = evidenceDir.resolve("shots");
+        List<Path> screenshots = new ArrayList<>();
         org.json.JSONObject evidence = new org.json.JSONObject();
         evidence.put("verified", false);
         evidence.put("host_page_size", hostPageSize);
@@ -2820,6 +3140,13 @@ public final class W0105FullValidationProbe extends Instrumentation {
         evidence.put("distro_version", gate.version());
         evidence.put("gate_status", gate.status().name());
         Path seed = files.resolve("distro-inputs").resolve(gate.expectedFileName());
+        Path hiddenSeed = files.resolve(profile.inputsDir())
+                .resolve(".seed-stash-" + gate.expectedFileName());
+        if (!Files.exists(seed, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && Files.isRegularFile(hiddenSeed, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(seed.getParent());
+            moveAtomicallyOrFallback(hiddenSeed, seed);
+        }
         require(Files.isRegularFile(seed, java.nio.file.LinkOption.NOFOLLOW_LINKS)
                         && Files.size(seed) == gate.expectedSizeBytes(),
                 "the verified " + display + " QA seed has not been staged");
@@ -2827,21 +3154,30 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(gate.expectedSha256().equals(seedSha256), display + " QA seed SHA-256 mismatch");
         evidence.put("seed_sha256", seedSha256);
         evidence.put("seed_size_bytes", Files.size(seed));
-        Path guestScript = files.resolve("w0208-inputs").resolve(W0208_GUEST_SCRIPT);
+        Path guestScript = files.resolve(profile.inputsDir()).resolve(profile.guestScriptName());
         require(Files.isRegularFile(guestScript, java.nio.file.LinkOption.NOFOLLOW_LINKS),
-                "the W02.08 guest script has not been staged");
+                "the " + profile.label() + " guest script has not been staged");
         evidence.put("guest_script_sha256", UmlKernelAssets.sha256Hex(guestScript.toFile()));
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         UiDeviceRef ui = new UiDeviceRef(this);
         String originalId = null;
         String restoredId = null;
+        boolean seedStashed = false;
+        // Published by name to the lifecycle evidence in the finally block below.
+        org.json.JSONObject compared = null;
+        org.json.JSONObject rebootState = null;
+        org.json.JSONObject safState = null;
         try {
-            reportStage("w0208_" + distroId + "_wizard");
+            reportStage(profile.stagePrefix() + distroId + "_wizard");
             long createStart = SystemClock.elapsedRealtime();
             originalId = createDistroViaWizard(target, ui, storeDir, display, display);
             InstanceLifecycle.Instance original = store.load(originalId);
             require(distroId.equals(original.distro().id()) && gate.version().equals(original.distro().version()),
-                    "wizard selected the wrong " + display + " flavor");
+                    "wizard selected the wrong " + display + " flavor: created " + original.distro().id()
+                            + "/" + original.distro().version() + " (expected " + distroId + "/" + gate.version()
+                            + "), kernelProfile=" + original.kernelProfile()
+                            + ", sudo=" + original.hasSudo()
+                            + ", hardware=" + String.join("|", lastWizardHardwareTexts));
             require("full-smp-arm64".equals(original.kernelProfile())
                             && original.executionIdentity().volumeFormat().format() == StorageContract.RootVolumeFormat.RAW_SPARSE,
                     "wizard did not configure full-profile RAW_SPARSE");
@@ -2849,13 +3185,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
                     "wizard did not create the ordinary instance user");
             evidence.put("wizard_create_ms", SystemClock.elapsedRealtime() - createStart);
             evidence.put("configured_ram_mib", original.hardwareConfig().ramMegabytes());
+            captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "wizard");
 
             long bootStart = SystemClock.elapsedRealtime();
-            UmlInstanceLauncher.Session session = openDetailAndStartUi(target, ui, store, originalId, "w0208_first_boot");
+            UmlInstanceLauncher.Session session = openDetailAndStartUi(target, ui, store, originalId,
+                    profile.stagePrefix() + "first_boot");
             ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(originalId);
             require(live != null, display + " boot missing LiveSession");
             Integer resolvedVcpus = session.launchTimeline().resolvedVcpuCount();
-            require(resolvedVcpus != null && resolvedVcpus >= 2, display + " full profile needs at least two vCPUs");
+            require(resolvedVcpus != null && resolvedVcpus >= 2,
+                    display + " full profile needs at least two vCPUs");
             evidence.put("resolved_vcpus", resolvedVcpus);
             evidence.put("first_boot_ms", SystemClock.elapsedRealtime() - bootStart);
             evidence.put("rootfs_logical_bytes", Files.size(original.rootVolume()));
@@ -2866,84 +3205,99 @@ public final class W0105FullValidationProbe extends Instrumentation {
             evidence.put("bridge_ready", true);
             require(bridge.resize(104, 32).accepted(), display + " Bridge PTY resize failed");
             require(session.resizeTerminalHost(116, 34), display + " host PTY resize failed");
-            String tty = runGuestCmd(live, "printf 'TTY=%s\\n' \"$(stty size </dev/tty0)\"",
-                    "__W0208_TTY__", 15_000L);
-            require(tty.lines().map(String::strip).anyMatch("TTY=34 116"::equals),
-                    display + " guest PTY size did not change");
+            // The session's own terminal is the authoritative PTY; /dev/tty0 and
+            // /dev/console are console aliases whose winsize is not always propagated
+            // (Fedora 45 leaves tty0 at the default while the agent PTY resizes).
+            String tty = runGuestCmd(live,
+                    "printf 'PTY_SELF=%s\\n' \"$(stty size 2>/dev/null)\" ;"
+                            + " printf 'PTY_TTY0=%s\\n' \"$(stty size </dev/tty0 2>/dev/null)\" ;"
+                            + " printf 'PTY_CONS=%s\\n' \"$(stty size </dev/console 2>/dev/null)\"",
+                    "__" + profile.tag() + "_TTY__", 15_000L);
+            String cleanTty = ANSI_ESCAPE_PATTERN.matcher(tty).replaceAll("");
+            List<String> ptySizes = new ArrayList<>();
+            Matcher anySize = PTY_ANY_SIZE_PATTERN.matcher(cleanTty);
+            while (anySize.find()) {
+                ptySizes.add(anySize.group());
+            }
+            evidence.put("pty_sizes", String.join(",", ptySizes));
+            Matcher targetSize = PTY_TARGET_SIZE_PATTERN.matcher(cleanTty);
+            String ptySource = targetSize.find() ? targetSize.group(1) : "";
+            require(!ptySource.isEmpty(), display + " guest PTY size did not change: "
+                    + evidence.optString("pty_sizes"));
+            evidence.put("pty_source", ptySource);
             evidence.put("pty_guest_verified", true);
-            stageGuestFile(live, guestScript, W0208_PROBE_DIR, "W0208", "W02.08");
+            captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "provision");
+            captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "pty");
+            stageGuestFile(live, guestScript, profile.probeDir(), profile.tag(), profile.label());
 
-            reportStage("w0208_baseline");
-            org.json.JSONObject baseline = runGuestCheck(live, W0208_PROBE_DIR, W0208_GUEST_SCRIPT,
-                    "W0208", display, "baseline", "ORC_W0208_BASELINE_OK", 120_000L, evidence, stages);
-            require(distroId.equals(baseline.getString("OS_ID")), "guest is not " + display);
-            require(gate.version().equals(baseline.getString("VERSION_ID")),
-                    "guest version is not " + gate.version());
-            require("systemd".equals(baseline.getString("PID1_COMM")), "guest PID 1 is not systemd");
-            require("/usr/lib/systemd/systemd".equals(baseline.getString("PID1_EXE")),
-                    "guest PID 1 does not use the native systemd executable");
-            require(baseline.getInt("GUEST_NPROC") == resolvedVcpus.intValue(), "guest vCPU count mismatch");
-            require(baseline.getInt("GUEST_PAGE_SIZE") == 16384, "full-smp-arm64 guest page size mismatch");
-            require(baseline.getLong("GUEST_MEMTOTAL_KIB") > 0, "guest memory observation missing");
-            require("active".equals(baseline.getString("MULTI_USER_ACTIVE")), "multi-user.target inactive");
-            require("active".equals(baseline.getString("AGENT_ACTIVE")), "guest agent inactive");
-            require("1".equals(baseline.getString("DNF_CONF_GPGCHECK")), "DNF gpgcheck is not enforced");
-            require("1".equals(baseline.getString("ROOT_SHELL_LOCKED")), "guest root shell is not locked");
-            require(W0204_USERNAME.equals(baseline.getString("INSTANCE_USER")), "instance user missing");
-            require(Integer.parseInt(baseline.getString("INSTANCE_USER_UID")) >= 1000,
-                    "unexpected UID for the instance account");
-
-            reportStage("w0208_selinux");
-            org.json.JSONObject selinux = runGuestCheck(live, W0208_PROBE_DIR, W0208_GUEST_SCRIPT,
-                    "W0208", display, "selinux", "ORC_W0208_SELINUX_OK", 120_000L, evidence, stages);
-            require(selinux.has("GETENFORCE") && selinux.has("LSM_LIST"),
-                    "SELinux probe produced no verdict");
-
-            reportStage("w0208_dnf_install");
-            org.json.JSONObject installed = runGuestCheck(live, W0208_PROBE_DIR, W0208_GUEST_SCRIPT,
-                    "W0208", display, "packages", "ORC_W0208_PACKAGES_OK", 1_800_000L, evidence, stages);
-            require("1".equals(installed.getString("PKG_CHECKSIG_OK")),
-                    "dnf download was not signature-verified");
-            require("1".equals(installed.getString("TREE_RUNS_OK")), "installed tree does not run");
-            require("1".equals(installed.getString("RPM_VERIFY_CLEAN")), "rpm -V tree reported drift");
-            require("active".equals(installed.getString("CROND_ACTIVE")), "crond is not active");
-            require("enabled".equals(installed.getString("CROND_ENABLED")), "crond is not enabled");
-            require(Integer.parseInt(installed.getString("CROND_PID")) > 0, "crond has no main PID");
-            require("0".equals(installed.getString("DNF_CACHE_ENTRIES")), "dnf cache was not cleaned");
-            require(installed.getString("PERSIST_SHA256").matches("[0-9a-f]{64}"),
-                    "persisted marker digest missing");
+            RpmStepContext ctx = new RpmStepContext(distroId, gate.version(), display, resolvedVcpus);
+            for (GuestStep step : profile.preStopSteps()) {
+                reportStage(step.stageName);
+                long stepStart = SystemClock.elapsedRealtime();
+                org.json.JSONObject fields = runGuestCheck(live, profile.probeDir(),
+                        profile.guestScriptName(), profile.tag(), display, step.name, step.marker,
+                        step.timeoutMs, evidence, step.recordsStage ? stages : null,
+                        profile.acceptsUrlValues());
+                if (step.timingKey != null) {
+                    evidence.put(step.timingKey, SystemClock.elapsedRealtime() - stepStart);
+                }
+                if (step.verifier != null) {
+                    step.verifier.verify(fields, ctx);
+                }
+                if (step.name.equals(profile.comparisonStep())) {
+                    compared = fields;
+                }
+            }
+            require(compared != null, display + " comparison step produced no state");
+            if (profile.preStopStateKey() != null) {
+                evidence.put(profile.preStopStateKey(), compared);
+            }
             evidence.put("package_stage", "VERIFIED");
 
-            stopViaDetailUi(target, ui, store, originalId, "w0208_install_stop");
+            stopViaDetailUi(target, ui, store, originalId, profile.stagePrefix() + "install_stop");
             assertZeroState(originalId, original.rootVolume());
             evidence.put("install_stop", "CONFIRMED");
+            captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "install-stop");
 
-            Files.delete(seed);
+            Files.createDirectories(hiddenSeed.getParent());
+            moveAtomicallyOrFallback(seed, hiddenSeed);
+            seedStashed = true;
             require(UmlKernelAssets.probeStagedDistroSeed(files, gate).status()
                             == UmlKernelAssets.StagedSeedStatus.NOT_STAGED,
                     display + " seed was still visible after cache eviction");
             evidence.put("seed_cache_reclaimed", true);
-            reportStage("w0208_seedless_reboot");
-            UmlInstanceLauncher.Session rebooted = openDetailAndStartUi(target, ui, store, originalId, "w0208_reboot");
+            reportStage(profile.stagePrefix() + "seedless_reboot");
+            UmlInstanceLauncher.Session rebooted = openDetailAndStartUi(target, ui, store, originalId,
+                    profile.stagePrefix() + "reboot");
             require(rebooted.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
                     display + " seedless reboot did not reuse the assembled root");
             org.json.JSONObject reboot = runGuestCheck(ExecutionSessionRegistry.getLiveSession(originalId),
-                    W0208_PROBE_DIR, W0208_GUEST_SCRIPT, "W0208", display,
-                    "state", "ORC_W0208_STATE_OK", 180_000L, new org.json.JSONObject(), stages);
-            requireSameGuestState(installed, reboot, W0208_STATE_FIELDS, display + " reboot");
-            evidence.put("seedless_reboot", reboot);
-            stopViaDetailUi(target, ui, store, originalId, "w0208_reboot_stop");
+                    profile.probeDir(), profile.guestScriptName(), profile.tag(), display,
+                    "state", profile.markerPrefix() + "STATE_OK", 180_000L, new org.json.JSONObject(),
+                    stages, profile.acceptsUrlValues());
+            if (profile.postRestartStateVerifier() != null) {
+                profile.postRestartStateVerifier().verify(reboot, ctx);
+            }
+            requireSameGuestState(compared, reboot, profile.stateFields(), display + " reboot");
+            if (profile.requiresFreshBootId()) {
+                require(!compared.getString("BOOT_ID_SHA256").equals(reboot.getString("BOOT_ID_SHA256")),
+                        display + " reboot did not produce a fresh BOOT_ID_SHA256");
+            }
+            rebootState = reboot;
+            evidence.put(profile.rebootStateKey(), reboot);
+            stopViaDetailUi(target, ui, store, originalId, profile.stagePrefix() + "reboot_stop");
             assertZeroState(originalId, original.rootVolume());
             evidence.put("reboot_stop", "CONFIRMED");
+            captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "restart");
 
             if (w0208SkipSaf) {
                 evidence.put("saf", "SKIPPED");
                 evidence.put("degraded_reason", "saf_skipped");
             } else {
-                reportStage("w0208_saf_export_import");
+                reportStage(profile.stagePrefix() + "saf_export_import");
                 InstanceLifecycle.Instance stoppedOriginal = store.load(originalId);
                 InstanceLifecycle.Instance restored =
-                        restoreThroughSaf(target, stoppedOriginal, storeDir, store, evidence, "w0208");
+                        restoreThroughSaf(target, stoppedOriginal, storeDir, store, evidence, profile.safLabel());
                 restoredId = restored.id();
                 evidence.put("restore_identity", new org.json.JSONObject()
                         .put("distro", restored.distro().id() + ":" + restored.distro().version())
@@ -2964,32 +3318,93 @@ public final class W0105FullValidationProbe extends Instrumentation {
                                         .equals(restored.executionIdentity().strategy().toString()),
                         display + " SAF restore changed the instance metadata: "
                                 + evidence.getJSONObject("restore_identity"));
-                UmlInstanceLauncher.Session restoredSession =
-                        openDetailAndStartUi(target, ui, store, restoredId, "w0208_restored");
+                captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "export");
+                UmlInstanceLauncher.Session restoredSession = openDetailAndStartUi(target, ui, store, restoredId,
+                        profile.stagePrefix() + "restored");
                 require(restoredSession.launchTimeline().credentialsOnlyOutcome()
                                 == LaunchTimeline.CredentialsOnlyOutcome.HIT,
                         display + " SAF restore did not boot independently from its imported root");
                 org.json.JSONObject restoredState = runGuestCheck(
-                        ExecutionSessionRegistry.getLiveSession(restoredId), W0208_PROBE_DIR,
-                        W0208_GUEST_SCRIPT, "W0208", display, "state", "ORC_W0208_STATE_OK",
-                        180_000L, new org.json.JSONObject(), stages);
-                requireSameGuestState(installed, restoredState, W0208_STATE_FIELDS, display + " SAF restore");
-                stopViaDetailUi(target, ui, store, restoredId, "w0208_restored_stop");
+                        ExecutionSessionRegistry.getLiveSession(restoredId), profile.probeDir(),
+                        profile.guestScriptName(), profile.tag(), display, "state",
+                        profile.markerPrefix() + "STATE_OK", 180_000L, new org.json.JSONObject(),
+                        stages, profile.acceptsUrlValues());
+                if (profile.postRestartStateVerifier() != null) {
+                    profile.postRestartStateVerifier().verify(restoredState, ctx);
+                }
+                requireSameGuestState(compared, restoredState, profile.stateFields(), display + " SAF restore");
+                if (profile.requiresFreshBootId()) {
+                    String restoredBootId = restoredState.getString("BOOT_ID_SHA256");
+                    require(!compared.getString("BOOT_ID_SHA256").equals(restoredBootId)
+                                    && !reboot.getString("BOOT_ID_SHA256").equals(restoredBootId),
+                            display + " SAF restore did not produce a fresh BOOT_ID_SHA256");
+                }
+                safState = restoredState;
+                stopViaDetailUi(target, ui, store, restoredId, profile.stagePrefix() + "restored_stop");
                 assertZeroState(restoredId, restored.rootVolume());
                 evidence.put("saf_restored_state", restoredState);
                 evidence.put("saf_stop", "CONFIRMED");
                 evidence.put("saf", "RESTORED");
+                captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "import");
             }
             evidence.put("verified", !w0208SkipSaf);
-            out.putString("w0105_summary", "w0208_rpm_lifecycle_ok");
+            out.putString("w0105_summary", profile.successSummary());
+        } catch (Throwable failure) {
+            evidence.put("failure", sanitizeDetail(
+                    failure.getClass().getSimpleName() + ": " + failure.getMessage()));
+            throw failure;
         } finally {
             try {
                 if (restoredId != null) w0204BestEffortStopAndReconcile(target, store, restoredId);
                 if (originalId != null) w0204BestEffortStopAndReconcile(target, store, originalId);
             } finally {
+                if (seedStashed
+                        && Files.isRegularFile(hiddenSeed, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        && !Files.exists(seed, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    try {
+                        Files.createDirectories(seed.getParent());
+                        moveAtomicallyOrFallback(hiddenSeed, seed);
+                    } catch (IOException ignored) {
+                        // Preserved at hiddenSeed; the next lifecycle run restores it at startup.
+                    }
+                }
                 evidence.put("stage", stage);
+                // The runner grades these three blocks by name; publish them from the same
+                // objects the probe compared so a partially-scoped put cannot drop them.
+                if (compared != null && profile.preStopStateKey() != null) {
+                    evidence.put(profile.preStopStateKey(), compared);
+                }
+                if (rebootState != null) {
+                    evidence.put(profile.rebootStateKey(), rebootState);
+                }
+                if (safState != null) {
+                    evidence.put("saf_restored_state", safState);
+                }
+                if (profile.capturesScreenshots()) {
+                    w0204PutShots(evidence, "screenshots", screenshots);
+                }
                 Files.write(evidenceFile, (evidence.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
             }
+        }
+    }
+
+    private static void moveAtomicallyOrFallback(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /** Best-effort milestone screenshot for a profile that wants them; never fails the lifecycle. */
+    private static void captureLifecycleScreenshot(RpmLifecycleProfile profile, UiDeviceRef ui,
+            Path shotsDir, List<Path> shots, String label) {
+        if (!profile.capturesScreenshots()) {
+            return;
+        }
+        Path shot = W0204UiDriver.screenshot(ui.device, shotsDir, profile.safLabel() + "-" + label);
+        if (shot != null) {
+            shots.add(shot);
         }
     }
 
@@ -3020,7 +3435,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
             }
             if ("硬件配额分配".equals(step)) {
                 w0204EnsureVcpuAtLeastTwo(ui);
+                lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
                 W0204UiDriver.scrollToAndClickText(ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
+                SystemClock.sleep(400L);
+                lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
             }
             W0204UiDriver.clickText(ui.device, "下一步", 20_000L);
             SystemClock.sleep(600L);
@@ -3094,6 +3512,17 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private org.json.JSONObject runGuestCheck(ExecutionSessionRegistry.LiveSession live, String probeDir,
             String scriptName, String tag, String label, String action, String expectedMarker, long timeout,
             org.json.JSONObject receipt, org.json.JSONArray stages) throws Exception {
+        return runGuestCheck(live, probeDir, scriptName, tag, label, action, expectedMarker, timeout,
+                receipt, stages, false);
+    }
+
+    /**
+     * As above, but {@code acceptsUrlValues} widens the field pattern so Fedora's metalink/baseurl
+     * evidence (which keeps {@code ?}=&amp;@%) is not silently dropped from the lifecycle JSON.
+     */
+    private org.json.JSONObject runGuestCheck(ExecutionSessionRegistry.LiveSession live, String probeDir,
+            String scriptName, String tag, String label, String action, String expectedMarker, long timeout,
+            org.json.JSONObject receipt, org.json.JSONArray stages, boolean acceptsUrlValues) throws Exception {
         String script = "sh " + probeDir + "/" + scriptName + " " + action + " </dev/null";
         String captured = runGuestCmd(live,
                 "if [ \"$(id -u)\" = 0 ]; then " + script + "; else echo 'ORC_" + tag
@@ -3101,10 +3530,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "__" + tag + "_" + action.toUpperCase(java.util.Locale.ROOT) + "__", timeout);
         List<String> lines = ANSI_ESCAPE_PATTERN.matcher(captured).replaceAll("").lines().map(String::strip)
                 .collect(Collectors.toList());
+        Pattern fieldPattern = acceptsUrlValues ? GUEST_FIELD_URL_PATTERN : GUEST_FIELD_PATTERN;
         receipt.put(action + "_trace", captured.length() <= 2000 ? captured : captured.substring(captured.length() - 2000));
         org.json.JSONObject fields = new org.json.JSONObject();
         for (String line : lines) {
-            if (line.matches("[A-Z][A-Z0-9_]*=[A-Za-z0-9_+.,:/-]+")) {
+            if (fieldPattern.matcher(line).matches()) {
                 int separator = line.indexOf('=');
                 fields.put(line.substring(0, separator), line.substring(separator + 1));
             }

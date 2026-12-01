@@ -411,6 +411,46 @@ class WizardAdmissionProjectionTest {
     }
 
     @Test
+    fun fedoraCandidateIsDisclosedByTheVerdictWhileThePickerKeepsFedora43() {
+        // 目录默认仍是 43：UML 45 候选只由判定文案披露，不重贴公开选项。
+        assertEquals(
+            "前沿技术 · RPM 生态 · Fedora 43",
+            WizardDistroCatalog.official.first { it.id == "fedora" }.tag,
+        )
+        assertEquals(
+            "43",
+            io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+                .getInstance().require("fedora").version(),
+        )
+
+        val model = InstanceCreationWizardModel("fedora", "43", profile)
+        val candidateQa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+            distroCandidateValidationEnabled = true,
+        )
+        val state = WizardUiState.of(model, candidateQa)
+        assertTrue(state.hardware.executionStrategy!!.umlSelectable)
+        assertTrue(state.hardware.executionStrategy!!.notice.contains("Fedora 45 候选"))
+        assertEquals("Fedora DNF5", state.network.packageManagerLabel)
+        assertEquals("/etc/dnf/dnf.conf", state.network.packageManagerConfigPath)
+        assertEquals(
+            12L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.defaultBytes("fedora"),
+        )
+        assertEquals(
+            8L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.minimumBytes("fedora"),
+        )
+
+        model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val startup = WizardUiState.of(model, candidateQa).startup
+        assertFalse(startup.sudoSupported)
+        assertEquals(SudoUnavailableReason.RPM_SEED, startup.sudoUnavailableReason)
+    }
+
+    @Test
     fun almalinuxRootVolumeBudgetKeepsOneDnfUpgradeOfHeadroom() {
         assertEquals(
             12L * 1024L * 1024L * 1024L,

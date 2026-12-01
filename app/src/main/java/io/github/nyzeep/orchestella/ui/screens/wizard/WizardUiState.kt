@@ -816,13 +816,13 @@ enum class SudoUnavailableReason {
 object WizardUmlRootVolumePolicy {
     fun minimumBytes(distroId: String): Long? = when (distroId.trim().lowercase()) {
         "arch" -> UmlInstanceRootfsProvisioner.ARCH_MIN_ROOT_VOLUME_BYTES
-        "almalinux", "rocky" -> UmlInstanceRootfsProvisioner.RPM_MIN_ROOT_VOLUME_BYTES
+        "almalinux", "rocky", "fedora" -> UmlInstanceRootfsProvisioner.RPM_MIN_ROOT_VOLUME_BYTES
         else -> null
     }
 
     fun defaultBytes(distroId: String): Long? = when (distroId.trim().lowercase()) {
         "arch" -> UmlInstanceRootfsProvisioner.ARCH_DEFAULT_ROOT_VOLUME_BYTES
-        "almalinux", "rocky" -> UmlInstanceRootfsProvisioner.RPM_DEFAULT_ROOT_VOLUME_BYTES
+        "almalinux", "rocky", "fedora" -> UmlInstanceRootfsProvisioner.RPM_DEFAULT_ROOT_VOLUME_BYTES
         else -> null
     }
 }
@@ -833,6 +833,7 @@ private fun candidateDistroName(
     "arch" -> "Arch Linux ARM"
     "almalinux" -> "AlmaLinux ${verdict.version()}"
     "rocky" -> "Rocky Linux ${verdict.version()}"
+    "fedora" -> "Fedora ${verdict.version()}"
     else -> null
 }
 

@@ -29,13 +29,20 @@ public final class StandaloneUmlPreflightProbeTest {
     public void onlyEachDistrosDedicatedQaPackageAllowsCandidateValidation() {
         String rpmQa = "io.github.nyzeep.orchestella.qa.w0208";
         String archQa = "io.github.nyzeep.orchestella.qa.w0207";
+        String fedoraQa = "io.github.nyzeep.orchestella.qa.w0209";
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "almalinux"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "rocky"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "arch"));
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "fedora"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "arch"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "fedora"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "arch"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa + ".test", "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa + ".test", "fedora"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, rpmQa, "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, fedoraQa, "fedora"));
     }
 
     @Test

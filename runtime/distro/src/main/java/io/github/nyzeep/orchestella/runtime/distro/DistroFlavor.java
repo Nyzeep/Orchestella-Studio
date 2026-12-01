@@ -34,6 +34,13 @@ public final class DistroFlavor {
                     "/etc/systemd/system/orchestella-guest-agent.service",
                     "/etc/systemd/system/multi-user.target.wants/orchestella-guest-agent.service");
 
+    /**
+     * Fedora stays on its legacy {@code fedora-41} provisioned tag. The tag is a label only: an
+     * existing volume is recognised as provisioned by its recorded rootfs SHA-256, so moving the
+     * tag would not orphan a Fedora 43 volume, but it would also relabel a picker option that
+     * still points at the 43 manifest. The Fedora 45 UML QA seed is disclosed by its own verdict
+     * digest and needs no flavour tag.
+     */
     public static final DistroFlavor FEDORA =
             new DistroFlavor(
                     "fedora",
