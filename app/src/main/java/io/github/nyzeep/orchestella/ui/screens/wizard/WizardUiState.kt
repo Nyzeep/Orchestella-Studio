@@ -16,6 +16,7 @@ import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfLaunchAdmission
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 
 /**
@@ -163,6 +164,13 @@ data class WizardUiState(
             facts: WizardFacts,
         ): NetworkUi {
             val path = DistroMirrorProvisioner.getTargetConfigPath(model.distroId)
+            val packageSpec = if (facts.distroCandidateValidationEnabled &&
+                UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null
+            ) {
+                UmlDistroCapabilityCatalog.packageManagerSpecFor(model.distroId)
+            } else {
+                null
+            }
             return NetworkUi(
                 modeLine = facts.network.modeLine,
                 ipLine = facts.network.ipLine,
@@ -177,6 +185,8 @@ data class WizardUiState(
                     path = path,
                     urls = model.resolveMirrorUrls(),
                 ),
+                packageManagerLabel = packageSpec?.displayLabel(),
+                packageManagerConfigPath = packageSpec?.configPath(),
             )
         }
 
@@ -370,13 +380,26 @@ data class WizardUiState(
             } else {
                 verdict.existingStrategyCapabilities()
             }
+            val distroLabel = fullProfileVerdict?.let { candidateDistroName(it) }
+            val candidateLabel = if (fullProfileVerdict?.distroId() == "arch") {
+                "$distroLabel ${fullProfileVerdict.signedSnapshot()?.id() ?: fullProfileVerdict.version()}"
+            } else {
+                distroLabel
+            }
+            val policyNotice = if (fullProfileVerdict?.missingRequirements()
+                    ?.contains(UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX) == true
+            ) {
+                " 当前内核未启用 SELinux。"
+            } else {
+                ""
+            }
             val notice = when {
-                qaFullProfileEligible && fullProfileVerdict?.distroId() == "arch" ->
-                    "Arch Linux ARM ${fullProfileVerdict.signedSnapshot().id()} 候选，仅供 4 KB 真机隔离验收。"
+                qaFullProfileEligible && candidateLabel != null ->
+                    "$candidateLabel 候选，仅供 4 KB 真机隔离验收。$policyNotice"
                 qaFullProfileEligible ->
                     "QA 隔离通道已就绪（full-smp-arm64）：可选用独立用户态内核（需 >= 2 vCPU，支持原生 systemd 与 Docker Engine 功能控制面）。"
                 fullProfileVerdict?.requiredHostPageSizeBytes() == 4096 ->
-                    "Arch Linux ARM 的 UML 完整档需要 4 KB 物理真机和隔离验收通道。${facts.umlPreflight?.detail().orEmpty()}"
+                    "${distroLabel ?: "UML 完整档"} 的 UML 完整档需要 4 KB 物理真机和隔离验收通道。${facts.umlPreflight?.detail().orEmpty()}"
                 else -> verdict.userVisibleNotice()
             }
             val strategyUi = ExecutionStrategyUi(
@@ -457,13 +480,21 @@ data class WizardUiState(
         private fun startupUi(model: InstanceCreationWizardModel, strategyUi: ExecutionStrategyUi?): StartupUi {
             val debianOnly = model.distroId == "debian"
             val aptFamily = model.distroId in setOf("debian", "ubuntu")
-            val archUml = model.distroId == "arch" &&
-                strategyUi?.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+            val umlSelected = strategyUi?.selectedStrategy ==
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+            val sudoUnavailable = when {
+                umlSelected && model.distroId == "arch" -> SudoUnavailableReason.ARCH_SNAPSHOT
+                umlSelected && UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null ->
+                    SudoUnavailableReason.RPM_SEED
+                else -> SudoUnavailableReason.NONE
+            }
+            val sudoBlocked = sudoUnavailable != SudoUnavailableReason.NONE
             return StartupUi(
                 username = model.guestUsernameDraft,
                 hostname = model.guestHostnameDraft,
-                sudo = !archUml && model.guestSudoDraft,
-                sudoSupported = !archUml,
+                sudo = !sudoBlocked && model.guestSudoDraft,
+                sudoSupported = !sudoBlocked,
+                sudoUnavailableReason = sudoUnavailable,
                 desktopEnabled = debianOnly && !model.isCreating,
                 desktopSelected = model.desktopSelected,
                 podmanEnabled = aptFamily && !model.isCreating,
@@ -684,6 +715,9 @@ data class NetworkUi(
     val mirrorOptions: List<String>,
     val selectedMirrorOrdinal: Int,
     val mirrorPreview: String,
+    /** QA 候选发行版的包管理器披露；普通发行版保持既有布局（null 不渲染）。 */
+    val packageManagerLabel: String? = null,
+    val packageManagerConfigPath: String? = null,
 )
 
 data class HardwareUi(
@@ -757,6 +791,8 @@ data class StartupUi(
     val hostname: String,
     val sudo: Boolean,
     val sudoSupported: Boolean = true,
+    /** sudo 被投影关闭的发行版原因；NONE 表示可正常选择。 */
+    val sudoUnavailableReason: SudoUnavailableReason = SudoUnavailableReason.NONE,
     val desktopEnabled: Boolean,
     val desktopSelected: Boolean,
     val podmanEnabled: Boolean,
@@ -766,6 +802,39 @@ data class StartupUi(
     val autoUpdate: Boolean,
     val updateCommand: String,
 )
+
+/** sudo 开关被禁用的发行版原因（UI 只按原因选文案，不做发行版判断）。 */
+enum class SudoUnavailableReason {
+    NONE,
+    ARCH_SNAPSHOT,
+    RPM_SEED,
+}
+
+/**
+ * UML QA 候选根盘的默认和最小容量取自 runtime 装配器。
+ */
+object WizardUmlRootVolumePolicy {
+    fun minimumBytes(distroId: String): Long? = when (distroId.trim().lowercase()) {
+        "arch" -> UmlInstanceRootfsProvisioner.ARCH_MIN_ROOT_VOLUME_BYTES
+        "almalinux", "rocky" -> UmlInstanceRootfsProvisioner.RPM_MIN_ROOT_VOLUME_BYTES
+        else -> null
+    }
+
+    fun defaultBytes(distroId: String): Long? = when (distroId.trim().lowercase()) {
+        "arch" -> UmlInstanceRootfsProvisioner.ARCH_DEFAULT_ROOT_VOLUME_BYTES
+        "almalinux", "rocky" -> UmlInstanceRootfsProvisioner.RPM_DEFAULT_ROOT_VOLUME_BYTES
+        else -> null
+    }
+}
+
+private fun candidateDistroName(
+    verdict: UmlDistroCapabilityCatalog.DistroGateVerdict,
+): String? = when (verdict.distroId()) {
+    "arch" -> "Arch Linux ARM"
+    "almalinux" -> "AlmaLinux ${verdict.version()}"
+    "rocky" -> "Rocky Linux ${verdict.version()}"
+    else -> null
+}
 
 data class CreationUi(
     val phase: CreationPhase,

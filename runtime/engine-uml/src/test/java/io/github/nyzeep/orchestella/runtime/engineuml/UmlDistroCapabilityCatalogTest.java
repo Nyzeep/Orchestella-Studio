@@ -111,7 +111,7 @@ public final class UmlDistroCapabilityCatalogTest {
 
     @Test
     public void unverifiedOrUnknownDistrosAreRefused() {
-        for (String id : List.of("fedora", "opensuse", "almalinux", "rocky", "gentoo")) {
+        for (String id : List.of("fedora", "opensuse", "gentoo")) {
             UmlDistroCapabilityCatalog.DistroGateVerdict verdict =
                     UmlDistroCapabilityCatalog.evaluate(
                             id, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
@@ -292,5 +292,106 @@ public final class UmlDistroCapabilityCatalogTest {
         assertTrue(full.requiresIsolatedQaChannel());
         // Unverified UML distros must not enter the verified package manager matrix.
         assertEquals(null, UmlDistroCapabilityCatalog.packageManagerSpecFor("arch"));
+    }
+
+    @Test
+    public void almalinuxAdmitsOnlyTheIsolatedFourKilobyteFullProfileRun() {
+        UmlDistroCapabilityCatalog.DistroGateVerdict fast =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "almalinux", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, fast.status());
+        assertTrue(
+                fast.missingRequirements()
+                        .containsAll(
+                                List.of(
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_CGROUP_MEMCG,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_AUTOFS_FS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_SECURITY_SELINUX)));
+
+        UmlDistroCapabilityCatalog.DistroGateVerdict full =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "almalinux", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals("9.9", full.version());
+        assertEquals(
+                "AlmaLinux-9.9-Container-Base-20261116.aarch64-uml-rootfs.tar.gz",
+                full.expectedFileName());
+        assertEquals(68_561_576L, full.expectedSizeBytes());
+        assertEquals(null, full.signedSnapshot());
+        assertFalse(full.isCreatable());
+        assertFalse(full.canRunInQa(false));
+        assertTrue(full.canRunInQa(true));
+        assertTrue(full.allowsHostPageSize(4096));
+        assertFalse(full.allowsHostPageSize(16384));
+        // The full kernel has no SELinux LSM, so the distro default cannot be enforced yet.
+        assertTrue(
+                full.missingRequirements()
+                        .contains(UmlDistroCapabilityCatalog.KernelRequirementGap
+                                .MISSING_SECURITY_SELINUX));
+
+        UmlDistroRuntimeProfile profile =
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        "almalinux", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ, profile.archiveFormat());
+        assertTrue(profile.usesNativeSystemdInit());
+        assertTrue(profile.requiresGuestAgent());
+        assertEquals("/sbin/init", profile.nativeInitPath());
+        assertEquals("qa-uml-almalinux", profile.defaultQaHostname());
+        assertEquals(768, profile.provisionMemMb());
+        assertEquals(
+                UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS,
+                profile.provisionTimeoutMs());
+        assertTrue(profile.requiresIsolatedQaChannel());
+
+        UmlDistroCapabilityCatalog.PackageManagerSpec pm = profile.packageManagerSpec();
+        assertEquals("almalinux-dnf", pm.id());
+        assertEquals("dnf", pm.commandName());
+        assertEquals("/etc/dnf/dnf.conf", pm.configPath());
+        assertEquals("https://repo.almalinux.org/almalinux/9/BaseOS/aarch64/os/", pm.expectedPrimaryRepository());
+        assertTrue(pm.defaultSignatureVerificationRequired());
+        assertTrue(UmlDistroCapabilityCatalog.listKnownForProfile(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                .contains(full));
+    }
+
+    @Test
+    public void rockyAdmitsOnlyTheIsolatedFourKilobyteFullProfileRunWithDerivedInit() {
+        UmlDistroCapabilityCatalog.DistroGateVerdict fast =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "rocky", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, fast.status());
+
+        UmlDistroCapabilityCatalog.DistroGateVerdict full =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "rocky", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals("9.9", full.version());
+        assertEquals(
+                "Rocky-9.9-20261112.0.aarch64-uml-systemd-rootfs.tar.gz",
+                full.expectedFileName());
+        assertEquals(75_305_955L, full.expectedSizeBytes());
+        assertTrue(full.missingRequirements().contains(
+                UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX));
+        assertFalse(full.canRunInQa(false));
+        assertTrue(full.canRunInQa(true));
+        assertTrue(full.allowsHostPageSize(4096));
+        assertFalse(full.allowsHostPageSize(16384));
+
+        UmlDistroRuntimeProfile profile =
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        "rocky", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals("/sbin/init", profile.nativeInitPath());
+        assertTrue(profile.usesNativeSystemdInit());
+        assertEquals("qa-uml-rocky", profile.defaultQaHostname());
+        assertEquals(
+                UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS,
+                profile.provisionTimeoutMs());
+        assertEquals("rocky-dnf", profile.packageManagerSpec().id());
+        assertEquals(
+                "https://dl.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/",
+                profile.packageManagerSpec().expectedPrimaryRepository());
     }
 }

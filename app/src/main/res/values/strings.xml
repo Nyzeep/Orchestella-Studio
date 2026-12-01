@@ -385,6 +385,10 @@
     <string name="wizard_identity_hostname_hint">主机名</string>
     <string name="wizard_identity_sudo">允许此用户使用 sudo</string>
     <string name="wizard_identity_sudo_arch_unavailable">Arch Linux ARM 快照未预装 sudo</string>
+    <string name="wizard_identity_sudo_rpm_unavailable">此 UML 根盘种子未预装 sudo</string>
+    <string name="wizard_pkg_manager_line">包管理器：%1$s · 配置：%2$s</string>
+    <string name="wizard_disk_min_arch_uml">Arch Linux ARM 的 UML 根盘至少需要 8 GiB，以预留滚动升级空间。</string>
+    <string name="wizard_disk_min_rpm_uml">此 UML 根盘至少需要 8 GiB，以预留一次完整 DNF 升级的余量。</string>
     <string name="wizard_identity_username_error">用户名须以小写字母或下划线开头，仅包含小写字母、数字、下划线和连字符。</string>
     <string name="wizard_identity_hostname_blank">请填写主机名。</string>
     <string name="wizard_identity_hostname_invalid">主机名须为有效的字母、数字或连字符标签。</string>

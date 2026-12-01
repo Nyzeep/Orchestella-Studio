@@ -9,6 +9,7 @@ import static org.junit.Assert.fail;
 import android.net.Uri;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
 import java.io.ByteArrayInputStream;
@@ -66,6 +67,21 @@ public class AndroidSafImportAdapterTest {
             raf.setLength(size);
             raf.seek(0);
             raf.write(sentinel);
+        }
+    }
+
+    /**
+     * Compares whole files byte for byte.
+     *
+     * <p>{@code Files.mismatch} is Java 12+, and the Android unit-test compile target this module
+     * uses only resolves the Java 11 {@code java.nio.file} surface, so the comparison is local.
+     */
+    private static void assertSameFileBytes(Path expected, Path actual) throws IOException {
+        byte[] left = Files.readAllBytes(expected);
+        byte[] right = Files.readAllBytes(actual);
+        assertEquals(left.length, right.length);
+        if (!java.util.Arrays.equals(left, right)) {
+            throw new AssertionError("restored volume bytes differ from the original volume");
         }
     }
 
@@ -157,6 +173,34 @@ public class AndroidSafImportAdapterTest {
         assertEquals("", restored.guestPassword());
         assertFalse(restored.bridgeToken().equals(original.bridgeToken()));
         assertEquals(512L * 1024L, Files.size(targetVolume));
+    }
+
+    @Test
+    public void restoresRocky96WithItsOriginalProvisioningEvidenceAndNoSeed() throws Exception {
+        var legacy = OfficialRockyLinuxCatalog.rocky();
+        Path originalVolume = workDir.resolve("rocky-96.raw");
+        createSparseFile(originalVolume, 512L * 1024L, "ROCKY_96_USER_DATA".getBytes(StandardCharsets.UTF_8));
+        InstanceLifecycle.Instance original = controller.create(
+                new InstanceLifecycle.DistroReference("rocky", "9.6"), originalVolume);
+        controller.beginProvisioning(original.id());
+        controller.completeProvisioning(original.id());
+        original = controller.recordProvisioning(original.id(),
+                new InstanceLifecycle.ProvisioningEvidence(1, legacy.sha256(), CLOCK.millis()));
+
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new AndroidSafExportAdapter(uri -> archive, CLOCK).exportToDocumentUri(original, dummyUri());
+        InstanceLifecycle.Instance restored = new AndroidSafImportAdapter(
+                uri -> new ByteArrayInputStream(archive.toByteArray()), CLOCK)
+                .importArchiveToStorage(dummyUri(), workDir, controller);
+
+        assertEquals("rocky", restored.distro().id());
+        assertEquals("9.6", restored.distro().version());
+        assertFalse(original.id().equals(restored.id()));
+        assertTrue(restored.isProvisionedFor(legacy.sha256()));
+        assertFalse(restored.isProvisionedFor(OfficialRockyLinuxCatalog.rockyUmlFull().sha256()));
+        assertSameFileBytes(originalVolume, restored.rootVolume());
+        assertEquals(LaunchTimeline.CredentialsOnlyOutcome.HIT, QemuLaunchEvidence.credentialsOnlyOutcome(
+                workDir.resolve("metadata"), restored.id(), legacy.rootfsFileName()));
     }
 
     @Test

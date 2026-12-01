@@ -150,9 +150,19 @@ public final class StandaloneUmlPreflightProbe {
         return Math.max(0L, (monotonicNanos.getAsLong() - startNanos) / 1_000_000L);
     }
 
-    public static boolean isDistroValidationBuild() {
-        return BuildConfig.IS_ISOLATED_QA_BUILD
-                && "io.github.nyzeep.orchestella.qa.w0207".equals(BuildConfig.APPLICATION_ID);
+    public static boolean isDistroValidationBuild(String distroId) {
+        return allowsDistroValidation(BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.APPLICATION_ID, distroId);
+    }
+
+    static boolean allowsDistroValidation(boolean isolatedQa, String applicationId, String distroId) {
+        if (!isolatedQa || distroId == null) {
+            return false;
+        }
+        return switch (distroId) {
+            case "arch" -> "io.github.nyzeep.orchestella.qa.w0207".equals(applicationId);
+            case "almalinux", "rocky" -> "io.github.nyzeep.orchestella.qa.w0208".equals(applicationId);
+            default -> false;
+        };
     }
 
     private static ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight probeAndroid(
@@ -189,9 +199,10 @@ public final class StandaloneUmlPreflightProbe {
                     "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH
                             + "] 完整档 UML 内核仅允许在隔离 QA 通道运行");
         }
-        if ("arch".equals(runtimeProfile.distroId())) {
+        if (distroId != null && !runtimeProfile.verdict().isCreatable()) {
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight distroCheck =
-                    checkDistroProfile(runtimeProfile.verdict(), pageSize, isDistroValidationBuild());
+                    checkDistroProfile(runtimeProfile.verdict(), pageSize,
+                            isDistroValidationBuild(runtimeProfile.distroId()));
             if (distroCheck != null) {
                 return distroCheck;
             }

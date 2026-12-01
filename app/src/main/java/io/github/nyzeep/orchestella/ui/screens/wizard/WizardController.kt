@@ -50,7 +50,6 @@ import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
-import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
@@ -217,7 +216,7 @@ class WizardController(
         umlPreflight = umlPreflightFacts,
         promotionEvidence = UmlReleaseEvidenceCatalog.current(),
         isolatedQaFullProfileEnabled = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
-        distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(),
+        distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(model.distroId),
     )
 
     // ------------------------------------------------------------------
@@ -540,12 +539,27 @@ class WizardController(
             return
         }
         val strategyUi = state.value.hardware.executionStrategy
-        val archUml = manifest.id() == "arch" &&
-            strategyUi?.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
-        if (archUml && model.requestedDiskBytes < UmlInstanceRootfsProvisioner.ARCH_MIN_ROOT_VOLUME_BYTES) {
+        val umlSelected = strategyUi?.selectedStrategy ==
+            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        val umlRootMinimum = if (umlSelected) {
+            WizardUmlRootVolumePolicy.minimumBytes(manifest.id())
+        } else {
+            null
+        }
+        // 容量受限的 UML 种子装配时直接读取已校验的暂存文件。
+        val stagedUml = umlSelected && WizardUmlRootVolumePolicy.defaultBytes(manifest.id()) != null
+        if (umlRootMinimum != null && model.requestedDiskBytes < umlRootMinimum) {
             model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_STORAGE)
             render()
-            toast("Arch Linux ARM 的 UML 根盘至少需要 8 GiB，以预留滚动升级空间。")
+            toast(
+                context.getString(
+                    if (manifest.id() == "arch") {
+                        R.string.wizard_disk_min_arch_uml
+                    } else {
+                        R.string.wizard_disk_min_rpm_uml
+                    },
+                ),
+            )
             return
         }
         val availableBytes = StatFs(context.filesDir.path).availableBytes
@@ -578,13 +592,13 @@ class WizardController(
             mirrorLine = context.getString(R.string.wizard_download_mirror_pending),
         )
         render()
-        launchCreationPipeline(manifest, strategyUi, archUml)
+        launchCreationPipeline(manifest, strategyUi, stagedUml)
     }
 
     private fun launchCreationPipeline(
         manifest: DistroManifest,
         strategyUi: ExecutionStrategyUi?,
-        archUml: Boolean,
+        stagedUml: Boolean,
     ) {
         val selectedProfiles = buildSet {
             if (model.desktopSelected) add("desktop-labwc")
@@ -628,7 +642,7 @@ class WizardController(
                 )
                 render()
                 withContext(Dispatchers.IO) {
-                    provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, archUml)
+                    provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, stagedUml)
                 }
                 if (!settingsManager.isOnboardingCompleted()) {
                     settingsManager.setOnboardingCompleted(true)
@@ -711,7 +725,7 @@ class WizardController(
         targetPath: java.nio.file.Path,
         selectedProfiles: Set<String>,
         strategyUi: ExecutionStrategyUi?,
-        archUml: Boolean,
+        stagedUml: Boolean,
     ): InstanceLifecycle.Instance {
         val instancesDir = context.filesDir.toPath().resolve("instances")
         val instanceStore = InstanceLifecycle.FileStore(instancesDir)
@@ -755,7 +769,7 @@ class WizardController(
         } else {
             null
         }
-        val createdInstance = if (archUml) {
+        val createdInstance = if (stagedUml) {
             creator.createFromStagedArchive(
                 effectiveHardware,
                 model.userConfig,
@@ -777,7 +791,7 @@ class WizardController(
             }
         }
         GuestFeatureSelections.save(context, createdInstance.id(), selectedProfiles)
-        if (archUml) return createdInstance
+        if (stagedUml) return createdInstance
         val payload = FirstBootProvisionPipeline.create(
             model.distroId,
             manifest.version(),
@@ -924,7 +938,7 @@ class WizardController(
             UmlDistroCapabilityCatalog.evaluate(
                 targetDistro,
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-            ).canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild()) &&
+            ).canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(targetDistro)) &&
             !UmlDistroCapabilityCatalog.evaluate(
                 targetDistro,
                 UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
@@ -1188,10 +1202,9 @@ class WizardController(
             distroVersion = targetManifest?.version() ?: "24.04",
             hardwareProfile = hostProfile,
         ).apply {
-            if (distroId.equals("arch", ignoreCase = true) &&
-                StandaloneUmlPreflightProbe.isDistroValidationBuild()
-            ) {
-                setCustomDiskSizeGb((UmlInstanceRootfsProvisioner.ARCH_DEFAULT_ROOT_VOLUME_BYTES ushr 30).toInt())
+            if (StandaloneUmlPreflightProbe.isDistroValidationBuild(distroId)) {
+                WizardUmlRootVolumePolicy.defaultBytes(distroId)
+                    ?.let { setCustomDiskSizeGb((it ushr 30).toInt()) }
             }
         }
     }
@@ -1257,8 +1270,8 @@ class WizardController(
 
         /**
          * Resolves the effective [DistroManifest] for wizard download, size preflight, and creation.
-         * Standard QEMU/AVF Ubuntu continues using [OfficialUbuntuCatalog.ubuntu] (29.9 MB Base),
-         * while isolated-QA UML full-profile selects [OfficialUbuntuCatalog.ubuntuUmlFull].
+         * The full-profile UML path can select its own native-init seed. The regular catalog
+         * preserves the input identities of QEMU/AVF instances and earlier archives.
          */
         @JvmStatic
         internal fun resolveEffectiveManifest(
@@ -1268,10 +1281,10 @@ class WizardController(
             if (strategyUi != null &&
                 strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
                 strategyUi.umlSelectable &&
-                strategyUi.resolvedUmlKernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64 &&
-                distroId.equals("ubuntu", ignoreCase = true)
+                strategyUi.resolvedUmlKernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
             ) {
-                return OfficialUbuntuCatalog.ubuntuUmlFull()
+                if (distroId.equals("ubuntu", ignoreCase = true)) return OfficialUbuntuCatalog.ubuntuUmlFull()
+                UmlDistroCapabilityCatalog.rpmFullProfileManifest(distroId)?.let { return it }
             }
             return DistroCatalogRegistry.getInstance().get(distroId)
         }

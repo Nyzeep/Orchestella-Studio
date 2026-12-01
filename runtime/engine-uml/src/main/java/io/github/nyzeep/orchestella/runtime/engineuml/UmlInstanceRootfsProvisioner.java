@@ -67,9 +67,18 @@ public final class UmlInstanceRootfsProvisioner {
     public static final long DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS = 600_000L;
     /** Arch assembles a 49k-entry libarchive rootfs and then an upgrade-capable ext4 tree. */
     public static final long DEFAULT_ARCH_PROVISION_TIMEOUT_MS = 1_500_000L;
+    /** RPM-family assembly streams a glibc userspace and then verifies DNF/account policy. */
+    public static final long DEFAULT_RPM_PROVISION_TIMEOUT_MS = 900_000L;
     public static final long DEFAULT_STAGING_HEADROOM_BYTES = 16L * 1024L * 1024L;
     public static final long ARCH_MIN_ROOT_VOLUME_BYTES = 8L * 1024L * 1024L * 1024L;
     public static final long ARCH_DEFAULT_ROOT_VOLUME_BYTES = 12L * 1024L * 1024L * 1024L;
+    /** RPM-family root volumes keep room for one full signed DNF upgrade. */
+    public static final long RPM_MIN_ROOT_VOLUME_BYTES = 8L * 1024L * 1024L * 1024L;
+    public static final long RPM_DEFAULT_ROOT_VOLUME_BYTES = 12L * 1024L * 1024L * 1024L;
+    private static final long RPM_UPGRADE_HEADROOM_BYTES = 4L * 1024L * 1024L * 1024L;
+    // Bounds Rocky's 239,973,172 payload bytes and 10,519 entries rounded to 4 KiB each.
+    private static final long RPM_ARCHIVE_DATA_BLOCK_BYTES = 280L * 1024L * 1024L;
+    private static final long RPM_MIN_EXT4_HEADROOM_BYTES = 512L * 1024L * 1024L;
     // 49,104 entries in the verified 2026-10 image, with regular payload rounded to 4 KiB.
     private static final long ARCH_ARCHIVE_DATA_BLOCK_BYTES = 2_193_645_568L;
     private static final long ARCH_MIN_EXT4_HEADROOM_BYTES = 512L * 1024L * 1024L;
@@ -618,6 +627,22 @@ public final class UmlInstanceRootfsProvisioner {
     private static long requiredHostStorageBytes(
             ProvisionRequest request, UmlDistroRuntimeProfile runtimeProfile) throws ProvisionException {
         long sparseCapacityBytes = request.capacityBytes();
+        if (isRpmFamily(runtimeProfile.distroId())) {
+            // The RPM rootfs is streamed twice from the cached seed, so the host only needs the
+            // sparse volume, the ext4 metadata and the reserve for one full signed DNF upgrade.
+            long metadataBytes = Math.max(RPM_MIN_EXT4_HEADROOM_BYTES, sparseCapacityBytes / 32L);
+            long upgradeReadyBytes =
+                    RPM_ARCHIVE_DATA_BLOCK_BYTES + metadataBytes + RPM_UPGRADE_HEADROOM_BYTES;
+            long minimumVolumeBytes = Math.max(RPM_MIN_ROOT_VOLUME_BYTES, upgradeReadyBytes);
+            if (sparseCapacityBytes < minimumVolumeBytes) {
+                throw new ProvisionException(
+                        REASON_INSUFFICIENT_SPACE,
+                        runtimeProfile.distroId() + " requires a guest disk of at least "
+                                + minimumVolumeBytes + " bytes including "
+                                + RPM_UPGRADE_HEADROOM_BYTES + " bytes for a signed upgrade");
+            }
+            return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
+        }
         if (!"arch".equals(runtimeProfile.distroId())) {
             return Math.addExact(sparseCapacityBytes, DEFAULT_STAGING_HEADROOM_BYTES);
         }
@@ -634,6 +659,11 @@ public final class UmlInstanceRootfsProvisioner {
                             + " bytes including " + ARCH_UPGRADE_HEADROOM_BYTES + " bytes for upgrade");
         }
         return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
+    }
+
+    /** Distributions whose userspace is an RPM database driven by DNF. */
+    private static boolean isRpmFamily(String distroId) {
+        return "almalinux".equals(distroId) || "rocky".equals(distroId);
     }
 
     private static Path validateTargetPath(Path rawTarget) throws ProvisionException {
@@ -791,6 +821,7 @@ public final class UmlInstanceRootfsProvisioner {
                 request.seedInput().distroId(), request.kernelProfile());
         String distroId = runtimeProfile.distroId();
         boolean arch = "arch".equals(distroId);
+        boolean rpmFamily = isRpmFamily(distroId);
         boolean usesSystemd = runtimeProfile.usesNativeSystemdInit();
         List<String> requiredTools = runtimeProfile.requiresGuestAgent()
                 ? List.of("sbin/mkfs.ext4", "etc/mke2fs.conf", "bin/busybox", "opt/droidlayer/guest-agent")
@@ -898,7 +929,8 @@ public final class UmlInstanceRootfsProvisioner {
                     0644,
                     false);
             GuestProvisionSpec guestSpec = request.guestProvisionSpec();
-            if (arch) {
+            if (arch || rpmFamily) {
+                // Both snapshots ship an empty /etc/machine-id; every instance gets its own 0444 id.
                 writeUtf8(
                         guestAssets.resolve("etc/machine-id"),
                         UUID.randomUUID().toString().replace("-", "") + "\n",
@@ -1210,6 +1242,7 @@ public final class UmlInstanceRootfsProvisioner {
             UmlDistroRuntimeProfile runtimeProfile,
             GuestProvisionSpec guestSpec) {
         boolean arch = "arch".equals(runtimeProfile.distroId());
+        boolean rpmFamily = isRpmFamily(runtimeProfile.distroId());
         String lower = tarFileName.toLowerCase(Locale.ROOT);
         String decompCmd;
         if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) {
@@ -1239,7 +1272,7 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("    fi\n")
                 .append("    [ \"${decomp_rc:-1}\" -eq 0 ] || fail_prov decomp \"${decomp_rc:-1}\"\n")
                 .append("}\n")
-                .append(arch ? archTarExtraction() : gnuTarExtraction())
+                .append(arch ? archTarExtraction() : (rpmFamily ? rpmTarExtraction() : gnuTarExtraction()))
                 .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage2_done'\n")
                 .append("\"$BB\" rm -rf /tmp/gnutar /tmp/decomp.rc\n")
                 .append(arch
@@ -1306,6 +1339,9 @@ public final class UmlInstanceRootfsProvisioner {
         if (arch) {
             sb.append(prepareArchGuest());
         }
+        if (rpmFamily) {
+            sb.append(prepareRpmGuest());
+        }
         String accountTools = arch ? "/usr/bin/" : "/usr/sbin/";
         if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
             String user = guestSpec.defaultUser();
@@ -1364,7 +1400,7 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("    fi\n")
                     .append("done\n");
         }
-        if (!arch) {
+        if (!arch && !rpmFamily) {
             sb.append(": > /mnt/target/etc/machine-id 2>/dev/null || :\n")
                     .append("\"$BB\" chmod 0444 /mnt/target/etc/machine-id 2>/dev/null || :\n")
                     .append("\"$BB\" rm -f /mnt/target/var/lib/dbus/machine-id 2>/dev/null || :\n");
@@ -1441,6 +1477,57 @@ public final class UmlInstanceRootfsProvisioner {
                 check_decomp
                 [ "$tar_rc" -eq 0 ] || fail_prov untar "$tar_rc"
                 """;
+    }
+
+    private static String rpmTarExtraction() {
+        // The RPM userspace is glibc + /usr/lib64 with a symlinked /bin, /lib, /lib64, /sbin.
+        // Bootstrap only the loader and the dynamic closure of GNU tar, then hand the tar stream
+        // to the distro's own tar so ACLs, xattrs and directory symlinks survive the copy.
+        return """
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=stage1_gnutar'
+                "$BB" mkdir -p /tmp/gnutar/mnt/target || fail_prov prepare_gnutar $?
+                bootstrap_gnutar() {
+                    local prefix="$1"
+                    stream_tar | "$BB" tar -xpf - -C /tmp/gnutar \\
+                        "${prefix}bin" "${prefix}lib" "${prefix}lib64" "${prefix}sbin" \\
+                        "${prefix}usr/bin/tar" \\
+                        "${prefix}usr/lib/ld-linux-aarch64.so.1" \\
+                        "${prefix}usr/lib64/libc.so.*" "${prefix}usr/lib64/libacl.so.*" \\
+                        "${prefix}usr/lib64/libselinux.so.*" \\
+                        "${prefix}usr/lib64/libpcre2-8.so.*" 2>/dev/null || :
+                }
+                bootstrap_gnutar ./ || :
+                if [ ! -x /tmp/gnutar/usr/bin/tar ]; then
+                    "$BB" rm -rf /tmp/gnutar
+                    "$BB" mkdir -p /tmp/gnutar/mnt/target || fail_prov prepare_gnutar $?
+                    bootstrap_gnutar '' || :
+                fi
+                check_decomp
+                "$BB" chroot /tmp/gnutar /usr/bin/tar --version >/dev/null || fail_prov gnutar_bootstrap $?
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'
+                "$BB" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?
+                stream_tar | "$BB" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - --acls --xattrs --xattrs-include='*' --keep-directory-symlink -C /mnt/target
+                tar_rc=$?
+                "$BB" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?
+                check_decomp
+                [ "$tar_rc" -eq 0 ] || fail_prov untar "$tar_rc"
+                """;
+    }
+
+    private static String prepareRpmGuest() {
+        return """
+                "$BB" chroot /mnt/target /usr/bin/sh -c 'test -x /sbin/init' || fail_prov verify_native_init $?
+                "$BB" chroot /mnt/target /usr/sbin/usermod -p '!' root || fail_prov lock_snapshot_root $?
+                [ -f /mnt/target/etc/dnf/dnf.conf ] || fail_prov verify_dnf_config 1
+                [ -f /mnt/target/var/lib/rpm/rpmdb.sqlite ] || fail_prov verify_rpmdb 1
+                "$BB" mkdir -p /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf /mnt/target/var/log || fail_prov prepare_dnf_state $?
+                "$BB" chmod 0755 /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf || fail_prov chmod_dnf_state $?
+                "$BB" rm -f /mnt/target/etc/machine-id || fail_prov clear_machine_id $?
+                "$BB" cp /guest-assets/etc/machine-id /mnt/target/etc/machine-id || fail_prov copy_machine_id $?
+                "$BB" chmod 0444 /mnt/target/etc/machine-id || fail_prov chmod_machine_id $?
+                available_kib=$("$BB" df -Pk /mnt/target | "$BB" awk 'NR == 2 {print $4}')
+                [ "$available_kib" -ge %d ] || fail_prov upgrade_headroom 1
+                """.formatted(RPM_UPGRADE_HEADROOM_BYTES / 1024L);
     }
 
     private static String prepareArchGuest() {

@@ -21,6 +21,7 @@ public final class DistroManifestContractTest {
         rejectsAChangingOrNonHttpsSource();
         acceptsOfficialDebianManifest();
         acceptsOfficialUbuntuUmlManifest();
+        retainsStableRpmInputsForExistingInstances();
         identifiesTheSignedArchSnapshotWithoutChangingTheRollingVersion();
         verifiesDebianInputWhenShaAndSizeMatch();
         rejectsTamperedDebianInputBeforeItCanBeProvisioned();
@@ -120,6 +121,21 @@ public final class DistroManifestContractTest {
                 ubuntuUml.sha256(),
                 "official ubuntu uml sha256");
         assertEquals(50_108_016L, ubuntuUml.sizeBytes(), "official ubuntu uml sizeBytes");
+    }
+
+    private static void retainsStableRpmInputsForExistingInstances() {
+        DistroCatalogRegistry registry = DistroCatalogRegistry.createDefault();
+        DistroManifest rocky = registry.require("rocky");
+        assertEquals("9.6", rocky.version(), "existing Rocky instance version");
+        assertEquals("Rocky-9-Container-Base-9.6-20250531.0.aarch64.tar.xz",
+                rocky.rootfsFileName(), "existing Rocky input filename");
+        assertEquals("257534a55c3422b91cf1bf2dfcd02a752d3b2661902b76350b7a9ca39cc27edb",
+                rocky.sha256(), "existing Rocky provisioning evidence digest");
+        DistroManifest alma = registry.require("almalinux");
+        assertEquals("9", alma.version(), "existing AlmaLinux instance version");
+        assertEquals("AlmaLinux-9-Base-rootfs.tar.gz", alma.rootfsFileName(), "existing AlmaLinux input filename");
+        assertEquals("ae65b206007f1635dfb045e9ac0e67dbdd9820c536115298b7e89cc078895d37",
+                alma.sha256(), "existing AlmaLinux provisioning evidence digest");
     }
 
     private static void identifiesTheSignedArchSnapshotWithoutChangingTheRollingVersion() {
