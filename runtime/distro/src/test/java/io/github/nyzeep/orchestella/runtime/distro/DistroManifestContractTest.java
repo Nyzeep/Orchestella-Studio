@@ -22,6 +22,7 @@ public final class DistroManifestContractTest {
         acceptsOfficialDebianManifest();
         acceptsOfficialUbuntuUmlManifest();
         retainsStableRpmInputsForExistingInstances();
+        acceptsOfficialOpenSuseUmlManifestWithDistinctLegacyRetention();
         identifiesTheSignedArchSnapshotWithoutChangingTheRollingVersion();
         verifiesDebianInputWhenShaAndSizeMatch();
         rejectsTamperedDebianInputBeforeItCanBeProvisioned();
@@ -136,6 +137,35 @@ public final class DistroManifestContractTest {
         assertEquals("AlmaLinux-9-Base-rootfs.tar.gz", alma.rootfsFileName(), "existing AlmaLinux input filename");
         assertEquals("ae65b206007f1635dfb045e9ac0e67dbdd9820c536115298b7e89cc078895d37",
                 alma.sha256(), "existing AlmaLinux provisioning evidence digest");
+        DistroManifest opensuseLegacy = registry.require("opensuse");
+        assertEquals("15.6", opensuseLegacy.version(), "existing openSUSE instance version");
+        assertEquals("opensuse-leap-image.aarch64-15.6.0-lxc-Build19.146.tar.xz",
+                opensuseLegacy.rootfsFileName(), "existing openSUSE input filename");
+        assertEquals("19d113ae23948bdd499e1e4ea140694a674a578c4812636b9452b6b33d47ecad",
+                opensuseLegacy.sha256(), "existing openSUSE provisioning evidence digest");
+        assertEquals(34_208_284L, opensuseLegacy.sizeBytes(), "existing openSUSE sizeBytes");
+    }
+
+    private static void acceptsOfficialOpenSuseUmlManifestWithDistinctLegacyRetention() {
+        DistroManifest legacy = OfficialOpenSuseCatalog.opensuse();
+        DistroManifest umlFull = OfficialOpenSuseCatalog.opensuseUmlFull();
+        assertEquals("opensuse", umlFull.id(), "official openSUSE uml id");
+        assertEquals("16.1", umlFull.version(), "official openSUSE uml version");
+        assertEquals("aarch64", umlFull.architecture(), "official openSUSE uml architecture");
+        assertEquals(
+                "openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz",
+                umlFull.rootfsFileName(),
+                "official openSUSE uml rootfs file name");
+        assertEquals(
+                "dbe9dd5e4a6e1a6b5c901a2541c49246e95e7c5a132c413ef56f9275dcba099e",
+                umlFull.sha256(),
+                "official openSUSE uml sha256");
+        assertEquals(49_786_864L, umlFull.sizeBytes(), "official openSUSE uml sizeBytes");
+        if (legacy.version().equals(umlFull.version())
+                || legacy.rootfsFileName().equals(umlFull.rootfsFileName())
+                || legacy.sha256().equals(umlFull.sha256())) {
+            throw new AssertionError("openSUSE UML full seed must stay distinct from legacy Leap 15.6 manifest");
+        }
     }
 
     private static void identifiesTheSignedArchSnapshotWithoutChangingTheRollingVersion() {

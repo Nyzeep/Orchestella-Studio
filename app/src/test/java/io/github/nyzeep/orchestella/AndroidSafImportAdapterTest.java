@@ -7,9 +7,12 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import android.net.Uri;
+import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
@@ -233,6 +236,85 @@ public class AndroidSafImportAdapterTest {
         assertFalse(legacy.sha256().equals(OfficialFedoraCatalog.fedoraUmlFull().sha256()));
         assertEquals(LaunchTimeline.CredentialsOnlyOutcome.HIT, QemuLaunchEvidence.credentialsOnlyOutcome(
                 workDir.resolve("metadata"), restored.id(), legacy.rootfsFileName()));
+    }
+
+    @Test
+    public void restoresOpenSuse156WithItsOwnEvidenceAndNotThe161UmlSeed() throws Exception {
+        var legacy = OfficialOpenSuseCatalog.opensuse();
+        Path originalVolume = workDir.resolve("opensuse-156.raw");
+        createSparseFile(originalVolume, 512L * 1024L, "OPENSUSE_156_USER_DATA".getBytes(StandardCharsets.UTF_8));
+        InstanceLifecycle.Instance original = controller.create(
+                new InstanceLifecycle.DistroReference("opensuse", "15.6"), originalVolume);
+        controller.beginProvisioning(original.id());
+        controller.completeProvisioning(original.id());
+        original = controller.recordProvisioning(original.id(),
+                new InstanceLifecycle.ProvisioningEvidence(1, legacy.sha256(), CLOCK.millis()));
+
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new AndroidSafExportAdapter(uri -> archive, CLOCK).exportToDocumentUri(original, dummyUri());
+        InstanceLifecycle.Instance restored = new AndroidSafImportAdapter(
+                uri -> new ByteArrayInputStream(archive.toByteArray()), CLOCK)
+                .importArchiveToStorage(dummyUri(), workDir, controller);
+
+        assertEquals("opensuse", restored.distro().id());
+        assertEquals("15.6", restored.distro().version());
+        assertFalse(original.id().equals(restored.id()));
+        assertTrue(restored.isProvisionedFor(legacy.sha256()));
+        assertFalse(restored.isProvisionedFor(OfficialOpenSuseCatalog.opensuseUmlFull().sha256()));
+        assertSameFileBytes(originalVolume, restored.rootVolume());
+        // The UML Leap 16.1 seed is a different immutable input; restoring a 15.6 volume must not
+        // inherit the QA candidate's identity.
+        assertFalse(legacy.sha256().equals(OfficialOpenSuseCatalog.opensuseUmlFull().sha256()));
+        assertEquals(LaunchTimeline.CredentialsOnlyOutcome.HIT, QemuLaunchEvidence.credentialsOnlyOutcome(
+                workDir.resolve("metadata"), restored.id(), legacy.rootfsFileName()));
+    }
+
+    @Test
+    public void restoresOpenSuse161UmlFullWithItsOwnKernelProfileAndSeedEvidence() throws Exception {
+        var umlFull = OfficialOpenSuseCatalog.opensuseUmlFull();
+        var legacy = OfficialOpenSuseCatalog.opensuse();
+        Path originalVolume = workDir.resolve("opensuse-161-uml.raw");
+        createSparseFile(originalVolume, 512L * 1024L, "OPENSUSE_161_UML_DATA".getBytes(StandardCharsets.UTF_8));
+        ExecutionPolicyContract.InstanceExecutionIdentity identity =
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE);
+        InstanceUserConfig userConfig =
+                new InstanceUserConfig("orchdev", "Pass1234", false, "qa-uml-opensuse");
+        InstanceLifecycle.Instance original = controller.create(
+                new InstanceLifecycle.DistroReference("opensuse", "16.1"),
+                originalVolume,
+                VmHardwareConfig.defaultConfig(),
+                userConfig,
+                identity,
+                "full-smp-arm64");
+        controller.beginProvisioning(original.id());
+        controller.completeProvisioning(original.id());
+        original = controller.recordProvisioning(original.id(),
+                new InstanceLifecycle.ProvisioningEvidence(1, umlFull.sha256(), CLOCK.millis()));
+
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new AndroidSafExportAdapter(uri -> archive, CLOCK).exportToDocumentUri(original, dummyUri());
+        InstanceLifecycle.Instance restored = new AndroidSafImportAdapter(
+                uri -> new ByteArrayInputStream(archive.toByteArray()), CLOCK)
+                .importArchiveToStorage(dummyUri(), workDir, controller);
+
+        assertFalse(original.id().equals(restored.id()));
+        assertFalse(original.bridgeToken().equals(restored.bridgeToken()));
+        assertEquals("opensuse", restored.distro().id());
+        assertEquals("16.1", restored.distro().version());
+        assertEquals("full-smp-arm64", restored.kernelProfile());
+        assertEquals("orchdev", restored.defaultUser());
+        assertFalse(restored.hasSudo());
+        assertEquals(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                restored.executionIdentity().strategy().strategy());
+        assertEquals(
+                StorageContract.RootVolumeFormat.RAW_SPARSE,
+                restored.executionIdentity().volumeFormat().format());
+        assertTrue(restored.isProvisionedFor(umlFull.sha256()));
+        assertFalse(restored.isProvisionedFor(legacy.sha256()));
+        assertSameFileBytes(originalVolume, restored.rootVolume());
     }
 
     @Test

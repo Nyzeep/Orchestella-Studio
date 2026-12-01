@@ -111,7 +111,12 @@ def v4_signature_packet(key_id: bytes) -> bytes:
     return bytes([0xC2, len(body)]) + body
 
 
-def signed_rpm_blob(name: str, version: str, release: str, arch: str, key_id: bytes) -> bytes:
+def v3_signature_packet(key_id: bytes) -> bytes:
+    body = bytes([3, 5, 0x00]) + struct.pack(">I", FIXED_MTIME) + key_id + bytes([1, 8, 0, 0])
+    return bytes([0x88, len(body)]) + body
+
+
+def signed_rpm_blob(name: str, version: str, release: str, arch: str, key_id: bytes, *, v3: bool = False) -> bytes:
     strings = [((1000, name)), (1001, version), (1002, release), (1022, arch)]
     data = b""
     index = []
@@ -119,7 +124,7 @@ def signed_rpm_blob(name: str, version: str, release: str, arch: str, key_id: by
         offset = len(data)
         data += value.encode("utf-8") + b"\x00"
         index.append((tag, 6, offset, 1))
-    signature = v4_signature_packet(key_id)
+    signature = v3_signature_packet(key_id) if v3 else v4_signature_packet(key_id)
     offset = len(data)
     data += signature
     index.append((268, 7, offset, len(signature)))
@@ -128,6 +133,24 @@ def signed_rpm_blob(name: str, version: str, release: str, arch: str, key_id: by
     for tag, kind, offset, count in index:
         header += struct.pack(">IIiI", tag, kind, offset, count)
     return header + data
+
+
+def make_rpm_ndb(blobs: list[bytes]) -> bytes:
+    slotnpages = 1
+    table = bytearray(slotnpages * 4096)
+    struct.pack_into("<4sIII", table, 0, b"RpmP", 0, 1, slotnpages)
+    payload = bytearray()
+    for idx, blob in enumerate(blobs):
+        pkgidx = idx + 1
+        boff = len(table) + len(payload)
+        blkoff = boff // 16
+        entry = struct.pack("<4sIII", b"BlbS", pkgidx, 1, len(blob)) + blob
+        pad = (-len(entry)) % 16
+        entry += bytes(pad)
+        blkcnt = len(entry) // 16
+        struct.pack_into("<4sIII", table, (2 + idx) * 16, b"Slot", pkgidx, blkoff, blkcnt)
+        payload.extend(entry)
+    return bytes(table) + bytes(payload)
 
 
 BASE_ENTRIES: list[tuple] = [
@@ -1185,6 +1208,10 @@ class RpmRootfsPinTest(unittest.TestCase):
             },
         }
         verifier._check_source(base_source)
+        verifier._check_source({
+            **base_source,
+            "release_signing": {**base_source["release_signing"], "format": "detached"},
+        })
 
         bad_cases = [
             ({**base_source, "rootfs_type": "layers"}, "LOCK_SOURCE_ROOTFS_TYPE_INVALID"),
@@ -1192,7 +1219,7 @@ class RpmRootfsPinTest(unittest.TestCase):
             ({**base_source, "archive_size_bytes": 0}, "LOCK_SOURCE_ARCHIVE_SIZE_INVALID"),
             ({**base_source, "archive_size_bytes": True}, "LOCK_SOURCE_ARCHIVE_SIZE_INVALID"),
             (
-                {**base_source, "release_signing": {**base_source["release_signing"], "format": "detached"}},
+                {**base_source, "release_signing": {**base_source["release_signing"], "format": "unknown"}},
                 "LOCK_SOURCE_SIGNING_MISSING",
             ),
             (
@@ -1258,6 +1285,254 @@ class RpmRootfsPinTest(unittest.TestCase):
 
         _, _, rocky_record = self._build(self._standard_image(), "rocky-yum-repos")
         self.assertEqual(rocky_record["package_manager"]["config_path"], "/etc/yum.repos.d")
+
+    # -- unconverted disk image rejection ----------------------------------- #
+    def test_unconverted_disk_images_are_rejected_fail_closed(self) -> None:
+        # 1. Suffix-based rejection across public entry points.
+        for name in (
+            "openSUSE-Leap-16.1.raw",
+            "openSUSE-Leap-16.1.raw.xz",
+            "openSUSE-Leap-16.1.qcow2",
+            "openSUSE-Leap-16.1.iso",
+            "disk.img",
+            "disk.vmdk",
+            "disk.vhdx",
+        ):
+            disk = self.root / name
+            disk.write_bytes(b"not a rootfs")
+            for call in (
+                lambda p=disk: oci.load_rootfs_tar(p),
+                lambda p=disk: oci.load_image_from_archive(p),
+                lambda p=disk: oci.reemit_rootfs_tar(p, self.root / "out.tar.gz"),
+                lambda p=disk: oci.inspect_rootfs(p),
+            ):
+                with self.assertRaises(oci.OciError) as caught:
+                    call()
+                self.assertEqual(caught.exception.reason, "UNCONVERTED_DISK_IMAGE", name)
+
+        # 2. Magic-byte rejection even when renamed to .tar.gz.
+        qcow2_disguised = self.root / "disguised-qcow2.tar.gz"
+        qcow2_disguised.write_bytes(b"QFI\xfb" + bytes(512))
+        with self.assertRaises(oci.OciError) as caught:
+            oci.load_rootfs_tar(qcow2_disguised)
+        self.assertEqual(caught.exception.reason, "UNCONVERTED_DISK_IMAGE")
+
+        gpt_disguised = self.root / "disguised-gpt.tar.gz"
+        gpt_disguised.write_bytes(bytes(512) + b"EFI PART" + bytes(512))
+        with self.assertRaises(oci.OciError) as caught:
+            oci.load_rootfs_tar(gpt_disguised)
+        self.assertEqual(caught.exception.reason, "UNCONVERTED_DISK_IMAGE")
+
+        mbr_disguised = self.root / "disguised-mbr.tar.gz"
+        mbr_disguised.write_bytes(bytes(510) + b"\x55\xaa" + bytes(512))
+        with self.assertRaises(oci.OciError) as caught:
+            oci.load_rootfs_tar(mbr_disguised)
+        self.assertEqual(caught.exception.reason, "UNCONVERTED_DISK_IMAGE")
+
+        iso_disguised = self.root / "disguised-iso.tar.gz"
+        iso_disguised.write_bytes(bytes(0x8001) + b"CD001" + bytes(64))
+        with self.assertRaises(oci.OciError) as caught:
+            oci.load_rootfs_tar(iso_disguised)
+        self.assertEqual(caught.exception.reason, "UNCONVERTED_DISK_IMAGE")
+
+        # 3. Tar archive wrapping a raw disk image (no rpmdb) is rejected by inspect_rootfs.
+        wrapped = self.root / "wrapped-disk.tar.gz"
+        with tarfile.open(wrapped, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
+            payload = b"raw-disk-bytes"
+            archive.addfile(_tarinfo("disk.raw", "file", size=len(payload)), io.BytesIO(payload))
+        with self.assertRaises(oci.OciError) as caught:
+            oci.inspect_rootfs(wrapped)
+        self.assertEqual(caught.exception.reason, "UNCONVERTED_DISK_IMAGE")
+
+    @unittest.skipUnless(shutil.which("gpg"), "requires GnuPG")
+    def test_tar_xz_reemit_and_gnu_sha256sum_detached_checksum_verification(self) -> None:
+        source_xz = self.root / "opensuse-fixture.tar.xz"
+        with tarfile.open(source_xz, mode="w:xz", format=tarfile.PAX_FORMAT) as archive:
+            archive.addfile(_tarinfo("./etc", "dir"))
+            archive.addfile(_tarinfo("./etc/hello.txt", "file", size=6, mode=0o644), io.BytesIO(b"hello\n"))
+
+        first = self.root / "from-xz-1.tar.gz"
+        second = self.root / "from-xz-2.tar.gz"
+        stats = oci.reemit_rootfs_tar(source_xz, first)
+        oci.reemit_rootfs_tar(source_xz, second)
+        self.assertEqual(stats["entry_count"], 2)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        self.assertEqual(oci._gzip_member_count(first), 1)
+        self.assertEqual(set(self._read_tar(first)), {"etc", "etc/hello.txt"})
+
+        digest = _sha256(source_xz.read_bytes())
+        self.assertEqual(oci.checksum_entry(f"{digest}  {source_xz.name}\n", source_xz.name), (digest, None))
+        self.assertEqual(oci.checksum_entry(f"{digest.upper()} *{source_xz.name}\n", source_xz.name), (digest, None))
+
+        checksum = self.root / f"{source_xz.name}.sha256"
+        checksum.write_text(f"{digest}  {source_xz.name}\n", encoding="utf-8")
+        signature = self.root / f"{source_xz.name}.sha256.asc"
+        release_key = self.root / "opensuse-test-key.asc"
+        home = self.root / "opensuse-gpg-home"
+        home.mkdir(mode=0o700)
+        gpg = ["gpg", "--no-options", "--homedir", ".", "--batch", "--no-tty"]
+        subprocess.run(
+            gpg + ["--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key",
+                   "openSUSE fixture", "ed25519", "sign", "0"],
+            cwd=home, capture_output=True, check=True,
+        )
+        subprocess.run(
+            gpg + ["--armor", "--detach-sign", "-o", str(signature), str(checksum)],
+            cwd=home, capture_output=True, check=True,
+        )
+        release_key.write_bytes(
+            subprocess.run(gpg + ["--armor", "--export"], cwd=home, capture_output=True, check=True).stdout
+        )
+        fingerprint, = oci.key_fingerprints(release_key.read_bytes(), release_key.name)["primary_fingerprints"]
+
+        signing = oci.verify_detached_checksum(
+            source_xz, checksum, signature, release_key, expected_fingerprint=fingerprint
+        )
+        self.assertTrue(signing["verified"])
+        self.assertEqual(signing["format"], "detached")
+        self.assertEqual(signing["primary_fingerprint"], fingerprint)
+        self.assertEqual(signing["archive_sha256"], digest)
+        self.assertEqual(signing["archive_size_bytes"], source_xz.stat().st_size)
+
+    # -- openSUSE Leap 16.1 / ndb / v3 signatures / zypper ------------------ #
+    def test_pgp_v3_signature_and_rpm_ndb_database_parsing(self) -> None:
+        key_id = bytes.fromhex("35A2F86E 29B700A4")
+        self.assertEqual(oci.pgp_signature_issuer(v3_signature_packet(key_id)), key_id.hex().upper())
+
+        ndb_bytes = make_rpm_ndb([
+            signed_rpm_blob("openSUSE-release", "16.1", "lp161.1.1", "aarch64", key_id, v3=True),
+            rpm_blob("zypper", "1.14.90", "lp161.1.1", "aarch64"),
+        ])
+        ndb_path = self.root / "Packages.db"
+        ndb_path.write_bytes(ndb_bytes)
+
+        record = oci._read_rpm_database(ndb_path)
+        self.assertEqual(record["package_count"], 2)
+        self.assertEqual(record["signed_package_count"], 1)
+        self.assertEqual(record["unsigned_package_count"], 1)
+        self.assertEqual(record["signature_key_ids"], ["29b700a4"])
+        self.assertEqual(record["architecture_counts"], {"aarch64": 2})
+
+    @unittest.skipUnless(shutil.which("gpg"), "requires GnuPG")
+    def test_opensuse_leap_161_ndb_zypper_detached_signing_end_to_end(self) -> None:
+        key_id = bytes.fromhex("35A2F86E 29B700A4")
+        home = self.root / "leap-gpg-home"
+        home.mkdir(mode=0o700)
+        gpg = ["gpg", "--no-options", "--homedir", ".", "--batch", "--no-tty"]
+        subprocess.run(
+            gpg + ["--pinentry-mode", "loopback", "--passphrase", "", "--quick-generate-key",
+                   "openSUSE Leap fixture", "ed25519", "sign", "0"],
+            cwd=home, capture_output=True, check=True,
+        )
+        exported_key = subprocess.run(
+            gpg + ["--armor", "--export"], cwd=home, capture_output=True, check=True
+        ).stdout
+        release_key = self.root / "opensuse-leap-16.1-signing.key"
+        release_key.write_bytes(exported_key)
+        fingerprint, = oci.key_fingerprints(exported_key, release_key.name)["primary_fingerprints"]
+
+        entries = [
+            ("usr", "dir"),
+            ("usr/lib", "dir"),
+            ("usr/lib/os-release", "file", (
+                b'NAME="openSUSE Leap"\nVERSION="16.1"\nID="opensuse-leap"\n'
+                b'VERSION_ID="16.1"\nPRETTY_NAME="openSUSE Leap 16.1"\n'
+            )),
+            ("etc", "dir"),
+            ("etc/os-release", "symlink", "../usr/lib/os-release"),
+            ("etc/zypp", "dir"),
+            ("etc/zypp/repos.d", "dir"),
+            ("etc/zypp/repos.d/openSUSE:repo-oss.repo", "file", (
+                b"[openSUSE:repo-oss]\nname=repo-oss\nenabled=1\n"
+                b"baseurl=http://cdn.opensuse.org/distribution/leap/16.1/repo/oss/$basearch\n"
+                b"gpgkey=http://cdn.opensuse.org/distribution/leap/16.1/repo/oss/$basearch/repodata/repomd.xml.key\n"
+            )),
+            ("etc/zypp/repos.d/openSUSE:repo-non-oss.repo", "file", (
+                b"[openSUSE:repo-non-oss]\nname=repo-non-oss\nenabled=0\n"
+                b"baseurl=http://cdn.opensuse.org/distribution/leap/16.1/repo/non-oss/$basearch\n"
+            )),
+            ("sbin", "symlink", "usr/sbin"),
+            ("usr/sbin", "dir"),
+            ("usr/sbin/init", "symlink", "../lib/systemd/systemd"),
+            ("usr/lib/systemd", "dir"),
+            ("usr/lib/systemd/systemd", "file", ARM64_ELF, {"mode": 0o755}),
+            ("usr/bin", "dir"),
+            ("usr/bin/zypper", "file", ARM64_ELF, {"mode": 0o755}),
+            ("usr/bin/rpm", "file", ARM64_ELF, {"mode": 0o755}),
+            ("usr/lib/rpm", "dir"),
+            ("usr/lib/rpm/gnupg", "dir"),
+            ("usr/lib/rpm/gnupg/keys", "dir"),
+            ("usr/lib/rpm/gnupg/keys/gpg-pubkey-29b700a4-6a17fa38.asc", "file", exported_key),
+            ("usr/lib/sysimage", "dir"),
+            ("usr/lib/sysimage/rpm", "dir"),
+            ("usr/lib/sysimage/rpm/Packages.db", "file", make_rpm_ndb([
+                signed_rpm_blob("openSUSE-release", "16.1", "lp161.1.1", "aarch64", key_id, v3=True),
+                signed_rpm_blob("zypper", "1.14.90", "lp161.1.1", "aarch64", key_id, v3=True),
+                signed_rpm_blob("systemd", "257", "lp161.1.1", "aarch64", key_id, v3=True),
+            ])),
+        ]
+        source_xz = self.root / "opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz"
+        with tarfile.open(source_xz, mode="w:xz", format=tarfile.PAX_FORMAT) as archive:
+            with tarfile.open(fileobj=io.BytesIO(make_layer(entries)), mode="r:") as src:
+                for member in src:
+                    stream = src.extractfile(member) if member.isfile() else None
+                    archive.addfile(member, stream)
+
+        checksum = self.root / f"{source_xz.name}.sha256"
+        checksum.write_text(f"{_sha256(source_xz.read_bytes())}  {source_xz.name}\n", encoding="utf-8")
+        signature = self.root / f"{source_xz.name}.sha256.asc"
+        subprocess.run(
+            gpg + ["--armor", "--detach-sign", "-o", str(signature), str(checksum)],
+            cwd=home, capture_output=True, check=True,
+        )
+
+        signing = oci.verify_detached_checksum(
+            source_xz, checksum, signature, release_key, expected_fingerprint=fingerprint
+        )
+        image = oci.load_rootfs_tar(source_xz)
+        output = self.root / "openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz"
+        oci.reemit_rootfs_tar(source_xz, output)
+        inspection = oci.inspect_rootfs(output)
+        record = builder.build_lock(image, output, inspection, signing, verified_on="2026-12-02")
+        lock = self.root / "opensuse-leap-16.1-uml-arm64-rootfs.lock.json"
+        builder._write_lock(lock, record)
+
+        self.assertEqual(record["distro_id"], "opensuse")
+        self.assertEqual(record["version"], "16.1")
+        self.assertEqual(record["first_verified_on"], "2026-12-02")
+        self.assertEqual(record["package_manager"]["id"], "rpm-zypper")
+        self.assertEqual(record["package_manager"]["command"], "zypper")
+        self.assertEqual(record["package_manager"]["resolved_path"], "/usr/bin/zypper")
+        self.assertEqual(record["package_manager"]["config_path"], "/etc/zypp/repos.d")
+        self.assertEqual(record["package_manager"]["enabled_repository_ids"], ["openSUSE:repo-oss"])
+        self.assertIn("usr/bin/zypper", record["rootfs_inspection"]["required_entries"])
+        self.assertNotIn("usr/bin/dnf", record["rootfs_inspection"]["required_entries"])
+        self.assertEqual(
+            record["rootfs_inspection"]["rpm_database"]["database_path"],
+            "usr/lib/sysimage/rpm/Packages.db",
+        )
+        self.assertEqual(record["rootfs_inspection"]["rpm_database"]["signature_key_ids"], ["29b700a4"])
+        self.assertEqual(
+            [key["name"] for key in record["rootfs_inspection"]["gpg_keys"]],
+            ["usr/lib/rpm/gnupg/keys/gpg-pubkey-29b700a4-6a17fa38.asc"],
+        )
+
+        summary = verifier.verify(output, lock)
+        self.assertEqual(summary["distro_id"], "opensuse")
+        self.assertEqual(summary["version"], "16.1")
+        self.assertEqual(summary["package_count"], 3)
+        rendered = verifier._render(summary)
+        self.assertIn("zypper_resolved_to=/usr/bin/zypper", rendered)
+        self.assertNotIn("dnf_resolved_to=None", rendered)
+
+        # Negative check: tampering package_manager.id fails closed.
+        tampered = json.loads(lock.read_text(encoding="utf-8"))
+        tampered["package_manager"]["id"] = "rpm-dnf5"
+        tampered_lock = self.root / "tampered-opensuse.lock.json"
+        builder._write_lock(tampered_lock, tampered)
+        with self.assertRaises(oci.OciError) as caught:
+            verifier.verify(output, tampered_lock)
+        self.assertEqual(caught.exception.reason, "PACKAGE_MANAGER_ID_MISMATCH")
 
 
 if __name__ == "__main__":

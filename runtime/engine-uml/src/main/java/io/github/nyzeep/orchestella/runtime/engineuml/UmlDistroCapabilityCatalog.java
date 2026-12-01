@@ -4,6 +4,7 @@ import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialAlmaLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialArchCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import java.io.IOException;
 import java.util.List;
@@ -171,6 +172,14 @@ public final class UmlDistroCapabilityCatalog {
                     "Fedora DNF5",
                     "/etc/dnf/dnf.conf",
                     "https://dl.fedoraproject.org/pub/fedora/linux/",
+                    true),
+            "opensuse",
+            new PackageManagerSpec(
+                    "opensuse-zypper",
+                    "zypper",
+                    "openSUSE Zypper",
+                    "/usr/etc/zypp/zypp.conf",
+                    "https://download.opensuse.org/distribution/leap/16.1/repo/oss/",
                     true));
 
     public static PackageManagerSpec packageManagerSpecFor(String distroId) {
@@ -181,7 +190,8 @@ public final class UmlDistroCapabilityCatalog {
     private static final Map<String, DistroManifest> RPM_FULL_PROFILE_MANIFESTS = Map.of(
             "almalinux", OfficialAlmaLinuxCatalog.almalinuxUmlFull(),
             "rocky", OfficialRockyLinuxCatalog.rockyUmlFull(),
-            "fedora", OfficialFedoraCatalog.fedoraUmlFull());
+            "fedora", OfficialFedoraCatalog.fedoraUmlFull(),
+            "opensuse", OfficialOpenSuseCatalog.opensuseUmlFull());
 
     /** Native-init RPM seeds used by the full-profile QA path. */
     public static DistroManifest rpmFullProfileManifest(String distroId) {
@@ -299,7 +309,23 @@ public final class UmlDistroCapabilityCatalog {
                             KernelRequirementGap.MISSING_PSI,
                             KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
                             KernelRequirementGap.MISSING_SECURITY_SELINUX),
-                    "Fedora 45 carries native systemd and dnf5: fast-up-arm64 lacks the cgroup, namespace, autofs, bpf and PSI options systemd needs, the kernel has no SELinux LSM, and the rootfs carries no /bin/busybox init contract."));
+                    "Fedora 45 carries native systemd and dnf5: fast-up-arm64 lacks the cgroup, namespace, autofs, bpf and PSI options systemd needs, the kernel has no SELinux LSM, and the rootfs carries no /bin/busybox init contract."),
+            "opensuse",
+            manifestVerdict(rpmFullProfileManifest("opensuse"),
+                    KernelProfile.FAST_UP_ARM64,
+                    DistroProfileStatus.REFUSED,
+                    0,
+                    List.of(
+                            KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                            KernelRequirementGap.MISSING_CGROUP_PIDS,
+                            KernelRequirementGap.MISSING_USER_NS,
+                            KernelRequirementGap.MISSING_PID_NS,
+                            KernelRequirementGap.MISSING_AUTOFS_FS,
+                            KernelRequirementGap.MISSING_BPF_SYSCALL,
+                            KernelRequirementGap.MISSING_PSI,
+                            KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "openSUSE Leap 16.1 carries native systemd and zypper: fast-up-arm64 lacks the cgroup, namespace, autofs, bpf and PSI options systemd needs, the kernel has no SELinux LSM, and the rootfs carries no /bin/busybox init contract."));
 
     private static final Map<String, DistroGateVerdict> FULL_SMP_VERDICTS = Map.of(
             "alpine",
@@ -368,7 +394,16 @@ public final class UmlDistroCapabilityCatalog {
                     List.of(
                             KernelRequirementGap.UNVERIFIED_ON_PROFILE,
                             KernelRequirementGap.MISSING_SECURITY_SELINUX),
-                    "Fedora 45 from the signed Fedora-WSL-Base release tarball is a 4 KB full-profile QA candidate: native systemd (/sbin/init -> /usr/lib/systemd/systemd) and dnf5 over signed RPMs. The seed archive retains 20,612 security.selinux labels but ships no /etc/selinux/config and no policy store, and the full-profile kernel exposes no SELinux LSM."));
+                    "Fedora 45 from the signed Fedora-WSL-Base release tarball is a 4 KB full-profile QA candidate: native systemd (/sbin/init -> /usr/lib/systemd/systemd) and dnf5 over signed RPMs. The seed archive retains 20,612 security.selinux labels but ships no /etc/selinux/config and no policy store, and the full-profile kernel exposes no SELinux LSM."),
+            "opensuse",
+            manifestVerdict(rpmFullProfileManifest("opensuse"),
+                    KernelProfile.FULL_SMP_ARM64,
+                    DistroProfileStatus.QA_CANDIDATE,
+                    4096,
+                    List.of(
+                            KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "openSUSE Leap 16.1 derived from its signed networkd appliance tarball is a 4 KB full-profile QA candidate: native systemd (/sbin/init -> /usr/lib/systemd/systemd) and zypper over signed RPMs. The seed archive ships no SELinux policy store, and the full-profile kernel exposes no SELinux LSM."));
 
     private static DistroGateVerdict manifestVerdict(
             DistroManifest manifest,
@@ -445,7 +480,8 @@ public final class UmlDistroCapabilityCatalog {
                 verdicts.get("arch"),
                 verdicts.get("almalinux"),
                 verdicts.get("rocky"),
-                verdicts.get("fedora"));
+                verdicts.get("fedora"),
+                verdicts.get("opensuse"));
     }
 
     private record DistroRuntimeSpec(
@@ -523,7 +559,15 @@ public final class UmlDistroCapabilityCatalog {
                     true,
                     true,
                     1024,
-                    UmlInstanceRootfsProvisioner.DEFAULT_FEDORA_PROVISION_TIMEOUT_MS));
+                    UmlInstanceRootfsProvisioner.DEFAULT_FEDORA_PROVISION_TIMEOUT_MS),
+            "opensuse",
+            new DistroRuntimeSpec(
+                    UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ,
+                    "/sbin/init",
+                    true,
+                    true,
+                    1024,
+                    UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS));
 
     /**
      * Resolves the converged runtime profile (rootfs archive format, native init path, provisioning

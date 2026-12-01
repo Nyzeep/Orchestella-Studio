@@ -1,0 +1,491 @@
+{
+  "schema_version": 2,
+  "distro_id": "opensuse",
+  "version": "16.1",
+  "architecture": "aarch64",
+  "first_verified_on": "2026-12-02",
+  "package_manager": {
+    "id": "rpm-zypper",
+    "command": "zypper",
+    "resolved_path": "/usr/bin/zypper",
+    "config_path": "/etc/zypp/repos.d",
+    "enabled_repository_ids": [
+      "openSUSE:repo-openh264",
+      "openSUSE:repo-oss"
+    ]
+  },
+  "distro_policy": {
+    "selinux_config": {
+      "present": false,
+      "SELINUX": null,
+      "SELINUXTYPE": null
+    },
+    "selinux_policy_store": {
+      "path": "usr/share/selinux/targeted",
+      "present": false,
+      "policy_files": []
+    },
+    "label_count": 0,
+    "labeling_granularity": "none"
+  },
+  "artifact": {
+    "file_name": "openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz",
+    "size_bytes": 49786864,
+    "sha256": "dbe9dd5e4a6e1a6b5c901a2541c49246e95e7c5a132c413ef56f9275dcba099e",
+    "entry_count": 7181,
+    "tar_payload_bytes": 164156416,
+    "gzip_member_count": 1,
+    "file_payload_bytes": 152212900
+  },
+  "source": {
+    "kind": "rootfs-tar",
+    "reference": "opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz",
+    "archive_url": "https://download.opensuse.org/distribution/leap/16.1/appliances/opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz",
+    "checksum_url": "https://download.opensuse.org/distribution/leap/16.1/appliances/opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz.sha256",
+    "signature_url": "https://download.opensuse.org/distribution/leap/16.1/appliances/opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz.sha256.asc",
+    "release_key_url": "https://download.opensuse.org/distribution/leap/16.1/repo/oss/repodata/repomd.xml.key",
+    "sbom_url": "https://download.opensuse.org/distribution/leap/16.1/appliances/opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.cdx.json",
+    "sbom_sha256": "27f2ab82256847d9881cddfb948c4ca6325716d409476740302c83739cc45c39",
+    "license_source": "upstream CycloneDX SBOM (opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.cdx.json) and /usr/share/licenses/ in rootfs",
+    "numeric_ownership_summary": {
+      "uids": {
+        "0": 7180,
+        "65534": 1
+      },
+      "gids": {
+        "0": 7171,
+        "15": 9,
+        "499": 1
+      }
+    },
+    "reproduction_command": "python -B tools/distro/build_rpm_uml_rootfs.py --source rootfs-tar:opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz --checksum opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz.sha256 --checksum-signature opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29.tar.xz.sha256.asc --release-key opensuse-leap-16.1-signing.key --release-key-fingerprint AD485664E901B867051AB15F35A2F86E29B700A4 --verified-on 2026-12-02 --output openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz --lock-out tools/distro/opensuse-leap-16.1-uml-arm64-rootfs.lock.json",
+    "archive_sha256": "99a6957762efa72873f4abf30a81ac631ca8db9d2d912b324210cb6c2763147e",
+    "archive_size_bytes": 31670400,
+    "rootfs_type": "archive",
+    "release_signing": {
+      "verified": true,
+      "format": "detached",
+      "signer_fingerprint": "AD485664E901B867051AB15F35A2F86E29B700A4",
+      "primary_fingerprint": "AD485664E901B867051AB15F35A2F86E29B700A4",
+      "signed_on": "2026-11-27",
+      "signature_sha256": "cd01aadefb1839de47290fa4ffc186622a9de03b11973ccf50e4a9489280e470",
+      "checksum_sha256": "c9b0e2075894d44bb0da1a604d6cfe05baa0af933348218271489da8c7746b16",
+      "release_key_sha256": "b5745739ebfb95b25b8e810f9bcb847fe750ccda598bd85f02f0e974599a6d7e",
+      "archive_sha256": "99a6957762efa72873f4abf30a81ac631ca8db9d2d912b324210cb6c2763147e",
+      "archive_size_bytes": 31670400
+    }
+  },
+  "rootfs_inspection": {
+    "entry_count": 7181,
+    "file_payload_bytes": 152212900,
+    "tar_payload_bytes": 164156416,
+    "gzip_member_count": 1,
+    "regular_file_count": 3575,
+    "directory_count": 1485,
+    "symlink_count": 902,
+    "hardlink_count": 1219,
+    "whiteout_entry_count": 0,
+    "has_extended_attributes": true,
+    "has_acls": false,
+    "init_mode": {
+      "path": "/sbin/init",
+      "present": true,
+      "resolved": "/usr/lib/systemd/systemd",
+      "chain": [
+        {
+          "path": "/sbin",
+          "target": "usr/sbin"
+        },
+        {
+          "path": "/usr/sbin/init",
+          "target": "../lib/systemd/systemd"
+        }
+      ],
+      "systemd_included": true,
+      "executable_arm64": true,
+      "expected_target": "/usr/lib/systemd/systemd",
+      "expectation": "systemd"
+    },
+    "required_entries": {
+      "usr/bin/zypper": {
+        "present": true,
+        "resolved": "/usr/bin/zypper",
+        "terminal_type": "0"
+      },
+      "usr/bin/rpm": {
+        "present": true,
+        "resolved": "/usr/bin/rpm",
+        "terminal_type": "0"
+      },
+      "usr/lib/sysimage/rpm/Packages.db": {
+        "present": true,
+        "resolved": "/usr/lib/sysimage/rpm/Packages.db",
+        "terminal_type": "0"
+      }
+    },
+    "os_release": {
+      "ID": "opensuse-leap",
+      "VERSION_ID": "16.1",
+      "PRETTY_NAME": "openSUSE Leap 16.1"
+    },
+    "selinux": {},
+    "selinux_label_count": 0,
+    "selinux_policy": {
+      "config_path": "etc/selinux/config",
+      "config_present": false,
+      "selinux": null,
+      "selinux_type": null,
+      "policy_files": [],
+      "policy_store_path": "usr/share/selinux/targeted",
+      "policy_store_present": false,
+      "label_count": 0,
+      "labeling_granularity": "none"
+    },
+    "package_manager_facts": {
+      "dnf_resolved_to": null,
+      "dnf5_is_default": false,
+      "zypper_resolved_to": "/usr/bin/zypper",
+      "zypper_is_default": true,
+      "binary_resolutions": {
+        "usr/bin/dnf": {
+          "present": false,
+          "resolved": null,
+          "terminal_type": null
+        },
+        "usr/bin/dnf5": {
+          "present": false,
+          "resolved": null,
+          "terminal_type": null
+        },
+        "usr/bin/microdnf": {
+          "present": false,
+          "resolved": null,
+          "terminal_type": null
+        },
+        "usr/bin/zypper": {
+          "present": true,
+          "resolved": "/usr/bin/zypper",
+          "terminal_type": "0"
+        }
+      }
+    },
+    "repositories": [
+      {
+        "id": "openSUSE:repo-non-oss",
+        "source_file": "etc/zypp/repos.d/openSUSE:repo-non-oss.repo",
+        "enabled": false,
+        "gpgcheck": "",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "http://cdn.opensuse.org/distribution/leap/${releasever}/repo/non-oss/$basearch/repodata/repomd.xml.key"
+        ],
+        "baseurl": [
+          "http://cdn.opensuse.org/distribution/leap/${releasever}/repo/non-oss/$basearch"
+        ],
+        "mirrorlist": [],
+        "metalink": []
+      },
+      {
+        "id": "openSUSE:repo-non-oss-debug",
+        "source_file": "etc/zypp/repos.d/openSUSE:repo-non-oss-debug.repo",
+        "enabled": false,
+        "gpgcheck": "",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "http://cdn.opensuse.org/debug/distribution/leap/${releasever}/repo/non-oss/$basearch/repodata/repomd.xml.key"
+        ],
+        "baseurl": [
+          "http://cdn.opensuse.org/debug/distribution/leap/${releasever}/repo/non-oss/$basearch"
+        ],
+        "mirrorlist": [],
+        "metalink": []
+      },
+      {
+        "id": "openSUSE:repo-openh264",
+        "source_file": "etc/zypp/repos.d/openSUSE:repo-openh264.repo",
+        "enabled": true,
+        "gpgcheck": "",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "https://codecs.opensuse.org/openh264/openSUSE_Leap_16/repodata/repomd.xml.key"
+        ],
+        "baseurl": [
+          "https://codecs.opensuse.org/openh264/openSUSE_Leap_16"
+        ],
+        "mirrorlist": [],
+        "metalink": []
+      },
+      {
+        "id": "openSUSE:repo-oss",
+        "source_file": "etc/zypp/repos.d/openSUSE:repo-oss.repo",
+        "enabled": true,
+        "gpgcheck": "",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "http://cdn.opensuse.org/distribution/leap/${releasever}/repo/oss/$basearch/repodata/repomd.xml.key"
+        ],
+        "baseurl": [
+          "http://cdn.opensuse.org/distribution/leap/${releasever}/repo/oss/$basearch"
+        ],
+        "mirrorlist": [],
+        "metalink": []
+      },
+      {
+        "id": "openSUSE:repo-oss-debug",
+        "source_file": "etc/zypp/repos.d/openSUSE:repo-oss-debug.repo",
+        "enabled": false,
+        "gpgcheck": "",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "http://cdn.opensuse.org/debug/distribution/leap/${releasever}/repo/oss/$basearch/repodata/repomd.xml.key"
+        ],
+        "baseurl": [
+          "http://cdn.opensuse.org/debug/distribution/leap/${releasever}/repo/oss/$basearch"
+        ],
+        "mirrorlist": [],
+        "metalink": []
+      },
+      {
+        "id": "openSUSE:repo-oss-source",
+        "source_file": "etc/zypp/repos.d/openSUSE:repo-oss-source.repo",
+        "enabled": false,
+        "gpgcheck": "",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "http://cdn.opensuse.org/source/distribution/leap/${releasever}/repo/oss/repodata/repomd.xml.key"
+        ],
+        "baseurl": [
+          "http://cdn.opensuse.org/source/distribution/leap/${releasever}/repo/oss"
+        ],
+        "mirrorlist": [],
+        "metalink": []
+      }
+    ],
+    "repository_manifest_sha256": "d6211693cd218d7d302e020e951dc82c1eb3b7fd74c753cd7e65d1f24abc2699",
+    "gpg_keys": [
+      {
+        "name": "usr/lib/rpm/gnupg/keys/gpg-pubkey-09d9ea69-68595a8c.asc",
+        "sha256": "dece9365f3c78139c0aa6df9c263db2fe7898526162af8d1c1a68cd46136d30c",
+        "primary_fingerprints": [
+          "1C59D66FCD52563A16933DBCFEC28EAF09D9EA69"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/lib/rpm/gnupg/keys/gpg-pubkey-25db7ae0-645bae34.asc",
+        "sha256": "e2c3d5ce1436d3dc4024e27cd76a20f429f6a8f11523c7f915b3486e1dca5e35",
+        "primary_fingerprints": [
+          "F044C2C507A1262B538AAADD8A49EB0325DB7AE0"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/lib/rpm/gnupg/keys/gpg-pubkey-287a0027-682477e3.asc",
+        "sha256": "5604c296fdb82478d27af8dfa3a3feee38f121f32f6a577260b8a13ef0f76a6e",
+        "primary_fingerprints": [
+          "BF3F9A67D3A2FF98A73F5E07488C583D287A0027"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/lib/rpm/gnupg/keys/gpg-pubkey-29b700a4-6a17fa38.asc",
+        "sha256": "b5745739ebfb95b25b8e810f9bcb847fe750ccda598bd85f02f0e974599a6d7e",
+        "primary_fingerprints": [
+          "AD485664E901B867051AB15F35A2F86E29B700A4"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/lib/rpm/gnupg/keys/gpg-pubkey-39db7c82-66c5d91a.asc",
+        "sha256": "21ebd74ac3f50f892f0c7038d534a645d0468ce741f3cc8633d66ae01abef9a7",
+        "primary_fingerprints": [
+          "FEAB502539D846DB2C0961CA70AF9E8139DB7C82"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/lib/rpm/gnupg/keys/gpg-pubkey-3fa1d6ce-67c856ee.asc",
+        "sha256": "3c5ce29fa98ff886911741d28195269df401099c70acbf84da575422df8523d9",
+        "primary_fingerprints": [
+          "7F009157B127B994D5CFBE76F74F09BC3FA1D6CE"
+        ],
+        "parse_status": "parsed"
+      }
+    ],
+    "rpm_database": {
+      "package_count": 157,
+      "packages": [
+        "Leap-release-0:16.1-lp161.12.1.aarch64",
+        "Leap-release-appliance-docker-0:16.1-lp161.1.1.noarch",
+        "aaa_base-0:84.87+git20260610.3b5a868c-160100.2.1.aarch64",
+        "alts-0:1.2+30.a5431e9-160100.2.1.aarch64",
+        "bash-0:5.2.37-160100.2.1.aarch64",
+        "bash-sh-0:5.2.37-160100.2.1.noarch",
+        "boost-license1_86_0-0:1.86.0-160100.2.1.noarch",
+        "branding-openSUSE-0:16.1.20260917-lp161.1.1.aarch64",
+        "ca-certificates-0:2+git20260203.5937e9f-160100.2.1.noarch",
+        "ca-certificates-mozilla-0:2.92-160100.1.1.noarch",
+        "coreutils-0:9.6-160100.3.1.aarch64",
+        "cracklib-dict-small-0:2.9.11-160100.2.1.aarch64",
+        "crypto-policies-0:20250714.cd6043a-160100.3.1.noarch",
+        "curl-0:8.22.0-160100.1.1.aarch64",
+        "dbus-1-0:1.14.10-160100.2.1.aarch64",
+        "dbus-1-common-0:1.14.10-160100.2.1.noarch",
+        "dbus-1-tools-0:1.14.10-160100.2.1.aarch64",
+        "dbus-broker-0:36-160100.2.1.aarch64",
+        "dbus-broker-block-restart-0:36-160100.2.1.noarch",
+        "diffutils-0:3.12-160100.3.1.aarch64",
+        "filesystem-0:84.87-160100.2.1.aarch64",
+        "fillup-0:1.42-160100.2.1.aarch64",
+        "findutils-0:4.10.0-160100.2.1.aarch64",
+        "gawk-0:5.3.2-160100.2.1.aarch64",
+        "glibc-0:2.40-160100.4.1.aarch64",
+        "glibc-locale-base-0:2.40-160100.4.1.aarch64",
+        "gpg-pubkey-0:09d9ea69-68595a8c.unknown",
+        "gpg-pubkey-0:25db7ae0-645bae34.unknown",
+        "gpg-pubkey-0:287a0027-682477e3.unknown",
+        "gpg-pubkey-0:29b700a4-6a17fa38.unknown",
+        "gpg-pubkey-0:39db7c82-66c5d91a.unknown",
+        "gpg-pubkey-0:3fa1d6ce-67c856ee.unknown",
+        "gpg2-0:2.5.5-160100.2.1.aarch64",
+        "grep-0:3.11-160100.2.1.aarch64",
+        "gzip-0:1.14-160100.2.1.aarch64",
+        "iproute2-0:6.12-160100.2.1.aarch64",
+        "kbd-0:2.9.0-160100.3.1.aarch64",
+        "libacl1-0:2.3.2-160100.2.1.aarch64",
+        "libalternatives1-0:1.2+30.a5431e9-160100.2.1.aarch64",
+        "libassuan9-0:3.0.2-160100.2.1.aarch64",
+        "libattr1-0:2.5.2-160100.2.1.aarch64",
+        "libaudit1-0:4.0-160100.2.1.aarch64",
+        "libaugeas0-0:1.14.1-160100.2.1.aarch64",
+        "libblkid1-0:2.42.4-160100.1.1.aarch64",
+        "libboost_thread1_86_0-0:1.86.0-160100.2.1.aarch64",
+        "libbpf1-0:1.6.3-160100.2.1.aarch64",
+        "libbz2-1-0:1.0.8-160100.3.1.aarch64",
+        "libcap-ng0-0:0.8.5-160100.2.1.aarch64",
+        "libcap2-0:2.78-160100.2.1.aarch64",
+        "libcrypt1-0:4.4.38-160100.2.1.aarch64",
+        "libcurl-mini4-0:8.22.0-160100.1.1.aarch64",
+        "libdbus-1-3-0:1.14.10-160100.2.1.aarch64",
+        "libeconf0-0:0.7.9-160100.2.1.aarch64",
+        "libelf1-0:0.192-160100.2.1.aarch64",
+        "libexpat1-0:2.10.0-160100.1.1.aarch64",
+        "libfa1-0:1.14.1-160100.2.1.aarch64",
+        "libfdisk1-0:2.42.4-160100.1.1.aarch64",
+        "libffi8-0:3.4.6-160100.2.1.aarch64",
+        "libgcc_s1-0:16.2.0+git9497-160100.2.1.aarch64",
+        "libgcrypt20-0:1.12.1-160100.2.3.aarch64",
+        "libglib-2_0-0-0:2.84.4-160100.3.1.aarch64",
+        "libgmp10-0:6.3.0-160100.2.1.aarch64",
+        "libgpg-error0-0:1.58-160100.2.1.aarch64",
+        "libgpgme11-0:1.24.3-160100.2.1.aarch64",
+        "libidn2-0-0:2.3.8-160100.2.1.aarch64",
+        "libjitterentropy3-0:3.6.3-160100.2.1.aarch64",
+        "libkbdfile1-0:2.9.0-160100.3.1.aarch64",
+        "libkeymap1-0:2.9.0-160100.3.1.aarch64",
+        "libkfont0-0:2.9.0-160100.3.1.aarch64",
+        "libksba8-0:1.6.7-160100.2.1.aarch64",
+        "liblua5_4-5-0:5.4.7-160100.2.1.aarch64",
+        "liblzma5-0:5.8.1-160100.2.1.aarch64",
+        "libmnl0-0:1.0.5-160100.2.1.aarch64",
+        "libmount1-0:2.42.4-160100.1.1.aarch64",
+        "libmpfr6-0:4.2.1-160100.2.1.aarch64",
+        "libncurses6-0:6.5.20250531-160100.2.1.aarch64",
+        "libnghttp2-14-0:1.68.1-160100.2.1.aarch64",
+        "libnpth0-0:1.8-160100.2.1.aarch64",
+        "libnss_usrfiles2-0:2.27.1-160100.2.1.aarch64",
+        "libopenssl-3-fips-provider-0:3.5.0-160100.3.2.aarch64",
+        "libopenssl3-0:3.5.0-160100.3.2.aarch64",
+        "libp11-kit0-0:0.26.2-160100.2.1.aarch64",
+        "libpcre2-8-0-0:10.45-160100.4.1.aarch64",
+        "libpkgconf5-0:2.2.0-160100.2.1.aarch64",
+        "libpopt0-0:1.19-160100.2.1.aarch64",
+        "libproc2-1-0:4.0.5-160100.2.1.aarch64",
+        "libpsl5-0:0.21.5-160100.2.1.aarch64",
+        "libreadline8-0:8.2.13-160100.2.1.aarch64",
+        "libseccomp2-0:2.6.0-160100.3.1.aarch64",
+        "libselinux1-0:3.11-160100.2.1.aarch64",
+        "libsemanage-conf-0:3.11-160100.2.1.aarch64",
+        "libsemanage2-0:3.11-160100.2.1.aarch64",
+        "libsepol2-0:3.11-160100.2.1.aarch64",
+        "libsigc-2_0-0-0:2.12.1-160100.2.1.aarch64",
+        "libsmartcols1-0:2.42.4-160100.1.1.aarch64",
+        "libsolv-tools-base-0:0.7.40-160100.1.1.aarch64",
+        "libsqlite3-0-0:3.53.2-160100.2.1.aarch64",
+        "libstdc++6-0:16.2.0+git9497-160100.2.1.aarch64",
+        "libsubid5-0:4.19.4-160100.2.1.aarch64",
+        "libsystemd0-0:257.13-160100.3.5.aarch64",
+        "libtasn1-6-0:4.21.0-160100.2.1.aarch64",
+        "libudev1-0:257.13-160100.3.5.aarch64",
+        "libunistring5-0:1.3-160100.2.1.aarch64",
+        "libusb-1_0-0-0:1.0.28-160100.3.1.aarch64",
+        "libuuid1-0:2.42.4-160100.1.1.aarch64",
+        "libxml2-2-0:2.13.8-160100.2.1.aarch64",
+        "libxtables12-0:1.8.11-160100.2.1.aarch64",
+        "libyaml-cpp0_8-0:0.8.0-160100.2.1.aarch64",
+        "libz1-0:1.2.13-160100.2.1.aarch64",
+        "libzck1-0:1.5.1-160100.2.1.aarch64",
+        "libzstd1-0:1.5.7-160100.2.1.aarch64",
+        "libzypp-0:17.38.16-160100.1.1.aarch64",
+        "login_defs-0:4.19.4-160100.2.1.noarch",
+        "lsb-release-0:3.3-160100.2.1.noarch",
+        "ncurses-utils-0:6.5.20250531-160100.2.1.aarch64",
+        "netcfg-0:11.6-160100.2.1.noarch",
+        "openSUSE-build-key-0:1.0-lp161.4.1.aarch64",
+        "openSUSE-repos-Leap-0:20260423.1a6a0f3-lp161.1.1.aarch64",
+        "openssl-0:3.5.0-160100.2.1.noarch",
+        "openssl-3-0:3.5.0-160100.3.2.aarch64",
+        "p11-kit-0:0.26.2-160100.2.1.aarch64",
+        "p11-kit-tools-0:0.26.2-160100.2.1.aarch64",
+        "pam-0:1.7.2+git12-160100.2.1.aarch64",
+        "pam-config-0:2.13+git.20250715-160100.2.1.aarch64",
+        "pam-extra-0:1.7.2+git12-160100.2.3.aarch64",
+        "patterns-base-fips-0:20241218+leap-lp161.8.3.aarch64",
+        "patterns-base-minimal_base-0:20241218+leap-lp161.8.3.aarch64",
+        "permctl-0:1699_20260518-160100.2.1.aarch64",
+        "permissions-0:1699_20260518-160100.2.1.aarch64",
+        "permissions-config-0:1699_20260518-160100.2.1.noarch",
+        "pinentry-0:1.3.2-160100.2.1.aarch64",
+        "pkgconf-0:2.2.0-160100.2.1.aarch64",
+        "pkgconf-m4-0:2.2.0-160100.2.1.noarch",
+        "pkgconf-pkg-config-0:2.2.0-160100.2.1.aarch64",
+        "procps-0:4.0.5-160100.2.1.aarch64",
+        "rpm-0:4.20.1-160100.3.2.aarch64",
+        "rpm-config-SUSE-0:20250328-160100.2.1.noarch",
+        "sed-0:4.9-160100.2.1.aarch64",
+        "shadow-0:4.19.4-160100.2.1.aarch64",
+        "shadow-pw-mgmt-0:4.19.4-160100.2.1.aarch64",
+        "system-user-nobody-0:20170617-160100.2.1.noarch",
+        "system-user-root-0:20190513-160100.2.1.noarch",
+        "systemd-0:257.13-160100.3.5.aarch64",
+        "systemd-default-settings-branding-upstream-0:0.10-160100.2.1.noarch",
+        "systemd-networkd-0:257.13-160100.3.5.aarch64",
+        "systemd-presets-branding-openSUSE-0:12.2-lp161.1.1.noarch",
+        "systemd-presets-common-SUSE-0:15-160100.2.1.noarch",
+        "systemd-resolved-0:257.13-160100.3.5.aarch64",
+        "sysuser-shadow-0:3.3-160100.2.1.noarch",
+        "tar-0:1.35-160100.4.1.aarch64",
+        "terminfo-base-0:6.5.20250531-160100.2.1.aarch64",
+        "timezone-0:2026c-160100.3.1.aarch64",
+        "util-linux-0:2.42.4-160100.1.1.aarch64",
+        "xz-0:5.8.1-160100.2.1.aarch64",
+        "zypp-excludedocs-0:4.0+git24-160100.2.1.aarch64",
+        "zypp-no-recommends-0:4.0+git24-160100.2.1.aarch64",
+        "zypper-0:1.14.101-160100.1.1.aarch64"
+      ],
+      "nevra_manifest_sha256": "69b81e3313a01222e75b2d528d438c7a2333ff460f40d87f16f17285e3717488",
+      "architecture_counts": {
+        "aarch64": 130,
+        "noarch": 21,
+        "unknown": 6
+      },
+      "signed_package_count": 151,
+      "unsigned_package_count": 6,
+      "signature_key_ids": [
+        "09d9ea69",
+        "29b700a4"
+      ],
+      "database_path": "usr/lib/sysimage/rpm/Packages.db"
+    }
+  }
+}

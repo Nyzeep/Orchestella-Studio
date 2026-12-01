@@ -61,14 +61,18 @@ WHITEOUT_PREFIX = ".wh."
 OPAQUE_MARKER = ".wh..wh..opq"
 MAX_METADATA_BYTES = 8 * 1024 * 1024
 
-# RPM moved its sqlite database out of /var/lib/rpm in Fedora 41; both locations
-# are still valid across the pinned catalog (Alma/Rocky use the legacy path).
-RPMDB_ENTRY_PATHS = ("usr/lib/sysimage/rpm/rpmdb.sqlite", "var/lib/rpm/rpmdb.sqlite")
+# RPM moved its database out of /var/lib/rpm in Fedora 41+ and openSUSE Leap 16.1
+# (which uses the RPM ndb backend at Packages.db); Alma/Rocky 9 still use /var/lib/rpm.
+RPMDB_ENTRY_PATHS = (
+    "usr/lib/sysimage/rpm/rpmdb.sqlite",
+    "usr/lib/sysimage/rpm/Packages.db",
+    "var/lib/rpm/rpmdb.sqlite",
+)
 
 # Repository definition directories the package managers actually read. dnf4 and
-# dnf5 both use /etc/yum.repos.d; dnf5 adds /usr/share/dnf5/repos.d, which is the
-# only place Fedora >= 41 keeps its distribution repositories.
-REPO_DIRECTORIES = ("etc/yum.repos.d/", "usr/share/dnf5/repos.d/")
+# dnf5 both use /etc/yum.repos.d; dnf5 adds /usr/share/dnf5/repos.d; zypper uses
+# /etc/zypp/repos.d.
+REPO_DIRECTORIES = ("etc/yum.repos.d/", "usr/share/dnf5/repos.d/", "etc/zypp/repos.d/")
 
 # dnf5 (Fedora 41+) still exports ``/usr/bin/dnf`` as a symlink; the three paths
 # below are the only entry points the pinned catalog installs.
@@ -80,6 +84,19 @@ SELINUX_POLICY_STORE = "usr/share/selinux/targeted"
 _MANAGED_PAX_KEYS = frozenset({"path", "linkpath", "size", "mtime", "uid", "gid", "uname", "gname"})
 
 _RPM_HEADER_MAGIC = b"\x8e\xad\xe8\x01"
+_DISK_IMAGE_SUFFIXES = (
+    ".raw",
+    ".raw.xz",
+    ".raw.gz",
+    ".qcow2",
+    ".qcow2.xz",
+    ".qcow2.gz",
+    ".iso",
+    ".img",
+    ".vmdk",
+    ".vhd",
+    ".vhdx",
+)
 
 
 class OciError(RuntimeError):
@@ -89,6 +106,31 @@ class OciError(RuntimeError):
         self.reason = reason
         self.detail = detail
         super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def reject_unconverted_disk_image(path: Path) -> None:
+    """Fail closed if ``path`` looks like a raw/virtual disk image rather than a rootfs tar."""
+    lower = path.name.lower()
+    for suffix in _DISK_IMAGE_SUFFIXES:
+        if lower.endswith(suffix):
+            raise OciError("UNCONVERTED_DISK_IMAGE", f"{path.name}: disk image suffix {suffix}")
+    if not path.is_file():
+        return
+    with path.open("rb") as stream:
+        header = stream.read(0x8006)
+    if header.startswith(b"QFI\xfb"):
+        raise OciError("UNCONVERTED_DISK_IMAGE", f"{path.name}: QCOW2 header")
+    if len(header) >= 0x8006 and header[0x8001:0x8006] == b"CD001":
+        raise OciError("UNCONVERTED_DISK_IMAGE", f"{path.name}: ISO9660 header")
+    if len(header) >= 520 and header[512:520] == b"EFI PART":
+        raise OciError("UNCONVERTED_DISK_IMAGE", f"{path.name}: GPT header")
+    is_compressed_or_tar = (
+        header.startswith(b"\x1f\x8b")
+        or header.startswith(b"\xfd7zXZ\x00")
+        or (len(header) >= 263 and header[257:263] in (b"ustar\x00", b"ustar "))
+    )
+    if not is_compressed_or_tar and len(header) >= 512 and header[510:512] == b"\x55\xaa":
+        raise OciError("UNCONVERTED_DISK_IMAGE", f"{path.name}: MBR boot signature")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -422,6 +464,7 @@ def _assemble(
 
 
 def load_image_from_archive(path: Path) -> OciImage:
+    reject_unconverted_disk_image(path)
     store = ArchiveBlobStore(path)
     try:
         if not store.has_named("oci-layout"):
@@ -821,6 +864,7 @@ class RootfsTarImage:
 
 
 def load_rootfs_tar(path: Path) -> RootfsTarImage:
+    reject_unconverted_disk_image(path)
     if not path.is_file():
         raise OciError("ROOTFS_TAR_MISSING", path.name)
     return RootfsTarImage(
@@ -841,12 +885,13 @@ def reemit_rootfs_tar(source: Path, output: Path) -> dict:
     envelope is normalised (no name, no mtime, fixed level) so the same signed
     input always produces the same output bytes.
     """
+    reject_unconverted_disk_image(source)
     output.parent.mkdir(parents=True, exist_ok=True)
     entries = 0
     tar_payload_bytes = 0
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".rootfs-tar-") as scratch:
         temporary = Path(scratch) / "rootfs.tar.gz"
-        with tarfile.open(source, mode="r|gz", bufsize=1024 * 1024) as archive:
+        with tarfile.open(source, mode="r|*", bufsize=1024 * 1024) as archive:
             with temporary.open("wb") as raw_output:
                 counting = _CountingWriter(raw_output)
                 with gzip.GzipFile(
@@ -1132,6 +1177,8 @@ def pgp_signature_issuer(packet: bytes) -> str | None:
     tag, body = parsed
     if tag not in (0x02, 0x13, 0x00):
         return None
+    if len(body) >= 15 and body[0] == 3 and body[1] == 5:
+        return body[7:15].hex().upper()
     if len(body) < 6 or body[0] != 4:
         return None
     hashed_length = struct.unpack(">H", body[4:6])[0]
@@ -1146,25 +1193,13 @@ def pgp_signature_issuer(packet: bytes) -> str | None:
     return _pgp_subpacket_issuer(body[cursor + 2:cursor + 2 + unhashed_length])
 
 
-def _read_rpm_database(path: Path) -> dict:
-    database = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-    try:
-        tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "Packages" not in tables:
-            raise OciError("RPMDB_TABLE_MISSING", "Packages")
-        columns = [row[1] for row in database.execute("PRAGMA table_info(Packages)")]
-        if "blob" not in columns:
-            raise OciError("RPMDB_COLUMN_MISSING", ",".join(columns))
-        rows = [row[0] for row in database.execute("SELECT blob FROM Packages")]
-    finally:
-        database.close()
-
+def _parse_rpm_header_blobs(blobs: list[bytes]) -> dict:
     nevras = []
     architectures: dict[str, int] = {}
     signed = 0
     unsigned = 0
     key_ids: set[str] = set()
-    for blob in rows:
+    for blob in blobs:
         index, data = _rpm_header(blob)
         name = _rpm_field(index, data, 1000)
         version = _rpm_field(index, data, 1001)
@@ -1206,6 +1241,56 @@ def _read_rpm_database(path: Path) -> dict:
     }
 
 
+def _read_rpm_ndb_database(path: Path) -> dict:
+    """Read RPM header blobs from an RPM ndb ``Packages.db`` file."""
+    raw = path.read_bytes()
+    if len(raw) < 32:
+        raise OciError("RPMDB_NDB_INVALID", f"{path.name}: truncated header")
+    magic, _version, _gen, slotnpages = struct.unpack_from("<4sIII", raw, 0)
+    if magic != b"RpmP":
+        raise OciError("RPMDB_NDB_INVALID", f"{path.name}: bad magic {magic!r}")
+    if slotnpages < 1 or slotnpages * 4096 > len(raw):
+        raise OciError("RPMDB_NDB_INVALID", f"{path.name}: invalid slotnpages={slotnpages}")
+
+    blobs: list[bytes] = []
+    total_slots = (slotnpages * 4096) // 16
+    for slot_index in range(2, total_slots):
+        slot_offset = slot_index * 16
+        smagic, pkgidx, blkoff, blkcnt = struct.unpack_from("<4sIII", raw, slot_offset)
+        if smagic != b"Slot" or pkgidx == 0 or blkoff == 0 or blkcnt == 0:
+            continue
+        blob_offset = blkoff * 16
+        if blob_offset + 16 > len(raw):
+            raise OciError("RPMDB_NDB_INVALID", f"{path.name}: blob offset overflow {blob_offset}")
+        bmagic, bpkgidx, _bgen, blen = struct.unpack_from("<4sIII", raw, blob_offset)
+        if bmagic != b"BlbS" or bpkgidx != pkgidx:
+            raise OciError("RPMDB_NDB_INVALID", f"{path.name}: invalid blob header at {blob_offset}")
+        if blob_offset + 16 + blen > len(raw):
+            raise OciError("RPMDB_NDB_INVALID", f"{path.name}: truncated blob at {blob_offset}")
+        blobs.append(raw[blob_offset + 16 : blob_offset + 16 + blen])
+    return _parse_rpm_header_blobs(blobs)
+
+
+def _read_rpm_database(path: Path) -> dict:
+    with path.open("rb") as stream:
+        magic = stream.read(4)
+    if magic == b"RpmP":
+        return _read_rpm_ndb_database(path)
+
+    database = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+    try:
+        tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "Packages" not in tables:
+            raise OciError("RPMDB_TABLE_MISSING", "Packages")
+        columns = [row[1] for row in database.execute("PRAGMA table_info(Packages)")]
+        if "blob" not in columns:
+            raise OciError("RPMDB_COLUMN_MISSING", ",".join(columns))
+        rows = [row[0] for row in database.execute("SELECT blob FROM Packages")]
+    finally:
+        database.close()
+    return _parse_rpm_header_blobs(rows)
+
+
 # -- GnuPG helpers ---------------------------------------------------------- #
 def _gpg_binary() -> str:
     gpg = shutil.which("gpg")
@@ -1229,12 +1314,17 @@ CLEARSIGNED_BANNER = "-----BEGIN PGP SIGNED MESSAGE-----"
 
 
 def checksum_entry(checksum_text: str, archive_name: str) -> tuple[str, int | None]:
-    """Return the ``SHA256 (name) = digest`` line and its optional byte count."""
+    """Return the SHA-256 digest (BSD or GNU sha256sum format) and optional byte count."""
     digest = None
     for line in checksum_text.splitlines():
-        match = re.match(r"SHA256 \((.+)\) = ([0-9a-fA-F]{64})$", line.strip())
-        if match and match.group(1) == archive_name:
-            digest = match.group(2).lower()
+        stripped = line.strip()
+        bsd = re.match(r"SHA256 \((.+)\) = ([0-9a-fA-F]{64})$", stripped)
+        if bsd and bsd.group(1) == archive_name:
+            digest = bsd.group(2).lower()
+            break
+        gnu = re.match(r"([0-9a-fA-F]{64}) [ *](.+)$", stripped)
+        if gnu and gnu.group(2) == archive_name:
+            digest = gnu.group(1).lower()
             break
     if digest is None:
         raise OciError("CHECKSUM_ENTRY_MISSING", archive_name)
@@ -1354,16 +1444,6 @@ def verify_detached_checksum(
     archive_sha256 = sha256_file(archive)
     checksum_bytes = checksum.read_bytes()
     checksum_sha256 = sha256_bytes(checksum_bytes)
-    expected = None
-    for line in checksum_bytes.decode("utf-8").splitlines():
-        match = re.match(r"SHA256 \((.+)\) = ([0-9a-fA-F]{64})$", line.strip())
-        if match and match.group(1) == archive.name:
-            expected = match.group(2).lower()
-            break
-    if expected is None:
-        raise OciError("CHECKSUM_ENTRY_MISSING", archive.name)
-    if expected != archive_sha256:
-        raise OciError("CHECKSUM_MISMATCH", f"{archive_sha256} != {expected}")
 
     with tempfile.TemporaryDirectory(prefix="orchestella-rocky-gpg-") as directory:
         home = Path(directory)
@@ -1378,30 +1458,23 @@ def verify_detached_checksum(
             command + ["--status-fd", "1", "--verify", "CHECKSUM.asc", "CHECKSUM"],
             cwd=home, capture_output=True, encoding="utf-8", errors="replace",
         )
-    status_rows = [
-        line.removeprefix("[GNUPG:] ").split()
-        for line in checked.stdout.splitlines()
-        if line.startswith("[GNUPG:] ")
-    ]
-    states = {row[0] for row in status_rows}
-    rejected = {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "KEYREVOKED", "NO_PUBKEY", "NODATA"}
-    valid = [row for row in status_rows if row[:1] == ["VALIDSIG"]]
-    if checked.returncode or "GOODSIG" not in states or len(valid) != 1 or states & rejected:
-        raise OciError("CHECKSUM_SIGNATURE_INVALID", ", ".join(sorted(states)))
-    signer = valid[0][1]
-    primary = valid[0][10] if len(valid[0]) > 10 else signer
-    if primary != expected_fingerprint.upper():
-        raise OciError("RELEASE_SIGNER_MISMATCH", primary)
-    signed_at = valid[0][3]
+    accepted = _gpg_accept(_gpg_statuses(checked.stdout), expected_fingerprint=expected_fingerprint,
+                           returncode=checked.returncode)
+    declared, declared_size = checksum_entry(checksum_bytes.decode("utf-8"), archive.name)
+    if declared != archive_sha256:
+        raise OciError("CHECKSUM_MISMATCH", f"{archive_sha256} != {declared}")
+    archive_size = archive.stat().st_size
+    if declared_size is not None and declared_size != archive_size:
+        raise OciError("CHECKSUM_SIZE_MISMATCH", f"{archive_size} != {declared_size}")
     return {
         "verified": True,
-        "signer_fingerprint": signer,
-        "primary_fingerprint": primary,
-        "signed_on": _utc_date(signed_at),
+        "format": "detached",
+        **accepted,
         "signature_sha256": sha256_file(signature),
         "checksum_sha256": checksum_sha256,
         "release_key_sha256": sha256_file(release_key),
         "archive_sha256": archive_sha256,
+        "archive_size_bytes": archive_size,
     }
 
 
@@ -1409,7 +1482,7 @@ def verify_detached_checksum(
 # Full inspection
 # --------------------------------------------------------------------------- #
 def _package_manager_facts(entries: dict[str, dict]) -> dict:
-    """Which implementation backs ``dnf``: dnf4 (Alma/Rocky 9) or dnf5 (Fedora 41+)."""
+    """Which package manager backs the rootfs: dnf4, dnf5, or zypper."""
     resolutions = {}
     for path in PACKAGE_MANAGER_PATHS:
         resolution = _resolve(entries, "/" + path)
@@ -1419,6 +1492,20 @@ def _package_manager_facts(entries: dict[str, dict]) -> dict:
             "terminal_type": resolution.get("terminal_type"),
         }
     resolved = resolutions["usr/bin/dnf"]["resolved"]
+    zypper = _resolve(entries, "/usr/bin/zypper")
+    if zypper["present"] and not resolutions["usr/bin/dnf"]["present"]:
+        resolutions["usr/bin/zypper"] = {
+            "present": zypper["present"],
+            "resolved": zypper["resolved"],
+            "terminal_type": zypper.get("terminal_type"),
+        }
+        return {
+            "dnf_resolved_to": resolved,
+            "dnf5_is_default": resolved == "/usr/bin/dnf5",
+            "zypper_resolved_to": zypper["resolved"],
+            "zypper_is_default": True,
+            "binary_resolutions": resolutions,
+        }
     return {
         "dnf_resolved_to": resolved,
         "dnf5_is_default": resolved == "/usr/bin/dnf5",
@@ -1472,6 +1559,7 @@ def distro_policy_facts(inspection: dict) -> dict:
 
 def inspect_rootfs(path: Path) -> dict:
     """Recompute every verifiable fact about a frozen rootfs tar.gz."""
+    reject_unconverted_disk_image(path)
     entries: dict[str, dict] = {}
     entry_count = 0
     file_payload_bytes = 0
@@ -1533,15 +1621,28 @@ def inspect_rootfs(path: Path) -> dict:
             if name.startswith("usr/share/pki/rpm-gpg/") and member.isfile() \
                     and name.rsplit("/", 1)[-1].startswith("RPM-GPG-KEY"):
                 key_files[name] = _read_member(archive, member)
+            # openSUSE ships RPM GPG public keys under /usr/lib/rpm/gnupg/keys.
+            if name.startswith("usr/lib/rpm/gnupg/keys/") and member.isfile() \
+                    and name.rsplit("/", 1)[-1].startswith("gpg-pubkey-") and name.endswith(".asc"):
+                key_files[name] = _read_member(archive, member)
             if name in RPMDB_ENTRY_PATHS and member.isfile() and rpm_database is None:
                 with tempfile.TemporaryDirectory(prefix="orchestella-rpmdb-") as directory:
-                    database_file = Path(directory) / "rpmdb.sqlite"
+                    database_file = Path(directory) / Path(name).name
                     with archive.extractfile(member) as stream, database_file.open("wb") as sink:  # type: ignore[arg-type]
                         shutil.copyfileobj(stream, sink)
                     rpm_database = _read_rpm_database(database_file)
                     rpmdb_entry = name
 
     if rpm_database is None:
+        disk_entry = next(
+            (
+                entry_name for entry_name, meta in entries.items()
+                if meta["type"] == tarfile.REGTYPE and entry_name.lower().endswith(_DISK_IMAGE_SUFFIXES)
+            ),
+            None,
+        )
+        if disk_entry is not None:
+            raise OciError("UNCONVERTED_DISK_IMAGE", f"{path.name}: archive contains {disk_entry}")
         raise OciError("RPMDB_MISSING", " or ".join(RPMDB_ENTRY_PATHS))
     rpm_database["database_path"] = rpmdb_entry
 
@@ -1580,11 +1681,13 @@ def inspect_rootfs(path: Path) -> dict:
     repositories.sort(key=lambda repo: (repo["id"], repo["source_file"]))
     repository_manifest = json.dumps(repositories, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
+    pm_facts = _package_manager_facts(entries)
+    pm_entry = "usr/bin/zypper" if pm_facts.get("zypper_is_default") else "usr/bin/dnf"
     required = {}
     for name, path_ in (
-        ("usr/bin/dnf", "/usr/bin/dnf"),
+        (pm_entry, "/" + pm_entry),
         ("usr/bin/rpm", "/usr/bin/rpm"),
-        (rpmdb_entry or RPMDB_ENTRY_PATHS[1], "/" + (rpmdb_entry or RPMDB_ENTRY_PATHS[1])),
+        (rpmdb_entry or RPMDB_ENTRY_PATHS[-1], "/" + (rpmdb_entry or RPMDB_ENTRY_PATHS[-1])),
     ):
         resolution = _resolve(entries, path_)
         required[name] = {
@@ -1624,7 +1727,7 @@ def inspect_rootfs(path: Path) -> dict:
             "label_count": selinux_label_count,
             "labeling_granularity": _labeling_granularity(selinux_label_count, regular_file_count),
         },
-        "package_manager_facts": _package_manager_facts(entries),
+        "package_manager_facts": pm_facts,
         "repositories": repositories,
         "repository_manifest_sha256": sha256_bytes(repository_manifest),
         "gpg_keys": [key_fingerprints(key_files[name], name) for name in sorted(key_files)],

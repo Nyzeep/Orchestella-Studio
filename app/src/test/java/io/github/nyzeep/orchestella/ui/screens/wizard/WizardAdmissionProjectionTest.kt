@@ -451,6 +451,74 @@ class WizardAdmissionProjectionTest {
     }
 
     @Test
+    fun opensuseCandidateIsDisclosedByTheVerdictWhileThePickerKeepsLeap156() {
+        // 目录默认仍是 Leap 15.6：UML Leap 16.1 候选只由判定文案披露，不重贴公开选项。
+        assertEquals(
+            "严谨规范 · 版本化发布 · zypper",
+            WizardDistroCatalog.official.first { it.id == "opensuse" }.tag,
+        )
+        assertEquals(
+            "15.6",
+            io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+                .getInstance().require("opensuse").version(),
+        )
+
+        val model = InstanceCreationWizardModel("opensuse", "15.6", profile)
+        val regularQa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+        )
+        val regularState = WizardUiState.of(model, regularQa)
+        assertFalse(regularState.hardware.executionStrategy!!.umlSelectable)
+        assertEquals(
+            "15.6",
+            WizardController.resolveEffectiveManifest("opensuse", regularState.hardware.executionStrategy)?.version(),
+        )
+
+        val candidateQa = regularQa.copy(distroCandidateValidationEnabled = true)
+        val qemuState = WizardUiState.of(model, candidateQa)
+        assertTrue(qemuState.hardware.executionStrategy!!.umlSelectable)
+        assertTrue(qemuState.hardware.executionStrategy!!.notice.contains("openSUSE Leap 16.1 候选"))
+        assertTrue(qemuState.hardware.executionStrategy!!.notice.contains("SELinux"))
+        assertEquals("openSUSE Zypper", qemuState.network.packageManagerLabel)
+        assertEquals("/usr/etc/zypp/zypp.conf", qemuState.network.packageManagerConfigPath)
+        assertEquals(
+            12L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.defaultBytes("opensuse"),
+        )
+        assertEquals(
+            8L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.minimumBytes("opensuse"),
+        )
+        assertEquals(
+            "15.6",
+            WizardController.resolveEffectiveManifest("opensuse", qemuState.hardware.executionStrategy)?.version(),
+        )
+
+        model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val umlState = WizardUiState.of(model, candidateQa)
+        assertFalse(umlState.startup.sudoSupported)
+        assertFalse(umlState.startup.sudo)
+        assertEquals(SudoUnavailableReason.RPM_SEED, umlState.startup.sudoUnavailableReason)
+        val resolvedUml = WizardController.resolveEffectiveManifest("opensuse", umlState.hardware.executionStrategy)
+        val expectedUml = io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog.opensuseUmlFull()
+        assertEquals("16.1", resolvedUml?.version())
+        assertEquals(expectedUml.rootfsFileName(), resolvedUml?.rootfsFileName())
+        assertEquals(expectedUml.sha256(), resolvedUml?.sha256())
+
+        val host16k = candidateQa.copy(
+            umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                16384,
+                18L,
+                "ready",
+            ),
+        )
+        assertFalse(WizardUiState.of(model, host16k).hardware.executionStrategy!!.umlSelectable)
+    }
+
+    @Test
     fun almalinuxRootVolumeBudgetKeepsOneDnfUpgradeOfHeadroom() {
         assertEquals(
             12L * 1024L * 1024L * 1024L,

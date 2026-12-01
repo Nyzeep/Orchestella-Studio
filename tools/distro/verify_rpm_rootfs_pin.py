@@ -118,7 +118,12 @@ def _schema_1_projection(inspection: dict) -> dict:
     return projected
 
 
-def _verify_inspection(declared, inspection: dict, schema_version: int) -> None:
+def _verify_inspection(
+    declared,
+    inspection: dict,
+    schema_version: int,
+    expectation: DistroExpectation | None = None,
+) -> None:
     _require(isinstance(declared, dict), "LOCK_INSPECTION_MISMATCH", "rootfs_inspection")
     if schema_version == SCHEMA_VERSION_EXACT:
         recomputed = _schema_1_projection(inspection)
@@ -133,7 +138,15 @@ def _verify_inspection(declared, inspection: dict, schema_version: int) -> None:
         _require(key in recomputed, "INSPECTION_KEY_UNDECLARED", key)
     missing = sorted(INSPECTION_KEYS_V2 - set(declared))
     _require(not missing, "INSPECTION_KEY_MISSING", missing[0] if missing else "")
-    for key, nested in REQUIRED_NESTED_KEYS.items():
+    required_nested = dict(REQUIRED_NESTED_KEYS)
+    if expectation is not None:
+        required_nested["required_entries"] = frozenset({expectation.required_pm_entry, "usr/bin/rpm"})
+        if expectation.zypper_target is not None:
+            required_nested["package_manager_facts"] = (
+                REQUIRED_NESTED_KEYS["package_manager_facts"]
+                | frozenset({"zypper_resolved_to", "zypper_is_default"})
+            )
+    for key, nested in required_nested.items():
         _require(isinstance(declared[key], dict), "INSPECTION_PROJECTION_MISMATCH", key)
         absent = sorted(nested - set(declared[key]))
         _require(not absent, "INSPECTION_PROJECTION_MISMATCH",
@@ -154,7 +167,7 @@ def _check_source(source: dict) -> None:
         _require(type(source.get("archive_size_bytes")) is int and source["archive_size_bytes"] > 0,
                  "LOCK_SOURCE_ARCHIVE_SIZE_INVALID")
         signing = source.get("release_signing") or {}
-        _require(signing.get("verified") is True and signing.get("format") == "clearsigned",
+        _require(signing.get("verified") is True and signing.get("format") in {"clearsigned", "detached"},
                  "LOCK_SOURCE_SIGNING_MISSING")
         _require(signing.get("archive_sha256") == source["archive_sha256"]
                  and signing.get("archive_size_bytes") == source["archive_size_bytes"],
@@ -230,11 +243,17 @@ class DistroExpectation:
     """What the catalog promises about one pinned distro."""
 
     version_id: str
-    # Where this release keeps the RPM sqlite database. Alma/Rocky 9 still use
-    # the legacy path; Fedora 41+ moved it under /usr/lib/sysimage.
+    # Where this release keeps the RPM database. Alma/Rocky 9 still use the legacy
+    # path; Fedora 41+ and openSUSE Leap 16.1 keep it under /usr/lib/sysimage.
     rpmdb_paths: frozenset[str]
+    # When set, ``os_release["ID"]`` must equal this instead of the lock ``distro_id``.
+    os_release_id: str | None = None
+    # Primary package manager entry recorded in ``required_entries``.
+    required_pm_entry: str = "usr/bin/dnf"
     # When set, ``required_entries["usr/bin/dnf"]["resolved"]`` must equal it.
     dnf_target: str | None = None
+    # When set, ``required_entries["usr/bin/zypper"]["resolved"]`` must equal it.
+    zypper_target: str | None = None
     # When set, the lock's ``package_manager.id`` must equal it.
     package_manager_id: str | None = None
     # When set, a ``derivation`` block is validated by this recipe checker.
@@ -247,6 +266,14 @@ DISTRO_EXPECTATIONS: dict[str, DistroExpectation] = {
                                derivation_check=rocky_derivation),
     "fedora": DistroExpectation(version_id="45", rpmdb_paths=frozenset({SYSIMAGE_RPMDB}),
                                 dnf_target="/usr/bin/dnf5", package_manager_id="rpm-dnf5"),
+    "opensuse": DistroExpectation(
+        version_id="16.1",
+        rpmdb_paths=frozenset({"usr/lib/sysimage/rpm/Packages.db", SYSIMAGE_RPMDB}),
+        os_release_id="opensuse-leap",
+        required_pm_entry="usr/bin/zypper",
+        zypper_target="/usr/bin/zypper",
+        package_manager_id="rpm-zypper",
+    ),
 }
 
 
@@ -257,11 +284,15 @@ def _check_invariants(inspection: dict, facts: dict, expected: dict, expectation
     _require(expected.get("architecture") == "aarch64", "LOCK_ARCHITECTURE_INVALID")
 
     os_release = inspection["os_release"]
-    _require(os_release.get("ID") == expected.get("distro_id"), "OS_RELEASE_ID_MISMATCH")
+    expected_os_id = expectation.os_release_id or expected.get("distro_id")
+    _require(os_release.get("ID") == expected_os_id, "OS_RELEASE_ID_MISMATCH")
     _require(os_release.get("VERSION_ID") == expectation.version_id, "OS_RELEASE_VERSION_MISMATCH",
              str(os_release.get("VERSION_ID")))
     _require(expected.get("version") == os_release.get("VERSION_ID"), "LOCK_VERSION_MISMATCH")
 
+    _require(expectation.required_pm_entry in inspection["required_entries"],
+             "REQUIRED_ENTRY_MISSING", expectation.required_pm_entry)
+    _require("usr/bin/rpm" in inspection["required_entries"], "REQUIRED_ENTRY_MISSING", "usr/bin/rpm")
     for name, entry in inspection["required_entries"].items():
         _require(entry["present"], "REQUIRED_ENTRY_MISSING", name)
         _require(entry.get("terminal_type") in {"0", "\x00", "7"}, "REQUIRED_ENTRY_NOT_A_FILE", name)
@@ -291,18 +322,25 @@ def _check_invariants(inspection: dict, facts: dict, expected: dict, expectation
     _require(bool(re.fullmatch(r"[0-9a-f]{64}", rpm_database["nevra_manifest_sha256"])), "NEVRA_MANIFEST_INVALID")
 
     # The package manager the release actually ships: Fedora 41+ resolves the
-    # compat ``/usr/bin/dnf`` name straight onto the dnf5 binary.
+    # compat ``/usr/bin/dnf`` name straight onto the dnf5 binary; openSUSE ships zypper.
     manager = inspection["package_manager_facts"]
     if expectation.dnf_target is not None:
         resolved = inspection["required_entries"]["usr/bin/dnf"].get("resolved")
         _require(resolved == expectation.dnf_target, "PACKAGE_MANAGER_BINARY_MISMATCH", str(resolved))
         _require(manager["dnf5_is_default"] is True, "PACKAGE_MANAGER_DNF5_NOT_DEFAULT")
+    if expectation.zypper_target is not None:
+        resolved = inspection["required_entries"]["usr/bin/zypper"].get("resolved")
+        _require(resolved == expectation.zypper_target, "PACKAGE_MANAGER_BINARY_MISMATCH", str(resolved))
+        _require(manager.get("zypper_is_default") is True, "PACKAGE_MANAGER_ZYPPER_NOT_DEFAULT")
     if expectation.package_manager_id is not None:
         declared_manager = expected.get("package_manager") or {}
         _require(declared_manager.get("id") == expectation.package_manager_id, "PACKAGE_MANAGER_ID_MISMATCH",
                  str(declared_manager.get("id")))
-        dnf_binary = (manager["dnf_resolved_to"] or "").rsplit("/", 1)[-1]
-        _require(declared_manager.get("command") == dnf_binary, "PACKAGE_MANAGER_COMMAND_MISMATCH",
+        if expectation.zypper_target is not None:
+            pm_binary = (manager.get("zypper_resolved_to") or "").rsplit("/", 1)[-1]
+        else:
+            pm_binary = (manager["dnf_resolved_to"] or "").rsplit("/", 1)[-1]
+        _require(declared_manager.get("command") == pm_binary, "PACKAGE_MANAGER_COMMAND_MISMATCH",
                  str(declared_manager.get("command")))
 
     # A lock that declares a distro policy pins the SELinux readiness of the tree.
@@ -330,7 +368,7 @@ def verify(rootfs: Path, lock_path: Path) -> dict:
     inspection = oci.inspect_rootfs(rootfs)
     facts = oci.artifact_facts(rootfs, inspection)
     _require(expected.get("artifact") == facts, "LOCK_ARTIFACT_MISMATCH", facts["sha256"])
-    _verify_inspection(expected.get("rootfs_inspection"), inspection, schema_version)
+    _verify_inspection(expected.get("rootfs_inspection"), inspection, schema_version, expectation)
     _check_source(expected.get("source") or {})
     _check_invariants(inspection, facts, expected, expectation)
     if "derivation" in expected:
@@ -378,8 +416,13 @@ def _render(summary: dict) -> str:
         f"  repositories={summary['repositories']}",
         f"  os_release={summary['os_release']}",
         f"  selinux={summary['selinux']} selinux_label_count={summary['selinux_label_count']}",
-        f"  dnf_resolved_to={summary['package_manager_facts']['dnf_resolved_to']} "
-        f"dnf5_is_default={summary['package_manager_facts']['dnf5_is_default']}",
+        (
+            f"  zypper_resolved_to={summary['package_manager_facts']['zypper_resolved_to']} "
+            f"zypper_is_default={summary['package_manager_facts']['zypper_is_default']}"
+            if summary["package_manager_facts"].get("zypper_is_default")
+            else f"  dnf_resolved_to={summary['package_manager_facts']['dnf_resolved_to']} "
+            f"dnf5_is_default={summary['package_manager_facts']['dnf5_is_default']}"
+        ),
         f"  selinux_policy store_present={summary['selinux_policy']['policy_store_present']} "
         f"labels={summary['selinux_policy']['label_count']} "
         f"granularity={summary['selinux_policy']['labeling_granularity']}",

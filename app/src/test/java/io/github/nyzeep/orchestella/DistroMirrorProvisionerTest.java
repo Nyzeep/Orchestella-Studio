@@ -134,6 +134,30 @@ public class DistroMirrorProvisionerTest {
     }
 
     @Test
+    public void leap161GeneratesLeap161OssRepoWithSignatureChecksAndKeeps160Default() {
+        String leap161Multi = DistroMirrorProvisioner.generateMirrorConfig(
+                "opensuse", "16.1", DistroMirrorProvisioner.MirrorSource.MULTI_TIER);
+        String leap161Official = DistroMirrorProvisioner.generateMirrorConfig(
+                "opensuse", "16.1", DistroMirrorProvisioner.MirrorSource.OFFICIAL);
+        for (String repo : new String[] {leap161Multi, leap161Official}) {
+            assertTrue(repo.contains("name=openSUSE Leap 16.1 OSS"));
+            assertTrue(repo.contains("baseurl=https://cdn.opensuse.org/distribution/leap/16.1/repo/oss/$basearch/"));
+            assertTrue(repo.contains("gpgkey=https://cdn.opensuse.org/distribution/leap/16.1/repo/oss/$basearch/repodata/repomd.xml.key"));
+            assertTrue(repo.contains("gpgcheck=1"));
+            assertFalse(repo.contains("16.0"));
+            assertFalse(repo.contains("tumbleweed"));
+            assertFalse(repo.contains("gpgcheck=0"));
+        }
+
+        String leapLatest = DistroMirrorProvisioner.generateMirrorConfig(
+                "opensuse", "latest", DistroMirrorProvisioner.MirrorSource.MULTI_TIER);
+        String leapNull = DistroMirrorProvisioner.generateMirrorConfig(
+                "opensuse", null, DistroMirrorProvisioner.MirrorSource.OFFICIAL);
+        assertTrue(leapLatest.contains("baseurl=https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/$basearch/"));
+        assertTrue(leapNull.contains("baseurl=https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/$basearch/"));
+    }
+
+    @Test
     public void rpmSingleMirrorsIncludeBaseDependenciesAndReleaseSignatureKeys() {
         for (DistroMirrorProvisioner.MirrorSource source : DistroMirrorProvisioner.MirrorSource.values()) {
             for (String distro : new String[] {"almalinux", "rocky"}) {

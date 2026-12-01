@@ -112,7 +112,7 @@ public final class UmlDistroCapabilityCatalogTest {
 
     @Test
     public void unverifiedOrUnknownDistrosAreRefused() {
-        for (String id : List.of("opensuse", "gentoo")) {
+        for (String id : List.of("gentoo", "slackware")) {
             UmlDistroCapabilityCatalog.DistroGateVerdict verdict =
                     UmlDistroCapabilityCatalog.evaluate(
                             id, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
@@ -460,6 +460,101 @@ public final class UmlDistroCapabilityCatalogTest {
         DistroManifest seed = UmlDistroCapabilityCatalog.rpmFullProfileManifest("FEDORA ");
         assertEquals("fedora", seed.id());
         assertEquals("45", seed.version());
+        assertEquals(full.expectedFileName(), seed.rootfsFileName());
+        assertEquals(full.expectedSha256(), seed.sha256());
+        assertEquals(full.expectedSizeBytes(), seed.sizeBytes());
+        assertTrue(UmlDistroCapabilityCatalog.listKnownForProfile(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                .contains(full));
+        assertTrue(UmlDistroCapabilityCatalog.listKnownForProfile(
+                        UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
+                .contains(fast));
+    }
+
+    @Test
+    public void opensuseAdmitsOnlyTheIsolatedFourKilobyteFullProfileRunWithZypper() {
+        UmlDistroCapabilityCatalog.DistroGateVerdict fast =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "opensuse", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, fast.status());
+        assertEquals("opensuse", fast.distroId());
+        assertEquals("16.1", fast.version());
+        assertTrue(
+                fast.missingRequirements()
+                        .containsAll(
+                                List.of(
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_CGROUP_MEMCG,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_CGROUP_PIDS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_USER_NS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_PID_NS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_AUTOFS_FS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_BPF_SYSCALL,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_PSI,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_BUSYBOX_INIT_CONTRACT,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_SECURITY_SELINUX)));
+
+        UmlDistroCapabilityCatalog.DistroGateVerdict full =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "opensuse", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals("16.1", full.version());
+        assertEquals(
+                "openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz",
+                full.expectedFileName());
+        assertEquals(
+                "dbe9dd5e4a6e1a6b5c901a2541c49246e95e7c5a132c413ef56f9275dcba099e",
+                full.expectedSha256());
+        assertEquals(49_786_864L, full.expectedSizeBytes());
+        assertEquals(null, full.signedSnapshot());
+        assertFalse(full.isCreatable());
+        assertFalse(full.canRunInQa(false));
+        assertTrue(full.canRunInQa(true));
+        assertTrue(full.allowsHostPageSize(4096));
+        assertFalse(full.allowsHostPageSize(16384));
+        assertEquals(
+                List.of(
+                        UmlDistroCapabilityCatalog.KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                full.missingRequirements());
+        assertTrue(full.summary().contains("zypper"));
+        assertTrue(full.summary().contains("systemd"));
+
+        UmlDistroRuntimeProfile profile =
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        "opensuse", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ, profile.archiveFormat());
+        assertEquals("/sbin/init", profile.nativeInitPath());
+        assertTrue(profile.usesNativeSystemdInit());
+        assertTrue(profile.requiresGuestAgent());
+        assertEquals("qa-uml-opensuse", profile.defaultQaHostname());
+        assertEquals(1024, profile.provisionMemMb());
+        assertEquals(
+                UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS,
+                profile.provisionTimeoutMs());
+        assertTrue(profile.requiresIsolatedQaChannel());
+
+        UmlDistroCapabilityCatalog.PackageManagerSpec pm = profile.packageManagerSpec();
+        assertEquals("opensuse-zypper", pm.id());
+        assertEquals("zypper", pm.commandName());
+        assertEquals("openSUSE Zypper", pm.displayLabel());
+        assertEquals("/usr/etc/zypp/zypp.conf", pm.configPath());
+        assertEquals(
+                "https://download.opensuse.org/distribution/leap/16.1/repo/oss/",
+                pm.expectedPrimaryRepository());
+        assertTrue(pm.defaultSignatureVerificationRequired());
+
+        DistroManifest seed = UmlDistroCapabilityCatalog.rpmFullProfileManifest("OPENSUSE ");
+        assertEquals("opensuse", seed.id());
+        assertEquals("16.1", seed.version());
         assertEquals(full.expectedFileName(), seed.rootfsFileName());
         assertEquals(full.expectedSha256(), seed.sha256());
         assertEquals(full.expectedSizeBytes(), seed.sizeBytes());

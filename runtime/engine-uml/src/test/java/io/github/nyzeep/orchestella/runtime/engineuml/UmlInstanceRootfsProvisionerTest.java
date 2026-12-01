@@ -1267,7 +1267,7 @@ public final class UmlInstanceRootfsProvisionerTest {
                 new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
                         null, null, null, false, "sources.list", aptMirror);
 
-        for (String distroId : List.of("almalinux", "rocky", "fedora")) {
+        for (String distroId : List.of("almalinux", "rocky", "fedora", "opensuse")) {
             Path workDir = tempFolder.newFolder("rpm-no-apt-" + distroId).toPath();
             Path seed = Files.writeString(workDir.resolve(distroId + "-seed.tar.gz"), "FAKE_RPM_TAR");
             AtomicReference<String> script = new AtomicReference<>();
@@ -1325,6 +1325,149 @@ public final class UmlInstanceRootfsProvisionerTest {
                                 + "| lib64:libc.so.6,libselinux.so.1]"));
     }
 
+    @Test
+    public void opensuseAssemblyVerifiesZypperConfigReposRpmdbAndExt4FstabWithoutPackageTransactions()
+            throws Exception {
+        Path workDir = tempFolder.newFolder("rpm-opensuse").toPath();
+        Path seed = Files.writeString(
+                workDir.resolve("openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz"),
+                "FAKE_OPENSUSE_TAR");
+        AtomicReference<String> script = new AtomicReference<>();
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    Path stageDir = spec.ephemeralRootDir();
+                    String generated = Files.readString(stageDir.resolve("um-command.sh"));
+                    script.set(generated);
+                    assertTrue(Files.isRegularFile(stageDir.resolve("guest-assets/etc/machine-id")));
+                    assertFalse(Files.exists(stageDir.resolve("guest-assets/etc/apt")));
+                    writeValidExt4Magic(spec.ubd0Path(), 8L * 1024L * 1024L * 1024L);
+                    return new FakeProvisionProcess(
+                            0, extractSuccessTokenFromScript(generated) + "\n", false, true);
+                },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        UmlInstanceRootfsProvisioner.ProvisionReceipt receipt = provisioner.provision(rpmRequest(
+                "opensuse", workDir, seed, workDir.resolve("opensuse.raw"),
+                8L * 1024L * 1024L * 1024L, "rpm-opensuse", (id, gen) -> true));
+
+        assertEquals("opensuse", receipt.distroId());
+        assertEquals("16.1", receipt.distroVersion());
+        String generated = script.get();
+        assertTrue(generated.contains("ORCHESTELLA_PROVISION_STEP=stage1_gnutar"));
+        assertTrue(generated.contains("usr/lib64/libselinux.so.*"));
+        assertTrue(generated.contains("usr/lib64/libc.so.*"));
+        assertTrue(generated.contains("usr/lib64/libsepol.so.*"));
+        assertTrue(generated.contains("usr/lib64/libgcc_s*"));
+        assertTrue(generated.contains("selinux_xattr_opt='--xattrs-exclude=security.selinux'"));
+        assertTrue(generated.contains("/sys/fs/selinux"));
+        assertTrue(generated.contains("/sys/kernel/security/lsm"));
+        assertTrue(generated.contains("$selinux_xattr_opt"));
+        assertTrue(generated.contains("test -x /sbin/init"));
+        assertTrue(generated.contains("usermod -p '!' root"));
+        assertTrue(generated.contains("/mnt/target/usr/lib/sysimage/rpm/Packages.db"));
+        assertTrue(generated.contains("/mnt/target/var/lib/rpm/Packages.db"));
+        assertTrue(generated.contains("/mnt/target/etc/zypp/zypp.conf"));
+        assertTrue(generated.contains("/mnt/target/usr/etc/zypp/zypp.conf"));
+        assertTrue(generated.contains("verify_zypp_config"));
+        assertTrue(generated.contains("/mnt/target/etc/zypp/repos.d"));
+        assertTrue(generated.contains("/mnt/target/usr/etc/zypp/repos.d"));
+        assertTrue(generated.contains("/mnt/target/etc/zypp/services.d"));
+        assertTrue(generated.contains("verify_zypp_repos"));
+        assertTrue(generated.contains("/mnt/target/var/lib/zypp"));
+        assertTrue(generated.contains("/mnt/target/var/cache/zypp"));
+        assertTrue(generated.contains("[ ! -s /mnt/target/etc/fstab ]"));
+        assertTrue(generated.contains("/dev/ubda / ext4 defaults,noatime 0 0"));
+        assertTrue(generated.contains("chmod 0644 /mnt/target/etc/fstab"));
+        assertTrue(generated.contains("chmod 0444 /mnt/target/etc/machine-id"));
+        assertFalse(generated.contains("zypper install"));
+        assertFalse(generated.contains("dnf install"));
+        assertFalse(generated.contains("verify_dnf_config"));
+        assertFalse(generated.contains("verify_dnf_repos"));
+        assertFalse(generated.contains("/etc/apt/"));
+    }
+
+    @Test
+    public void opensusePayloadBudgetEnforcesUpgradeReserveAndQaAuthorization() throws Exception {
+        Path workDir = tempFolder.newFolder("rpm-opensuse-budget").toPath();
+        Path seed = Files.writeString(
+                workDir.resolve("openSUSE-Leap-16.1-Build3.29-aarch64-uml-rootfs.tar.gz"),
+                "FAKE_OPENSUSE_TAR");
+        Path volume = workDir.resolve("opensuse.raw");
+        long gib = 1024L * 1024L * 1024L;
+        long mib = 1024L * 1024L;
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> { throw new AssertionError("preflight must refuse before spawn"); },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 4L * gib,
+                FIXED_CLOCK);
+
+        var unauthorized = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class,
+                () -> provisioner.provision(rpmRequest(
+                        "opensuse", workDir, seed, volume, 8 * gib, "unauth", (id, gen) -> true, false)));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_DISTRO_REFUSED, unauthorized.reason());
+
+        var smallGuest = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class,
+                () -> provisioner.provision(rpmRequest(
+                        "opensuse", workDir, seed, volume, 4 * gib, "guest-small", (id, gen) -> true)));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_INSUFFICIENT_SPACE, smallGuest.reason());
+        assertTrue(smallGuest.getMessage().contains("upgrade"));
+
+        // 192 MiB openSUSE payload + 512 MiB ext4 metadata + 4 GiB upgrade reserve + 16 MiB staging
+        // = 4 GiB + 720 MiB, strictly below Rocky's 280 MiB and Fedora's 600 MiB budgets.
+        var host = assertThrows(StorageContract.InsufficientStorageException.class,
+                () -> provisioner.provision(rpmRequest(
+                        "opensuse", workDir, seed, volume, 8 * gib, "host-small", (id, gen) -> true)));
+        assertEquals(4 * gib + (192L + 512L + 16L) * mib, host.requiredBytes());
+        assertFalse(Files.exists(volume));
+    }
+
+    @Test
+    public void rejectsUnconvertedDiskImagesWithClearDiagnosticBeforeTouchingTarget() throws Exception {
+        Path workDir = tempFolder.newFolder("disk-image-reject").toPath();
+        Path volumesDir = Files.createDirectories(workDir.resolve("root-volumes"));
+        AtomicBoolean spawnCalled = new AtomicBoolean(false);
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    spawnCalled.set(true);
+                    return new FakeProvisionProcess(0, "", false, true);
+                },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        for (String imageName : List.of(
+                "openSUSE-Leap-16.1-Minimal-VM.aarch64.raw",
+                "openSUSE-Leap-16.1-Minimal-VM.aarch64.raw.xz",
+                "openSUSE-Leap-16.1-Minimal-VM.aarch64.qcow2",
+                "openSUSE-Leap-16.1-DVD-aarch64.iso",
+                "disk.qcow2.gz",
+                "disk.img",
+                "disk.vmdk",
+                "disk.vhdx")) {
+            Path diskImage = Files.writeString(workDir.resolve(imageName), "UNCONVERTED_IMAGE");
+            Path volume = volumesDir.resolve(imageName + ".target");
+            var failure = assertThrows(
+                    UmlInstanceRootfsProvisioner.ProvisionException.class,
+                    () -> provisioner.provision(rpmRequest(
+                            "opensuse", workDir, diskImage, volume,
+                            8L * 1024L * 1024L * 1024L, "img-reject", (id, gen) -> true)));
+            assertEquals(imageName,
+                    UmlInstanceRootfsProvisioner.REASON_UNSUPPORTED_ARCHIVE_FORMAT,
+                    failure.reason());
+            assertTrue(imageName + " message: " + failure.getMessage(),
+                    failure.getMessage().contains("unconverted disk image '" + imageName + "'"));
+            assertTrue(imageName + " message: " + failure.getMessage(),
+                    failure.getMessage().contains("convert to a verified .tar.gz/.tar.xz rootfs archive first"));
+            assertFalse(Files.exists(volume));
+        }
+        assertFalse(spawnCalled.get());
+    }
+
     private static UmlInstanceRootfsProvisioner.ProvisionRequest rpmRequest(
             String distroId,
             Path workDir,
@@ -1367,7 +1510,8 @@ public final class UmlInstanceRootfsProvisionerTest {
                 "qa-uml-" + distroId,
                 new UmlInstanceRootfsProvisioner.SeedInput(
                         distroId,
-                        "fedora".equals(distroId) ? "45" : "9.9",
+                        "fedora".equals(distroId) ? "45"
+                                : ("opensuse".equals(distroId) ? "16.1" : "9.9"),
                         seed,
                         null,
                         null,
