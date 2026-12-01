@@ -89,7 +89,19 @@ jobs:
             exit 1
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"
+          sdk_ok=0
+          for attempt in 1 2 3; do
+            if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"; then
+              sdk_ok=1
+              break
+            fi
+            echo "::warning::sdkmanager attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$sdk_ok" != 1 ]; then
+            echo "::error::sdkmanager could not install platforms;android-36 and build-tools;36.1.0 after 3 attempts"
+            exit 1
+          fi
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -104,4 +116,5 @@ jobs:
           ./gradlew :runtime:engine-fastlane:test
           :app:compileDebugAndroidTestJavaWithJavac
           -Porchestella.assets.allowMissingPayload=true
+          -Porchestella.repositories.useAliyunMirror=true
           --no-daemon --stacktrace

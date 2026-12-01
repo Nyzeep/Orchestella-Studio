@@ -74,8 +74,17 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses || true
-            if ! "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
-              echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973"
+            sdk_ok=0
+            for attempt in 1 2 3; do
+              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
+                sdk_ok=1
+                break
+              fi
+              echo "::warning::sdkmanager attempt $attempt failed; retrying in 10s"
+              sleep 10
+            done
+            if [ "$sdk_ok" != 1 ]; then
+              echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973 after 3 attempts"
               exit 1
             fi
           fi
@@ -170,7 +179,7 @@ jobs:
         # longer rides the public tree — carries the full build line and the
         # acceptance checklist); hosted CI cannot produce it and does not
         # pretend to.
-        run: ./gradlew :app:lintDebug :app:assembleDebug -Porchestella.assets.allowMissingPayload=true --no-daemon --stacktrace
+        run: ./gradlew :app:lintDebug :app:assembleDebug -Porchestella.assets.allowMissingPayload=true -Porchestella.repositories.useAliyunMirror=true --no-daemon --stacktrace
 
       - name: Verify debug APK 16 KB ELF segments and zipalign
         run: bash tools/ci/check-apk-16kb.sh app/build/outputs/apk/debug/app-debug.apk
@@ -198,7 +207,7 @@ jobs:
         # The accelerator lane is stated explicitly even though the Gradle
         # default is now on: v0.6.3 shipped with the lane compiled out, so the
         # release pipeline must never depend on a default to get this right.
-        run: ./gradlew :app:assembleRelease -Porchestella.assets.allowMissingPayload=true -Porchestella.acceleratorLane=true -Porchestella.uml.bundledFastProfile=true -Porchestella.uml.fastProfile=true -Porchestella.uml.compileBridge=true -Porchestella.uml.rootfsDownload=true --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease -Porchestella.assets.allowMissingPayload=true -Porchestella.repositories.useAliyunMirror=true -Porchestella.acceleratorLane=true -Porchestella.uml.bundledFastProfile=true -Porchestella.uml.fastProfile=true -Porchestella.uml.compileBridge=true -Porchestella.uml.rootfsDownload=true --no-daemon --stacktrace
 
       - name: Locate release APK
         if: ${{ inputs.dry_run != 'yes' }}

@@ -61,6 +61,9 @@ find_junit() {
 run_jvm_gradle() {
   log "JVM modules via Gradle"
   local tasks=()
+  if [ "${CI:-}" = "true" ]; then
+    tasks+=("-Porchestella.repositories.useAliyunMirror=true")
+  fi
   for module in "${MODULES[@]}"; do
     tasks+=(":runtime:$module:test")
   done
