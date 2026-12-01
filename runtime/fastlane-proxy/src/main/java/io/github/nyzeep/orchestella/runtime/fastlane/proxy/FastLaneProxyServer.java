@@ -138,12 +138,20 @@ public final class FastLaneProxyServer implements Closeable {
                 closeQuietly(client);
                 continue;
             }
-            final Thread worker;
+            // Track the accepted socket before the worker is scheduled so close() owns it.
+            pendingHandshakes.add(client);
+            if (socket.isClosed()) {
+                pendingHandshakes.remove(client);
+                slot.release();
+                closeQuietly(client);
+                return;
+            }
             try {
-                worker = new Thread(() -> handleSocket(client, slot), "fastlane-proxy-conn");
+                final Thread worker = new Thread(() -> handleSocket(client, slot), "fastlane-proxy-conn");
                 worker.setDaemon(true);
                 worker.start();
             } catch (RuntimeException failure) {
+                pendingHandshakes.remove(client);
                 slot.release();
                 closeQuietly(client);
             }
@@ -152,7 +160,6 @@ public final class FastLaneProxyServer implements Closeable {
 
     private void handleSocket(Socket client, Slot slot) {
         boolean transferred = false;
-        pendingHandshakes.add(client);
         try {
             client.setSoTimeout(handshakeTimeoutMs());
             client.setTcpNoDelay(true);

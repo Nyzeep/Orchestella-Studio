@@ -6,26 +6,14 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import org.junit.Test;
 
 public class GuestFeatureBundleExtractorTest {
 
     @Test
     public void extractsAllCanonicalFeatureFilesFromPackagedGuestInit() throws Exception {
-        Path guestInit = Path.of("..", "..", "app", "src", "main", "resources", "guest_init");
-        if (!Files.isRegularFile(guestInit)) {
-            guestInit = Path.of("app", "src", "main", "resources", "guest_init");
-        }
-        assertTrue("expected packaged guest_init at " + guestInit.toAbsolutePath(), Files.isRegularFile(guestInit));
-
-        GuestFeatureBundleExtractor.Bundle bundle;
-        try (InputStream in = Files.newInputStream(guestInit)) {
-            bundle = GuestFeatureBundleExtractor.extract(in);
-        }
+        GuestFeatureBundleExtractor.Bundle bundle = GuestInitTestFixture.loadFeatureBundle();
 
         assertEquals(GuestFeatureBundleExtractor.REQUIRED_FILES, bundle.byName().keySet());
         assertEquals(64, bundle.bundleSha256().length());

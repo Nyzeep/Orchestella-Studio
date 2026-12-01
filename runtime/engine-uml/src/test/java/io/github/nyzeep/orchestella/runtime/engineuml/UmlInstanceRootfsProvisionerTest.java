@@ -664,14 +664,7 @@ public final class UmlInstanceRootfsProvisionerTest {
     @Test
     public void provisionsNativeSystemdWithFeatureBundleOrdinaryUserSudoAndSignedMirror()
             throws Exception {
-        Path guestInit = Path.of("..", "..", "app", "src", "main", "resources", "guest_init");
-        if (!Files.isRegularFile(guestInit)) {
-            guestInit = Path.of("app", "src", "main", "resources", "guest_init");
-        }
-        GuestFeatureBundleExtractor.Bundle bundle;
-        try (InputStream in = Files.newInputStream(guestInit)) {
-            bundle = GuestFeatureBundleExtractor.extract(in);
-        }
+        GuestFeatureBundleExtractor.Bundle bundle = GuestInitTestFixture.loadFeatureBundle();
 
         Path workDir = tempFolder.newFolder("debian-features-user").toPath();
         Path volumesDir = Files.createDirectories(workDir.resolve("root-volumes"));
@@ -793,14 +786,7 @@ public final class UmlInstanceRootfsProvisionerTest {
         Files.write(seedTar, tarBytes);
         String sha = sha256(tarBytes);
 
-        Path guestInit = Path.of("..", "..", "app", "src", "main", "resources", "guest_init");
-        if (!Files.isRegularFile(guestInit)) {
-            guestInit = Path.of("app", "src", "main", "resources", "guest_init");
-        }
-        GuestFeatureBundleExtractor.Bundle bundle;
-        try (InputStream in = Files.newInputStream(guestInit)) {
-            bundle = GuestFeatureBundleExtractor.extract(in);
-        }
+        GuestFeatureBundleExtractor.Bundle bundle = GuestInitTestFixture.loadFeatureBundle();
 
         AtomicReference<String> provisionScript = new AtomicReference<>();
         UmlProcessFactory fakeFactory = (spec, cols, rows) -> {

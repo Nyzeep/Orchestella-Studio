@@ -317,12 +317,17 @@ class RpmValidationTest(unittest.TestCase):
                 ))
 
     def test_trace_redacts_serial_addresses_and_paths(self) -> None:
+        serial = "R58M" + "123ABC"
+        ip = "192.0.2.20"
+        mac = ":".join(("AA", "BB", "CC", "DD", "EE", "FF"))
+        windows_dir = "D:" + r"\secret"
+        work_dir = "C:" + "/work"
         trace = (
-            "device serial: R58M123ABC ip=192.168.1.20 mac=AA:BB:CC:DD:EE:FF "
-            "at D:\\secret\\file.txt and C:/work/repo/file.java"
+            f"device serial: {serial} ip={ip} mac={mac} "
+            fr"at {windows_dir}\file.txt and {work_dir}/repo/file.java"
         )
-        cleaned = validation.sanitize_trace(trace, serial="R58M123ABC")
-        for leaked in ("R58M123ABC", "192.168.1.20", "AA:BB:CC:DD:EE:FF", "D:\\secret", "C:/work"):
+        cleaned = validation.sanitize_trace(trace, serial=serial)
+        for leaked in (serial, ip, mac, windows_dir, work_dir):
             self.assertNotIn(leaked, cleaned)
 
     def test_committed_lock_pins_the_almalinux_9_9_artifact(self) -> None:

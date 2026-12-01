@@ -1012,7 +1012,8 @@ public final class InstanceLaunchCoordinatorTest {
         seams.preferAvf = true;
         File filesDir = givenFilesDir();
         Setup setup = givenDebianInstance("degrade-store");
-        ExitSession session = new ExitSession(0);
+        CountDownLatch release = new CountDownLatch(1);
+        ExitSession session = gatedExitSession(release);
         InstanceStrategyLauncher.AvfLaunch failingAvf = params -> {
             throw new AvfEngineException("AVF_REASON_X", "avf unavailable");
         };
@@ -1029,18 +1030,18 @@ public final class InstanceLaunchCoordinatorTest {
             assertTrue("the degradation ledger records the fallback",
                     new File(filesDir, "avf-degradations.txt").exists());
             // Foreground start #2 carries the software badge and the session generation.
-            String sessionGeneration = ExecutionSessionRegistry.generation(setup.instance.id(), session);
-            assertNotNull(sessionGeneration);
+            generation = ExecutionSessionRegistry.generation(setup.instance.id(), session);
+            assertNotNull(generation);
             assertEquals(2, seams.foreground.snapshot().size());
-            assertEquals("start:" + setup.instance.id() + ":Debian 13:QEMU 软件模拟:BALANCED:" + sessionGeneration,
+            assertEquals("start:" + setup.instance.id() + ":Debian 13:QEMU 软件模拟:BALANCED:" + generation,
                     seams.foreground.snapshot().get(1));
             // Degraded wording precedes the terminal navigation.
             assertEquals(List.of("status:copy:degraded:AVF_REASON_X",
                     "success:" + setup.instance.id() + ":" + setup.instance.bridgeToken()
                             + ":" + setup.instance.hostname() + ":" + setup.instance.defaultUser()),
                     seams.ui.events);
-            generation = sessionGeneration;
         } finally {
+            release.countDown();
             ExecutionSessionRegistry.unregister(setup.instance.id());
             InstanceLaunchGuard.end(setup.instance.id(), generation);
         }

@@ -5,7 +5,9 @@ export LC_ALL=C
 
 probe_dir=/var/tmp/orchestella-w0207
 package=tree
-persist=/home/orchdev/w0207-persist.txt
+instance_user=orchdev
+instance_home="/home/$instance_user"
+persist="$instance_home/w0207-persist.txt"
 
 reject() {
     printf 'ORC_W0207_FAILURE=%s\n' "$1"
@@ -57,10 +59,10 @@ check_systemd() {
     printf 'MACHINE_ID_SHA256=%s\n' "$(sha256sum /etc/machine-id | cut -d ' ' -f 1)"
     printf 'SYSTEMD_VERSION=%s\n' "$(pacman -Q systemd | cut -d ' ' -f 2)"
     printf 'GUEST_KERNEL=%s\n' "$(uname -r)"
-    user_id=$(id -u orchdev)
+    user_id=$(id -u "$instance_user")
     test "$user_id" -ge 1000 || reject 'unexpected UID for the instance account'
-    test "$(stat -c %u /home/orchdev)" = "$user_id" || reject 'instance account home ownership differs'
-    test "$(passwd -S orchdev | cut -d ' ' -f 2)" = P || reject 'instance account has no password'
+    test "$(stat -c %u "$instance_home")" = "$user_id" || reject 'instance account home ownership differs'
+    test "$(passwd -S "$instance_user" | cut -d ' ' -f 2)" = P || reject 'instance account has no password'
     if getent passwd alarm >/dev/null && [ "$(passwd -S alarm | cut -d ' ' -f 2)" = P ]; then
         reject 'upstream alarm account has an active password'
     fi
@@ -132,7 +134,7 @@ prepare() {
     printf 'PACMAN_LOG_UPGRADED=%s\n' "$(grep -c '\[ALPM\] upgraded ' /var/log/pacman.log 2>/dev/null || echo 0)"
     printf 'PACMAN_VERSION=%s\n' "$(pacman -Q pacman | cut -d ' ' -f 2)"
     printf '%s\n' 'orchestella w0207 arch persist' > "$probe_dir/persist"
-    install -o orchdev -g "$(id -gn orchdev)" -m 0640 "$probe_dir/persist" "$persist"
+    install -o "$instance_user" -g "$(id -gn "$instance_user")" -m 0640 "$probe_dir/persist" "$persist"
     printf 'ORC_W0207_PREPARE_OK\n'
 }
 
@@ -170,7 +172,7 @@ upgrade_and_install() {
     test "$cache_owner" = alpm || reject "cached package owner is $cache_owner, not the alpm download user"
     printf 'PACMAN_CACHE_OWNER=%s\n' "$cache_owner"
     printf '%s\n' 'orchestella w0207 arch persist' > "$probe_dir/persist"
-    install -o orchdev -g "$(id -gn orchdev)" -m 0640 "$probe_dir/persist" "$persist"
+    install -o "$instance_user" -g "$(id -gn "$instance_user")" -m 0640 "$probe_dir/persist" "$persist"
     state
     printf 'ORC_W0207_PACKAGES_OK\n'
 }
@@ -186,7 +188,7 @@ state() {
         # A degraded (network-blocked) run still proves init, identity and persistence.
         printf 'PACKAGE_VERSION=absent\n'
     fi
-    test "$(stat -c '%u:%g:%a' "$persist")" = "$(id -u orchdev):$(id -g orchdev):640" || reject 'persisted file metadata differs'
+    test "$(stat -c '%u:%g:%a' "$persist")" = "$(id -u "$instance_user"):$(id -g "$instance_user"):640" || reject 'persisted file metadata differs'
     printf 'PACMAN_VERSION=%s\n' "$(pacman -Q pacman | cut -d ' ' -f 2)"
     printf 'PERSIST_SHA256=%s\n' "$(sha256sum "$persist" | cut -d ' ' -f 1)"
     printf 'ORC_W0207_STATE_OK\n'

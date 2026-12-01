@@ -7,7 +7,6 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,21 +20,11 @@ public class UmlGuestComponentUpgraderTest {
     @Rule
     public final TemporaryFolder tempFolder = new TemporaryFolder();
 
-    private static GuestFeatureBundleExtractor.Bundle loadPackagedBundle() throws IOException {
-        Path guestInit = Path.of("..", "..", "app", "src", "main", "resources", "guest_init");
-        if (!Files.isRegularFile(guestInit)) {
-            guestInit = Path.of("app", "src", "main", "resources", "guest_init");
-        }
-        try (InputStream in = Files.newInputStream(guestInit)) {
-            return GuestFeatureBundleExtractor.extract(in);
-        }
-    }
-
     @Test
     public void buildsRecoverablePlanAndUpgradesWithoutTouchingHomeOrInstanceUser() throws Exception {
         UmlDistroRuntimeProfile debianProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                 "debian", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
-        GuestFeatureBundleExtractor.Bundle bundle = loadPackagedBundle();
+        GuestFeatureBundleExtractor.Bundle bundle = GuestInitTestFixture.loadFeatureBundle();
 
         UmlGuestComponentUpgrader.UpgradePlan plan =
                 UmlGuestComponentUpgrader.buildUpgradePlan(debianProfile, bundle, true, "/mnt/target");
@@ -83,7 +72,7 @@ public class UmlGuestComponentUpgraderTest {
     public void failsClosedOnNonSystemdProfileAndRollsBackOnMidUpgradeError() throws Exception {
         UmlDistroRuntimeProfile alpineProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                 "alpine", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
-        GuestFeatureBundleExtractor.Bundle bundle = loadPackagedBundle();
+        GuestFeatureBundleExtractor.Bundle bundle = GuestInitTestFixture.loadFeatureBundle();
 
         assertThrows(
                 IllegalArgumentException.class,
