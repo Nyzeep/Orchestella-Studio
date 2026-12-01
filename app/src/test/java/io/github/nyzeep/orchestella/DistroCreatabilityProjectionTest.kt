@@ -158,19 +158,77 @@ class DistroCreatabilityProjectionTest {
         )
         assertTrue(fedoraFull.refusalReason?.contains("Fedora 45") == true)
 
-        // 3. A registry-only distro with no UML verdict still projects real manifest metadata.
-        val opensuseManifest = DistroCatalogRegistry.getInstance().require("opensuse")
-        val opensuseUnderUml = DistroCreatabilityProjection.evaluateForStrategy(
+        // 3. openSUSE now has a UML full-profile QA candidate (Leap 16.1), so USER_MODE_KERNEL
+        //    must project the 16.1 seed and refuse the fast profile, while SOFTWARE_VIRTUALIZATION
+        //    keeps the Leap 15.6 base.
+        val opensuseSeed = io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog.opensuseUmlFull()
+        val opensuseFast = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             distroId = "opensuse",
             filesDir = filesDir,
             isolatedQaEnabled = true,
             umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
         )
-        assertFalse(opensuseUnderUml.creatable)
-        assertEquals(opensuseManifest.rootfsFileName(), opensuseUnderUml.rootfsFileName)
-        assertEquals(opensuseManifest.sha256(), opensuseUnderUml.expectedSha256)
-        assertEquals(opensuseManifest.sizeBytes(), opensuseUnderUml.expectedSizeBytes)
+        assertFalse(opensuseFast.creatable)
+        assertEquals("16.1", opensuseFast.version)
+        assertEquals(opensuseSeed.rootfsFileName(), opensuseFast.rootfsFileName)
+        assertEquals(opensuseSeed.sha256(), opensuseFast.expectedSha256)
+        assertEquals(opensuseSeed.sizeBytes(), opensuseFast.expectedSizeBytes)
+        assertTrue(
+            opensuseFast.missingRequirements.containsAll(
+                listOf(
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_PIDS,
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX,
+                ),
+            ),
+        )
+
+        val opensuseFullVerdict = UmlDistroCapabilityCatalog.evaluate(
+            "opensuse",
+            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertEquals(
+            UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE,
+            opensuseFullVerdict.status(),
+        )
+        assertEquals(4096, opensuseFullVerdict.requiredHostPageSizeBytes())
+        val opensuseFull = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "opensuse",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertFalse(opensuseFull.creatable)
+        assertEquals("16.1", opensuseFull.version)
+        assertEquals(opensuseSeed.rootfsFileName(), opensuseFull.rootfsFileName)
+        assertEquals(opensuseSeed.sha256(), opensuseFull.expectedSha256)
+        assertEquals(opensuseSeed.sizeBytes(), opensuseFull.expectedSizeBytes)
+        assertTrue(
+            opensuseFull.missingRequirements.containsAll(
+                listOf(
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX,
+                ),
+            ),
+        )
+
+        val opensuseManifest = DistroCatalogRegistry.getInstance().require("opensuse")
+        val opensuseUnderQemu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            distroId = "opensuse",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+        )
+        assertTrue(opensuseUnderQemu.creatable)
+        assertEquals("15.6", opensuseUnderQemu.version)
+        assertEquals(opensuseManifest.rootfsFileName(), opensuseUnderQemu.rootfsFileName)
+        assertEquals(opensuseManifest.sha256(), opensuseUnderQemu.expectedSha256)
+        assertEquals(opensuseManifest.sizeBytes(), opensuseUnderQemu.expectedSizeBytes)
 
         // 4. Unregistered Alpine under SOFTWARE_VIRTUALIZATION fails closed without leaking UML summary.
         val alpineUnderQemu = DistroCreatabilityProjection.evaluateForStrategy(

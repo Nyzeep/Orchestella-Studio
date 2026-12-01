@@ -814,16 +814,24 @@ enum class SudoUnavailableReason {
  * UML QA 候选根盘的默认和最小容量取自 runtime 装配器。
  */
 object WizardUmlRootVolumePolicy {
-    fun minimumBytes(distroId: String): Long? = when (distroId.trim().lowercase()) {
-        "arch" -> UmlInstanceRootfsProvisioner.ARCH_MIN_ROOT_VOLUME_BYTES
-        "almalinux", "rocky", "fedora" -> UmlInstanceRootfsProvisioner.RPM_MIN_ROOT_VOLUME_BYTES
-        else -> null
+    fun minimumBytes(distroId: String): Long? {
+        val normalized = distroId.trim().lowercase()
+        return when {
+            normalized == "arch" -> UmlInstanceRootfsProvisioner.ARCH_MIN_ROOT_VOLUME_BYTES
+            UmlDistroCapabilityCatalog.rpmFullProfileManifest(normalized) != null ->
+                UmlInstanceRootfsProvisioner.RPM_MIN_ROOT_VOLUME_BYTES
+            else -> null
+        }
     }
 
-    fun defaultBytes(distroId: String): Long? = when (distroId.trim().lowercase()) {
-        "arch" -> UmlInstanceRootfsProvisioner.ARCH_DEFAULT_ROOT_VOLUME_BYTES
-        "almalinux", "rocky", "fedora" -> UmlInstanceRootfsProvisioner.RPM_DEFAULT_ROOT_VOLUME_BYTES
-        else -> null
+    fun defaultBytes(distroId: String): Long? {
+        val normalized = distroId.trim().lowercase()
+        return when {
+            normalized == "arch" -> UmlInstanceRootfsProvisioner.ARCH_DEFAULT_ROOT_VOLUME_BYTES
+            UmlDistroCapabilityCatalog.rpmFullProfileManifest(normalized) != null ->
+                UmlInstanceRootfsProvisioner.RPM_DEFAULT_ROOT_VOLUME_BYTES
+            else -> null
+        }
     }
 }
 
@@ -834,6 +842,7 @@ private fun candidateDistroName(
     "almalinux" -> "AlmaLinux ${verdict.version()}"
     "rocky" -> "Rocky Linux ${verdict.version()}"
     "fedora" -> "Fedora ${verdict.version()}"
+    "opensuse" -> "openSUSE Leap ${verdict.version()}"
     else -> null
 }
 

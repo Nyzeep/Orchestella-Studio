@@ -38,6 +38,11 @@ tasks.register<JavaExec>("officialFedoraCatalogTest") {
     mainClass.set("io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalogTest")
 }
 
+tasks.register<JavaExec>("officialOpenSuseCatalogTest") {
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalogTest")
+}
+
 tasks.register<JavaExec>("distroFlavorTest") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("io.github.nyzeep.orchestella.runtime.distro.DistroFlavorTest")
@@ -60,6 +65,7 @@ val allCustomTestTasks = listOf(
     "officialAlmaLinuxCatalogTest",
     "officialRockyLinuxCatalogTest",
     "officialFedoraCatalogTest",
+    "officialOpenSuseCatalogTest",
     "distroFlavorTest",
     "packageManagerTypeTest",
     "distroCatalogRegistryTest"

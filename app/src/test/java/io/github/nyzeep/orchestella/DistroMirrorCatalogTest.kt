@@ -52,6 +52,37 @@ class DistroMirrorCatalogTest {
     }
 
     @Test
+    fun openSuseUmlFullMirrorsUseGitHubReleaseAndProxiesWhileKeepingLeap156Intact() {
+        val umlFull = io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog.opensuseUmlFull()
+        val pinned = umlFull.source().toString()
+        val expected = listOf(pinned) + proxies.map { "https://$it/$pinned" }
+
+        val mirrors = DistroMirrorCatalog.mirrorsFor(umlFull)
+        assertEquals(expected, mirrors)
+        assertTrue(
+            "Leap 16.1 UML mirrors must not prepend the Leap 15.6 TUNA artifact: $mirrors",
+            mirrors.none { it == DistroMirrorCatalog.OPENSUSE_TUNA_MIRROR },
+        )
+
+        val customOpenSuseDownload = DistroManifest(
+            "opensuse",
+            "16.1",
+            "aarch64",
+            "https://download.opensuse.org/distribution/leap/16.1/appliances/openSUSE-Leap-16.1-aarch64.tar.xz",
+            "openSUSE-Leap-16.1-aarch64.tar.xz",
+            "cc".repeat(32),
+            50_000_000L,
+        )
+        assertEquals(
+            listOf(
+                "https://mirrors.tuna.tsinghua.edu.cn/opensuse/distribution/leap/16.1/appliances/openSUSE-Leap-16.1-aarch64.tar.xz",
+                "https://download.opensuse.org/distribution/leap/16.1/appliances/openSUSE-Leap-16.1-aarch64.tar.xz",
+            ),
+            DistroMirrorCatalog.mirrorsFor(customOpenSuseDownload),
+        )
+    }
+
+    @Test
     fun selfHostedDistrosLeadWithTheCatalogUrlAndAddProxies() {
         listOf(
             io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog.fedora(),

@@ -157,10 +157,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
             warmup = !"false".equalsIgnoreCase(arguments.getString("warmup", "true"));
             w0208SkipSaf = "true".equalsIgnoreCase(arguments.getString("skip_saf", "false"));
             w0208Distro = arguments.getString("distro", "almalinux");
-            // W02·08 passes w0208_run_token, W02·09 passes w0209_run_token; either one seeds the
-            // shared 32-hex run token the evidence file is keyed by.
-            w0208RunToken = arguments.getString("w0209_run_token",
-                    arguments.getString("w0208_run_token", ""));
+            // W02·08 passes w0208_run_token, W02·09 passes w0209_run_token, W02·10 passes
+            // w0210_run_token; whichever is present seeds the shared 32-hex run token.
+            w0208RunToken = arguments.getString("w0210_run_token",
+                    arguments.getString("w0209_run_token",
+                            arguments.getString("w0208_run_token", "")));
         }
         start();
     }
@@ -218,6 +219,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
                     require("fedora".equals(w0208Distro),
                             "W02.09 only drives the fedora lifecycle, got: " + w0208Distro);
                     runRpmLifecycle(target, result, W0209_FEDORA, "fedora");
+                }
+                case "w0210_opensuse_lifecycle" -> {
+                    require("opensuse".equals(w0208Distro),
+                            "W02.10 only drives the opensuse lifecycle, got: " + w0208Distro);
+                    runRpmLifecycle(target, result, W0210_OPENSUSE, "opensuse");
                 }
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
@@ -1010,6 +1016,12 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 payload.put("stage", stage);
                 String distro = "fedora".equals(w0208Distro) ? "fedora" : "invalid";
                 w0209WriteEvidence(target, "lifecycle-" + distro + "-failure", payload);
+            } else if (action != null && action.startsWith("w0210_")) {
+                payload.put("distro_id", w0208Distro);
+                payload.put("run_token", w0208RunToken);
+                payload.put("stage", stage);
+                String distro = "opensuse".equals(w0208Distro) ? "opensuse" : "invalid";
+                w0210WriteEvidence(target, "lifecycle-" + distro + "-failure", payload);
             } else {
                 w0204WriteEvidence(target, action + "-failure", payload);
             }
@@ -1048,6 +1060,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static void w0209WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
             throws IOException {
         Path file = w0209EvidenceDir(target).resolve(actionName + ".json");
+        Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Path w0210EvidenceDir(Context target) throws IOException {
+        return Files.createDirectories(target.getFilesDir().toPath().resolve(W0210_EVIDENCE_DIR));
+    }
+
+    private static void w0210WriteEvidence(Context target, String actionName, org.json.JSONObject payload)
+            throws IOException {
+        Path file = w0210EvidenceDir(target).resolve(actionName + ".json");
         Files.write(file, payload.toString().getBytes(StandardCharsets.UTF_8));
     }
 
@@ -2684,13 +2706,23 @@ public final class W0105FullValidationProbe extends Instrumentation {
             "TREE_HEADER_SHA256", "TREE_VERIFY_CLEAN", "DNF_CACHE_BYTES", "DNF_CACHE_ENTRIES",
             "AGENT_ACTIVE", "AGENT_ENABLED");
 
+    private static final String W0210_PROBE_DIR = "/var/tmp/orchestella-w0210";
+    private static final String W0210_EVIDENCE_DIR = "w0210-evidence";
+    private static final String W0210_GUEST_SCRIPT = "opensuse-guest.sh";
+    private static final String W0210_QA_PACKAGE = "io.github.nyzeep.orchestella.qa.w0210";
+    private static final List<String> W0210_STATE_FIELDS = List.of(
+            "MACHINE_ID_SHA256", "RPMDB_SHA256", "PKG_NAME", "PKG_NEVRA",
+            "PKG_QF_SHA256", "PKG_HEADER_SHA256", "PKG_EXEC_OK", "PKG_VERIFY_CLEAN",
+            "USER_DATA_SHA256", "FSTAB_VALID_FOR_EXT4");
+
     /** Rendered distro card title from the UI3-03 brand table (manifest name is longer). */
     private static String w0208DisplayName(String distroId) {
         return switch (distroId) {
             case "almalinux" -> "AlmaLinux";
             case "rocky" -> "Rocky Linux";
             case "fedora" -> "Fedora";
-            default -> throw new IllegalArgumentException("unsupported W02.08/W02.09 distro: " + distroId);
+            case "opensuse" -> "openSUSE";
+            default -> throw new IllegalArgumentException("unsupported W02.08/W02.09/W02.10 distro: " + distroId);
         };
     }
 
@@ -2731,12 +2763,14 @@ public final class W0105FullValidationProbe extends Instrumentation {
     /** Per-run facts a step verifier needs but that only exist once the instance has booted. */
     private static final class RpmStepContext {
         final String distroId;
+        final String expectedOsId;
         final String version;
         final String display;
         final int resolvedVcpus;
 
-        RpmStepContext(String distroId, String version, String display, int resolvedVcpus) {
+        RpmStepContext(String distroId, String expectedOsId, String version, String display, int resolvedVcpus) {
             this.distroId = distroId;
+            this.expectedOsId = expectedOsId;
             this.version = version;
             this.display = display;
             this.resolvedVcpus = resolvedVcpus;
@@ -2744,10 +2778,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
     }
 
     /**
-     * Everything that differs between the RPM-9.9 and Fedora 45 full-profile lifecycles.
-     * {@link #runRpmLifecycle(Context, Bundle, RpmLifecycleProfile, String)} is one orchestrator
-     * over this descriptor, so both waves share the wizard, boot, Bridge/PTY, signed-package,
-     * SELinux, seed-eviction, restart and SAF machinery without a forked copy.
+     * Everything that differs between the RPM-9.9, Fedora 45, and openSUSE Leap 16.1 full-profile
+     * lifecycles. {@link #runRpmLifecycle(Context, Bundle, RpmLifecycleProfile, String)} is one
+     * orchestrator over this descriptor, so all three waves share the wizard, boot, Bridge/PTY,
+     * signed-package, SELinux, seed-eviction, restart and SAF machinery without a forked copy.
      */
     private record RpmLifecycleProfile(
             String actionName,
@@ -2761,6 +2795,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String label,
             String stagePrefix,
             String displayName,
+            /** Rendered card title on the Distros tab (matches {@code Oe3DistroIcons.displayName}). */
+            String distroCard,
+            /** Expected {@code ID=} value from the guest's {@code /etc/os-release}. */
+            String expectedOsId,
             List<GuestStep> preStopSteps,
             String comparisonStep,
             List<String> stateFields,
@@ -2769,7 +2807,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             /** Evidence key for the post-restart state block. */
             String rebootStateKey,
             String successSummary,
-            /** Fedora's emit() keeps ?&=; W02·08's strips them, so only W02·09 opts in. */
+            /** Fedora/openSUSE emit() keeps ?&=; W02·08's strips them, so only W02·09/W02·10 opt in. */
             boolean acceptsUrlValues,
             boolean capturesScreenshots,
             String safLabel,
@@ -2788,7 +2826,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
         return new RpmLifecycleProfile(
                 "w0208_rpm_lifecycle", W0208_QA_PACKAGE, W0208_EVIDENCE_DIR, "w0208-inputs",
                 W0208_GUEST_SCRIPT, W0208_PROBE_DIR, "ORC_W0208_", "W0208", "W02.08", "w0208_",
-                display,
+                display, display, distroId,
                 List.of(
                         new GuestStep("baseline", "ORC_W0208_BASELINE_OK", 120_000L, true,
                                 "w0208_baseline", null, W0105FullValidationProbe::verifyW0208Baseline),
@@ -2810,7 +2848,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static final RpmLifecycleProfile W0209_FEDORA = new RpmLifecycleProfile(
             "w0209_fedora_lifecycle", W0209_QA_PACKAGE, W0209_EVIDENCE_DIR, "w0209-inputs",
             W0209_GUEST_SCRIPT, W0209_PROBE_DIR, "ORC_W0209_", "W0209", "W02.09", "w0209_",
-            "Fedora",
+            "Fedora", "Fedora", "fedora",
             List.of(
                     new GuestStep("baseline", "ORC_W0209_BASELINE_OK", 180_000L, true,
                             "w0209_baseline", null, W0105FullValidationProbe::verifyW0209Baseline),
@@ -2823,6 +2861,29 @@ public final class W0105FullValidationProbe extends Instrumentation {
             "state", W0209_STATE_FIELDS, "state_before_stop", "state_after_restart",
             "w0209_fedora_lifecycle_ok", true, true, "w0209",
             W0105FullValidationProbe::verifyW0209State, true);
+
+    /**
+     * W02·10 openSUSE Leap 16.1. Shares the full-profile RPM lifecycle orchestrator with W02·09:
+     * the Distros card title is {@code "openSUSE"} (UI3-03 brand table) while {@code /etc/os-release}
+     * reports {@code ID="opensuse-leap"}, and the runner pins ACTION_NAMES to exactly
+     * {@code (baseline, zypper, selinux, state, state)} (pre-stop state is evidence, not a stage).
+     */
+    private static final RpmLifecycleProfile W0210_OPENSUSE = new RpmLifecycleProfile(
+            "w0210_opensuse_lifecycle", W0210_QA_PACKAGE, W0210_EVIDENCE_DIR, "w0210-inputs",
+            W0210_GUEST_SCRIPT, W0210_PROBE_DIR, "ORC_W0210_", "W0210", "W02.10", "w0210_",
+            "openSUSE Leap", "openSUSE", "opensuse-leap",
+            List.of(
+                    new GuestStep("baseline", "ORC_W0210_BASELINE_OK", 180_000L, true,
+                            "w0210_baseline", null, W0105FullValidationProbe::verifyW0210Baseline),
+                    new GuestStep("zypper", "ORC_W0210_ZYPPER_OK", 1_800_000L, true,
+                            "w0210_zypper", "zypper_step_ms", W0105FullValidationProbe::verifyW0210Zypper),
+                    new GuestStep("selinux", "ORC_W0210_SELINUX_OK", 120_000L, true,
+                            "w0210_selinux", null, W0105FullValidationProbe::verifyW0209Selinux),
+                    new GuestStep("state", "ORC_W0210_STATE_OK", 180_000L, false,
+                            "w0210_state_before_stop", null, W0105FullValidationProbe::verifyW0210State)),
+            "state", W0210_STATE_FIELDS, "state_before_stop", "state_after_restart",
+            "w0210_opensuse_lifecycle_ok", true, true, "w0210",
+            W0105FullValidationProbe::verifyW0210State, true);
 
     private static void verifyW0208Baseline(org.json.JSONObject fields, RpmStepContext ctx)
             throws Exception {
@@ -2847,10 +2908,31 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "Fedora rootfs carries uid/gid orphans");
     }
 
-    /** Assertions that hold for both the W02·08 RPM-9.9 and the W02·09 Fedora baseline steps. */
+    private static void verifyW0210Baseline(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        verifySharedBaseline(fields, ctx);
+        require("/usr/lib/systemd/systemd".equals(fields.getString("INIT_TARGET")),
+                "openSUSE Leap /sbin/init does not resolve to the native systemd");
+        require("1".equals(fields.getString("NATIVE_INIT")),
+                "openSUSE Leap PID 1 is not the native systemd executable");
+        require(Set.of("running", "degraded").contains(fields.getString("SYSTEM_STATE")),
+                "openSUSE Leap systemd did not settle: " + fields.optString("SYSTEM_STATE"));
+        require("enabled".equals(fields.getString("AGENT_ENABLED")), "guest agent is not enabled");
+        require("ext4".equals(fields.getString("ROOT_FSTYPE")), "openSUSE Leap root is not ext4");
+        require("1".equals(fields.getString("FSTAB_VALID_FOR_EXT4")),
+                "openSUSE Leap /etc/fstab is not valid for ext4");
+        require("1".equals(fields.getString("CORE_ELF_OK")),
+                "openSUSE Leap core ELF/glibc/rpm/zypper probe failed");
+        require("1".equals(fields.getString("ROOT_UID0_COUNT")),
+                "openSUSE Leap rootfs has extra uid-0 accounts");
+        require("0".equals(fields.getString("UID_GID_ANOMALY_COUNT")),
+                "openSUSE Leap rootfs carries uid/gid orphans");
+    }
+
+    /** Assertions that hold for the W02·08 RPM-9.9, W02·09 Fedora, and W02·10 openSUSE baseline steps. */
     private static void verifySharedBaseline(org.json.JSONObject fields, RpmStepContext ctx)
             throws Exception {
-        require(ctx.distroId.equals(fields.getString("OS_ID")), "guest is not " + ctx.display);
+        require(ctx.expectedOsId.equals(fields.getString("OS_ID")), "guest is not " + ctx.display);
         require(ctx.version.equals(fields.getString("VERSION_ID")),
                 "guest version is not " + ctx.version);
         require("systemd".equals(fields.getString("PID1_COMM")), "guest PID 1 is not systemd");
@@ -2946,6 +3028,76 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "state block lacks the dnf cache byte count");
         require(Integer.parseInt(fields.getString("DISK_AVAIL_MB")) > 0,
                 "state block lacks free space evidence");
+        require(!fields.getString("UPTIME_SECONDS").isBlank(), "state block lacks uptime evidence");
+    }
+
+    private static void verifyW0210Zypper(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        String resolved = fields.getString("ZYPPER_RESOLVED");
+        require(resolved.startsWith("/") && resolved.endsWith("/zypper"),
+                "the guest `zypper` does not resolve to a zypper binary: " + resolved);
+        String zypperVersion = fields.getString("ZYPPER_VERSION");
+        require(zypperVersion.matches("[0-9]+(\\.[0-9A-Za-z.]+)*"),
+                "ZYPPER_VERSION is not a version string: " + zypperVersion);
+        String zypperNevra = fields.getString("ZYPPER_RPM_NEVRA");
+        require(zypperNevra.matches("zypper-[0-9]+:[^ ]+\\.aarch64"),
+                "ZYPPER_RPM_NEVRA is malformed: " + zypperNevra);
+        require("1".equals(fields.getString("ZYPP_GPGCHECK_EFFECTIVE")),
+                "zypp global gpgcheck is not enabled");
+        require("1".equals(fields.getString("ALL_ENABLED_GPGCHECK")),
+                "enabled openSUSE repository disables gpgcheck");
+        require("ok".equals(fields.getString("REPO_URL_CHECK")),
+                "openSUSE repository URL validation failed");
+        require("1".equals(fields.getString("RPMKEYS_OK")),
+                "downloaded RPMs were not signature-verified");
+        require(fields.getInt("DOWNLOAD_RPM_COUNT") > 0, "zypper downloaded no RPM");
+        String pkgName = fields.getString("PKG_NAME");
+        String pkgNevra = fields.getString("PKG_NEVRA");
+        require(!pkgName.isBlank()
+                        && pkgNevra.matches("[a-z0-9][a-z0-9._+-]*-[0-9]+:[^ ]+\\.(?:aarch64|noarch)")
+                        && pkgNevra.startsWith(pkgName + "-"),
+                "installed openSUSE leaf package NEVRA is malformed: " + pkgNevra);
+        require("1".equals(fields.getString("PKG_EXEC_OK")),
+                "installed openSUSE leaf package does not run: " + pkgName);
+        require("1".equals(fields.getString("PKG_VERIFY_CLEAN")),
+                "rpm -V reported drift for " + pkgName);
+        require("0".equals(fields.getString("ZYPPER_CACHE_RPM_COUNT")),
+                "zypper cache was not cleaned");
+        require(fields.getString("RPMDB_SHA256").matches("[0-9a-f]{64}"),
+                "rpm database digest missing after the zypper transaction");
+        require(fields.getString("USER_DATA_SHA256").matches("[0-9a-f]{64}"),
+                "user persistence marker digest missing after the zypper transaction");
+    }
+
+    private static void verifyW0210State(org.json.JSONObject fields, RpmStepContext ctx)
+            throws Exception {
+        for (String field : List.of(
+                "MACHINE_ID_SHA256", "RPMDB_SHA256", "PKG_QF_SHA256",
+                "PKG_HEADER_SHA256", "USER_DATA_SHA256")) {
+            require(fields.getString(field).matches("[0-9a-f]{64}"),
+                    "state block lacks the " + field + " digest");
+        }
+        String pkgName = fields.getString("PKG_NAME");
+        String pkgNevra = fields.getString("PKG_NEVRA");
+        require(!pkgName.isBlank()
+                        && pkgNevra.matches("[a-z0-9][a-z0-9._+-]*-[0-9]+:[^ ]+\\.(?:aarch64|noarch)")
+                        && pkgNevra.startsWith(pkgName + "-"),
+                "state block lacks a well-formed installed package NEVRA: " + pkgNevra);
+        String bootId = fields.getString("BOOT_ID");
+        require(!bootId.isBlank()
+                        && sha256Bytes(bootId.getBytes(StandardCharsets.UTF_8))
+                                .equals(fields.getString("BOOT_ID_SHA256")),
+                "BOOT_ID does not hash to its recorded digest");
+        require("1".equals(fields.getString("PKG_EXEC_OK")), "installed leaf package failed to execute");
+        require("1".equals(fields.getString("PKG_VERIFY_CLEAN")), "rpm database reports drift");
+        require("1".equals(fields.getString("FSTAB_VALID_FOR_EXT4")), "ext4 fstab validation failed");
+        require("active".equals(fields.getString("AGENT_ACTIVE")), "guest agent is inactive");
+        require(Set.of("running", "degraded").contains(fields.getString("SYSTEM_STATE")),
+                "openSUSE Leap systemd state is not settled: " + fields.optString("SYSTEM_STATE"));
+        require(Integer.parseInt(fields.getString("DISK_AVAIL_MB")) > 0,
+                "state block lacks free space evidence");
+        require(Long.parseLong(fields.getString("MEM_AVAILABLE_KIB")) > 0,
+                "state block lacks available memory evidence");
         require(!fields.getString("UPTIME_SECONDS").isBlank(), "state block lacks uptime evidence");
     }
 
@@ -3170,7 +3322,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
         try {
             reportStage(profile.stagePrefix() + distroId + "_wizard");
             long createStart = SystemClock.elapsedRealtime();
-            originalId = createDistroViaWizard(target, ui, storeDir, display, display);
+            originalId = createDistroViaWizard(target, ui, storeDir, profile.distroCard(), display);
             InstanceLifecycle.Instance original = store.load(originalId);
             require(distroId.equals(original.distro().id()) && gate.version().equals(original.distro().version()),
                     "wizard selected the wrong " + display + " flavor: created " + original.distro().id()
@@ -3230,7 +3382,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
             captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "pty");
             stageGuestFile(live, guestScript, profile.probeDir(), profile.tag(), profile.label());
 
-            RpmStepContext ctx = new RpmStepContext(distroId, gate.version(), display, resolvedVcpus);
+            RpmStepContext ctx = new RpmStepContext(
+                    distroId, profile.expectedOsId(), gate.version(), display, resolvedVcpus);
             for (GuestStep step : profile.preStopSteps()) {
                 reportStage(step.stageName);
                 long stepStart = SystemClock.elapsedRealtime();
@@ -3262,15 +3415,20 @@ public final class W0105FullValidationProbe extends Instrumentation {
             Files.createDirectories(hiddenSeed.getParent());
             moveAtomicallyOrFallback(seed, hiddenSeed);
             seedStashed = true;
-            require(UmlKernelAssets.probeStagedDistroSeed(files, gate).status()
-                            == UmlKernelAssets.StagedSeedStatus.NOT_STAGED,
+            UmlKernelAssets.StagedSeedStatus seedStatusAfterEviction =
+                    UmlKernelAssets.probeStagedDistroSeed(files, gate).status();
+            require(seedStatusAfterEviction == UmlKernelAssets.StagedSeedStatus.NOT_STAGED,
                     display + " seed was still visible after cache eviction");
+            evidence.put("staged_seed_status_after_eviction", seedStatusAfterEviction.name());
             evidence.put("seed_cache_reclaimed", true);
             reportStage(profile.stagePrefix() + "seedless_reboot");
             UmlInstanceLauncher.Session rebooted = openDetailAndStartUi(target, ui, store, originalId,
                     profile.stagePrefix() + "reboot");
-            require(rebooted.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+            LaunchTimeline.CredentialsOnlyOutcome rebootOutcome =
+                    rebooted.launchTimeline().credentialsOnlyOutcome();
+            require(rebootOutcome == LaunchTimeline.CredentialsOnlyOutcome.HIT,
                     display + " seedless reboot did not reuse the assembled root");
+            evidence.put("reboot_credentials_outcome", rebootOutcome.name());
             org.json.JSONObject reboot = runGuestCheck(ExecutionSessionRegistry.getLiveSession(originalId),
                     profile.probeDir(), profile.guestScriptName(), profile.tag(), display,
                     "state", profile.markerPrefix() + "STATE_OK", 180_000L, new org.json.JSONObject(),
@@ -3321,9 +3479,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 captureLifecycleScreenshot(profile, ui, shotsDir, screenshots, "export");
                 UmlInstanceLauncher.Session restoredSession = openDetailAndStartUi(target, ui, store, restoredId,
                         profile.stagePrefix() + "restored");
-                require(restoredSession.launchTimeline().credentialsOnlyOutcome()
-                                == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                LaunchTimeline.CredentialsOnlyOutcome safOutcome =
+                        restoredSession.launchTimeline().credentialsOnlyOutcome();
+                require(safOutcome == LaunchTimeline.CredentialsOnlyOutcome.HIT,
                         display + " SAF restore did not boot independently from its imported root");
+                evidence.put("saf_credentials_outcome", safOutcome.name());
                 org.json.JSONObject restoredState = runGuestCheck(
                         ExecutionSessionRegistry.getLiveSession(restoredId), profile.probeDir(),
                         profile.guestScriptName(), profile.tag(), display, "state",

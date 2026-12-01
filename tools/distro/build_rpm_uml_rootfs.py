@@ -18,6 +18,7 @@ from pathlib import Path
 import oci_rootfs as oci
 
 FIRST_VERIFIED_ON = "2026-11-30"
+_DISTRO_ID_NORMALIZATION = {"opensuse-leap": "opensuse"}
 
 
 def _parse_source(value: str) -> tuple[str, str]:
@@ -29,12 +30,21 @@ def _parse_source(value: str) -> tuple[str, str]:
 
 def _repo_config_path(inspection: dict) -> str:
     repos = inspection.get("repositories") or []
+    if repos and all(str(repo.get("source_file", "")).startswith("etc/zypp/repos.d/") for repo in repos):
+        return "/etc/zypp/repos.d"
     if repos and all(str(repo.get("source_file", "")).startswith("usr/share/dnf5/repos.d/") for repo in repos):
         return "/usr/share/dnf5/repos.d"
     return "/etc/yum.repos.d"
 
 
-def build_lock(image, artifact: Path, inspection: dict, signing: dict | None) -> dict:
+def build_lock(
+    image,
+    artifact: Path,
+    inspection: dict,
+    signing: dict | None,
+    *,
+    verified_on: str = FIRST_VERIFIED_ON,
+) -> dict:
     facts = oci.artifact_facts(artifact, inspection)
     layers = [
         {"digest": descriptor.digest, "size_bytes": descriptor.size,
@@ -42,10 +52,28 @@ def build_lock(image, artifact: Path, inspection: dict, signing: dict | None) ->
         for descriptor, diff_id in zip(image.layers, image.diff_ids)
     ]
     manager = inspection["package_manager_facts"]
-    # ``/usr/bin/dnf`` points at dnf5 on Fedora 41+ and at the dnf4 shim on
-    # Alma/Rocky 9; the lock names the implementation it actually found.
-    dnf5 = manager["dnf5_is_default"]
-    dnf_binary = (manager["dnf_resolved_to"] or "/usr/bin/dnf").rsplit("/", 1)[-1]
+    enabled_repos = [repo["id"] for repo in inspection["repositories"] if repo["enabled"]]
+    if manager.get("zypper_is_default"):
+        zypper_binary = (manager["zypper_resolved_to"] or "/usr/bin/zypper").rsplit("/", 1)[-1]
+        package_manager = {
+            "id": "rpm-zypper",
+            "command": zypper_binary,
+            "resolved_path": manager["zypper_resolved_to"],
+            "config_path": _repo_config_path(inspection),
+            "enabled_repository_ids": enabled_repos,
+        }
+    else:
+        # ``/usr/bin/dnf`` points at dnf5 on Fedora 41+ and at the dnf4 shim on
+        # Alma/Rocky 9; the lock names the implementation it actually found.
+        dnf5 = manager["dnf5_is_default"]
+        dnf_binary = (manager["dnf_resolved_to"] or "/usr/bin/dnf").rsplit("/", 1)[-1]
+        package_manager = {
+            "id": "rpm-dnf5" if dnf5 else "rpm-dnf",
+            "command": dnf_binary,
+            "resolved_path": manager["dnf_resolved_to"],
+            "config_path": _repo_config_path(inspection),
+            "enabled_repository_ids": enabled_repos,
+        }
     if getattr(image, "source_kind", "") == "rootfs-tar":
         source = {
             "kind": image.source_kind,
@@ -68,19 +96,15 @@ def build_lock(image, artifact: Path, inspection: dict, signing: dict | None) ->
             "layers": layers,
             "release_signing": signing,
         }
+    raw_distro_id = inspection["os_release"].get("ID")
+    distro_id = _DISTRO_ID_NORMALIZATION.get(raw_distro_id, raw_distro_id)
     return {
         "schema_version": 2,
-        "distro_id": inspection["os_release"].get("ID"),
+        "distro_id": distro_id,
         "version": inspection["os_release"].get("VERSION_ID"),
         "architecture": "aarch64",
-        "first_verified_on": FIRST_VERIFIED_ON,
-        "package_manager": {
-            "id": "rpm-dnf5" if dnf5 else "rpm-dnf",
-            "command": dnf_binary,
-            "resolved_path": manager["dnf_resolved_to"],
-            "config_path": _repo_config_path(inspection),
-            "enabled_repository_ids": [repo["id"] for repo in inspection["repositories"] if repo["enabled"]],
-        },
+        "first_verified_on": verified_on,
+        "package_manager": package_manager,
         "distro_policy": oci.distro_policy_facts(inspection),
         "artifact": facts,
         "source": source,
@@ -113,6 +137,8 @@ def main() -> int:
                         help="detached signature over CHECKSUM (omit for a clearsigned CHECKSUM)")
     parser.add_argument("--release-key", type=Path, help="release public key used to sign CHECKSUM")
     parser.add_argument("--release-key-fingerprint", help="independently verified primary fingerprint")
+    parser.add_argument("--verified-on", default=FIRST_VERIFIED_ON,
+                        help="first_verified_on ISO date recorded in lock.json")
     args = parser.parse_args()
 
     try:
@@ -153,7 +179,7 @@ def main() -> int:
         finally:
             image.store.close()
         inspection = oci.inspect_rootfs(args.output)
-        record = build_lock(image, args.output, inspection, signing)
+        record = build_lock(image, args.output, inspection, signing, verified_on=args.verified_on)
         _write_lock(args.lock_out, record)
 
         summary = {

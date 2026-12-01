@@ -30,19 +30,29 @@ public final class StandaloneUmlPreflightProbeTest {
         String rpmQa = "io.github.nyzeep.orchestella.qa.w0208";
         String archQa = "io.github.nyzeep.orchestella.qa.w0207";
         String fedoraQa = "io.github.nyzeep.orchestella.qa.w0209";
+        String openSuseQa = "io.github.nyzeep.orchestella.qa.w0210";
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "almalinux"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "rocky"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "arch"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "fedora"));
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, openSuseQa, "opensuse"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "arch"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "rocky"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "fedora"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "rocky"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "arch"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "opensuse"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "opensuse"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "opensuse"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, openSuseQa, "fedora"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, openSuseQa, "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, openSuseQa, "arch"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa + ".test", "rocky"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa + ".test", "fedora"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, openSuseQa + ".test", "opensuse"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, rpmQa, "rocky"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, fedoraQa, "fedora"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, openSuseQa, "opensuse"));
     }
 
     @Test

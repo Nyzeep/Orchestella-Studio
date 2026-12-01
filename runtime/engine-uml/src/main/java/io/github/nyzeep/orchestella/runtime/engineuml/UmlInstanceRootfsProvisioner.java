@@ -86,6 +86,9 @@ public final class UmlInstanceRootfsProvisioner {
     // Fedora 45 streams 499,473,408 tar payload bytes and 23,915 entries; the same
     // payload-plus-4-KiB-per-entry rule rounded up to a 600 MiB block budget.
     private static final long FEDORA_ARCHIVE_DATA_BLOCK_BYTES = 600L * 1024L * 1024L;
+    // openSUSE Leap 16.1 streams 164,156,416 tar payload bytes (152,212,900 file payload bytes)
+    // across 7,181 entries; 192 MiB conservatively covers unpacked payload + 4 KiB block rounding.
+    private static final long OPENSUSE_ARCHIVE_DATA_BLOCK_BYTES = 192L * 1024L * 1024L;
     private static final long RPM_MIN_EXT4_HEADROOM_BYTES = 512L * 1024L * 1024L;
     // 49,104 entries in the verified 2026-10 image, with regular payload rounded to 4 KiB.
     private static final long ARCH_ARCHIVE_DATA_BLOCK_BYTES = 2_193_645_568L;
@@ -100,6 +103,10 @@ public final class UmlInstanceRootfsProvisioner {
     private static final int PROVISION_MARKER_VERSION = 1;
     private static final int MAX_GUEST_OUTPUT_BYTES = 256 * 1024;
     private static final Pattern SAFE_HOST_SEGMENT = Pattern.compile("[A-Za-z0-9._-]{1,80}");
+    private static final List<String> UNCONVERTED_DISK_IMAGE_SUFFIXES = List.of(
+            ".raw.xz", ".raw.gz", ".raw",
+            ".qcow2.xz", ".qcow2.gz", ".qcow2",
+            ".iso", ".img", ".vmdk", ".vhd", ".vhdx");
 
     public enum ProvisionMode {
         CREATE_NEW,
@@ -673,14 +680,31 @@ public final class UmlInstanceRootfsProvisioner {
         return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
     }
 
-    /** Distributions whose userspace is an RPM database driven by DNF. */
+    /** Distributions whose userspace is an RPM database driven by DNF or Zypper. */
     private static boolean isRpmFamily(String distroId) {
-        return "almalinux".equals(distroId) || "rocky".equals(distroId) || "fedora".equals(distroId);
+        return "almalinux".equals(distroId)
+                || "rocky".equals(distroId)
+                || "fedora".equals(distroId)
+                || "opensuse".equals(distroId);
     }
 
-    /** Per-distro unpacked-payload budget; Fedora's release tar is twice Rocky's. */
+    /** Per-distro unpacked-payload budget across RPM-family seeds. */
     private static long rpmArchiveDataBlockBytes(String distroId) {
-        return "fedora".equals(distroId) ? FEDORA_ARCHIVE_DATA_BLOCK_BYTES : RPM_ARCHIVE_DATA_BLOCK_BYTES;
+        return switch (distroId) {
+            case "fedora" -> FEDORA_ARCHIVE_DATA_BLOCK_BYTES;
+            case "opensuse" -> OPENSUSE_ARCHIVE_DATA_BLOCK_BYTES;
+            default -> RPM_ARCHIVE_DATA_BLOCK_BYTES;
+        };
+    }
+
+    private static boolean isUnconvertedDiskImage(String fileName) {
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        for (String suffix : UNCONVERTED_DISK_IMAGE_SUFFIXES) {
+            if (lower.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Path validateTargetPath(Path rawTarget) throws ProvisionException {
@@ -772,6 +796,12 @@ public final class UmlInstanceRootfsProvisioner {
                 throw new ProvisionException(
                         REASON_ARCH_SUDO_UNAVAILABLE, "the signed Arch snapshot does not provide sudo");
             }
+        }
+        if (isUnconvertedDiskImage(tarName)) {
+            throw new ProvisionException(
+                    REASON_UNSUPPORTED_ARCHIVE_FORMAT,
+                    "unconverted disk image '" + tarName
+                            + "' cannot be provisioned directly; convert to a verified .tar.gz/.tar.xz rootfs archive first");
         }
         if (!runtimeProfile.archiveFormat().matchesFileName(tarName)) {
             throw new ProvisionException(
@@ -1358,7 +1388,7 @@ public final class UmlInstanceRootfsProvisioner {
             sb.append(prepareArchGuest());
         }
         if (rpmFamily) {
-            sb.append(prepareRpmGuest());
+            sb.append(prepareRpmGuest(runtimeProfile.distroId()));
         }
         String accountTools = arch ? "/usr/bin/" : "/usr/sbin/";
         if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
@@ -1515,6 +1545,7 @@ public final class UmlInstanceRootfsProvisioner {
                         "${prefix}bin" "${prefix}lib" "${prefix}lib64" "${prefix}sbin" \\
                         "${prefix}usr/bin/tar" \\
                         "${prefix}usr/lib/ld-linux-aarch64.so.1" \\
+                        "${prefix}usr/lib64/ld-linux-aarch64.so.1" \\
                         "${prefix}usr/lib64/libc.so.*" "${prefix}usr/lib64/libacl.so.*" \\
                         "${prefix}usr/lib64/libselinux.so.*" \\
                         "${prefix}usr/lib64/libpcre2-8.so.*" \\
@@ -1560,24 +1591,51 @@ public final class UmlInstanceRootfsProvisioner {
                 """;
     }
 
-    private static String prepareRpmGuest() {
+    private static String prepareRpmGuest(String distroId) {
+        String packageManagerChecks = "opensuse".equals(distroId)
+                ? """
+                        [ -f /mnt/target/etc/zypp/zypp.conf ] || [ -f /mnt/target/usr/etc/zypp/zypp.conf ] || fail_prov verify_zypp_config 1
+                        repo_visible=0
+                        for repo_dir in /mnt/target/etc/zypp/repos.d /mnt/target/usr/etc/zypp/repos.d; do
+                            for repo_file in "$repo_dir"/*.repo; do
+                                [ -f "$repo_file" ] || continue
+                                repo_visible=1
+                            done
+                        done
+                        for svc_file in /mnt/target/etc/zypp/services.d/*.service; do
+                            [ -f "$svc_file" ] || continue
+                            repo_visible=1
+                        done
+                        [ "$repo_visible" -eq 1 ] || fail_prov verify_zypp_repos 1
+                        "$BB" mkdir -p /mnt/target/var/lib/zypp /mnt/target/var/cache/zypp /mnt/target/var/log || fail_prov prepare_zypp_state $?
+                        "$BB" chmod 0755 /mnt/target/var/lib/zypp /mnt/target/var/cache/zypp || fail_prov chmod_zypp_state $?
+                        if [ ! -s /mnt/target/etc/fstab ]; then
+                            "$BB" printf '# Orchestella UML persistent ext4 root\\n/dev/ubda / ext4 defaults,noatime 0 0\\n' > /mnt/target/etc/fstab || fail_prov write_fstab $?
+                            "$BB" chmod 0644 /mnt/target/etc/fstab || fail_prov chmod_fstab $?
+                        fi
+                        """
+                : """
+                        [ -f /mnt/target/etc/dnf/dnf.conf ] || fail_prov verify_dnf_config 1
+                        repo_visible=0
+                        for repo_dir in /mnt/target/etc/yum.repos.d /mnt/target/usr/share/dnf5/repos.d; do
+                            for repo_file in "$repo_dir"/*.repo; do
+                                [ -f "$repo_file" ] || continue
+                                repo_visible=1
+                            done
+                        done
+                        [ "$repo_visible" -eq 1 ] || fail_prov verify_dnf_repos 1
+                        "$BB" mkdir -p /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf /mnt/target/var/log || fail_prov prepare_dnf_state $?
+                        "$BB" chmod 0755 /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf || fail_prov chmod_dnf_state $?
+                        """;
         return """
                 "$BB" chroot /mnt/target /usr/bin/sh -c 'test -x /sbin/init' || fail_prov verify_native_init $?
                 "$BB" chroot /mnt/target /usr/sbin/usermod -p '!' root || fail_prov lock_snapshot_root $?
-                [ -f /mnt/target/etc/dnf/dnf.conf ] || fail_prov verify_dnf_config 1
-                if [ ! -f /mnt/target/var/lib/rpm/rpmdb.sqlite ] && [ ! -f /mnt/target/usr/lib/sysimage/rpm/rpmdb.sqlite ]; then
+                if [ ! -f /mnt/target/var/lib/rpm/rpmdb.sqlite ] && [ ! -f /mnt/target/usr/lib/sysimage/rpm/rpmdb.sqlite ] && [ ! -f /mnt/target/usr/lib/sysimage/rpm/Packages.db ] && [ ! -f /mnt/target/var/lib/rpm/Packages.db ]; then
                     fail_prov verify_rpmdb 1
                 fi
-                repo_visible=0
-                for repo_dir in /mnt/target/etc/yum.repos.d /mnt/target/usr/share/dnf5/repos.d; do
-                    for repo_file in "$repo_dir"/*.repo; do
-                        [ -f "$repo_file" ] || continue
-                        repo_visible=1
-                    done
-                done
-                [ "$repo_visible" -eq 1 ] || fail_prov verify_dnf_repos 1
-                "$BB" mkdir -p /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf /mnt/target/var/log || fail_prov prepare_dnf_state $?
-                "$BB" chmod 0755 /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf || fail_prov chmod_dnf_state $?
+                """
+                + packageManagerChecks
+                + """
                 "$BB" rm -f /mnt/target/etc/machine-id || fail_prov clear_machine_id $?
                 "$BB" cp /guest-assets/etc/machine-id /mnt/target/etc/machine-id || fail_prov copy_machine_id $?
                 "$BB" chmod 0444 /mnt/target/etc/machine-id || fail_prov chmod_machine_id $?

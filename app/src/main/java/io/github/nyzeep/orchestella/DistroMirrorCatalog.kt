@@ -63,10 +63,16 @@ object DistroMirrorCatalog {
                     source,
                 )
             }
-            "opensuse" -> listOf(
-                OPENSUSE_TUNA_MIRROR,
-                source,
-            )
+            "opensuse" -> if (source.startsWith("https://github.com/")) {
+                listOf(source) + githubMirrors(source)
+            } else if (source.contains("://download.opensuse.org/")) {
+                listOf(
+                    substituteHost(source, "download.opensuse.org", "mirrors.tuna.tsinghua.edu.cn/opensuse"),
+                    source,
+                )
+            } else {
+                listOf(source)
+            }
             // Fedora, AlmaLinux, Rocky Linux, Arch and Debian are immutable snapshots on the
             // project's own catalog release: the publishers offer only OCI layouts, raw disk
             // images (Debian's genericcloud tar is a single 3 GiB disk.raw) or mutable -latest

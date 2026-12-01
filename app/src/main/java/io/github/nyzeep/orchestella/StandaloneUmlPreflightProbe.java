@@ -162,6 +162,7 @@ public final class StandaloneUmlPreflightProbe {
             case "arch" -> "io.github.nyzeep.orchestella.qa.w0207".equals(applicationId);
             case "almalinux", "rocky" -> "io.github.nyzeep.orchestella.qa.w0208".equals(applicationId);
             case "fedora" -> "io.github.nyzeep.orchestella.qa.w0209".equals(applicationId);
+            case "opensuse" -> "io.github.nyzeep.orchestella.qa.w0210".equals(applicationId);
             default -> false;
         };
     }

@@ -483,11 +483,13 @@ public final class DistroMirrorProvisioner {
     }
 
     private static String generateOpenSuseRepo(String version, MirrorSource source) {
-        if (version == null || "latest".equalsIgnoreCase(version) || version.startsWith("16")) {
-            return "[repo-oss]\nname=openSUSE Leap 16.0 OSS\n"
-                    + "baseurl=https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/$basearch/\n"
+        String trimmed = version == null ? null : version.trim();
+        if (trimmed == null || trimmed.isEmpty() || "latest".equalsIgnoreCase(trimmed) || trimmed.startsWith("16")) {
+            String leapVersion = (trimmed != null && trimmed.matches("16\\.[0-9]+")) ? trimmed : "16.0";
+            return "[repo-oss]\nname=openSUSE Leap " + leapVersion + " OSS\n"
+                    + "baseurl=https://cdn.opensuse.org/distribution/leap/" + leapVersion + "/repo/oss/$basearch/\n"
                     + "enabled=1\ngpgcheck=1\n"
-                    + "gpgkey=https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/$basearch/repodata/repomd.xml.key\n";
+                    + "gpgkey=https://cdn.opensuse.org/distribution/leap/" + leapVersion + "/repo/oss/$basearch/repodata/repomd.xml.key\n";
         }
         if (source == MirrorSource.MULTI_TIER) {
             return "[repo-oss]\n"
