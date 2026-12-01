@@ -261,6 +261,93 @@ public final class DistroInstanceCreatorTest {
                 loaded.executionIdentity().strategy().strategy());
         assertEquals("orchdev", loaded.defaultUser());
     }
+    @Test
+    public void almalinuxUmlProvisionFailsClosedUntilCandidateValidationIsAuthorized() throws Exception {
+        Path root = temporaryFolder.newFolder("alma-uml-admission").toPath();
+        Path seed = root.resolve("AlmaLinux-9.9-Container-Base-20261116.aarch64-uml-rootfs.tar.gz");
+        io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner provisioner =
+                new io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner(
+                        (spec, columns, rows) -> {
+                            throw new AssertionError("UML must not spawn for a refused seed");
+                        },
+                        new io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry(),
+                        staging -> {},
+                        path -> Long.MAX_VALUE,
+                        Clock.systemUTC());
+        long capacity = 12L * 1024L * 1024L * 1024L;
+
+        // 未授权：在任何目标盘创建/装配之前以 uml-provision-distro-refused 关闭。
+        try {
+            provisioner.provision(almalinuxProvisionRequest(
+                    root, seed, capacity, false));
+            fail("unauthorized AlmaLinux UML provisioning must fail closed");
+        } catch (io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                .ProvisionException refused) {
+            assertEquals(
+                    io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                            .REASON_DISTRO_REFUSED,
+                    refused.reason());
+            assertTrue(refused.getMessage().contains("uml-provision-distro-refused"));
+        }
+        assertFalse(Files.exists(root.resolve("alma-root.raw")));
+
+        // 授权（w0208 候选验收）：通过发行版门，进入种子装配；缺种子时停在输入校验，
+        // 不会真的启动 UML。断言 reason 已不再是发行版拒绝。
+        try {
+            provisioner.provision(almalinuxProvisionRequest(
+                    root, seed, capacity, true));
+            fail("a missing seed tarball must stop before any UML boot");
+        } catch (io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                .ProvisionException entered) {
+            assertEquals(
+                    io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                            .REASON_PARTIAL_INPUT,
+                    entered.reason());
+            assertFalse(
+                    io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                            .REASON_DISTRO_REFUSED.equals(entered.reason()));
+        }
+        assertFalse(Files.exists(root.resolve("alma-root.raw")));
+    }
+
+    private static io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+            .ProvisionRequest almalinuxProvisionRequest(
+            Path root, Path seed, long capacityBytes, boolean candidateValidationAllowed) {
+        return new io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                .ProvisionRequest(
+                "alma-uml-test",
+                "generation-1",
+                root.resolve("alma-root.raw"),
+                capacityBytes,
+                "alma-host",
+                new io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                        .SeedInput(
+                        "almalinux",
+                        "9.9",
+                        seed,
+                        null,
+                        null,
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                        68_561_576L),
+                io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+                        .ProvisionMode.CREATE_NEW,
+                null,
+                root.resolve("libuml_kernel.so").toString(),
+                root.resolve("libuml_stub.so").toString(),
+                root.resolve("runtime"),
+                new Object(),
+                (instanceId, generation) -> true,
+                null,
+                900_000L,
+                200L,
+                200L,
+                200L,
+                io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+                        .KernelProfile.FULL_SMP_ARM64,
+                null,
+                candidateValidationAllowed);
+    }
+
     private static DistroManifest debianManifest() {
         return new DistroManifest(
                 "debian",

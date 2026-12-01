@@ -1,0 +1,1022 @@
+{
+  "schema_version": 1,
+  "distro_id": "rocky",
+  "version": "9.9",
+  "architecture": "aarch64",
+  "first_verified_on": "2026-11-30",
+  "package_manager": {
+    "id": "rpm-dnf",
+    "command": "dnf",
+    "config_path": "/etc/yum.repos.d",
+    "enabled_repository_ids": [
+      "appstream",
+      "baseos",
+      "extras"
+    ]
+  },
+  "artifact": {
+    "file_name": "Rocky-9.9-20261112.0.aarch64-uml-systemd-rootfs.tar.gz",
+    "size_bytes": 75305955,
+    "sha256": "207290726fb9e73a4c99c3d7cb6800f3274ead7c35389348bdff86420f037411",
+    "entry_count": 10519,
+    "tar_payload_bytes": 247064064,
+    "gzip_member_count": 1,
+    "file_payload_bytes": 239973172
+  },
+  "source": {
+    "kind": "oci-archive",
+    "reference": "Rocky-9-Container-Base-9.9-20261112.0.aarch64.oci.tar.xz",
+    "index_digest": "sha256:8945efcfdee950afa9a960a8e6f8434c3954e6f045d245e001aea719ae8166e2",
+    "platform_manifest_digest": "sha256:e465af8e22d33db47bb0fa3978b45bf626620521fa876dfcf45550c9315fbc9e",
+    "config_digest": "sha256:8ecbbba65c539a1a3e2c66c733249f7c3e17695c67ca15428a7684b97269d668",
+    "config_size_bytes": 1062,
+    "rootfs_type": "layers",
+    "rootfs_diff_ids": [
+      "sha256:d472d17bc7e14e843bd3b626197626422634a0f6fb753dc48393a4958169aa0b"
+    ],
+    "layers": [
+      {
+        "digest": "sha256:f48c8872862aa9859ad290129f4e91cda64b9a6293424e7a82668f90380c5748",
+        "size_bytes": 67508270,
+        "media_type": "application/vnd.oci.image.layer.v1.tar+gzip",
+        "diff_id": "sha256:d472d17bc7e14e843bd3b626197626422634a0f6fb753dc48393a4958169aa0b"
+      }
+    ],
+    "release_signing": {
+      "verified": true,
+      "signer_fingerprint": "21CB256AE16FC54C6E652949702D426D350D275D",
+      "primary_fingerprint": "21CB256AE16FC54C6E652949702D426D350D275D",
+      "signed_on": "2026-11-13",
+      "signature_sha256": "eefde385f9a69a674e67d0b036e1c31fd6e6bf349ef3480d9be8b060cb28437c",
+      "checksum_sha256": "0a819e947ba906f28956745065b0746a39b06e42d461c6e6f7dadb2e19e3fc5d",
+      "release_key_sha256": "3a66e521e7a4abac9768d889c7cd60a8250f59512b275cf576c8a10ff34624c1",
+      "archive_sha256": "db077e440c8808e4f94a500d96490758c0112fb79eec53f17f1669e61a38a1b2"
+    },
+    "archive_url": "https://dl.rockylinux.org/pub/rocky/9/images/aarch64/Rocky-9-Container-Base-9.9-20261112.0.aarch64.oci.tar.xz",
+    "archive_size_bytes": 66164672,
+    "checksum_url": "https://dl.rockylinux.org/pub/rocky/9/images/aarch64/Rocky-9-Container-Base-9.9-20261112.0.aarch64.oci.tar.xz.CHECKSUM",
+    "signature_url": "https://dl.rockylinux.org/pub/rocky/9/images/aarch64/Rocky-9-Container-Base-9.9-20261112.0.aarch64.oci.tar.xz.CHECKSUM.asc",
+    "release_key_url": "https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9"
+  },
+  "rootfs_inspection": {
+    "entry_count": 10519,
+    "file_payload_bytes": 239973172,
+    "tar_payload_bytes": 247064064,
+    "gzip_member_count": 1,
+    "regular_file_count": 6509,
+    "directory_count": 1195,
+    "symlink_count": 1381,
+    "hardlink_count": 1434,
+    "whiteout_entry_count": 0,
+    "has_extended_attributes": true,
+    "has_acls": true,
+    "init_mode": {
+      "path": "/sbin/init",
+      "present": true,
+      "resolved": "/usr/lib/systemd/systemd",
+      "chain": [
+        {
+          "path": "/sbin",
+          "target": "usr/sbin"
+        },
+        {
+          "path": "/usr/sbin/init",
+          "target": "../lib/systemd/systemd"
+        }
+      ],
+      "systemd_included": true,
+      "executable_arm64": true,
+      "expected_target": "/usr/lib/systemd/systemd",
+      "expectation": "systemd"
+    },
+    "required_entries": {
+      "usr/bin/dnf": {
+        "present": true,
+        "resolved": "/usr/bin/dnf-3",
+        "terminal_type": "0"
+      },
+      "usr/bin/rpm": {
+        "present": true,
+        "resolved": "/usr/bin/rpm",
+        "terminal_type": "0"
+      },
+      "var/lib/rpm/rpmdb.sqlite": {
+        "present": true,
+        "resolved": "/var/lib/rpm/rpmdb.sqlite",
+        "terminal_type": "0"
+      }
+    },
+    "os_release": {
+      "ID": "rocky",
+      "VERSION_ID": "9.9",
+      "PRETTY_NAME": "Rocky Linux 9.9 (Blue Onyx)"
+    },
+    "selinux": {},
+    "selinux_label_count": 0,
+    "repositories": [
+      {
+        "id": "appstream",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": true,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=AppStream-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "appstream-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=AppStream-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "appstream-source",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=source&repo=AppStream-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "baseos",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": true,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=BaseOS-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "baseos-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=BaseOS-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "baseos-source",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=source&repo=BaseOS-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "crb",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=CRB-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "crb-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=CRB-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "crb-source",
+        "source_file": "etc/yum.repos.d/rocky.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=source&repo=CRB-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "devel",
+        "source_file": "etc/yum.repos.d/rocky-devel.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=devel-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "devel-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-devel.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=devel-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "devel-source",
+        "source_file": "etc/yum.repos.d/rocky-devel.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=devel-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "extras",
+        "source_file": "etc/yum.repos.d/rocky-extras.repo",
+        "enabled": true,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=extras-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "extras-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-extras.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=extras-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "extras-source",
+        "source_file": "etc/yum.repos.d/rocky-extras.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=extras-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "highavailability",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=HighAvailability-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "highavailability-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=HighAvailability-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "highavailability-source",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=source&repo=HighAvailability-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "nfv",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=NFV-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "nfv-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=RT-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "nfv-source",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=RT-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "plus",
+        "source_file": "etc/yum.repos.d/rocky-extras.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=plus-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "plus-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-extras.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=plus-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "plus-source",
+        "source_file": "etc/yum.repos.d/rocky-extras.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=source&repo=plus-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "resilientstorage",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=ResilientStorage-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "resilientstorage-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=ResilientStorage-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "resilientstorage-source",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=source&repo=ResilientStorage-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "rt",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=RT-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "rt-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=RT-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "rt-source",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=RT-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "sap",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=SAP-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "sap-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=SAP-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "sap-source",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=SAP-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "saphana",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=SAPHANA-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "saphana-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=SAPHANA-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "saphana-source",
+        "source_file": "etc/yum.repos.d/rocky-addons.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=SAPHANA-$releasever-source$rltype"
+        ]
+      },
+      {
+        "id": "security",
+        "source_file": "etc/yum.repos.d/rocky-security.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=security-$releasever$rltype"
+        ]
+      },
+      {
+        "id": "security-debuginfo",
+        "source_file": "etc/yum.repos.d/rocky-security.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=security-$releasever-debug$rltype"
+        ]
+      },
+      {
+        "id": "security-source",
+        "source_file": "etc/yum.repos.d/rocky-security.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "",
+        "gpgkey": [
+          "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9"
+        ],
+        "baseurl": [],
+        "mirrorlist": [
+          "https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=security-$releasever-source$rltype"
+        ]
+      }
+    ],
+    "repository_manifest_sha256": "3f02a5e2939bde6d959f2898dacfde569354282fe9d35841d40238d2169cbdea",
+    "gpg_keys": [
+      {
+        "name": "etc/pki/rpm-gpg/RPM-GPG-KEY-PQC-Rocky-9",
+        "sha256": "d02865c03e04b3d233552555c753eff8eaebc2514958b1909fce8ec7ff0188c1",
+        "primary_fingerprints": [],
+        "parse_status": "unparsed",
+        "parse_error": "packet(6) with unknown version 6"
+      },
+      {
+        "name": "etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9",
+        "sha256": "3a66e521e7a4abac9768d889c7cd60a8250f59512b275cf576c8a10ff34624c1",
+        "primary_fingerprints": [
+          "21CB256AE16FC54C6E652949702D426D350D275D"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9-Testing",
+        "sha256": "8e7fe59a799b38b32112ffa45c5aab83a44144556e1e06ab6ff149a547a1d41e",
+        "primary_fingerprints": [
+          "0675BD19F4FFE3AD0B2D6FEBADA2860895AE3D91",
+          "705AA4112241850409087EBB7100DE3332B9822A"
+        ],
+        "parse_status": "parsed"
+      }
+    ],
+    "rpm_database": {
+      "package_count": 164,
+      "packages": [
+        "acl-0:2.4.0-2.el9.aarch64",
+        "alternatives-0:1.24-2.el9.aarch64",
+        "attr-0:2.6.0-2.el9.aarch64",
+        "audit-libs-0:3.1.5-9.el9.aarch64",
+        "basesystem-0:11-13.el9.0.1.noarch",
+        "bash-0:5.1.8-9.el9.aarch64",
+        "binutils-0:2.35.2-72.el9.aarch64",
+        "binutils-gold-0:2.35.2-72.el9.aarch64",
+        "bzip2-libs-0:1.0.8-11.el9.aarch64",
+        "ca-certificates-0:2026.2.92_v9.0.319-90.3.el9_8.noarch",
+        "coreutils-single-0:8.32-43.el9.aarch64",
+        "cracklib-0:2.9.6-28.el9.aarch64",
+        "cracklib-dicts-0:2.9.6-28.el9.aarch64",
+        "crypto-policies-0:20260714-1.git65b74f7.el9.noarch",
+        "crypto-policies-scripts-0:20260714-1.git65b74f7.el9.noarch",
+        "cryptsetup-libs-0:2.8.6-2.el9.aarch64",
+        "curl-minimal-0:7.76.1-43.el9.aarch64",
+        "cyrus-sasl-lib-0:2.1.27-22.el9_7.aarch64",
+        "dbus-1:1.12.20-10.el9.aarch64",
+        "dbus-broker-0:28-10.el9_9.aarch64",
+        "dbus-common-1:1.12.20-10.el9.noarch",
+        "device-mapper-9:1.02.207-6.el9.aarch64",
+        "device-mapper-libs-9:1.02.207-6.el9.aarch64",
+        "dnf-0:4.14.0-37.el9.rocky.0.1.noarch",
+        "dnf-data-0:4.14.0-37.el9.rocky.0.1.noarch",
+        "elfutils-debuginfod-client-0:0.195-1.el9.rocky.0.1.aarch64",
+        "elfutils-default-yama-scope-0:0.195-1.el9.rocky.0.1.noarch",
+        "elfutils-libelf-0:0.195-1.el9.rocky.0.1.aarch64",
+        "elfutils-libs-0:0.195-1.el9.rocky.0.1.aarch64",
+        "expat-0:2.5.0-9.el9_9.4.aarch64",
+        "file-libs-0:5.39-19.el9.aarch64",
+        "filesystem-0:3.16-5.el9.aarch64",
+        "findutils-1:4.8.0-7.el9.aarch64",
+        "gawk-0:5.1.0-7.el9.aarch64",
+        "gdbm-libs-1:1.23-1.el9.aarch64",
+        "glib2-0:2.68.4-29.el9_9.1.aarch64",
+        "glibc-0:2.34-290.el9_9.aarch64",
+        "glibc-common-0:2.34-290.el9_9.aarch64",
+        "glibc-minimal-langpack-0:2.34-290.el9_9.aarch64",
+        "gmp-1:6.2.0-13.el9.aarch64",
+        "gnupg2-0:2.3.3-5.el9_7.aarch64",
+        "gnutls-0:3.8.10-9.el9_8.aarch64",
+        "gpg-pubkey-0:350d275d-6279464b.unknown",
+        "gpgme-0:1.15.1-6.el9.aarch64",
+        "grep-0:3.6-5.el9.aarch64",
+        "gzip-0:1.12-2.el9_8.aarch64",
+        "hostname-0:3.23-6.el9.aarch64",
+        "ima-evm-utils-0:1.6.2-4.el9.rocky.0.2.aarch64",
+        "iputils-0:20210202-15.el9.aarch64",
+        "json-c-0:0.14-11.el9.aarch64",
+        "kbd-0:2.4.0-12.el9_8.aarch64",
+        "kbd-legacy-0:2.4.0-12.el9_8.noarch",
+        "kbd-misc-0:2.4.0-12.el9_8.noarch",
+        "keyutils-0:1.6.3-1.el9.aarch64",
+        "keyutils-libs-0:1.6.3-1.el9.aarch64",
+        "kmod-0:28-11.el9.aarch64",
+        "kmod-libs-0:28-11.el9.aarch64",
+        "krb5-libs-0:1.21.1-10.el9_9.2.aarch64",
+        "less-0:590-6.el9.aarch64",
+        "libacl-0:2.4.0-2.el9.aarch64",
+        "libarchive-0:3.5.3-11.el9_8.aarch64",
+        "libassuan-0:2.5.5-3.el9.aarch64",
+        "libattr-0:2.6.0-2.el9.aarch64",
+        "libblkid-0:2.37.4-28.el9_9.1.aarch64",
+        "libcap-0:2.48-10.el9_7.1.aarch64",
+        "libcap-ng-0:0.8.2-7.el9.aarch64",
+        "libcom_err-0:1.46.5-8.el9.aarch64",
+        "libcomps-0:0.1.18-1.el9.aarch64",
+        "libcurl-minimal-0:7.76.1-43.el9.aarch64",
+        "libdb-0:5.3.28-57.el9_6.aarch64",
+        "libdnf-0:0.69.0-20.el9.rocky.0.1.aarch64",
+        "libeconf-0:0.4.1-7.el9_8.aarch64",
+        "libevent-0:2.1.13-1.el9_8.aarch64",
+        "libfdisk-0:2.37.4-28.el9_9.1.aarch64",
+        "libffi-0:3.4.2-8.el9.aarch64",
+        "libgcc-0:11.5.0-17.el9_9.aarch64",
+        "libgcrypt-0:1.10.0-13.el9_8.aarch64",
+        "libgomp-0:11.5.0-17.el9_9.aarch64",
+        "libgpg-error-0:1.42-5.el9.aarch64",
+        "libidn2-0:2.3.0-7.el9.aarch64",
+        "libksba-0:1.5.1-7.el9.aarch64",
+        "libmodulemd-0:2.13.0-2.el9.aarch64",
+        "libmount-0:2.37.4-28.el9_9.1.aarch64",
+        "libnghttp2-0:1.43.0-8.el9.aarch64",
+        "libpwquality-0:1.4.4-8.el9.aarch64",
+        "librepo-0:1.19.0-1.el9.aarch64",
+        "libreport-filesystem-0:2.15.2-6.el9.rocky.0.2.noarch",
+        "libseccomp-0:2.5.6-1.el9.aarch64",
+        "libselinux-0:3.6-4.el9.aarch64",
+        "libsemanage-0:3.6-5.el9_6.aarch64",
+        "libsepol-0:3.6-3.el9.aarch64",
+        "libsigsegv-0:2.13-4.el9.aarch64",
+        "libsmartcols-0:2.37.4-28.el9_9.1.aarch64",
+        "libsolv-0:0.7.24-6.el9_8.aarch64",
+        "libstdc++-0:11.5.0-17.el9_9.aarch64",
+        "libtasn1-0:4.16.0-10.el9_8.aarch64",
+        "libtool-ltdl-0:2.4.6-46.el9.aarch64",
+        "libunistring-0:0.9.10-15.el9.aarch64",
+        "libusbx-0:1.0.30-1.el9_8.aarch64",
+        "libuser-0:0.63-17.el9.aarch64",
+        "libutempter-0:1.2.1-6.el9.aarch64",
+        "libuuid-0:2.37.4-28.el9_9.1.aarch64",
+        "libverto-0:0.3.2-3.el9.aarch64",
+        "libxcrypt-0:4.4.18-3.el9.aarch64",
+        "libxml2-0:2.9.13-18.el9_9.1.aarch64",
+        "libyaml-0:0.2.5-7.el9.aarch64",
+        "libzstd-0:1.5.5-1.el9.aarch64",
+        "lua-libs-0:5.4.4-4.el9.aarch64",
+        "lz4-libs-0:1.9.3-5.el9.aarch64",
+        "mpfr-0:4.1.0-10.el9.aarch64",
+        "ncurses-base-0:6.2-12.20210508.el9.noarch",
+        "ncurses-libs-0:6.2-12.20210508.el9.aarch64",
+        "nettle-0:3.10.1-1.el9.aarch64",
+        "npth-0:1.6-8.el9.aarch64",
+        "openldap-0:2.6.13-1.el9.aarch64",
+        "openssl-1:3.5.9-1.el9_9.aarch64",
+        "openssl-fips-provider-1:3.5.9-1.el9_9.aarch64",
+        "openssl-libs-1:3.5.9-1.el9_9.aarch64",
+        "p11-kit-0:0.26.4-1.el9_8.aarch64",
+        "p11-kit-trust-0:0.26.4-1.el9_8.aarch64",
+        "pam-0:1.5.1-29.el9.aarch64",
+        "passwd-0:0.80-12.el9.aarch64",
+        "pcre-0:8.44-4.el9.aarch64",
+        "pcre2-0:10.40-7.el9_8.aarch64",
+        "pcre2-syntax-0:10.40-7.el9_8.noarch",
+        "popt-0:1.18-8.el9.aarch64",
+        "python3-0:3.9.25-16.el9_9.aarch64",
+        "python3-dnf-0:4.14.0-37.el9.rocky.0.1.noarch",
+        "python3-gpg-0:1.15.1-6.el9.aarch64",
+        "python3-hawkey-0:0.69.0-20.el9.rocky.0.1.aarch64",
+        "python3-libcomps-0:0.1.18-1.el9.aarch64",
+        "python3-libdnf-0:0.69.0-20.el9.rocky.0.1.aarch64",
+        "python3-libs-0:3.9.25-16.el9_9.aarch64",
+        "python3-pip-wheel-0:21.3.1-2.el9_8.rocky.0.1.noarch",
+        "python3-rpm-0:4.16.1.3-43.el9_9.aarch64",
+        "python3-setuptools-wheel-0:53.0.0-15.el9.noarch",
+        "readline-0:8.1-4.el9.aarch64",
+        "rocky-gpg-keys-0:9.9-1.0.el9.noarch",
+        "rocky-release-0:9.9-1.0.el9.noarch",
+        "rocky-repos-0:9.9-1.0.el9.noarch",
+        "rootfiles-0:8.1-35.el9.noarch",
+        "rpm-0:4.16.1.3-43.el9_9.aarch64",
+        "rpm-build-libs-0:4.16.1.3-43.el9_9.aarch64",
+        "rpm-libs-0:4.16.1.3-43.el9_9.aarch64",
+        "rpm-sign-libs-0:4.16.1.3-43.el9_9.aarch64",
+        "sed-0:4.8-10.el9_8.aarch64",
+        "setup-0:2.13.7-10.el9.noarch",
+        "shadow-utils-2:4.9-17.el9.aarch64",
+        "sqlite-libs-0:3.34.1-11.el9_8.aarch64",
+        "systemd-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "systemd-libs-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "systemd-pam-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "systemd-rpm-macros-0:252-79.el9_9.1.rocky.0.1.noarch",
+        "systemd-udev-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "tar-2:1.34-13.el9_8.aarch64",
+        "tpm2-tss-0:3.2.3-1.el9.aarch64",
+        "tzdata-0:2026f-1.el9_8.noarch",
+        "usermode-0:1.114-7.el9.aarch64",
+        "util-linux-0:2.37.4-28.el9_9.1.aarch64",
+        "util-linux-core-0:2.37.4-28.el9_9.1.aarch64",
+        "vim-minimal-2:8.2.2637-43.el9_9.aarch64",
+        "xz-libs-0:5.2.5-8.el9_8.1.aarch64",
+        "yum-0:4.14.0-37.el9.rocky.0.1.noarch",
+        "zlib-0:1.2.11-40.el9.aarch64"
+      ],
+      "nevra_manifest_sha256": "2a08debfff3af4102c39680d6ae6c1102dcc274290bcbc24167131fc2bf3208d",
+      "architecture_counts": {
+        "aarch64": 139,
+        "noarch": 24,
+        "unknown": 1
+      },
+      "signed_package_count": 163,
+      "unsigned_package_count": 1,
+      "signature_key_ids": [
+        "350d275d"
+      ]
+    }
+  },
+  "derivation": {
+    "method": "offline-signed-rpm-arm64-chroot",
+    "base_artifact": {
+      "file_name": "Rocky-9.9-Container-Base-20261112.0.aarch64-uml-rootfs.tar.gz",
+      "size_bytes": 63898506,
+      "sha256": "aa2c4f56949d78d9ce49bc3b3e2ee1fea90348dd57151d5fa1945943ea8433e1",
+      "entry_count": 8515,
+      "tar_payload_bytes": 202161664,
+      "gzip_member_count": 1,
+      "file_payload_bytes": 196499790
+    },
+    "rpm_repo_id": "baseos",
+    "rpm_repo_url": "https://dl.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/",
+    "rpm_signing_fingerprint": "21CB256AE16FC54C6E652949702D426D350D275D",
+    "rpm_signing_key_id": "350d275d",
+    "requested_packages": [
+      "dbus-broker",
+      "systemd",
+      "systemd-udev"
+    ],
+    "resolved_packages": [
+      {
+        "file_name": "acl-2.4.0-2.el9.aarch64.rpm",
+        "size_bytes": 75096,
+        "sha256": "c20baf6536ca206db973f5b8af8b56663d8a5e1c760b415f44596c5857452b3f",
+        "nevra": "acl-0:2.4.0-2.el9.aarch64",
+        "repo_path": "Packages/a/acl-2.4.0-2.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "cryptsetup-libs-2.8.6-2.el9.aarch64.rpm",
+        "size_bytes": 572871,
+        "sha256": "b8ac622376b0e22411f15efdd1af7561f95706b315ac7c84b9e4bb6dee3c4c0d",
+        "nevra": "cryptsetup-libs-0:2.8.6-2.el9.aarch64",
+        "repo_path": "Packages/c/cryptsetup-libs-2.8.6-2.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "dbus-1.12.20-10.el9.aarch64.rpm",
+        "size_bytes": 6705,
+        "sha256": "9b6215722ff224493ca539c7845da48a00646fa257c6594707bf7be5b8d09e64",
+        "nevra": "dbus-1:1.12.20-10.el9.aarch64",
+        "repo_path": "Packages/d/dbus-1.12.20-10.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "dbus-broker-28-10.el9_9.aarch64.rpm",
+        "size_bytes": 167546,
+        "sha256": "f55f46dc8bdc2a2b3afd9fd6dc402a00706cbe52de9271ea4ed536d094d481a4",
+        "nevra": "dbus-broker-0:28-10.el9_9.aarch64",
+        "repo_path": "Packages/d/dbus-broker-28-10.el9_9.aarch64.rpm"
+      },
+      {
+        "file_name": "dbus-common-1.12.20-10.el9.noarch.rpm",
+        "size_bytes": 13679,
+        "sha256": "b274505cee2a2d2c8e836867fe9a0f3506598da49d2da37eecd34e0daba2cf12",
+        "nevra": "dbus-common-1:1.12.20-10.el9.noarch",
+        "repo_path": "Packages/d/dbus-common-1.12.20-10.el9.noarch.rpm"
+      },
+      {
+        "file_name": "device-mapper-1.02.207-6.el9.aarch64.rpm",
+        "size_bytes": 139392,
+        "sha256": "aa0470cdde2e752b58b8b2387f1c6e733ea433ab638584430cfc206844541181",
+        "nevra": "device-mapper-9:1.02.207-6.el9.aarch64",
+        "repo_path": "Packages/d/device-mapper-1.02.207-6.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "device-mapper-libs-1.02.207-6.el9.aarch64.rpm",
+        "size_bytes": 177353,
+        "sha256": "faedbe14d8ed92ce1f00d5619d7b5b2c12e256c8c0b848a85af17c78a5132e2e",
+        "nevra": "device-mapper-libs-9:1.02.207-6.el9.aarch64",
+        "repo_path": "Packages/d/device-mapper-libs-1.02.207-6.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "kbd-2.4.0-12.el9_8.aarch64.rpm",
+        "size_bytes": 378564,
+        "sha256": "9ad4b5dc3ebac5040693825a49c4ef23f26efd1c1c2da8707a4cbd16ef4916be",
+        "nevra": "kbd-0:2.4.0-12.el9_8.aarch64",
+        "repo_path": "Packages/k/kbd-2.4.0-12.el9_8.aarch64.rpm"
+      },
+      {
+        "file_name": "kbd-legacy-2.4.0-12.el9_8.noarch.rpm",
+        "size_bytes": 513905,
+        "sha256": "c515b5181449c4eadb7520c6dcc40aced170cb816e2ad7af7414ca5ec7db72da",
+        "nevra": "kbd-legacy-0:2.4.0-12.el9_8.noarch",
+        "repo_path": "Packages/k/kbd-legacy-2.4.0-12.el9_8.noarch.rpm"
+      },
+      {
+        "file_name": "kbd-misc-2.4.0-12.el9_8.noarch.rpm",
+        "size_bytes": 1575398,
+        "sha256": "a9686ef04eee7c11331fa5675e4bdcd702f66abb2272e38115ff1dd09fc8995f",
+        "nevra": "kbd-misc-0:2.4.0-12.el9_8.noarch",
+        "repo_path": "Packages/k/kbd-misc-2.4.0-12.el9_8.noarch.rpm"
+      },
+      {
+        "file_name": "kmod-28-11.el9.aarch64.rpm",
+        "size_bytes": 121812,
+        "sha256": "5f6983d675a0e2fe457574fde46c71056a69418f72fa7da56261613476683b70",
+        "nevra": "kmod-0:28-11.el9.aarch64",
+        "repo_path": "Packages/k/kmod-28-11.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "kmod-libs-28-11.el9.aarch64.rpm",
+        "size_bytes": 62219,
+        "sha256": "efdbd3d498f8a912cf38366137d821ced87ceb8a30fdcf55eb74ed92b864cd55",
+        "nevra": "kmod-libs-0:28-11.el9.aarch64",
+        "repo_path": "Packages/k/kmod-libs-28-11.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "libseccomp-2.5.6-1.el9.aarch64.rpm",
+        "size_bytes": 71034,
+        "sha256": "daac6a9bf4a7f49c73811c0074de03a2508b0cbfede3487ec093efc32177c38f",
+        "nevra": "libseccomp-0:2.5.6-1.el9.aarch64",
+        "repo_path": "Packages/l/libseccomp-2.5.6-1.el9.aarch64.rpm"
+      },
+      {
+        "file_name": "systemd-252-79.el9_9.1.rocky.0.1.aarch64.rpm",
+        "size_bytes": 3958285,
+        "sha256": "cb4c9ad64f4c411da0d860e294acc86393f4afef73dbfb2d3db74a55aaee8e09",
+        "nevra": "systemd-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "repo_path": "Packages/s/systemd-252-79.el9_9.1.rocky.0.1.aarch64.rpm"
+      },
+      {
+        "file_name": "systemd-libs-252-79.el9_9.1.rocky.0.1.aarch64.rpm",
+        "size_bytes": 621996,
+        "sha256": "0f2628c1b72a2fd6f9976f180ffeaa0ff26f8a7423d40f82fd6c9fbe16804be5",
+        "nevra": "systemd-libs-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "repo_path": "Packages/s/systemd-libs-252-79.el9_9.1.rocky.0.1.aarch64.rpm"
+      },
+      {
+        "file_name": "systemd-pam-252-79.el9_9.1.rocky.0.1.aarch64.rpm",
+        "size_bytes": 242780,
+        "sha256": "8109625cbb8c429b2467714f037ea8d009b72110fc51129ebdb80575e499e4fe",
+        "nevra": "systemd-pam-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "repo_path": "Packages/s/systemd-pam-252-79.el9_9.1.rocky.0.1.aarch64.rpm"
+      },
+      {
+        "file_name": "systemd-rpm-macros-252-79.el9_9.1.rocky.0.1.noarch.rpm",
+        "size_bytes": 35697,
+        "sha256": "4dff39aa145ed281db9013f496eff07861cbbf9aa09f3d40042da8ef2fb0ab04",
+        "nevra": "systemd-rpm-macros-0:252-79.el9_9.1.rocky.0.1.noarch",
+        "repo_path": "Packages/s/systemd-rpm-macros-252-79.el9_9.1.rocky.0.1.noarch.rpm"
+      },
+      {
+        "file_name": "systemd-udev-252-79.el9_9.1.rocky.0.1.aarch64.rpm",
+        "size_bytes": 1957968,
+        "sha256": "d41620ff13218b82dd7d31239033e15c654ac4375f4397e07abc869ab1de090c",
+        "nevra": "systemd-udev-0:252-79.el9_9.1.rocky.0.1.aarch64",
+        "repo_path": "Packages/s/systemd-udev-252-79.el9_9.1.rocky.0.1.aarch64.rpm"
+      }
+    ],
+    "tar_mtime_limit": "2026-11-30 00:00:00 UTC"
+  }
+}

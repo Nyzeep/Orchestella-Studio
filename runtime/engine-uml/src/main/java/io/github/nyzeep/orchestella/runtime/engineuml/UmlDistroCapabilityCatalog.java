@@ -1,7 +1,9 @@
 package io.github.nyzeep.orchestella.runtime.engineuml;
 
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialAlmaLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialArchCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
@@ -38,6 +40,7 @@ public final class UmlDistroCapabilityCatalog {
         MISSING_PSI,
         MISSING_SECURITY_LANDLOCK,
         MISSING_BUSYBOX_INIT_CONTRACT,
+        MISSING_SECURITY_SELINUX,
         UNVERIFIED_ON_PROFILE
     }
 
@@ -143,11 +146,37 @@ public final class UmlDistroCapabilityCatalog {
                     "Ubuntu APT",
                     "/etc/apt/sources.list",
                     "http://ports.ubuntu.com/ubuntu-ports/",
+                    true),
+            "almalinux",
+            new PackageManagerSpec(
+                    "almalinux-dnf",
+                    "dnf",
+                    "AlmaLinux DNF",
+                    "/etc/dnf/dnf.conf",
+                    "https://repo.almalinux.org/almalinux/9/BaseOS/aarch64/os/",
+                    true),
+            "rocky",
+            new PackageManagerSpec(
+                    "rocky-dnf",
+                    "dnf",
+                    "Rocky Linux DNF",
+                    "/etc/dnf/dnf.conf",
+                    "https://dl.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/",
                     true));
 
     public static PackageManagerSpec packageManagerSpecFor(String distroId) {
         String normalized = distroId == null ? "" : distroId.trim().toLowerCase(Locale.ROOT);
         return PACKAGE_MANAGER_SPECS.get(normalized);
+    }
+
+    private static final Map<String, DistroManifest> RPM_FULL_PROFILE_MANIFESTS = Map.of(
+            "almalinux", OfficialAlmaLinuxCatalog.almalinuxUmlFull(),
+            "rocky", OfficialRockyLinuxCatalog.rockyUmlFull());
+
+    /** Native-init RPM seeds used by the full-profile QA path. */
+    public static DistroManifest rpmFullProfileManifest(String distroId) {
+        return distroId == null ? null : RPM_FULL_PROFILE_MANIFESTS.get(
+                distroId.trim().toLowerCase(Locale.ROOT));
     }
 
     private static final Map<String, DistroGateVerdict> FAST_UP_VERDICTS = Map.of(
@@ -201,7 +230,7 @@ public final class UmlDistroCapabilityCatalog {
                             KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT),
                     "Ubuntu 24.04 LTS requires systemd (MEMCG/CGROUP_PIDS/USER_NS/PID_NS/AUTOFS_FS/BPF_SYSCALL/PSI) and lacks /bin/busybox for embedded init."),
             "arch",
-            archVerdict(
+            manifestVerdict(OfficialArchCatalog.arch(),
                     KernelProfile.FAST_UP_ARM64,
                     DistroProfileStatus.REFUSED,
                     0,
@@ -212,7 +241,39 @@ public final class UmlDistroCapabilityCatalog {
                             KernelRequirementGap.MISSING_USER_NS,
                             KernelRequirementGap.MISSING_PID_NS,
                             KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT),
-                    "Arch Linux ARM requires CONFIG_SECURITY_LANDLOCK (pacman sandbox fails with ENOSYS on fast-profile), systemd cgroup/ns stack, and lacks /bin/busybox."));
+                    "Arch Linux ARM requires CONFIG_SECURITY_LANDLOCK (pacman sandbox fails with ENOSYS on fast-profile), systemd cgroup/ns stack, and lacks /bin/busybox."),
+            "almalinux",
+            manifestVerdict(rpmFullProfileManifest("almalinux"),
+                    KernelProfile.FAST_UP_ARM64,
+                    DistroProfileStatus.REFUSED,
+                    0,
+                    List.of(
+                            KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                            KernelRequirementGap.MISSING_CGROUP_PIDS,
+                            KernelRequirementGap.MISSING_USER_NS,
+                            KernelRequirementGap.MISSING_PID_NS,
+                            KernelRequirementGap.MISSING_AUTOFS_FS,
+                            KernelRequirementGap.MISSING_BPF_SYSCALL,
+                            KernelRequirementGap.MISSING_PSI,
+                            KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "AlmaLinux 9.9 is a systemd/RPM userspace: fast-up-arm64 lacks the cgroup, namespace, autofs, bpf and PSI options systemd needs, the kernel has no SELinux LSM, and the rootfs carries no /bin/busybox init contract."),
+            "rocky",
+            manifestVerdict(rpmFullProfileManifest("rocky"),
+                    KernelProfile.FAST_UP_ARM64,
+                    DistroProfileStatus.REFUSED,
+                    0,
+                    List.of(
+                            KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                            KernelRequirementGap.MISSING_CGROUP_PIDS,
+                            KernelRequirementGap.MISSING_USER_NS,
+                            KernelRequirementGap.MISSING_PID_NS,
+                            KernelRequirementGap.MISSING_AUTOFS_FS,
+                            KernelRequirementGap.MISSING_BPF_SYSCALL,
+                            KernelRequirementGap.MISSING_PSI,
+                            KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "Rocky Linux 9.9 with native systemd needs the full-profile cgroup, namespace, autofs, BPF and PSI features. The fast kernel lacks those features and the SELinux LSM."));
 
     private static final Map<String, DistroGateVerdict> FULL_SMP_VERDICTS = Map.of(
             "alpine",
@@ -249,23 +310,50 @@ public final class UmlDistroCapabilityCatalog {
                     List.of(),
                     "Ubuntu 24.04.5 LTS (noble) derived .tar.gz rootfs with native systemd /sbin/init is verified creatable on full-profile."),
             "arch",
-            archVerdict(
+            manifestVerdict(OfficialArchCatalog.arch(),
                     KernelProfile.FULL_SMP_ARM64,
                     DistroProfileStatus.QA_CANDIDATE,
                     4096,
                     List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
-                    "Arch Linux ARM is a signed 4 KB full-profile QA candidate pending default pacman sandbox, upgrade, and restore validation."));
+                    "Arch Linux ARM is a signed 4 KB full-profile QA candidate pending default pacman sandbox, upgrade, and restore validation."),
+            "almalinux",
+            manifestVerdict(rpmFullProfileManifest("almalinux"),
+                    KernelProfile.FULL_SMP_ARM64,
+                    DistroProfileStatus.QA_CANDIDATE,
+                    4096,
+                    List.of(
+                            KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "AlmaLinux 9.9 Container Base with native systemd and signed DNF repositories is a 4 KB full-profile QA candidate. SELinux policy enforcement requires kernel support and a userspace policy."),
+            "rocky",
+            manifestVerdict(rpmFullProfileManifest("rocky"),
+                    KernelProfile.FULL_SMP_ARM64,
+                    DistroProfileStatus.QA_CANDIDATE,
+                    4096,
+                    List.of(
+                            KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "Rocky Linux 9.9 derived from its signed release with a pinned BaseOS systemd transaction is a 4 KB full-profile QA candidate. SELinux policy enforcement requires kernel support and a userspace policy."));
 
-    private static DistroGateVerdict archVerdict(
+    private static DistroGateVerdict manifestVerdict(
+            DistroManifest manifest,
             KernelProfile profile,
             DistroProfileStatus status,
             int requiredHostPageSizeBytes,
             List<KernelRequirementGap> gaps,
             String summary) {
-        DistroManifest arch = OfficialArchCatalog.arch();
         return new DistroGateVerdict(
-                arch.id(), arch.version(), profile, status, arch.rootfsFileName(), arch.sha256(),
-                arch.sizeBytes(), gaps, summary, arch.signedSnapshot(), requiredHostPageSizeBytes);
+                manifest.id(),
+                manifest.version(),
+                profile,
+                status,
+                manifest.rootfsFileName(),
+                manifest.sha256(),
+                manifest.sizeBytes(),
+                gaps,
+                summary,
+                manifest.signedSnapshot(),
+                requiredHostPageSizeBytes);
     }
 
     private UmlDistroCapabilityCatalog() {}
@@ -319,7 +407,9 @@ public final class UmlDistroCapabilityCatalog {
                 verdicts.get("alpine"),
                 verdicts.get("debian"),
                 verdicts.get("ubuntu"),
-                verdicts.get("arch"));
+                verdicts.get("arch"),
+                verdicts.get("almalinux"),
+                verdicts.get("rocky"));
     }
 
     private record DistroRuntimeSpec(
@@ -370,7 +460,23 @@ public final class UmlDistroCapabilityCatalog {
                     true,
                     true,
                     768,
-                    UmlInstanceRootfsProvisioner.DEFAULT_ARCH_PROVISION_TIMEOUT_MS));
+                    UmlInstanceRootfsProvisioner.DEFAULT_ARCH_PROVISION_TIMEOUT_MS),
+            "almalinux",
+            new DistroRuntimeSpec(
+                    UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ,
+                    "/sbin/init",
+                    true,
+                    true,
+                    768,
+                    UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS),
+            "rocky",
+            new DistroRuntimeSpec(
+                    UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ,
+                    "/sbin/init",
+                    true,
+                    true,
+                    768,
+                    UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS));
 
     /**
      * Resolves the converged runtime profile (rootfs archive format, native init path, provisioning

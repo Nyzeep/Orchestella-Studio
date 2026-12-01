@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
@@ -23,6 +24,19 @@ public final class StandaloneUmlPreflightProbeTest {
 
     @Rule
     public TemporaryFolder tmp = new TemporaryFolder();
+
+    @Test
+    public void onlyEachDistrosDedicatedQaPackageAllowsCandidateValidation() {
+        String rpmQa = "io.github.nyzeep.orchestella.qa.w0208";
+        String archQa = "io.github.nyzeep.orchestella.qa.w0207";
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "almalinux"));
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "rocky"));
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "arch"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "arch"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa + ".test", "rocky"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, rpmQa, "rocky"));
+    }
 
     @Test
     public void returnsReadyWhenCheckSucceedsWithinTimeout() {

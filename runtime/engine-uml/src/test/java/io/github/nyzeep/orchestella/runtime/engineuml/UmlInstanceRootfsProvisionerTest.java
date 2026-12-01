@@ -1128,6 +1128,108 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertFalse(Files.exists(volume));
     }
 
+    @Test
+    public void rpmAssemblyRequiresNativeInitFromTheStagedSeedWithoutPackageTransactions() throws Exception {
+        for (String distroId : List.of("almalinux", "rocky")) {
+            Path workDir = tempFolder.newFolder("rpm-" + distroId).toPath();
+            Path seed = Files.writeString(workDir.resolve(distroId + "-9.9.tar.gz"), "FAKE_RPM_TAR");
+            AtomicReference<String> script = new AtomicReference<>();
+            UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                    (spec, cols, rows) -> {
+                        Path stageDir = spec.ephemeralRootDir();
+                        String generated = Files.readString(stageDir.resolve("um-command.sh"));
+                        script.set(generated);
+                        assertTrue(Files.isRegularFile(stageDir.resolve("guest-assets/etc/machine-id")));
+                        writeValidExt4Magic(spec.ubd0Path(), 8L * 1024L * 1024L * 1024L);
+                        return new FakeProvisionProcess(
+                                0, extractSuccessTokenFromScript(generated) + "\n", false, true);
+                    },
+                    new UmlRootReservationRegistry(),
+                    debianToolchainStager(),
+                    path -> 16L * 1024L * 1024L * 1024L,
+                    FIXED_CLOCK);
+
+            provisioner.provision(rpmRequest(
+                    distroId, workDir, seed, workDir.resolve(distroId + ".raw"),
+                    8L * 1024L * 1024L * 1024L, "rpm-" + distroId, (id, gen) -> true));
+
+            String generated = script.get();
+            assertTrue(distroId, generated.contains("ORCHESTELLA_PROVISION_STEP=stage1_gnutar"));
+            // The bootstrap must carry the glibc loader closure of the distro's own tar.
+            assertTrue(distroId, generated.contains("usr/lib64/libselinux.so.*"));
+            assertTrue(distroId, generated.contains("usr/lib64/libc.so.*"));
+            assertTrue(distroId, generated.contains("usermod -p '!' root"));
+            assertTrue(distroId, generated.contains("var/lib/rpm/rpmdb.sqlite"));
+            assertTrue(distroId, generated.contains("test -x /sbin/init"));
+            assertFalse(distroId, generated.contains("dnf install"));
+        }
+    }
+
+    @Test
+    public void rpmAssemblyRefusesACandidateWithoutTheQaAuthorization() throws Exception {
+        Path workDir = tempFolder.newFolder("rpm-gate").toPath();
+        Path seed = Files.writeString(workDir.resolve("rocky-9.9.tar.gz"), "FAKE_RPM_TAR");
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                (spec, cols, rows) -> {
+                    throw new AssertionError("an unauthorized RPM candidate must not be assembled");
+                },
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        var refused = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class,
+                () -> provisioner.provision(rpmRequest(
+                        "rocky", workDir, seed, workDir.resolve("rocky.raw"),
+                        8L * 1024L * 1024L * 1024L, "unauthorized", (id, gen) -> true, false)));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_DISTRO_REFUSED, refused.reason());
+    }
+
+    private static UmlInstanceRootfsProvisioner.ProvisionRequest rpmRequest(
+            String distroId,
+            Path workDir,
+            Path seed,
+            Path volume,
+            long capacity,
+            String generation,
+            UmlInstanceRootfsProvisioner.GenerationGuard guard) throws Exception {
+        return rpmRequest(distroId, workDir, seed, volume, capacity, generation, guard, true);
+    }
+
+    private static UmlInstanceRootfsProvisioner.ProvisionRequest rpmRequest(
+            String distroId,
+            Path workDir,
+            Path seed,
+            Path volume,
+            long capacity,
+            String generation,
+            UmlInstanceRootfsProvisioner.GenerationGuard guard,
+            boolean candidateValidationAllowed) throws Exception {
+        return new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                distroId + "-fixture",
+                generation,
+                volume,
+                capacity,
+                "qa-uml-" + distroId,
+                new UmlInstanceRootfsProvisioner.SeedInput(
+                        distroId, "9.9", seed, null, null, sha256File(seed), Files.size(seed)),
+                UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                null,
+                "/k",
+                "/s",
+                workDir.resolve("runtime"),
+                new Object(),
+                guard,
+                null,
+                5_000L,
+                500L,
+                500L,
+                500L,
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                null,
+                candidateValidationAllowed);
+    }
+
     private static UmlInstanceRootfsProvisioner.ProvisionRequest archRequest(
             Path workDir,
             Path seed,

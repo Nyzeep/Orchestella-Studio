@@ -376,4 +376,101 @@ class WizardAdmissionProjectionTest {
         ))
         assertFalse(WizardUiState.of(model, host16k).hardware.executionStrategy!!.umlSelectable)
     }
+
+    @Test
+    fun almalinuxCandidateIsAvailableOnlyForTheQualifiedQaRun() {
+        val model = InstanceCreationWizardModel("almalinux", "9.9", profile)
+        val regularQa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+        )
+        val hidden = WizardUiState.of(model, regularQa).hardware.executionStrategy!!
+        assertFalse(hidden.umlSelectable)
+        assertFalse(hidden.notice.contains("AlmaLinux 9.9 候选"))
+
+        // distroCandidateValidationEnabled 就是 w0208 隔离 QA 构建注入的事实。
+        val candidateQa = regularQa.copy(distroCandidateValidationEnabled = true)
+        val strategy = WizardUiState.of(model, candidateQa).hardware.executionStrategy!!
+        assertTrue(strategy.umlSelectable)
+        assertTrue(strategy.notice.contains("AlmaLinux 9.9 候选"))
+
+        model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val startup = WizardUiState.of(model, candidateQa).startup
+        assertFalse(startup.sudoSupported)
+        assertFalse(startup.sudo)
+        assertEquals(SudoUnavailableReason.RPM_SEED, startup.sudoUnavailableReason)
+
+        val host16k = candidateQa.copy(umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            16384,
+            18L,
+            "ready",
+        ))
+        assertFalse(WizardUiState.of(model, host16k).hardware.executionStrategy!!.umlSelectable)
+    }
+
+    @Test
+    fun almalinuxRootVolumeBudgetKeepsOneDnfUpgradeOfHeadroom() {
+        assertEquals(
+            12L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.defaultBytes("almalinux"),
+        )
+        assertEquals(
+            8L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.minimumBytes("almalinux"),
+        )
+        assertEquals(12L * 1024L * 1024L * 1024L, WizardUmlRootVolumePolicy.defaultBytes("rocky"))
+        assertEquals(8L * 1024L * 1024L * 1024L, WizardUmlRootVolumePolicy.minimumBytes("rocky"))
+        assertNull(WizardUmlRootVolumePolicy.defaultBytes("ubuntu"))
+        assertNull(WizardUmlRootVolumePolicy.minimumBytes("ubuntu"))
+        // Arch 保持 W02·07 的既有预算，不因 Alma 接入而漂移。
+        assertEquals(
+            12L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.defaultBytes("arch"),
+        )
+        assertEquals(
+            8L * 1024L * 1024L * 1024L,
+            WizardUmlRootVolumePolicy.minimumBytes("arch"),
+        )
+    }
+
+    @Test
+    fun almalinuxNetworkProjectionExposesDnfPackageManager() {
+        val model = InstanceCreationWizardModel("almalinux", "9.9", profile)
+        val state = WizardUiState.of(model, WizardFacts(distroCandidateValidationEnabled = true))
+        assertEquals("AlmaLinux DNF", state.network.packageManagerLabel)
+        assertEquals("/etc/dnf/dnf.conf", state.network.packageManagerConfigPath)
+
+        // 非候选发行版保持既有布局：不额外渲染包管理器行。
+        val ubuntu = WizardUiState.of(InstanceCreationWizardModel("ubuntu", "24.04", profile), WizardFacts())
+        assertNull(ubuntu.network.packageManagerLabel)
+        assertNull(ubuntu.network.packageManagerConfigPath)
+    }
+
+    @Test
+    fun rockyWizardSelectsTheSystemdSeedOnlyForTheQualifiedUmlStrategy() {
+        val model = InstanceCreationWizardModel("rocky", "9.6", profile)
+        val qa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+            distroCandidateValidationEnabled = true,
+        )
+        val qemu = WizardUiState.of(model, qa).hardware.executionStrategy
+        assertEquals("9.6", WizardController.resolveEffectiveManifest("rocky", qemu)?.version())
+
+        model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        val rpm = WizardUiState.of(model, qa)
+        assertTrue(rpm.hardware.executionStrategy!!.notice.contains("Rocky Linux 9.9 候选"))
+        assertEquals("Rocky Linux DNF", rpm.network.packageManagerLabel)
+        assertFalse(rpm.startup.sudoSupported)
+        assertEquals(
+            "Rocky-9.9-20261112.0.aarch64-uml-systemd-rootfs.tar.gz",
+            WizardController.resolveEffectiveManifest("rocky", rpm.hardware.executionStrategy)?.rootfsFileName(),
+        )
+        val regular = WizardUiState.of(model, qa.copy(distroCandidateValidationEnabled = false))
+        assertFalse(regular.hardware.executionStrategy!!.umlSelectable)
+        assertEquals("9.6", WizardController.resolveEffectiveManifest("rocky", regular.hardware.executionStrategy)?.version())
+    }
 }

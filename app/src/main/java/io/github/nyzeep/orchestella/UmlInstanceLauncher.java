@@ -646,7 +646,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     channelsCloseTimeoutMs,
                                     kernelProfile,
                                     guestProvisionSpec,
-                                    StandaloneUmlPreflightProbe.isDistroValidationBuild());
+                                    StandaloneUmlPreflightProbe.isDistroValidationBuild(binaries.runtimeProfile().distroId()));
                     try {
                         instanceProvisioner.provisionWithHeldReservation(
                                 provRequest,
@@ -848,6 +848,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             Path rootVolumePath)
             throws IOException {
         UmlBootPlanResolver.PersistedMetadata persisted = loadPersistedMetadata(parameters.instanceId);
+        String candidateDistroId = persisted.present() ? persisted.distroId() : distroId;
         UmlVolumeInspector.VolumeInspection volInspection =
                 UmlVolumeInspector.inspect(rootVolumePath);
         UmlBootPlan plan = UmlBootPlanResolver.resolve(
@@ -856,7 +857,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 persisted,
                 volInspection,
                 isolatedQaChannelAllowed.getAsBoolean(),
-                StandaloneUmlPreflightProbe.isDistroValidationBuild());
+                StandaloneUmlPreflightProbe.isDistroValidationBuild(candidateDistroId));
         if (!plan.isAllowed()) {
             if (plan.refusalCode() == UmlBootPlan.RefusalCode.DISTRO_UNSUPPORTED_ON_PROFILE
                     && plan.runtimeProfile() != null) {
@@ -1059,7 +1060,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             Path filesDir,
             UmlDistroRuntimeProfile runtimeProfile) throws IOException {
         UmlDistroCapabilityCatalog.DistroGateVerdict verdict = runtimeProfile.verdict();
-        if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild())) {
+        if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(verdict.distroId()))) {
             throw new UmlDistroCapabilityCatalog.DistroNotCreatableException(verdict);
         }
         if (!"alpine".equals(verdict.distroId())) {
@@ -1253,6 +1254,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         if ("ubuntu".equalsIgnoreCase(rootfsFileName.trim())
                 || rootfsFileName.toLowerCase(Locale.ROOT).startsWith("ubuntu-")) {
             return "ubuntu";
+        }
+        for (UmlDistroCapabilityCatalog.DistroGateVerdict verdict : UmlDistroCapabilityCatalog.listKnownForProfile(
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)) {
+            if (rootfsFileName.equals(verdict.expectedFileName())) {
+                return verdict.distroId();
+            }
         }
         return QemuLaunchEvidence.resolveDistroId(rootfsFileName);
     }

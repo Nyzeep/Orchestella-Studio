@@ -551,6 +551,21 @@ private fun MirrorSourceCard(state: WizardUiState, controller: WizardScreenModel
             color = colors.onSurfaceVariant.oe3Color(),
             modifier = Modifier.testTag("wizard:mirror-preview"),
         )
+        val packageManagerLabel = state.network.packageManagerLabel
+        val packageManagerConfigPath = state.network.packageManagerConfigPath
+        if (packageManagerLabel != null && packageManagerConfigPath != null) {
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Text(
+                text = stringResource(
+                    R.string.wizard_pkg_manager_line,
+                    packageManagerLabel,
+                    packageManagerConfigPath,
+                ),
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.onSurfaceVariant.oe3Color(),
+                modifier = Modifier.testTag("wizard:package-manager"),
+            )
+        }
     }
 }
 
@@ -910,8 +925,12 @@ private fun IdentityCard(state: WizardUiState, controller: WizardScreenModel) {
         )
         Oe3SwitchRow(
             title = stringResource(
-                if (state.startup.sudoSupported) R.string.wizard_identity_sudo
-                else R.string.wizard_identity_sudo_arch_unavailable,
+                when (state.startup.sudoUnavailableReason) {
+                    SudoUnavailableReason.NONE -> R.string.wizard_identity_sudo
+                    SudoUnavailableReason.ARCH_SNAPSHOT ->
+                        R.string.wizard_identity_sudo_arch_unavailable
+                    SudoUnavailableReason.RPM_SEED -> R.string.wizard_identity_sudo_rpm_unavailable
+                },
             ),
             checked = state.startup.sudo,
             onCheckedChange = controller::onSudoChange,
