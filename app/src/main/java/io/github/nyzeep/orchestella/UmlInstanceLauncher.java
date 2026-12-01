@@ -658,6 +658,21 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                 "uml-provision",
                                 Math.max(0L, (monotonicNanos.getAsLong() - provisionStartNanos) / 1_000_000L));
                     } catch (UmlInstanceRootfsProvisioner.ProvisionException provFailure) {
+                        // Keep the failing step and console tail attached to this instance's
+                        // timeline: the UI copy collapses every provisioning failure into
+                        // E-IO-GENERIC, which leaves nothing to diagnose afterwards.
+                        String detail = provFailure.getMessage();
+                        String reason = provFailure.reason();
+                        String summary;
+                        if (detail == null || detail.isBlank() || detail.equals(reason)) {
+                            summary = reason;
+                        } else if (detail.startsWith(reason + ":")) {
+                            summary = detail;
+                        } else {
+                            summary = reason + ": " + detail;
+                        }
+                        timeline.noteDegradation("provision-failed: "
+                                + summary.substring(0, Math.min(summary.length(), 1600)));
                         if (UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(
                                 provFailure.reason())) {
                             retainReservationOnUnconfirmedStop = true;

@@ -153,7 +153,13 @@ def _derive(base: Path, rpm_cache: Path, output: Path, lock: dict) -> dict:
             inspection = oci.inspect_rootfs(temporary)
             frozen = lock["rootfs_inspection"]
             for field in ("os_release", "init_mode", "repositories", "rpm_database", "selinux", "selinux_label_count"):
-                if inspection[field] != frozen[field]:
+                observed = inspection[field]
+                declared = frozen[field]
+                if isinstance(observed, dict) and isinstance(declared, dict):
+                    # The frozen lock is schema 1; facts added later (rpm_database
+                    # "database_path") are not part of what it promised.
+                    observed = {key: value for key, value in observed.items() if key in declared}
+                if observed != declared:
                     raise oci.OciError("ROCKY_DERIVATION_INSPECTION_MISMATCH", field)
             facts = oci.artifact_facts(temporary, inspection)
             os.link(temporary, output)

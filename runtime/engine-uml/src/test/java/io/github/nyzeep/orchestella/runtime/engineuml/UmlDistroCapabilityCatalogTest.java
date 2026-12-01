@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import java.util.List;
 import org.junit.Test;
 
@@ -111,7 +112,7 @@ public final class UmlDistroCapabilityCatalogTest {
 
     @Test
     public void unverifiedOrUnknownDistrosAreRefused() {
-        for (String id : List.of("fedora", "opensuse", "gentoo")) {
+        for (String id : List.of("opensuse", "gentoo")) {
             UmlDistroCapabilityCatalog.DistroGateVerdict verdict =
                     UmlDistroCapabilityCatalog.evaluate(
                             id, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
@@ -393,5 +394,80 @@ public final class UmlDistroCapabilityCatalogTest {
         assertEquals(
                 "https://dl.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/",
                 profile.packageManagerSpec().expectedPrimaryRepository());
+    }
+
+    @Test
+    public void fedoraAdmitsOnlyTheIsolatedFourKilobyteFullProfileRunWithDnf5() {
+        UmlDistroCapabilityCatalog.DistroGateVerdict fast =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "fedora", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, fast.status());
+        assertTrue(
+                fast.missingRequirements()
+                        .containsAll(
+                                List.of(
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_CGROUP_MEMCG,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_AUTOFS_FS,
+                                        UmlDistroCapabilityCatalog.KernelRequirementGap
+                                                .MISSING_SECURITY_SELINUX)));
+
+        UmlDistroCapabilityCatalog.DistroGateVerdict full =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "fedora", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals("45", full.version());
+        assertEquals("Fedora-45-1.4-aarch64-uml-rootfs.tar.gz", full.expectedFileName());
+        assertEquals(
+                "21506706d0e7a524c6463e70367edb12f1c882e8c70541b4fe31668554d96989",
+                full.expectedSha256());
+        assertEquals(156_969_489L, full.expectedSizeBytes());
+        assertEquals(null, full.signedSnapshot());
+        assertFalse(full.isCreatable());
+        assertFalse(full.canRunInQa(false));
+        assertTrue(full.canRunInQa(true));
+        assertTrue(full.allowsHostPageSize(4096));
+        assertFalse(full.allowsHostPageSize(16384));
+        assertEquals(
+                List.of(
+                        UmlDistroCapabilityCatalog.KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                        UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                full.missingRequirements());
+        assertTrue(full.summary().contains("dnf5"));
+
+        UmlDistroRuntimeProfile profile =
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        "fedora", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ, profile.archiveFormat());
+        assertEquals("/sbin/init", profile.nativeInitPath());
+        assertTrue(profile.usesNativeSystemdInit());
+        assertTrue(profile.requiresGuestAgent());
+        assertEquals("qa-uml-fedora", profile.defaultQaHostname());
+        assertEquals(1024, profile.provisionMemMb());
+        assertEquals(
+                UmlInstanceRootfsProvisioner.DEFAULT_FEDORA_PROVISION_TIMEOUT_MS,
+                profile.provisionTimeoutMs());
+        assertTrue(profile.requiresIsolatedQaChannel());
+
+        UmlDistroCapabilityCatalog.PackageManagerSpec pm = profile.packageManagerSpec();
+        assertEquals("fedora-dnf5", pm.id());
+        assertEquals("dnf5", pm.commandName());
+        assertEquals("Fedora DNF5", pm.displayLabel());
+        assertEquals("/etc/dnf/dnf.conf", pm.configPath());
+        assertEquals("https://dl.fedoraproject.org/pub/fedora/linux/", pm.expectedPrimaryRepository());
+        assertTrue(pm.defaultSignatureVerificationRequired());
+        DistroManifest seed = UmlDistroCapabilityCatalog.rpmFullProfileManifest("FEDORA ");
+        assertEquals("fedora", seed.id());
+        assertEquals("45", seed.version());
+        assertEquals(full.expectedFileName(), seed.rootfsFileName());
+        assertEquals(full.expectedSha256(), seed.sha256());
+        assertEquals(full.expectedSizeBytes(), seed.sizeBytes());
+        assertTrue(UmlDistroCapabilityCatalog.listKnownForProfile(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                .contains(full));
+        assertTrue(UmlDistroCapabilityCatalog.listKnownForProfile(
+                        UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
+                .contains(fast));
     }
 }

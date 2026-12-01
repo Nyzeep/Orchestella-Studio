@@ -1,0 +1,1068 @@
+{
+  "schema_version": 2,
+  "distro_id": "fedora",
+  "version": "45",
+  "architecture": "aarch64",
+  "first_verified_on": "2026-11-30",
+  "package_manager": {
+    "id": "rpm-dnf5",
+    "command": "dnf5",
+    "resolved_path": "/usr/bin/dnf5",
+    "config_path": "/usr/share/dnf5/repos.d",
+    "enabled_repository_ids": [
+      "fedora",
+      "fedora-cisco-openh264",
+      "updates"
+    ]
+  },
+  "distro_policy": {
+    "selinux_config": {
+      "present": false,
+      "SELINUX": null,
+      "SELINUXTYPE": null
+    },
+    "selinux_policy_store": {
+      "path": "usr/share/selinux/targeted",
+      "present": false,
+      "policy_files": []
+    },
+    "label_count": 20612,
+    "labeling_granularity": "full"
+  },
+  "artifact": {
+    "file_name": "Fedora-45-1.4-aarch64-uml-rootfs.tar.gz",
+    "size_bytes": 156969489,
+    "sha256": "21506706d0e7a524c6463e70367edb12f1c882e8c70541b4fe31668554d96989",
+    "entry_count": 23915,
+    "tar_payload_bytes": 499473408,
+    "gzip_member_count": 1,
+    "file_payload_bytes": 459032054
+  },
+  "source": {
+    "kind": "rootfs-tar",
+    "reference": "Fedora-WSL-Base-45-1.4.aarch64.wsl",
+    "archive_sha256": "9a25779562113c10ce8f480857217d52f6a386cee2301752d2a34a320e8fd35c",
+    "archive_size_bytes": 156364295,
+    "rootfs_type": "archive",
+    "release_signing": {
+      "verified": true,
+      "format": "clearsigned",
+      "signer_fingerprint": "4F50A6114CD5C6976A7F1179655A4B02F577861E",
+      "primary_fingerprint": "4F50A6114CD5C6976A7F1179655A4B02F577861E",
+      "signed_on": "2026-10-31",
+      "signature_sha256": "3113d7cbffab48840a5675a7cd5ff35abcb364b554138ae3c33713d66b88b85f",
+      "checksum_sha256": "3113d7cbffab48840a5675a7cd5ff35abcb364b554138ae3c33713d66b88b85f",
+      "release_key_sha256": "846912c73a910dab32da8ef0c0d68cb89d11ff514f598d2d1dd96d04d58b2425",
+      "archive_sha256": "9a25779562113c10ce8f480857217d52f6a386cee2301752d2a34a320e8fd35c",
+      "archive_size_bytes": 156364295
+    }
+  },
+  "rootfs_inspection": {
+    "entry_count": 23915,
+    "file_payload_bytes": 459032054,
+    "tar_payload_bytes": 499473408,
+    "gzip_member_count": 1,
+    "regular_file_count": 13899,
+    "directory_count": 3540,
+    "symlink_count": 3173,
+    "hardlink_count": 3303,
+    "whiteout_entry_count": 0,
+    "has_extended_attributes": true,
+    "has_acls": false,
+    "init_mode": {
+      "path": "/sbin/init",
+      "present": true,
+      "resolved": "/usr/lib/systemd/systemd",
+      "chain": [
+        {
+          "path": "/sbin",
+          "target": "usr/sbin"
+        },
+        {
+          "path": "/usr/sbin",
+          "target": "bin"
+        },
+        {
+          "path": "/usr/bin/init",
+          "target": "../lib/systemd/systemd"
+        }
+      ],
+      "systemd_included": true,
+      "executable_arm64": true,
+      "expected_target": "/usr/lib/systemd/systemd",
+      "expectation": "systemd"
+    },
+    "required_entries": {
+      "usr/bin/dnf": {
+        "present": true,
+        "resolved": "/usr/bin/dnf5",
+        "terminal_type": "0"
+      },
+      "usr/bin/rpm": {
+        "present": true,
+        "resolved": "/usr/bin/rpm",
+        "terminal_type": "0"
+      },
+      "usr/lib/sysimage/rpm/rpmdb.sqlite": {
+        "present": true,
+        "resolved": "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+        "terminal_type": "0"
+      }
+    },
+    "os_release": {
+      "ID": "fedora",
+      "VERSION_ID": "45",
+      "PRETTY_NAME": "Fedora Linux 45 (WSL)"
+    },
+    "selinux": {},
+    "selinux_label_count": 20612,
+    "selinux_policy": {
+      "config_path": "etc/selinux/config",
+      "config_present": false,
+      "selinux": null,
+      "selinux_type": null,
+      "policy_files": [],
+      "policy_store_path": "usr/share/selinux/targeted",
+      "policy_store_present": false,
+      "label_count": 20612,
+      "labeling_granularity": "full"
+    },
+    "package_manager_facts": {
+      "dnf_resolved_to": "/usr/bin/dnf5",
+      "dnf5_is_default": true,
+      "binary_resolutions": {
+        "usr/bin/dnf": {
+          "present": true,
+          "resolved": "/usr/bin/dnf5",
+          "terminal_type": "0"
+        },
+        "usr/bin/dnf5": {
+          "present": true,
+          "resolved": "/usr/bin/dnf5",
+          "terminal_type": "0"
+        },
+        "usr/bin/microdnf": {
+          "present": true,
+          "resolved": "/usr/bin/dnf5",
+          "terminal_type": "0"
+        }
+      }
+    },
+    "repositories": [
+      {
+        "id": "fedora",
+        "source_file": "usr/share/dnf5/repos.d/fedora.repo",
+        "enabled": true,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "fedora-cisco-openh264",
+        "source_file": "usr/share/dnf5/repos.d/fedora-cisco-openh264.repo",
+        "enabled": true,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=fedora-cisco-openh264-$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "fedora-cisco-openh264-debuginfo",
+        "source_file": "usr/share/dnf5/repos.d/fedora-cisco-openh264.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=fedora-cisco-openh264-debug-$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "fedora-cisco-openh264-source",
+        "source_file": "usr/share/dnf5/repos.d/fedora-cisco-openh264.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=fedora-cisco-openh264-source-$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "fedora-debuginfo",
+        "source_file": "usr/share/dnf5/repos.d/fedora.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=fedora-debug-$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "fedora-source",
+        "source_file": "usr/share/dnf5/repos.d/fedora.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=fedora-source-$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "updates",
+        "source_file": "usr/share/dnf5/repos.d/fedora-updates.repo",
+        "enabled": true,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "updates-debuginfo",
+        "source_file": "usr/share/dnf5/repos.d/fedora-updates.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=updates-released-debug-f$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "updates-source",
+        "source_file": "usr/share/dnf5/repos.d/fedora-updates.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=updates-released-source-f$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "updates-testing",
+        "source_file": "usr/share/dnf5/repos.d/fedora-updates-testing.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=updates-testing-f$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "updates-testing-debuginfo",
+        "source_file": "usr/share/dnf5/repos.d/fedora-updates-testing.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=updates-testing-debug-f$releasever&arch=$basearch"
+        ]
+      },
+      {
+        "id": "updates-testing-source",
+        "source_file": "usr/share/dnf5/repos.d/fedora-updates-testing.repo",
+        "enabled": false,
+        "gpgcheck": "1",
+        "repo_gpgcheck": "0",
+        "gpgkey": [
+          "file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"
+        ],
+        "baseurl": [],
+        "mirrorlist": [],
+        "metalink": [
+          "https://mirrors.fedoraproject.org/metalink?repo=updates-testing-source-f$releasever&arch=$basearch"
+        ]
+      }
+    ],
+    "repository_manifest_sha256": "c18f12b8e06d831349259735ee3aa6e5606749fb07584da7114cc87e54065538",
+    "gpg_keys": [
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-10-primary",
+        "sha256": "d057a9e8c5251b78f5f0ebb2579e46fa78650c826f25584d4f51124c7be223d6",
+        "primary_fingerprints": [
+          "35DB1BD374D472E7F1980BA4F03BCF38C1527A5F",
+          "61A8ABE091FF9FBBF4B07709BF226FCC4EBFC273"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-11-primary",
+        "sha256": "7c715f7411e91259903434e28ce15ff13d751b0535bfa9f3c509a4f92fba5edb",
+        "primary_fingerprints": [
+          "AEE40C04E34560A71F043D7C1DC5C758D22E77F2"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-12-primary",
+        "sha256": "0f5e6dcb9ffc11895e6ebdde85a2979997fae19901375fb1f2eb0a2d10d987b7",
+        "primary_fingerprints": [
+          "6BF178D28A789C74AC0DC63B9D1CC34857BBCCBA"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-13-primary",
+        "sha256": "e857fdfda40d27b4294c34809e35d01fd63ea552bdbadf8d68a1be121293c67e",
+        "primary_fingerprints": [
+          "8E5F73FF2A1817654D358FCA7EDC6AD6E8E40FDE"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-13-secondary",
+        "sha256": "bad6527098d9c5e49fceb6ce0738295a04a16a036c941de17006c2fb6b25cf4e",
+        "primary_fingerprints": [
+          "950870BB445196FEBABBDD814994DCB1C7BE8A37",
+          "A2C07512945C0E0132F7A7A456EF271D5BF71B5E"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-14-primary",
+        "sha256": "ee883c103a39b82bcd6de3ebbb4d7e19ccfc70f4179d628642cc15a5f443155f",
+        "primary_fingerprints": [
+          "235C2936B4B70E61B373A020421CADDB97A1071F"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-14-secondary",
+        "sha256": "57af307d35ae30c834dd765e158b2ee33a1bddbc6f21bb217b0d7989eced3263",
+        "primary_fingerprints": [
+          "E1684C3D8C729E674F6A8592FD0851CA84975758",
+          "F2725923D08FF181DC8918689413D7D919BE0BF9"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-15-primary",
+        "sha256": "a7e57665d241f07228b3165858be721829571d4b78e0b74ed3e626393536c5f3",
+        "primary_fingerprints": [
+          "25DBB54BDED70987F4C10042B4EBF579069C8460"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-15-secondary",
+        "sha256": "6616ff3490c781b74fe557256d3dc1d6fc45c8ae874481ff7e1c160b2475478d",
+        "primary_fingerprints": [
+          "365E691C8D9CE1A05085D302F26B9DE9A9DAE699",
+          "BFC61E9C8BE9942EAE818A95E5D9A0503AD31D0B"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-16-primary",
+        "sha256": "1cdd9aa2c4536b4e8a627329014d70eb458f149e3c2c01e34afce3cb0b1bee15",
+        "primary_fingerprints": [
+          "05A912AC70457C3DBC82D352067F00B6A82BA4B7"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-16-secondary",
+        "sha256": "3128afdc198814ef317379c0b9ec6b47874055bdc664a17484005193598cb5f5",
+        "primary_fingerprints": [
+          "7EF8DA0AF3C7D285C298837577D3A30410D90A9E",
+          "8C183716C20EAEAFA1F74B789A69BA578F77BDC3"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-17-primary",
+        "sha256": "6ae45523abc713d640e4a92cee6ad99f3ea6ae70b35ae3bce8d0319f80bc1c42",
+        "primary_fingerprints": [
+          "CAC43FB774A4A673D81C5DE750E94C991ACA3465"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-17-secondary",
+        "sha256": "18b27813f94332a67adea06a6aee8ed71937f3b157338772e5545755232cc188",
+        "primary_fingerprints": [
+          "20861F88B77BEEC85CBC1069ED85FCE3F8DF67E6",
+          "C0CAA68E4BE2C2091C115783FD674780EBDA8D2F"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-18-primary",
+        "sha256": "75219d8980745d351ce39ec67d5f93bcc99213bf92409eae9a0539c19aea8665",
+        "primary_fingerprints": [
+          "7EFB8811DD11E380B679FCEDFF01125CDE7F38BD"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-18-secondary",
+        "sha256": "664c06f579d914f2cf25d05d4d581b8ddec77cae4f72f4020c3a9264b9d5ee71",
+        "primary_fingerprints": [
+          "62D6986A2639CF2E3790EE4568DCD160A4D647E9",
+          "A1F13278EE7828B6117978708726D3D821842FA3"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-19-primary",
+        "sha256": "294b5aed9e1dbb937ff46f699e1068c1c163a412e5d5ed561c7dcea1f7f4fe0d",
+        "primary_fingerprints": [
+          "CA81B2C85E4F4D4A1A3F723407477E65FB4B18E6"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-19-secondary",
+        "sha256": "e4d58f81c74faebdb9b564ce6d0ea6972491774f2369a59840f217fd1f273285",
+        "primary_fingerprints": [
+          "99D205C6FCAE2219962C682842DEA1D84454BA59",
+          "E6B0488A17738126A31075770562EB6FBA094068"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-20-primary",
+        "sha256": "f0ea85a5092d9ce1b58d9b8628c97a2dae41c1728ac9a4f99aa67ff8bc3646c5",
+        "primary_fingerprints": [
+          "C7C9A9C89153F20183CE7CBA2EB161FA246110C1"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-20-secondary",
+        "sha256": "bb89b050093ff4e74cb44933158f830c426fce14d3b929472984f769031d0cd5",
+        "primary_fingerprints": [
+          "C673DB7903220DDB5A333E936A831E6F431A1155",
+          "FF64B40253FA5A58B2506827DBEAE2E4EFE550F5"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-21-primary",
+        "sha256": "939e7a9643dc04988c9ace05513895bbd9cfd2a0f2027c381f59224cccb2a5fd",
+        "primary_fingerprints": [
+          "6596B8FBABDA5227A9C5B59E89AD4E8795A43F54"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-21-secondary",
+        "sha256": "133c6f9abcda61e3403b07c67f924236e8f1792a155048fab8472bac76bd213a",
+        "primary_fingerprints": [
+          "54721030D2F0449047E0E3B5A60208E284E02E98",
+          "9996E55FA5D418C86CEFF750636DEA19A0A7BADB"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-22-primary",
+        "sha256": "d674a74d34f328429322d82dbbfbe4d35d2f1d654617862419c493b2031b015b",
+        "primary_fingerprints": [
+          "C527EA07A9349B589C35E1BF11ADC0948E1431D5"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-22-secondary",
+        "sha256": "57872228cbc864ee01d38cadb6156811eb250207a3d234602e63544aa7c82f7d",
+        "primary_fingerprints": [
+          "38EC046F0FD78C66A996F5F5DB10DFD29A007DB4",
+          "B467FA46E2CE5FAC349910C2D8D1FA8CA29CB19C"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-23-primary",
+        "sha256": "73949563c58414eb5f0c9bdca633b8136affbf0fb299d94db21d33a39991a5e2",
+        "primary_fingerprints": [
+          "EF45510680FB02326B045AFB32474CF834EC9CBA"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-23-secondary",
+        "sha256": "fa975079002fdd06c24ae710b8f34763e351343ee91792232960f8185b69a0c7",
+        "primary_fingerprints": [
+          "01084DD88A5E6224F7A67B76B4BB871C873529B8",
+          "E291638FD00002C5D03B698994D2FA6941F772F6"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-24-primary",
+        "sha256": "872bcc59ecce8d87ba5da3f9d6d68c1cf88bed082a6b294194233abaae552602",
+        "primary_fingerprints": [
+          "5048BDBBA5E776E547B09CCC73BDE98381B46521"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-24-secondary",
+        "sha256": "28189b08e2d015fcb85afdbf44dac02a1adcc9b588b3c9e8fecae16e822d4e86",
+        "primary_fingerprints": [
+          "8C6E5A80A399BABE791985BAB8635EEB030D5AED",
+          "9F30659065F71E9E14D53F5619F8E5A49B586F97"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-25-primary",
+        "sha256": "74224a4803eab04d7c0860f67d614d402084c6fa3d5ac722258928a13b48be52",
+        "primary_fingerprints": [
+          "C437DCCD558A66A37D6F43724089D8F2FDB19C98"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-25-secondary",
+        "sha256": "d2885ede3ed81bc011e42ba676a0819bcf06432140983197e5bd40e5890464f9",
+        "primary_fingerprints": [
+          "7A48F20DAF29BA4ECD1D0A9F556E8F77A0582CC4",
+          "838BD48E1B70069F4111BDE91A185CDDE372E838"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-26-primary",
+        "sha256": "da6f5294c08c2fb20cafdd75100bec8d7497c36481100a4ea5f6925c5e8ab3ad",
+        "primary_fingerprints": [
+          "E641850B77DF435378D1D7E2812A6B4B64DAB85D"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-26-secondary",
+        "sha256": "5e530f7265dc09df0c2527eda3ff6e6ba77ece9615b5499ad0166b00ec73fc1c",
+        "primary_fingerprints": [
+          "05C3907924987BCFB7DD62D7C2B9EB475F6EB130",
+          "19AA0442249191098B3D80354560FD4D3B921D09"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-27-primary",
+        "sha256": "6b6f632c0af645f81e2daa7935591f5f581deb7b9c205149999809413334b6cc",
+        "primary_fingerprints": [
+          "860E19B0AFA800A1751881A6F55E7430F5282EE4"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-28-primary",
+        "sha256": "b13c6928a870b3ea45b62130ce3e8af907b0943a3e3aa2e82ff51e78b115ef3b",
+        "primary_fingerprints": [
+          "128CF232A9371991C8A65695E08E7E629DB62FB1"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-29-primary",
+        "sha256": "13aca23e2102a183cd3a83f9ae02abd9e6c4004465e6a1b2c29b818da1db836a",
+        "primary_fingerprints": [
+          "5A03B4DD8254ECA02FDA1637A20AA56B429476B4"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-30-primary",
+        "sha256": "ba3b4461455773ca5f95eff664312b353a0a2f5b2a90d505fc1c8a0643f6a9b0",
+        "primary_fingerprints": [
+          "F1D8EC98F241AAF20DF69420EF3C111FCFC659B9"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-31-primary",
+        "sha256": "2caa808c9116298ac79cc2c7f818dfe4bb9f2714915f4abdebb17c3fb3281569",
+        "primary_fingerprints": [
+          "7D22D5867F2A4236474BF7B850CB390B3C3359C4"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-32-primary",
+        "sha256": "40b4282664b0acee3f8f0949942e6399e1815a4d10e27e9eab01ea81c475ac72",
+        "primary_fingerprints": [
+          "97A1AE57C3A2372CCA3A4ABA6C13026D12C944D0"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-33-primary",
+        "sha256": "765c322c5371ddc418652a9e74d55cc85ff6298d6b8480d671fc92bb245a9dc8",
+        "primary_fingerprints": [
+          "963A2BEB02009608FE67EA4249FD77499570FF31"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-34-primary",
+        "sha256": "b45953df24c508516e95f43e559a5067b1cba1c622ab8d035dbe9df8b5d02190",
+        "primary_fingerprints": [
+          "8C5BA6990BDB26E19F2A1A801161AE6945719A39"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-35-primary",
+        "sha256": "cd84218d1c0450c7a4bab4bb32b2e1844529085f064a3a799b65e39b11c3f1d5",
+        "primary_fingerprints": [
+          "787EA6AE1147EEE56C40B30CDB4639719867C58F"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-36-primary",
+        "sha256": "8b7f5ac4313e208bd05799c357230a8143f76fe69fbab886cf537f18c857d9e7",
+        "primary_fingerprints": [
+          "53DED2CB922D8B8D9E63FD18999F7CBF38AB71F4"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-37-primary",
+        "sha256": "10c3691f1583c76133e6df2ae24676d8d398ac07ac4d495c0342257e7d14e648",
+        "primary_fingerprints": [
+          "ACB5EE4E831C74BB7C168D27F55AD3FB5323552A"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-38-primary",
+        "sha256": "2f0750970168f029a5790d24b0914f5c00767508bd1445391b6e593dcedc393f",
+        "primary_fingerprints": [
+          "6A51BBABBA3D5467B6171221809A8D7CEB10B464"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-39-primary",
+        "sha256": "5031a0845877afc9339f746e10944ebe968aa962d4632d6cb04d539d726d32fd",
+        "primary_fingerprints": [
+          "E8F23996F23218640CB44CBE75CF5AC418B8E74C"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-40-primary",
+        "sha256": "2f5d98e6fdee75b945e9868d9c5315340b57c9f14b9b869246aa8076b07ecc44",
+        "primary_fingerprints": [
+          "115DF9AEF857853EE8445D0A0727707EA15B79CC"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-41-primary",
+        "sha256": "e7f9a9b3b0f9eea83fc1766f286d13f6dbc3c5996616d84f298840d21664336f",
+        "primary_fingerprints": [
+          "466CF2D8B60BC3057AA9453ED0622462E99D6AD1"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-42-primary",
+        "sha256": "3d89e80b959de7741cd01526e1c8fa31a2471658c0570340f7a3c295ef9af239",
+        "primary_fingerprints": [
+          "B0F4950458F69E1150C6C5EDC8AC4916105EF944"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-43-primary",
+        "sha256": "2b1449a082d3264dda8e18369f04e9ac4163bf3f8cb530b0783dc2ab064a08ec",
+        "primary_fingerprints": [
+          "C6E7F081CF80E13146676E88829B606631645531"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-44-primary",
+        "sha256": "93642aec521a1e5e96dd715f7ae0ec0850ebc9de09a94ce03cae5263f26cc18a",
+        "primary_fingerprints": [
+          "36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-primary",
+        "sha256": "846912c73a910dab32da8ef0c0d68cb89d11ff514f598d2d1dd96d04d58b2425",
+        "primary_fingerprints": [
+          "4F50A6114CD5C6976A7F1179655A4B02F577861E"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-46-primary",
+        "sha256": "e71d442d3c8fc482a4780e32409742aa76fe93399224712ec62a7116f8263a1e",
+        "primary_fingerprints": [
+          "D924B10D3E810DABDD8B56B596E7E91491211FCE"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-47-primary",
+        "sha256": "077695481d0421ec61caa6967a2df85980213723489ee0469c1037f3b0bf0b70",
+        "primary_fingerprints": [
+          "B2E766FA50CA6FA2D5ED06FC09D879E09488FB64"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-7-primary",
+        "sha256": "407056e7104a1c06aae82b979c9a71689466ae5f183de4efbbd847744704ec71",
+        "primary_fingerprints": [
+          "ABDF689382432026A5CB9D396C73ABD5FB939E34",
+          "CAB44B996F27744E86127CDFB44269D04F2A6FD2"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-8-primary",
+        "sha256": "aa309134f5fd3f3ac568690d1c0ba86f128f50abb2d8215a0dbe488874a652d0",
+        "primary_fingerprints": [
+          "4FFF1F04010DEDCAE203591D62AEC3DC6DF2196F",
+          "5C9D27C3E130B4ED98D611C9550D73E39E198F60"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-9-secondary",
+        "sha256": "cf7d03c2736941fcae086ada7424981bdc3f00c5dfb16cfb984289516f18f3f0",
+        "primary_fingerprints": [
+          "25511D10968444F64433DD52989D4200C35E6C68",
+          "79A6E703877651343208AB32A8A3B731F613CBE8"
+        ],
+        "parse_status": "parsed"
+      },
+      {
+        "name": "usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-iot-2019",
+        "sha256": "de056c7d0129fdce8c8fe5b4ab5d2b4a8df3fc180ef5dfd7b8fe8ac0de60e732",
+        "primary_fingerprints": [
+          "C2A3FA9DC67F68B98BB543F47BB90722DBBDCF7C"
+        ],
+        "parse_status": "parsed"
+      }
+    ],
+    "rpm_database": {
+      "package_count": 249,
+      "packages": [
+        "7zip-0:26.03-1.fc45.aarch64",
+        "NetworkManager-1:1.58.1-3.fc45.aarch64",
+        "NetworkManager-libnm-1:1.58.1-3.fc45.aarch64",
+        "acl-0:2.4.0-2.fc45.aarch64",
+        "alternatives-0:1.33-6.fc45.aarch64",
+        "attr-0:2.6.0-2.fc45.aarch64",
+        "audit-libs-0:4.2.1-2.fc45.aarch64",
+        "authselect-0:1.8.0-1.fc45.aarch64",
+        "authselect-libs-0:1.8.0-1.fc45.aarch64",
+        "bash-0:5.3.15-2.fc45.aarch64",
+        "bash-color-prompt-0:0.7.1-4.fc45.noarch",
+        "bash-completion-1:2.18-1.fc45.noarch",
+        "bind-libs-32:9.18.50-35.fc45.aarch64",
+        "bind-utils-32:9.18.50-35.fc45.aarch64",
+        "bzip2-0:1.0.8-24.fc45.aarch64",
+        "bzip2-libs-0:1.0.8-24.fc45.aarch64",
+        "ca-certificates-0:2026.2.92_v9.0.319-2.fc45.noarch",
+        "coreutils-0:9.11-6.fc45.aarch64",
+        "coreutils-common-0:9.11-6.fc45.aarch64",
+        "cracklib-0:2.10.3-2.fc45.aarch64",
+        "cracklib-dicts-0:2.10.3-2.fc45.aarch64",
+        "crypto-policies-0:20260713-2.gitc42da77.fc45.noarch",
+        "cryptsetup-libs-0:2.8.8-1.fc45.aarch64",
+        "curl-0:8.21.0-6.fc45.aarch64",
+        "cyrus-sasl-lib-0:2.1.28-37.fc45.aarch64",
+        "dbus-1:1.16.2-6.fc45.aarch64",
+        "dbus-broker-0:37-9.fc45.aarch64",
+        "dbus-common-1:1.16.2-6.fc45.noarch",
+        "default-editor-0:9.2-1.fc45.noarch",
+        "device-mapper-0:1.02.217-2.fc45.aarch64",
+        "device-mapper-libs-0:1.02.217-2.fc45.aarch64",
+        "diffutils-0:3.12-6.fc45.aarch64",
+        "dnf5-0:5.4.6.0-3.fc45.aarch64",
+        "dnf5-plugins-0:5.4.6.0-3.fc45.aarch64",
+        "dns-root-data-0:2026260100-5.fc45.noarch",
+        "elfutils-libelf-0:0.196-1.fc45.aarch64",
+        "elfutils-libs-0:0.196-1.fc45.aarch64",
+        "expat-0:2.8.3-1.fc45.aarch64",
+        "fedora-gpg-keys-0:45-1.noarch",
+        "fedora-logos-0:42.0.1-6.fc45.noarch",
+        "fedora-release-common-0:45-13.noarch",
+        "fedora-release-container-0:45-13.noarch",
+        "fedora-release-identity-wsl-0:45-13.noarch",
+        "fedora-release-wsl-0:45-13.noarch",
+        "fedora-repos-0:45-1.noarch",
+        "file-0:5.48-3.fc45.aarch64",
+        "file-libs-0:5.48-3.fc45.aarch64",
+        "filesystem-0:3.18-59.fc45.aarch64",
+        "findutils-1:4.11.0-2.fc45.aarch64",
+        "fips-provider-0:1.5.2-3.fc45.aarch64",
+        "fmt-0:12.1.0-3.fc45.aarch64",
+        "fstrm-0:0.6.1-15.fc45.aarch64",
+        "gdbm-1:1.23-12.fc45.aarch64",
+        "gdbm-libs-1:1.23-12.fc45.aarch64",
+        "glib2-0:2.90.0-1.fc45.aarch64",
+        "glibc-0:2.44-1.fc45.aarch64",
+        "glibc-common-0:2.44-1.fc45.aarch64",
+        "glibc-langpack-en-0:2.44-1.fc45.aarch64",
+        "glibc-minimal-langpack-0:2.44-1.fc45.aarch64",
+        "gmp-1:6.3.0-6.fc45.aarch64",
+        "gnulib-l10n-0:20241231-4.fc45.noarch",
+        "gnupg2-0:2.4.9-18.fc45.aarch64",
+        "gnupg2-dirmngr-0:2.4.9-18.fc45.aarch64",
+        "gnupg2-gpg-agent-0:2.4.9-18.fc45.aarch64",
+        "gnupg2-gpgconf-0:2.4.9-18.fc45.aarch64",
+        "gnupg2-keyboxd-0:2.4.9-18.fc45.aarch64",
+        "gnupg2-verify-0:2.4.9-18.fc45.aarch64",
+        "gnutls-0:3.8.13-3.fc45.aarch64",
+        "gnutls-dane-0:3.8.13-3.fc45.aarch64",
+        "gpgme-0:2.0.1-6.fc45.aarch64",
+        "grep-0:3.12-4.fc45.aarch64",
+        "groff-base-0:1.24.1-2.fc45.aarch64",
+        "gzip-0:1.14-4.fc45.aarch64",
+        "hiredis-0:1.2.0-10.fc45.aarch64",
+        "hwdata-0:0.412-1.fc45.noarch",
+        "ima-evm-utils-libs-0:1.6.2-12.fc45.aarch64",
+        "iproute-0:7.0.0-2.fc45.aarch64",
+        "iputils-0:20250605-3.fc45.aarch64",
+        "json-c-0:0.18-9.fc45.aarch64",
+        "kbd-0:2.10.0-3.fc45.aarch64",
+        "kbd-legacy-0:2.10.0-3.fc45.noarch",
+        "kbd-misc-0:2.10.0-3.fc45.noarch",
+        "keyutils-libs-0:1.6.3-8.fc45.aarch64",
+        "kmod-0:34.2-6.fc45.aarch64",
+        "kmod-libs-0:34.2-6.fc45.aarch64",
+        "krb5-libs-0:1.22.2-9.fc45.aarch64",
+        "less-0:704-4.fc45.aarch64",
+        "libacl-0:2.4.0-2.fc45.aarch64",
+        "libarchive-0:3.8.9-2.fc45.aarch64",
+        "libassuan-0:2.5.7-6.fc45.aarch64",
+        "libattr-0:2.6.0-2.fc45.aarch64",
+        "libblkid-0:2.42.4-1.fc45.aarch64",
+        "libbpf-2:1.7.0-2.fc45.aarch64",
+        "libbrotli-0:1.2.1-1.fc45.aarch64",
+        "libcap-0:2.78-2.fc45.aarch64",
+        "libcap-ng-0:0.9.6-1.fc45.aarch64",
+        "libcbor-0:0.14.0-3.fc45.aarch64",
+        "libcom_err-0:1.47.4-2.fc45.aarch64",
+        "libcurl-0:8.21.0-6.fc45.aarch64",
+        "libdnf5-0:5.4.6.0-3.fc45.aarch64",
+        "libdnf5-cli-0:5.4.6.0-3.fc45.aarch64",
+        "libeconf-0:0.7.9-4.fc45.aarch64",
+        "libedit-0:3.1-60.20260512cvs.fc45.aarch64",
+        "libevent-0:2.1.13-1.fc45.aarch64",
+        "libfdisk-0:2.42.4-1.fc45.aarch64",
+        "libffi-0:3.5.2-3.fc45.aarch64",
+        "libfido2-0:1.17.0-5.fc45.aarch64",
+        "libfsverity-0:1.7-4.fc45.aarch64",
+        "libgcc-0:16.2.1-2.fc45.1.aarch64",
+        "libgcrypt-0:1.12.2-2.fc45.aarch64",
+        "libgomp-0:16.2.1-2.fc45.1.aarch64",
+        "libgpg-error-0:1.61-2.fc45.aarch64",
+        "libibverbs-0:64.0-3.fc45.aarch64",
+        "libidn2-0:2.3.8-4.fc45.aarch64",
+        "libksba-0:1.8.0-3.fc45.aarch64",
+        "liblastlog2-0:2.42.4-1.fc45.aarch64",
+        "libmaxminddb-0:1.14.0-1.fc45.aarch64",
+        "libmnl-0:1.0.5-10.fc45.aarch64",
+        "libmodulemd-0:2.15.3-3.fc45.aarch64",
+        "libmount-0:2.42.4-1.fc45.aarch64",
+        "libndp-0:1.9-6.fc45.aarch64",
+        "libnghttp2-0:1.69.0-6.fc45.aarch64",
+        "libnghttp3-0:1.18.0-1.fc45.aarch64",
+        "libnl3-0:3.12.0-4.fc45.aarch64",
+        "libnsl2-0:2.0.1-6.fc45.aarch64",
+        "libpcap-14:1.10.7-1.fc45.aarch64",
+        "libpipeline-0:1.5.8-5.fc45.aarch64",
+        "libpkgconf-0:2.5.1-2.fc45.aarch64",
+        "libpsl-0:0.23.1-1.fc45.aarch64",
+        "libpwquality-0:1.4.5-18.fc45.aarch64",
+        "librepo-0:1.21.2-2.fc45.aarch64",
+        "libseccomp-0:2.6.1-3.fc45.aarch64",
+        "libselinux-0:3.11-5.fc45.aarch64",
+        "libsemanage-0:3.11-4.fc45.aarch64",
+        "libsepol-0:3.11-2.fc45.aarch64",
+        "libsmartcols-0:2.42.4-1.fc45.aarch64",
+        "libsolv-0:0.7.40-2.fc45.aarch64",
+        "libssh-0:0.12.2-1.fc45.aarch64",
+        "libssh-config-0:0.12.2-1.fc45.noarch",
+        "libstdc++-0:16.2.1-2.fc45.1.aarch64",
+        "libtasn1-0:4.21.0-2.fc45.aarch64",
+        "libtirpc-0:1.3.8-0.fc45.aarch64",
+        "libtool-ltdl-0:2.5.4-11.fc45.aarch64",
+        "libunistring-0:1.1-12.fc45.aarch64",
+        "libusb1-0:1.0.30-2.fc45.aarch64",
+        "libuuid-0:2.42.4-1.fc45.aarch64",
+        "libuv-1:1.52.1-2.fc45.aarch64",
+        "libverto-0:0.3.2-13.fc45.aarch64",
+        "libxcrypt-0:4.5.2-4.fc45.aarch64",
+        "libxkbcommon-0:1.13.1-4.fc45.aarch64",
+        "libxml2-0:2.15.4-1.fc45.aarch64",
+        "libyaml-0:0.2.5-19.fc45.aarch64",
+        "libzstd-0:1.5.7-6.fc45.aarch64",
+        "lmdb-libs-0:0.9.34-3.fc45.aarch64",
+        "lsof-0:4.99.6-2.fc45.aarch64",
+        "lua-libs-0:5.5.1-2.fc45.aarch64",
+        "lz4-libs-0:1.10.0-5.fc45.aarch64",
+        "man-db-0:2.13.1-4.fc45.aarch64",
+        "man-pages-0:6.13-6.fc45.noarch",
+        "mpdecimal-0:4.0.1-4.fc45.aarch64",
+        "nano-0:9.2-1.fc45.aarch64",
+        "nano-default-editor-0:9.2-1.fc45.noarch",
+        "ncurses-base-0:6.6-3.fc45.noarch",
+        "ncurses-libs-0:6.6-3.fc45.aarch64",
+        "nettle-0:4.0-5.fc45.aarch64",
+        "ngtcp2-0:1.22.1-3.fc45.aarch64",
+        "ngtcp2-crypto-ossl-0:1.22.1-3.fc45.aarch64",
+        "nmap-ncat-4:7.92-12.fc45.aarch64",
+        "npth-0:1.8-5.fc45.aarch64",
+        "openldap-0:2.6.14-1.fc45.aarch64",
+        "openssh-0:10.5p1-1.fc45.aarch64",
+        "openssh-clients-0:10.5p1-1.fc45.aarch64",
+        "openssl-libs-1:4.0.3-1.fc45.aarch64",
+        "p11-kit-0:0.26.5-1.fc45.aarch64",
+        "p11-kit-trust-0:0.26.5-1.fc45.aarch64",
+        "pam-0:1.7.2-4.fc45.aarch64",
+        "pam-libs-0:1.7.2-4.fc45.aarch64",
+        "pciutils-0:3.15.0-2.fc45.aarch64",
+        "pciutils-libs-0:3.15.0-2.fc45.aarch64",
+        "pcre2-0:10.47-1.fc45.2.aarch64",
+        "pcre2-syntax-0:10.47-1.fc45.2.noarch",
+        "pkgconf-0:2.5.1-2.fc45.aarch64",
+        "pkgconf-m4-0:2.5.1-2.fc45.noarch",
+        "pkgconf-pkg-config-0:2.5.1-2.fc45.aarch64",
+        "popt-0:1.19-11.fc45.aarch64",
+        "procps-ng-0:4.0.6-2.fc45.aarch64",
+        "protobuf3-c-0:1.5.2-52.fc45.aarch64",
+        "psmisc-0:23.7-9.fc45.aarch64",
+        "publicsuffix-list-dafsa-0:20260624-2.fc45.noarch",
+        "python-pip-wheel-0:26.1.2-5.fc45.noarch",
+        "python-unversioned-command-0:3.15.0-1.fc45.noarch",
+        "python3-0:3.15.0-1.fc45.aarch64",
+        "python3-html2text-0:2025.4.15-8.fc45.noarch",
+        "python3-libs-0:3.15.0-1.fc45.aarch64",
+        "rdma-core-common-0:64.0-3.fc45.noarch",
+        "readline-0:8.3-6.fc45.aarch64",
+        "redhat-systemd-presets-0:102-3.fc45.noarch",
+        "redhat-systemd-presets-common-0:102-3.fc45.noarch",
+        "rpm-0:6.1.0-1.fc45.aarch64",
+        "rpm-build-libs-0:6.1.0-1.fc45.aarch64",
+        "rpm-libs-0:6.1.0-1.fc45.aarch64",
+        "rpm-sequoia-0:1.10.3-1.fc45.aarch64",
+        "rpm-sign-libs-0:6.1.0-1.fc45.aarch64",
+        "rsync-0:3.5.0-2.fc45.aarch64",
+        "sdbus-cpp-0:2.3.1-3.fc45.aarch64",
+        "sed-0:4.10-2.fc45.aarch64",
+        "setup-0:2.15.1-2.fc45.noarch",
+        "shadow-utils-2:4.20.0-2.fc45.aarch64",
+        "sqlite-libs-0:3.53.4-1.fc45.aarch64",
+        "sudo-0:1.9.17-16.p2.fc45.aarch64",
+        "symlinks-0:1.7-15.fc45.aarch64",
+        "systemd-0:262-3.fc45.aarch64",
+        "systemd-libs-0:262-3.fc45.aarch64",
+        "systemd-networkd-0:262-3.fc45.aarch64",
+        "systemd-pam-0:262-3.fc45.aarch64",
+        "systemd-resolved-0:262-3.fc45.aarch64",
+        "systemd-shared-0:262-3.fc45.aarch64",
+        "systemd-standalone-sysusers-0:262-3.fc45.aarch64",
+        "systemd-udev-0:262-3.fc45.aarch64",
+        "tar-2:1.35-10.fc45.aarch64",
+        "tcpdump-14:4.99.6-5.fc45.aarch64",
+        "time-0:1.9-29.fc45.aarch64",
+        "tpm2-tss-0:4.2.0-1.fc45.aarch64",
+        "traceroute-3:2.1.6-5.fc45.aarch64",
+        "tree-0:2.3.1-2.fc45.aarch64",
+        "tzdata-0:2026c-2.fc45.noarch",
+        "unbound-anchor-0:1.26.1-1.fc45.aarch64",
+        "unbound-libs-0:1.26.1-1.fc45.aarch64",
+        "unzip-0:6.0-71.fc45.aarch64",
+        "usbutils-0:019-3.fc45.aarch64",
+        "util-linux-0:2.42.4-1.fc45.aarch64",
+        "util-linux-core-0:2.42.4-1.fc45.aarch64",
+        "vim-data-2:9.2.1129-1.fc45.noarch",
+        "vim-minimal-2:9.2.1129-1.fc45.aarch64",
+        "wget2-0:2.2.1-3.fc45.aarch64",
+        "wget2-libs-0:2.2.1-3.fc45.aarch64",
+        "wget2-wget-0:2.2.1-3.fc45.aarch64",
+        "which-0:2.25-2.fc45.aarch64",
+        "whois-0:5.6.6-2.fc45.aarch64",
+        "whois-nls-0:5.6.6-2.fc45.noarch",
+        "wsl-setup-0:1.0.1-17.fc45.noarch",
+        "xkeyboard-config-0:2.48-4.fc45.noarch",
+        "xxhash-libs-0:0.8.4-1.fc45.aarch64",
+        "xz-libs-1:5.8.3-2.fc45.aarch64",
+        "zchunk-libs-0:1.5.4-1.fc45.aarch64",
+        "zip-0:3.0-46.fc45.aarch64",
+        "zlib-ng-compat-0:2.3.3-6.fc45.aarch64",
+        "zram-generator-0:1.2.1-6.fc45.aarch64",
+        "zram-generator-defaults-0:1.2.1-6.fc45.noarch"
+      ],
+      "nevra_manifest_sha256": "99510fb2a7737f7fcd41e6c7b482e1f869de6224a785b8f216a195a371dc8a5f",
+      "architecture_counts": {
+        "aarch64": 211,
+        "noarch": 38
+      },
+      "signed_package_count": 249,
+      "unsigned_package_count": 0,
+      "signature_key_ids": [
+        "f577861e"
+      ],
+      "database_path": "usr/lib/sysimage/rpm/rpmdb.sqlite"
+    }
+  }
+}

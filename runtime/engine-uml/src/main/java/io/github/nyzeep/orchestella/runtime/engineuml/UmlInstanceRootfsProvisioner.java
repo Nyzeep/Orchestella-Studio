@@ -69,6 +69,11 @@ public final class UmlInstanceRootfsProvisioner {
     public static final long DEFAULT_ARCH_PROVISION_TIMEOUT_MS = 1_500_000L;
     /** RPM-family assembly streams a glibc userspace and then verifies DNF/account policy. */
     public static final long DEFAULT_RPM_PROVISION_TIMEOUT_MS = 900_000L;
+    /**
+     * Fedora 45 streams 499,473,408 tar payload bytes over 23,915 entries, roughly twice the
+     * Rocky 9.9 seed, twice per provisioning run; the RPM timeout does not cover that on eMMC.
+     */
+    public static final long DEFAULT_FEDORA_PROVISION_TIMEOUT_MS = 1_200_000L;
     public static final long DEFAULT_STAGING_HEADROOM_BYTES = 16L * 1024L * 1024L;
     public static final long ARCH_MIN_ROOT_VOLUME_BYTES = 8L * 1024L * 1024L * 1024L;
     public static final long ARCH_DEFAULT_ROOT_VOLUME_BYTES = 12L * 1024L * 1024L * 1024L;
@@ -78,6 +83,9 @@ public final class UmlInstanceRootfsProvisioner {
     private static final long RPM_UPGRADE_HEADROOM_BYTES = 4L * 1024L * 1024L * 1024L;
     // Bounds Rocky's 239,973,172 payload bytes and 10,519 entries rounded to 4 KiB each.
     private static final long RPM_ARCHIVE_DATA_BLOCK_BYTES = 280L * 1024L * 1024L;
+    // Fedora 45 streams 499,473,408 tar payload bytes and 23,915 entries; the same
+    // payload-plus-4-KiB-per-entry rule rounded up to a 600 MiB block budget.
+    private static final long FEDORA_ARCHIVE_DATA_BLOCK_BYTES = 600L * 1024L * 1024L;
     private static final long RPM_MIN_EXT4_HEADROOM_BYTES = 512L * 1024L * 1024L;
     // 49,104 entries in the verified 2026-10 image, with regular payload rounded to 4 KiB.
     private static final long ARCH_ARCHIVE_DATA_BLOCK_BYTES = 2_193_645_568L;
@@ -85,6 +93,9 @@ public final class UmlInstanceRootfsProvisioner {
     private static final long ARCH_UPGRADE_HEADROOM_BYTES = 4L * 1024L * 1024L * 1024L;
     private static final long CANCELLATION_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
     private static final String PROVISION_STEP_PREFIX = "ORCHESTELLA_PROVISION_STEP=";
+
+    /** Guest-side context lines carried into the failure message (bounded, no secrets). */
+    private static final String PROVISION_DETAIL_PREFIX = "ORC_PROV_DETAIL=";
     private static final String PROVISION_FAILURE_PREFIX = "ORCHESTELLA_UML_PROVISION_FAIL ";
     private static final int PROVISION_MARKER_VERSION = 1;
     private static final int MAX_GUEST_OUTPUT_BYTES = 256 * 1024;
@@ -631,8 +642,9 @@ public final class UmlInstanceRootfsProvisioner {
             // The RPM rootfs is streamed twice from the cached seed, so the host only needs the
             // sparse volume, the ext4 metadata and the reserve for one full signed DNF upgrade.
             long metadataBytes = Math.max(RPM_MIN_EXT4_HEADROOM_BYTES, sparseCapacityBytes / 32L);
+            long dataBlockBytes = rpmArchiveDataBlockBytes(runtimeProfile.distroId());
             long upgradeReadyBytes =
-                    RPM_ARCHIVE_DATA_BLOCK_BYTES + metadataBytes + RPM_UPGRADE_HEADROOM_BYTES;
+                    dataBlockBytes + metadataBytes + RPM_UPGRADE_HEADROOM_BYTES;
             long minimumVolumeBytes = Math.max(RPM_MIN_ROOT_VOLUME_BYTES, upgradeReadyBytes);
             if (sparseCapacityBytes < minimumVolumeBytes) {
                 throw new ProvisionException(
@@ -663,7 +675,12 @@ public final class UmlInstanceRootfsProvisioner {
 
     /** Distributions whose userspace is an RPM database driven by DNF. */
     private static boolean isRpmFamily(String distroId) {
-        return "almalinux".equals(distroId) || "rocky".equals(distroId);
+        return "almalinux".equals(distroId) || "rocky".equals(distroId) || "fedora".equals(distroId);
+    }
+
+    /** Per-distro unpacked-payload budget; Fedora's release tar is twice Rocky's. */
+    private static long rpmArchiveDataBlockBytes(String distroId) {
+        return "fedora".equals(distroId) ? FEDORA_ARCHIVE_DATA_BLOCK_BYTES : RPM_ARCHIVE_DATA_BLOCK_BYTES;
     }
 
     private static Path validateTargetPath(Path rawTarget) throws ProvisionException {
@@ -930,7 +947,8 @@ public final class UmlInstanceRootfsProvisioner {
                     false);
             GuestProvisionSpec guestSpec = request.guestProvisionSpec();
             if (arch || rpmFamily) {
-                // Both snapshots ship an empty /etc/machine-id; every instance gets its own 0444 id.
+                // Arch ships an empty /etc/machine-id and the RPM seeds an uninitialized one;
+                // every instance gets its own 0444 id.
                 writeUtf8(
                         guestAssets.resolve("etc/machine-id"),
                         UUID.randomUUID().toString().replace("-", "") + "\n",
@@ -967,7 +985,7 @@ public final class UmlInstanceRootfsProvisioner {
                         0600,
                         false);
             }
-            if (guestSpec != null && guestSpec.hasMirrorConfig()) {
+            if (!arch && !rpmFamily && guestSpec != null && guestSpec.hasMirrorConfig()) {
                 Path aptStageDir = guestAssets.resolve("etc/apt");
                 Files.createDirectories(aptStageDir);
                 writeRawBytes(
@@ -1386,7 +1404,7 @@ public final class UmlInstanceRootfsProvisioner {
             sb.append("\"$BB\" rm -f /mnt/target/etc/shadow- /mnt/target/etc/gshadow- ")
                     .append("/mnt/target/etc/passwd- /mnt/target/etc/group- || fail_prov clear_account_backups $?\n");
         }
-        if (!arch && guestSpec != null && guestSpec.hasMirrorConfig()) {
+        if (!arch && !rpmFamily && guestSpec != null && guestSpec.hasMirrorConfig()) {
             String mirrorName = guestSpec.mirrorConfigFileName();
             sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt /mnt/target/var/lib/orchestella/apt-backup\n")
                     .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
@@ -1488,13 +1506,20 @@ public final class UmlInstanceRootfsProvisioner {
                 "$BB" mkdir -p /tmp/gnutar/mnt/target || fail_prov prepare_gnutar $?
                 bootstrap_gnutar() {
                     local prefix="$1"
+                    # Fedora 45 builds libselinux against libsepol.so.2 and libgcc_s; the
+                    # Rocky 9 closure predates that. libgcc_s.so.1 is a symlink to
+                    # libgcc_s-16-20260819.so.1, which the ".so.*" globs can never match, so
+                    # the whole name family is taken instead (device evidence 2026-12-01:
+                    # "error while loading shared libraries: libgcc_s.so.1").
                     stream_tar | "$BB" tar -xpf - -C /tmp/gnutar \\
                         "${prefix}bin" "${prefix}lib" "${prefix}lib64" "${prefix}sbin" \\
                         "${prefix}usr/bin/tar" \\
                         "${prefix}usr/lib/ld-linux-aarch64.so.1" \\
                         "${prefix}usr/lib64/libc.so.*" "${prefix}usr/lib64/libacl.so.*" \\
                         "${prefix}usr/lib64/libselinux.so.*" \\
-                        "${prefix}usr/lib64/libpcre2-8.so.*" 2>/dev/null || :
+                        "${prefix}usr/lib64/libpcre2-8.so.*" \\
+                        "${prefix}usr/lib64/libsepol.so.*" \\
+                        "${prefix}usr/lib64/libgcc_s*" 2>/dev/null || :
                 }
                 bootstrap_gnutar ./ || :
                 if [ ! -x /tmp/gnutar/usr/bin/tar ]; then
@@ -1503,10 +1528,31 @@ public final class UmlInstanceRootfsProvisioner {
                     bootstrap_gnutar '' || :
                 fi
                 check_decomp
-                "$BB" chroot /tmp/gnutar /usr/bin/tar --version >/dev/null || fail_prov gnutar_bootstrap $?
+                "$BB" chroot /tmp/gnutar /usr/bin/tar --version >/dev/null
+                bs_rc=$?
+                if [ "$bs_rc" -ne 0 ]; then
+                    # A 127 here is the loader talking, not tar: keep the closure listing and
+                    # the loader message so a missing soname or a lost symlink is visible.
+                    "$BB" echo "ORC_PROV_DETAIL=loader:$("$BB" chroot /tmp/gnutar /usr/bin/tar --version 2>&1 | "$BB" head -n 3 | "$BB" tr '\n' ' ')"
+                    "$BB" echo "ORC_PROV_DETAIL=lib64:$("$BB" ls /tmp/gnutar/usr/lib64 2>&1 | "$BB" tr '\n' ',')"
+                    "$BB" echo "ORC_PROV_DETAIL=lib:$("$BB" ls /tmp/gnutar/usr/lib 2>&1 | "$BB" tr '\n' ',')"
+                    "$BB" echo "ORC_PROV_DETAIL=roots:$("$BB" ls -l /tmp/gnutar 2>&1 | "$BB" tr '\n' ',')"
+                    fail_prov gnutar_bootstrap "$bs_rc"
+                fi
                 "$BB" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'
                 "$BB" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?
-                stream_tar | "$BB" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - --acls --xattrs --xattrs-include='*' --keep-directory-symlink -C /mnt/target
+                # CONFIG_EXT4_FS_SECURITY=y is on, while missing CONFIG_SECURITY_SELINUX /
+                # SELinux LSM in the current full-profile kernel causes security.selinux
+                # writes to return EOPNOTSUPP and GNU tar aborts extraction (Fedora 45 ships
+                # 20,612 labelled entries; Rocky 9 ships none). Gate exclusion dynamically on
+                # runtime SELinux LSM presence so a future SELinux-capable kernel preserves
+                # all security.selinux labels while non-SELinux kernels still preserve
+                # capabilities, ACLs, and user.* xattrs.
+                selinux_xattr_opt='--xattrs-exclude=security.selinux'
+                if [ -d /sys/fs/selinux ] || "$BB" grep -qw selinux /sys/kernel/security/lsm 2>/dev/null; then
+                    selinux_xattr_opt=''
+                fi
+                stream_tar | "$BB" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - --acls --xattrs --xattrs-include='*' $selinux_xattr_opt --keep-directory-symlink -C /mnt/target
                 tar_rc=$?
                 "$BB" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?
                 check_decomp
@@ -1519,7 +1565,17 @@ public final class UmlInstanceRootfsProvisioner {
                 "$BB" chroot /mnt/target /usr/bin/sh -c 'test -x /sbin/init' || fail_prov verify_native_init $?
                 "$BB" chroot /mnt/target /usr/sbin/usermod -p '!' root || fail_prov lock_snapshot_root $?
                 [ -f /mnt/target/etc/dnf/dnf.conf ] || fail_prov verify_dnf_config 1
-                [ -f /mnt/target/var/lib/rpm/rpmdb.sqlite ] || fail_prov verify_rpmdb 1
+                if [ ! -f /mnt/target/var/lib/rpm/rpmdb.sqlite ] && [ ! -f /mnt/target/usr/lib/sysimage/rpm/rpmdb.sqlite ]; then
+                    fail_prov verify_rpmdb 1
+                fi
+                repo_visible=0
+                for repo_dir in /mnt/target/etc/yum.repos.d /mnt/target/usr/share/dnf5/repos.d; do
+                    for repo_file in "$repo_dir"/*.repo; do
+                        [ -f "$repo_file" ] || continue
+                        repo_visible=1
+                    done
+                done
+                [ "$repo_visible" -eq 1 ] || fail_prov verify_dnf_repos 1
                 "$BB" mkdir -p /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf /mnt/target/var/log || fail_prov prepare_dnf_state $?
                 "$BB" chmod 0755 /mnt/target/var/lib/dnf /mnt/target/var/cache/dnf || fail_prov chmod_dnf_state $?
                 "$BB" rm -f /mnt/target/etc/machine-id || fail_prov clear_machine_id $?
@@ -1855,6 +1911,7 @@ public final class UmlInstanceRootfsProvisioner {
         String last = "";
         String lastFailure = "";
         String lastStep = "";
+        StringBuilder details = new StringBuilder();
         for (String line : log.split("\\r?\\n")) {
             if (!line.isBlank()) {
                 last = line.trim();
@@ -1862,12 +1919,17 @@ public final class UmlInstanceRootfsProvisioner {
                     lastFailure = last;
                 } else if (last.startsWith(PROVISION_STEP_PREFIX)) {
                     lastStep = last;
+                } else if (last.startsWith(PROVISION_DETAIL_PREFIX)) {
+                    // Guest-side context for an opaque step code (bootstrap closure, loader
+                    // message). Without it a 127 is indistinguishable from a missing lib.
+                    if (details.length() > 0) {
+                        details.append(" | ");
+                    }
+                    details.append(last.substring(PROVISION_DETAIL_PREFIX.length()));
                 }
             }
         }
-        if (!lastFailure.isEmpty()) {
-            return lastFailure;
-        }
-        return lastStep.isEmpty() ? last : lastStep;
+        String primary = lastFailure.isEmpty() ? (lastStep.isEmpty() ? last : lastStep) : lastFailure;
+        return details.length() == 0 ? primary : primary + " [" + details + "]";
     }
 }

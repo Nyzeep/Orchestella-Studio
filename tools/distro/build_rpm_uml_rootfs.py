@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze an AlmaLinux / Rocky Linux ARM64 container base into a UML rootfs.
+"""Freeze an RPM-based (AlmaLinux / Rocky Linux / Fedora) ARM64 container base into a UML rootfs.
 
 The output is the container userspace itself: layers are merged with OCI 1.1.1
 whiteout semantics and re-emitted byte-for-byte deterministically, with no
@@ -22,32 +22,41 @@ FIRST_VERIFIED_ON = "2026-11-30"
 
 def _parse_source(value: str) -> tuple[str, str]:
     kind, separator, target = value.partition(":")
-    if not separator or kind not in {"oci-archive", "registry"} or not target:
+    if not separator or kind not in {"oci-archive", "registry", "rootfs-tar"} or not target:
         raise oci.OciError("SOURCE_INVALID", value)
     return kind, target
 
 
-def build_lock(image: oci.OciImage, artifact: Path, inspection: dict, signing: dict | None) -> dict:
+def _repo_config_path(inspection: dict) -> str:
+    repos = inspection.get("repositories") or []
+    if repos and all(str(repo.get("source_file", "")).startswith("usr/share/dnf5/repos.d/") for repo in repos):
+        return "/usr/share/dnf5/repos.d"
+    return "/etc/yum.repos.d"
+
+
+def build_lock(image, artifact: Path, inspection: dict, signing: dict | None) -> dict:
     facts = oci.artifact_facts(artifact, inspection)
     layers = [
         {"digest": descriptor.digest, "size_bytes": descriptor.size,
          "media_type": descriptor.media_type, "diff_id": diff_id}
         for descriptor, diff_id in zip(image.layers, image.diff_ids)
     ]
-    return {
-        "schema_version": 1,
-        "distro_id": inspection["os_release"].get("ID"),
-        "version": inspection["os_release"].get("VERSION_ID"),
-        "architecture": "aarch64",
-        "first_verified_on": FIRST_VERIFIED_ON,
-        "package_manager": {
-            "id": "rpm-dnf",
-            "command": "dnf",
-            "config_path": "/etc/yum.repos.d",
-            "enabled_repository_ids": [repo["id"] for repo in inspection["repositories"] if repo["enabled"]],
-        },
-        "artifact": facts,
-        "source": {
+    manager = inspection["package_manager_facts"]
+    # ``/usr/bin/dnf`` points at dnf5 on Fedora 41+ and at the dnf4 shim on
+    # Alma/Rocky 9; the lock names the implementation it actually found.
+    dnf5 = manager["dnf5_is_default"]
+    dnf_binary = (manager["dnf_resolved_to"] or "/usr/bin/dnf").rsplit("/", 1)[-1]
+    if getattr(image, "source_kind", "") == "rootfs-tar":
+        source = {
+            "kind": image.source_kind,
+            "reference": image.reference,
+            "archive_sha256": image.archive_sha256,
+            "archive_size_bytes": image.archive_size_bytes,
+            "rootfs_type": "archive",
+            "release_signing": signing,
+        }
+    else:
+        source = {
             "kind": image.source_kind,
             "reference": image.reference,
             "index_digest": image.index_digest,
@@ -58,7 +67,23 @@ def build_lock(image: oci.OciImage, artifact: Path, inspection: dict, signing: d
             "rootfs_diff_ids": list(image.diff_ids),
             "layers": layers,
             "release_signing": signing,
+        }
+    return {
+        "schema_version": 2,
+        "distro_id": inspection["os_release"].get("ID"),
+        "version": inspection["os_release"].get("VERSION_ID"),
+        "architecture": "aarch64",
+        "first_verified_on": FIRST_VERIFIED_ON,
+        "package_manager": {
+            "id": "rpm-dnf5" if dnf5 else "rpm-dnf",
+            "command": dnf_binary,
+            "resolved_path": manager["dnf_resolved_to"],
+            "config_path": _repo_config_path(inspection),
+            "enabled_repository_ids": [repo["id"] for repo in inspection["repositories"] if repo["enabled"]],
         },
+        "distro_policy": oci.distro_policy_facts(inspection),
+        "artifact": facts,
+        "source": source,
         "rootfs_inspection": inspection,
     }
 
@@ -78,13 +103,14 @@ def _write_lock(path: Path, record: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True,
-                        help="oci-archive:<path> or registry:<repo>@sha256:<digest>")
+                        help="oci-archive:<path>, registry:<repo>@sha256:<digest> or rootfs-tar:<path>")
     parser.add_argument("--output", type=Path, required=True, help="rootfs tar.gz to write")
     parser.add_argument("--lock-out", type=Path, required=True, help="lock.json to write")
     parser.add_argument("--cache-dir", type=Path, default=None,
                         help="blob cache for registry sources (default: alongside the lock)")
     parser.add_argument("--checksum", type=Path, help="upstream CHECKSUM file (optional)")
-    parser.add_argument("--checksum-signature", type=Path, help="detached signature over CHECKSUM")
+    parser.add_argument("--checksum-signature", type=Path,
+                        help="detached signature over CHECKSUM (omit for a clearsigned CHECKSUM)")
     parser.add_argument("--release-key", type=Path, help="release public key used to sign CHECKSUM")
     parser.add_argument("--release-key-fingerprint", help="independently verified primary fingerprint")
     args = parser.parse_args()
@@ -92,25 +118,38 @@ def main() -> int:
     try:
         kind, target = _parse_source(args.source)
         signing = None
-        checksum_args = (args.checksum, args.checksum_signature, args.release_key, args.release_key_fingerprint)
-        if any(checksum_args):
-            if not all(checksum_args):
-                raise oci.OciError("CHECKSUM_ARGS_INCOMPLETE", "provide CHECKSUM, signature, release key and fingerprint")
-            if kind != "oci-archive":
-                raise oci.OciError("CHECKSUM_SOURCE_UNSUPPORTED", "signed CHECKSUM verification needs an oci-archive source")
-            signing = oci.verify_detached_checksum(
-                Path(target), args.checksum, args.checksum_signature, args.release_key,
-                expected_fingerprint=args.release_key_fingerprint,
-            )
+        required_checksum_args = (args.checksum, args.release_key, args.release_key_fingerprint)
+        if any(required_checksum_args) or args.checksum_signature:
+            if not all(required_checksum_args):
+                raise oci.OciError("CHECKSUM_ARGS_INCOMPLETE",
+                                   "provide CHECKSUM, release key and fingerprint (plus a signature when detached)")
+            if kind == "registry":
+                raise oci.OciError("CHECKSUM_SOURCE_UNSUPPORTED",
+                                   "signed CHECKSUM verification needs a local archive source")
+            if args.checksum_signature:
+                signing = oci.verify_detached_checksum(
+                    Path(target), args.checksum, args.checksum_signature, args.release_key,
+                    expected_fingerprint=args.release_key_fingerprint,
+                )
+            else:
+                signing = oci.verify_clearsigned_checksum(
+                    Path(target), args.checksum, args.release_key,
+                    expected_fingerprint=args.release_key_fingerprint,
+                )
         if kind == "oci-archive":
             image = oci.load_image_from_archive(Path(target))
+        elif kind == "rootfs-tar":
+            image = oci.load_rootfs_tar(Path(target))
         else:
             if "@sha256:" not in target:
                 raise oci.OciError("REGISTRY_DIGEST_REQUIRED", target)
             cache_dir = args.cache_dir or args.lock_out.parent / ".oci-cache"
             image = oci.load_image_from_registry(target, cache_dir)
         try:
-            stats = oci.write_rootfs(image, args.output)
+            if kind == "rootfs-tar":
+                stats = oci.reemit_rootfs_tar(Path(target), args.output)
+            else:
+                stats = oci.write_rootfs(image, args.output)
         finally:
             image.store.close()
         inspection = oci.inspect_rootfs(args.output)
@@ -119,17 +158,12 @@ def main() -> int:
 
         summary = {
             "artifact": record["artifact"],
-            "source": {
-                "kind": image.source_kind,
-                "reference": image.reference,
-                "index_digest": image.index_digest,
-                "platform_manifest_digest": image.manifest_digest,
-                "config_digest": image.config_digest,
-                "layers": record["source"]["layers"],
-            },
+            "source": {key: value for key, value in record["source"].items() if key != "release_signing"},
             "entries_read_across_layers": stats["entries_read"],
             "package_count": inspection["rpm_database"]["package_count"],
             "os_release": inspection["os_release"],
+            "package_manager": record["package_manager"],
+            "distro_policy": record["distro_policy"],
             "init_mode": inspection["init_mode"],
         }
         print(json.dumps(summary, indent=2))

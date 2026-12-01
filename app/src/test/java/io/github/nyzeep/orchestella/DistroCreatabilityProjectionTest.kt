@@ -115,21 +115,64 @@ class DistroCreatabilityProjectionTest {
         )
         assertTrue(downloadDisabled.refusalReason?.contains("disabled") == true)
 
-        // 2. Non-UML-catalogued DistroCatalogRegistry distro under USER_MODE_KERNEL uses real manifest metadata.
-        val fedoraManifest = DistroCatalogRegistry.getInstance().require("fedora")
-        val fedoraUnderUml = DistroCreatabilityProjection.evaluateForStrategy(
+        // 2. Fedora now has a UML full-profile QA candidate, so USER_MODE_KERNEL must project the
+        //    45 seed instead of the registry's 43 QEMU base and must still refuse the fast profile.
+        val fedoraSeed = io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog.fedoraUmlFull()
+        val fedoraFast = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             distroId = "fedora",
             filesDir = filesDir,
             isolatedQaEnabled = true,
             umlRootfsDownloadEnabled = true,
         )
-        assertFalse(fedoraUnderUml.creatable)
-        assertEquals(fedoraManifest.rootfsFileName(), fedoraUnderUml.rootfsFileName)
-        assertEquals(fedoraManifest.sha256(), fedoraUnderUml.expectedSha256)
-        assertEquals(fedoraManifest.sizeBytes(), fedoraUnderUml.expectedSizeBytes)
+        assertFalse(fedoraFast.creatable)
+        assertEquals("45", fedoraFast.version)
+        assertEquals(fedoraSeed.rootfsFileName(), fedoraFast.rootfsFileName)
+        assertEquals(fedoraSeed.sha256(), fedoraFast.expectedSha256)
+        assertEquals(fedoraSeed.sizeBytes(), fedoraFast.expectedSizeBytes)
+        assertTrue(
+            fedoraFast.missingRequirements.containsAll(
+                listOf(
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_PIDS,
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX,
+                ),
+            ),
+        )
 
-        // 3. Unregistered Alpine under SOFTWARE_VIRTUALIZATION fails closed without leaking UML summary.
+        val fedoraFull = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "fedora",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertFalse(fedoraFull.creatable)
+        assertEquals("45", fedoraFull.version)
+        assertEquals(fedoraSeed.rootfsFileName(), fedoraFull.rootfsFileName)
+        assertEquals(fedoraSeed.sha256(), fedoraFull.expectedSha256)
+        assertTrue(
+            fedoraFull.missingRequirements.contains(
+                UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX,
+            ),
+        )
+        assertTrue(fedoraFull.refusalReason?.contains("Fedora 45") == true)
+
+        // 3. A registry-only distro with no UML verdict still projects real manifest metadata.
+        val opensuseManifest = DistroCatalogRegistry.getInstance().require("opensuse")
+        val opensuseUnderUml = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "opensuse",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+        )
+        assertFalse(opensuseUnderUml.creatable)
+        assertEquals(opensuseManifest.rootfsFileName(), opensuseUnderUml.rootfsFileName)
+        assertEquals(opensuseManifest.sha256(), opensuseUnderUml.expectedSha256)
+        assertEquals(opensuseManifest.sizeBytes(), opensuseUnderUml.expectedSizeBytes)
+
+        // 4. Unregistered Alpine under SOFTWARE_VIRTUALIZATION fails closed without leaking UML summary.
         val alpineUnderQemu = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
             distroId = "alpine",
@@ -141,7 +184,7 @@ class DistroCreatabilityProjectionTest {
         assertEquals("", alpineUnderQemu.rootfsFileName)
         assertTrue(alpineUnderQemu.refusalReason?.contains("DistroCatalogRegistry") == true)
 
-        // 4. Single-source pin consistency across UmlDistroCapabilityCatalog, UmlKernelAssets, and DistroCatalogRegistry.
+        // 5. Single-source pin consistency across UmlDistroCapabilityCatalog, UmlKernelAssets, and DistroCatalogRegistry.
         val profile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64
         val alpineVerdict = UmlDistroCapabilityCatalog.evaluate("alpine", profile)
         assertEquals(UmlKernelAssets.FastProfile.ROOTFS_TAR, alpineVerdict.expectedFileName())

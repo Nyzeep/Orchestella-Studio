@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.runtime.engineuml;
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialAlmaLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialArchCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import java.io.IOException;
 import java.util.List;
@@ -162,6 +163,14 @@ public final class UmlDistroCapabilityCatalog {
                     "Rocky Linux DNF",
                     "/etc/dnf/dnf.conf",
                     "https://dl.rockylinux.org/pub/rocky/9/BaseOS/aarch64/os/",
+                    true),
+            "fedora",
+            new PackageManagerSpec(
+                    "fedora-dnf5",
+                    "dnf5",
+                    "Fedora DNF5",
+                    "/etc/dnf/dnf.conf",
+                    "https://dl.fedoraproject.org/pub/fedora/linux/",
                     true));
 
     public static PackageManagerSpec packageManagerSpecFor(String distroId) {
@@ -171,7 +180,8 @@ public final class UmlDistroCapabilityCatalog {
 
     private static final Map<String, DistroManifest> RPM_FULL_PROFILE_MANIFESTS = Map.of(
             "almalinux", OfficialAlmaLinuxCatalog.almalinuxUmlFull(),
-            "rocky", OfficialRockyLinuxCatalog.rockyUmlFull());
+            "rocky", OfficialRockyLinuxCatalog.rockyUmlFull(),
+            "fedora", OfficialFedoraCatalog.fedoraUmlFull());
 
     /** Native-init RPM seeds used by the full-profile QA path. */
     public static DistroManifest rpmFullProfileManifest(String distroId) {
@@ -273,7 +283,23 @@ public final class UmlDistroCapabilityCatalog {
                             KernelRequirementGap.MISSING_PSI,
                             KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
                             KernelRequirementGap.MISSING_SECURITY_SELINUX),
-                    "Rocky Linux 9.9 with native systemd needs the full-profile cgroup, namespace, autofs, BPF and PSI features. The fast kernel lacks those features and the SELinux LSM."));
+                    "Rocky Linux 9.9 with native systemd needs the full-profile cgroup, namespace, autofs, BPF and PSI features. The fast kernel lacks those features and the SELinux LSM."),
+            "fedora",
+            manifestVerdict(rpmFullProfileManifest("fedora"),
+                    KernelProfile.FAST_UP_ARM64,
+                    DistroProfileStatus.REFUSED,
+                    0,
+                    List.of(
+                            KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                            KernelRequirementGap.MISSING_CGROUP_PIDS,
+                            KernelRequirementGap.MISSING_USER_NS,
+                            KernelRequirementGap.MISSING_PID_NS,
+                            KernelRequirementGap.MISSING_AUTOFS_FS,
+                            KernelRequirementGap.MISSING_BPF_SYSCALL,
+                            KernelRequirementGap.MISSING_PSI,
+                            KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "Fedora 45 carries native systemd and dnf5: fast-up-arm64 lacks the cgroup, namespace, autofs, bpf and PSI options systemd needs, the kernel has no SELinux LSM, and the rootfs carries no /bin/busybox init contract."));
 
     private static final Map<String, DistroGateVerdict> FULL_SMP_VERDICTS = Map.of(
             "alpine",
@@ -333,7 +359,16 @@ public final class UmlDistroCapabilityCatalog {
                     List.of(
                             KernelRequirementGap.UNVERIFIED_ON_PROFILE,
                             KernelRequirementGap.MISSING_SECURITY_SELINUX),
-                    "Rocky Linux 9.9 derived from its signed release with a pinned BaseOS systemd transaction is a 4 KB full-profile QA candidate. SELinux policy enforcement requires kernel support and a userspace policy."));
+                    "Rocky Linux 9.9 derived from its signed release with a pinned BaseOS systemd transaction is a 4 KB full-profile QA candidate. SELinux policy enforcement requires kernel support and a userspace policy."),
+            "fedora",
+            manifestVerdict(rpmFullProfileManifest("fedora"),
+                    KernelProfile.FULL_SMP_ARM64,
+                    DistroProfileStatus.QA_CANDIDATE,
+                    4096,
+                    List.of(
+                            KernelRequirementGap.UNVERIFIED_ON_PROFILE,
+                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "Fedora 45 from the signed Fedora-WSL-Base release tarball is a 4 KB full-profile QA candidate: native systemd (/sbin/init -> /usr/lib/systemd/systemd) and dnf5 over signed RPMs. The seed archive retains 20,612 security.selinux labels but ships no /etc/selinux/config and no policy store, and the full-profile kernel exposes no SELinux LSM."));
 
     private static DistroGateVerdict manifestVerdict(
             DistroManifest manifest,
@@ -409,7 +444,8 @@ public final class UmlDistroCapabilityCatalog {
                 verdicts.get("ubuntu"),
                 verdicts.get("arch"),
                 verdicts.get("almalinux"),
-                verdicts.get("rocky"));
+                verdicts.get("rocky"),
+                verdicts.get("fedora"));
     }
 
     private record DistroRuntimeSpec(
@@ -476,7 +512,18 @@ public final class UmlDistroCapabilityCatalog {
                     true,
                     true,
                     768,
-                    UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS));
+                    UmlInstanceRootfsProvisioner.DEFAULT_RPM_PROVISION_TIMEOUT_MS),
+            // The Fedora 45 seed expands to 459,032,054 payload bytes (vs 239,973,172 for Rocky),
+            // so the guest needs a full 1024 MB of page cache for the two streaming tar passes and
+            // the dnf5/RPM database; 768 MB leaves too little headroom for the extractor closure.
+            "fedora",
+            new DistroRuntimeSpec(
+                    UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ,
+                    "/sbin/init",
+                    true,
+                    true,
+                    1024,
+                    UmlInstanceRootfsProvisioner.DEFAULT_FEDORA_PROVISION_TIMEOUT_MS));
 
     /**
      * Resolves the converged runtime profile (rootfs archive format, native init path, provisioning
