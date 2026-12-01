@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_LOCK = ROOT / "tools/distro/arch-2026-10-uml-arm64-rootfs.lock.json"
 PROBE_SCRIPT = Path(__file__).with_name("w0207_arch_guest.sh")
 ACTION = "w0207_arch_lifecycle"
+QA_PURPOSE = "w0207"
 
 
 def require_physical_4k_arm64(profile: dict) -> None:
@@ -137,8 +138,9 @@ def run(args: argparse.Namespace) -> int:
     require_pinned_archive(args.arch_tar, artifact)
     check_sandbox_probe(args.sandbox_probe)
     check_guest_script(PROBE_SCRIPT)
+    qa_purpose = getattr(args, "qa_purpose", None) or QA_PURPOSE
     target = qa.resolve_qa_target(
-        purpose="w0207", package=None, default_purpose="w0207",
+        purpose=qa_purpose, package=None, default_purpose=QA_PURPOSE,
         instrumentation_class=previous.INSTRUMENTATION_CLASS,
     )
     apk_proof = qa.verify_qa_apk_pair(args.app_apk, args.test_apk, target)
@@ -232,6 +234,7 @@ def main() -> int:
     parser.add_argument("--adb")
     parser.add_argument("--serial")
     parser.add_argument("--device-alias", default="device-4k")
+    parser.add_argument("--qa-purpose", default=QA_PURPOSE, help=f"isolated QA package purpose (default {QA_PURPOSE})")
     for argument in ("app-apk", "test-apk", "arch-tar", "sandbox-probe", "evidence-dir"):
         parser.add_argument("--" + argument, type=Path, required=True)
     try:

@@ -476,12 +476,14 @@ def run(args: argparse.Namespace) -> int:
         receipt["seed"] = dict(artifact)
         require_pinned_seed(args.seed, artifact)
         check_guest_script(args.guest_script)
+        qa_purpose = getattr(args, "qa_purpose", None) or QA_PURPOSE
         target = qa.resolve_qa_target(
-            purpose=QA_PURPOSE,
+            purpose=qa_purpose,
             package=None,
             default_purpose=QA_PURPOSE,
             instrumentation_class=previous.INSTRUMENTATION_CLASS,
         )
+        receipt["qa_package"] = target.app_package
         apk_proof = qa.verify_qa_apk_pair(args.apk, args.test_apk, target)
         receipt["app_apk_sha256"] = apk_proof["app_apk"]["sha256"]
         receipt["test_apk_sha256"] = apk_proof["test_apk"]["sha256"]
@@ -499,8 +501,8 @@ def run(args: argparse.Namespace) -> int:
         if previous._check_residual_processes(adb, cleanup=False):
             raise W0208Failure("DEVICE_BUSY", "W02·08 requires an idle device before staging")
         installed = list_qa_packages(adb)
-        require_qa_package(installed)
-        receipt["qa_sibling_packages"] = sibling_qa_packages(installed)
+        require_qa_package(installed, expected=target.app_package)
+        receipt["qa_sibling_packages"] = sibling_qa_packages(installed, expected=target.app_package)
         qa.verify_installed_qa_candidate(
             adb,
             target=target,
@@ -594,6 +596,7 @@ def main() -> int:
     parser.add_argument("--serial")
     parser.add_argument("--distro", choices=LOCKS, default="almalinux")
     parser.add_argument("--device-alias", default=DEFAULT_DEVICE_ALIAS)
+    parser.add_argument("--qa-purpose", default=QA_PURPOSE, help=f"isolated QA package purpose (default {QA_PURPOSE})")
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--test-apk", type=Path, required=True)
     parser.add_argument("--seed", type=Path, required=True)
