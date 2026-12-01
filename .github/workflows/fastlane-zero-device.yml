@@ -160,8 +160,17 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses || true
-            if ! "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"; then
-              echo "::error::sdkmanager could not install platforms;android-36 and build-tools;36.1.0"
+            sdk_ok=0
+            for attempt in 1 2 3; do
+              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"; then
+                sdk_ok=1
+                break
+              fi
+              echo "::warning::sdkmanager attempt $attempt failed; retrying in 10s"
+              sleep 10
+            done
+            if [ "$sdk_ok" != 1 ]; then
+              echo "::error::sdkmanager could not install platforms;android-36 and build-tools;36.1.0 after 3 attempts"
               exit 1
             fi
           fi
@@ -243,8 +252,17 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses || true
-            if ! "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
-              echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973"
+            sdk_ok=0
+            for attempt in 1 2 3; do
+              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
+                sdk_ok=1
+                break
+              fi
+              echo "::warning::sdkmanager attempt $attempt failed; retrying in 10s"
+              sleep 10
+            done
+            if [ "$sdk_ok" != 1 ]; then
+              echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973 after 3 attempts"
               exit 1
             fi
           fi
@@ -268,6 +286,7 @@ jobs:
           ./gradlew :app:assembleDebug :app:verifyFastlaneToolboxApk \
             -Porchestella.assets.allowMissingPayload=true \
             -Porchestella.fastlane.toolboxDir=build/fastlane-toolbox \
+            -Porchestella.repositories.useAliyunMirror=true \
             --no-daemon --stacktrace
 
       - name: Verify APK 16 KB ELF segments and zipalign
