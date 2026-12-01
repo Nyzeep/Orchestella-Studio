@@ -2501,7 +2501,7 @@ public final class UmlInstanceLauncherContractTest {
         assertFalse(umlSpawned.get());
 
         // 2. Replace libuml_kernel_full.so with tampered bytes -> UmlPayloadVerificationException(SHA256_MISMATCH).
-        Files.write(fullKernelPath, "TAMPERED_FULL_KERNEL".getBytes(StandardCharsets.UTF_8));
+        writeExecutablePayload(fullKernelPath, "TAMPERED_FULL_KERNEL");
         InstanceLaunchCoordinator.LaunchOutcome tamperedKernel = coordinatorWithFallback.launch(store.load(debian.id()));
         assertTrue(tamperedKernel instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
         Throwable tamperedFailure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) tamperedKernel).getFailure();
@@ -2754,13 +2754,21 @@ public final class UmlInstanceLauncherContractTest {
                 instanceof ExecutionPolicyContract.ExecutionPolicyRefusalException);
     }
 
+    private static void writeExecutablePayload(Path path, String contents) throws IOException {
+        File payload = Files.writeString(path, contents, StandardCharsets.UTF_8).toFile();
+        if (!payload.canExecute()) {
+            assertTrue("Could not mark fixture executable: " + path.getFileName(),
+                    payload.setExecutable(true));
+        }
+    }
+
     private static Map<String, String> writeFullAndFastBinaries(Path nativeDir) throws IOException {
-        Files.write(nativeDir.resolve("libuml_kernel.so"), "fast-k".getBytes(StandardCharsets.UTF_8));
-        Files.write(nativeDir.resolve("libuml_stub.so"), "fast-s".getBytes(StandardCharsets.UTF_8));
+        writeExecutablePayload(nativeDir.resolve("libuml_kernel.so"), "fast-k");
+        writeExecutablePayload(nativeDir.resolve("libuml_stub.so"), "fast-s");
         Path fullKernel = nativeDir.resolve("libuml_kernel_full.so");
         Path fullStub = nativeDir.resolve("libuml_stub_full.so");
-        Files.write(fullKernel, "full-k-w0202".getBytes(StandardCharsets.UTF_8));
-        Files.write(fullStub, "full-s-w0202".getBytes(StandardCharsets.UTF_8));
+        writeExecutablePayload(fullKernel, "full-k-w0202");
+        writeExecutablePayload(fullStub, "full-s-w0202");
         Map<String, String> pins = new LinkedHashMap<>();
         pins.put("libuml_kernel_full.so", UmlKernelAssets.sha256Hex(fullKernel.toFile()));
         pins.put("libuml_stub_full.so", UmlKernelAssets.sha256Hex(fullStub.toFile()));

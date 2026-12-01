@@ -196,10 +196,10 @@ jobs:
       - name: Fetch pinned JUnit for the E2E harness
         run: |
           mkdir -p /tmp/fl-junit
-          curl -fsSLo /tmp/fl-junit/junit-4.13.2.jar \
-            https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar
-          curl -fsSLo /tmp/fl-junit/hamcrest-core-1.3.jar \
-            https://repo1.maven.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar
+          curl --retry 3 --retry-all-errors -fsSLo /tmp/fl-junit/junit-4.13.2.jar \
+            https://repo.maven.apache.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar
+          curl --retry 3 --retry-all-errors -fsSLo /tmp/fl-junit/hamcrest-core-1.3.jar \
+            https://repo.maven.apache.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar
           echo "8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3  /tmp/fl-junit/junit-4.13.2.jar" | sha256sum -c -
           echo "66fdef91e9739348df7a096aa384a5685f4e875584cce89386a7a47251c4d8e9  /tmp/fl-junit/hamcrest-core-1.3.jar" | sha256sum -c -
 

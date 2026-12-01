@@ -193,7 +193,7 @@ public final class SocketPortForwarderDiagnosticsTest {
             assertTrue(forwarder.isApplied(redescribed), "description-only update updates active rule");
             forwarder.removeRule(redescribed);
             assertTrue(!forwarder.isApplied(redescribed), "removed rule must report not applied");
-            assertTrue(!isConnectable(hostPort), "revocation releases the listener");
+            await(() -> !isConnectable(hostPort), "revocation releases the listener");
         }
     }
 
