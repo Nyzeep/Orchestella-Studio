@@ -909,12 +909,14 @@ def run(args: argparse.Namespace) -> int:
             "guest_script_sha256": guest_script_sha256,
             "snapshot_lock_sha256": receipt["snapshot_lock_sha256"],
         }
+        qa_purpose = getattr(args, "qa_purpose", None) or QA_PURPOSE
         target = qa.resolve_qa_target(
-            purpose=QA_PURPOSE,
+            purpose=qa_purpose,
             package=None,
             default_purpose=QA_PURPOSE,
             instrumentation_class=previous.INSTRUMENTATION_CLASS,
         )
+        receipt["qa_package"] = target.app_package
         apk_proof = qa.verify_qa_apk_pair(args.apk, args.test_apk, target)
         receipt["full_kernel_payload"] = provenance.extract_apk_builtin_payload_digests(args.apk)
 
@@ -936,8 +938,8 @@ def run(args: argparse.Namespace) -> int:
         if previous._check_residual_processes(adb, cleanup=False):
             raise W0209Failure("DEVICE_BUSY", "W02·09 requires an idle device before staging")
         installed = list_qa_packages(adb)
-        require_qa_package(installed)
-        receipt["qa_sibling_packages"] = sibling_qa_packages(installed)
+        require_qa_package(installed, expected=target.app_package)
+        receipt["qa_sibling_packages"] = sibling_qa_packages(installed, expected=target.app_package)
         qa.verify_installed_qa_candidate(
             adb,
             target=target,
@@ -1060,6 +1062,7 @@ def main() -> int:
         help=f"non-sensitive device alias recorded in evidence (default {DEFAULT_DEVICE_ALIAS})",
     )
     parser.add_argument("--adb", default=None, help="adb executable (default: from PATH)")
+    parser.add_argument("--qa-purpose", default=QA_PURPOSE, help=f"isolated QA package purpose (default {QA_PURPOSE})")
     parser.add_argument("--guest-script", type=Path, default=GUEST_SCRIPT)
     parser.add_argument("--skip-saf", action="store_true", help="skip export/import restore (degraded pass)")
     try:

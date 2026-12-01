@@ -158,10 +158,12 @@ public final class W0105FullValidationProbe extends Instrumentation {
             w0208SkipSaf = "true".equalsIgnoreCase(arguments.getString("skip_saf", "false"));
             w0208Distro = arguments.getString("distro", "almalinux");
             // W02·08 passes w0208_run_token, W02·09 passes w0209_run_token, W02·10 passes
-            // w0210_run_token; whichever is present seeds the shared 32-hex run token.
-            w0208RunToken = arguments.getString("w0210_run_token",
-                    arguments.getString("w0209_run_token",
-                            arguments.getString("w0208_run_token", "")));
+            // w0210_run_token, W02·11 passes w0211_run_token; whichever is present seeds the
+            // shared 32-hex run token.
+            w0208RunToken = arguments.getString("w0211_run_token",
+                    arguments.getString("w0210_run_token",
+                            arguments.getString("w0209_run_token",
+                                    arguments.getString("w0208_run_token", ""))));
         }
         start();
     }
@@ -225,6 +227,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                             "W02.10 only drives the opensuse lifecycle, got: " + w0208Distro);
                     runRpmLifecycle(target, result, W0210_OPENSUSE, "opensuse");
                 }
+                case "w0211_multi_instance_isolation" -> runW0211MultiInstanceIsolation(target, result);
                 default -> throw new IllegalArgumentException("unknown action: " + action);
             }
             result.putString("w0105_status", "PASS");
@@ -326,6 +329,248 @@ public final class W0105FullValidationProbe extends Instrumentation {
             out.putString("w0105_summary", "normal_entry_qa_metadata_and_fail_closed_ok");
         } finally {
             deleteTreeBestEffort(entryRoot);
+        }
+    }
+
+    private void runW0211MultiInstanceIsolation(Context target, Bundle out) throws Exception {
+        reportStage("w0211_iso_init");
+        Path filesDir = target.getFilesDir().toPath();
+        Path distroInputsDir = filesDir.resolve("distro-inputs");
+        stageAlpineIfMissing(target, distroInputsDir.resolve(ALPINE_TAR));
+
+        Path probeRoot = filesDir.resolve("w0211-multi-isolation");
+        deleteTreeBestEffort(probeRoot);
+        Files.createDirectories(probeRoot);
+
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(
+                Files.createDirectories(probeRoot.resolve("instances")));
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        Path rootsDir = Files.createDirectories(probeRoot.resolve("roots"));
+        Path runtimeRoot = Files.createDirectories(probeRoot.resolve("runtime"));
+
+        IsolatedQaExecutionEntry qa = new IsolatedQaExecutionEntry();
+        InstanceLifecycle.Instance instA = qa.createStandaloneUmlInstance(
+                store, controller, rootsDir, "w0211-iso-a", 512);
+        InstanceLifecycle.Instance instB = qa.createStandaloneUmlInstance(
+                store, controller, rootsDir, "w0211-iso-b", 512);
+
+        require(!instA.id().equals(instB.id()), "w0211 expected distinct instance ids");
+        require(!instA.rootVolume().equals(instB.rootVolume()), "w0211 expected distinct root volumes");
+        require(!instA.bridgeToken().equals(instB.bridgeToken()), "w0211 expected distinct bridge tokens");
+        require("w0211-iso-a".equals(instA.hostname()) && "w0211-iso-b".equals(instB.hostname()),
+                "w0211 expected distinct hostnames");
+        require(instA.hardwareConfig().ramMegabytes() == 512 && instB.hardwareConfig().ramMegabytes() == 512,
+                "w0211 expected 512 MiB memory per instance");
+
+        String genA = null;
+        String genB = null;
+        ExecutionSession sessionA = null;
+        ExecutionSession sessionB = null;
+        LoopbackEndpointRegistry endpointRegistry = LoopbackEndpointRegistry.defaultRegistry();
+        LoopbackEndpointRegistry.EndpointLease leaseA = null;
+        LoopbackEndpointRegistry.EndpointLease leaseB = null;
+        RuntimeProcessSupervisor.StopResult stopA;
+        RuntimeProcessSupervisor.StopResult stopB;
+        boolean isoBAliveAfterAStop = false;
+
+        try {
+            UmlInstanceLauncher launcher = new UmlInstanceLauncher(target, store);
+
+            // 1. Start instance A (Alpine FAST_UP_ARM64) under multi-UML concurrency policy
+            reportStage("w0211_iso_start_a");
+            genA = InstanceLaunchGuard.begin(instA.id());
+            require(genA != null, "w0211 guard busy for instance A");
+            InstanceLaunchSequence.beforeLaunch(
+                    controller, instA, InstanceLifecycle.ConcurrencyPolicy.ISOLATED_MULTI_USER_MODE_KERNEL);
+            Path rtDirA = Files.createDirectories(runtimeRoot.resolve(instA.id()));
+            sessionA = launcher.launch(paramsForAlpine(instA, distroInputsDir, rtDirA));
+            require(sessionA instanceof UmlInstanceLauncher.Session, "w0211 A expected UML session");
+            ExecutionSessionRegistry.LiveSession liveA = ExecutionSessionRegistry.getLiveSession(instA.id());
+            require(liveA != null, "w0211 A missing live session");
+            awaitPromptAndBridge(liveA, sessionA, instA.bridgeToken(), ALPINE_PROMPT_TIMEOUT_MS,
+                    "w0211-iso-bridge-a");
+            BridgeClient bridgeA = sessionA.bridgeClient();
+            require(bridgeA != null && bridgeA.ping().accepted(), "w0211 A bridge ping failed");
+            require(UmlInstanceBudget.defaultBudget().hasActiveLease(instA.id()),
+                    "w0211 A missing budget lease");
+            require(UmlRootReservationRegistry.defaultRegistry().isReserved(instA.rootVolume()),
+                    "w0211 A missing root reservation");
+
+            // 2. Start instance B concurrently without stopping instance A
+            reportStage("w0211_iso_start_b");
+            genB = InstanceLaunchGuard.begin(instB.id());
+            require(genB != null, "w0211 guard busy for instance B");
+            InstanceLaunchSequence.beforeLaunch(
+                    controller, instB, InstanceLifecycle.ConcurrencyPolicy.ISOLATED_MULTI_USER_MODE_KERNEL);
+            Path rtDirB = Files.createDirectories(runtimeRoot.resolve(instB.id()));
+            sessionB = launcher.launch(paramsForAlpine(instB, distroInputsDir, rtDirB));
+            require(sessionB instanceof UmlInstanceLauncher.Session, "w0211 B expected UML session");
+            ExecutionSessionRegistry.LiveSession liveB = ExecutionSessionRegistry.getLiveSession(instB.id());
+            require(liveB != null, "w0211 B missing live session");
+            awaitPromptAndBridge(liveB, sessionB, instB.bridgeToken(), ALPINE_PROMPT_TIMEOUT_MS,
+                    "w0211-iso-bridge-b");
+            BridgeClient bridgeB = sessionB.bridgeClient();
+            require(bridgeB != null && bridgeB.ping().accepted(), "w0211 B bridge ping failed");
+
+            require(liveA.isAlive() && liveB.isAlive(), "w0211 both instances must be alive concurrently");
+            require(UmlInstanceBudget.defaultBudget().hasActiveLease(instA.id())
+                            && UmlInstanceBudget.defaultBudget().hasActiveLease(instB.id()),
+                    "w0211 expected active budget leases for both A and B");
+            require(UmlInstanceBudget.defaultBudget().committedStandaloneMb() >= 1024,
+                    "w0211 expected >= 1024 MiB committed standalone budget");
+            require(UmlRootReservationRegistry.defaultRegistry().isReserved(instA.rootVolume())
+                            && UmlRootReservationRegistry.defaultRegistry().isReserved(instB.rootVolume()),
+                    "w0211 expected active root reservations for both A and B");
+
+            // 3. Write distinct rootfs markers and assert cross-instance isolation & distinct hostnames
+            reportStage("w0211_iso_markers");
+            String writeA = runGuestCmd(
+                    liveA,
+                    "printf 'ISO_A_SECRET\\n' >/root/.w0211-iso-marker-a && sync && echo W0211_WROTE_A",
+                    "__W0211_WA__",
+                    15_000L);
+            require(writeA.contains("W0211_WROTE_A"), "w0211 write marker A failed: " + writeA);
+
+            String writeB = runGuestCmd(
+                    liveB,
+                    "printf 'ISO_B_SECRET\\n' >/root/.w0211-iso-marker-b && sync && echo W0211_WROTE_B",
+                    "__W0211_WB__",
+                    15_000L);
+            require(writeB.contains("W0211_WROTE_B"), "w0211 write marker B failed: " + writeB);
+
+            String checkA = runGuestCmd(
+                    liveA,
+                    "sh -ec 'MA=$(cat /root/.w0211-iso-marker-a); "
+                            + "if [ -e /root/.w0211-iso-marker-b ]; then MB=LEAKED; else MB=ABSENT; fi; "
+                            + "HN=$(hostname); printf \"ISO_A;M=%s;OTHER=%s;HN=%s\\n\" \"$MA\" \"$MB\" \"$HN\"'",
+                    "__W0211_CA__",
+                    15_000L);
+            String lineA = extractResultLine(checkA, "ISO_A;");
+            require("ISO_A_SECRET".equals(extractField(lineA, "M=")), "w0211 A marker mismatch: " + checkA);
+            require("ABSENT".equals(extractField(lineA, "OTHER=")), "w0211 A saw B marker: " + checkA);
+            String guestHostA = extractField(lineA, "HN=");
+            require("w0211-iso-a".equals(guestHostA), "w0211 A hostname mismatch: " + checkA);
+
+            String checkB = runGuestCmd(
+                    liveB,
+                    "sh -ec 'MB=$(cat /root/.w0211-iso-marker-b); "
+                            + "if [ -e /root/.w0211-iso-marker-a ]; then MA=LEAKED; else MA=ABSENT; fi; "
+                            + "HN=$(hostname); printf \"ISO_B;M=%s;OTHER=%s;HN=%s\\n\" \"$MB\" \"$MA\" \"$HN\"'",
+                    "__W0211_CB__",
+                    15_000L);
+            String lineB = extractResultLine(checkB, "ISO_B;");
+            require("ISO_B_SECRET".equals(extractField(lineB, "M=")), "w0211 B marker mismatch: " + checkB);
+            require("ABSENT".equals(extractField(lineB, "OTHER=")), "w0211 B saw A marker: " + checkB);
+            String guestHostB = extractField(lineB, "HN=");
+            require("w0211-iso-b".equals(guestHostB), "w0211 B hostname mismatch: " + checkB);
+            require(!guestHostA.equals(guestHostB), "w0211 guest hostnames must differ");
+
+            // 4. Acquire independent LoopbackEndpointRegistry leases and verify conflict refusal
+            reportStage("w0211_iso_loopback_leases");
+            int portA = pickFreeUserPort(instA.id());
+            int portB = pickFreeUserPort(instB.id(), portA);
+            require(portA != portB, "w0211 loopback ports must differ");
+            leaseA = endpointRegistry.acquire("127.0.0.1", portA, instA.id(), genA, "w0211-rule-a");
+            leaseB = endpointRegistry.acquire("127.0.0.1", portB, instB.id(), genB, "w0211-rule-b");
+            require(endpointRegistry.ownerOf("127.0.0.1", portA) == leaseA, "w0211 lease A owner mismatch");
+            require(endpointRegistry.ownerOf("127.0.0.1", portB) == leaseB, "w0211 lease B owner mismatch");
+
+            boolean conflictBOnA = false;
+            try {
+                endpointRegistry.acquire("127.0.0.1", portA, instB.id(), genB, "w0211-conflict-b-on-a");
+            } catch (IOException expected) {
+                conflictBOnA = true;
+            }
+            require(conflictBOnA, "w0211 expected conflict refusal when B acquires A's port");
+
+            boolean conflictAOnB = false;
+            try {
+                endpointRegistry.acquire("127.0.0.1", portB, instA.id(), genA, "w0211-conflict-a-on-b");
+            } catch (IOException expected) {
+                conflictAOnB = true;
+            }
+            require(conflictAOnB, "w0211 expected conflict refusal when A acquires B's port");
+
+            // 5. Cleanly stop instance A and verify instance B remains alive with intact marker
+            reportStage("w0211_iso_stop_a");
+            endpointRegistry.release(leaseA);
+            leaseA = null;
+            require(endpointRegistry.ownerOf("127.0.0.1", portB) == leaseB
+                            && endpointRegistry.hasActiveEndpointForInstance(instB.id()),
+                    "w0211 releasing A's lease must not affect B's lease");
+
+            stopA = stopAnySession(sessionA);
+            ExecutionSessionRegistry.unregister(instA.id(), sessionA);
+            sessionA = null;
+            InstanceLaunchGuard.end(instA.id(), genA);
+            genA = null;
+            reconcileStopState(store, controller, instA.id());
+            require(stopA == RuntimeProcessSupervisor.StopResult.CONFIRMED,
+                    "w0211 instance A stop not CONFIRMED: " + stopA);
+            require(UmlInstanceLauncher.areLeasesReleased(instA.id(), instA.rootVolume()),
+                    "w0211 instance A leases not released after stop");
+
+            reportStage("w0211_iso_verify_b_after_a_stop");
+            require(liveB.isAlive(), "w0211 instance B died after A stopped");
+            require(bridgeB.ping().accepted(), "w0211 instance B bridge failed after A stopped");
+            String checkBAfterA = runGuestCmd(
+                    liveB,
+                    "sh -ec 'MB=$(cat /root/.w0211-iso-marker-b); "
+                            + "if [ -e /root/.w0211-iso-marker-a ]; then MA=LEAKED; else MA=ABSENT; fi; "
+                            + "HN=$(hostname); printf \"B_ALIVE;M=%s;OTHER=%s;HN=%s\\n\" \"$MB\" \"$MA\" \"$HN\"'",
+                    "__W0211_BA__",
+                    15_000L);
+            String lineBAfterA = extractResultLine(checkBAfterA, "B_ALIVE;");
+            require("ISO_B_SECRET".equals(extractField(lineBAfterA, "M=")),
+                    "w0211 B marker corrupted after A stop: " + checkBAfterA);
+            require("ABSENT".equals(extractField(lineBAfterA, "OTHER=")),
+                    "w0211 B saw A marker after A stop: " + checkBAfterA);
+            require("w0211-iso-b".equals(extractField(lineBAfterA, "HN=")),
+                    "w0211 B hostname mismatch after A stop: " + checkBAfterA);
+            isoBAliveAfterAStop = true;
+
+            // 6. Cleanly stop instance B and verify full lease & zero-state cleanup
+            reportStage("w0211_iso_stop_b");
+            endpointRegistry.release(leaseB);
+            leaseB = null;
+
+            stopB = stopAnySession(sessionB);
+            ExecutionSessionRegistry.unregister(instB.id(), sessionB);
+            sessionB = null;
+            InstanceLaunchGuard.end(instB.id(), genB);
+            genB = null;
+            reconcileStopState(store, controller, instB.id());
+            require(stopB == RuntimeProcessSupervisor.StopResult.CONFIRMED,
+                    "w0211 instance B stop not CONFIRMED: " + stopB);
+            require(UmlInstanceLauncher.areLeasesReleased(instB.id(), instB.rootVolume()),
+                    "w0211 instance B leases not released after stop");
+
+            assertZeroState(instA.id(), instA.rootVolume());
+            assertZeroState(instB.id(), instB.rootVolume());
+
+            out.putString("iso_instance_a_id", instA.id());
+            out.putString("iso_instance_b_id", instB.id());
+            out.putString("iso_a_stop", stopA.name());
+            out.putBoolean("iso_b_alive_after_a_stop", isoBAliveAfterAStop);
+            out.putString("iso_b_stop", stopB.name());
+            out.putString("w0105_summary", "w0211_multi_instance_isolation_ok");
+        } finally {
+            if (leaseA != null) {
+                endpointRegistry.release(leaseA);
+            }
+            if (leaseB != null) {
+                endpointRegistry.release(leaseB);
+            }
+            if (sessionA != null || genA != null) {
+                cleanupSessionSafely(sessionA, store, controller, instA.id(), genA, null);
+            }
+            if (sessionB != null || genB != null) {
+                cleanupSessionSafely(sessionB, store, controller, instB.id(), genB, null);
+            }
+            try {
+                deleteTreeBestEffort(probeRoot);
+            } catch (Throwable ignored) {
+            }
         }
     }
 

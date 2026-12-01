@@ -5,8 +5,13 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry;
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.junit.Test;
 
 public final class UmlDistroCapabilityCatalogTest {
@@ -564,5 +569,71 @@ public final class UmlDistroCapabilityCatalogTest {
         assertTrue(UmlDistroCapabilityCatalog.listKnownForProfile(
                         UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
                 .contains(fast));
+    }
+
+    @Test
+    public void listKnownForProfileCoversAllEightDistrosExactlyOnceWithStrictProfileGates() {
+        Set<String> expectedIds = new LinkedHashSet<>(
+                DistroCatalogRegistry.getInstance().supportedDistroIds());
+        assertEquals(7, expectedIds.size());
+        assertTrue(expectedIds.add("alpine"));
+        assertEquals(8, expectedIds.size());
+
+        Set<String> expectedFullCreatable = Set.of("alpine", "debian", "ubuntu");
+        Set<String> expectedFullQaCandidates =
+                Set.of("arch", "almalinux", "rocky", "fedora", "opensuse");
+
+        for (UmlDistroCapabilityCatalog.KernelProfile profile :
+                UmlDistroCapabilityCatalog.KernelProfile.values()) {
+            List<UmlDistroCapabilityCatalog.DistroGateVerdict> verdicts =
+                    UmlDistroCapabilityCatalog.listKnownForProfile(profile);
+            assertEquals(expectedIds.size(), verdicts.size());
+
+            Map<String, Long> counts = verdicts.stream()
+                    .collect(Collectors.groupingBy(
+                            UmlDistroCapabilityCatalog.DistroGateVerdict::distroId,
+                            Collectors.counting()));
+            assertEquals(expectedIds, counts.keySet());
+            for (String distroId : expectedIds) {
+                assertEquals(
+                        "expected exactly 1 row for " + distroId + " on " + profile,
+                        Long.valueOf(1L),
+                        counts.get(distroId));
+            }
+
+            for (UmlDistroCapabilityCatalog.DistroGateVerdict verdict : verdicts) {
+                assertEquals(profile, verdict.profile());
+                if (profile == UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64) {
+                    if ("alpine".equals(verdict.distroId())) {
+                        assertEquals(
+                                UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE,
+                                verdict.status());
+                        assertTrue(verdict.isCreatable());
+                    } else {
+                        assertEquals(
+                                UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED,
+                                verdict.status());
+                        assertFalse(verdict.isCreatable());
+                    }
+                } else if (profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64) {
+                    if (expectedFullCreatable.contains(verdict.distroId())) {
+                        assertEquals(
+                                UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE,
+                                verdict.status());
+                        assertTrue(verdict.isCreatable());
+                    } else {
+                        assertTrue(expectedFullQaCandidates.contains(verdict.distroId()));
+                        assertEquals(
+                                UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE,
+                                verdict.status());
+                        assertFalse(verdict.isCreatable());
+                        assertFalse(verdict.canRunInQa(false));
+                        assertTrue(verdict.canRunInQa(true));
+                        assertTrue(verdict.allowsHostPageSize(4096));
+                        assertFalse(verdict.allowsHostPageSize(16384));
+                    }
+                }
+            }
+        }
     }
 }
