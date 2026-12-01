@@ -2755,7 +2755,7 @@ public final class UmlInstanceLauncherContractTest {
     }
 
     private static void writeExecutablePayload(Path path, String contents) throws IOException {
-        File payload = Files.writeString(path, contents, StandardCharsets.UTF_8).toFile();
+        File payload = Files.write(path, contents.getBytes(StandardCharsets.UTF_8)).toFile();
         if (!payload.canExecute()) {
             assertTrue("Could not mark fixture executable: " + path.getFileName(),
                     payload.setExecutable(true));
