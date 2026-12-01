@@ -801,6 +801,40 @@ class RunnerQaPurposeBackwardsCompatTest(unittest.TestCase):
                         [f"io.github.nyzeep.orchestella.qa.{label}"],
                     )
 
+    def test_review_hardening_rejects_bad_alias_case_dupes_dirty_and_failing_pass_caps(self) -> None:
+        bad_alias = _valid_candidate(device_alias="bad alias/with space")
+        with self.assertRaises(matrix_freeze.MatrixFreezeError) as ctx:
+            matrix_freeze.validate_candidate_freeze(bad_alias)
+        self.assertEqual(ctx.exception.code, "INVALID_DEVICE_ALIAS")
+
+        dirty_cand = _valid_candidate(studio_dirty=True)
+        with self.assertRaises(matrix_freeze.MatrixFreezeError) as dirty_ctx:
+            matrix_freeze.freeze_matrix(dirty_cand, _required_eight_rows(dirty_cand))
+        self.assertEqual(dirty_ctx.exception.code, "DIRTY_CANDIDATE_FORBIDDEN")
+
+        cand = _valid_candidate()
+        rows = _required_eight_rows(cand)
+        dup_case = dict(rows[0])
+        dup_case["distro_id"] = "Debian"
+        with self.assertRaises(matrix_freeze.MatrixFreezeError) as dup_ctx:
+            matrix_freeze.freeze_matrix(cand, rows + [dup_case])
+        self.assertEqual(dup_ctx.exception.code, "DUPLICATE_MATRIX_ROW")
+
+        bad_cap_row = dict(rows[0])
+        bad_cap_row["capabilities"] = dict(rows[0]["capabilities"], online="FAIL: mirror blocked")
+        with self.assertRaises(matrix_freeze.MatrixFreezeError) as cap_ctx:
+            matrix_freeze.validate_matrix_row(bad_cap_row, cand)
+        self.assertEqual(cap_ctx.exception.code, "UNREACHABLE_STATUS")
+
+        cand_16k = _valid_candidate(physical_16384_device_status="PASS")
+        frozen_16k = matrix_freeze.freeze_matrix(cand_16k, _required_eight_rows(cand_16k))
+        self.assertTrue(frozen_16k["signoff_16kb_allowed"])
+        self.assertFalse(frozen_16k["public_default_uml_allowed"])
+
+        with self.assertRaises(matrix_freeze.MatrixFreezeError) as sec_ctx:
+            matrix_freeze.freeze_matrix(cand, rows, require_evidence_sections=True)
+        self.assertEqual(sec_ctx.exception.code, "MISSING_REQUIRED_EVIDENCE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,11 +31,18 @@ public final class StandaloneUmlPreflightProbeTest {
         String archQa = "io.github.nyzeep.orchestella.qa.w0207";
         String fedoraQa = "io.github.nyzeep.orchestella.qa.w0209";
         String openSuseQa = "io.github.nyzeep.orchestella.qa.w0210";
+        String matrixQa = "io.github.nyzeep.orchestella.qa.w0211";
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "almalinux"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "rocky"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "arch"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, fedoraQa, "fedora"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, openSuseQa, "opensuse"));
+        for (String candidate : java.util.List.of("arch", "almalinux", "rocky", "fedora", "opensuse")) {
+            assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, matrixQa, candidate));
+            assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, matrixQa, candidate));
+            assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, matrixQa + ".test", candidate));
+        }
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, matrixQa, "gentoo"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "arch"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, archQa, "rocky"));
         assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, rpmQa, "fedora"));

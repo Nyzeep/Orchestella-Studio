@@ -21,8 +21,10 @@ from typing import Any
 SCHEMA_VERSION = 1
 QA_PACKAGE_PREFIX = "io.github.nyzeep.orchestella.qa."
 _QA_PURPOSE_RE = re.compile(r"^[a-z0-9]{1,32}$")
+_DEVICE_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_FAIL_CAPABILITY_PREFIXES = ("FAIL", "ERROR", "BLOCKED")
 
 PHYSICAL_16384_STATUSES = frozenset({"MISSING", "PASS", "FAIL", "BLOCKED"})
 MATRIX_STATUSES = frozenset({"PASS", "PARTIAL", "FAIL", "BLOCKED", "MISSING"})
@@ -159,8 +161,11 @@ def validate_candidate_freeze(candidate: dict[str, Any]) -> dict[str, Any]:
     builtin_payloads_digest = _normalize_hex64(candidate["builtin_payloads_digest"], "builtin_payloads_digest")
 
     device_alias_raw = candidate["device_alias"]
-    if not isinstance(device_alias_raw, str) or not device_alias_raw.strip():
-        raise MatrixFreezeError("INVALID_CANDIDATE_FIELD", "device_alias must be a non-empty string")
+    if not isinstance(device_alias_raw, str) or not _DEVICE_ALIAS_RE.fullmatch(device_alias_raw.strip()):
+        raise MatrixFreezeError(
+            "INVALID_DEVICE_ALIAS",
+            "device_alias must be a stable non-sensitive alias matching ^[A-Za-z0-9._-]{1,48}$",
+        )
     device_alias = device_alias_raw.strip()
 
     host_page_size = candidate["host_page_size"]
@@ -250,14 +255,16 @@ def validate_matrix_row(row: dict[str, Any], candidate: dict[str, Any]) -> dict[
             f"status {status!r} must be one of {sorted(MATRIX_STATUSES)}",
         )
 
-    distro_id = row.get("distro_id")
-    if not _non_empty_text(distro_id):
+    distro_id_raw = row.get("distro_id")
+    if not _non_empty_text(distro_id_raw):
         raise MatrixFreezeError("MISSING_REQUIRED_EVIDENCE", "row missing non-empty distro_id")
-    kernel_profile = row.get("kernel_profile")
+    distro_id = distro_id_raw.strip().lower()
+    kernel_profile_raw = row.get("kernel_profile")
+    kernel_profile = kernel_profile_raw.strip().lower() if isinstance(kernel_profile_raw, str) else kernel_profile_raw
     if not isinstance(kernel_profile, str) or kernel_profile not in KERNEL_PROFILES:
         raise MatrixFreezeError(
             "MISSING_REQUIRED_EVIDENCE",
-            f"row kernel_profile {kernel_profile!r} must be one of {sorted(KERNEL_PROFILES)}",
+            f"row kernel_profile {kernel_profile_raw!r} must be one of {sorted(KERNEL_PROFILES)}",
         )
 
     for field in _IDENTITY_FIELDS:
@@ -334,6 +341,16 @@ def validate_matrix_row(row: dict[str, Any], candidate: dict[str, Any]) -> dict[
                 "UNREACHABLE_STATUS",
                 f"PASS row requires all core promises to be True; unmet: {unmet}",
             )
+        caps = row.get("capabilities") if isinstance(row.get("capabilities"), dict) else {}
+        for cap_key, cap_val in caps.items():
+            cap_status = cap_val.get("status") if isinstance(cap_val, dict) else cap_val
+            if isinstance(cap_status, str):
+                upper_cap = cap_status.strip().upper()
+                if any(upper_cap.startswith(prefix) for prefix in _FAIL_CAPABILITY_PREFIXES):
+                    raise MatrixFreezeError(
+                        "UNREACHABLE_STATUS",
+                        f"PASS row cannot declare failing/blocked capability {cap_key}={cap_status!r}",
+                    )
     elif status == "PARTIAL":
         if not _non_empty_text(row.get("effective_scope")) or not limitations:
             raise MatrixFreezeError(
@@ -360,7 +377,7 @@ def validate_matrix_row(row: dict[str, Any], candidate: dict[str, Any]) -> dict[
             )
 
     normalized = dict(row)
-    normalized["distro_id"] = distro_id.strip()
+    normalized["distro_id"] = distro_id
     normalized["kernel_profile"] = kernel_profile
     normalized["status"] = status
     if promises:
@@ -396,6 +413,10 @@ def freeze_matrix(
     rows: list[dict[str, Any]],
     *,
     claim_16kb_signoff: bool = False,
+    allow_dirty_candidate: bool = False,
+    acr_approved: bool = False,
+    notice_attribution_closed: bool = False,
+    require_evidence_sections: bool = False,
     apk_16kb_alignment: dict[str, Any] | None = None,
     fault_and_compat: dict[str, Any] | None = None,
     multi_instance: dict[str, Any] | None = None,
@@ -405,8 +426,35 @@ def freeze_matrix(
 ) -> dict[str, Any]:
     """Freeze the W02·11 distro matrix with full catalog, identity, and 16 KB gates."""
     frozen_candidate = validate_candidate_freeze(candidate)
+    if frozen_candidate["studio_dirty"] and not allow_dirty_candidate:
+        raise MatrixFreezeError(
+            "DIRTY_CANDIDATE_FORBIDDEN",
+            "Refusing to freeze W02·11 matrix from a dirty working tree (studio_dirty=True)",
+        )
     if not isinstance(rows, list):
         raise MatrixFreezeError("MISSING_REQUIRED_CATALOG_ROW", "rows must be a list")
+
+    for section_name, section_val in (
+        ("apk_16kb_alignment", apk_16kb_alignment),
+        ("fault_and_compat", fault_and_compat),
+        ("multi_instance", multi_instance),
+        ("perf_summary", perf_summary),
+        ("wave3_handoff", wave3_handoff),
+        ("wave4_handoff", wave4_handoff),
+    ):
+        if section_val is not None and not isinstance(section_val, dict):
+            raise MatrixFreezeError("MISSING_REQUIRED_EVIDENCE", f"{section_name} must be a JSON object")
+        if require_evidence_sections and section_name in (
+            "apk_16kb_alignment",
+            "fault_and_compat",
+            "multi_instance",
+            "perf_summary",
+        ):
+            if not isinstance(section_val, dict) or not section_val:
+                raise MatrixFreezeError(
+                    "MISSING_REQUIRED_EVIDENCE",
+                    f"Required freeze evidence section {section_name!r} is missing or empty",
+                )
 
     validated_rows: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -449,7 +497,9 @@ def freeze_matrix(
         if (row["distro_id"], row["kernel_profile"]) in required_row_set
     )
     signoff_16kb_allowed = physical_16kb_passed
-    public_default_uml_allowed = bool(physical_16kb_passed and all_required_pass)
+    public_default_uml_allowed = bool(
+        physical_16kb_passed and all_required_pass and acr_approved and notice_attribution_closed
+    )
 
     body: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

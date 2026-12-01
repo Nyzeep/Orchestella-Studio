@@ -158,6 +158,12 @@ public final class StandaloneUmlPreflightProbe {
         if (!isolatedQa || distroId == null) {
             return false;
         }
+        if ("io.github.nyzeep.orchestella.qa.w0211".equals(applicationId)) {
+            return switch (distroId) {
+                case "arch", "almalinux", "rocky", "fedora", "opensuse" -> true;
+                default -> false;
+            };
+        }
         return switch (distroId) {
             case "arch" -> "io.github.nyzeep.orchestella.qa.w0207".equals(applicationId);
             case "almalinux", "rocky" -> "io.github.nyzeep.orchestella.qa.w0208".equals(applicationId);

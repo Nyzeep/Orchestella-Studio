@@ -2955,6 +2955,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private static final String W0210_EVIDENCE_DIR = "w0210-evidence";
     private static final String W0210_GUEST_SCRIPT = "opensuse-guest.sh";
     private static final String W0210_QA_PACKAGE = "io.github.nyzeep.orchestella.qa.w0210";
+    private static final String W0211_QA_PACKAGE = "io.github.nyzeep.orchestella.qa.w0211";
     private static final List<String> W0210_STATE_FIELDS = List.of(
             "MACHINE_ID_SHA256", "RPMDB_SHA256", "PKG_NAME", "PKG_NEVRA",
             "PKG_QF_SHA256", "PKG_HEADER_SHA256", "PKG_EXEC_OK", "PKG_VERIFY_CLEAN",
@@ -3347,7 +3348,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
     }
 
     private void runW0207ArchLifecycle(Context target, Bundle out) throws Exception {
-        require("io.github.nyzeep.orchestella.qa.w0207".equals(target.getPackageName()),
+        String targetPkg = target.getPackageName();
+        require("io.github.nyzeep.orchestella.qa.w0207".equals(targetPkg)
+                        || W0211_QA_PACKAGE.equals(targetPkg),
                 "W02.07 is restricted to the dedicated QA package");
         require(android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) == 4096,
                 "W02.07 requires a 4 KB host");
@@ -3509,7 +3512,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private void runRpmLifecycle(Context target, Bundle out, RpmLifecycleProfile profile, String distroId)
             throws Exception {
         String display = profile.displayName();
-        require(profile.qaPackage().equals(target.getPackageName()),
+        String targetPkg = target.getPackageName();
+        require(profile.qaPackage().equals(targetPkg) || W0211_QA_PACKAGE.equals(targetPkg),
                 profile.label() + " is restricted to the dedicated QA package");
         require(w0208RunToken.matches("[0-9a-f]{32}"), profile.label() + " requires a 32-hex run token");
         long hostPageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
