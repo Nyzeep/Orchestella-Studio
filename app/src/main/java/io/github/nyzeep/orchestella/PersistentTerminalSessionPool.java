@@ -7,6 +7,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import io.github.nyzeep.orchestella.RuntimeProcessSupervisor.StopResult;
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -73,8 +76,38 @@ public final class PersistentTerminalSessionPool {
         default void onPresented(long monotonicNanos) {}
     }
 
+    /** Optional exact correlation for isolated QA. Callbacks must return without waiting. */
+    interface TracedIoProbe extends IoProbe {
+        void onEnqueuing(long nanos, Object writeKey);
+        void onWriteFinished(long nanos, Object writeKey);
+        void onQueueFull();
+        void onModelAppended(long nanos, String chunk, long modelVersion);
+        boolean isTracingPresentation();
+        void onModelPresented(long nanos, long modelVersion, TerminalScreenModel.Snapshot snapshot,
+                              int start, int end);
+    }
+
     private record IoObservation(IoProbe probe, LongSupplier clock) {
         long now() { return clock.getAsLong(); }
+
+        void notifyProbe(Consumer<IoProbe> event) {
+            try {
+                event.accept(probe);
+            } catch (RuntimeException ignored) {
+                // Diagnostic failures cannot change the live session's outcome.
+            }
+        }
+    }
+
+    private record WriteOffer(IoObservation observation, long nanos, int bytes, int depth,
+                              boolean accepted, boolean queueFull) {
+        void deliver() {
+            observation.notifyProbe(probe -> {
+                if (accepted) probe.onWriteSubmitted(nanos, bytes, depth);
+                else probe.onWriteDropped(nanos, bytes, depth);
+                if (queueFull && probe instanceof TracedIoProbe traced) traced.onQueueFull();
+            });
+        }
     }
 
     private static final PersistentTerminalSessionPool INSTANCE = new PersistentTerminalSessionPool();
@@ -145,6 +178,7 @@ public final class PersistentTerminalSessionPool {
          */
         private volatile boolean writeStreamBroken;
         private volatile IoObservation ioObservation;
+        private List<WriteOffer> deferredResponses;
         private final Object endListenerLock = new Object();
         private final ProvisioningListener provisioningListener;
         private final AtomicBoolean provisioningNotified = new AtomicBoolean(false);
@@ -250,13 +284,27 @@ public final class PersistentTerminalSessionPool {
                     String chunk = new String(buffer, 0, count);
                     boolean provisioned = provisioningSignal.accept(chunk);
                     boolean observedFirstPrompt;
+                    IoObservation observation = ioObservation;
+                    TracedIoProbe traced = observation != null && observation.probe instanceof TracedIoProbe probe
+                            ? probe : null;
+                    long appendedAt = 0L;
+                    long appendedVersion = 0L;
                     // Append and deliver under one write lock so attach() snapshots can
                     // never overlap delivery: a chunk is either in the snapshot or handed
                     // to the listener, never both and never neither.
                     rwLock.writeLock().lock();
                     try {
                         ringBuffer.append(chunk);
-                        screenModel.append(chunk);
+                        if (traced != null) {
+                            // Read the append's own version before a concurrent resize can change it.
+                            synchronized (screenModel) {
+                                screenModel.append(chunk);
+                                appendedAt = observation.now();
+                                appendedVersion = screenModel.snapshotVersion();
+                            }
+                        } else {
+                            screenModel.append(chunk);
+                        }
                         observedFirstPrompt = !shellReadyReported && screenModel.hasObservedShellPrompt();
                         for (Consumer<String> listener : outputListeners) {
                             try {
@@ -269,12 +317,24 @@ public final class PersistentTerminalSessionPool {
                     } finally {
                         rwLock.writeLock().unlock();
                     }
+                    if (deferredResponses != null) {
+                        for (WriteOffer response : deferredResponses) response.deliver();
+                        deferredResponses.clear();
+                    }
+                    if (traced != null) {
+                        try {
+                            traced.onModelAppended(appendedAt, chunk, appendedVersion);
+                        } catch (RuntimeException ignored) {
+                            // The diagnostic consumer cannot terminate the PTY pump.
+                        }
+                    }
                     if (observedFirstPrompt) {
                         shellReadyReported = true;
                         session.markShellReady();
                     }
-                    IoObservation observation = ioObservation;
-                    if (observation != null) observation.probe.onPumpChunkAppended(observation.now(), count);
+                    if (observation != null) {
+                        observation.notifyProbe(probe -> probe.onPumpChunkAppended(observation.now(), count));
+                    }
                     // Persisting evidence touches the filesystem; never do that while the
                     // terminal write lock is held.
                     if (provisioned) notifyProvisioning(ProvisioningSignal.MARKER_VERSION);
@@ -363,13 +423,15 @@ public final class PersistentTerminalSessionPool {
                 throw new IOException("Terminal input stream failed for instance " + instanceId);
             }
             boolean accepted;
+            byte[] queued = bytes.clone();
+            IoObservation observation = observeEnqueue(queued);
             try {
-                accepted = writeQueue.offer(bytes.clone(), WRITE_ENQUEUE_WAIT_MS, TimeUnit.MILLISECONDS);
+                accepted = writeQueue.offer(queued, WRITE_ENQUEUE_WAIT_MS, TimeUnit.MILLISECONDS);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while enqueueing terminal input for instance " + instanceId, interrupted);
             }
-            reportOffer(bytes.length, accepted);
+            reportOffer(observation, queued.length, accepted, !accepted);
             if (!accepted) {
                 throw new IOException("Terminal write queue saturated for instance " + instanceId);
             }
@@ -379,8 +441,10 @@ public final class PersistentTerminalSessionPool {
         InputSubmission trySendBytes(byte[] bytes) {
             if (!isAlive() || writeStreamBroken) return InputSubmission.UNAVAILABLE;
             if (bytes == null || bytes.length == 0) return InputSubmission.ACCEPTED;
-            boolean accepted = writeQueue.offer(bytes.clone());
-            reportOffer(bytes.length, accepted);
+            byte[] queued = bytes.clone();
+            IoObservation observation = observeEnqueue(queued);
+            boolean accepted = writeQueue.offer(queued);
+            reportOffer(observation, queued.length, accepted, !accepted);
             return accepted ? InputSubmission.ACCEPTED : InputSubmission.QUEUE_FULL;
         }
 
@@ -392,17 +456,34 @@ public final class PersistentTerminalSessionPool {
          * the pump keeps draining the guest output either way.
          */
         private void enqueueResponseBytes(byte[] bytes) {
-            reportOffer(bytes.length, isAlive() && !writeStreamBroken && writeQueue.offer(bytes));
+            boolean available = isAlive() && !writeStreamBroken;
+            boolean accepted = available && writeQueue.offer(bytes);
+            IoObservation observation = ioObservation;
+            if (observation == null || Thread.currentThread() != pumpThread) return;
+            // Parsing runs under the model and terminal locks. Defer notification until both are released.
+            if (deferredResponses == null) deferredResponses = new ArrayList<>();
+            deferredResponses.add(captureOffer(observation, bytes.length, accepted, available && !accepted));
         }
 
-        private void reportOffer(int bytes, boolean accepted) {
+        private IoObservation observeEnqueue(byte[] bytes) {
             IoObservation observation = ioObservation;
-            if (observation == null) return;
-            if (accepted) {
-                observation.probe.onWriteSubmitted(observation.now(), bytes, writeQueue.size());
-            } else {
-                observation.probe.onWriteDropped(observation.now(), bytes, writeQueue.size());
+            if (observation != null && observation.probe instanceof TracedIoProbe) {
+                // The same opaque key reaches the writer, even if it wins the race with offer().
+                observation.notifyProbe(probe -> ((TracedIoProbe) probe).onEnqueuing(observation.now(), bytes));
             }
+            return observation;
+        }
+
+        private void reportOffer(IoObservation observation, int bytes, boolean accepted, boolean queueFull) {
+            if (observation != null) {
+                captureOffer(observation, bytes, accepted, queueFull).deliver();
+            }
+        }
+
+        private WriteOffer captureOffer(IoObservation observation, int bytes, boolean accepted, boolean queueFull) {
+            int depth = queueFull ? WRITE_QUEUE_CAPACITY : writeQueue.size();
+            if (accepted) depth = Math.max(1, depth);
+            return new WriteOffer(observation, observation.now(), bytes, depth, accepted, queueFull);
         }
 
         /** Sets (or clears with {@code null}) the diagnostic probe for this holder. */
@@ -421,7 +502,25 @@ public final class PersistentTerminalSessionPool {
          */
         public void reportPresent(long monotonicNanos) {
             IoObservation observation = ioObservation;
-            if (observation != null) observation.probe.onPresented(monotonicNanos);
+            if (observation != null) observation.notifyProbe(probe -> probe.onPresented(monotonicNanos));
+        }
+
+        boolean isTracingPresentation() {
+            IoObservation observation = ioObservation;
+            if (observation == null || !(observation.probe instanceof TracedIoProbe traced)) return false;
+            try {
+                return traced.isTracingPresentation();
+            } catch (RuntimeException ignored) {
+                return false;
+            }
+        }
+
+        void reportModelPresent(long nanos, long modelVersion, TerminalScreenModel.Snapshot snapshot, int start, int end) {
+            IoObservation observation = ioObservation;
+            if (observation != null && observation.probe instanceof TracedIoProbe) {
+                observation.notifyProbe(probe -> ((TracedIoProbe) probe)
+                        .onModelPresented(nanos, modelVersion, snapshot, start, end));
+            }
         }
 
         /**
@@ -451,7 +550,7 @@ public final class PersistentTerminalSessionPool {
                     continue;
                 }
                 if (writeStreamBroken) {
-                    reportOffer(bytes.length, false);
+                    reportOffer(ioObservation, bytes.length, false, false);
                     continue;
                 }
                 try {
@@ -465,7 +564,10 @@ public final class PersistentTerminalSessionPool {
                     }
                     if (observation != null) {
                         long end = observation.now();
-                        observation.probe.onWriteCompleted(end, bytes.length, end - start);
+                        observation.notifyProbe(probe -> {
+                            if (probe instanceof TracedIoProbe traced) traced.onWriteFinished(end, bytes);
+                        });
+                        observation.notifyProbe(probe -> probe.onWriteCompleted(end, bytes.length, end - start));
                     }
                 } catch (IOException | RuntimeException writeFailure) {
                     // The PTY input stream is gone (or the guest stalled until the
@@ -473,7 +575,7 @@ public final class PersistentTerminalSessionPool {
                     // failure visible on the probe (no android.util dependency: this
                     // thread also runs inside plain JVM unit tests).
                     writeStreamBroken = true;
-                    reportOffer(bytes.length, false);
+                    reportOffer(ioObservation, bytes.length, false, false);
                 }
             }
         }

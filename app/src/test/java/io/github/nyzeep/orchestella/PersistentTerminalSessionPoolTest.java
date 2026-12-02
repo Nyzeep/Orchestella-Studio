@@ -7,6 +7,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -648,11 +649,12 @@ public final class PersistentTerminalSessionPoolTest {
         PersistentTerminalSessionPool.SessionHolder holder = pool.register("saturated-vm",
                 new FakeExecutionSession(pipeIn, gated));
         AtomicInteger dropped = new AtomicInteger();
+        CountDownLatch protocolDrop = new CountDownLatch(1);
         holder.setIoProbe(new PersistentTerminalSessionPool.IoProbe() {
             @Override public void onWriteSubmitted(long monotonicNanos, int bytes, int queueDepth) { }
             @Override public void onWriteCompleted(long monotonicNanos, int bytes, long writeDurationNanos) { }
             @Override public void onWriteDropped(long monotonicNanos, int bytes, int queueDepth) {
-                dropped.incrementAndGet();
+                if (dropped.incrementAndGet() == 2) protocolDrop.countDown();
             }
             @Override public void onPumpChunkAppended(long monotonicNanos, int chars) { }
         }, System::nanoTime);
@@ -674,11 +676,10 @@ public final class PersistentTerminalSessionPoolTest {
             // The protocol reply is enqueued from inside the screen model monitor:
             // with a full queue it must be dropped immediately, never blocking the
             // parser (the old synchronous write deadlocked here until the gate opened).
-            long start = System.nanoTime();
-            holder.getScreenModel().append("\u001b[5n");
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-            assertTrue("protocol reply enqueue must not block the parser: " + elapsedMs + " ms",
-                    elapsedMs < 500);
+            pipeOut.write("\u001b[5n".getBytes(StandardCharsets.UTF_8));
+            pipeOut.flush();
+            assertTrue("the pump must report a dropped reply while the writer is blocked",
+                    protocolDrop.await(2, TimeUnit.SECONDS));
             assertEquals("the saturated reply must also be reported as dropped", 2, dropped.get());
 
             // After the gate opens the FIFO queue drains in order, replyless.
@@ -819,6 +820,46 @@ public final class PersistentTerminalSessionPoolTest {
         } finally {
             holder.setIoProbe(null);
             holder.close();
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void protocolProbeRunsOutsideModelLockAndProbeFailureDoesNotBreakWrites() throws Exception {
+        try (PipedOutputStream pipeOut = new PipedOutputStream();
+             PipedInputStream pipeIn = new PipedInputStream(pipeOut, 32768)) {
+            ByteArrayOutputStream inputSink = new ByteArrayOutputStream();
+            PersistentTerminalSessionPool.SessionHolder holder = pool.register("trace-dsr-vm",
+                    new FakeExecutionSession(pipeIn, inputSink));
+            CountDownLatch submitted = new CountDownLatch(1);
+            CountDownLatch completed = new CountDownLatch(2);
+            AtomicBoolean callbackHeldLock = new AtomicBoolean();
+            AtomicInteger correlatedWrites = new AtomicInteger();
+            holder.setIoProbe(new PersistentTerminalSessionPool.TracedIoProbe() {
+                @Override public void onEnqueuing(long nanos, Object key) { correlatedWrites.incrementAndGet(); }
+                @Override public void onWriteFinished(long nanos, Object key) { throw new IllegalStateException(); }
+                @Override public void onQueueFull() { }
+                @Override public void onModelAppended(long nanos, String chunk, long version) { }
+                @Override public boolean isTracingPresentation() { return false; }
+                @Override public void onModelPresented(long nanos, long version, TerminalScreenModel.Snapshot snapshot,
+                                                       int start, int end) { }
+                @Override public void onWriteSubmitted(long nanos, int bytes, int depth) {
+                    callbackHeldLock.set(Thread.holdsLock(holder.getScreenModel()));
+                    submitted.countDown();
+                }
+                @Override public void onWriteCompleted(long nanos, int bytes, long duration) { completed.countDown(); }
+                @Override public void onWriteDropped(long nanos, int bytes, int depth) { }
+                @Override public void onPumpChunkAppended(long nanos, int chars) { }
+            }, System::nanoTime);
+            pipeOut.write("\u001b[5n".getBytes(StandardCharsets.UTF_8));
+            pipeOut.flush();
+            assertTrue(submitted.await(3, TimeUnit.SECONDS));
+            assertFalse(callbackHeldLock.get());
+            assertEquals(0, correlatedWrites.get());
+            assertEquals(PersistentTerminalSessionPool.InputSubmission.ACCEPTED,
+                    holder.trySendBytes(new byte[] {'a'}));
+            assertTrue(completed.await(3, TimeUnit.SECONDS));
+            assertEquals(1, correlatedWrites.get());
+            assertEquals("\u001b[0na", inputSink.toString(StandardCharsets.UTF_8));
         }
     }
 

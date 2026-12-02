@@ -8,8 +8,10 @@ import android.os.Debug;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.Display;
 import android.view.FrameMetrics;
 import android.view.MotionEvent;
 import android.view.ViewGroup;
@@ -18,30 +20,43 @@ import android.view.WindowManager;
 import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.List;
 import java.util.Locale;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import io.github.nyzeep.orchestella.ModernTerminalView;
 import io.github.nyzeep.orchestella.StickyModifierStateMachine;
 import io.github.nyzeep.orchestella.TerminalInputSink;
+import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.terminal.TerminalScreenModel;
 import io.github.nyzeep.orchestella.ui.theme.AppTheme;
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog;
 
 /**
- * Debug-only terminal frame benchmark. Runs five fixed fixtures against the production
- * {@link ModernTerminalView} and emits one {@code OE_BENCH {...}} JSON line per fixture.
+ * Debug-only terminal frame benchmark against the production {@link ModernTerminalView}.
+ * Emits one {@code OE_BENCH {...}} JSON line per fixture.
  *
  * <p>Launch: {@code adb shell am start -W -n <pkg>/io.github.nyzeep.orchestella.bench
- * .TerminalBenchActivity --es fixture all}. Valid fixture ids are {@code flood_seq},
- * {@code flood_color}, {@code scroll_2000}, {@code type_100}, {@code resize_font} and
- * {@code all}. A run ends with one {@code OE_BENCH_DONE {...}} line (tag
+ * .TerminalBenchActivity --es fixture all --es renderer canvas}. The {@code all} preset
+ * runs {@code flood_seq}, {@code flood_color}, {@code scroll_2000}, {@code type_100} and
+ * {@code resize_font}. Select {@code grapheme_scroll} explicitly for CJK and emoji flooding.
+ * A run ends with one {@code OE_BENCH_DONE {...}} line (tag
  * {@code OE_BENCH_DONE}); failures emit {@code OE_BENCH_ERROR {...}}.
+ * Runs with a {@code runToken} hash the installed base APK before warm-up and
+ * include its {@code apkSha256} in every result and the completion record.
  *
  * <p>Bytes for the flood fixtures are appended straight to {@link TerminalScreenModel},
  * bypassing the PTY, so a run needs no guest VM and no shell. {@code type_100} and
@@ -53,18 +68,26 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog;
  */
 public final class TerminalBenchActivity extends Activity {
     public static final String EXTRA_FIXTURE = "fixture";
+    public static final String EXTRA_RENDERER = "renderer";
     public static final String EXTRA_WARMUP_MS = "warmupMs";
-    /** Stable bench alias for the device; the committed baseline must never key on Build.MODEL. */
+    /** Stable bench alias chosen by the operator. */
     public static final String EXTRA_ALIAS = "alias";
+    /** Ephemeral host-generated token for routing a run's log records. */
+    public static final String EXTRA_RUN_TOKEN = "runToken";
 
     private static final String TAG = "OE_BENCH";
     private static final String TAG_DONE = "OE_BENCH_DONE";
     private static final String TAG_ERROR = "OE_BENCH_ERROR";
 
     private static final String FIXTURE_ALL = "all";
-    private static final String[] FIXTURES = {
+    private static final String FIXTURE_GRAPHEME_SCROLL = "grapheme_scroll";
+    private static final String RENDERER_TEXTVIEW = "textview";
+    private static final String RENDERER_CANVAS = "canvas";
+    private static final Pattern ALIAS_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,48}");
+    private static final Pattern RUN_TOKEN_PATTERN = Pattern.compile("[0-9a-f]{32}");
+    private static final List<String> FIXTURES = List.of(
             "flood_seq", "flood_color", "scroll_2000", "type_100", "resize_font"
-    };
+    );
 
     /** Chunk size used by the two flood fixtures; 8 KiB keeps one append well under a frame. */
     private static final int FLOOD_CHUNK_CHARS = 8 * 1024;
@@ -81,8 +104,11 @@ public final class TerminalBenchActivity extends Activity {
     private static final long RESIZE_STEP_MS = 400L;
     private static final long SETTLE_BETWEEN_FIXTURES_MS = 900L;
     private static final long TAIL_MS = 350L;
+    private static final long FRAME_DRAIN_RETRY_MS = 32L;
+    private static final long FRAME_DRAIN_TIMEOUT_MS = 2_000L;
     private static final long DEFAULT_WARMUP_MS = 600L;
     private static final int MAX_LAYOUT_RETRIES = 50;
+    private static final int APK_READ_BUFFER_BYTES = 64 * 1024;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -95,6 +121,7 @@ public final class TerminalBenchActivity extends Activity {
      */
     private TextView benchHint;
 
+    private Thread apkDigestThread;
     private HandlerThread metricsThread;
     private Handler metricsHandler;
     private FrameCollector collector;
@@ -105,8 +132,13 @@ public final class TerminalBenchActivity extends Activity {
     private int benchColumns;
     private int benchRows;
     private String benchAlias = "";
-    private float refreshRateHz = 60f;
-    private long measureStartedAtMs;
+    private String benchRenderer;
+    private String runToken;
+    private String apkSha256;
+    private float refreshRateHz;
+    private long measureStartedAtNanos;
+    private long nativeBeforeBytes;
+    private long javaBeforeBytes;
     private int layoutRetries;
 
     private String seqPayload;
@@ -121,58 +153,130 @@ public final class TerminalBenchActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         benchTheme = ThemeCatalog.INSTANCE.getMascotLight();
 
-        String requested = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_FIXTURE);
-        if (requested == null || requested.trim().isEmpty()) requested = FIXTURE_ALL;
-        requestedSpec = requested.trim();
-        String alias = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_ALIAS);
-        benchAlias = alias == null ? "" : alias.trim();
-        for (String fixture : requested.trim().split(",")) {
-            String id = fixture.trim();
-            if (id.isEmpty()) continue;
-            if (FIXTURE_ALL.equals(id)) {
-                pendingFixtures.clear();
-                pendingFixtures.addAll(Arrays.asList(FIXTURES));
-                break;
-            }
-            if (indexOfFixture(id) < 0) {
-                logError(id, "unknown fixture id; expected one of " + Arrays.toString(FIXTURES));
-                finish();
-                return;
-            }
-            if (!pendingFixtures.contains(id)) pendingFixtures.addLast(id);
-        }
-        if (pendingFixtures.isEmpty()) {
-            logError(requested, "no fixtures selected");
-            finish();
+        Intent intent = getIntent();
+        String requestedToken = optionalStringExtra(intent, EXTRA_RUN_TOKEN);
+        if (requestedToken != null && !RUN_TOKEN_PATTERN.matcher(requestedToken).matches()) {
+            failRun("setup", "invalid run token");
             return;
         }
+        runToken = requestedToken;
+        LaunchOptions options;
+        try {
+            options = LaunchOptions.parse(
+                    optionalStringExtra(intent, EXTRA_FIXTURE),
+                    optionalStringExtra(intent, EXTRA_RENDERER),
+                    optionalStringExtra(intent, EXTRA_ALIAS));
+        } catch (IllegalArgumentException invalid) {
+            failRun("setup", invalid.getMessage());
+            return;
+        }
+        requestedSpec = options.requested();
+        benchAlias = options.alias();
+        pendingFixtures.addAll(options.fixtures());
 
-        buildUi();
+        buildUi(options.renderer());
         seqPayload = buildSeqPayload(200_000);
         colorPayload = buildColorPayload(20_000);
 
+        if (runToken == null) {
+            startBenchmark();
+            return;
+        }
+        apkDigestThread = new Thread(this::verifyInstalledApk, "oe-bench-apk-digest");
+        apkDigestThread.start();
+    }
+
+    private void verifyInstalledApk() {
+        String digest = null;
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+            digest = hashInstalledApk(getApplicationInfo().sourceDir);
+        } catch (IOException | RuntimeException unavailable) {
+            // The host gets a fixed diagnostic without the installed file's path.
+        }
+        if (Thread.currentThread().isInterrupted()) return;
+        String verifiedDigest = digest;
+        mainHandler.post(() -> {
+            apkDigestThread = null;
+            if (isFinishing() || isDestroyed()) return;
+            if (verifiedDigest == null) {
+                failRun("setup", "installed APK SHA-256 unavailable");
+                return;
+            }
+            apkSha256 = verifiedDigest;
+            startBenchmark();
+        });
+    }
+
+    static String hashInstalledApk(String sourceDir) throws IOException {
+        if (sourceDir == null || sourceDir.isEmpty()) {
+            throw new IOException("installed APK path unavailable");
+        }
+        // An interruptible channel lets destruction stop the read on a large APK.
+        try (BufferedInputStream apk = new BufferedInputStream(
+                Channels.newInputStream(FileChannel.open(Paths.get(sourceDir))), APK_READ_BUFFER_BYTES)) {
+            apk.mark(1);
+            if (apk.read() == -1) throw new IOException("installed APK is empty");
+            apk.reset();
+            return StorageContract.sha256Hex(apk);
+        }
+    }
+
+    private void startBenchmark() {
         metricsThread = new HandlerThread("oe-bench-metrics");
         metricsThread.start();
         metricsHandler = new Handler(metricsThread.getLooper());
-        collector = new FrameCollector();
+        collector = new FrameCollector(System::nanoTime);
 
-        terminalView.postDelayed(this::startWhenDrawn, 400L);
+        mainHandler.postDelayed(this::startWhenDrawn, 400L);
     }
 
-    private int indexOfFixture(String id) {
-        for (int i = 0; i < FIXTURES.length; i++) if (FIXTURES[i].equals(id)) return i;
-        return -1;
+    private static String optionalStringExtra(Intent intent, String key) {
+        if (intent == null || !intent.hasExtra(key)) return null;
+        String value = intent.getStringExtra(key);
+        return value == null ? "" : value;
     }
 
-    private void buildUi() {
+    record LaunchOptions(String requested, List<String> fixtures, String renderer, String alias) {
+        static LaunchOptions parse(String fixtureSpec, String renderer, String alias) {
+            if (renderer != null && !RENDERER_TEXTVIEW.equals(renderer) && !RENDERER_CANVAS.equals(renderer)) {
+                throw new IllegalArgumentException("invalid renderer; expected textview or canvas");
+            }
+            String requested = fixtureSpec == null ? "" : fixtureSpec.trim();
+            if (requested.isEmpty()) requested = FIXTURE_ALL;
+            if (alias != null && !ALIAS_PATTERN.matcher(alias).matches()) {
+                throw new IllegalArgumentException("invalid alias");
+            }
+            String stableAlias = alias == null ? "" : alias;
+            List<String> fixtures = new ArrayList<>();
+            for (String fixture : requested.split(",")) {
+                String id = fixture.trim();
+                if (id.isEmpty()) continue;
+                if (FIXTURE_ALL.equals(id)) {
+                    return new LaunchOptions(FIXTURE_ALL, FIXTURES, renderer, stableAlias);
+                }
+                if (!FIXTURES.contains(id) && !FIXTURE_GRAPHEME_SCROLL.equals(id)) {
+                    throw new IllegalArgumentException("unknown fixture id");
+                }
+                if (!fixtures.contains(id)) fixtures.add(id);
+            }
+            if (fixtures.isEmpty()) throw new IllegalArgumentException("no fixtures selected");
+            return new LaunchOptions(String.join(",", fixtures), List.copyOf(fixtures), renderer, stableAlias);
+        }
+    }
+
+    private void buildUi(String renderer) {
         FrameLayout root = new FrameLayout(this);
         terminalView = new ModernTerminalView(this);
+        if (renderer != null) terminalView.setCanvasRenderingEnabled(RENDERER_CANVAS.equals(renderer));
+        // ModernTerminalView attaches only its active renderer as the direct child.
+        benchRenderer = terminalView.getChildAt(0) instanceof TextView ? RENDERER_TEXTVIEW : RENDERER_CANVAS;
         terminalView.setId(ViewGroup.generateViewId());
         terminalView.applyTheme(benchTheme, 12, 0f, 0f);
         root.addView(terminalView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         benchHint = new TextView(this);
-        benchHint.setText("terminal-bench · 准备中");
+        showBenchHint(pendingFixtures.getFirst());
         benchHint.setTextSize(12f);
         benchHint.setTextColor(0xFFF3ECFF);
         // Opaque: the terminal keeps drawing behind this chip, so a translucent fill would
@@ -199,6 +303,10 @@ public final class TerminalBenchActivity extends Activity {
         });
     }
 
+    private void showBenchHint(String fixture) {
+        benchHint.setText("terminal-bench · " + benchRenderer + " · " + fixture);
+    }
+
     /** Status bar height in px; 0 when the resource is missing (headless/automotive builds). */
     private int statusBarHeight() {
         int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
@@ -211,37 +319,29 @@ public final class TerminalBenchActivity extends Activity {
             // A cold start on a slow device can outlive the first post; retry for a few
             // seconds before treating the window as headless.
             if (++layoutRetries > MAX_LAYOUT_RETRIES) {
-                logError("setup", "terminal view has zero size; cannot measure frames");
-                finish();
+                failRun("setup", "terminal view has zero size; cannot measure frames");
                 return;
             }
-            terminalView.postDelayed(this::startWhenDrawn, 100L);
+            mainHandler.postDelayed(this::startWhenDrawn, 100L);
             return;
         }
         started = true;
-        refreshRateHz = resolveRefreshRateHz();
-        getWindow().addOnFrameMetricsAvailableListener(collector, metricsHandler);
+        try {
+            getWindow().addOnFrameMetricsAvailableListener(collector, metricsHandler);
+        } catch (RuntimeException unavailable) {
+            failRun("setup", "frame metrics listener unavailable");
+            return;
+        }
         mainHandler.postDelayed(this::warmUp, 500L);
     }
 
     private float resolveRefreshRateHz() {
         try {
-            // Activity.getDisplay() and Display.getRefreshRate() are the post-API-30 path;
-            // the WindowManager display is the only option down to minSdk 26.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                android.view.Display display = getDisplay();
-                if (display != null) {
-                    float hz = display.getRefreshRate();
-                    if (hz > 1f && hz < 1000f) return hz;
-                }
-            }
-            @SuppressWarnings("deprecation")
-            float legacyHz = getWindowManager().getDefaultDisplay().getRefreshRate();
-            if (legacyHz > 1f && legacyHz < 1000f) return legacyHz;
-        } catch (RuntimeException ignored) {
-            // Fall through to the 60 Hz assumption; reported in the JSON so a reader can tell.
+            Display display = terminalView.getDisplay();
+            return display == null ? Float.NaN : display.getRefreshRate();
+        } catch (RuntimeException unavailable) {
+            return Float.NaN;
         }
-        return 60f;
     }
 
     /**
@@ -267,25 +367,25 @@ public final class TerminalBenchActivity extends Activity {
         if (isFinishing()) return;
         String fixture = pendingFixtures.pollFirst();
         if (fixture == null) {
-            if (benchHint != null) benchHint.setText("terminal-bench · 完成，退出中");
+            showBenchHint("完成，退出中");
             logDone();
             mainHandler.postDelayed(this::finish, 200L);
             return;
         }
-        if (benchHint != null) benchHint.setText("terminal-bench · " + fixture);
+        showBenchHint(fixture);
         resetSession();
         try {
             switch (fixture) {
                 case "flood_seq": runFlood(fixture, seqPayload); break;
                 case "flood_color": runFlood(fixture, colorPayload); break;
+                case FIXTURE_GRAPHEME_SCROLL: runFlood(fixture, buildGraphemePayload(12_000)); break;
                 case "scroll_2000": runScroll(fixture); break;
                 case "type_100": runType(fixture); break;
                 case "resize_font": runResize(fixture); break;
-                default: logError(fixture, "unreachable fixture id"); runNext(); break;
+                default: failRun(fixture, "unreachable fixture id"); break;
             }
         } catch (RuntimeException failure) {
-            logError(fixture, String.valueOf(failure));
-            finishMeasurement(fixture, true);
+            failRun(fixture, "fixture failed to start");
         }
     }
 
@@ -299,7 +399,7 @@ public final class TerminalBenchActivity extends Activity {
     // --- fixtures -------------------------------------------------------------------------
 
     private void runFlood(String fixture, String payload) {
-        beginMeasurement();
+        if (!beginMeasurement(fixture)) return;
         floodStep(fixture, payload, 0);
     }
 
@@ -314,7 +414,7 @@ public final class TerminalBenchActivity extends Activity {
             terminalView.appendOutput(part);
         }
         if (end >= payload.length()) {
-            finishMeasurement(fixture, false);
+            finishMeasurement(fixture);
             return;
         }
         mainHandler.postDelayed(() -> floodStep(fixture, payload, end), FLOOD_STEP_MS);
@@ -330,8 +430,7 @@ public final class TerminalBenchActivity extends Activity {
         mainHandler.postDelayed(() -> {
             terminalView.scrollToBottom();
             mainHandler.postDelayed(() -> {
-                beginMeasurement();
-                swipe(fixture, 0);
+                if (beginMeasurement(fixture)) swipe(fixture, 0);
             }, 300L);
         }, 400L);
     }
@@ -339,7 +438,7 @@ public final class TerminalBenchActivity extends Activity {
     private void swipe(String fixture, int index) {
         if (isFinishing()) return;
         if (index >= SCROLL_SWIPES) {
-            finishMeasurement(fixture, false);
+            finishMeasurement(fixture);
             return;
         }
         int width = Math.max(1, terminalView.getWidth());
@@ -398,19 +497,18 @@ public final class TerminalBenchActivity extends Activity {
 
         InputConnection connection = terminalView.getCurrentInputConnection();
         if (connection == null) {
-            logError(fixture, "terminal input connection unavailable");
-            runNext();
+            failRun(fixture, "terminal input connection unavailable");
             return;
         }
         final int[] calls = {0};
         final int totalCalls = TYPE_ASCII_CHARS + TYPE_CJK_CHARS;
-        beginMeasurement();
+        if (!beginMeasurement(fixture)) return;
         mainHandler.postDelayed(new Runnable() {
             @Override public void run() {
                 if (isFinishing()) return;
                 if (calls[0] >= totalCalls) {
                     connection.finishComposingText();
-                    finishMeasurement(fixture, false);
+                    finishMeasurement(fixture);
                     return;
                 }
                 int index = calls[0]++;
@@ -436,14 +534,14 @@ public final class TerminalBenchActivity extends Activity {
     };
 
     private void runResize(String fixture) {
-        beginMeasurement();
+        if (!beginMeasurement(fixture)) return;
         resizeStep(fixture, 0);
     }
 
     private void resizeStep(String fixture, int index) {
         if (isFinishing()) return;
         if (index >= RESIZE_SIZES_SP.length) {
-            finishMeasurement(fixture, false);
+            finishMeasurement(fixture);
             return;
         }
         terminalView.applyTheme(benchTheme, RESIZE_SIZES_SP[index], 0f, 0f);
@@ -452,57 +550,118 @@ public final class TerminalBenchActivity extends Activity {
 
     // --- measurement ----------------------------------------------------------------------
 
-    private void beginMeasurement() {
-        measureStartedAtMs = SystemClock.elapsedRealtime();
-        collector.begin();
+    private boolean beginMeasurement(String fixture) {
+        if (isFinishing()) return false;
+        refreshRateHz = resolveRefreshRateHz();
+        if (!Float.isFinite(refreshRateHz) || refreshRateHz <= 0f) {
+            failRun(fixture, "display refresh rate unavailable");
+            return false;
+        }
+        nativeBeforeBytes = Debug.getNativeHeapAllocatedSize();
+        javaBeforeBytes = usedJavaBytes();
+        measureStartedAtNanos = collector.begin(refreshRateHz);
+        return true;
     }
 
-    private void finishMeasurement(String fixture, boolean failed) {
-        if (collector == null) return;
+    private void finishMeasurement(String fixture) {
         mainHandler.postDelayed(() -> {
-            if (collector == null) return;
-            long elapsedMs = Math.max(1L, SystemClock.elapsedRealtime() - measureStartedAtMs);
-            FrameCollector.Summary summary = collector.end(elapsedMs, refreshRateHz);
-            int historyRows = -1;
-            try {
-                if (model != null) historyRows = model.snapshot().historyRows;
-            } catch (RuntimeException ignored) {
-                // Keep -1: the frame numbers are still valid, only the row count is unknown.
+            if (isFinishing()) return;
+            long endNanos = collector.closeWindow();
+            long elapsedMs = Math.max(1L, (endNanos - measureStartedAtNanos) / 1_000_000L);
+            int nativeKb = (int) ((Debug.getNativeHeapAllocatedSize() - nativeBeforeBytes) / 1024L);
+            int javaKb = (int) ((usedJavaBytes() - javaBeforeBytes) / 1024L);
+            if (resolveRefreshRateHz() != refreshRateHz) {
+                failRun(fixture, "display refresh rate changed or became unavailable during measurement");
+                return;
             }
-            if (summary.frames == 0) {
-                logError(fixture, "no frames captured; the window may be hidden or not drawing");
-            } else if (!failed) {
-                logResult(fixture, summary, elapsedMs, historyRows);
-            }
-            mainHandler.postDelayed(() -> {
-                if (isFinishing()) return;
-                resetSession();
-                mainHandler.postDelayed(this::runNext, SETTLE_BETWEEN_FIXTURES_MS);
-            }, 50L);
+            awaitFrameDrain(fixture, SystemClock.uptimeMillis() + FRAME_DRAIN_TIMEOUT_MS,
+                    () -> reportMeasurement(fixture, elapsedMs, javaKb, nativeKb));
         }, TAIL_MS);
     }
 
-    private void logResult(String fixture, FrameCollector.Summary summary, long elapsedMs,
-            int historyRows) {
+    private static long usedJavaBytes() {
+        Runtime runtime = Runtime.getRuntime();
+        return runtime.totalMemory() - runtime.freeMemory();
+    }
+
+    private void awaitFrameDrain(String fixture, long deadlineMs, Runnable report) {
+        if (isFinishing()) return;
+        if (collector.isDrained()) {
+            report.run();
+            return;
+        }
+        if (SystemClock.uptimeMillis() >= deadlineMs) {
+            failRun(fixture, "frame metrics did not reach the measurement cutoff");
+            return;
+        }
+        // Produce an out-of-window frame even when the terminal has stopped invalidating.
+        getWindow().getDecorView().postInvalidateOnAnimation();
+        mainHandler.postDelayed(() -> awaitFrameDrain(fixture, deadlineMs, report), FRAME_DRAIN_RETRY_MS);
+    }
+
+    private void reportMeasurement(String fixture, long elapsedMs, int javaKb, int nativeKb) {
+        FrameCollector frames = collector;
+        metricsHandler.post(() -> {
+            FrameCollector.Summary summary = frames.summarize();
+            int pssKb = summary.frames > 0 ? totalPssKb() : 0;
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (summary.frames == 0) {
+                    failRun(fixture, "no frames captured; the window may be hidden or not drawing");
+                    return;
+                }
+                int historyRows = -1;
+                try {
+                    historyRows = model.snapshot().historyRows;
+                } catch (RuntimeException ignored) {
+                    // Frame metrics remain valid when the scrollback snapshot is unavailable.
+                }
+                logResult(fixture, summary, elapsedMs, historyRows, javaKb, nativeKb, pssKb);
+                mainHandler.postDelayed(() -> {
+                    if (isFinishing()) return;
+                    resetSession();
+                    mainHandler.postDelayed(this::runNext, SETTLE_BETWEEN_FIXTURES_MS);
+                }, 50L);
+            });
+        });
+    }
+
+    private static int totalPssKb() {
         try {
-            JSONObject json = new JSONObject();
+            Debug.MemoryInfo memory = new Debug.MemoryInfo();
+            Debug.getMemoryInfo(memory);
+            return memory.getTotalPss();
+        } catch (RuntimeException ignored) {
+            return 0;
+        }
+    }
+
+    private void logResult(String fixture, FrameCollector.Summary summary, long elapsedMs,
+            int historyRows, int javaKb, int nativeKb, int pssKb) {
+        try {
+            JSONObject json = newSuccessRecord();
             json.put("fixture", fixture);
-            json.put("device", Build.MODEL == null ? "unknown" : Build.MODEL);
+            json.put("renderer", benchRenderer);
+            json.put("device", benchAlias);
             json.put("alias", benchAlias);
             json.put("api", Build.VERSION.SDK_INT);
             json.put("frames", summary.frames);
             json.put("janky", summary.jankyFrames);
+            json.put("jankyRatio", summary.jankyRatio);
+            json.put("maxConsecutiveJanky", summary.maxConsecutiveJanky);
+            json.put("frameBudgetMs", summary.frameBudgetMs);
             json.put("p50", round1(summary.p50Ms));
             json.put("p95", round1(summary.p95Ms));
             json.put("p99", round1(summary.p99Ms));
             json.put("max", round1(summary.maxMs));
             json.put("fps", round1(summary.frames * 1000.0 / elapsedMs));
-            json.put("javaKb", summary.javaKbDelta);
-            json.put("nativeKb", summary.nativeKbDelta);
+            json.put("javaKb", javaKb);
+            json.put("nativeKb", nativeKb);
+            json.put("pssKb", pssKb > 0 ? pssKb : JSONObject.NULL);
             json.put("cols", benchColumns);
             json.put("rows", benchRows);
             json.put("historyRows", historyRows);
-            json.put("refreshHz", round1(refreshRateHz));
+            json.put("refreshHz", refreshRateHz);
             json.put("durationMs", elapsedMs);
             json.put("drawP95", round1(summary.drawP95Ms));
             json.put("layoutP95", round1(summary.layoutP95Ms));
@@ -510,25 +669,41 @@ public final class TerminalBenchActivity extends Activity {
             Log.i(TAG, json.toString());
             completedFixtures++;
         } catch (JSONException failure) {
-            Log.e(TAG_ERROR, "{\"fixture\":\"" + fixture + "\",\"error\":\"json encode failed\"}");
+            failRun(fixture, "json encode failed");
         }
+    }
+
+    private JSONObject newLogRecord() throws JSONException {
+        return new JSONObject().putOpt(EXTRA_RUN_TOKEN, runToken);
+    }
+
+    private JSONObject newSuccessRecord() throws JSONException {
+        if (runToken != null && apkSha256 == null) {
+            throw new JSONException("installed APK SHA-256 unavailable");
+        }
+        return newLogRecord().putOpt("apkSha256", apkSha256);
     }
 
     private void logDone() {
         try {
-            JSONObject json = new JSONObject();
+            JSONObject json = newSuccessRecord();
             json.put("requested", requestedSpec);
             json.put("completed", completedFixtures);
             json.put("ok", true);
             Log.i(TAG_DONE, json.toString());
-        } catch (JSONException ignored) {
-            Log.i(TAG_DONE, "{\"ok\":true}");
+        } catch (JSONException failure) {
+            failRun("done", "json encode failed");
         }
+    }
+
+    private void failRun(String fixture, String message) {
+        logError(fixture, message);
+        finish();
     }
 
     private void logError(String fixture, String message) {
         try {
-            JSONObject json = new JSONObject();
+            JSONObject json = newLogRecord();
             json.put("fixture", fixture);
             json.put("error", message);
             Log.e(TAG_ERROR, json.toString());
@@ -557,8 +732,23 @@ public final class TerminalBenchActivity extends Activity {
         return text.toString();
     }
 
+    private static String buildGraphemePayload(int lines) {
+        StringBuilder text = new StringBuilder(lines * 53);
+        for (int i = 1; i <= lines; i++) {
+            text.append("\u001b[3").append(i % 8).append('m')
+                    .append("终端滚动 ").append(i).append(" 中文 👩‍💻 👨‍👩‍👧‍👦 彩色输出")
+                    .append("\u001b[0m\r\n");
+        }
+        return text.toString();
+    }
+
     @Override
     protected void onDestroy() {
+        if (apkDigestThread != null) {
+            apkDigestThread.interrupt();
+            apkDigestThread = null;
+        }
+        mainHandler.removeCallbacksAndMessages(null);
         if (collector != null && metricsThread != null) {
             try {
                 getWindow().removeOnFrameMetricsAvailableListener(collector);
@@ -574,48 +764,99 @@ public final class TerminalBenchActivity extends Activity {
         super.onDestroy();
     }
 
-    /**
-     * Collects raw frame durations on a background looper. Frames outside a measurement
-     * window are counted but discarded so idle frames never dilute percentile results.
-     */
-    private static final class FrameCollector implements Window.OnFrameMetricsAvailableListener {
+    /** Collects reports by intended vsync on the same monotonic clock as System.nanoTime(). */
+    static final class FrameCollector implements Window.OnFrameMetricsAvailableListener {
+        private final LongSupplier nanoTime;
         private long[] totals = new long[512];
         private long[] draws = new long[512];
         private long[] layouts = new long[512];
         private int count;
         private boolean collecting;
+        private boolean drained;
+        private boolean previousInWindow;
         private int droppedFrames;
-        private long nativeBeforeBytes;
-        private long javaBeforeBytes;
+        private int overdueFrames;
+        private int consecutiveOverdue;
+        private int maxConsecutiveOverdue;
+        private long startedNanos;
+        private long cutoffNanos;
+        private float refreshRateHz;
+        private double frameBudgetNanos;
 
-        void begin() {
-            synchronized (this) {
-                count = 0;
-                droppedFrames = 0;
-                collecting = true;
-            }
-            nativeBeforeBytes = Debug.getNativeHeapAllocatedSize();
-            javaBeforeBytes = usedJavaBytes();
+        FrameCollector(LongSupplier nanoTime) {
+            this.nanoTime = nanoTime;
+        }
+
+        synchronized long begin(float refreshRateHz) {
+            count = 0;
+            droppedFrames = 0;
+            overdueFrames = 0;
+            consecutiveOverdue = 0;
+            maxConsecutiveOverdue = 0;
+            collecting = true;
+            drained = false;
+            previousInWindow = false;
+            cutoffNanos = Long.MAX_VALUE;
+            this.refreshRateHz = refreshRateHz;
+            frameBudgetNanos = 1_000_000_000.0 / refreshRateHz;
+            startedNanos = nanoTime.getAsLong();
+            return startedNanos;
+        }
+
+        synchronized long closeWindow() {
+            cutoffNanos = nanoTime.getAsLong();
+            return cutoffNanos;
+        }
+
+        synchronized boolean isDrained() {
+            return drained;
         }
 
         @Override
         public void onFrameMetricsAvailable(Window window, FrameMetrics metrics,
                 int dropCountSinceLastInvocation) {
-            // FrameMetrics.getMetric returns -1 when a metric is unavailable for this frame
-            // (AOSP FrameMetrics#getMetric), so a negative total is dropped instead of being
-            // folded into the percentiles as a bogus negative duration.
-            long total = metrics.getMetric(FrameMetrics.TOTAL_DURATION);
-            long draw = metrics.getMetric(FrameMetrics.DRAW_DURATION);
-            long layout = metrics.getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION);
-            synchronized (this) {
-                droppedFrames += Math.max(0, dropCountSinceLastInvocation);
-                if (!collecting || total <= 0) return;
-                if (count == totals.length) grow();
-                totals[count] = total;
-                draws[count] = Math.max(0L, draw);
-                layouts[count] = Math.max(0L, layout);
-                count++;
+            record(metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP),
+                    metrics.getMetric(FrameMetrics.TOTAL_DURATION),
+                    metrics.getMetric(FrameMetrics.DRAW_DURATION),
+                    metrics.getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION),
+                    dropCountSinceLastInvocation);
+        }
+
+        synchronized void record(long vsyncNanos, long total, long draw, long layout, int dropped) {
+            if (!collecting || drained) return;
+            if (vsyncNanos <= 0 || vsyncNanos < startedNanos) {
+                previousInWindow = false;
+                consecutiveOverdue = 0;
+                return;
             }
+            if (vsyncNanos >= cutoffNanos) {
+                // HWUI delivers reports in order. The first report beyond the half-open
+                // window confirms delivery of preceding reports that survived the queue.
+                drained = true;
+                return;
+            }
+            // Only gaps bracketed by two in-window reports can be attributed to this fixture.
+            if (dropped > 0) {
+                if (previousInWindow) droppedFrames += dropped;
+                consecutiveOverdue = 0;
+            }
+            previousInWindow = true;
+            if (total <= 0) {
+                consecutiveOverdue = 0;
+                return; // FrameMetrics uses -1 for an unavailable metric.
+            }
+            if (total > frameBudgetNanos) {
+                overdueFrames++;
+                consecutiveOverdue++;
+                maxConsecutiveOverdue = Math.max(maxConsecutiveOverdue, consecutiveOverdue);
+            } else {
+                consecutiveOverdue = 0;
+            }
+            if (count == totals.length) grow();
+            totals[count] = total;
+            draws[count] = Math.max(0L, draw);
+            layouts[count] = Math.max(0L, layout);
+            count++;
         }
 
         private void grow() {
@@ -625,55 +866,35 @@ public final class TerminalBenchActivity extends Activity {
             layouts = Arrays.copyOf(layouts, next);
         }
 
-        Summary end(long elapsedMs, float refreshRateHz) {
-            long[] totalCopy;
-            long[] drawCopy;
-            long[] layoutCopy;
-            int frames;
-            int dropped;
-            synchronized (this) {
-                collecting = false;
-                frames = count;
-                dropped = droppedFrames;
-                totalCopy = Arrays.copyOf(totals, count);
-                drawCopy = Arrays.copyOf(draws, count);
-                layoutCopy = Arrays.copyOf(layouts, count);
-            }
-            long nativeAfter = Debug.getNativeHeapAllocatedSize();
-            long javaAfter = usedJavaBytes();
+        synchronized Summary summarize() {
+            if (!drained) throw new IllegalStateException("frame metrics have not drained");
             Summary summary = new Summary();
-            summary.frames = frames;
-            summary.dropped = dropped;
-            summary.nativeKbDelta = (int) ((nativeAfter - nativeBeforeBytes) / 1024L);
-            summary.javaKbDelta = (int) ((javaAfter - javaBeforeBytes) / 1024L);
-            summary.elapsedMs = elapsedMs;
-            if (frames == 0) return summary;
-            long jankyThresholdNanos =
-                    (long) (2_000_000_000.0 / Math.max(1.0, refreshRateHz));
+            summary.frames = count;
+            summary.dropped = droppedFrames;
+            summary.frameBudgetMs = 1000.0 / refreshRateHz;
+            summary.maxConsecutiveJanky = maxConsecutiveOverdue;
+            if (count == 0) return summary;
+            summary.jankyRatio = overdueFrames / (double) count;
+            // Keep the two-period threshold used by the v1 baseline's janky field.
+            long jankyThresholdNanos = (long) (2_000_000_000.0 / refreshRateHz);
             int janky = 0;
-            for (int i = 0; i < frames; i++) if (totalCopy[i] > jankyThresholdNanos) janky++;
+            for (int i = 0; i < count; i++) if (totals[i] > jankyThresholdNanos) janky++;
             summary.jankyFrames = janky;
-            Arrays.sort(totalCopy);
-            Arrays.sort(drawCopy);
-            Arrays.sort(layoutCopy);
-            summary.p50Ms = nanosToMs(percentile(totalCopy, 50));
-            summary.p95Ms = nanosToMs(percentile(totalCopy, 95));
-            summary.p99Ms = nanosToMs(percentile(totalCopy, 99));
-            summary.maxMs = nanosToMs(totalCopy[frames - 1]);
-            summary.drawP95Ms = nanosToMs(percentile(drawCopy, 95));
-            summary.layoutP95Ms = nanosToMs(percentile(layoutCopy, 95));
+            Arrays.sort(totals, 0, count);
+            Arrays.sort(draws, 0, count);
+            Arrays.sort(layouts, 0, count);
+            summary.p50Ms = nanosToMs(percentile(totals, count, 50));
+            summary.p95Ms = nanosToMs(percentile(totals, count, 95));
+            summary.p99Ms = nanosToMs(percentile(totals, count, 99));
+            summary.maxMs = nanosToMs(totals[count - 1]);
+            summary.drawP95Ms = nanosToMs(percentile(draws, count, 95));
+            summary.layoutP95Ms = nanosToMs(percentile(layouts, count, 95));
             return summary;
         }
 
-        private static long usedJavaBytes() {
-            Runtime runtime = Runtime.getRuntime();
-            return runtime.totalMemory() - runtime.freeMemory();
-        }
-
-        private static long percentile(long[] sorted, int percentile) {
-            if (sorted.length == 0) return 0L;
-            int index = (int) Math.ceil(percentile / 100.0 * sorted.length) - 1;
-            return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
+        private static long percentile(long[] sorted, int count, int percentile) {
+            int index = (int) Math.ceil(percentile / 100.0 * count) - 1;
+            return sorted[index];
         }
 
         private static double nanosToMs(long nanos) {
@@ -683,16 +904,16 @@ public final class TerminalBenchActivity extends Activity {
         static final class Summary {
             int frames;
             int jankyFrames;
+            double jankyRatio;
+            int maxConsecutiveJanky;
+            double frameBudgetMs;
             double p50Ms;
             double p95Ms;
             double p99Ms;
             double maxMs;
             double drawP95Ms;
             double layoutP95Ms;
-            int javaKbDelta;
-            int nativeKbDelta;
             int dropped;
-            long elapsedMs;
         }
     }
 }

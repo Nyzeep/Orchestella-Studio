@@ -118,6 +118,53 @@ Retry collection uses the remaining overall `--timeout` (up to 7200 seconds), ra
 
 An earlier completed openSUSE diagnostic result can be an explicit resume source even without `failedStage`, provided it is diagnostic-only, baseline-not-passed, has collected diagnostics and a successful controlled diagnostic operation, retains the raw, and contains matching APK/plan/launch hashes. The original identity/credentials/runtime/phone/PID ownership checks still run. A successful distro result, incomplete diagnostic, fabricated baseline pass or missing source hashes is refused. Use the most recent QA run and its matching plan so phone runtime hashes reflect the last attempt.
 
+## Wave 03 Terminal Experience Probe (`run_w03_terminal_validation.py`)
+
+The host runner supports `textview` and `canvas` for Alpine/fast, Ubuntu/full, and Debian/full. It validates the app and test APKs with the W02·01 guard and uses `adb install -r -t` for `io.github.nyzeep.orchestella.qa.w03` and its `.test` package. `--skip-install` uses the existing pair. The runner checks installed APK bytes and the exact instrumentation registration before the probe and again before writing a result.
+
+Build the APK pair with `-Porchestella.buildChannel=qa -Porchestella.buildPurpose=w03`. Both the app and accelerator extension Gradle modules also accept `-Porchestella.qaPurpose=w03`.
+For a device candidate, stage the existing pinned fast and full UML payload directories with `-Porchestella.uml.fastProfileDir` and `-Porchestella.uml.fullProfileDir`. The host-only compile gate can run without either payload directory.
+
+The offline plan works without APKs or ADB. Supplying `--app-apk` and `--test-apk` also checks their manifests, signatures, and the Studio commit on the host. The test APK `versionName` must be exactly `<app_version_name>-apk.<app_apk_sha256>`. The app version includes any `.dirty` suffix, and the digest is the lowercase SHA-256 of the signed app APK supplied to the runner. Use the exact app APK that supplied the digest when the test manifest was generated. `TEST_APK_VERSION_MISMATCH` stops preflight before ADB on a missing or different value. `--studio-commit` takes a full SHA and defaults to the current Studio `HEAD`.
+
+```powershell
+python -B tools/device-validation/run_w03_terminal_validation.py --dry-run `
+  --device-alias device-4k --renderer canvas --distro alpine --profile fast
+python -B -m unittest discover -s tools/device-validation -p 'test_run_w03_terminal_validation.py'
+```
+
+Use a stable device alias such as `device-4k`. IPv4 literals are rejected as aliases, including during `--dry-run`. For a device run, add the two APKs and an evidence directory outside Git worktrees and bare repositories, and omit `--dry-run`.
+
+```powershell
+python -B tools/device-validation/run_w03_terminal_validation.py `
+  --device-alias device-4k --renderer canvas --distro alpine --profile fast `
+  --app-apk "$ARTIFACTS_ROOT/w03/app.apk" --test-apk "$ARTIFACTS_ROOT/w03/test.apk" `
+  --evidence-dir "$EVIDENCE_ROOT/w03-alpine-canvas"
+```
+
+Use `--seed <archive>` to provide a pinned rootfs. The archive name and SHA-256 must match the selected distro. The catalog names are `alpine-minirootfs-3.22.2-aarch64.tar.gz`, `ubuntu-24.04.5-uml-arm64-rootfs.tar.gz`, and `debian-13-rootfs.tar.xz`. The runner reuses a matching file in the QA app’s `files/distro-inputs` cache. Otherwise it streams the archive to app-private storage and verifies the bytes before publishing. With no `--seed`, the probe uses the app’s normal pinned rootfs resolution.
+
+`candidate-manifest.json` binds the run to the Studio commit, both APK digests and version names, signing certificates, device alias, measured Android host page size, renderer, distro, profile, and optional seed. Successful runs append one record to `ledger.jsonl` with a fresh run token and all eight phases.
+
+Each phase must complete at least 90% of its attempted stimuli and report at least one valid `write_to_echo` sample and one frame sample. The `typing` phase must report exactly 100 attempts. When a guest echo precedes write completion, the runner retains the observation in `write_echo_overlaps` and excludes it from the `write_to_echo` sample count.
+
+Each phase requires positive, finite refresh rate readings at the start and end. The two readings must be at most 0.5 Hz apart, and the frame budget uses the starting rate. If adaptive refresh repeatedly exceeds that limit, set the device to a fixed refresh rate before retrying.
+
+| Phase | Measured operation |
+| --- | --- |
+| `typing` | Send 100 individual keystrokes through the UI and observe their guest echo and rendered output. |
+| `color_flood` | Measure eight guest commands, each emitting a continuous burst of 512 SGR-colored lines followed by its response marker. |
+| `scroll_2000` | Emit 2,200 rows, fill the terminal's row or cell budget, and require a guest echo during the history drag. Presentation waits until its marker enters the viewport. |
+| `landscape` | Rotate into landscape, verify guest `stty size` matches the terminal view, then sample. |
+| `portrait` | Rotate back to portrait, verify guest `stty size`, then sample. |
+| `font_resize` | Change and restore the font size, verifying guest `stty size` after each change before sampling. |
+| `session_switch` | Switch terminal sessions through the drawer and sample after returning. |
+| `reattach` | Reconnect to the same terminal session holder and measure the first draw containing output from a command with a deliberate three-second guest delay. |
+
+The start and end snapshots record `pss_kb` for the current Android QA app process, which hosts the target application and instrumentation. `queue.max_depth` is the highest queue depth observed during the phase. `queue.saturated` counts explicit failed queue offers.
+
+Use `--resume --skip-install` with the same arguments to append to an existing ledger. The runner validates prior records and requires the same binding. Use a separate evidence directory for each renderer or candidate. The runner stores structured measurement data and the device alias in the external evidence directory.
+
 ## Wave 02+ Isolated QA Validation, Exact Package Cleanup & Provenance (`run_w0105_full_validation.py`)
 
 `run_w0105_full_validation.py` (backed by `qa_package_guard.py` and `evidence_provenance.py`) enforces isolated QA package boundaries and strict candidate/device provenance before touching any device or evidence ledger.

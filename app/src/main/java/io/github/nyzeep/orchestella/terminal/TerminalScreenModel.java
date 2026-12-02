@@ -19,6 +19,7 @@ import java.util.function.LongSupplier;
 public final class TerminalScreenModel {
     private static final int MAX_CONTROL_CHARS = 4096;
     private static final int MAX_HISTORY_CELLS = 100_000;
+    private static final int MAX_HISTORY_ROWS = 2_000;
     /**
      * W03-02: a synchronized-output block may hold the frame at most this long. A guest
      * that emits {@code CSI ? 2026 h} and dies (or never closes) must never freeze the
@@ -87,6 +88,9 @@ public final class TerminalScreenModel {
      * clear-screen and full resets advance both counters.
      */
     public synchronized long snapshotVersion() { return snapshotVersion; }
+
+    /** Maximum retained history for rows written at the current width. */
+    public synchronized int historyRowCapacity() { return Math.min(MAX_HISTORY_ROWS, MAX_HISTORY_CELLS / columns); }
 
     /** Test probe: number of {@link #snapshot()} builds (package-private observability). */
     synchronized long snapshotBuildProbe() { return snapshotProbe; }
@@ -291,7 +295,13 @@ public final class TerminalScreenModel {
     }
 
     public record DisplayFrame(Snapshot snapshot, long epoch, CursorShape cursorShape,
-                               boolean cursorVisible, boolean alternateScreen, boolean cursorStyleBlink) {
+                               boolean cursorVisible, boolean alternateScreen, boolean cursorStyleBlink,
+                               long snapshotVersion) {
+        public DisplayFrame(Snapshot snapshot, long epoch, CursorShape cursorShape,
+                            boolean cursorVisible, boolean alternateScreen, boolean cursorStyleBlink) {
+            this(snapshot, epoch, cursorShape, cursorVisible, alternateScreen, cursorStyleBlink, -1);
+        }
+
         public DisplayFrame(Snapshot snapshot, long epoch, CursorShape cursorShape,
                             boolean cursorVisible, boolean alternateScreen) {
             this(snapshot, epoch, cursorShape, cursorVisible, alternateScreen, true);
@@ -686,7 +696,7 @@ public final class TerminalScreenModel {
     private void addHistory(Cell[] line) {
         history.addLast(line);
         historyCells += line.length;
-        while (historyCells > MAX_HISTORY_CELLS || history.size() > 2000) {
+        while (historyCells > MAX_HISTORY_CELLS || history.size() > MAX_HISTORY_ROWS) {
             historyCells -= history.removeFirst().length;
             evictedHistoryRows++;
         }
@@ -867,6 +877,8 @@ public final class TerminalScreenModel {
             // The pump can close and reopen blocks between UI ticks. Keep one complete
             // frame available for that tick without building a snapshot for every block.
             completedFrame = displayFrame(buildDisplaySnapshot());
+            // The remainder of this same PTY chunk may write text behind the saved frame.
+            snapshotVersion++;
         }
         synchronizedBlockClosed = false;
     }
@@ -1028,7 +1040,7 @@ public final class TerminalScreenModel {
 
     private DisplayFrame displayFrame(Snapshot snapshot) {
         return new DisplayFrame(snapshot, displayEpoch, cursorShape, cursorVisible,
-                screen == alternate, cursorStyleBlink);
+                screen == alternate, cursorStyleBlink, snapshotVersion);
     }
 
     private Snapshot buildDisplaySnapshot() {
