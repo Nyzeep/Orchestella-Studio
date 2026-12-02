@@ -1,141 +1,238 @@
 #!/bin/sh
-# Orchestella Starship-Style Universal Two-Line Shell Prompt
-# Compatible with POSIX sh, BusyBox ash, Debian dash, and GNU bash.
-# Zero external binary dependencies, execution time < 2ms.
+# Orchestella modern two-line shell prompt.
+#
+# Design contract (W03-01):
+#   line 1  <user>@<host>:<path> (branch) ✗ <status>   cyan / yellow / red
+#   line 2  ❯                                          green (user) / magenta (root)
+# No trailing '#' or '$' is ever appended, so a continued line's PS2 marker is
+# never mistaken for a second prompt.
+#
+# Glyph choice is font-verified: the bundled JetBrains Mono NL has U+276F (❯) and
+# U+2717 (✗) but NOT U+2718 (✘). An uncovered glyph would fall back to an OEM
+# font and break the monospace grid, so the failure marker is BALLOT X.
+#
+# Runtime compatibility: POSIX sh, BusyBox ash, Debian dash and GNU bash. The
+# renderer below never forks an external binary: directory, branch and root
+# detection use shell builtins only, and BASH mode renders through a single
+# command substitution.
+#
+# Opt out: export ORCHESTELLA_PROMPT_DISABLE=1 before the first prompt (for
+# example in ~/.bashrc) and this file leaves PS1/PROMPT_COMMAND untouched. An
+# external prompt framework that announces itself (STARSHIP_SHELL, POSH_SHELL, a
+# starship/_omp_ PROMPT_COMMAND entry) is honoured the same way. The OSC 133
+# integration in 20-orchestella-terminal-integration.sh keeps working either way.
 
-__orchestella_git_branch() {
-    _cur="${PWD:-.}"
-    _git=""
-    while [ -n "$_cur" ]; do
-        if [ -e "$_cur/.git" ]; then
-            if [ -d "$_cur/.git" ]; then
-                _git="$_cur/.git"
-            elif [ -f "$_cur/.git" ]; then
-                read -r _line < "$_cur/.git" 2>/dev/null || _line=""
-                case "$_line" in
-                    gitdir:*)
-                        _dest="${_line#gitdir: }"
-                        case "$_dest" in
-                            /*) _git="$_dest" ;;
-                            *) _git="$_cur/$_dest" ;;
+# Accepts 1/yes/true/on in any case; anything else means "enabled".
+__orchestella_prompt_disabled() {
+    case "${ORCHESTELLA_PROMPT_DISABLE:-0}" in
+        1|[Yy]|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]) return 0 ;;
+    esac
+    return 1
+}
+
+# True when an external prompt framework already owns PS1. Starship and Oh My
+# Posh both announce themselves; respecting that is cheaper and safer than
+# guessing from the shape of PS1, which our own OSC wrapper also mutates.
+__orchestella_prompt_external_owner() {
+    [ -n "${STARSHIP_SHELL:-}" ] && return 0
+    [ -n "${POSH_SHELL:-}" ] && return 0
+    if [ -n "${BASH_VERSION:-}" ]; then
+        case "${PROMPT_COMMAND[*]:-}" in
+            *starship*|*_omp_*) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# Sets __orchestella_prompt_dir_value to the display path: ~ for $HOME,
+# ~/sub/dir below it, the absolute path everywhere else.
+__orchestella_prompt_dir() {
+    _or_cwd=${PWD:-}
+    if [ -z "$_or_cwd" ]; then
+        _or_cwd=$(pwd 2>/dev/null)
+    fi
+    if [ -z "$_or_cwd" ]; then
+        __orchestella_prompt_dir_value='?'
+        return 0
+    fi
+    if [ -n "${HOME:-}" ]; then
+        if [ "$_or_cwd" = "$HOME" ]; then
+            __orchestella_prompt_dir_value='~'
+            return 0
+        fi
+        case "$_or_cwd" in
+            "$HOME"/*)
+                __orchestella_prompt_dir_value="~${_or_cwd#"$HOME"}"
+                return 0
+                ;;
+        esac
+    fi
+    __orchestella_prompt_dir_value=$_or_cwd
+}
+
+# Sets __orchestella_prompt_branch_value by reading .git/HEAD directly. A
+# worktree's ".git" file indirection is followed without running git(1).
+__orchestella_prompt_branch() {
+    __orchestella_prompt_branch_value=''
+    _or_walk=${PWD:-}
+    _or_git=''
+    while [ -n "$_or_walk" ]; do
+        if [ -e "$_or_walk/.git" ]; then
+            if [ -d "$_or_walk/.git" ]; then
+                _or_git="$_or_walk/.git"
+            else
+                _or_head=''
+                IFS= read -r _or_head < "$_or_walk/.git" 2>/dev/null || _or_head=''
+                case "$_or_head" in
+                    'gitdir: '*)
+                        _or_dest=${_or_head#gitdir: }
+                        case "$_or_dest" in
+                            /*) _or_git=$_or_dest ;;
+                            *) _or_git="$_or_walk/$_or_dest" ;;
                         esac
                         ;;
                 esac
             fi
             break
         fi
-        _up="${_cur%/*}"
-        [ "$_up" = "$_cur" ] && break
-        _cur="$_up"
+        _or_up=${_or_walk%/*}
+        [ "$_or_up" = "$_or_walk" ] && break
+        _or_walk=$_or_up
     done
+    [ -n "$_or_git" ] || return 0
+    [ -f "$_or_git/HEAD" ] || return 0
 
-    [ -n "$_git" ] && [ -f "$_git/HEAD" ] || return 0
-
-    read -r _ref < "$_git/HEAD" 2>/dev/null || return 0
-    case "$_ref" in
-        ref:\ refs/heads/*)
-            printf '%s' "${_ref#ref: refs/heads/}"
-            ;;
-        ref:\ refs/*)
-            printf '%s' "${_ref#ref: refs/}"
-            ;;
+    _or_ref=''
+    IFS= read -r _or_ref < "$_or_git/HEAD" 2>/dev/null || return 0
+    case "$_or_ref" in
+        'ref: refs/heads/'*) __orchestella_prompt_branch_value=${_or_ref#ref: refs/heads/} ;;
+        'ref: refs/'*) __orchestella_prompt_branch_value=${_or_ref#ref: refs/} ;;
+        '') ;;
         *)
-            if [ "${#_ref}" -ge 7 ]; then
-                printf '%.7s' "$_ref"
+            # Detached HEAD: keep the 7-character short hash. The nested
+            # expansion takes the first seven characters without forking.
+            if [ "${#_or_ref}" -ge 7 ]; then
+                __orchestella_prompt_branch_value=${_or_ref%"${_or_ref#???????}"}
             else
-                printf '%s' "$_ref"
+                __orchestella_prompt_branch_value=$_or_ref
             fi
             ;;
     esac
 }
 
-__orchestella_dir() {
-    _cwd="${PWD:-$(pwd)}"
-    if [ -n "${HOME:-}" ] && [ "$_cwd" = "$HOME" ]; then
-        printf '~'
-    elif [ -n "${HOME:-}" ]; then
-        case "$_cwd" in
-            "$HOME"/*)
-                printf '~%s' "${_cwd#"$HOME"}"
-                ;;
-            *)
-                printf '%s' "$_cwd"
-                ;;
-        esac
-    else
-        printf '%s' "$_cwd"
+# True for uid 0. EUID is a bash builtin variable, so bash never forks; ash and
+# dash fall back to USER, then to a single id(1) call when USER is unset.
+__orchestella_prompt_is_root() {
+    if [ -n "${EUID:-}" ]; then
+        [ "$EUID" = "0" ] && return 0
+        return 1
     fi
+    case "${USER:-${LOGNAME:-}}" in
+        root) return 0 ;;
+        '') ;;
+        *) return 1 ;;
+    esac
+    if command -v id >/dev/null 2>&1; then
+        [ "$(id -u 2>/dev/null || printf 1)" = "0" ] && return 0
+    fi
+    return 1
 }
 
+# Prints the two-line prompt. $1 is the previous exit status, $2 is "bash" for
+# PS1 assignment or "sh" for direct terminal output.
 __orchestella_build_prompt() {
-    _last_exit="${1:-0}"
-    _mode="${2:-sh}"
+    _or_status=${1:-0}
+    _or_mode=${2:-sh}
 
-    _esc=$(printf '\033')
-    if [ "$_mode" = "bash" ]; then
-        _c_reset="\[${_esc}[0m\]"
-        _c_cyan="\[${_esc}[36m\]"
-        _c_yellow="\[${_esc}[33m\]"
-        _c_red="\[${_esc}[31m\]"
-        _c_green="\[${_esc}[32m\]"
-        _c_magenta="\[${_esc}[35m\]"
+    case "$_or_status" in
+        ''|*[!0-9]*) _or_status=0 ;;
+    esac
+
+    __orchestella_prompt_dir
+    __orchestella_prompt_branch
+
+    _or_user=${USER:-${LOGNAME:-}}
+    if [ -z "$_or_user" ] && command -v id >/dev/null 2>&1; then
+        _or_user=$(id -un 2>/dev/null)
+    fi
+    # BusyBox ash sets HOSTNAME; bash sets it too. Only a stricter POSIX shell
+    # falls back to the hostname(1) call below.
+    _or_host=${HOSTNAME:-}
+    if [ -z "$_or_host" ] && command -v hostname >/dev/null 2>&1; then
+        _or_host=$(hostname 2>/dev/null)
+    fi
+
+    _or_identity=$__orchestella_prompt_dir_value
+    if [ -n "$_or_user" ] && [ -n "$_or_host" ]; then
+        _or_identity="$_or_user@$_or_host:$_or_identity"
+    fi
+
+    _or_is_root=0
+    if __orchestella_prompt_is_root; then
+        _or_is_root=1
+    fi
+
+    if [ "$_or_mode" = bash ]; then
+        # PS1 needs literal escape bytes inside \[ \] so bash can measure the
+        # visible width. printf -v is a builtin, so this stays fork-free.
+        printf -v _or_esc '\033'
+        _or_line1="\[${_or_esc}[36m\]$_or_identity\[${_or_esc}[0m\]"
+        if [ -n "$__orchestella_prompt_branch_value" ]; then
+            _or_line1="$_or_line1 \[${_or_esc}[33m\]($__orchestella_prompt_branch_value)\[${_or_esc}[0m\]"
+        fi
+        if [ "$_or_status" != 0 ]; then
+            _or_line1="$_or_line1 \[${_or_esc}[31m\]✗ $_or_status\[${_or_esc}[0m\]"
+        fi
+        if [ "$_or_is_root" -eq 1 ]; then
+            printf '%s\n\[%s[35m\]❯\[%s[0m\] ' "$_or_line1" "$_or_esc" "$_or_esc"
+        else
+            printf '%s\n\[%s[32m\]❯\[%s[0m\] ' "$_or_line1" "$_or_esc" "$_or_esc"
+        fi
     else
-        _c_reset="${_esc}[0m"
-        _c_cyan="${_esc}[36m"
-        _c_yellow="${_esc}[33m"
-        _c_red="${_esc}[31m"
-        _c_green="${_esc}[32m"
-        _c_magenta="${_esc}[35m"
-    fi
-
-    _prompt_user="${USER:-${LOGNAME:-$(id -un 2>/dev/null)}}"
-    # BusyBox ash sets HOSTNAME; the hostname fallback covers stricter POSIX shells.
-    # shellcheck disable=SC3028
-    _prompt_host="${HOSTNAME:-$(hostname 2>/dev/null)}"
-    _dir_str="$(__orchestella_dir)"
-    if [ -n "$_prompt_user" ] && [ -n "$_prompt_host" ]; then
-        _dir_str="${_prompt_user}@${_prompt_host}:${_dir_str}"
-    fi
-    _branch="$(__orchestella_git_branch)"
-    _git_part=""
-    if [ -n "$_branch" ]; then
-        _git_part=" ${_c_yellow}(${_branch})${_c_reset}"
-    fi
-
-    _err_part=""
-    if [ "$_last_exit" -ne 0 ]; then
-        _err_part=" ${_c_red}✘${_c_reset}"
-    fi
-
-    _arrow_color="$_c_green"
-    _is_root=0
-    if [ "${USER:-}" = "root" ]; then
-        _is_root=1
-    elif command -v id >/dev/null 2>&1; then
-        if [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ]; then
-            _is_root=1
+        # POSIX sh prints the prompt itself, so the escapes go straight into
+        # printf's format and no colour variable is needed.
+        printf '\033[36m%s\033[0m' "$_or_identity"
+        if [ -n "$__orchestella_prompt_branch_value" ]; then
+            printf ' \033[33m(%s)\033[0m' "$__orchestella_prompt_branch_value"
+        fi
+        if [ "$_or_status" != 0 ]; then
+            printf ' \033[31m✗ %s\033[0m' "$_or_status"
+        fi
+        if [ "$_or_is_root" -eq 1 ]; then
+            printf '\n\033[35m❯\033[0m '
+        else
+            printf '\n\033[32m❯\033[0m '
+        fi
+        # Only the POSIX/BusyBox path emits the readiness probe inline: this
+        # shell has no PROMPT_COMMAND, and 133;B without a matching 133;A is
+        # what the Alpine transcript consumes.
+        if [ -n "${TERM:-}" ] && [ "$TERM" != "dumb" ]; then
+            printf '\033]133;B;orchestella=prompt\007'
         fi
     fi
-    if [ "$_is_root" -eq 1 ]; then
-        _arrow_color="$_c_magenta"
-    fi
-
-    _prompt_marker=""
-    if [ "$_mode" != "bash" ] && [ -n "${TERM:-}" ] && [ "${TERM:-}" != "dumb" ]; then
-        _prompt_marker="${_esc}]133;B;orchestella=prompt$(printf '\007')"
-    fi
-
-    printf '%s%s%s%s%s\n%s❯%s %s' \
-        "$_c_cyan" "$_dir_str" "$_c_reset" "$_git_part" "$_err_part" \
-        "$_arrow_color" "$_c_reset" "$_prompt_marker"
 }
 
-if [ -n "${BASH_VERSION:-}" ]; then
-    __orchestella_prompt_cmd() {
-        _exit_status="$?"
-        PS1="$(__orchestella_build_prompt "$_exit_status" bash)"
+if __orchestella_prompt_disabled || __orchestella_prompt_external_owner; then
+    : # Nothing to install; OSC 133 wrapping still comes from the terminal hook.
+elif [ -n "${BASH_VERSION:-}" ]; then
+    # Capture $? first, render, then return the same status so a later
+    # PROMPT_COMMAND entry (distribution title hook, OSC 3008) still sees it.
+    __orchestella_prompt_render() {
+        _or_last_status=$?
+        PS1="$(__orchestella_build_prompt "$_or_last_status" bash)"
+        return "$_or_last_status"
     }
-    PROMPT_COMMAND=__orchestella_prompt_cmd
+    # Prepend without ever replacing an existing scalar or array PROMPT_COMMAND.
+    case "${PROMPT_COMMAND[*]:-}" in
+        *__orchestella_prompt_render*) ;;
+        *)
+            if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
+                PROMPT_COMMAND=(__orchestella_prompt_render ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"})
+            else
+                PROMPT_COMMAND="__orchestella_prompt_render${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+            fi
+            ;;
+    esac
     PS1="$(__orchestella_build_prompt 0 bash)"
 else
     # PS1 intentionally holds an unevaluated command substitution, re-evaluated
@@ -146,4 +243,6 @@ fi
 # shellcheck disable=SC2090
 export PS1
 
+# Public compatibility alias from the DroidLayer rename. User dotfiles that still call it in
+# their own PS1 keep working; nothing inside Orchestella calls it.
 __droidlayer_build_prompt() { __orchestella_build_prompt "$@"; }

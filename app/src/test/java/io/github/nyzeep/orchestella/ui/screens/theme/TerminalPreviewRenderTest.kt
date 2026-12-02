@@ -51,7 +51,10 @@ class TerminalPreviewRenderTest {
             "every ANSI slot must survive the parser, not just 16 arbitrary colours: $colours",
             colours.containsAll(theme.ansi.toSet()),
         )
-        assertTrue("prompt missing from the session transcript", snapshot.text().contains("$"))
+        // The prompt is the guest's two-line Starship style, so the marker to look
+        // for is the `❯` arrow line, not the retired `$ ` suffix.
+        assertTrue("prompt arrow missing from the session transcript", snapshot.text().contains("❯"))
+        assertTrue("prompt context line missing from the session transcript", snapshot.text().contains("orchestella"))
     }
 
     @Test

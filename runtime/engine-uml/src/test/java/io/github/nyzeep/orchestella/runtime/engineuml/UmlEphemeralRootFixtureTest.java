@@ -84,9 +84,32 @@ public class UmlEphemeralRootFixtureTest {
         assertTrue(agentScript.contains("ORCHESTELLA/RESIZE"));
         assertTrue(agentScript.contains("ORCHESTELLA/POWER"));
 
+        // W03-01: Alpine keeps the BusyBox-safe readiness probe and never advertises an
+        // OSC 133;A block, but the literal PS1 stub moved into the shared shell bundle.
         assertFalse(ashrc.contains("133;A;orchestella=1"));
         assertTrue(ashrc.contains("133;B;orchestella=prompt"));
-        assertTrue(ashrc.contains("PS1='\\u@\\h:\\w\\$ '"));
+        assertTrue(ashrc.contains("/etc/orchestella/shell/00-orchestella-env.sh"));
+
+        Path shellDir = rootDir.resolve("etc/orchestella/shell");
+        for (String asset : new String[] {
+                "orchestella-prompt.sh",
+                "00-orchestella-env.sh",
+                "20-orchestella-terminal-integration.sh",
+                "aliases.sh",
+                "orchestella-shell-stamp"}) {
+            assertTrue("ephemeral fixture must install " + asset,
+                    Files.isRegularFile(shellDir.resolve(asset)));
+        }
+        String promptScript = Files.readString(
+                shellDir.resolve("orchestella-prompt.sh"), StandardCharsets.UTF_8);
+        assertTrue("modern prompt must render the ❯ marker", promptScript.contains("❯"));
+        assertTrue("modern prompt must render the ✗ status marker", promptScript.contains("✗"));
+        assertFalse("legacy single-line PS1 stub must be gone",
+                promptScript.contains("\\\\u@\\\\h:\\\\w\\\\$"));
+        String terminalHook = Files.readString(
+                shellDir.resolve("20-orchestella-terminal-integration.sh"), StandardCharsets.UTF_8);
+        assertTrue(terminalHook.contains("133;A;orchestella=1"));
+        assertTrue(terminalHook.contains("133;B;continuation=1"));
 
         UmlEphemeralRootFixture.cleanup(rootDir);
         assertFalse(Files.exists(rootDir));

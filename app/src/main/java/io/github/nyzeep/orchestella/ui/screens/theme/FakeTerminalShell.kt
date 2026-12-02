@@ -99,7 +99,23 @@ class FakeTerminalShell {
         while (transcript.size > MAX_TRANSCRIPT_LINES) transcript.removeAt(0)
     }
 
-    private fun prompt(): String = "\u001B[32muser@orchestella\u001B[0m:\u001B[34m~\u001B[0m$ "
+    /**
+     * Two-line prompt mirroring `guest-assets/shell/orchestella-prompt.sh`, which
+     * prints its colours in exactly this order:
+     *
+     * ```
+     * \e[36muser@orchestella:~\e[0m        <- cyan context line, no `#`/`$` suffix
+     * \e[32m❯\e[0m  + one space          <- green arrow, the actual input line
+     * ```
+     *
+     * The preview must not show a third prompt shape (the old single-line
+     * `user@host:~$ `) or a user comparing it with the VM would see a different
+     * shell. `\r\n` matches the rest of the transcript (see [render]).
+     */
+    private fun prompt(): String =
+        "\u001B[36m$PREVIEW_USER@$PREVIEW_HOST:$PREVIEW_PATH\u001B[0m" +
+            "\r\n" +
+            "\u001B[32m❯\u001B[0m "
 
     private fun banner(theme: AppTheme): String = listOf(
         "\u001B[1;36mOrchestella\u001B[0m \u001B[90mTerminal Preview\u001B[0m",
@@ -135,5 +151,11 @@ class FakeTerminalShell {
 
     private companion object {
         const val MAX_TRANSCRIPT_LINES = 240
+
+        // The simulated guest identity: matches the QEMU/UML guest hostname and
+        // the default login user, so the preview reads like a real session.
+        const val PREVIEW_USER = "user"
+        const val PREVIEW_HOST = "orchestella"
+        const val PREVIEW_PATH = "~"
     }
 }

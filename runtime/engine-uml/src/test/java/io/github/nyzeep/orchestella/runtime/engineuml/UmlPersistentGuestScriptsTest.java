@@ -1,0 +1,68 @@
+package io.github.nyzeep.orchestella.runtime.engineuml;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+/**
+ * Contract for the UML adapters that embed the authoritative shell bundle (W03-01).
+ *
+ * <p>The point of these assertions is the split of responsibility: the adapters only decide
+ * <em>where</em> the bundle is installed and which login shell sources it. Everything about the
+ * prompt, the OSC 133 block and LS_COLORS lives in {@code guest-assets/shell}.
+ */
+public final class UmlPersistentGuestScriptsTest {
+
+    @Test
+    public void alpineRcSourcesTheSharedEnvironmentAndNeverOpensABlock() {
+        String ashrc = UmlPersistentGuestScripts.ashRcScript();
+        assertTrue(ashrc.contains("case \"$-\" in"));
+        assertTrue(ashrc.contains("*i*"));
+        assertTrue(ashrc.contains("/etc/orchestella/shell/00-orchestella-env.sh"));
+        assertTrue("Alpine keeps the BusyBox readiness probe",
+                ashrc.contains("133;B;orchestella=prompt"));
+        assertFalse("BusyBox ash must never emit 133;A;orchestella=1",
+                ashrc.contains("133;A;orchestella=1"));
+        assertFalse("BusyBox ash must never write an OSC 133;A sequence",
+                ashrc.contains("]133;A"));
+        assertFalse("the POSIX path must not install a PROMPT_COMMAND hook",
+                ashrc.contains("PROMPT_COMMAND="));
+    }
+
+    @Test
+    public void systemdProfileEntryPointIsAThinLoader() {
+        String loader = UmlPersistentGuestScripts.debianTerminalIntegrationScript();
+        assertTrue(loader.contains("/etc/orchestella/shell/20-orchestella-terminal-integration.sh"));
+        assertTrue(loader.contains("Orchestella-managed loader"));
+        assertFalse("the loader must not keep a second prompt stub", loader.contains("PS1="));
+        assertFalse("the loader must not re-implement the readiness probe",
+                loader.contains("133;O"));
+    }
+
+    @Test
+    public void alpineLoginShellKeepsTermAndEnvContractWithoutUtf8Locale() {
+        String login = UmlPersistentGuestScripts.persistentLoginShellScript("qa-uml-alpine");
+        assertTrue(login.contains("export TERM=xterm-256color"));
+        assertTrue(login.contains("export ENV=/etc/orchestella/ashrc"));
+        assertTrue(login.contains("exec /bin/sh -i"));
+        assertFalse("Alpine minirootfs has no C.UTF-8 locale", login.contains("LANG=C.UTF-8"));
+    }
+
+    @Test
+    public void systemdLoginShellKeepsUtf8LocaleAndProfileEntryPoint() {
+        String login = UmlPersistentGuestScripts.debianLoginShellScript("qa-uml-debian");
+        assertTrue(login.contains("export TERM=xterm-256color"));
+        assertTrue(login.contains("export LANG=C.UTF-8"));
+        assertTrue(login.contains("export ENV=/etc/profile.d/20-orchestella-terminal-integration.sh"));
+        assertTrue(login.contains("exec /bin/bash -il"));
+    }
+
+    @Test
+    public void readinessUnitStillPublishesBothMarkers() {
+        String unit = UmlPersistentGuestScripts.nativeSystemdReadyUnit();
+        assertTrue(unit.contains("/run/orchestella/systemd-ready"));
+        assertTrue(unit.contains("/var/lib/orchestella/provision/state"));
+        assertTrue(unit.contains("runtime=uml"));
+    }
+}

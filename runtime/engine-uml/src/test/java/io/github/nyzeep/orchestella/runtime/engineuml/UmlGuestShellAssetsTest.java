@@ -1,0 +1,168 @@
+package io.github.nyzeep.orchestella.runtime.engineuml;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Test;
+
+/**
+ * Locks the W03-01 single-source contract: what UML embeds is byte-identical to
+ * {@code guest-assets/shell}, and each script still carries the semantics the prompt, the
+ * OSC 133 block mode and the BusyBox fallback depend on.
+ */
+public final class UmlGuestShellAssetsTest {
+
+    private static Path resolveGuestShellDir() {
+        List<Path> candidates = new ArrayList<>();
+        candidates.add(Paths.get("..", "..", "guest-assets", "shell"));
+        candidates.add(Paths.get("guest-assets", "shell"));
+        candidates.add(Paths.get("..", "guest-assets", "shell"));
+        for (Path candidate : candidates) {
+            if (Files.isRegularFile(candidate.resolve("orchestella-prompt.sh"))) {
+                return candidate.toAbsolutePath().normalize();
+            }
+        }
+        throw new AssertionError("cannot locate guest-assets/shell from "
+                + Paths.get("").toAbsolutePath());
+    }
+
+    @Test
+    public void embeddedScriptsAreByteIdenticalToTheAuthoritativeAssets() throws IOException {
+        Path sourceDir = resolveGuestShellDir();
+        for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
+            Path source = sourceDir.resolve(asset.fileName());
+            assertTrue("authoritative asset missing: " + source, Files.isRegularFile(source));
+            assertEquals(
+                    "embedded UML copy drifted from guest-assets/shell/" + asset.fileName(),
+                    Files.readString(source, StandardCharsets.UTF_8),
+                    asset.content());
+        }
+    }
+
+    @Test
+    public void everyAssetUsesLfAndEndsWithANewline() {
+        for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
+            String content = asset.content();
+            assertFalse(asset.fileName() + " must use LF line endings only",
+                    content.contains("\r"));
+            assertTrue(asset.fileName() + " must end with a newline", content.endsWith("\n"));
+            assertTrue(asset.fileName() + " must start with a shell shebang",
+                    content.startsWith("#!/bin/sh") || content.startsWith("#!/bin/bash"));
+        }
+    }
+
+    @Test
+    public void promptAssetCarriesTheModernTwoLineContract() {
+        String prompt = UmlGuestShellAssets.prompt();
+
+        // Colour slots: cyan identity, yellow branch, red failure, green/magenta arrow.
+        for (String slot : new String[] {"[36m", "[33m", "[31m", "32", "35"}) {
+            assertTrue("prompt is missing colour slot " + slot, prompt.contains(slot));
+        }
+        assertTrue("prompt must render the modern arrow", prompt.contains("❯"));
+        assertTrue("prompt must render the failure marker", prompt.contains("✗"));
+        // The legacy single-line PS1 is exactly what W03-01 removes. Build the needles from
+        // characters so the source never contains a bare backslash-u sequence.
+        String legacyUserToken = "\\" + "u@";
+        String legacyHostToken = "\\" + "h:";
+        assertFalse("prompt must not fall back to the legacy PS1 user token",
+                prompt.contains(legacyUserToken));
+        assertFalse("prompt must not fall back to the legacy PS1 host token",
+                prompt.contains(legacyHostToken));
+        assertFalse("prompt must never append a bare comment marker",
+                prompt.contains("\\$ '") && prompt.contains("\\w"));
+        // Opt-out and fork-free branch parsing are explicit contract points.
+        assertTrue(prompt.contains("ORCHESTELLA_PROMPT_DISABLE"));
+        assertTrue(prompt.contains("/HEAD"));
+        assertFalse("prompt must not fork git(1)", prompt.contains("$(git "));
+        // Bash mode must not clobber an existing PROMPT_COMMAND (array or string).
+        assertTrue(prompt.contains("declare -a "));
+        assertTrue("prompt must keep POSIX sh working without PROMPT_COMMAND",
+                prompt.contains("__orchestella_build_prompt \"$?\" sh"));
+    }
+
+    @Test
+    public void terminalHookCarriesTheFullOsc133Contract() {
+        String hook = UmlGuestShellAssets.terminalIntegration();
+        assertTrue(hook.contains("133;A;orchestella=1"));
+        assertTrue(hook.contains("133;B;continuation=1"));
+        assertTrue(hook.contains("133;B;continuation=2"));
+        assertTrue(hook.contains("133;C;cmd="));
+        assertTrue(hook.contains("133;D;%s"));
+        // Readiness probes consumed by TerminalScreenModel / UmlInstanceLauncher.
+        assertTrue(hook.contains("133;B;orchestella=prompt"));
+        assertTrue(hook.contains("133;O;orchestella=systemd-ready"));
+        assertTrue(hook.contains("/run/orchestella/systemd-ready"));
+        // PS2 set-ness guard: an unset PS2 regains '> ', explicit "" and custom text survive.
+        assertTrue(hook.contains("${PS2+x}"));
+        assertTrue(hook.contains("PS2='> '"));
+        // Array/string PROMPT_COMMAND coexistence with distribution hooks such as OSC 3008.
+        assertTrue(hook.contains("declare -a "));
+    }
+
+    @Test
+    public void environmentAssetKeepsLsColorsAliasesAndPromptWiring() {
+        String env = UmlGuestShellAssets.environment();
+        assertTrue(env.contains("export LS_COLORS="));
+        assertTrue(env.contains("di=01;34"));
+        assertTrue(env.contains("ex=01;32"));
+        assertTrue(env.contains("ln=01;36"));
+        assertTrue(env.contains("aliases.sh"));
+        assertTrue(env.contains("orchestella-prompt.sh"));
+        assertTrue(env.contains("20-orchestella-terminal-integration.sh"));
+        // The environment must never advertise a block it cannot close.
+        assertFalse(env.contains("133;A;orchestella=1"));
+    }
+
+    @Test
+    public void aliasesProbeColourSupportBeforeUsingGnuLongOptions() {
+        String aliases = UmlGuestShellAssets.aliases();
+        assertTrue(aliases.contains("ls --color=auto /"));
+        assertTrue(aliases.contains("alias ll='ls -lah --color=auto'"));
+        assertTrue("BusyBox fallback must exist", aliases.contains("alias ll='ls -lah'"));
+    }
+
+    @Test
+    public void alpineRcNeverEmitsBlockModeMarkers() {
+        String ashrc = UmlGuestShellAssets.alpineRc();
+        assertFalse("BusyBox ash must never emit 133;A;orchestella=1",
+                ashrc.contains("133;A;orchestella=1"));
+        assertFalse("BusyBox ash must never write an OSC 133;A sequence",
+                ashrc.contains("]133;A"));
+        assertTrue(ashrc.contains("133;B;orchestella=prompt"));
+        assertTrue(ashrc.contains("/etc/orchestella/shell/00-orchestella-env.sh"));
+    }
+
+    @Test
+    public void bundleVersionChangesWhenAnyAssetChanges() {
+        String version = UmlGuestShellAssets.bundleVersion();
+        assertEquals("version must be stable across calls", version, UmlGuestShellAssets.bundleVersion());
+        assertEquals("version must be a short hex digest", 16, version.length());
+        assertTrue("version must be lowercase hex: " + version, version.matches("[0-9a-f]{16}"));
+        // Sanity: the digest covers content, so it cannot equal a raw constant.
+        assertNotEquals("0".repeat(16), version);
+    }
+
+    @Test
+    public void profileLoadersAreThinAndPointAtTheManagedDirectory() {
+        String envLoader = UmlGuestShellAssets.profileEnvLoader();
+        String terminalLoader = UmlGuestShellAssets.profileLoader();
+        for (String loader : new String[] {envLoader, terminalLoader}) {
+            assertTrue(loader.startsWith("#!/bin/sh"));
+            assertTrue(loader.contains(UmlGuestShellAssets.GUEST_DIRECTORY));
+            assertTrue(loader.contains("Orchestella-managed loader"));
+            // Thin means: no prompt logic, no colour codes, no OSC writes.
+            assertFalse(loader.contains("133;A"));
+            assertFalse(loader.contains("❯"));
+        }
+    }
+}

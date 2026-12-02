@@ -25,6 +25,7 @@ end = "# ORCHESTELLA_RUNTIME_MODULES_END\n"
 functions = (assets / "initramfs/runtime-functions.sh").read_text(encoding="utf-8")
 terminal_hook = (assets / "shell/20-orchestella-terminal-integration.sh").read_text(encoding="utf-8")
 shell_prompt = (assets / "shell/orchestella-prompt.sh").read_text(encoding="utf-8")
+shell_aliases = (assets / "shell/aliases.sh").read_text(encoding="utf-8")
 functions += ("\ninstall_guest_terminal_integration() {\n"
               '    mkdir -p "$1/etc/orchestella/shell"\n'
               '    cat > "$1/etc/orchestella/shell/20-orchestella-terminal-integration.sh" <<\'ORCHESTELLA_TERMINAL_HOOK_EOF\'\n'
@@ -91,6 +92,12 @@ prompt_anchor = '    cat > "$target_root/etc/orchestella/shell/orchestella-promp
 prompt_offset = updated.index(prompt_anchor) + len(prompt_anchor)
 prompt_finish = updated.index("\nEOF\n", prompt_offset)
 updated = updated[:prompt_offset] + shell_prompt.rstrip("\n") + updated[prompt_finish:]
+# The alias set is also a shared asset: initramfs must not keep a hand-written copy that misses
+# the BusyBox --color probe (W03-01).
+aliases_anchor = '    cat > "$target_root/etc/orchestella/shell/aliases.sh" <<\'EOF\'\n'
+aliases_offset = updated.index(aliases_anchor) + len(aliases_anchor)
+aliases_finish = updated.index("\nEOF\n", aliases_offset)
+updated = updated[:aliases_offset] + shell_aliases.rstrip("\n") + updated[aliases_finish:]
 # Terminal worker owns the hook source; this module only embeds and sources its exact bytes.
 hook_start = "# ORCHESTELLA_TERMINAL_PROFILE_BEGIN\n"
 hook_end = "# ORCHESTELLA_TERMINAL_PROFILE_END\n"
