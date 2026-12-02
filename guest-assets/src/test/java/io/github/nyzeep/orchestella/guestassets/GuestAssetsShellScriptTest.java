@@ -57,9 +57,9 @@ final class GuestAssetsShellScriptTest {
         assertTrue(content.contains("36m"), "Prompt must render working directory in cyan (36m)");
         // Git branch in yellow (33m)
         assertTrue(content.contains("33m"), "Prompt must render git branch in yellow (33m)");
-        // Exit code error symbol in red (31m) and ✘
+        // Exit code error symbol in red (31m) and ✗
         assertTrue(content.contains("31m"), "Prompt must render error state in red (31m)");
-        assertTrue(content.contains("✘"), "Prompt must render ✘ error indicator on non-zero exit");
+        assertTrue(content.contains("✗"), "Prompt must render ✗ error indicator on non-zero exit");
         // Compact modern prompt arrow ❯ in green (32m) and magenta (35m) for root
         assertTrue(content.contains("❯"), "Prompt must render compact modern arrow ❯");
         assertTrue(content.contains("32m"), "Prompt must render user arrow in green (32m)");

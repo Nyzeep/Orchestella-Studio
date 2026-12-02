@@ -580,6 +580,8 @@ public final class UmlInstanceRootfsProvisionerTest {
         AtomicBoolean hadAgentService = new AtomicBoolean(false);
         AtomicBoolean hadCredsService = new AtomicBoolean(false);
         AtomicBoolean hadTerminalIntegration = new AtomicBoolean(false);
+        AtomicBoolean hadShellBundle = new AtomicBoolean(false);
+        AtomicBoolean hadEnvLoader = new AtomicBoolean(false);
         AtomicBoolean hadGuestAgentBinary = new AtomicBoolean(false);
 
         UmlProcessFactory fakeFactory = (spec, cols, rows) -> {
@@ -596,6 +598,16 @@ public final class UmlInstanceRootfsProvisionerTest {
                         ga.resolve("etc/systemd/system/orchestella-uml-creds.service")));
                 hadTerminalIntegration.set(Files.isRegularFile(
                         ga.resolve("etc/profile.d/20-orchestella-terminal-integration.sh")));
+                hadEnvLoader.set(Files.isRegularFile(
+                        ga.resolve("etc/profile.d/00-orchestella-env.sh")));
+                hadShellBundle.set(Files.isRegularFile(
+                        ga.resolve("etc/orchestella/shell/orchestella-prompt.sh"))
+                        && Files.isRegularFile(
+                                ga.resolve("etc/orchestella/shell/00-orchestella-env.sh"))
+                        && Files.isRegularFile(
+                                ga.resolve("etc/orchestella/shell/20-orchestella-terminal-integration.sh"))
+                        && Files.isRegularFile(
+                                ga.resolve("etc/orchestella/shell/aliases.sh")));
                 assertFalse("Debian rootfs must not stage Alpine /um-command.sh",
                         Files.exists(ga.resolve("um-command.sh")));
             } catch (IOException e) {
@@ -649,6 +661,11 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertTrue(hadAgentService.get());
         assertTrue(hadCredsService.get());
         assertTrue(hadTerminalIntegration.get());
+        assertTrue(hadEnvLoader.get());
+        assertTrue(hadShellBundle.get());
+        // The provisioning guest must actually copy the bundle into the new ext4 root.
+        assertTrue(provisionScript.get().contains("mkdir -p /mnt/target/etc/orchestella/shell"));
+        assertTrue(provisionScript.get().contains("/mnt/target/etc/orchestella/shell/${shell_asset##*/}"));
         assertTrue(markerContent.get().contains("kernel_profile=full-smp-arm64"));
         assertTrue(markerContent.get().contains("init_path=/sbin/init"));
         assertTrue(provisionScript.get().contains("acl,user_xattr"));
@@ -1722,9 +1739,15 @@ public final class UmlInstanceRootfsProvisionerTest {
                         500L,
                         500L)));
 
-        String termScript = UmlPersistentGuestScripts.debianTerminalIntegrationScript();
-        assertTrue(termScript.contains("133;O;orchestella=systemd-ready"));
-        assertTrue(termScript.contains("/run/orchestella/systemd-ready"));
+        String termLoader = UmlPersistentGuestScripts.debianTerminalIntegrationScript();
+        // W03-01: /etc/profile.d only carries a thin loader; the readiness probe moved into the
+        // single authoritative hook so all seven systemd distributions share one implementation.
+        assertTrue(termLoader.contains("20-orchestella-terminal-integration.sh"));
+        assertFalse("the profile entry point must not keep a second stub",
+                termLoader.contains("133;O"));
+        String canonicalHook = UmlGuestShellAssets.terminalIntegration();
+        assertTrue(canonicalHook.contains("133;O;orchestella=systemd-ready"));
+        assertTrue(canonicalHook.contains("/run/orchestella/systemd-ready"));
         String netScript = UmlPersistentGuestScripts.debianUmlNetworkScript();
         assertFalse(netScript.contains("[ ! -s /etc/resolv.conf ]"));
     }

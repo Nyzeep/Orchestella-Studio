@@ -85,11 +85,11 @@ public final class GuestShellAssetsPackagingTest {
         byte[] bytes = Files.readAllBytes(promptAsset);
         String content = new String(bytes, StandardCharsets.UTF_8);
 
-        // Path (cyan \e[36m), Git (yellow \e[33m), Exit code (red \e[31m and ✘)
+        // Path (cyan \e[36m), Git (yellow \e[33m), Exit code (red \e[31m and ✗)
         assertTrue("Must include cyan working directory coloring", content.contains("36m"));
         assertTrue("Must include yellow git branch coloring", content.contains("33m"));
         assertTrue("Must include red exit code coloring", content.contains("31m"));
-        assertTrue("Must include ✘ symbol for non-zero exit", content.contains("✘"));
+        assertTrue("Must include ✗ symbol for non-zero exit", content.contains("✗"));
 
         // Modern arrow ❯ (green \e[32m for user, magenta \e[35m for root)
         assertTrue("Must include modern arrow ❯", content.contains("❯"));
@@ -209,5 +209,28 @@ public final class GuestShellAssetsPackagingTest {
         assertFalse("guest_init template must use LF line endings only", resourceContent.contains("\r"));
         assertTrue("guest_init template must embed the canonical terminal hook bytes",
                 resourceContent.contains(canonical));
+    }
+
+    @Test
+    public void guestInitTemplatesEmbedCanonicalPromptAndAliases() throws IOException {
+        // W03-01: the initramfs used to keep hand-written copies of the prompt and the alias set,
+        // which is exactly how BusyBox images ended up with a different listing behaviour. Both
+        // templates must now carry the authoritative bytes.
+        Path sourceDir = getGuestAssetsShellDir();
+        String prompt = new String(
+                Files.readAllBytes(sourceDir.resolve("orchestella-prompt.sh")), StandardCharsets.UTF_8);
+        String aliases = new String(
+                Files.readAllBytes(sourceDir.resolve("aliases.sh")), StandardCharsets.UTF_8);
+
+        for (Path template : List.of(getGuestAssetsInitramfsInit(), getGuestInitResource())) {
+            assertTrue("template must exist: " + template, Files.exists(template));
+            String content = new String(Files.readAllBytes(template), StandardCharsets.UTF_8);
+            assertTrue("template must embed the canonical prompt bytes: " + template,
+                    content.contains(prompt));
+            assertTrue("template must embed the canonical alias bytes: " + template,
+                    content.contains(aliases));
+            assertTrue("template must keep the BusyBox colour probe: " + template,
+                    content.contains("ls --color=auto / >/dev/null 2>&1"));
+        }
     }
 }

@@ -132,7 +132,28 @@ public final class UmlEphemeralRootFixture {
         writeUtf8File(
                 etcOrch.resolve("login-shell.sh"), loginShellScript(hostname), 0755, true);
         writeUtf8File(etcOrch.resolve("ashrc"), ashRcScript(), 0644, false);
+        writeShellBundle(rootDir);
         writeUtf8File(rootDir.resolve("um-command.sh"), umCommandScript(), 0755, true);
+    }
+
+    /**
+     * Installs the authoritative {@code guest-assets/shell} bundle at
+     * {@code /etc/orchestella/shell} (W03-01) so the ephemeral HOSTFS fixture renders the same
+     * prompt and OSC 133 block mode as a provisioned ext4 volume.
+     */
+    private static void writeShellBundle(Path rootDir) throws IOException {
+        Path shellDir = rootDir.resolve("etc/orchestella/shell");
+        Files.createDirectories(shellDir);
+        applyModeBestEffort(shellDir, 0755);
+        for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
+            writeUtf8File(
+                    shellDir.resolve(asset.fileName()), asset.content(), asset.modeOctal(), false);
+        }
+        writeUtf8File(
+                shellDir.resolve(UmlGuestShellAssets.STAMP_FILE),
+                UmlShellAssetUpgrader.stampBody(),
+                0644,
+                false);
     }
 
     private static void ensureVimAlias(Path rootDir) throws IOException {
@@ -235,15 +256,8 @@ public final class UmlEphemeralRootFixture {
     }
 
     private static String ashRcScript() {
-        return """
-                # Orchestella interactive Alpine shell readiness (no OSC 133;A block mode; BusyBox ash lacks PS0/DEBUG)
-                case "$-" in
-                    *i*)
-                        PS1='\\u@\\h:\\w\\$ '
-                        printf '\\033]133;B;orchestella=prompt\\007'
-                        ;;
-                esac
-                """;
+        // W03-01: the POSIX Alpine entry point now lives in the authoritative bundle.
+        return UmlGuestShellAssets.alpineRc();
     }
 
     private static String bridgeAgentScript() {

@@ -10,6 +10,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGuestComponentUpgrader
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShellAssetUpgrader
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
 import java.io.ByteArrayInputStream
@@ -553,7 +554,7 @@ class IsolatedQaExecutionEntry(
         mountedRoot: Path,
         featureBundle: GuestFeatureBundleExtractor.Bundle,
         guestAgentBinary: ByteArray? = null,
-    ) {
+    ): UmlShellAssetUpgrader.RefreshResult {
         val runtimeProfile = requireNativeSystemdUmlProfile(instance)
         UmlGuestComponentUpgrader.applyToMountedRoot(
             mountedRoot,
@@ -561,6 +562,10 @@ class IsolatedQaExecutionEntry(
             featureBundle,
             guestAgentBinary,
         )
+        // W03-01: the same explicit upgrade pass also re-applies the managed shell bundle, so a
+        // volume provisioned before the modern prompt existed picks it up without ever touching
+        // /root/.bashrc, /home/** or any user-authored file.
+        return UmlShellAssetUpgrader.applyToMountedRoot(mountedRoot)
     }
 
     private fun requireNativeSystemdUmlProfile(

@@ -859,6 +859,30 @@ public final class UmlInstanceRootfsProvisioner {
         }
     }
 
+    /**
+     * Stages the authoritative {@code guest-assets/shell} bundle under
+     * {@code <stage>/etc/orchestella/shell} (W03-01). The provisioning guest copies this
+     * directory verbatim into the new ext4 root, so a fresh instance and the QEMU guest share one
+     * prompt, one LS_COLORS palette and one OSC 133 hook.
+     */
+    private static void stageShellBundle(Path etcOrch) throws IOException {
+        Path shellDir = etcOrch.resolve("shell");
+        Files.createDirectories(shellDir);
+        applyModeBestEffort(shellDir, 0755);
+        for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
+            writeUtf8(
+                    shellDir.resolve(asset.fileName()),
+                    asset.content(),
+                    asset.modeOctal(),
+                    false);
+        }
+        writeUtf8(
+                shellDir.resolve(UmlGuestShellAssets.STAMP_FILE),
+                UmlShellAssetUpgrader.stampBody(),
+                0644,
+                false);
+    }
+
     private void prepareProvisionStageDir(
             ProvisionRequest request, Path stageDir, String volumeId) throws IOException {
         Files.createDirectories(stageDir);
@@ -938,6 +962,12 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.debianTerminalIntegrationScript(),
                     0644,
                     false);
+            writeUtf8(
+                    profileD.resolve("00-orchestella-env.sh"),
+                    UmlGuestShellAssets.profileEnvLoader(),
+                    0644,
+                    false);
+            stageShellBundle(etcOrch);
             writeUtf8(
                     systemdNetwork.resolve("10-orchestella-vec0.network"),
                     UmlPersistentGuestScripts.debianVec0NetworkdConfig(),
@@ -1050,6 +1080,7 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.ashRcScript(),
                     0644,
                     false);
+            stageShellBundle(etcOrch);
             GuestProvisionSpec alpineSpec = request.guestProvisionSpec();
             if (alpineSpec != null && alpineSpec.hasMirrorConfig()) {
                 Path apkStageDir = guestAssets.resolve("etc/apk");
@@ -1269,6 +1300,12 @@ public final class UmlInstanceRootfsProvisioner {
                 + "\"$BB\" chmod 0755 /mnt/target/etc/orchestella/login-shell.sh || fail_prov chmod_login $?\n"
                 + "\"$BB\" cp /guest-assets/etc/orchestella/ashrc /mnt/target/etc/orchestella/ashrc || fail_prov cp_ashrc $?\n"
                 + "\"$BB\" chmod 0644 /mnt/target/etc/orchestella/ashrc\n"
+                + "\"$BB\" mkdir -p /mnt/target/etc/orchestella/shell || fail_prov mkdir_shell $?\n"
+                + "for shell_asset in /guest-assets/etc/orchestella/shell/*; do\n"
+                + "    [ -f \"$shell_asset\" ] || continue\n"
+                + "    \"$BB\" cp \"$shell_asset\" \"/mnt/target/etc/orchestella/shell/${shell_asset##*/}\" || fail_prov cp_shell_asset $?\n"
+                + "    \"$BB\" chmod 0644 \"/mnt/target/etc/orchestella/shell/${shell_asset##*/}\"\n"
+                + "done\n"
                 + "\"$BB\" cp /guest-assets/etc/orchestella/provision-marker /mnt/target/etc/orchestella/provision-marker || fail_prov cp_marker $?\n"
                 + "\"$BB\" chmod 0644 /mnt/target/etc/orchestella/provision-marker\n"
                 + "\"$BB\" cp /guest-assets/etc/hostname /mnt/target/etc/hostname || fail_prov cp_host $?\n"
@@ -1350,6 +1387,14 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("\"$BB\" chmod 0755 /mnt/target/usr/lib/orchestella/uml-network.sh || fail_prov chmod_net $?\n")
                 .append("\"$BB\" cp /guest-assets/etc/profile.d/20-orchestella-terminal-integration.sh /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh || fail_prov cp_prof $?\n")
                 .append("\"$BB\" chmod 0644 /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh\n")
+                .append("\"$BB\" cp /guest-assets/etc/profile.d/00-orchestella-env.sh /mnt/target/etc/profile.d/00-orchestella-env.sh || fail_prov cp_prof_env $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/etc/profile.d/00-orchestella-env.sh\n")
+                .append("\"$BB\" mkdir -p /mnt/target/etc/orchestella/shell || fail_prov mkdir_shell $?\n")
+                .append("for shell_asset in /guest-assets/etc/orchestella/shell/*; do\n")
+                .append("    [ -f \"$shell_asset\" ] || continue\n")
+                .append("    \"$BB\" cp \"$shell_asset\" \"/mnt/target/etc/orchestella/shell/${shell_asset##*/}\" || fail_prov cp_shell_asset $?\n")
+                .append("    \"$BB\" chmod 0644 \"/mnt/target/etc/orchestella/shell/${shell_asset##*/}\"\n")
+                .append("done\n")
                 .append("\"$BB\" cp /guest-assets/etc/systemd/network/10-orchestella-vec0.network /mnt/target/etc/systemd/network/10-orchestella-vec0.network || fail_prov cp_netd $?\n")
                 .append("\"$BB\" chmod 0644 /mnt/target/etc/systemd/network/10-orchestella-vec0.network\n")
                 .append("for unit in orchestella-uml-creds.service orchestella-guest-agent.service ")
@@ -1734,6 +1779,7 @@ public final class UmlInstanceRootfsProvisioner {
                 + "kernel_profile=" + runtimeProfile.profileDescriptor().profileId() + "\n"
                 + "init_path=" + runtimeProfile.markerInitPath() + "\n"
                 + "volume_id=" + volumeId + "\n"
+                + "shell_bundle=" + UmlGuestShellAssets.bundleVersion() + "\n"
                 + "format=RAW_SPARSE_EXT4\n";
     }
 

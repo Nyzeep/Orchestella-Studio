@@ -20,7 +20,7 @@ if work.is_relative_to(assets.parent):
 inputs = [
     "scripts/sync-guest-init.py", "initramfs/init", "initramfs/runtime-functions.sh",
     "initramfs/runtime-entry.sh", "shell/20-orchestella-terminal-integration.sh",
-    "shell/orchestella-prompt.sh", "scripts/orchestella-guest-provision.sh",
+    "shell/orchestella-prompt.sh", "shell/aliases.sh", "scripts/orchestella-guest-provision.sh",
     "features/profilectl", "features/profilectl.py", "features/inputs.json",
     "features/bootstrap-python.sh", "features/feature-session.py", "features/rootless-probe.py",
     "display/display-relay.py", "audio/audio-relay.py",

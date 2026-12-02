@@ -315,16 +315,13 @@ final class UmlPersistentGuestScripts {
                 """;
     }
 
+    /**
+     * Alpine {@code ENV} file. W03-01 moves the body into the authoritative
+     * {@code guest-assets/shell} bundle: this is only the POSIX-sh entry point that sources the
+     * shared environment and emits the BusyBox-only {@code 133;B} readiness probe.
+     */
     static String ashRcScript() {
-        return """
-                # Orchestella interactive Alpine shell readiness (no OSC 133;A block mode; BusyBox ash lacks PS0/DEBUG)
-                case "$-" in
-                    *i*)
-                        PS1='\\u@\\h:\\w\\$ '
-                        printf '\\033]133;B;orchestella=prompt\\007'
-                        ;;
-                esac
-                """;
+        return UmlGuestShellAssets.alpineRc();
     }
 
     static String debianCredsSetupScript() {
@@ -459,40 +456,14 @@ final class UmlPersistentGuestScripts {
                         + "exec /bin/sh -i\n");
     }
 
+    /**
+     * {@code /etc/profile.d/20-orchestella-terminal-integration.sh} for native-systemd
+     * distributions. Before W03-01 this text block carried its own readiness/prompt stub; it is now
+     * a thin loader for the single authoritative bundle, which is what actually emits
+     * {@code 133;A/B/C/D} plus the {@code 133;O} systemd-ready probe.
+     */
     static String debianTerminalIntegrationScript() {
-        return """
-                # Orchestella interactive Debian shell readiness marker
-                case "$-" in
-                    *i*)
-                        if [ -n "${BASH_VERSION:-}" ]; then
-                            _orchestella_prompt_emit() {
-                                if [ "${_ORCHESTELLA_SYSTEMD_OSC_SENT:-0}" != 1 ] && [ -r /run/orchestella/systemd-ready ]; then
-                                    _ORCHESTELLA_SYSTEMD_OSC_SENT=1
-                                    printf '\\033]133;O;orchestella=systemd-ready\\007'
-                                fi
-                                printf '\\033]133;B;orchestella=prompt\\007'
-                            }
-                            case ";${PROMPT_COMMAND:-};" in
-                                *";_orchestella_prompt_emit;"*) ;;
-                                *)
-                                    if [ -n "${PROMPT_COMMAND:-}" ]; then
-                                        PROMPT_COMMAND="${PROMPT_COMMAND};_orchestella_prompt_emit"
-                                    else
-                                        PROMPT_COMMAND="_orchestella_prompt_emit"
-                                    fi
-                                    ;;
-                            esac
-                        else
-                            PS1='\\u@\\h:\\w\\$ '
-                            if [ "${_ORCHESTELLA_SYSTEMD_OSC_SENT:-0}" != 1 ] && [ -r /run/orchestella/systemd-ready ]; then
-                                _ORCHESTELLA_SYSTEMD_OSC_SENT=1
-                                printf '\\033]133;O;orchestella=systemd-ready\\007'
-                            fi
-                            printf '\\033]133;B;orchestella=prompt\\007'
-                        fi
-                        ;;
-                esac
-                """;
+        return UmlGuestShellAssets.profileLoader();
     }
 
     static String debianCredsUnit() {
