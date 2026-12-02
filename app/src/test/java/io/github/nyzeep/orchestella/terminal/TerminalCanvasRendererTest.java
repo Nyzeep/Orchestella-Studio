@@ -4,6 +4,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.Test;
 
 /**
@@ -136,6 +138,75 @@ public class TerminalCanvasRendererTest {
         assertEquals(2, plan.bgWidth[1]);
         assertEquals(lines.styleAt(0).getEffectiveBackgroundColor().intValue(), plan.bgArgb[0]);
         assertEquals(lines.styleAt(2).getEffectiveBackgroundColor().intValue(), plan.bgArgb[1]);
+    }
+
+    @Test
+    public void staticScrollingPlansOnlyTheRowEnteringTheViewportAfterWarmup() {
+        TerminalCanvasRenderer.LineModel model = modelOf("A\r\nB\r\nC\r\n\u001b[4mD\u001b[0m");
+        TerminalCanvasRenderer.ViewportLinePlans plans = new TerminalCanvasRenderer.ViewportLinePlans();
+        List<Integer> measured = new ArrayList<>();
+        TerminalCanvasRenderer.AdvanceOracle oracle = codePoint -> {
+            measured.add(codePoint);
+            return 10f;
+        };
+        int foreground = 0xffeeeeee;
+
+        plans.beginFrame(model, 0, 2, foreground);
+        assertTextRun(model, plans.get(0, oracle, 10f), "A", false);
+        assertTextRun(model, plans.get(1, oracle, 10f), "B", false);
+        assertEquals(List.of((int) 'A', (int) 'B'), measured);
+
+        measured.clear();
+        plans.beginFrame(model, 1, 2, foreground);
+        assertTextRun(model, plans.get(1, oracle, 10f), "B", false);
+        assertTextRun(model, plans.get(2, oracle, 10f), "C", false);
+        assertEquals(List.of((int) 'B', (int) 'C'), measured);
+
+        measured.clear();
+        plans.beginFrame(model, 2, 2, foreground);
+        assertTextRun(model, plans.get(2, oracle, 10f), "C", false);
+        assertTextRun(model, plans.get(3, oracle, 10f), "D", true);
+        assertTextRun(model, plans.get(2, oracle, 10f), "C", false);
+        assertEquals(List.of((int) 'D'), measured);
+    }
+
+    @Test
+    public void foregroundAndSnapshotChangesReplanTheSameVisibleRow() {
+        TerminalCanvasRenderer.LineModel model = modelOf("A\r\nB\r\nC");
+        TerminalCanvasRenderer.ViewportLinePlans plans = new TerminalCanvasRenderer.ViewportLinePlans();
+        List<Integer> measured = new ArrayList<>();
+        TerminalCanvasRenderer.AdvanceOracle oracle = codePoint -> {
+            measured.add(codePoint);
+            return 10f;
+        };
+        int foreground = 0xffeeeeee;
+        int newForeground = 0xffdddddd;
+
+        plans.beginFrame(model, 0, 2, foreground);
+        plans.get(0, oracle, 10f);
+        plans.beginFrame(model, 1, 2, foreground);
+        assertTextRun(model, plans.get(1, oracle, 10f), "B", false);
+
+        measured.clear();
+        plans.beginFrame(model, 1, 2, newForeground);
+        assertTextRun(model, plans.get(1, oracle, 10f), "B", false);
+        assertEquals(List.of((int) 'B'), measured);
+
+        // Warm the changed theme's viewport before replacing its snapshot at the same row index.
+        plans.beginFrame(model, 0, 2, newForeground);
+        plans.get(1, oracle, 10f);
+        TerminalCanvasRenderer.LineModel replacement = modelOf("AB\r\n\u001b[4mXY\u001b[0m\r\nC");
+        measured.clear();
+        plans.beginFrame(replacement, 0, 2, newForeground);
+        assertTextRun(replacement, plans.get(1, oracle, 10f), "XY", true);
+        assertEquals(List.of((int) 'X', (int) 'Y'), measured);
+    }
+
+    private static void assertTextRun(TerminalCanvasRenderer.LineModel model,
+            TerminalCanvasRenderer.LinePlan plan, String text, boolean underlined) {
+        assertEquals(1, plan.textOpCount);
+        assertEquals(text, model.text.substring(plan.opStart[0], plan.opEnd[0]));
+        assertEquals(underlined, plan.opStyle[0].isUnderline());
     }
 
     @Test

@@ -302,6 +302,7 @@ public class ModernTerminalView extends ScrollView {
             removeView(canvasView);
             canvasAccessibility.retireVirtualRows();
             canvasModel = null;
+            canvasRenderer.clearLinePlans();
             canvasSnapshot = null;
             lastCommandRanges = java.util.List.of();
             addView(transcriptView, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
@@ -872,6 +873,7 @@ public class ModernTerminalView extends ScrollView {
         presentPending = false;
         transcriptView.setText("", TextView.BufferType.SPANNABLE);
         canvasModel = null;
+        canvasRenderer.clearLinePlans();
         canvasSnapshot = null;
         commandNavigationRow = -1;
         lastCommandRanges = java.util.List.of();
