@@ -122,6 +122,7 @@ public final class TerminalCanvasRenderer {
 
     /** Per-line draw plan: anchored text ops plus grouped background runs (tests read these). */
     static final class LinePlan {
+        int row = -1;
         int textOpCount;
         int[] opStart = new int[32];
         int[] opEnd = new int[32];
@@ -140,10 +141,60 @@ public final class TerminalCanvasRenderer {
         }
     }
 
+    /** Reuses visible row plans while scrolling an unchanged snapshot. */
+    static final class ViewportLinePlans {
+        private static final int MAX_CACHED_ROWS = 128;
+
+        private LineModel model;
+        private int firstVisibleRow;
+        private int foreground;
+        private LinePlan scratch;
+        private LinePlan[] cachedPlans;
+        private boolean reuseThisFrame;
+
+        void beginFrame(LineModel model, int firstRow, int visibleRows, int foreground) {
+            if (this.model != model || this.foreground != foreground) {
+                this.model = model;
+                this.foreground = foreground;
+                cachedPlans = null;
+                if (scratch != null) Arrays.fill(scratch.opStyle, null);
+            } else if (cachedPlans == null && firstVisibleRow != firstRow
+                    && visibleRows > 0 && visibleRows <= MAX_CACHED_ROWS) {
+                cachedPlans = new LinePlan[MAX_CACHED_ROWS];
+            }
+            firstVisibleRow = firstRow;
+            reuseThisFrame = cachedPlans != null && visibleRows <= MAX_CACHED_ROWS;
+        }
+
+        LinePlan get(int row, AdvanceOracle advance, float cellStep) {
+            if (!reuseThisFrame) {
+                if (scratch == null) scratch = new LinePlan();
+                planLine(model, row, advance, cellStep, scratch);
+                return scratch;
+            }
+            int slot = row % cachedPlans.length;
+            LinePlan plan = cachedPlans[slot];
+            if (plan == null) {
+                plan = new LinePlan();
+                cachedPlans[slot] = plan;
+            }
+            if (plan.row != row) planLine(model, row, advance, cellStep, plan);
+            return plan;
+        }
+
+        void clear() {
+            model = null;
+            scratch = null;
+            cachedPlans = null;
+            reuseThisFrame = false;
+        }
+    }
+
     /** Shaped advance lookup for run faithfulness; tests inject fixed values. */
     interface AdvanceOracle { float advance(int codePoint); }
 
     private TextPaint textPaint;
+    private TextPaint measurementPaint;
     private final Paint fillPaint = new Paint();
     private final Paint railPaint = new Paint();
     private final Paint cursorPaint = new Paint();
@@ -176,7 +227,7 @@ public final class TerminalCanvasRenderer {
     private final RectF cursorBounds = new RectF();
     private final PointF startHandle = new PointF();
     private final PointF endHandle = new PointF();
-    private LinePlan drawPlan;
+    private final ViewportLinePlans linePlans = new ViewportLinePlans();
     // Canvas's String overload can copy the entire snapshot through JNI before slicing it.
     // Pass only the current text run. Longer runs use a temporary array.
     private final char[] textRunBuffer = new char[256];
@@ -187,10 +238,13 @@ public final class TerminalCanvasRenderer {
     /** Configures fonts, metrics and paint colors; call again when theme or text size changes. */
     public void configure(Typeface typeface, float textSizePx, float letterSpacingEm,
             float lineSpacingExtraPx, int selectionArgb, int cursorArgb, int railArgb) {
+        clearLinePlans();
         textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         textPaint.setTypeface(typeface);
         textPaint.setTextSize(textSizePx);
         textPaint.setLetterSpacing(letterSpacingEm);
+        // Column measurements use the configured typeface while drawing applies each run's style.
+        measurementPaint = new TextPaint(textPaint);
         letterSpacingPx = letterSpacingEm * textSizePx;
         // The TextView path measures the mono cell the same way; exactly one
         // letterSpacing term (W1-06 P2-2), never twice.
@@ -216,6 +270,11 @@ public final class TerminalCanvasRenderer {
         selectionPaint.setStyle(Paint.Style.FILL);
         selectionPaint.setColor(selectionArgb);
         handlePaint.setColor(railArgb);
+    }
+
+    /** Releases plans and style references with the displayed snapshot. */
+    public void clearLinePlans() {
+        linePlans.clear();
     }
 
     public void setOrigin(int x, int y) {
@@ -293,7 +352,7 @@ public final class TerminalCanvasRenderer {
         if (codePoint < 128) {
             float cached = asciiAdvances[codePoint];
             if (cached == 0f) {
-                cached = textPaint.measureText(String.valueOf((char) codePoint));
+                cached = measurementPaint.measureText(String.valueOf((char) codePoint));
                 asciiAdvances[codePoint] = cached;
             }
             return cached;
@@ -301,7 +360,7 @@ public final class TerminalCanvasRenderer {
         Integer key = codePoint;
         Float cached = codePointAdvances.get(key);
         if (cached == null) {
-            cached = textPaint.measureText(new String(Character.toChars(codePoint)));
+            cached = measurementPaint.measureText(new String(Character.toChars(codePoint)));
             // Bounded cache: pathological streams cannot grow it without limit.
             if (codePointAdvances.size() >= 512) codePointAdvances.clear();
             codePointAdvances.put(key, cached);
@@ -336,6 +395,7 @@ public final class TerminalCanvasRenderer {
      */
     static void planLine(LineModel model, int line, AdvanceOracle advance, float cellStep, LinePlan out) {
         out.reset();
+        out.row = line;
         // The cell walk rides the shared geometry so the run/background grouping can
         // never drift from the selection and hit-test semantics.
         PlanWalker walker = new PlanWalker(model, advance, cellStep, out);
@@ -479,8 +539,7 @@ public final class TerminalCanvasRenderer {
         if (cursorLine >= range[0] && cursorLine <= range[1]) {
             setCursorBounds(model, cursorLine, clampedCursor);
         }
-        if (drawPlan == null) drawPlan = new LinePlan();
-        LinePlan plan = drawPlan;
+        linePlans.beginFrame(model, range[0], lastDrawnRowCount, DraculaPalette.themedForeground());
         int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
         for (int row = range[0]; row <= range[1]; row++) {
             int top = originY + row * rowHeightPx;
@@ -493,7 +552,7 @@ public final class TerminalCanvasRenderer {
                 float left = originX - railGapPx - railWidthPx;
                 canvas.drawRect(left, top, left + railWidthPx, bottom, railPaint);
             }
-            planLine(model, row, measuredAdvance, cellStepPx, plan);
+            LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx);
             for (int i = 0; i < plan.bgRunCount; i++) {
                 fillPaint.setColor(plan.bgArgb[i]);
                 float left = originX + plan.bgColumn[i] * cellStepPx;
