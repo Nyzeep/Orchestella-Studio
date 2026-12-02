@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.terminal
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -233,6 +234,60 @@ class TerminalCanvasRailDrawTest {
         assertEquals(0xFFBD93F9.toInt(), bitmap.getPixel(endX + 1, firstRowBottom + 4))
         assertEquals(Color.BLACK, bitmap.getPixel(endX - 1, firstRowBottom + 4))
         assertEquals(Color.BLACK, bitmap.getPixel(endX + 1, firstRowBottom + 6))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun visibleStyledRowSendsBoundedTextToCanvasAfterLongHistory() {
+        val historyRows = 2_000
+        val spans = listOf(
+            TerminalSpan("an offscreen scrollback row with plenty of text\n".repeat(historyRows),
+                Color.WHITE, null, false, false, false, false),
+            TerminalSpan("中", Color.RED, null, false, false, false, false),
+            TerminalSpan("👩‍💻", Color.GREEN, null, false, false, false, false),
+            TerminalSpan("A", Color.BLUE, null, false, false, true, false),
+            TerminalSpan("\nnext offscreen row", Color.WHITE, null, false, false, false, false),
+        )
+        val snapshot = TerminalScreenModel.Snapshot(spans, 0, 0, 0L)
+        val model = TerminalCanvasRenderer.LineModel.from(snapshot)
+        val renderer = canvasRenderer()
+        val rowHeight = renderer.rowHeightPx()
+        val visibleTop = renderer.originYPx() + historyRows * rowHeight
+        val bitmap = Bitmap.createBitmap(180, rowHeight, Bitmap.Config.ARGB_8888)
+        val canvas = TextRecordingCanvas(bitmap)
+        canvas.translate(0f, -visibleTop.toFloat())
+
+        renderer.draw(canvas, model, 0, false, false, 0, 0, emptyList())
+
+        assertEquals(
+            listOf(
+                DrawnRun("中", Color.RED, false),
+                DrawnRun("👩‍💻", Color.GREEN, false),
+                DrawnRun("A", Color.BLUE, true),
+            ),
+            canvas.runs,
+        )
+        val largestTextInput = canvas.textInputSizes.max()
+        assertTrue("Canvas received $largestTextInput UTF-16 units for a single short row", largestTextInput <= 256)
+    }
+
+    private data class DrawnRun(val text: String, val color: Int, val underlined: Boolean)
+
+    private class TextRecordingCanvas(bitmap: Bitmap) : Canvas(bitmap) {
+        val runs = mutableListOf<DrawnRun>()
+        val textInputSizes = mutableListOf<Int>()
+
+        override fun drawText(text: String, start: Int, end: Int, x: Float, y: Float, paint: Paint) {
+            runs += DrawnRun(text.substring(start, end), paint.color, paint.isUnderlineText)
+            textInputSizes += text.length
+            super.drawText(text, start, end, x, y, paint)
+        }
+
+        override fun drawText(text: CharArray, index: Int, count: Int, x: Float, y: Float, paint: Paint) {
+            runs += DrawnRun(String(text, index, count), paint.color, paint.isUnderlineText)
+            textInputSizes += text.size
+            super.drawText(text, index, count, x, y, paint)
+        }
     }
 
     private fun canvasRenderer(
