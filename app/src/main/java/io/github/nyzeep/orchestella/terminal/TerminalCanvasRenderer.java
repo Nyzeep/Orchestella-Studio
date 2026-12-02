@@ -177,6 +177,9 @@ public final class TerminalCanvasRenderer {
     private final PointF startHandle = new PointF();
     private final PointF endHandle = new PointF();
     private LinePlan drawPlan;
+    // Canvas's String overload can copy the entire snapshot through JNI before slicing it.
+    // Pass only the current text run. Longer runs use a temporary array.
+    private final char[] textRunBuffer = new char[256];
 
     /** Test probe: rows the last {@link #draw} actually walked (never scales with history). */
     public int lastDrawnRowCount;
@@ -513,7 +516,12 @@ public final class TerminalCanvasRenderer {
                 textPaint.setTypeface(styledTypefaces[styleIndex]);
                 textPaint.setColor(style.getEffectiveForegroundColor());
                 textPaint.setUnderlineText(style.isUnderline());
-                canvas.drawText(model.text, plan.opStart[i], plan.opEnd[i],
+                int start = plan.opStart[i];
+                int end = plan.opEnd[i];
+                int count = end - start;
+                char[] chars = count <= textRunBuffer.length ? textRunBuffer : new char[count];
+                model.text.getChars(start, end, chars, 0);
+                canvas.drawText(chars, 0, count,
                         originX + plan.opColumn[i] * cellStepPx, top - ascentPx, textPaint);
             }
             if (row == cursorLine && !blockCursor) {
