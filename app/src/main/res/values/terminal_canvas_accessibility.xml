@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="terminal_copy_command_output" type="id" />
+    <item name="terminal_copy_selection" type="id" />
+    <item name="terminal_select_row" type="id" />
+    <string name="terminal_action_copy_command_output">复制输出</string>
+    <string name="terminal_action_select_row">选择此行</string>
+    <string name="terminal_a11y_command_row">命令：%1$s</string>
+    <string name="terminal_a11y_row_selected">已选中</string>
+</resources>

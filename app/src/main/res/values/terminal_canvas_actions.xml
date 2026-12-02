@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="terminal_previous_command" />
+    <item type="id" name="terminal_next_command" />
+    <string name="terminal_action_previous_command">上一条命令提示符</string>
+    <string name="terminal_action_next_command">下一条命令提示符</string>
+</resources>

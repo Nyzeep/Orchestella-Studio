@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.os.Handler;
@@ -20,6 +21,7 @@ import android.text.style.UnderlineSpan;
 import android.util.AttributeSet;
 import android.util.TypedValue;
 import android.view.ActionMode;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -38,12 +40,15 @@ import io.github.nyzeep.orchestella.terminal.TerminalCanvasRenderer;
 import io.github.nyzeep.orchestella.terminal.TerminalBellFeedback;
 import io.github.nyzeep.orchestella.terminal.TerminalPasteGuard;
 import io.github.nyzeep.orchestella.terminal.TerminalScreenModel;
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.Snapshot.CommandBlockSpan;
 import io.github.nyzeep.orchestella.terminal.TerminalSelectionGeometry;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
 
 /** Selectable, bounded VT screen with a single input path for IME, hardware and extra keys. */
 public class ModernTerminalView extends ScrollView {
     private static final long FLUSH_INTERVAL_MS = 32L;
+    private static final int SELECTION_HANDLE_RADIUS_DP = 4;
+    private static final int SELECTION_HANDLE_GAP_DP = 1;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private TerminalScreenModel screen = new TerminalScreenModel(80, 24);
     private boolean sessionScreen;
@@ -89,7 +94,9 @@ public class ModernTerminalView extends ScrollView {
     private boolean cursorEnabled = true;
     private boolean cursorVisible = true;
     private boolean cursorBlinkEnabled = true;
+    private boolean cursorBlinkRunning;
     private boolean presentedCursorVisible = true;
+    private boolean presentedCursorStyleBlink = true;
     private boolean presentedAlternateScreen;
     private TerminalScreenModel.CursorShape presentedCursorShape = TerminalScreenModel.CursorShape.DEFAULT;
     private boolean suppressResponses;
@@ -112,16 +119,12 @@ public class ModernTerminalView extends ScrollView {
     private TerminalScreenModel.Snapshot presentedSnapshot;
     private TerminalCanvasRenderer.LineModel canvasModel;
     private TerminalScreenModel.Snapshot canvasSnapshot;
+    private int commandNavigationRow = -1;
     private java.util.List<TerminalScreenModel.Snapshot.CommandRange> lastCommandRanges = java.util.List.of();
     private int canvasSelectionStart;
     private int canvasSelectionEnd;
     private boolean canvasSelectionActive;
-    private boolean canvasSelectionDragged;
-    private boolean canvasSelectionAtTouchDown;
-    private float canvasTouchX;
-    private float canvasTouchY;
-    private boolean canvasLongPressArmed;
-    private final Runnable canvasLongPressTask = this::fireCanvasLongPress;
+    private final CanvasSelectionGestures canvasGestures = new CanvasSelectionGestures();
     // W2-02: first-draw presentation probe closing the W1-05 chain (input submit →
     // write completed → pump appended → presented). Null in production by default;
     // armed once per content render and a single field check inside onDraw, so an
@@ -156,6 +159,7 @@ public class ModernTerminalView extends ScrollView {
     public void setSessionScreen(TerminalScreenModel model) {
         pasteTargetGeneration++;
         bellFeedback.setActiveScreen(null);
+        canvasGestures.cancel();
         resetInputConnection();
         if (selectionActionMode != null) selectionActionMode.finish();
         if (model != null && sessionScreen && screen == model) {
@@ -203,6 +207,7 @@ public class ModernTerminalView extends ScrollView {
             connection.setTerminalModes(screen::isApplicationCursorKeys, screen::isBracketedPaste);
             connection.setContextMenuHandler(this::performTerminalContextAction);
             connection.setBulkCommitHandler(this::interceptBulkImeCommit);
+            connection.setInputWrittenListener(canvasGestures::resetTapSequence);
             connection.setHostCompositionCancelledListener(() -> {
                 if (currentInputConnection != connection) return;
                 connection.retireForImeRestart();
@@ -213,7 +218,10 @@ public class ModernTerminalView extends ScrollView {
             connection.setComposingListener((text, cursor) -> {
                 if (connection == currentInputConnection) {
                     boolean show = !selecting && isFocused() && (!isAttachedToWindow() || hasWindowFocus());
-                    if (compositionOverlay.update(show ? text : "", show ? cursor : 0)) invalidateActiveView();
+                    if (compositionOverlay.update(show ? text : "", show ? cursor : 0)) {
+                        if (show) canvasGestures.resetTapSequence();
+                        invalidateActiveView();
+                    }
                 }
             });
             currentInputConnection = connection;
@@ -272,6 +280,8 @@ public class ModernTerminalView extends ScrollView {
         if (canvasRenderingEnabled == enabled) return;
         canvasRenderingEnabled = enabled;
         if (canvasView == null) return;
+        commandNavigationRow = -1;
+        scheduleCursorBlink();
         if (enabled) {
             if (selectionActionMode != null) selectionActionMode.finish();
             removeView(transcriptView);
@@ -279,9 +289,10 @@ public class ModernTerminalView extends ScrollView {
                 addView(canvasView, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             }
         } else {
-            cancelCanvasLongPress();
+            canvasGestures.cancel();
             if (canvasSelectionActive) clearCanvasSelection();
             removeView(canvasView);
+            canvasAccessibility.retireVirtualRows();
             canvasModel = null;
             canvasSnapshot = null;
             lastCommandRanges = java.util.List.of();
@@ -387,7 +398,10 @@ public class ModernTerminalView extends ScrollView {
         boolean clipboardShortcut = TerminalInputConnection.isClipboardShortcut(event);
         TerminalInputConnection connection = ensureInputConnection();
         if (connection != null && (!selecting || clipboardShortcut) && connection.sendKeyEvent(event)) {
-            if (!clipboardShortcut && event.getAction() == KeyEvent.ACTION_DOWN) scrollToBottom();
+            if (!clipboardShortcut && event.getAction() == KeyEvent.ACTION_DOWN) {
+                canvasGestures.resetTapSequence();
+                scrollToBottom();
+            }
             return true;
         }
         return super.dispatchKeyEvent(event);
@@ -437,7 +451,10 @@ public class ModernTerminalView extends ScrollView {
 
     void setPasteConfirmationVisible(boolean visible) {
         pasteConfirmationVisible = visible;
-        if (visible) resetInputConnection();
+        if (visible) {
+            canvasGestures.cancel();
+            resetInputConnection();
+        }
     }
 
     /** Sends approved clipboard content through terminal framing and escape filtering. */
@@ -456,9 +473,7 @@ public class ModernTerminalView extends ScrollView {
             if (canvasModel == null) return false;
             // Pure cell text: the command rail is a paint-only decoration, so nothing
             // extra can leak into the clipboard.
-            selected = canvasModel.text.substring(
-                    Math.min(canvasSelectionStart, canvasSelectionEnd),
-                    Math.max(canvasSelectionStart, canvasSelectionEnd));
+            selected = canvasModel.text.substring(canvasSelectionStart, canvasSelectionEnd);
         } else {
             int start = transcriptView.getSelectionStart();
             int end = transcriptView.getSelectionEnd();
@@ -466,9 +481,13 @@ public class ModernTerminalView extends ScrollView {
             selected = transcriptView.getText()
                     .subSequence(Math.min(start, end), Math.max(start, end));
         }
+        return copyTerminalText(selected);
+    }
+
+    private boolean copyTerminalText(CharSequence text) {
         ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboard == null) return false;
-        clipboard.setPrimaryClip(ClipData.newPlainText("终端", selected));
+        clipboard.setPrimaryClip(ClipData.newPlainText("终端", text));
         // T2 (2026-11-08): user-perceivable feedback on the success path only —
         // the failure paths above stay silent on purpose.
         Toast.makeText(getContext(), R.string.terminal_copy_done, Toast.LENGTH_SHORT).show();
@@ -553,61 +572,12 @@ public class ModernTerminalView extends ScrollView {
         canvasView.setPadding(canvasPadding, canvasPadding, canvasPadding, canvasPadding);
         canvasRenderer.setOrigin(canvasPadding, canvasPadding);
         canvasRenderer.setRailGeometry(dpToPx(context, 6), dpToPx(context, 2));
+        canvasRenderer.setSelectionHandleGeometry(dpToPx(context, SELECTION_HANDLE_RADIUS_DP),
+                dpToPx(context, 2), dpToPx(context, 4), dpToPx(context, SELECTION_HANDLE_GAP_DP));
         canvasRenderer.configure(OeLegacyViewStyle.monoTypeface(context),
                 TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14f, context.getResources().getDisplayMetrics()),
                 0f, 0f, canvasSelectionColor(), DraculaPalette.themedForeground(), DraculaPalette.GLOW_PURPLE);
-        canvasView.setOnTouchListener((view, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    canvasTouchX = event.getX();
-                    canvasTouchY = event.getY();
-                    touchDownTime = event.getEventTime();
-                    canvasSelectionDragged = false;
-                    canvasSelectionAtTouchDown = canvasSelectionActive;
-                    if (canvasSelectionActive) return true;
-                    canvasLongPressArmed = true;
-                    mainHandler.postDelayed(canvasLongPressTask, ViewConfiguration.getLongPressTimeout());
-                    // Claim the DOWN so MOVE/UP/CANCEL keep flowing into this listener;
-                    // the ScrollView still intercepts beyond the touch slop and then
-                    // delivers ACTION_CANCEL, which the branch below handles.
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (canvasSelectionActive) {
-                        extendCanvasSelection(event.getX(), event.getY());
-                        return true;
-                    }
-                    if (canvasLongPressArmed && Math.hypot(event.getX() - canvasTouchX, event.getY() - canvasTouchY)
-                            > ViewConfiguration.get(context).getScaledTouchSlop()) {
-                        cancelCanvasLongPress();
-                    }
-                    return false;
-                case MotionEvent.ACTION_UP:
-                    cancelCanvasLongPress();
-                    if (canvasSelectionActive) {
-                        // Keep the menu after the lift that ends the initiating long press.
-                        if (canvasSelectionAtTouchDown && !canvasSelectionDragged) clearCanvasSelection();
-                        if (canvasView.getParent() != null) {
-                            canvasView.getParent().requestDisallowInterceptTouchEvent(false);
-                        }
-                        return true;
-                    }
-                    if (event.getEventTime() - touchDownTime < ViewConfiguration.getLongPressTimeout()
-                            && Math.hypot(event.getX() - canvasTouchX, event.getY() - canvasTouchY)
-                            < ViewConfiguration.get(context).getScaledTouchSlop()) {
-                        post(this::requestTerminalFocus);
-                    }
-                    return false;
-                case MotionEvent.ACTION_CANCEL:
-                    cancelCanvasLongPress();
-                    if (canvasSelectionActive) clearCanvasSelection();
-                    if (canvasView.getParent() != null) {
-                        canvasView.getParent().requestDisallowInterceptTouchEvent(false);
-                    }
-                    return false;
-                default:
-                    return false;
-            }
-        });
+        canvasView.setOnTouchListener(canvasGestures);
         screen.setResponseSink(response -> {
             if (!suppressResponses && inputEnabled && inputSink != null) inputSink.sendText(response);
         });
@@ -634,8 +604,10 @@ public class ModernTerminalView extends ScrollView {
     @Override protected void onScrollChanged(int x, int y, int oldX, int oldY) {
         super.onScrollChanged(x, y, oldX, oldY);
         if (canvasRenderingEnabled) {
+            commandNavigationRow = -1;
             canvasView.invalidate();
             canvasAccessibility.invalidateRoot();
+            refreshCanvasSelectionActionMode();
         }
         if (!restoringViewport && !viewportRestorePending && (scrollState.isTouching() || userScrollAnimation)) {
             scrollState.userScrolled(y, maximumScrollY(), activeLineHeight());
@@ -661,9 +633,12 @@ public class ModernTerminalView extends ScrollView {
         return false;
     }
 
+    private int viewportHeightPx() {
+        return Math.max(0, getHeight() - getPaddingTop() - getPaddingBottom());
+    }
+
     private int maximumScrollY() {
-        int viewport = getHeight() - getPaddingTop() - getPaddingBottom();
-        return Math.max(0, activeContentView().getHeight() - viewport);
+        return Math.max(0, activeContentView().getHeight() - viewportHeightPx());
     }
 
     private void restoreViewport() {
@@ -688,6 +663,7 @@ public class ModernTerminalView extends ScrollView {
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         updateTerminalSize();
+        if (canvasRenderingEnabled) canvasAccessibility.invalidateRoot();
     }
 
     private void updateTerminalSize() {
@@ -798,15 +774,20 @@ public class ModernTerminalView extends ScrollView {
         long epoch = frame.epoch();
         TerminalScreenModel.CursorShape cursorShape = frame.cursorShape();
         boolean screenCursorVisible = frame.cursorVisible();
+        boolean cursorStyleBlinkChanged = presentedCursorStyleBlink != frame.cursorStyleBlink();
         boolean alternateScreen = frame.alternateScreen();
         // The deadline can present before the pump's render notification reaches the UI.
         if (snapshot == presentedSnapshot && epoch == lastDisplayEpoch
                 && presentedCursorShape == cursorShape && presentedCursorVisible == screenCursorVisible
-                && presentedAlternateScreen == alternateScreen) {
+                && presentedAlternateScreen == alternateScreen && !cursorStyleBlinkChanged) {
             if (forceProjection) applyPresentedSnapshot();
             return true;
         }
         if (!viewportRestorePending) scrollState.captureAnchor(getScrollY());
+        if (epoch != lastDisplayEpoch || alternateScreen != presentedAlternateScreen) {
+            canvasGestures.resetTapSequence();
+            canvasAccessibility.retireVirtualRows();
+        }
         if (epoch != lastDisplayEpoch) {
             scrollState.displayCleared();
             lastDisplayEpoch = epoch;
@@ -819,7 +800,9 @@ public class ModernTerminalView extends ScrollView {
         presentedSnapshot = snapshot;
         presentedCursorVisible = screenCursorVisible;
         presentedCursorShape = cursorShape;
+        presentedCursorStyleBlink = frame.cursorStyleBlink();
         presentedAlternateScreen = alternateScreen;
+        if (cursorStyleBlinkChanged) scheduleCursorBlink();
         // DECSCUSR belongs to the accepted snapshot, including when Canvas is detached.
         canvasRenderer.setCursorStyle(cursorShape);
         cursorVisible = true;
@@ -835,6 +818,7 @@ public class ModernTerminalView extends ScrollView {
             if (snapshot != canvasSnapshot) {
                 canvasModel = TerminalCanvasRenderer.LineModel.from(snapshot);
                 canvasSnapshot = snapshot;
+                commandNavigationRow = -1;
                 lastCommandRanges = snapshot.commandLineRanges();
                 canvasAccessibility.invalidateRoot();
             }
@@ -861,8 +845,10 @@ public class ModernTerminalView extends ScrollView {
         transcriptView.setText("", TextView.BufferType.SPANNABLE);
         canvasModel = null;
         canvasSnapshot = null;
+        commandNavigationRow = -1;
         lastCommandRanges = java.util.List.of();
         canvasView.setContentHeight(0);
+        canvasAccessibility.retireVirtualRows();
         canvasAccessibility.invalidateRoot();
         invalidateActiveView();
     }
@@ -899,12 +885,44 @@ public class ModernTerminalView extends ScrollView {
     }
 
     public void scrollToBottom() {
+        commandNavigationRow = -1;
         scrollState.follow();
         mainHandler.removeCallbacks(restoreViewportTask);
         mainHandler.post(restoreViewportTask);
     }
 
     public void scrollToBottomIfFollowing() { if (scrollState.isFollowing() && !selecting) scrollToBottom(); }
+
+    /** Jumps the Canvas viewport to the preceding OSC 133 prompt. */
+    public boolean scrollToPreviousCommand() { return scrollToCommand(true); }
+
+    /** Jumps the Canvas viewport to the following OSC 133 prompt. */
+    public boolean scrollToNextCommand() { return scrollToCommand(false); }
+
+    private int adjacentCommandLine(boolean previous) {
+        if (!canvasRenderingEnabled || canvasSnapshot == null || canvasModel == null
+                || canvasSnapshot.commandBlockSpans().isEmpty() || presentedAlternateScreen
+                || screen.isAlternateScreen()) return -1;
+        int row = commandNavigationRow >= 0 ? commandNavigationRow : canvasRowAt(getScrollY());
+        return previous ? canvasSnapshot.previousPromptLine(row) : canvasSnapshot.nextPromptLine(row);
+    }
+
+    private boolean scrollToCommand(boolean previous) {
+        int row = adjacentCommandLine(previous);
+        if (row < 0) return false;
+        canvasGestures.cancel();
+        if (canvasSelectionActive) clearCanvasSelection();
+        mainHandler.removeCallbacks(restoreViewportTask);
+        mainHandler.removeCallbacks(finishUserScrollTask);
+        viewportRestorePending = false;
+        userScrollAnimation = false;
+        int target = canvasRenderer.originYPx() + row * canvasRenderer.rowHeightPx();
+        scrollTo(0, target);
+        // Rows near the bottom may be visible even though they cannot reach the top.
+        commandNavigationRow = row;
+        scrollState.userScrolled(getScrollY(), maximumScrollY(), 0);
+        return true;
+    }
 
     /** Explicit UI display clear; guest Ctrl+L performs the real prompt/program redraw. */
     public void clearVisibleScreen() {
@@ -928,9 +946,10 @@ public class ModernTerminalView extends ScrollView {
 
     private final Runnable cursorBlinkTask = new Runnable() {
         @Override public void run() {
+            if (!shouldBlinkCursor()) return;
             cursorVisible = !cursorVisible;
             invalidateCursorDamage();
-            if (cursorEnabled && cursorBlinkEnabled) mainHandler.postDelayed(this, 500L);
+            mainHandler.postDelayed(this, 500L);
         }
     };
 
@@ -942,18 +961,10 @@ public class ModernTerminalView extends ScrollView {
     private void invalidateCursorDamage() {
         if (canvasRenderingEnabled) {
             boolean hasCurrent = computeCanvasCursorRect(cursorScratchRect);
-            if (!hasCurrent && lastCursorRect.isEmpty()) {
-                canvasView.invalidate();
-                return;
-            }
-            if (hasCurrent) {
-                if (!lastCursorRect.isEmpty()) cursorScratchRect.union(lastCursorRect);
-                canvasView.invalidate(cursorScratchRect);
-                lastCursorRect.set(cursorScratchRect);
-            } else {
-                canvasView.invalidate(lastCursorRect);
-                lastCursorRect.setEmpty();
-            }
+            if (hasCurrent) lastCursorRect.union(cursorScratchRect);
+            if (!lastCursorRect.isEmpty()) canvasView.invalidate(lastCursorRect);
+            if (hasCurrent) lastCursorRect.set(cursorScratchRect);
+            else lastCursorRect.setEmpty();
             return;
         }
         boolean hasCurrent = computeCursorRect(cursorScratchRect);
@@ -971,17 +982,10 @@ public class ModernTerminalView extends ScrollView {
         }
     }
 
-    /** Cursor damage rect in canvas-view coordinates; false when nothing to draw. */
+    /** The same Canvas bounds are damaged when the blink hides or shows the cursor. */
     private boolean computeCanvasCursorRect(Rect out) {
-        TerminalCanvasRenderer.LineModel model = canvasModel;
-        if (model == null || !cursorEnabled || !cursorVisible || !presentedCursorVisible || selecting) {
-            return false;
-        }
-        int offset = Math.max(0, Math.min(cursorOffset, model.text.length()));
-        int row = model.lineOfOffset(offset);
-        int top = canvasRenderer.originYPx() + row * canvasRenderer.rowHeightPx();
-        out.set(0, top, Math.max(1, canvasView.getWidth()), top + canvasRenderer.rowHeightPx());
-        return true;
+        if (canvasModel == null || !cursorEnabled || !presentedCursorVisible || selecting) return false;
+        return canvasRenderer.cursorRect(canvasModel, cursorOffset, out);
     }
 
     /** Computes the cursor bar bounds in transcript-view coordinates; false when there is nothing to draw. */
@@ -1005,15 +1009,26 @@ public class ModernTerminalView extends ScrollView {
     public boolean isCursorEnabled() { return cursorEnabled; }
     public void setCursorBlinkEnabled(boolean enabled) { cursorBlinkEnabled = enabled; startCursorBlink(); }
     public void startCursorBlink() {
-        mainHandler.removeCallbacks(cursorBlinkTask);
+        cursorBlinkRunning = true;
         cursorVisible = true;
         invalidateActiveView();
-        if (cursorEnabled && cursorBlinkEnabled && isAttachedToWindow()) mainHandler.postDelayed(cursorBlinkTask, 500L);
+        scheduleCursorBlink();
     }
     public void stopCursorBlink() {
+        cursorBlinkRunning = false;
         mainHandler.removeCallbacks(cursorBlinkTask);
         cursorVisible = false;
         invalidateActiveView();
+    }
+
+    private boolean shouldBlinkCursor() {
+        return cursorBlinkRunning && cursorEnabled && cursorBlinkEnabled && isAttachedToWindow()
+                && (!canvasRenderingEnabled || presentedCursorStyleBlink);
+    }
+
+    private void scheduleCursorBlink() {
+        mainHandler.removeCallbacks(cursorBlinkTask);
+        if (shouldBlinkCursor()) mainHandler.postDelayed(cursorBlinkTask, 500L);
     }
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -1023,10 +1038,11 @@ public class ModernTerminalView extends ScrollView {
     @Override protected void onDetachedFromWindow() {
         pasteTargetGeneration++;
         bellFeedback.setActiveScreen(null);
+        cursorBlinkRunning = false;
         mainHandler.removeCallbacks(cursorBlinkTask);
         mainHandler.removeCallbacks(restoreViewportTask);
         mainHandler.removeCallbacks(finishUserScrollTask);
-        cancelCanvasLongPress();
+        canvasGestures.cancel();
         if (canvasSelectionActive) clearCanvasSelection();
         resetInputConnection();
         super.onDetachedFromWindow();
@@ -1114,11 +1130,13 @@ public class ModernTerminalView extends ScrollView {
                     () -> canvasModel,
                     () -> canvasRenderer,
                     ModernTerminalView.this::getScrollY,
-                    () -> ModernTerminalView.this.getHeight()
-                            - ModernTerminalView.this.getPaddingTop()
-                            - ModernTerminalView.this.getPaddingBottom(),
+                    ModernTerminalView.this::viewportHeightPx,
                     ModernTerminalView.this::hasCanvasSelectionText,
-                    ModernTerminalView.this::copySelection);
+                    ModernTerminalView.this::copySelection,
+                    () -> canvasSnapshot,
+                    ModernTerminalView.this::isCanvasRowSelected,
+                    ModernTerminalView.this::selectCanvasRow,
+                    ModernTerminalView.this::copyCommandOutputAtRow);
             androidx.core.view.ViewCompat.setAccessibilityDelegate(this, canvasAccessibility);
         }
 
@@ -1152,16 +1170,13 @@ public class ModernTerminalView extends ScrollView {
             // A hardware display list can record the entire child. Intersect it with
             // the ScrollView's viewport explicitly, and redraw that list on scroll.
             int viewportTop = ModernTerminalView.this.getScrollY();
-            int viewportHeight = ModernTerminalView.this.getHeight()
-                    - ModernTerminalView.this.getPaddingTop() - ModernTerminalView.this.getPaddingBottom();
+            int viewportHeight = viewportHeightPx();
             int saveCount = canvas.save();
             canvas.clipRect(0, viewportTop, getWidth(), viewportTop + viewportHeight);
             canvasRenderer.draw(canvas, model, cursorOffset,
                     cursorEnabled && cursorVisible && presentedCursorVisible && !selecting,
                     canvasSelectionActive,
-                    Math.min(canvasSelectionStart, canvasSelectionEnd),
-                    Math.max(canvasSelectionStart, canvasSelectionEnd),
-                    lastCommandRanges);
+                    canvasSelectionStart, canvasSelectionEnd, lastCommandRanges);
             if (!compositionOverlay.isEmpty() && !selecting) {
                 int offset = Math.max(0, Math.min(cursorOffset, model.text.length()));
                 int row = model.lineOfOffset(offset);
@@ -1180,59 +1195,319 @@ public class ModernTerminalView extends ScrollView {
         }
     }
 
-    // ── W2-02: canvas selection (long-press → drag → floating ActionMode) ──
+    /** A canvas drag keeps one offset fixed, even after the moving handle crosses it. */
+    private final class CanvasSelectionGestures implements View.OnTouchListener {
+        private static final long MIN_TAP_INTERVAL_MS = 40L;
+        private static final int HANDLE_TARGET_DP = 48;
+        private static final int EDGE_SCROLL_ZONE_DP = 36;
+        private static final int MAX_EDGE_SCROLL_DP_PER_FRAME = 18;
 
-    private void fireCanvasLongPress() {
-        if (!canvasLongPressArmed || canvasModel == null || !canvasRenderingEnabled) return;
-        canvasLongPressArmed = false;
-        beginCanvasSelection();
+        private final PointF startHandle = new PointF();
+        private final PointF endHandle = new PointF();
+        private final Runnable longPressTask = this::longPress;
+        private final Runnable edgeScrollTask = this::scrollAtEdge;
+        private int pointerId = -1;
+        private float downX;
+        private float downViewportY;
+        private long downTime;
+        private boolean moved;
+        private boolean longPressed;
+        private boolean dragging;
+        private boolean draggingHandle;
+        private int fixedOffset;
+        private float handleBiasX;
+        private float handleBiasY;
+        private float dragX;
+        private float dragViewportY;
+        private int tapCount;
+        private float lastTapX;
+        private float lastTapY;
+        private int lastTapScrollY;
+        private long lastTapTime;
+
+        @Override public boolean onTouch(View view, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    down(event);
+                    // The ScrollView may still intercept an ordinary scroll.
+                    return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                    cancel();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (pointerId == event.getPointerId(0)) move(event);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (pointerId == event.getPointerId(0)) up(event);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private void down(MotionEvent event) {
+            finishPointer();
+            if (pasteConfirmationVisible) return;
+            pointerId = event.getPointerId(0);
+            downX = event.getX();
+            downViewportY = event.getY() - getScrollY();
+            downTime = event.getEventTime();
+            boolean continuingTap = canSelectByTap(event) && continuesTapSequence(event);
+            if (!continuingTap) resetTapSequence();
+            if (hasCanvasSelectionText()) {
+                grabHandle(downX, event.getY());
+            } else if (canvasSelectionActive) {
+                // A held press can leave an insertion point before the first drag.
+                if (canvasOffsetAt(downX, event.getY()) == canvasSelectionStart) {
+                    beginDrag(canvasSelectionStart);
+                }
+            } else if (!pasteConfirmationVisible) {
+                mainHandler.postDelayed(longPressTask, ViewConfiguration.getLongPressTimeout());
+            }
+        }
+
+        private boolean continuesTapSequence(MotionEvent event) {
+            if (tapCount == 0 || lastTapScrollY != getScrollY()) return false;
+            long gap = event.getDownTime() - lastTapTime;
+            return gap >= MIN_TAP_INTERVAL_MS && gap <= ViewConfiguration.getDoubleTapTimeout()
+                    && canvasRowAt(lastTapY) == canvasRowAt(event.getY())
+                    && Math.hypot(event.getX() - lastTapX, event.getY() - lastTapY) <= touchSlop();
+        }
+
+        private boolean canSelectByTap(MotionEvent event) {
+            return canvasModel != null && !presentedAlternateScreen && !screen.isAlternateScreen()
+                    && !pasteConfirmationVisible
+                    && event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE
+                    && !event.isFromSource(InputDevice.SOURCE_MOUSE)
+                    && event.getY() >= canvasRenderer.originYPx()
+                    && event.getY() < canvasRenderer.originYPx()
+                            + canvasModel.lineCount * canvasRenderer.rowHeightPx();
+        }
+
+        private int touchSlop() { return ViewConfiguration.get(getContext()).getScaledTouchSlop(); }
+
+        private void move(MotionEvent event) {
+            float x = event.getX();
+            float y = event.getY() - getScrollY();
+            int threshold = draggingHandle ? dpToPx(getContext(), 2) : touchSlop();
+            if (Math.hypot(x - downX, y - downViewportY) > threshold) {
+                moved = true;
+                resetTapSequence();
+                mainHandler.removeCallbacks(longPressTask);
+            }
+            if (dragging && moved) {
+                dragX = x;
+                dragViewportY = y;
+                extendDrag();
+                canvasView.removeCallbacks(edgeScrollTask);
+                postEdgeScrollIfNeeded();
+            }
+        }
+
+        private void up(MotionEvent event) {
+            boolean tapped = !moved && !longPressed
+                    && event.getEventTime() - downTime < ViewConfiguration.getLongPressTimeout()
+                    && Math.hypot(event.getX() - downX, event.getY() - getScrollY() - downViewportY) <= touchSlop();
+            if (dragging && moved) {
+                dragX = event.getX();
+                dragViewportY = event.getY() - getScrollY();
+                extendDrag();
+            }
+            finishPointer();
+            if (!tapped) {
+                resetTapSequence();
+                return;
+            }
+            boolean eligible = canSelectByTap(event);
+            if (eligible && continuesTapSequence(event)) {
+                boolean wholeRow = tapCount == 2;
+                rememberTap(event, wholeRow ? 0 : 2);
+                selectAtTap(event, wholeRow);
+                return;
+            }
+            if (canvasSelectionActive) clearCanvasSelection();
+            else post(ModernTerminalView.this::requestTerminalFocus);
+            // A tap that dismisses a selection can also be the first tap on another word.
+            rememberTap(event, eligible ? 1 : 0);
+        }
+
+        private void rememberTap(MotionEvent event, int count) {
+            tapCount = count;
+            lastTapTime = event.getEventTime();
+            lastTapX = event.getX();
+            lastTapY = event.getY();
+            lastTapScrollY = getScrollY();
+        }
+
+        private void selectAtTap(MotionEvent event, boolean wholeRow) {
+            int row = canvasRowAt(event.getY());
+            if (wholeRow) {
+                selectCanvasRow(row);
+                return;
+            }
+            int offset = canvasOffsetAt(event.getX(), event.getY());
+            TerminalCanvasRenderer.LineModel model = canvasModel;
+            if (offset >= model.lineEnd(row)) return;
+            TerminalSelectionGeometry.Range range = TerminalSelectionGeometry.wordRangeAt(
+                    model.text, model.lineStart(row), model.lineEnd(row), offset);
+            setCanvasSelection(range.start(), range.endExclusive());
+        }
+
+        private void longPress() {
+            if (pointerId < 0 || canvasModel == null || !canvasRenderingEnabled || pasteConfirmationVisible) return;
+            int offset = canvasOffsetAt(downX, getScrollY() + downViewportY);
+            longPressed = true;
+            resetTapSequence();
+            beginDrag(offset);
+            setCanvasSelection(offset, offset);
+            canvasView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            requestFocus();
+        }
+
+        private void grabHandle(float x, float y) {
+            boolean hasStart = canvasRenderer.selectionHandleAnchor(canvasModel, canvasSelectionStart, true, startHandle);
+            boolean hasEnd = canvasRenderer.selectionHandleAnchor(canvasModel, canvasSelectionEnd, false, endHandle);
+            float startDistance = hasStart ? handleDistance(startHandle, x, y) : Float.POSITIVE_INFINITY;
+            float endDistance = hasEnd ? handleDistance(endHandle, x, y) : Float.POSITIVE_INFINITY;
+            if (!Float.isFinite(Math.min(startDistance, endDistance))) return;
+            boolean grabStart = startDistance <= endDistance;
+            PointF handle = grabStart ? startHandle : endHandle;
+            draggingHandle = true;
+            handleBiasX = x - handle.x;
+            // Start at the center of the text row under the grip, regardless of where it was grabbed.
+            handleBiasY = y - handle.y + canvasRenderer.rowHeightPx() / 2f
+                    + dpToPx(getContext(), SELECTION_HANDLE_GAP_DP) + dpToPx(getContext(), SELECTION_HANDLE_RADIUS_DP);
+            beginDrag(grabStart ? canvasSelectionEnd : canvasSelectionStart);
+        }
+
+        private float handleDistance(PointF handle, float x, float y) {
+            float hitRadius = dpToPx(getContext(), HANDLE_TARGET_DP) / 2f;
+            float dx = x - handle.x;
+            float dy = y - handle.y;
+            if (handle.y < getScrollY() || handle.y > getScrollY() + viewportHeightPx()
+                    || Math.abs(dx) > hitRadius || Math.abs(dy) > hitRadius) return Float.POSITIVE_INFINITY;
+            return dx * dx + dy * dy;
+        }
+
+        private void beginDrag(int anchor) {
+            dragging = true;
+            fixedOffset = anchor;
+            requestDisallowInterceptTouchEvent(true);
+        }
+
+        private void extendDrag() {
+            float y = getScrollY() + Math.max(0f, Math.min(dragViewportY, viewportHeightPx() - 1f));
+            // Release the vertical grab offset at the viewport edge so either endpoint can
+            // reach the oldest/newest row even when the finger grabbed below the handle.
+            int offset = draggingHandle
+                    ? canvasCaretAt(dragX - handleBiasX, y - handleBiasY * (1f - edgePressure()))
+                    : canvasOffsetAt(dragX, y);
+            TerminalSelectionGeometry.Range range = TerminalSelectionGeometry.selectionRange(fixedOffset, offset);
+            setCanvasSelection(range.start(), range.endExclusive());
+        }
+
+        private float edgePressure() {
+            int height = viewportHeightPx();
+            float zone = Math.min(dpToPx(getContext(), EDGE_SCROLL_ZONE_DP), height / 2f);
+            if (zone <= 0f) return 0f;
+            float distance = Math.min(dragViewportY, height - 1f - dragViewportY);
+            return Math.max(0f, Math.min(1f, 1f - distance / zone));
+        }
+
+        private int nextEdgeScrollY() {
+            int current = getScrollY();
+            float pressure = edgePressure();
+            if (pressure == 0f) return current;
+            int delta = Math.max(1, Math.round(dpToPx(getContext(), MAX_EDGE_SCROLL_DP_PER_FRAME) * pressure * pressure));
+            return dragViewportY < viewportHeightPx() / 2f ? Math.max(0, current - delta)
+                    : Math.min(maximumScrollY(), current + delta);
+        }
+
+        private void postEdgeScrollIfNeeded() {
+            if (dragging && canvasSelectionActive && nextEdgeScrollY() != getScrollY()) {
+                canvasView.postOnAnimation(edgeScrollTask);
+            }
+        }
+
+        private void scrollAtEdge() {
+            if (!dragging || !canvasSelectionActive) return;
+            int next = nextEdgeScrollY();
+            if (next == getScrollY()) return;
+            scrollTo(0, next);
+            extendDrag();
+            postEdgeScrollIfNeeded();
+        }
+
+        private void finishPointer() {
+            mainHandler.removeCallbacks(longPressTask);
+            if (canvasView != null) canvasView.removeCallbacks(edgeScrollTask);
+            if (dragging) requestDisallowInterceptTouchEvent(false);
+            pointerId = -1;
+            dragging = false;
+            draggingHandle = false;
+            longPressed = false;
+            moved = false;
+        }
+
+        void resetTapSequence() { tapCount = 0; }
+
+        void cancel() {
+            finishPointer();
+            resetTapSequence();
+        }
     }
 
-    private void cancelCanvasLongPress() {
-        canvasLongPressArmed = false;
-        mainHandler.removeCallbacks(canvasLongPressTask);
+    private int canvasRowAt(float y) {
+        return Math.max(0, Math.min(canvasModel.lineCount - 1,
+                (int) ((y - canvasRenderer.originYPx()) / canvasRenderer.rowHeightPx())));
     }
 
     /** Maps a point in canvas-view coordinates to a cell-start char offset. */
     private int canvasOffsetAt(float x, float y) {
         TerminalCanvasRenderer.LineModel model = canvasModel;
-        if (model == null || model.lineCount == 0) return 0;
-        int row = Math.max(0, Math.min(model.lineCount - 1,
-                (int) ((y - canvasRenderer.originYPx()) / Math.max(1, canvasRenderer.rowHeightPx()))));
-        int column = Math.max(0,
-                (int) ((x - canvasRenderer.originXPx()) / Math.max(1f, canvasRenderer.cellStepPx())));
-        return TerminalSelectionGeometry.offsetAtColumn(
-                model.text, model.lineStart(row), model.lineEnd(row), column);
+        if (model == null) return 0;
+        int row = canvasRowAt(y);
+        int column = Math.max(0, (int) ((x - canvasRenderer.originXPx()) / canvasRenderer.cellStepPx()));
+        return TerminalSelectionGeometry.offsetAtColumn(model.text, model.lineStart(row), model.lineEnd(row), column);
     }
 
-    private void beginCanvasSelection() {
+    private int canvasCaretAt(float x, float y) {
         TerminalCanvasRenderer.LineModel model = canvasModel;
-        if (model == null || model.lineCount == 0) return;
-        int offset = canvasOffsetAt(canvasTouchX, canvasTouchY);
-        canvasSelectionStart = offset;
-        canvasSelectionEnd = offset;
-        canvasSelectionActive = true;
-        canvasSelectionDragged = false;
-        selecting = true;
-        resetInputConnection();
-        scrollState.selectionChanged(true, getScrollY());
-        canvasView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-        requestFocus();
-        if (canvasView.getParent() != null) canvasView.getParent().requestDisallowInterceptTouchEvent(true);
-        startCanvasSelectionActionMode();
-        canvasView.invalidate();
+        int row = canvasRowAt(y);
+        float column = (x - canvasRenderer.originXPx()) / canvasRenderer.cellStepPx();
+        return TerminalSelectionGeometry.nearestBoundaryAtColumn(model.text,
+                model.lineStart(row), model.lineEnd(row), column);
     }
 
-    private void extendCanvasSelection(float x, float y) {
-        int offset = canvasOffsetAt(x, y);
-        if (offset == canvasSelectionEnd) return;
-        canvasSelectionEnd = offset;
-        canvasSelectionDragged = true;
+    private boolean selectCanvasRow(int row) {
+        TerminalCanvasRenderer.LineModel model = canvasModel;
+        if (model == null || row < 0 || row >= model.lineCount) return false;
+        TerminalSelectionGeometry.Range range = TerminalSelectionGeometry.lineRange(model, row);
+        if (range.start() == range.endExclusive()) return false;
+        setCanvasSelection(range.start(), range.endExclusive());
+        return true;
+    }
+
+    private void setCanvasSelection(int start, int end) {
+        boolean began = !canvasSelectionActive;
+        if (!began && start == canvasSelectionStart && end == canvasSelectionEnd) return;
+        canvasSelectionStart = start;
+        canvasSelectionEnd = end;
+        if (began) {
+            canvasSelectionActive = true;
+            selecting = true;
+            resetInputConnection();
+            scrollState.selectionChanged(true, getScrollY());
+            startCanvasSelectionActionMode();
+        }
         canvasView.invalidate();
         canvasAccessibility.invalidateRoot();
-        if (selectionActionMode != null) {
-            // invalidate() re-runs onPrepareActionMode (copy appears once the
-            // selection is non-empty); invalidateContentRect() repositions the bar.
+        refreshCanvasSelectionActionMode();
+    }
+
+    private void refreshCanvasSelectionActionMode() {
+        if (canvasSelectionActive && selectionActionMode != null) {
             selectionActionMode.invalidate();
             selectionActionMode.invalidateContentRect();
         }
@@ -1241,8 +1516,8 @@ public class ModernTerminalView extends ScrollView {
     /** Clears the Canvas selection (package-private so tests can drive the mode). */
     void clearCanvasSelection() {
         boolean hadSelection = canvasSelectionActive;
+        canvasGestures.cancel();
         canvasSelectionActive = false;
-        canvasSelectionDragged = false;
         canvasSelectionStart = 0;
         canvasSelectionEnd = 0;
         if (selecting) {
@@ -1264,28 +1539,52 @@ public class ModernTerminalView extends ScrollView {
         }
     }
 
-    /** Selects the whole display text in Canvas mode (package-private for tests). */
+    /** Selects the whole display text in Canvas mode. */
     void selectAllTerminalText() {
-        TerminalCanvasRenderer.LineModel model = canvasModel;
-        if (model == null) return;
-        if (!canvasSelectionActive) {
-            canvasSelectionActive = true;
-            selecting = true;
-            resetInputConnection();
-            scrollState.selectionChanged(true, getScrollY());
-        }
-        canvasSelectionStart = 0;
-        canvasSelectionEnd = model.text.length();
-        canvasView.invalidate();
-        canvasAccessibility.invalidateRoot();
-        if (selectionActionMode != null) {
-            selectionActionMode.invalidate();
-            selectionActionMode.invalidateContentRect();
-        }
+        if (canvasModel != null) setCanvasSelection(0, canvasModel.text.length());
     }
 
     private boolean hasCanvasSelectionText() {
         return canvasSelectionActive && canvasSelectionStart != canvasSelectionEnd;
+    }
+
+    private boolean isCanvasRowSelected(int row) {
+        if (!hasCanvasSelectionText() || canvasModel == null || row < 0 || row >= canvasModel.lineCount) {
+            return false;
+        }
+        TerminalSelectionGeometry.Range range = TerminalSelectionGeometry.lineRange(canvasModel, row);
+        return range.start() < canvasSelectionEnd && range.endExclusive() > canvasSelectionStart;
+    }
+
+    private CommandBlockSpan selectedCommandBlock() {
+        if (!canvasSelectionActive || canvasSnapshot == null || canvasModel == null) return null;
+        int first = canvasModel.lineOfOffset(canvasSelectionStart);
+        int last = canvasModel.lineOfOffset(Math.max(canvasSelectionStart, canvasSelectionEnd - 1));
+        CommandBlockSpan selected = null;
+        for (CommandBlockSpan block : canvasSnapshot.commandBlockSpans()) {
+            if (block.headStartLine() > last) break;
+            boolean touchesHead = first < block.headEndExclusive();
+            boolean touchesOutput = block.outputStartLine() < block.outputEndExclusive()
+                    && first < block.outputEndExclusive() && last >= block.outputStartLine();
+            if (!touchesHead && !touchesOutput) continue;
+            if (selected != null) return null;
+            selected = block;
+        }
+        return selected;
+    }
+
+    private boolean hasCommandOutput(CommandBlockSpan block) {
+        return block != null && canvasSnapshot != null && canvasSnapshot.commandOutputEndOffset(block) >= 0;
+    }
+
+    private boolean copyCommandOutput(CommandBlockSpan block) {
+        if (!hasCommandOutput(block)) return false;
+        String output = canvasSnapshot.commandOutputText(block);
+        return !output.isEmpty() && copyTerminalText(output);
+    }
+
+    private boolean copyCommandOutputAtRow(int row) {
+        return canvasSnapshot != null && copyCommandOutput(canvasSnapshot.commandBlockAtLine(row));
     }
 
     private boolean addPasteMenuItem(Menu menu) {
@@ -1304,12 +1603,18 @@ public class ModernTerminalView extends ScrollView {
                 menu.add(0, android.R.id.selectAll, 0, R.string.terminal_action_select_all)
                         .setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_NEVER);
                 addPasteMenuItem(menu);
+                menu.add(0, R.id.terminal_copy_command_output, 1, R.string.terminal_action_copy_command_output)
+                        .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
+                menu.add(0, R.id.terminal_previous_command, 2, R.string.terminal_action_previous_command);
+                menu.add(0, R.id.terminal_next_command, 3, R.string.terminal_action_next_command);
                 return true;
             }
 
             @Override public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
-                MenuItem copy = menu.findItem(android.R.id.copy);
-                if (copy != null) copy.setVisible(hasCanvasSelectionText());
+                menu.findItem(android.R.id.copy).setVisible(hasCanvasSelectionText());
+                menu.findItem(R.id.terminal_copy_command_output).setVisible(hasCommandOutput(selectedCommandBlock()));
+                menu.findItem(R.id.terminal_previous_command).setVisible(adjacentCommandLine(true) >= 0);
+                menu.findItem(R.id.terminal_next_command).setVisible(adjacentCommandLine(false) >= 0);
                 return true;
             }
 
@@ -1320,6 +1625,13 @@ public class ModernTerminalView extends ScrollView {
                     if (copied) mode.finish();
                     return copied;
                 }
+                if (id == R.id.terminal_copy_command_output) {
+                    boolean copied = copyCommandOutput(selectedCommandBlock());
+                    if (copied) mode.finish();
+                    return copied;
+                }
+                if (id == R.id.terminal_previous_command) return scrollToPreviousCommand();
+                if (id == R.id.terminal_next_command) return scrollToNextCommand();
                 if (id == android.R.id.selectAll) {
                     selectAllTerminalText();
                     return true;
@@ -1351,10 +1663,8 @@ public class ModernTerminalView extends ScrollView {
                     canvasRenderer.originYPx() + canvasRenderer.rowHeightPx());
             return;
         }
-        int first = Math.min(canvasSelectionStart, canvasSelectionEnd);
-        int last = Math.max(canvasSelectionStart, canvasSelectionEnd);
-        int firstRow = model.lineOfOffset(first);
-        int lastRow = model.lineOfOffset(Math.max(first, last - 1));
+        int firstRow = model.lineOfOffset(canvasSelectionStart);
+        int lastRow = model.lineOfOffset(Math.max(canvasSelectionStart, canvasSelectionEnd - 1));
         int top = canvasRenderer.originYPx() + firstRow * canvasRenderer.rowHeightPx();
         int bottom = canvasRenderer.originYPx() + (lastRow + 1) * canvasRenderer.rowHeightPx();
         outRect.set(0, top, Math.max(1, canvasView.getWidth()), bottom);
