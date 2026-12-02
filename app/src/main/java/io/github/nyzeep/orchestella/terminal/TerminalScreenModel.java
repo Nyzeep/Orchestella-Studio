@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * Bounded VT screen state, independent of Android and of the guest's line editor.
@@ -17,6 +18,12 @@ import java.util.function.Consumer;
 public final class TerminalScreenModel {
     private static final int MAX_CONTROL_CHARS = 4096;
     private static final int MAX_HISTORY_CELLS = 100_000;
+    /**
+     * W03-02: a synchronized-output block may hold the frame at most this long. A guest
+     * that emits {@code CSI ? 2026 h} and dies (or never closes) must never freeze the
+     * display, so the guard releases the frame regardless of the guest.
+     */
+    private static final long SYNCHRONIZED_OUTPUT_TIMEOUT_NANOS = 200_000_000L;
     private static final TerminalSpan DEFAULT_STYLE = new TerminalSpan("", null, null, false, false, false, false);
     private final AnsiEscapeParser styles = new AnsiEscapeParser();
     private TerminalSpan style = defaultStyle();
@@ -38,6 +45,19 @@ public final class TerminalScreenModel {
     private boolean originMode;
     private boolean insertMode;
     private boolean decGraphics;
+    /** Grapheme cluster currently open; -1 when the grid is at a cell boundary. */
+    private final TerminalGraphemeLayout.Scanner cluster = new TerminalGraphemeLayout.Scanner();
+    private int clusterColumn = -1;
+    private int clusterRow = -1;
+    private Screen clusterScreen;
+    private int clusterWidth;
+    private Runnable bellListener = () -> {};
+    private CursorShape cursorShape = CursorShape.DEFAULT;
+    private boolean cursorStyleBlink = true;
+    private boolean synchronizedOutput;
+    private long synchronizedOutputSinceNanos;
+    private boolean graphemeClustering = true;
+    private LongSupplier nanoClock = System::nanoTime;
     private Consumer<String> responseSink = ignored -> {};
     private final boolean shellIntegration;
     private ShellCommandTranscript commandTranscript;
@@ -166,6 +186,57 @@ public final class TerminalScreenModel {
     public synchronized boolean isCursorVisible() { return cursorVisible; }
     public AnsiEscapeParser getStyleParser() { return styles; }
 
+    /** W03-02: {@code DECSCUSR} cursor shapes ({@code CSI Ps SP q}); {@code ESC c} restores DEFAULT. */
+    public enum CursorShape { DEFAULT, BLOCK, UNDERLINE, BAR }
+
+    /** Immutable cursor shape requested by the guest; renderers may draw their own default. */
+    public synchronized CursorShape cursorShape() { return cursorShape; }
+
+    /** Whether the requested cursor shape blinks (DECSCUSR odd parameters and the default). */
+    public synchronized boolean cursorStyleBlink() { return cursorStyleBlink; }
+
+    /**
+     * W03-02: independent {@code BEL (0x07)} hook. Only a bell in the ordinary byte
+     * stream fires it — the {@code BEL} that terminates an OSC/DCS string is consumed
+     * as a string terminator and must not ring.
+     */
+    public synchronized void setBellListener(Runnable listener) { bellListener = listener == null ? () -> {} : listener; }
+
+    /**
+     * W03-02: {@code DECSET 2026} frame atomicity. While active the view must defer
+     * presenting intermediate frames; the block self-releases after
+     * {@value #SYNCHRONIZED_OUTPUT_TIMEOUT_MS} ms so a broken guest cannot freeze the
+     * display. Reading this getter also applies the timeout.
+     */
+    public synchronized boolean isSynchronizedOutputActive() {
+        return synchronizedOutputRemainingMillis() > 0;
+    }
+
+    /** Milliseconds left in the current synchronized-output block; 0 when inactive. */
+    public synchronized long synchronizedOutputRemainingMillis() {
+        if (!synchronizedOutput) return 0;
+        long elapsed = nanoClock.getAsLong() - synchronizedOutputSinceNanos;
+        long remaining = SYNCHRONIZED_OUTPUT_TIMEOUT_NANOS - elapsed;
+        if (remaining <= 0) {
+            synchronizedOutput = false;
+            return 0;
+        }
+        return Math.max(1L, remaining / 1_000_000L);
+    }
+
+    /** Monotonic timestamp of the {@code CSI ? 2026 h} that opened the current block (0 when none). */
+    public synchronized long synchronizedOutputSinceNanos() {
+        return synchronizedOutput ? synchronizedOutputSinceNanos : 0;
+    }
+
+    /** {@code DECSET 2027} awareness: modern TUIs query this before emitting grapheme clusters. */
+    public synchronized boolean isGraphemeClustering() { return graphemeClustering; }
+
+    /** Test seam: inject a deterministic monotonic clock for the synchronized-output guard. */
+    synchronized void setNanoClock(LongSupplier clock) { nanoClock = clock == null ? System::nanoTime : clock; }
+
+    private static final long SYNCHRONIZED_OUTPUT_TIMEOUT_MS = SYNCHRONIZED_OUTPUT_TIMEOUT_NANOS / 1_000_000L;
+
     public synchronized void reset() {
         displayEpoch++;
         snapshotVersion++;
@@ -183,6 +254,10 @@ public final class TerminalScreenModel {
         applicationCursorKeys = bracketedPaste = originMode = insertMode = decGraphics = false;
         cursorVisible = autoWrap = true;
         osc.setLength(0); oscString = oscOverflow = false;
+        cluster.reset(); clusterColumn = -1; clusterWidth = 0;
+        synchronizedOutput = false;
+        graphemeClustering = true;
+        cursorShape = CursorShape.DEFAULT; cursorStyleBlink = true;
         commandTranscript = shellIntegration ? new ShellCommandTranscript(columns, rows) : null;
     }
 
@@ -209,6 +284,7 @@ public final class TerminalScreenModel {
     private void accept(int codePoint) {
         // Keep only a bounded OSC payload. Unknown OSC/DCS/APC/PM has no side effects.
         if (state == 3 || state == 4) {
+            closeCluster();
             if (codePoint == 7 || (state == 4 && codePoint == '\\')) {
                 if (commandTranscript != null) {
                     // The display pane also saw ESC ] / ESC P; close that ignored control
@@ -240,8 +316,8 @@ public final class TerminalScreenModel {
         // The projection's own primary/alternate buffers consume the same VT stream;
         // it restores primary content after full-screen exit without archiving editor pixels.
         if (commandTranscript != null) commandTranscript.accept(codePoint);
-        if (codePoint == 24 || codePoint == 26) { state = 0; control.setLength(0); return; }
-        if (codePoint == 27) { state = 1; control.setLength(0); return; }
+        if (codePoint == 24 || codePoint == 26) { state = 0; control.setLength(0); closeCluster(); return; }
+        if (codePoint == 27) { state = 1; control.setLength(0); closeCluster(); return; }
         if (state == 1) {
             state = 0;
             switch (codePoint) {
@@ -279,8 +355,16 @@ public final class TerminalScreenModel {
             } else { state = 0; control.setLength(0); }
             return;
         }
-        if (codePoint < 0x20 || codePoint == 0x7f) controlCharacter(codePoint);
+        if (codePoint < 0x20 || codePoint == 0x7f) { closeCluster(); controlCharacter(codePoint); }
         else put(codePoint);
+    }
+
+    private void closeCluster() {
+        cluster.reset();
+        clusterColumn = -1;
+        clusterRow = -1;
+        clusterScreen = null;
+        clusterWidth = 0;
     }
 
     private void controlCharacter(int codePoint) {
@@ -289,6 +373,7 @@ public final class TerminalScreenModel {
             case '\n': case 11: case 12: index(); break;
             case '\b': screen.column = Math.max(0, screen.column - 1); screen.wrapPending = false; break;
             case '\t': screen.column = Math.min(columns - 1, (screen.column / 8 + 1) * 8); screen.wrapPending = false; break;
+            case 7: bellListener.run(); break;
             case 14: decGraphics = true; break;
             case 15: decGraphics = false; break;
             default: break;
@@ -300,34 +385,107 @@ public final class TerminalScreenModel {
             String graphics = "┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│";
             codePoint = graphics.charAt(codePoint - 'j');
         }
-        int width = characterWidth(codePoint);
+        // W03-02: a code point that continues the open grapheme cluster appends to its
+        // base cell. Without this a ZWJ sequence, a flag pair, a skin-tone modifier or a
+        // VS16 selector started a new cell and pushed the rest of the line right.
+        if (clusterColumn >= 0 && clusterAnchorValid() && cluster.joins(codePoint)) {
+            joinCluster(codePoint);
+            return;
+        }
+        closeCluster();
+        int width = cluster.append(codePoint);
         if (width == 0) {
-            int col = screen.wrapPending ? screen.column : screen.column - 1;
-            while (col > 0 && screen.lines[screen.row][col] != null
-                    && screen.lines[screen.row][col].width == 0) col--;
-            if (col >= 0) {
-                Cell old = screen.lines[screen.row][col];
-                if (old != null) screen.lines[screen.row][col] = new Cell(
-                        old.text + new String(Character.toChars(codePoint)), old.style, old.width);
-            }
+            appendOrphanExtender(codePoint);
             return;
         }
         if ((screen.wrapPending || (width == 2 && screen.column == columns - 1)) && autoWrap) {
             screen.column = 0;
-            index();
+            indexKeepingCluster();
         }
         screen.wrapPending = false;
         if (width == 2 && screen.column == columns - 1) width = 1;
+        int startColumn = screen.column;
         Cell[] line = screen.lines[screen.row];
         if (insertMode) shiftCharacters(width, true);
-        clearWideCell(line, screen.column);
-        if (width == 2) clearWideCell(line, screen.column + 1);
-        line[screen.column] = new Cell(new String(Character.toChars(codePoint)), style, width);
-        if (width == 2) line[screen.column + 1] = new Cell("", style, 0);
-        if (screen.column + width >= columns) {
+        clearWideCell(line, startColumn);
+        if (width == 2) clearWideCell(line, startColumn + 1);
+        line[startColumn] = new Cell(new String(Character.toChars(codePoint)), style, width);
+        if (width == 2) line[startColumn + 1] = new Cell("", style, 0);
+        if (startColumn + width >= columns) {
             screen.column = columns - 1;
             screen.wrapPending = autoWrap;
-        } else screen.column += width;
+        } else screen.column = startColumn + width;
+        clusterColumn = startColumn;
+        clusterRow = screen.row;
+        clusterScreen = screen;
+        clusterWidth = width;
+    }
+
+    /** The tracked cluster base is still the cell that ends at the cursor, on this row and buffer. */
+    private boolean clusterAnchorValid() {
+        if (clusterColumn < 0 || clusterColumn >= columns) return false;
+        if (clusterScreen != screen || clusterRow != screen.row) return false;
+        if (screen.lines[screen.row][clusterColumn] == null) return false;
+        int expected = screen.column + (screen.wrapPending ? 1 : 0);
+        return clusterColumn + clusterWidth == expected;
+    }
+
+    /**
+     * Appends {@code codePoint} to the open cluster's base cell, promoting a one-column
+     * base to two columns in place (and displacing whatever the continuation column held)
+     * or narrowing it back when {@code VS15} asks for text presentation.
+     */
+    private void joinCluster(int codePoint) {
+        Cell[] line = screen.lines[screen.row];
+        int column = clusterColumn;
+        Cell base = line[column];
+        int resolved = cluster.append(codePoint);
+        String text = base.text + new String(Character.toChars(codePoint));
+        boolean wide = resolved == 2 && column + 1 < columns;
+        if (wide) {
+            // Widening is a write of a two-column cell at the base position: whatever the
+            // continuation column held (including another wide cell's tail) is displaced,
+            // exactly as writing a wide glyph there would. No shift — the line's columns
+            // keep their addresses so the rest of the row cannot be "eaten" silently.
+            Cell neighbor = line[column + 1];
+            if (neighbor != null && neighbor.width == 2 && column + 2 < columns) line[column + 2] = null;
+            line[column] = new Cell(text, base.style, 2);
+            line[column + 1] = new Cell("", base.style, 0);
+        } else {
+            if (base.width == 2 && column + 1 < columns) line[column + 1] = blank();
+            line[column] = new Cell(text, base.style, 1);
+        }
+        clusterWidth = wide ? 2 : 1;
+        int next = column + clusterWidth;
+        if (next >= columns) {
+            screen.column = columns - 1;
+            screen.wrapPending = autoWrap;
+        } else {
+            screen.column = next;
+            screen.wrapPending = false;
+        }
+    }
+
+    /** A mark/selector/joiner with no open cluster attaches to the cell on its left, as before. */
+    private void appendOrphanExtender(int codePoint) {
+        Cell[] line = screen.lines[screen.row];
+        int column = screen.wrapPending ? screen.column : screen.column - 1;
+        while (column > 0 && line[column] != null && line[column].width == 0) column--;
+        if (column < 0 || line[column] == null) return;
+        Cell base = line[column];
+        String text = base.text + new String(Character.toChars(codePoint));
+        line[column] = new Cell(text, base.style, base.width);
+        // Re-open the cluster so a following ZWJ/modifier still lands in this cell.
+        cluster.reset();
+        for (int index = 0; index < text.length(); ) {
+            int cp = text.codePointAt(index);
+            cluster.append(cp);
+            index += Character.charCount(cp);
+        }
+        clusterColumn = column;
+        clusterRow = screen.row;
+        clusterScreen = screen;
+        clusterWidth = base.width;
     }
 
     private void clearWideCell(Cell[] line, int column) {
@@ -338,12 +496,21 @@ public final class TerminalScreenModel {
     }
 
     private void index() {
+        // Any row movement invalidates an open cluster: a mark arriving after a scroll
+        // must not land on the cell that now occupies the old coordinates.
+        closeCluster();
+        indexKeepingCluster();
+    }
+
+    /** Row advance without touching the open-cluster state (the writer owns it). */
+    private void indexKeepingCluster() {
         screen.wrapPending = false;
         if (screen.row == screen.bottom) scroll(1, true);
         else screen.row = Math.min(rows - 1, screen.row + 1);
     }
 
     private void reverseIndex() {
+        closeCluster();
         screen.wrapPending = false;
         if (screen.row == screen.top) scroll(1, false);
         else screen.row = Math.max(0, screen.row - 1);
@@ -374,13 +541,31 @@ public final class TerminalScreenModel {
     }
 
     private void csi(char command, String raw) {
-        boolean privateMode = raw.startsWith("?");
-        String clean = privateMode || raw.startsWith(">") ? raw.substring(1) : raw;
+        // W03-02: split parameters from intermediate bytes so `CSI Ps SP q` (DECSCUSR)
+        // and `CSI ? Ps $ p` (DECRQM) keep their distinct grammar. Intermediates are
+        // always a suffix, and SGR (the highest-volume CSI in any TUI) has none, so the
+        // common path allocates nothing and the scan is four comparisons.
+        int paramsEnd = raw.length();
+        while (paramsEnd > 0 && raw.charAt(paramsEnd - 1) >= 0x20 && raw.charAt(paramsEnd - 1) <= 0x2f) paramsEnd--;
+        String intermediates = paramsEnd == raw.length() ? "" : raw.substring(paramsEnd);
+        String params = paramsEnd == raw.length() ? raw : raw.substring(0, paramsEnd);
+        boolean privateMode = params.startsWith("?");
+        String clean = privateMode || params.startsWith(">") ? params.substring(1) : params;
         String[] values = clean.split(";", -1);
         int n = parameter(values, 0, 1);
-        if (command == 'm' && !privateMode && !raw.startsWith(">")) {
-            List<TerminalSpan> parsed = styles.parse("\u001b[" + raw + "m ");
+        if (command == 'm' && !privateMode && !params.startsWith(">")) {
+            List<TerminalSpan> parsed = styles.parse("\u001b[" + params + "m ");
             if (!parsed.isEmpty()) style = parsed.get(parsed.size() - 1);
+            return;
+        }
+        if (command == 'q' && intermediates.equals(" ")) { cursorStyle(parse(values[0], 0)); return; }
+        if (command == 'p' && intermediates.equals("$")) { reportMode(values, privateMode); return; }
+        if (!intermediates.isEmpty()) {
+            // Any other intermediate byte is an unsupported form (`CSI 6 SP n`, `CSI $ r`,
+            // …). Ignore it instead of answering with the plain-parameter interpretation:
+            // writing bytes to guest input for an unknown query corrupts the shell line.
+            screen.wrapPending = false;
+            closeCluster();
             return;
         }
         if (command == 'h' || command == 'l') {
@@ -428,16 +613,62 @@ public final class TerminalScreenModel {
             case 's': saveCursor(); break;
             case 'u': restoreCursor(); break;
             case 'n':
-                if (raw.equals("5")) responseSink.accept("\u001b[0n");
-                if (raw.equals("6")) responseSink.accept("\u001b[" + (screen.row + 1) + ";" + (screen.column + 1) + "R");
+                if (params.equals("5")) responseSink.accept("\u001b[0n");
+                if (params.equals("6")) responseSink.accept("\u001b[" + (screen.row + 1) + ";" + (screen.column + 1) + "R");
                 break;
             case 'c':
                 // Serial terminals can echo replies; capability reports are not queries.
-                if (raw.isEmpty() || raw.equals("0")) responseSink.accept("\u001b[?1;2c");
+                if (params.isEmpty() || params.equals("0")) responseSink.accept("\u001b[?1;2c");
                 break;
             default: break;
         }
         screen.wrapPending = false;
+        closeCluster();
+    }
+
+    /** {@code DECSCUSR}: Ps 0 default, 1/2 block, 3/4 underline, 5/6 bar; odd shapes blink. */
+    private void cursorStyle(int value) {
+        switch (value) {
+            case 0: cursorShape = CursorShape.DEFAULT; cursorStyleBlink = true; break;
+            case 1: cursorShape = CursorShape.BLOCK; cursorStyleBlink = true; break;
+            case 2: cursorShape = CursorShape.BLOCK; cursorStyleBlink = false; break;
+            case 3: cursorShape = CursorShape.UNDERLINE; cursorStyleBlink = true; break;
+            case 4: cursorShape = CursorShape.UNDERLINE; cursorStyleBlink = false; break;
+            case 5: cursorShape = CursorShape.BAR; cursorStyleBlink = true; break;
+            case 6: cursorShape = CursorShape.BAR; cursorStyleBlink = false; break;
+            default: break;
+        }
+    }
+
+    /**
+     * {@code DECRQM}: reply {@code CSI ? Ps ; Pm $ y} with 1=set, 2=reset, 0=not
+     * recognised, so vim/tmux/neovim can detect synchronized output (2026), grapheme
+     * clustering (2027) and bracketed paste (2004) instead of guessing.
+     */
+    private void reportMode(String[] values, boolean privateMode) {
+        if (values.length == 0 || values[0].isEmpty()) return;
+        int queried = parse(values[0], 0);
+        String prefix = privateMode ? "\u001b[?" : "\u001b[";
+        responseSink.accept(prefix + queried + ";" + modeState(queried, privateMode) + "$y");
+    }
+
+    private int modeState(int mode, boolean privateMode) {
+        if (!privateMode) {
+            if (mode == 4) return insertMode ? 1 : 2;
+            return 0;
+        }
+        switch (mode) {
+            case 1: return applicationCursorKeys ? 1 : 2;
+            case 6: return originMode ? 1 : 2;
+            case 7: return autoWrap ? 1 : 2;
+            case 25: return cursorVisible ? 1 : 2;
+            case 47: case 1047: case 1049: return screen == alternate ? 1 : 2;
+            case 1048: return 2;
+            case 2004: return bracketedPaste ? 1 : 2;
+            case 2026: return isSynchronizedOutputActive() ? 1 : 2;
+            case 2027: return graphemeClustering ? 1 : 2;
+            default: return 0;
+        }
     }
 
     private void mode(int mode, boolean privateMode, boolean enabled) {
@@ -452,13 +683,32 @@ public final class TerminalScreenModel {
                     if (mode == 1049) saveCursor();
                     if (mode != 47) alternate = new Screen(columns, rows);
                     screen = alternate;
+                    // A full-screen switch ends any pending frame: the guest can no longer
+                    // be trusted to close a block it opened on the other buffer.
+                    synchronizedOutput = false;
+                    closeCluster();
                 } else if (!enabled && screen != primary) {
                     screen = primary;
                     if (mode == 1049) restoreCursor();
+                    synchronizedOutput = false;
+                    closeCluster();
                 }
                 break;
             case 1048: if (enabled) saveCursor(); else restoreCursor(); break;
             case 2004: bracketedPaste = enabled; break;
+            case 2026:
+                // Deliberately not refreshing an already-open block: a guest that keeps
+                // re-asserting 2026 h must not extend the anti-deadlock window forever.
+                if (enabled) {
+                    if (!synchronizedOutput) {
+                        synchronizedOutput = true;
+                        synchronizedOutputSinceNanos = nanoClock.getAsLong();
+                    }
+                } else {
+                    synchronizedOutput = false;
+                }
+                break;
+            case 2027: graphemeClustering = enabled; break;
             default: break;
         }
     }
@@ -468,6 +718,7 @@ public final class TerminalScreenModel {
     }
 
     private void restoreCursor() {
+        closeCluster();
         screen.row = clamp(screen.savedRow, 0, rows - 1);
         screen.column = clamp(screen.savedColumn, 0, columns - 1);
         screen.wrapPending = false;
@@ -569,6 +820,7 @@ public final class TerminalScreenModel {
         newRows = clamp(newRows, 2, 256);
         if (newColumns == columns && newRows == rows) return;
         snapshotVersion++;
+        closeCluster();
         resizeScreen(primary, newColumns, newRows, true);
         resizeScreen(alternate, newColumns, newRows, false);
         columns = newColumns; rows = newRows;
@@ -666,20 +918,4 @@ public final class TerminalScreenModel {
         try { return Math.max(0, Integer.parseInt(value)); } catch (NumberFormatException ignored) { return fallback; }
     }
     private static int clamp(int value, int min, int max) { return Math.max(min, Math.min(value, max)); }
-
-    static int characterWidth(int codePoint) {
-        int type = Character.getType(codePoint);
-        if (type == Character.NON_SPACING_MARK || type == Character.ENCLOSING_MARK
-                || type == Character.FORMAT) return 0;
-        return (codePoint >= 0x1100 && (codePoint <= 0x115f || codePoint == 0x2329 || codePoint == 0x232a
-                || (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint != 0x303f)
-                || (codePoint >= 0xac00 && codePoint <= 0xd7a3)
-                || (codePoint >= 0xf900 && codePoint <= 0xfaff)
-                || (codePoint >= 0xfe10 && codePoint <= 0xfe19)
-                || (codePoint >= 0xfe30 && codePoint <= 0xfe6f)
-                || (codePoint >= 0xff00 && codePoint <= 0xff60)
-                || (codePoint >= 0xffe0 && codePoint <= 0xffe6)
-                || (codePoint >= 0x1f300 && codePoint <= 0x1faff)
-                || (codePoint >= 0x20000 && codePoint <= 0x3fffd))) ? 2 : 1;
-    }
 }

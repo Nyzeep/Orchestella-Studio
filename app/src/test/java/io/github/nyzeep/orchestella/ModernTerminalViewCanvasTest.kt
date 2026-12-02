@@ -399,6 +399,77 @@ class ModernTerminalViewCanvasTest {
     }
 
     @Test
+    fun canvasGeometryTreatsAZwjEmojiAsOneWideCell() {
+        // W03-02: the grid, the canvas plan and the selection geometry must agree that
+        // a ZWJ sequence is one two-column cell, not two emoji plus a zero-width joiner.
+        val (view, _) = newSessionView("🧑‍💻ab\r\n")
+        idleMainLooper()
+        view.setCanvasRenderingEnabled(true)
+        val model = view.canvasModel!!
+        val start = model.lineStart(0)
+        val end = model.lineEnd(0)
+        assertEquals(4, TerminalSelectionGeometry.lineColumns(model.text, start, end))
+        assertEquals(0, TerminalSelectionGeometry.offsetAtColumn(model.text, start, end, 1))
+        assertEquals(6, TerminalSelectionGeometry.offsetAtColumn(model.text, start, end, 3))
+    }
+
+    @Test
+    fun synchronizedOutputDefersTheFrameUntilTheGuestClosesIt() {
+        // W03-02: `CSI ? 2026 h` means "present atomically". The 32 ms tick must not
+        // paint the half-built frame that htop/vim clears and redraws under.
+        val (view, model) = newSessionView("base\r\n")
+        idleMainLooper()
+        val transcript = view.getChildAt(0) as android.widget.TextView
+
+        model.append("\u001b[?2026h")
+        model.append("half-frame")
+        // Robolectric advances the looper clock, not System.nanoTime, so reopen the window
+        // right before the tick: the guard is wall-clock and must never flake this gate.
+        model.append("\u001b[?2026l\u001b[?2026h")
+        view.appendOutput("tick")
+        idleMainLooper()
+        assertFalse(
+            "a synchronized block must hold the frame: ${transcript.text}",
+            transcript.text.contains("half-frame"),
+        )
+
+        model.append("\u001b[?2026l")
+        view.appendOutput("tick")
+        idleMainLooper()
+        assertTrue(
+            "closing 2026 must present the completed frame: ${transcript.text}",
+            transcript.text.contains("half-frame"),
+        )
+    }
+
+    @Test
+    fun heldFramesCoalesceIntoOneCompletePresentationOnClose() {
+        // The guard itself is a wall-clock rule and is covered with an injected clock in
+        // TerminalProtocolExtensionTest; here the point is that deferral loses nothing:
+        // every byte written inside the block (and between deferred ticks) shows up once
+        // the guest closes it.
+        val (view, model) = newSessionView("base\r\n")
+        idleMainLooper()
+        val transcript = view.getChildAt(0) as android.widget.TextView
+
+        model.append("\u001b[?2026h")
+        model.append("first-half")
+        model.append("\u001b[?2026l\u001b[?2026h")
+        view.appendOutput("tick")
+        idleMainLooper()
+        model.append("-second-half")
+        model.append("\u001b[?2026l\u001b[?2026h")
+        view.appendOutput("tick")
+        idleMainLooper()
+        assertFalse(transcript.text.contains("first-half"))
+
+        model.append("\u001b[?2026l")
+        view.appendOutput("tick")
+        idleMainLooper()
+        assertTrue(transcript.text.contains("first-half-second-half"))
+    }
+
+    @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun accessibilityHelperExposesVisibleRowsAsTextNodes() {
         val (view, _) = newSessionView("alpha\r\n\r\nbeta\r\n")

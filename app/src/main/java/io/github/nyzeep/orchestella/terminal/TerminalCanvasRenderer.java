@@ -144,6 +144,12 @@ public final class TerminalCanvasRenderer {
     private final Paint selectionPaint = new Paint();
 
     private final Typeface[] styledTypefaces = new Typeface[4];
+    /**
+     * W03-02: shape requested through {@code DECSCUSR}. DEFAULT keeps the historical
+     * 2 px bar so existing golden screenshots stay bit-identical; only a guest that
+     * explicitly asks for a block/underline/bar changes the painted cursor.
+     */
+    private TerminalScreenModel.CursorShape cursorShape = TerminalScreenModel.CursorShape.DEFAULT;
     private float textSizePx;
     private float letterSpacingPx;
     private float cellStepPx;
@@ -197,6 +203,11 @@ public final class TerminalCanvasRenderer {
     public void setOrigin(int x, int y) {
         this.originX = x;
         this.originY = y;
+    }
+
+    /** Applies the guest's {@code DECSCUSR} shape; null restores the default bar. */
+    public void setCursorStyle(TerminalScreenModel.CursorShape shape) {
+        this.cursorShape = shape == null ? TerminalScreenModel.CursorShape.DEFAULT : shape;
     }
 
     /** Gap between the text origin and the command rail, and the rail thickness. */
@@ -436,9 +447,31 @@ public final class TerminalCanvasRenderer {
                         originX + plan.opColumn[i] * cellStepPx, top - ascentPx, textPaint);
             }
             if (row == cursorLine && cursorColumn >= 0) {
-                float left = originX + cursorColumn * cellStepPx;
-                canvas.drawRect(left, top, left + barWidth, bottom, cursorPaint);
+                drawCursor(canvas, cursorColumn, top, bottom, barWidth);
             }
+        }
+    }
+
+    /** Paints the requested cursor shape in one cell; DEFAULT/BAR keep the 2 px bar. */
+    private void drawCursor(Canvas canvas, int column, int top, int bottom, float barWidth) {
+        float left = originX + column * cellStepPx;
+        switch (cursorShape) {
+            case BLOCK: {
+                // A translucent block keeps the glyph readable without a second text pass.
+                int color = cursorPaint.getColor();
+                cursorPaint.setColor((color & 0x00ffffff) | 0x66000000);
+                canvas.drawRect(left, top, left + cellStepPx, bottom, cursorPaint);
+                cursorPaint.setColor(color);
+                break;
+            }
+            case UNDERLINE:
+                canvas.drawRect(left, bottom - barWidth, left + cellStepPx, bottom, cursorPaint);
+                break;
+            case BAR:
+            case DEFAULT:
+            default:
+                canvas.drawRect(left, top, left + barWidth, bottom, cursorPaint);
+                break;
         }
     }
 

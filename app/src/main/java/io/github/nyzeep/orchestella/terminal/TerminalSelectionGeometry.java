@@ -5,11 +5,15 @@ package io.github.nyzeep.orchestella.terminal;
  * and the accessibility helper. Pure JVM so the column↔offset mapping can be tested
  * without Robolectric.
  *
- * <p>The VT model projects one flat display text in which every cell is its source
- * code point (possibly followed by zero-width combining marks that the model merged
- * into the cell) and occupies {@link TerminalScreenModel#characterWidth(int)} grid
- * columns. Wide-character continuation cells never appear in the text, so a single
- * forward walk reconstructs the exact logical grid.
+ * <p>The VT model projects one flat display text in which every cell is one grapheme
+ * cluster (a base code point plus the marks, ZWJ sequences, flag pairs, skin-tone
+ * modifiers and presentation selectors the model merged into it) and occupies
+ * {@link TerminalGraphemeLayout} columns. Wide-character continuation cells never
+ * appear in the text, so a single forward walk reconstructs the exact logical grid.
+ *
+ * <p>W03-02: the walk segments with the same {@link TerminalGraphemeLayout} engine the
+ * grid itself uses, so a ZWJ emoji or flag is one cell here exactly when it is one
+ * cell in {@code TerminalScreenModel}.
  *
  * <p>Selection and cursor boundaries are always <em>cell starts</em> (hit testing and
  * cursor offsets produce them by construction); the helpers clamp defensively.
@@ -22,29 +26,50 @@ public final class TerminalSelectionGeometry {
 
     /** Walks the cells of the content range {@code [lineStart, lineEnd)} in column order. */
     public static void forEachCell(String text, int lineStart, int lineEnd, CellVisitor visitor) {
+        // Hand-rolled walk over the shared scanner: one small object per line instead of
+        // a lambda plus a column holder per call, and the same cluster boundaries the
+        // grid used when it built these cells.
+        TerminalGraphemeLayout.Scanner scanner = new TerminalGraphemeLayout.Scanner();
         int column = 0;
         int index = lineStart;
+        int cellStart = -1;
         while (index < lineEnd) {
-            int codePoint = text.codePointAt(index);
-            int width = TerminalScreenModel.characterWidth(codePoint);
-            // Orphan combining mark at a range boundary: keep the grid moving with one column.
-            if (width <= 0) width = 1;
-            int cellStart = index;
-            index += Character.charCount(codePoint);
-            // Marks merged by the model ride along with their base cell.
-            while (index < lineEnd && TerminalScreenModel.characterWidth(text.codePointAt(index)) == 0) {
-                index += Character.charCount(text.codePointAt(index));
+            int codePoint = codePointAt(text, index, lineEnd);
+            int chars = Character.charCount(codePoint);
+            if (cellStart >= 0 && scanner.joins(codePoint)) {
+                scanner.append(codePoint);
+                index += chars;
+                continue;
             }
-            visitor.cell(column, cellStart, index, width);
-            column += width;
+            if (cellStart >= 0) {
+                column += emit(visitor, column, cellStart, index, scanner.width());
+            }
+            scanner.reset();
+            scanner.append(codePoint);
+            cellStart = index;
+            index += chars;
         }
+        if (cellStart >= 0) emit(visitor, column, cellStart, lineEnd, scanner.width());
+    }
+
+    /** Emits one cell and returns the columns it occupies (an orphan extender still moves one). */
+    private static int emit(CellVisitor visitor, int column, int start, int end, int width) {
+        int cells = width <= 0 ? 1 : width;
+        visitor.cell(column, start, end, cells);
+        return cells;
+    }
+
+    private static int codePointAt(String text, int index, int limit) {
+        char high = text.charAt(index);
+        if (!Character.isHighSurrogate(high)) return Character.isLowSurrogate(high) ? 0xfffd : high;
+        if (index + 1 >= limit) return 0xfffd;
+        char low = text.charAt(index + 1);
+        return Character.isLowSurrogate(low) ? Character.toCodePoint(high, low) : 0xfffd;
     }
 
     /** Total logical columns of the content range {@code [lineStart, lineEnd)}. */
     public static int lineColumns(String text, int lineStart, int lineEnd) {
-        int[] total = {0};
-        forEachCell(text, lineStart, lineEnd, (column, charStart, charEnd, width) -> total[0] = column + width);
-        return total[0];
+        return TerminalGraphemeLayout.columns(text, lineStart, lineEnd);
     }
 
     /**
