@@ -335,6 +335,16 @@ final class ShellCommandTranscript {
      * head: lines from the block's first line through the line holding the last
      * of the first {@code commandHeadChars} source chars (prompt plus submitted
      * command); no range when negative.
+     *
+     * <p>W03-02: line breaks are only ever taken between UAX&nbsp;#29 grapheme
+     * clusters, sized by the same {@link TerminalGraphemeLayout} engine the VT grid
+     * uses, so a ZWJ emoji, flag, skin-tone modifier, {@code VS16} sequence or
+     * base+mark pair always stays inside one display line. A cluster is measured by
+     * its char range, never copied into a temporary string.
+     *
+     * <p>Clusters are segmented inside one span: the archived command and its prompt
+     * are stored as separate spans, and every producer (grid cells, {@code forCommand},
+     * OSC payloads) ends a span at a cell boundary, so no cluster straddles two spans.
      */
     private WrapOutcome wrapSpans(List<TerminalSpan> spans, int sourceCursor, int commandHeadChars) {
         List<TerminalSpan> wrapped = new ArrayList<>();
@@ -346,35 +356,55 @@ final class ShellCommandTranscript {
         int commandHeadNewlines = -1;
         for (TerminalSpan span : spans) {
             String value = span.getText();
-            StringBuilder text = new StringBuilder(value.length());
-            for (int offset = 0; offset < value.length();) {
-                int codePoint = value.codePointAt(offset);
-                int width = codePoint == '\t' ? 1 : TerminalScreenModel.characterWidth(codePoint);
-                if (codePoint != '\n' && width > 0 && column + width > columns) {
+            int length = value.length();
+            StringBuilder text = new StringBuilder(length);
+            int[] measured = new int[1];
+            // One grapheme cluster per iteration: the unit of both width and of a break.
+            for (int offset = 0; offset < length;) {
+                char ch = value.charAt(offset);
+                boolean newline = ch == '\n';
+                boolean tab = ch == '\t';
+                int clusterChars;
+                int width;
+                if (newline || tab) {
+                    // Controls are their own cluster: neither can absorb a following mark.
+                    clusterChars = 1;
+                    width = 1;
+                } else {
+                    // One scan yields both the boundary and the resolved width.
+                    int end = TerminalGraphemeLayout.clusterEnd(value, offset, length, measured);
+                    clusterChars = end - offset;
+                    // An orphan mark still advances one column so the loop cannot stall.
+                    width = measured[0] <= 0 ? 1 : measured[0];
+                }
+                if (!newline && column + width > columns) {
                     text.append('\n');
                     column = 0;
                     newlines++;
                 }
-                if (sourceOffset == sourceCursor) displayCursor = displayOffset + text.length();
+                // Cursor positions are cluster starts in every producer; a cursor that
+                // lands inside a cluster snaps to its display start instead of splitting it.
+                if (sourceCursor >= sourceOffset && sourceCursor < sourceOffset + clusterChars) {
+                    displayCursor = displayOffset + text.length();
+                }
                 if (commandHeadChars > 0 && sourceOffset < commandHeadChars
-                        && sourceOffset + Character.charCount(codePoint) >= commandHeadChars) {
+                        && sourceOffset + clusterChars >= commandHeadChars) {
                     commandHeadNewlines = newlines;
                 }
-                if (codePoint == '\n') {
+                if (newline) {
                     text.append('\n');
                     column = 0;
                     newlines++;
-                } else if (codePoint == '\t') {
+                } else if (tab) {
                     int spaces = Math.min(columns - column, 8 - column % 8);
                     for (int i = 0; i < spaces; i++) text.append(' ');
                     column += spaces;
                 } else {
-                    text.appendCodePoint(codePoint);
+                    text.append(value, offset, offset + clusterChars);
                     column += width;
                 }
-                int count = Character.charCount(codePoint);
-                offset += count;
-                sourceOffset += count;
+                offset += clusterChars;
+                sourceOffset += clusterChars;
             }
             wrapped.add(span.withText(text.toString()));
             displayOffset += text.length();

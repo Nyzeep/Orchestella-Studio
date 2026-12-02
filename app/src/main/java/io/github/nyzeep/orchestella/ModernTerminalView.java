@@ -46,6 +46,8 @@ public class ModernTerminalView extends ScrollView {
     private TerminalScreenModel screen = new TerminalScreenModel(80, 24);
     private boolean sessionScreen;
     private boolean sessionRenderPending;
+    /** A frame held back by {@code DECSET 2026} and still owed to the canvas/TextView. */
+    private boolean renderDeferred;
     private final java.util.concurrent.ConcurrentLinkedQueue<String> pendingChunks =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final java.util.concurrent.atomic.AtomicBoolean flushScheduled =
@@ -638,7 +640,7 @@ public class ModernTerminalView extends ScrollView {
     private void flushPendingOutput() {
         flushScheduled.set(false);
         String chunk;
-        boolean changed = sessionRenderPending;
+        boolean changed = sessionRenderPending || renderDeferred;
         sessionRenderPending = false;
         while ((chunk = pendingChunks.poll()) != null) {
             // Session screens share a model that their owner already writes to:
@@ -650,6 +652,18 @@ public class ModernTerminalView extends ScrollView {
             if (!sessionScreen) screen.append(chunk);
             changed = true;
         }
+        // W03-02: DECSET 2026 means "present this frame atomically". Hold the frame
+        // until the guest closes the block; the model keeps absorbing bytes, and the
+        // 200 ms guard inside the model bounds the wait so a broken guest cannot freeze
+        // the view. Retrying on the flush tick means the frame lands within one tick of
+        // `CSI ? 2026 l` (or of the guard expiring).
+        if (changed && screen.isSynchronizedOutputActive()) {
+            renderDeferred = true;
+            long delay = Math.max(1L, Math.min(FLUSH_INTERVAL_MS, screen.synchronizedOutputRemainingMillis()));
+            if (flushScheduled.compareAndSet(false, true)) mainHandler.postDelayed(flushTask, delay);
+            return;
+        }
+        renderDeferred = false;
         if (changed) renderScreen();
         if (!pendingChunks.isEmpty() && flushScheduled.compareAndSet(false, true))
             mainHandler.postDelayed(flushTask, FLUSH_INTERVAL_MS);
@@ -679,6 +693,8 @@ public class ModernTerminalView extends ScrollView {
                 canvasAccessibility.invalidateRoot();
             }
             canvasView.setContentHeight(canvasRenderer.contentHeightPx(canvasModel.lineCount));
+            // DECSCUSR (W03-02): the guest's requested shape, painted by the renderer.
+            canvasRenderer.setCursorStyle(screen.cursorShape());
             canvasView.invalidate();
         } else {
             SpannableStringBuilder display = new SpannableStringBuilder();
