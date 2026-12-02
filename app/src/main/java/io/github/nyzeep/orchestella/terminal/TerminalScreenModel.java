@@ -113,10 +113,15 @@ public final class TerminalScreenModel {
         final String text;
         final TerminalSpan style;
         final int width;
+        final boolean printed;
         Cell(String text, TerminalSpan style, int width) {
+            this(text, style, width, true);
+        }
+        Cell(String text, TerminalSpan style, int width, boolean printed) {
             this.text = text;
             this.style = style;
             this.width = width;
+            this.printed = printed;
         }
     }
 
@@ -136,32 +141,148 @@ public final class TerminalScreenModel {
         }
     }
 
+    /** Offsets within the output body for a row's trailing cells used only for display. */
+    record OutputPadding(int startOffset, int endOffset) {}
+
     public static final class Snapshot {
         /** Half-open display-line range [startLine, endLineExclusive) carrying a semantic command head. */
         public record CommandRange(int startLine, int endLineExclusive) {}
+
+        /**
+         * Half-open head and output line ranges in {@link Snapshot#text()}.
+         * An empty output has equal bounds. Use {@link Snapshot#commandOutputEndOffset}
+         * for the exact copying boundary inside the final output line.
+         */
+        public record CommandBlockSpan(int headStartLine, int headEndExclusive,
+                                       int outputStartLine, int outputEndExclusive) {}
+
+        record CommandBlock(CommandBlockSpan span, int outputStartOffset, int outputEndOffset,
+                            List<OutputPadding> outputPadding) {}
 
         public final List<TerminalSpan> spans;
         public final int cursorOffset;
         public final int historyRows;
         public final long evictedHistoryRows;
         private final List<CommandRange> commandLineRanges;
+        private final List<CommandBlockSpan> commandBlockSpans;
+        private final List<CommandBlock> commandBlocks;
+        private final int currentPromptLine;
+        private final int printedTextEnd;
+        private final List<OutputPadding> outputPadding;
+        private final int logicalCursorOffset;
         Snapshot(List<TerminalSpan> spans, int cursorOffset, int historyRows, long evictedHistoryRows) {
             this(spans, cursorOffset, historyRows, evictedHistoryRows, List.of());
         }
         Snapshot(List<TerminalSpan> spans, int cursorOffset, int historyRows, long evictedHistoryRows,
                 List<CommandRange> commandLineRanges) {
+            this(spans, cursorOffset, historyRows, evictedHistoryRows, commandLineRanges, List.of(), -1);
+        }
+        Snapshot(List<TerminalSpan> spans, int cursorOffset, int historyRows, long evictedHistoryRows,
+                List<CommandRange> commandLineRanges, List<CommandBlock> commandBlocks, int currentPromptLine) {
+            this(spans, cursorOffset, historyRows, evictedHistoryRows, commandLineRanges, commandBlocks,
+                    currentPromptLine, 0, List.of(), cursorOffset);
+        }
+        private Snapshot(List<TerminalSpan> spans, int cursorOffset, int historyRows, long evictedHistoryRows,
+                List<CommandRange> commandLineRanges, List<CommandBlock> commandBlocks, int currentPromptLine,
+                int printedTextEnd, List<OutputPadding> outputPadding, int logicalCursorOffset) {
             this.spans = List.copyOf(spans);
             this.cursorOffset = cursorOffset;
             this.historyRows = historyRows;
             this.evictedHistoryRows = evictedHistoryRows;
             this.commandLineRanges = List.copyOf(commandLineRanges);
+            this.commandBlocks = List.copyOf(commandBlocks);
+            if (commandBlocks.isEmpty()) {
+                this.commandBlockSpans = List.of();
+            } else {
+                List<CommandBlockSpan> blockSpans = new ArrayList<>(commandBlocks.size());
+                for (CommandBlock block : commandBlocks) blockSpans.add(block.span());
+                this.commandBlockSpans = List.copyOf(blockSpans);
+            }
+            this.currentPromptLine = currentPromptLine;
+            this.printedTextEnd = printedTextEnd;
+            this.outputPadding = List.copyOf(outputPadding);
+            this.logicalCursorOffset = logicalCursorOffset;
         }
         /**
-         * Read-only display-line ranges of archived command heads (prompt plus
+         * Read-only display-line ranges of command heads (prompt plus
          * submitted command), for renderers that draw left-side emphasis without
          * touching the text buffer. Indexes address {@link #text()} split by '\n'.
          */
         public List<CommandRange> commandLineRanges() { return commandLineRanges; }
+
+        /** Submitted command blocks in display order, including one still producing output. */
+        public List<CommandBlockSpan> commandBlockSpans() { return commandBlockSpans; }
+
+        /**
+         * Exclusive UTF-16 offset of the output in {@link #text()}, or {@code -1} for an
+         * empty or unknown block. Use {@link #commandOutputText} when copying output, so
+         * synthetic row-end padding inside the body is also excluded.
+         */
+        public int commandOutputEndOffset(CommandBlockSpan span) {
+            CommandBlock block = findCommandBlock(span);
+            return block == null ? -1 : block.outputEndOffset();
+        }
+
+        /** Copyable displayed body, with printed spaces and internal line breaks preserved. */
+        public String commandOutputText(CommandBlockSpan span) {
+            CommandBlock block = findCommandBlock(span);
+            if (block == null || block.outputEndOffset() < 0) return "";
+            String display = text();
+            int start = block.outputStartOffset();
+            int end = block.outputEndOffset();
+            if (block.outputPadding().isEmpty()) return display.substring(start, end);
+            StringBuilder body = new StringBuilder(end - start);
+            int offset = start;
+            for (OutputPadding padding : block.outputPadding()) {
+                body.append(display, offset, start + padding.startOffset());
+                offset = start + padding.endOffset();
+            }
+            return body.append(display, offset, end).toString();
+        }
+
+        private CommandBlock findCommandBlock(CommandBlockSpan span) {
+            for (CommandBlock block : commandBlocks) {
+                if (block.span().equals(span)) return block;
+            }
+            return null;
+        }
+
+        /** Returns the block whose head or output covers this line, or {@code null}. */
+        public CommandBlockSpan commandBlockAtLine(int line) {
+            for (CommandBlockSpan block : commandBlockSpans) {
+                if (line < block.headStartLine()) break;
+                if (line < block.headEndExclusive()
+                        || (line >= block.outputStartLine() && line < block.outputEndExclusive())) {
+                    return block;
+                }
+            }
+            return null;
+        }
+
+        /** Nearest prompt strictly above {@code line}, or {@code -1} if there is none. */
+        public int previousPromptLine(int line) {
+            if (currentPromptLine >= 0 && currentPromptLine < line) return currentPromptLine;
+            for (int i = commandBlockSpans.size() - 1; i >= 0; i--) {
+                int headStart = commandBlockSpans.get(i).headStartLine();
+                if (headStart < line) return headStart;
+            }
+            return -1;
+        }
+
+        /** Nearest prompt strictly below {@code line}, or {@code -1} if there is none. */
+        public int nextPromptLine(int line) {
+            for (CommandBlockSpan block : commandBlockSpans) {
+                if (block.headStartLine() > line) return block.headStartLine();
+            }
+            return currentPromptLine >= 0 && currentPromptLine > line ? currentPromptLine : -1;
+        }
+
+        int printedTextEnd() { return printedTextEnd; }
+        List<OutputPadding> outputPadding() { return outputPadding; }
+
+        /** Text boundary at the VT cursor column, used when capturing guest prompt markers. */
+        int logicalCursorOffset() { return logicalCursorOffset; }
+
         public String text() {
             StringBuilder value = new StringBuilder();
             for (TerminalSpan span : spans) value.append(span.getText());
@@ -170,7 +291,12 @@ public final class TerminalScreenModel {
     }
 
     public record DisplayFrame(Snapshot snapshot, long epoch, CursorShape cursorShape,
-                               boolean cursorVisible, boolean alternateScreen) {}
+                               boolean cursorVisible, boolean alternateScreen, boolean cursorStyleBlink) {
+        public DisplayFrame(Snapshot snapshot, long epoch, CursorShape cursorShape,
+                            boolean cursorVisible, boolean alternateScreen) {
+            this(snapshot, epoch, cursorShape, cursorVisible, alternateScreen, true);
+        }
+    }
 
     public record Presentation(DisplayFrame frame, long retryAfterMillis) {}
 
@@ -829,7 +955,7 @@ public final class TerminalScreenModel {
         }
     }
 
-    private Cell blank() { return new Cell(" ", style, 1); }
+    private Cell blank() { return new Cell(" ", style, 1, false); }
     private Cell[] blankLine() { Cell[] result = new Cell[columns]; Arrays.fill(result, blank()); return result; }
     private void erase(Cell[] line, int from, int to) {
         if (from >= to) return;
@@ -901,7 +1027,8 @@ public final class TerminalScreenModel {
     }
 
     private DisplayFrame displayFrame(Snapshot snapshot) {
-        return new DisplayFrame(snapshot, displayEpoch, cursorShape, cursorVisible, screen == alternate);
+        return new DisplayFrame(snapshot, displayEpoch, cursorShape, cursorVisible,
+                screen == alternate, cursorStyleBlink);
     }
 
     private Snapshot buildDisplaySnapshot() {
@@ -920,14 +1047,19 @@ public final class TerminalScreenModel {
         return cachedDisplaySnapshot;
     }
 
-    public synchronized Snapshot snapshot() {
+    public synchronized Snapshot snapshot() { return snapshot(false); }
+
+    /** The transcript keeps printed spaces and needs to distinguish them from cursor/erase padding. */
+    synchronized Snapshot snapshotCommandOutput() { return snapshot(true); }
+
+    private Snapshot snapshot(boolean keepPrintedSpaces) {
         snapshotProbe++;
         List<Cell[]> lines = new ArrayList<>();
         if (screen == primary) lines.addAll(history);
         int historyRows = lines.size();
         int last = screen == alternate ? rows - 1 : screen.row;
         for (int row = rows - 1; row > last; row--) {
-            if (lineLength(screen.lines[row]) > 0) { last = row; break; }
+            if (lineLength(screen.lines[row], keepPrintedSpaces) > 0) { last = row; break; }
         }
         for (int row = 0; row <= last; row++) lines.add(screen.lines[row]);
         List<TerminalSpan> spans = new ArrayList<>();
@@ -935,14 +1067,32 @@ public final class TerminalScreenModel {
         TerminalSpan runStyle = null;
         int total = 0;
         int cursorOffset = 0;
+        int logicalCursorOffset = 0;
+        int printedTextEnd = 0;
+        List<OutputPadding> outputPadding = null;
         for (int row = 0; row < lines.size(); row++) {
             Cell[] line = lines.get(row);
-            int length = lineLength(line);
-            boolean cursorLine = row == historyRows + screen.row;
-            if (cursorLine) length = Math.max(length, screen.column + 1);
+            int rowStart = total;
+            int length = lineLength(line, keepPrintedSpaces);
+            int cursorColumn = -1;
+            int cursorContinuationChars = 0;
+            if (row == historyRows + screen.row) {
+                cursorColumn = screen.column;
+                length = Math.max(length, cursorColumn + 1);
+                Cell cursorCell = line[cursorColumn];
+                Cell previousCell = cursorColumn == 0 ? null : line[cursorColumn - 1];
+                if (cursorCell != null && cursorCell.width == 0 && previousCell != null && previousCell.width == 2) {
+                    // Render the cursor on the whole wide glyph while retaining the VT column.
+                    cursorColumn--;
+                    cursorContinuationChars = previousCell.text.length();
+                }
+            }
             for (int col = 0; col < length; col++) {
                 Cell cell = col < line.length ? line[col] : null;
-                if (cursorLine && col == screen.column) cursorOffset = total;
+                if (col == cursorColumn) {
+                    cursorOffset = total;
+                    logicalCursorOffset = total + cursorContinuationChars;
+                }
                 if (cell != null && cell.width == 0) continue;
                 TerminalSpan cellStyle = cell == null ? defaultStyle() : cell.style;
                 if (cellStyle != runStyle) {
@@ -951,18 +1101,34 @@ public final class TerminalScreenModel {
                 }
                 String value = cell == null ? " " : cell.text;
                 run.append(value); total += value.length();
+                if (keepPrintedSpaces && cell != null && cell.printed) printedTextEnd = total;
             }
-            if (row + 1 < lines.size()) { run.append('\n'); total++; }
+            if (row + 1 < lines.size()) {
+                int printedRowEnd = Math.max(rowStart, printedTextEnd);
+                if (keepPrintedSpaces && printedRowEnd < total) {
+                    if (outputPadding == null) outputPadding = new ArrayList<>();
+                    outputPadding.add(new OutputPadding(printedRowEnd, total));
+                }
+                run.append('\n'); total++;
+            }
         }
         flushRun(spans, run, runStyle);
-        return new Snapshot(spans, cursorOffset, historyRows, screen == primary ? evictedHistoryRows : 0);
+        if (outputPadding == null) outputPadding = List.of();
+        // Padding after all printed cells is already excluded by printedTextEnd.
+        for (int i = outputPadding.size() - 1; i >= 0 && outputPadding.get(i).startOffset() >= printedTextEnd; i--) {
+            outputPadding.remove(i);
+        }
+        return new Snapshot(spans, cursorOffset, historyRows, screen == primary ? evictedHistoryRows : 0,
+                List.of(), List.of(), -1, printedTextEnd, outputPadding, logicalCursorOffset);
     }
 
-    private static int lineLength(Cell[] line) {
+    private static int lineLength(Cell[] line, boolean keepPrintedSpaces) {
         for (int col = line.length - 1; col >= 0; col--) {
             Cell cell = line[col];
-            if (cell != null && (!cell.text.trim().isEmpty() || cell.width == 0
-                    || cell.style.getBackgroundColor() != null || cell.style.isInverse())) return col + 1;
+            if (cell != null && ((keepPrintedSpaces && cell.printed) || !cell.text.trim().isEmpty()
+                    || cell.width == 0 || cell.style.getBackgroundColor() != null || cell.style.isInverse())) {
+                return col + 1;
+            }
         }
         return 0;
     }

@@ -6,11 +6,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.PointF
 import android.os.Looper
+import android.view.ActionMode
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
@@ -20,6 +24,7 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import io.github.nyzeep.orchestella.terminal.TerminalSelectionGeometry
 import java.io.ByteArrayOutputStream
 import java.time.Duration
+import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -63,6 +68,325 @@ class ModernTerminalViewCanvasTest {
         view.setSessionScreen(model)
         chunks.forEach { view.appendSessionOutput(it) }
         return view to model
+    }
+
+    private fun touch(view: View, action: Int, down: Long, time: Long, x: Float, y: Float) {
+        val event = MotionEvent.obtain(down, time, action, x, y, 0)
+        try {
+            view.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun tap(view: View, time: Long, x: Float, y: Float) {
+        touch(view, MotionEvent.ACTION_DOWN, time, time, x, y)
+        touch(view, MotionEvent.ACTION_UP, time, time + 20, x, y)
+    }
+
+    class CanvasTestActivity : Activity() {
+        var floatingMode: ActionMode? = null
+
+        override fun onActionModeStarted(mode: ActionMode) {
+            super.onActionModeStarted(mode)
+            if (mode.type == ActionMode.TYPE_FLOATING) floatingMode = mode
+        }
+    }
+
+    private fun attachedCanvas(height: Int, content: String): Pair<ModernTerminalView, CanvasTestActivity> {
+        val activity = Robolectric.buildActivity(CanvasTestActivity::class.java).setup().get()
+        val view = ModernTerminalView(activity)
+        val root = FrameLayout(activity)
+        root.addView(view, FrameLayout.LayoutParams(400, height))
+        activity.setContentView(root)
+        view.setSessionScreen(TerminalScreenModel(80, 24))
+        view.setCanvasRenderingEnabled(true)
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, 400, height)
+        view.appendSessionOutput(content)
+        idleMainLooper()
+        view.scrollTo(0, 0)
+        return view to activity
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun canvasDoubleTapCopiesAPathAndThirdTapSelectsItsRow() {
+        val (view, _) = attachedCanvas(300, "open /var/log/syslog now\r\nnext row")
+        view.clearFocus()
+        val renderer = view.canvasRenderer
+        val x = renderer.originXPx() + renderer.cellStepPx() * 9.5f
+        val y = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        val clipboard = view.context.getSystemService(ClipboardManager::class.java)
+
+        tap(view, 100, x, y)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("the first tap focuses the IME host immediately", view.hasFocus())
+        assertFalse(view.isCanvasSelectionActive)
+        tap(view, 200, x, y)
+        assertTrue(view.copySelection())
+        assertEquals("/var/log/syslog", clipboard.primaryClip!!.getItemAt(0).text.toString())
+
+        tap(view, 300, x, y)
+        assertTrue(view.copySelection())
+        assertEquals("open /var/log/syslog now", clipboard.primaryClip!!.getItemAt(0).text.toString())
+
+        val nextWordX = renderer.originXPx() + renderer.cellStepPx() * 1.5f
+        val nextRowY = y + renderer.rowHeightPx()
+        tap(view, 800, nextWordX, nextRowY)
+        tap(view, 900, nextWordX, nextRowY)
+        assertTrue(view.copySelection())
+        assertEquals("next", clipboard.primaryClip!!.getItemAt(0).text.toString())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun tapsInDifferentRowsOrOnTheAlternateScreenDoNotSelectText() {
+        val (view, _) = attachedCanvas(300, "alpha row\r\nbeta row")
+        val renderer = view.canvasRenderer
+        val x = renderer.originXPx() + renderer.cellStepPx() * 1.5f
+        val firstRow = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        tap(view, 100, x, firstRow)
+        tap(view, 200, x, firstRow + renderer.rowHeightPx())
+        assertFalse(view.isCanvasSelectionActive)
+        tap(view, 230, x, firstRow + renderer.rowHeightPx())
+        assertFalse("a rapid unrelated tap is not chained", view.isCanvasSelectionActive)
+
+        view.appendSessionOutput("\u001b[?1049h\u001b[?1000hinteractive screen")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(160))
+        tap(view, 500, x, firstRow)
+        tap(view, 600, x, firstRow)
+        tap(view, 700, x, firstRow)
+        assertFalse(view.isCanvasSelectionActive)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun imeInputWithNoPtyEchoBreaksTheTapSequence() {
+        val (view, _) = attachedCanvas(240, "same word")
+        val sent = ByteArrayOutputStream()
+        view.setInputSink { bytes -> sent.writeBytes(bytes) }
+        val renderer = view.canvasRenderer
+        val x = renderer.originXPx() + renderer.cellStepPx() * 1.5f
+        val y = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        tap(view, 100, x, y)
+        val connection = checkNotNull(view.onCreateInputConnection(EditorInfo()))
+        assertTrue(connection.commitText("a", 1))
+        assertEquals("a", sent.toString(Charsets.UTF_8))
+
+        tap(view, 200, x, y)
+        assertFalse(view.isCanvasSelectionActive)
+        tap(view, 300, x, y)
+        assertTrue("two taps with no intervening input still select", view.isCanvasSelectionActive)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun eitherHandleCanBeDraggedAfterTheStartHandleCrossesTheEnd() {
+        val (view, _) = attachedCanvas(300, "left middle right")
+        val renderer = view.canvasRenderer
+        fun x(column: Float) = renderer.originXPx() + renderer.cellStepPx() * column
+        val y = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        val clipboard = view.context.getSystemService(ClipboardManager::class.java)
+        tap(view, 100, x(7.5f), y)
+        tap(view, 200, x(7.5f), y)
+
+        fun dragHandle(offset: Int, start: Boolean, nextColumn: Float, time: Long) {
+            val handle = PointF()
+            assertTrue(renderer.selectionHandleAnchor(view.canvasModel, offset, start, handle))
+            touch(view, MotionEvent.ACTION_DOWN, time, time, handle.x, handle.y)
+            touch(view, MotionEvent.ACTION_MOVE, time, time + 40, x(nextColumn), handle.y)
+            touch(view, MotionEvent.ACTION_UP, time, time + 60, x(nextColumn), handle.y)
+        }
+        dragHandle(5, true, 15f, 700)
+        assertTrue(view.copySelection())
+        assertEquals(" rig", clipboard.primaryClip!!.getItemAt(0).text.toString())
+        dragHandle(15, false, 17f, 850)
+        assertTrue(view.copySelection())
+        assertEquals(" right", clipboard.primaryClip!!.getItemAt(0).text.toString())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun singleFingerSwipeStillScrollsWithoutStartingASelection() {
+        val (view, _) = attachedCanvas(240, (0..75).joinToString("\r\n") { "row-$it text" })
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 120f, 200f)
+        touch(view, MotionEvent.ACTION_MOVE, 100, 150, 120f, 150f)
+        touch(view, MotionEvent.ACTION_MOVE, 100, 200, 120f, 70f)
+        touch(view, MotionEvent.ACTION_UP, 100, 220, 120f, 70f)
+        assertTrue(view.scrollY > 0)
+        assertFalse(view.isCanvasSelectionActive)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun draggingNearTheViewportEdgeKeepsExtendingUntilThePointerLifts() {
+        val (view, _) = attachedCanvas(240, (0..75).joinToString("\r\n") { "row-$it text" })
+        val renderer = view.canvasRenderer
+        val x = renderer.originXPx() + renderer.cellStepPx() * 2.5f
+        val y = renderer.originYPx() + renderer.rowHeightPx() * 3.5f
+        tap(view, 100, x, y)
+        tap(view, 200, x, y)
+        val handle = PointF()
+        assertTrue(renderer.selectionHandleAnchor(view.canvasModel, view.canvasSelectionEnd(), false, handle))
+        val nearBottom = view.height - 2f
+        touch(view, MotionEvent.ACTION_DOWN, 700, 700, handle.x, handle.y)
+        touch(view, MotionEvent.ACTION_MOVE, 700, 740, handle.x, nearBottom)
+        val atEdge = view.canvasSelectionEnd()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(144))
+
+        assertTrue(view.scrollY > 0)
+        assertTrue(view.canvasSelectionEnd() > atEdge)
+        touch(view, MotionEvent.ACTION_UP, 700, 900, handle.x, nearBottom)
+        val releasedAt = view.scrollY
+        val releasedEnd = view.canvasSelectionEnd()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(240))
+        assertEquals(releasedAt, view.scrollY)
+        assertEquals(releasedEnd, view.canvasSelectionEnd())
+
+        view.clearCanvasSelection()
+        shadowOf(Looper.getMainLooper()).idle()
+        tap(view, 1100, x, y)
+        tap(view, 1200, x, y)
+        val end = view.canvasSelectionEnd()
+        val start = view.canvasModel.text.lastIndexOf("row-", end - 1)
+        assertTrue(renderer.selectionHandleAnchor(view.canvasModel, start, true, handle))
+        val startScrollY = view.scrollY
+        touch(view, MotionEvent.ACTION_DOWN, 1600, 1600, handle.x, handle.y - startScrollY)
+        touch(view, MotionEvent.ACTION_MOVE, 1600, 1640, handle.x, 2f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(96))
+        assertTrue("the top edge scrolls toward older rows", view.scrollY < startScrollY)
+        assertEquals("the end handle stays anchored", end, view.canvasSelectionEnd())
+        touch(view, MotionEvent.ACTION_CANCEL, 1600, 1760, handle.x, 2f)
+        val cancelledAt = view.scrollY
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(144))
+        assertEquals(cancelledAt, view.scrollY)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun edgeDragReachesTheFinalRowWhenTheHandleWasGrabbedBelowItsCenter() {
+        val (view, _) = attachedCanvas(240, (0..28).joinToString("\r\n") { "row-$it content" })
+        val model = view.canvasModel
+        val renderer = view.canvasRenderer
+        val x = renderer.originXPx() + renderer.cellStepPx() * 2.5f
+        val y = renderer.originYPx() + renderer.rowHeightPx() * 3.5f
+        tap(view, 100, x, y)
+        tap(view, 200, x, y)
+        val handle = PointF()
+        assertTrue(renderer.selectionHandleAnchor(model, view.canvasSelectionEnd(), false, handle))
+        touch(view, MotionEvent.ACTION_DOWN, 700, 700, handle.x, handle.y + 20f)
+        touch(view, MotionEvent.ACTION_MOVE, 700, 740, 360f, view.height - 2f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))
+        assertEquals(model.lineEnd(model.lineCount - 1), view.canvasSelectionEnd())
+        touch(view, MotionEvent.ACTION_UP, 700, 1400, 360f, view.height - 2f)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun switchingToAnIdenticalSessionRetiresItsOldAccessibilityActions() {
+        val (view, _) = attachedCanvas(240, "same first row")
+        val provider = checkNotNull(view.canvasChild().accessibilityNodeProvider)
+        assertEquals("same first row", provider.createAccessibilityNodeInfo(0)!!.text.toString().trimEnd())
+
+        val next = TerminalScreenModel(80, 24).apply { append("same first row") }
+        view.setSessionScreen(next)
+        assertEquals(1, provider.createAccessibilityNodeInfo(View.NO_ID)!!.childCount)
+        assertEquals(null, provider.createAccessibilityNodeInfo(0))
+        assertFalse(provider.performAction(0, AccessibilityNodeInfo.ACTION_SELECT, null))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun switchingBuffersRetiresTheVirtualIdEvenWhenTheRowTextMatches() {
+        val (view, _) = attachedCanvas(240, "same first row")
+        val provider = checkNotNull(view.canvasChild().accessibilityNodeProvider)
+        assertEquals("same first row", provider.createAccessibilityNodeInfo(0)!!.text.toString().trimEnd())
+
+        view.appendSessionOutput("\u001b[?1049hsame first row")
+        idleMainLooper()
+        assertEquals("same first row", view.canvasModel.text.substringBefore('\n').trimEnd())
+        assertEquals(null, provider.createAccessibilityNodeInfo(0))
+        assertFalse(provider.performAction(0, AccessibilityNodeInfo.ACTION_SELECT, null))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun openingPasteConfirmationCancelsAnArmedLongPress() {
+        val (view, _) = attachedCanvas(240, "first row")
+        val renderer = view.canvasRenderer
+        val y = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 25f, y)
+        view.setPasteConfirmationVisible(true)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ViewConfiguration.getLongPressTimeout() + 20L))
+        assertFalse(view.isCanvasSelectionActive)
+        touch(view, MotionEvent.ACTION_CANCEL, 100, 700, 25f, y)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun canvasCommandMenuCopiesOnlyOutputAndNavigatesSemanticPrompts() {
+        fun osc(marker: String) = "\u001b]133;$marker\u0007"
+        fun block(command: String, output: String) = osc("A;orchestella=1") + "guest:~\r\n$ " + osc("B") +
+            command + "\r\n" + osc("C;cmd=" + Base64.getEncoder().encodeToString(command.toByteArray())) +
+            output + osc("D;0")
+        val firstOutput = (0..22).joinToString("\r\n") { "sample-line-$it" }
+        val (view, activity) = attachedCanvas(240, block("first", firstOutput) + block("second", "done") +
+            osc("A;orchestella=1") + "guest:~\r\n$ " + osc("B"))
+        val renderer = view.canvasRenderer
+        val provider = checkNotNull(view.canvasChild().accessibilityNodeProvider)
+        val commandNode = checkNotNull(provider.createAccessibilityNodeInfo(0))
+        assertEquals(view.context.getString(R.string.terminal_a11y_command_row, "guest:~"), commandNode.contentDescription)
+        assertTrue(provider.performAction(0, R.id.terminal_copy_command_output, null))
+        val clipboard = view.context.getSystemService(ClipboardManager::class.java)
+        assertEquals(firstOutput.replace("\r\n", "\n"), clipboard.primaryClip!!.getItemAt(0).text.toString())
+        assertTrue(provider.performAction(0, AccessibilityNodeInfo.ACTION_SELECT, null))
+        assertTrue(provider.createAccessibilityNodeInfo(0)!!.isSelected)
+        assertTrue(provider.performAction(0, AccessibilityNodeInfo.ACTION_COPY, null))
+        assertEquals("guest:~", clipboard.primaryClip!!.getItemAt(0).text.toString())
+        view.clearCanvasSelection()
+
+        val x = renderer.originXPx() + renderer.cellStepPx()
+        val y = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        tap(view, 100, x, y)
+        tap(view, 200, x, y)
+        val menu = checkNotNull(activity.floatingMode).menu
+        assertTrue(menu.findItem(R.id.terminal_copy_command_output).isVisible)
+        assertTrue(menu.findItem(R.id.terminal_next_command).isVisible)
+        assertFalse(menu.findItem(R.id.terminal_previous_command).isVisible)
+        view.scrollTo(0, renderer.originYPx() + 4 * renderer.rowHeightPx())
+        assertTrue(menu.findItem(R.id.terminal_previous_command).isVisible)
+        view.scrollTo(0, 0)
+        assertFalse(menu.findItem(R.id.terminal_previous_command).isVisible)
+        menu.performIdentifierAction(R.id.terminal_copy_command_output, 0)
+        assertEquals(firstOutput.replace("\r\n", "\n"), clipboard.primaryClip!!.getItemAt(0).text.toString())
+
+        assertTrue(view.scrollToNextCommand())
+        assertTrue(view.scrollY > 0)
+        assertTrue(view.scrollToNextCommand())
+        assertFalse(view.scrollToNextCommand())
+        assertTrue(view.scrollToPreviousCommand())
+        assertTrue(view.scrollToPreviousCommand())
+        assertFalse(view.scrollToPreviousCommand())
+        assertEquals(renderer.originYPx(), view.scrollY)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun plainCanvasTranscriptHasNoCommandNavigationOrOutputAction() {
+        val (view, activity) = attachedCanvas(240, "guest:~\r\n$ plain text")
+        val renderer = view.canvasRenderer
+        val x = renderer.originXPx() + renderer.cellStepPx()
+        val y = renderer.originYPx() + renderer.rowHeightPx() / 2f
+        tap(view, 100, x, y)
+        tap(view, 200, x, y)
+        val menu = checkNotNull(activity.floatingMode).menu
+        assertFalse(menu.findItem(R.id.terminal_copy_command_output).isVisible)
+        assertFalse(view.scrollToPreviousCommand())
+        assertFalse(view.scrollToNextCommand())
     }
 
     @Test

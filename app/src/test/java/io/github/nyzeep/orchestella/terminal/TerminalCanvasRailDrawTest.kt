@@ -2,14 +2,23 @@ package io.github.nyzeep.orchestella.terminal
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.Typeface
+import androidx.core.graphics.ColorUtils
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.DraculaPalette
 import io.github.nyzeep.orchestella.TerminalSpan
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.CursorShape
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle
+import kotlin.math.ceil
+import kotlin.math.floor
 import androidx.test.core.app.ApplicationProvider
 import android.content.Context
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
@@ -73,5 +82,186 @@ class TerminalCanvasRailDrawTest {
             railColor,
             bitmap.getPixel(railX, 10 + 2 * rowHeight + 2),
         )
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun blockCursorCoversBothColumnsOfWideGlyphAndPreservesTextColor() {
+        val model = lineModel("中X")
+        val renderer = canvasRenderer()
+        val textOnly = render(renderer, model)
+        renderer.setCursorStyle(TerminalScreenModel.CursorShape.BLOCK)
+        val withCursor = render(renderer, model, cursorShown = true)
+
+        val left = renderer.originXPx()
+        val top = renderer.originYPx()
+        val bottom = top + renderer.rowHeightPx()
+        val step = renderer.cellStepPx()
+        val secondColumn = left + (1.5f * step).toInt()
+        val nextCell = left + (2.5f * step).toInt()
+        assertNotEquals(textOnly.getPixel(secondColumn, bottom - 1), withCursor.getPixel(secondColumn, bottom - 1))
+        assertEquals(textOnly.getPixel(nextCell, bottom - 1), withCursor.getPixel(nextCell, bottom - 1))
+
+        var foundGlyph = false
+        for (y in top until bottom) {
+            for (x in left until left + (2f * step).toInt()) {
+                if (textOnly.getPixel(x, y) != Color.WHITE) continue
+                foundGlyph = true
+                assertEquals("the block tint must preserve the foreground", Color.WHITE, withCursor.getPixel(x, y))
+            }
+        }
+        assertTrue("the fixture must contain a visible glyph", foundGlyph)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun blockCursorIsVisibleOnBothColumnsOfAnInverseWideCell() {
+        val screen = TerminalScreenModel(24, 4, false)
+        screen.append("\u001b[7m中\u001b[27mX\u001b[2G")
+        assertEquals(1, screen.cursorColumn())
+        val snapshot = screen.displaySnapshot()
+        assertEquals("the display cursor is anchored to the wide glyph", 0, snapshot.cursorOffset)
+        val model = TerminalCanvasRenderer.LineModel.from(snapshot)
+        val foreground = DraculaPalette.themedBackground()
+        val background = DraculaPalette.themedForeground()
+        val renderer = canvasRenderer(cursorColor = background)
+        renderer.setCursorStyle(CursorShape.BLOCK)
+        val textOnly = render(renderer, model, cursorOffset = snapshot.cursorOffset)
+        val withCursor = render(renderer, model, cursorShown = true, cursorOffset = snapshot.cursorOffset)
+
+        val left = renderer.originXPx()
+        val top = renderer.originYPx()
+        val bottom = top + renderer.rowHeightPx()
+        val step = renderer.cellStepPx()
+        val damage = Rect()
+        assertTrue(renderer.cursorRect(model, snapshot.cursorOffset, damage))
+        assertEquals(Rect(left, top, ceil(left + 2f * step).toInt(), bottom), damage)
+        for (column in 0..1) {
+            val x = left + ((column + 0.5f) * step).toInt()
+            assertEquals(background, textOnly.getPixel(x, bottom - 1))
+            val tint = withCursor.getPixel(x, bottom - 1)
+            assertTrue("the block must contrast with the inverse background on column $column",
+                ColorUtils.calculateContrast(tint, background) > 1.4)
+            assertNotEquals("the block fill stays translucent", foreground, tint)
+        }
+        val nextCell = left + (2.5f * step).toInt()
+        assertEquals(textOnly.getPixel(nextCell, bottom - 1), withCursor.getPixel(nextCell, bottom - 1))
+
+        var foundGlyph = false
+        for (y in top until bottom) {
+            for (x in left until damage.right) {
+                if (textOnly.getPixel(x, y) != foreground) continue
+                foundGlyph = true
+                assertEquals("the inverse glyph stays above the cursor wash", foreground, withCursor.getPixel(x, y))
+            }
+        }
+        assertTrue("the fixture must contain a visible inverse glyph", foundGlyph)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun handleAnchorUsesTheLastSelectedRowForAnExclusiveEndAfterNewline() {
+        val model = lineModel("中👩‍💻\n\nnext")
+        val renderer = canvasRenderer()
+        renderer.setSelectionHandleGeometry(4f, 2f, 5f, 2f)
+        val anchor = PointF()
+        val firstRowBottom = renderer.originYPx() + renderer.rowHeightPx()
+
+        assertTrue(renderer.selectionHandleAnchor(model, model.lineStart(1), false, anchor))
+        assertEquals(renderer.originXPx() + 4f * renderer.cellStepPx(), anchor.x, 0.001f)
+        assertEquals(firstRowBottom + 6f, anchor.y, 0.001f)
+
+        assertTrue(renderer.selectionHandleAnchor(model, model.lineStart(1), true, anchor))
+        assertEquals(renderer.originXPx().toFloat(), anchor.x, 0.001f)
+        assertEquals(firstRowBottom + renderer.rowHeightPx() + 6f, anchor.y, 0.001f)
+
+        assertTrue(renderer.selectionHandleAnchor(model, model.lineStart(2), false, anchor))
+        assertEquals(renderer.originXPx().toFloat(), anchor.x, 0.001f)
+        assertEquals(firstRowBottom + renderer.rowHeightPx() + 6f, anchor.y, 0.001f)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun shapeDamageContainsPaintAndDefaultsToTheBar() {
+        val model = lineModel("中 ")
+        val renderer = canvasRenderer(lineSpacingExtraPx = 22f)
+        val textOnly = render(renderer, model)
+        val left = renderer.originXPx()
+        val top = renderer.originYPx()
+        val rowHeight = renderer.rowHeightPx()
+        val bottom = top + rowHeight
+        val step = renderer.cellStepPx()
+        val bar = Rect(left, top, left + 2, bottom)
+        val expectedBounds = listOf(
+            null to bar,
+            CursorShape.DEFAULT to bar,
+            CursorShape.BAR to bar,
+            CursorShape.UNDERLINE to Rect(left, floor(bottom - rowHeight * 0.1f).toInt(),
+                ceil(left + step).toInt(), bottom),
+            CursorShape.BLOCK to Rect(left, top, ceil(left + 2f * step).toInt(), bottom),
+        )
+
+        for ((shape, expected) in expectedBounds) {
+            renderer.setCursorStyle(shape)
+            val damage = Rect()
+            assertTrue(renderer.cursorRect(model, 0, damage))
+            assertEquals(shape.toString(), expected, damage)
+
+            val withCursor = render(renderer, model, cursorShown = true)
+            val painted = Rect()
+            for (y in 0 until withCursor.height) {
+                for (x in 0 until withCursor.width) {
+                    if (withCursor.getPixel(x, y) != textOnly.getPixel(x, y)) painted.union(x, y, x + 1, y + 1)
+                }
+            }
+            assertTrue("$shape must paint inside its damage rect", !painted.isEmpty && damage.contains(painted))
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun drawsTheNewlineEndHandleWhenOnlyItsLowerRowIsVisible() {
+        val model = lineModel("中A\nnext")
+        val renderer = canvasRenderer()
+        renderer.setSelectionHandleGeometry(4f, 2f, 5f, 0f)
+        val firstRowBottom = renderer.originYPx() + renderer.rowHeightPx()
+        val endX = (renderer.originXPx() + 3f * renderer.cellStepPx()).toInt()
+        val viewport = Rect(endX, firstRowBottom + 1, endX + 4, firstRowBottom + 6)
+        val bitmap = render(renderer, model, selectionEnd = model.lineStart(1), clip = viewport)
+
+        assertEquals(1, renderer.lastDrawnRowCount)
+        assertEquals(0xFFBD93F9.toInt(), bitmap.getPixel(endX + 1, firstRowBottom + 4))
+        assertEquals(Color.BLACK, bitmap.getPixel(endX - 1, firstRowBottom + 4))
+        assertEquals(Color.BLACK, bitmap.getPixel(endX + 1, firstRowBottom + 6))
+    }
+
+    private fun canvasRenderer(
+        lineSpacingExtraPx: Float = 0f,
+        cursorColor: Int = 0xFF58BDF4.toInt(),
+    ) = TerminalCanvasRenderer().apply {
+        configure(Typeface.MONOSPACE, 20f, 0f, lineSpacingExtraPx,
+            0xFF534682.toInt(), cursorColor, 0xFFBD93F9.toInt())
+        setOrigin(16, 8)
+    }
+
+    private fun lineModel(text: String): TerminalCanvasRenderer.LineModel {
+        val spans = listOf(TerminalSpan(text, Color.WHITE, null, false, false, false, false))
+        return TerminalCanvasRenderer.LineModel.from(TerminalScreenModel.Snapshot(spans, 0, 0, 0L))
+    }
+
+    private fun render(
+        renderer: TerminalCanvasRenderer,
+        model: TerminalCanvasRenderer.LineModel,
+        cursorShown: Boolean = false,
+        selectionEnd: Int = 0,
+        clip: Rect? = null,
+        cursorOffset: Int = 0,
+    ): Bitmap {
+        val bitmap = Bitmap.createBitmap(180, renderer.contentHeightPx(model.lineCount), Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.BLACK)
+        val canvas = Canvas(bitmap)
+        if (clip != null) canvas.clipRect(clip)
+        renderer.draw(canvas, model, cursorOffset, cursorShown, selectionEnd > 0, 0, selectionEnd, emptyList())
+        return bitmap
     }
 }

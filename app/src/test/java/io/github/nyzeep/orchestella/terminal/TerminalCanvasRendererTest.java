@@ -112,6 +112,18 @@ public class TerminalCanvasRendererTest {
     }
 
     @Test
+    public void cjkAndZwjClustersLeaveTheFollowingAsciiOnColumnFour() {
+        String emoji = "👩‍💻";
+        TerminalCanvasRenderer.LineModel model = modelOf("中" + emoji + "X");
+        TerminalCanvasRenderer.LinePlan plan = planOf(model, 0, FAITHFUL, 10f);
+        assertEquals(3, plan.textOpCount);
+        assertEquals(2, plan.opColumn[1]);
+        assertEquals(emoji, model.text.substring(plan.opStart[1], plan.opEnd[1]));
+        assertEquals(4, plan.opColumn[2]);
+        assertEquals("X", model.text.substring(plan.opStart[2], plan.opEnd[2]));
+    }
+
+    @Test
     public void backgroundRunsGroupPerEffectiveColor() {
         TerminalScreenModel model = new TerminalScreenModel(80, 24);
         model.append("\u001b[41mAB\u001b[42mCD\u001b[0m\r\n");

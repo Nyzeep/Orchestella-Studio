@@ -1,6 +1,10 @@
 package io.github.nyzeep.orchestella.terminal;
 
 import io.github.nyzeep.orchestella.TerminalSpan;
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.OutputPadding;
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.Snapshot.CommandBlock;
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.Snapshot.CommandBlockSpan;
+import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.Snapshot.CommandRange;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -113,7 +117,7 @@ final class ShellCommandTranscript {
         if (!enabled) return false;
         if (value.equals("133;B") && phase == Phase.PROMPT) {
             TerminalScreenModel.Snapshot snapshot = paneSnapshot();
-            prompt = slice(snapshot.spans, 0, snapshot.cursorOffset);
+            prompt = slice(snapshot.spans, 0, snapshot.logicalCursorOffset());
             pane = replacePane(); phase = Phase.INPUT;
             clearContinuations();
             return true;
@@ -122,12 +126,12 @@ final class ShellCommandTranscript {
             // invalidated the previous pair: drop it rather than keeping a
             // range that now points at command text.
             TerminalScreenModel.Snapshot snapshot = paneSnapshot();
-            continuationStart = snapshot.cursorOffset;
+            continuationStart = snapshot.logicalCursorOffset();
             continuationStartEvictions = snapshot.evictedHistoryRows;
         } else if (value.equals("133;B;continuation=2") && phase == Phase.INPUT) {
             TerminalScreenModel.Snapshot snapshot = paneSnapshot();
             String text = snapshot.text();
-            int end = snapshot.cursorOffset;
+            int end = snapshot.logicalCursorOffset();
             if (continuationStart >= 0 && end > continuationStart && end <= text.length()
                     && continuationStartEvictions == snapshot.evictedHistoryRows) {
                 // Readline redraws re-send the same PS2 at the same absolute offset.
@@ -239,7 +243,8 @@ final class ShellCommandTranscript {
             return cachedSnapshot;
         }
         List<TerminalSpan> result = new ArrayList<>();
-        List<TerminalScreenModel.Snapshot.CommandRange> ranges = new ArrayList<>();
+        List<CommandRange> ranges = new ArrayList<>();
+        List<CommandBlock> blocks = new ArrayList<>();
         int displayLength = 0;
         int newlineCount = 0;
         for (BlockEntry entry : completed) {
@@ -249,14 +254,12 @@ final class ShellCommandTranscript {
                 displayLength += 2; newlineCount += 2;
             }
             result.addAll(entry.wrapped);
+            appendCommandBlock(ranges, blocks, newlineCount, displayLength, entry.commandBlock);
             displayLength += entry.wrappedChars;
-            if (entry.commandHeadLines > 0) {
-                ranges.add(new TerminalScreenModel.Snapshot.CommandRange(
-                        newlineCount, newlineCount + entry.commandHeadLines));
-            }
             newlineCount += entry.wrappedNewlines;
         }
         int displayCursor;
+        int currentPromptLine = -1;
         long currentEvictions = 0;
         if (pane == null) {
             displayCursor = displayLength;
@@ -266,13 +269,15 @@ final class ShellCommandTranscript {
             List<TerminalSpan> active = new ArrayList<>();
             int panePrefix = 0;
             int commandHeadChars = -1;
+            int outputEndChars = -1;
             if (phase == Phase.INPUT) {
-                active.addAll(prompt); panePrefix = length(prompt);
+                active.addAll(prompt); panePrefix = promptLength;
             } else if (phase == Phase.OUTPUT && submitted != null) {
                 active.addAll(command());
                 active.add(BLOCK_SEPARATOR);
-                panePrefix = length(active);
-                commandHeadChars = length(prompt) + submitted.length();
+                commandHeadChars = promptLength + submitted.length();
+                panePrefix = commandHeadChars + BLOCK_SEPARATOR.getText().length();
+                outputEndChars = panePrefix + current.printedTextEnd();
             }
             active.addAll(current.spans);
             if (active.isEmpty()) {
@@ -286,19 +291,16 @@ final class ShellCommandTranscript {
                     result.add(BLOCK_SEPARATOR);
                     displayLength += 2; newlineCount += 2;
                 }
-                WrapOutcome wrapped = wrapSpans(active, panePrefix + current.cursorOffset, commandHeadChars);
+                if (phase == Phase.INPUT && !blocks.isEmpty()) currentPromptLine = newlineCount;
+                WrapOutcome wrapped = wrapSpans(active, panePrefix + current.cursorOffset,
+                        commandHeadChars, outputEndChars, current.outputPadding());
                 result.addAll(wrapped.spans);
                 displayCursor = displayLength + wrapped.cursor;
-                displayLength += wrapped.displayChars;
-                if (wrapped.commandHeadLines > 0) {
-                    ranges.add(new TerminalScreenModel.Snapshot.CommandRange(
-                            newlineCount, newlineCount + wrapped.commandHeadLines));
-                }
-                newlineCount += wrapped.newlines;
+                appendCommandBlock(ranges, blocks, newlineCount, displayLength, wrapped.commandBlock);
             }
         }
         TerminalScreenModel.Snapshot snapshot = new TerminalScreenModel.Snapshot(
-                result, displayCursor, 0, evictedRows + currentEvictions, ranges);
+                result, displayCursor, 0, evictedRows + currentEvictions, ranges, blocks, currentPromptLine);
         cachedSnapshot = snapshot;
         cachedCompletedVersion = completedVersion;
         cachedPaneGeneration = paneGeneration;
@@ -310,19 +312,35 @@ final class ShellCommandTranscript {
         return snapshot;
     }
 
-    /** Wrapping outcome: display spans, mapped cursor, newline count, and command-head lines. */
+    private static void appendCommandBlock(List<CommandRange> ranges, List<CommandBlock> blocks,
+            int startLine, int startOffset, CommandBlock wrapped) {
+        if (wrapped == null) return;
+        CommandBlockSpan span = wrapped.span();
+        int headEnd = startLine + span.headEndExclusive();
+        ranges.add(new CommandRange(startLine, headEnd));
+        int outputStart = wrapped.outputStartOffset();
+        int outputEnd = wrapped.outputEndOffset();
+        blocks.add(new CommandBlock(new CommandBlockSpan(startLine, headEnd,
+                startLine + span.outputStartLine(), startLine + span.outputEndExclusive()),
+                outputStart >= 0 ? startOffset + outputStart : -1,
+                outputEnd >= 0 ? startOffset + outputEnd : -1,
+                wrapped.outputPadding()));
+    }
+
+    /** Wrapping outcome: display spans, mapped cursor, newline count, and relative command lines. */
     private static final class WrapOutcome {
         final List<TerminalSpan> spans;
         final int cursor;
         final int newlines;
         final int displayChars;
-        final int commandHeadLines;
-        WrapOutcome(List<TerminalSpan> spans, int cursor, int newlines, int displayChars, int commandHeadLines) {
+        final CommandBlock commandBlock;
+        WrapOutcome(List<TerminalSpan> spans, int cursor, int newlines, int displayChars,
+                CommandBlock commandBlock) {
             this.spans = spans;
             this.cursor = cursor;
             this.newlines = newlines;
             this.displayChars = displayChars;
-            this.commandHeadLines = commandHeadLines;
+            this.commandBlock = commandBlock;
         }
     }
 
@@ -334,7 +352,8 @@ final class ShellCommandTranscript {
      * Also counts wrapped newlines and the display lines covered by the command
      * head: lines from the block's first line through the line holding the last
      * of the first {@code commandHeadChars} source chars (prompt plus submitted
-     * command); no range when negative.
+     * command). The output begins after the synthetic separator and ends at the
+     * last source character of the body, before any trailing blank rows.
      *
      * <p>W03-02: line breaks are only ever taken between UAX&nbsp;#29 grapheme
      * clusters, sized by the same {@link TerminalGraphemeLayout} engine the VT grid
@@ -346,7 +365,8 @@ final class ShellCommandTranscript {
      * are stored as separate spans, and every producer (grid cells, {@code forCommand},
      * OSC payloads) ends a span at a cell boundary, so no cluster straddles two spans.
      */
-    private WrapOutcome wrapSpans(List<TerminalSpan> spans, int sourceCursor, int commandHeadChars) {
+    private WrapOutcome wrapSpans(List<TerminalSpan> spans, int sourceCursor, int commandHeadChars,
+            int outputEndChars, List<OutputPadding> sourcePadding) {
         List<TerminalSpan> wrapped = new ArrayList<>();
         int column = 0;
         int sourceOffset = 0;
@@ -354,6 +374,16 @@ final class ShellCommandTranscript {
         int displayCursor = 0;
         int newlines = 0;
         int commandHeadNewlines = -1;
+        int outputStartChars = commandHeadChars + BLOCK_SEPARATOR.getText().length();
+        boolean hasOutput = commandHeadChars > 0 && outputEndChars > outputStartChars;
+        int outputStartLine = -1;
+        int outputEndExclusive = -1;
+        int outputStartOffset = -1;
+        int outputEndOffset = -1;
+        List<OutputPadding> wrappedPadding = sourcePadding.isEmpty() ? List.of() : new ArrayList<>(sourcePadding.size());
+        int paddingIndex = 0;
+        OutputPadding padding = sourcePadding.isEmpty() ? null : sourcePadding.get(0);
+        int paddingStartOffset = -1;
         for (TerminalSpan span : spans) {
             String value = span.getText();
             int length = value.length();
@@ -377,6 +407,9 @@ final class ShellCommandTranscript {
                     // An orphan mark still advances one column so the loop cannot stall.
                     width = measured[0] <= 0 ? 1 : measured[0];
                 }
+                int sourceEnd = sourceOffset + clusterChars;
+                // A wrap caused by the first padding cell is part of the padding too.
+                int clusterStart = displayOffset + text.length();
                 if (!newline && column + width > columns) {
                     text.append('\n');
                     column = 0;
@@ -384,12 +417,19 @@ final class ShellCommandTranscript {
                 }
                 // Cursor positions are cluster starts in every producer; a cursor that
                 // lands inside a cluster snaps to its display start instead of splitting it.
-                if (sourceCursor >= sourceOffset && sourceCursor < sourceOffset + clusterChars) {
+                if (sourceCursor >= sourceOffset && sourceCursor < sourceEnd) {
                     displayCursor = displayOffset + text.length();
                 }
                 if (commandHeadChars > 0 && sourceOffset < commandHeadChars
-                        && sourceOffset + clusterChars >= commandHeadChars) {
+                        && sourceEnd >= commandHeadChars) {
                     commandHeadNewlines = newlines;
+                }
+                if (hasOutput && sourceOffset == outputStartChars) {
+                    outputStartLine = newlines;
+                    outputStartOffset = displayOffset + text.length();
+                }
+                if (padding != null && sourceOffset == outputStartChars + padding.startOffset()) {
+                    paddingStartOffset = clusterStart - outputStartOffset;
                 }
                 if (newline) {
                     text.append('\n');
@@ -403,15 +443,30 @@ final class ShellCommandTranscript {
                     text.append(value, offset, offset + clusterChars);
                     column += width;
                 }
+                if (padding != null && sourceEnd == outputStartChars + padding.endOffset()) {
+                    wrappedPadding.add(new OutputPadding(paddingStartOffset, displayOffset + text.length() - outputStartOffset));
+                    paddingIndex++;
+                    padding = paddingIndex < sourcePadding.size() ? sourcePadding.get(paddingIndex) : null;
+                }
+                if (hasOutput && sourceOffset < outputEndChars && sourceEnd >= outputEndChars) {
+                    outputEndExclusive = newlines + 1;
+                    outputEndOffset = displayOffset + text.length();
+                }
                 offset += clusterChars;
-                sourceOffset += clusterChars;
+                sourceOffset = sourceEnd;
             }
             wrapped.add(span.withText(text.toString()));
             displayOffset += text.length();
         }
         if (sourceCursor == sourceOffset) displayCursor = displayOffset;
-        return new WrapOutcome(wrapped, displayCursor, newlines, displayOffset,
-                commandHeadNewlines < 0 ? 0 : commandHeadNewlines + 1);
+        CommandBlock commandBlock = null;
+        if (commandHeadNewlines >= 0) {
+            int headEnd = commandHeadNewlines + 1;
+            CommandBlockSpan span = new CommandBlockSpan(0, headEnd,
+                    hasOutput ? outputStartLine : headEnd, hasOutput ? outputEndExclusive : headEnd);
+            commandBlock = new CommandBlock(span, outputStartOffset, outputEndOffset, List.copyOf(wrappedPadding));
+        }
+        return new WrapOutcome(wrapped, displayCursor, newlines, displayOffset, commandBlock);
     }
 
     private void finishOutput() {
@@ -423,19 +478,34 @@ final class ShellCommandTranscript {
         }
         TerminalScreenModel.Snapshot current = paneSnapshot();
         evictedRows += current.evictedHistoryRows;
-        List<TerminalSpan> output = trim(current.spans);
+        List<TerminalSpan> output = submitted != null
+                ? slice(current.spans, 0, current.printedTextEnd()) : trim(current.spans);
+        List<OutputPadding> outputPadding = current.outputPadding();
         // A single command's output is bounded independently of its immutable command.
-        if (length(output) > 32_000) {
-            int cut = length(output) - 32_000;
+        int outputLength = length(output);
+        if (outputLength > 32_000) {
+            int cut = outputLength - 32_000;
             evictedRows += newlines(slice(output, 0, cut));
-            output = slice(output, cut, length(output));
+            output = slice(output, cut, outputLength);
+            outputPadding = retainedPadding(outputPadding, outputLength - length(output));
         }
         if (!output.isEmpty()) {
-            if (!block.isEmpty()) block.add(unstyled("\n\n"));
+            if (!block.isEmpty()) block.add(BLOCK_SEPARATOR);
             block.addAll(output);
         }
-        addCompleted(block, commandHeadChars);
+        addCompleted(block, commandHeadChars, outputPadding);
         submitted = null;
+    }
+
+    private static List<OutputPadding> retainedPadding(List<OutputPadding> padding, int removed) {
+        if (padding.isEmpty()) return List.of();
+        List<OutputPadding> retained = new ArrayList<>();
+        for (OutputPadding range : padding) {
+            if (range.endOffset() > removed) {
+                retained.add(new OutputPadding(Math.max(0, range.startOffset() - removed), range.endOffset() - removed));
+            }
+        }
+        return List.copyOf(retained);
     }
 
     private List<TerminalSpan> command() {
@@ -445,17 +515,23 @@ final class ShellCommandTranscript {
     }
 
     private void addCompleted(List<TerminalSpan> block, int commandHeadChars) {
+        addCompleted(block, commandHeadChars, List.of());
+    }
+
+    private void addCompleted(List<TerminalSpan> block, int commandHeadChars, List<OutputPadding> outputPadding) {
         if (block.isEmpty()) return;
-        int size = length(block);
-        if (size > MAX_HISTORY_CHARS) {
-            int cut = size - MAX_HISTORY_CHARS;
-            block = slice(block, cut, size);
+        int retained = length(block);
+        if (retained > MAX_HISTORY_CHARS) {
+            int originalSize = retained;
+            block = slice(block, originalSize - MAX_HISTORY_CHARS, originalSize);
+            retained = length(block);
             // The history bound keeps the block tail, so the command head can fall
             // out entirely; re-anchor it to the sliced coordinates.
-            commandHeadChars = commandHeadChars > cut ? commandHeadChars - cut : -1;
+            int removed = originalSize - retained;
+            commandHeadChars = commandHeadChars > removed ? commandHeadChars - removed : -1;
         }
-        int retained = length(block);
-        completed.addLast(new BlockEntry(block, retained, commandHeadChars));
+        completed.addLast(new BlockEntry(block, retained, commandHeadChars,
+                commandHeadChars < 0 ? List.of() : outputPadding));
         retainedChars += retained;
         completedVersion++;
         while (retainedChars > MAX_HISTORY_CHARS || completed.size() > MAX_BLOCKS) {
@@ -472,16 +548,16 @@ final class ShellCommandTranscript {
      */
     private int evictedWrappedNewlines(BlockEntry entry) {
         if (entry.cachedColumns == columns) return entry.wrappedNewlines;
-        return wrapSpans(entry.source, -1, entry.commandHeadChars).newlines;
+        return wrapSpans(entry.source, -1, -1, -1, List.of()).newlines;
     }
 
     private void ensureWrapped(BlockEntry entry) {
         if (entry.cachedColumns == columns) return;
-        WrapOutcome outcome = wrapSpans(entry.source, -1, entry.commandHeadChars);
+        WrapOutcome outcome = wrapSpans(entry.source, -1, entry.commandHeadChars, entry.sourceChars, entry.outputPadding);
         entry.wrapped = outcome.spans;
         entry.wrappedNewlines = outcome.newlines;
         entry.wrappedChars = outcome.displayChars;
-        entry.commandHeadLines = outcome.commandHeadLines;
+        entry.commandBlock = outcome.commandBlock;
         entry.cachedColumns = columns;
     }
 
@@ -491,15 +567,17 @@ final class ShellCommandTranscript {
         final int sourceChars;
         /** Source chars covering prompt + submitted command; -1 when the block has no command head. */
         final int commandHeadChars;
+        final List<OutputPadding> outputPadding;
         List<TerminalSpan> wrapped;
         int wrappedNewlines;
         int wrappedChars;
-        int commandHeadLines;
+        CommandBlock commandBlock;
         int cachedColumns = -1;
-        BlockEntry(List<TerminalSpan> source, int sourceChars, int commandHeadChars) {
+        BlockEntry(List<TerminalSpan> source, int sourceChars, int commandHeadChars, List<OutputPadding> outputPadding) {
             this.source = source;
             this.sourceChars = sourceChars;
             this.commandHeadChars = commandHeadChars;
+            this.outputPadding = outputPadding;
         }
     }
 
@@ -517,7 +595,7 @@ final class ShellCommandTranscript {
     /** Single funnel for pane snapshots so the lazy-OSC probe cannot drift from reality. */
     private TerminalScreenModel.Snapshot paneSnapshot() {
         paneSnapshotBuildProbe++;
-        return pane.snapshot();
+        return phase == Phase.OUTPUT && submitted != null ? pane.snapshotCommandOutput() : pane.snapshot();
     }
 
     private static String decode(String value) {

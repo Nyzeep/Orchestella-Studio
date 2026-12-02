@@ -1,11 +1,16 @@
 package io.github.nyzeep.orchestella.terminal;
 
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.PointF;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.text.Layout;
 import android.text.TextPaint;
+import androidx.core.graphics.ColorUtils;
+import io.github.nyzeep.orchestella.DraculaPalette;
 import io.github.nyzeep.orchestella.TerminalSpan;
 import java.util.Arrays;
 import java.util.List;
@@ -28,6 +33,7 @@ import java.util.List;
 public final class TerminalCanvasRenderer {
     /** A shaped advance differing from the grid step by more than this fraction breaks a run. */
     private static final float RUN_TOLERANCE = 0.01f;
+    private static final double MIN_BLOCK_CURSOR_CONTRAST = 1.5;
 
     /** Immutable line-indexed projection of one display snapshot. */
     public static final class LineModel {
@@ -141,15 +147,14 @@ public final class TerminalCanvasRenderer {
     private final Paint fillPaint = new Paint();
     private final Paint railPaint = new Paint();
     private final Paint cursorPaint = new Paint();
+    private final Paint blockCursorPaint = new Paint();
     private final Paint selectionPaint = new Paint();
+    private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final Typeface[] styledTypefaces = new Typeface[4];
-    /**
-     * W03-02: shape requested through {@code DECSCUSR}. DEFAULT keeps the historical
-     * 2 px bar so existing golden screenshots stay bit-identical; only a guest that
-     * explicitly asks for a block/underline/bar changes the painted cursor.
-     */
+    /** DEFAULT keeps the existing vertical bar until the guest selects a shape via {@code DECSCUSR}. */
     private TerminalScreenModel.CursorShape cursorShape = TerminalScreenModel.CursorShape.DEFAULT;
+    private int defaultBlockCursorColor;
     private float textSizePx;
     private float letterSpacingPx;
     private float cellStepPx;
@@ -159,11 +164,18 @@ public final class TerminalCanvasRenderer {
     private int originY;
     private int railGapPx;
     private int railWidthPx;
+    private float handleRadiusPx = 4f;
+    private float handleStemWidthPx = 2f;
+    private float handleStemHeightPx = 5f;
+    private float handleVerticalGapPx;
 
     private final float[] asciiAdvances = new float[128];
     private final java.util.HashMap<Integer, Float> codePointAdvances = new java.util.HashMap<>();
     // Draw-scratch reused across frames (single UI-thread caller).
     private Rect drawClipRect;
+    private final RectF cursorBounds = new RectF();
+    private final PointF startHandle = new PointF();
+    private final PointF endHandle = new PointF();
     private LinePlan drawPlan;
 
     /** Test probe: rows the last {@link #draw} actually walked (never scales with history). */
@@ -196,8 +208,11 @@ public final class TerminalCanvasRenderer {
         railPaint.setColor(railArgb);
         cursorPaint.setStyle(Paint.Style.FILL);
         cursorPaint.setColor(cursorArgb);
+        defaultBlockCursorColor = ColorUtils.setAlphaComponent(
+                cursorArgb, Math.round(Color.alpha(cursorArgb) * 0.30f));
         selectionPaint.setStyle(Paint.Style.FILL);
         selectionPaint.setColor(selectionArgb);
+        handlePaint.setColor(railArgb);
     }
 
     public void setOrigin(int x, int y) {
@@ -210,10 +225,53 @@ public final class TerminalCanvasRenderer {
         this.cursorShape = shape == null ? TerminalScreenModel.CursorShape.DEFAULT : shape;
     }
 
+    /** Writes the pixel bounds of the configured cursor shape in unscrolled canvas coordinates. */
+    public boolean cursorRect(LineModel model, int cursorOffset, Rect out) {
+        if (model == null || textPaint == null) {
+            out.setEmpty();
+            return false;
+        }
+        int offset = Math.max(0, Math.min(cursorOffset, model.textLength));
+        setCursorBounds(model, model.lineOfOffset(offset), offset);
+        cursorBounds.roundOut(out);
+        return !out.isEmpty();
+    }
+
     /** Gap between the text origin and the command rail, and the rail thickness. */
     public void setRailGeometry(int gapPx, int widthPx) {
         this.railGapPx = gapPx;
         this.railWidthPx = widthPx;
+    }
+
+    /**
+     * Sets the selection handle dimensions in view pixels. The stem rises above the
+     * row bottom by its height and reaches down to the circle. A zero radius hides both handles.
+     */
+    public void setSelectionHandleGeometry(float radiusPx, float stemWidthPx, float stemHeightPx,
+            float verticalGapPx) {
+        handleRadiusPx = Math.max(0f, radiusPx);
+        handleStemWidthPx = Math.max(0f, stemWidthPx);
+        handleStemHeightPx = Math.max(0f, stemHeightPx);
+        handleVerticalGapPx = Math.max(0f, verticalGapPx);
+    }
+
+    /**
+     * Writes the handle center in unscrolled canvas coordinates. X is the selection
+     * column boundary; Y is the owning row's bottom plus the handle gap and radius.
+     * An exclusive end immediately after a newline belongs to the preceding row.
+     * Returns false when the offset or renderer geometry is unavailable.
+     */
+    public boolean selectionHandleAnchor(LineModel model, int offset, boolean start, PointF out) {
+        if (model == null || textPaint == null || !(handleRadiusPx > 0f)
+                || offset < 0 || offset > model.textLength) {
+            return false;
+        }
+        int row = model.lineOfOffset(start ? offset : Math.max(0, offset - 1));
+        int column = TerminalSelectionGeometry.columnAtOffset(
+                model.text, model.lineStart(row), model.lineEnd(row), offset);
+        float rowBottom = originY + (row + 1) * rowHeightPx;
+        out.set(originX + column * cellStepPx, rowBottom + handleVerticalGapPx + handleRadiusPx);
+        return true;
     }
 
     public float cellStepPx() { return cellStepPx; }
@@ -404,14 +462,20 @@ public final class TerminalCanvasRenderer {
         if (!canvas.getClipBounds(clip)) return;
         int[] range = visibleRowRange(clip.top, clip.bottom, originY, rowHeightPx, model.lineCount);
         lastDrawnRowCount = range[1] - range[0] + 1;
-        if (range[0] > range[1]) return;
+        int from = Math.max(0, Math.min(selectionStart, model.textLength));
+        int to = Math.max(0, Math.min(selectionEnd, model.textLength));
+        boolean hasSelection = selecting && from < to;
+        boolean showHandles = hasSelection
+                && selectionHandleAnchor(model, from, true, startHandle)
+                && selectionHandleAnchor(model, to, false, endHandle);
+        if (range[0] > range[1] && !showHandles) return;
 
         int clampedCursor = Math.max(0, Math.min(cursorOffset, model.textLength));
         int cursorLine = cursorShown ? model.lineOfOffset(clampedCursor) : -1;
-        int cursorColumn = cursorLine >= range[0] && cursorLine <= range[1]
-                ? TerminalSelectionGeometry.columnAtOffset(model.text,
-                        model.lineStarts[cursorLine], model.lineEnd(cursorLine), clampedCursor) : -1;
-        float barWidth = Math.max(2f, textSizePx / 10f);
+        boolean blockCursor = cursorShape == TerminalScreenModel.CursorShape.BLOCK;
+        if (cursorLine >= range[0] && cursorLine <= range[1]) {
+            setCursorBounds(model, cursorLine, clampedCursor);
+        }
         if (drawPlan == null) drawPlan = new LinePlan();
         LinePlan plan = drawPlan;
         int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
@@ -433,8 +497,14 @@ public final class TerminalCanvasRenderer {
                 float right = left + plan.bgWidth[i] * cellStepPx;
                 canvas.drawRect(left, top, right, bottom, fillPaint);
             }
-            if (selecting) {
-                drawSelectionBand(canvas, model, row, top, bottom, selectionStart, selectionEnd);
+            if (hasSelection) {
+                drawSelectionBand(canvas, model, row, top, bottom, from, to);
+            }
+            if (showHandles) drawSelectionHandles(canvas, clip, top, bottom);
+            if (row == cursorLine && blockCursor) {
+                // Apply the wash below the original glyphs, preserving their foreground and emoji colors.
+                blockCursorPaint.setColor(blockCursorColorAt(model, row, clampedCursor));
+                canvas.drawRect(cursorBounds, blockCursorPaint);
             }
             for (int i = 0; i < plan.textOpCount; i++) {
                 TerminalSpan style = plan.opStyle[i];
@@ -446,31 +516,87 @@ public final class TerminalCanvasRenderer {
                 canvas.drawText(model.text, plan.opStart[i], plan.opEnd[i],
                         originX + plan.opColumn[i] * cellStepPx, top - ascentPx, textPaint);
             }
-            if (row == cursorLine && cursorColumn >= 0) {
-                drawCursor(canvas, cursorColumn, top, bottom, barWidth);
+            if (row == cursorLine && !blockCursor) {
+                canvas.drawRect(cursorBounds, cursorPaint);
             }
+        }
+        int contentBottom = originY + model.lineCount * rowHeightPx;
+        if (showHandles && clip.bottom > contentBottom) {
+            drawSelectionHandles(canvas, clip, contentBottom, clip.bottom);
         }
     }
 
-    /** Paints the requested cursor shape in one cell; DEFAULT/BAR keep the 2 px bar. */
-    private void drawCursor(Canvas canvas, int column, int top, int bottom, float barWidth) {
+    /** Paint each part of the handle after the row background and before its text. */
+    private void drawSelectionHandles(Canvas canvas, Rect clip, int top, int bottom) {
+        float stemExtent = handleRadiusPx + handleVerticalGapPx + Math.min(handleStemHeightPx, rowHeightPx);
+        boolean drawStart = handleIntersectsRow(startHandle, stemExtent, top, bottom);
+        boolean drawEnd = handleIntersectsRow(endHandle, stemExtent, top, bottom);
+        if (!drawStart && !drawEnd) return;
+        int saved = canvas.save();
+        canvas.clipRect(clip.left, top, clip.right, bottom);
+        if (drawStart) drawSelectionHandle(canvas, startHandle, stemExtent);
+        if (drawEnd) drawSelectionHandle(canvas, endHandle, stemExtent);
+        canvas.restoreToCount(saved);
+    }
+
+    private boolean handleIntersectsRow(PointF anchor, float stemExtent, int top, int bottom) {
+        return anchor.y + handleRadiusPx > top && anchor.y - stemExtent < bottom;
+    }
+
+    private void drawSelectionHandle(Canvas canvas, PointF anchor, float stemExtent) {
+        float halfWidth = handleStemWidthPx / 2f;
+        canvas.drawRect(anchor.x - halfWidth, anchor.y - stemExtent,
+                anchor.x + halfWidth, anchor.y, handlePaint);
+        canvas.drawCircle(anchor.x, anchor.y, handleRadiusPx, handlePaint);
+    }
+
+    private int blockCursorColorAt(LineModel model, int row, int offset) {
+        TerminalSpan style = offset < model.lineEnd(row) ? model.styleAt(offset) : null;
+        Integer cellBackground = style == null ? null : style.getEffectiveBackgroundColor();
+        if (cellBackground == null || Color.alpha(cellBackground) == 0) return defaultBlockCursorColor;
+
+        int background = cellBackground;
+        if (Color.alpha(background) < 255) {
+            int themedBackground = ColorUtils.setAlphaComponent(DraculaPalette.themedBackground(), 255);
+            background = ColorUtils.compositeColors(background, themedBackground);
+        }
+        if (ColorUtils.calculateContrast(defaultBlockCursorColor, background) >= MIN_BLOCK_CURSOR_CONTRAST) {
+            return defaultBlockCursorColor;
+        }
+
+        // Reverse video can paint the configured cursor color as the cell background.
+        int alpha = Color.alpha(defaultBlockCursorColor);
+        int foregroundTint = ColorUtils.setAlphaComponent(style.getEffectiveForegroundColor(), alpha);
+        if (ColorUtils.calculateContrast(foregroundTint, background) >= MIN_BLOCK_CURSOR_CONTRAST) {
+            return foregroundTint;
+        }
+        int darkTint = ColorUtils.setAlphaComponent(Color.BLACK, alpha);
+        int lightTint = ColorUtils.setAlphaComponent(Color.WHITE, alpha);
+        return ColorUtils.calculateContrast(darkTint, background) >= ColorUtils.calculateContrast(lightTint, background)
+                ? darkTint : lightTint;
+    }
+
+    private void setCursorBounds(LineModel model, int row, int offset) {
+        int lineStart = model.lineStart(row);
+        int lineEnd = model.lineEnd(row);
+        int column = TerminalSelectionGeometry.columnAtOffset(model.text, lineStart, lineEnd, offset);
         float left = originX + column * cellStepPx;
+        float top = originY + row * rowHeightPx;
+        float bottom = top + rowHeightPx;
+        float barWidth = Math.max(2f, textSizePx / 10f);
         switch (cursorShape) {
-            case BLOCK: {
-                // A translucent block keeps the glyph readable without a second text pass.
-                int color = cursorPaint.getColor();
-                cursorPaint.setColor((color & 0x00ffffff) | 0x66000000);
-                canvas.drawRect(left, top, left + cellStepPx, bottom, cursorPaint);
-                cursorPaint.setColor(color);
+            case BLOCK:
+                int cells = TerminalSelectionGeometry.cellWidthAtOffset(model.text, lineStart, lineEnd, offset);
+                cursorBounds.set(left, top, left + cells * cellStepPx, bottom);
                 break;
-            }
             case UNDERLINE:
-                canvas.drawRect(left, bottom - barWidth, left + cellStepPx, bottom, cursorPaint);
+                float thickness = Math.max(2f, rowHeightPx * 0.1f);
+                cursorBounds.set(left, bottom - thickness, left + cellStepPx, bottom);
                 break;
             case BAR:
             case DEFAULT:
             default:
-                canvas.drawRect(left, top, left + barWidth, bottom, cursorPaint);
+                cursorBounds.set(left, top, left + barWidth, bottom);
                 break;
         }
     }

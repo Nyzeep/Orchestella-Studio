@@ -50,6 +50,7 @@ public class TerminalInputConnection implements InputConnection {
     private IntPredicate contextMenuHandler;
     private Predicate<String> bulkCommitHandler;
     private ComposingListener composingListener;
+    private Runnable onInputWritten;
     private Runnable onHostCompositionCancelled;
     private boolean closed;
     private int pendingDeadAccent;
@@ -75,6 +76,10 @@ public class TerminalInputConnection implements InputConnection {
     public void setComposingListener(ComposingListener listener) {
         composingListener = listener;
         if (!composition.isEmpty()) publishComposition();
+    }
+
+    void setInputWrittenListener(Runnable listener) {
+        onInputWritten = listener;
     }
 
     void setHostCompositionCancelledListener(Runnable listener) {
@@ -116,6 +121,7 @@ public class TerminalInputConnection implements InputConnection {
         value = value.replace("\u001b", "");
         if (bracketedPaste.getAsBoolean()) value = "\u001b[200~" + value + "\u001b[201~";
         boolean sent = !closed && sink.trySendBytes(value.getBytes(StandardCharsets.UTF_8));
+        if (sent && onInputWritten != null) onInputWritten.run();
         notifyHostCompositionCancelled(wasComposing);
         return sent;
     }
@@ -429,6 +435,7 @@ public class TerminalInputConnection implements InputConnection {
     private boolean writeUtf8(String text) {
         if (closed) return false;
         sink.sendBytes(text.getBytes(StandardCharsets.UTF_8));
+        if (onInputWritten != null) onInputWritten.run();
         return true;
     }
 
@@ -605,6 +612,7 @@ public class TerminalInputConnection implements InputConnection {
         if (!keepDeadKey) pendingDeadAccent = 0;
         clearComposition();
         composingListener = null;
+        onInputWritten = null;
         onHostCompositionCancelled = null;
         bulkCommitHandler = null;
         contextMenuHandler = null;
