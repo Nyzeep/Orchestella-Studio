@@ -10,7 +10,10 @@ import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.SurroundingText;
+import io.github.nyzeep.orchestella.terminal.ImeCompositionBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.function.IntPredicate;
+import java.util.function.Predicate;
 
 /**
  * Direct native terminal {@link InputConnection} streaming typed characters, control codes,
@@ -32,17 +35,26 @@ public class TerminalInputConnection implements InputConnection {
     public static final byte ASCII_DEL = 0x7F;
     public static final byte ASCII_CR = 0x0D;
     public static final byte ASCII_TAB = 0x09;
-    private static final byte[] FORWARD_DEL_SEQUENCE = "\u001B[3~".getBytes(StandardCharsets.UTF_8);
+    private static final int[] FUNCTION_TILDE_KEYS = {15, 17, 18, 19, 20, 21, 23, 24};
+
+    @FunctionalInterface
+    public interface ComposingListener {
+        void onComposingChanged(String text, int cursorUtf16);
+    }
 
     private final TerminalInputSink sink;
     private final StickyModifierStateMachine stickyStateMachine;
-    private final io.github.nyzeep.orchestella.terminal.ImeCompositionBuffer composition =
-            new io.github.nyzeep.orchestella.terminal.ImeCompositionBuffer();
+    private final ImeCompositionBuffer composition = new ImeCompositionBuffer();
     private java.util.function.BooleanSupplier applicationCursorKeys = () -> false;
     private java.util.function.BooleanSupplier bracketedPaste = () -> false;
-    private java.util.function.IntPredicate contextMenuHandler = id -> false;
+    private IntPredicate contextMenuHandler;
+    private Predicate<String> bulkCommitHandler;
+    private ComposingListener composingListener;
+    private Runnable onHostCompositionCancelled;
     private boolean closed;
     private int pendingDeadAccent;
+    private int suppressedEnterKey = KeyEvent.KEYCODE_UNKNOWN;
+    private int localDeleteKey = KeyEvent.KEYCODE_UNKNOWN;
     private final java.util.function.IntBinaryOperator deadCharacterResolver;
 
     public void setTerminalModes(java.util.function.BooleanSupplier applicationCursorKeys,
@@ -51,20 +63,61 @@ public class TerminalInputConnection implements InputConnection {
         this.bracketedPaste = bracketedPaste;
     }
 
-    public void setContextMenuHandler(java.util.function.IntPredicate handler) {
+    public void setContextMenuHandler(IntPredicate handler) {
         contextMenuHandler = handler;
+    }
+
+    /** An IME can deliver clipboard text via commitText with no paste action or source marker. */
+    public void setBulkCommitHandler(Predicate<String> handler) {
+        bulkCommitHandler = handler;
+    }
+
+    public void setComposingListener(ComposingListener listener) {
+        composingListener = listener;
+        if (!composition.isEmpty()) publishComposition();
+    }
+
+    void setHostCompositionCancelledListener(Runnable listener) {
+        onHostCompositionCancelled = listener;
+    }
+
+    void continueKeyPressesFrom(TerminalInputConnection previous) {
+        pendingDeadAccent = previous.pendingDeadAccent;
+        suppressedEnterKey = previous.suppressedEnterKey;
+        localDeleteKey = previous.localDeleteKey;
+    }
+
+    /** Discards local editing state when the terminal no longer owns an active composition. */
+    public void cancelComposition() {
+        pendingDeadAccent = 0;
+        clearComposition();
+    }
+
+    private void clearComposition() {
+        if (composition.isEmpty()) return;
+        composition.clear();
+        publishComposition();
+    }
+
+    private void publishComposition() {
+        if (composingListener != null) {
+            composingListener.onComposingChanged(composition.value(), composition.cursor());
+        }
     }
 
     /** Paste bypasses sticky shortcuts and is framed only when the guest enabled DECSET 2004. */
     public boolean pasteText(CharSequence text) {
         if (closed || sink == null) return false;
         if (text == null || text.length() == 0) return true;
-        finishComposingText();
+        boolean wasComposing = !composition.isEmpty();
+        cancelComposition();
         String value = text.toString().replace("\r\n", "\r").replace('\n', '\r');
         // ESC must not be able to terminate a bracketed paste early.
         value = value.replace("\u001b", "");
         if (bracketedPaste.getAsBoolean()) value = "\u001b[200~" + value + "\u001b[201~";
-        return sink.trySendBytes(value.getBytes(StandardCharsets.UTF_8));
+        boolean sent = !closed && sink.trySendBytes(value.getBytes(StandardCharsets.UTF_8));
+        notifyHostCompositionCancelled(wasComposing);
+        return sent;
     }
 
     public TerminalInputConnection(TerminalInputSink sink, StickyModifierStateMachine stickyStateMachine) {
@@ -91,35 +144,60 @@ public class TerminalInputConnection implements InputConnection {
 
     @Override
     public boolean commitText(CharSequence text, int newCursorPosition) {
+        // A candidate belongs to the IME. Keep sticky shortcuts armed for the next terminal key.
+        return commitInputText(text, bulkCommitHandler, composition.isEmpty());
+    }
+
+    boolean commitTerminalText(CharSequence text) {
+        boolean wasComposing = !composition.isEmpty();
+        boolean sent = commitInputText(text, null, true);
+        notifyHostCompositionCancelled(wasComposing);
+        return sent;
+    }
+
+    private void notifyHostCompositionCancelled(boolean wasComposing) {
+        if (wasComposing && composition.isEmpty() && onHostCompositionCancelled != null) {
+            onHostCompositionCancelled.run();
+        }
+    }
+
+    private boolean commitInputText(CharSequence text, Predicate<String> interceptor, boolean applyStickyModifiers) {
         if (closed) return false;
-        if (text == null || text.length() == 0) {
-            composition.clear();
+        cancelComposition();
+        if (closed) return false;
+        if (text == null || text.length() == 0) return true;
+        if (sink == null) return false;
+        String value = text.toString();
+        if (interceptor != null && interceptor.test(value)) {
             return true;
         }
-        if (sink == null) return false;
-        composition.clear();
-        String value = text.toString().replace("\r\n", "\r").replace('\n', '\r');
-        if (stickyStateMachine == null
-                || (!stickyStateMachine.isCtrlActive() && !stickyStateMachine.isAltActive())) {
-            sink.sendBytes(value.getBytes(StandardCharsets.UTF_8));
-            return true;
+        value = value.replace("\r\n", "\r").replace('\n', '\r');
+        if (!applyStickyModifiers || (!stickyCtrl() && !stickyAlt())) {
+            return writeUtf8(value);
         }
         for (int offset = 0; offset < value.length();) {
             int codePoint = value.codePointAt(offset);
-            writeCodePoint(codePoint, false, false);
+            if (!writeCodePoint(codePoint, false, false)) return false;
             offset += Character.charCount(codePoint);
         }
         return true;
     }
 
-    private void writeCodePoint(int codePoint, boolean ctrl, boolean alt) {
-        ctrl |= stickyStateMachine != null && stickyStateMachine.isCtrlActive();
-        alt |= stickyStateMachine != null && stickyStateMachine.isAltActive();
+    private boolean writeCodePoint(int codePoint, boolean ctrl, boolean alt) {
+        ctrl |= stickyCtrl();
+        alt |= stickyAlt();
         if (codePoint == '\n') codePoint = '\r';
         if (ctrl) codePoint = StickyModifierStateMachine.toControlCodePoint(codePoint);
         String value = (alt ? "\u001b" : "") + new String(Character.toChars(codePoint));
-        sink.sendBytes(value.getBytes(StandardCharsets.UTF_8));
-        consumeModifiers();
+        return writeKeySequence(value);
+    }
+
+    private boolean stickyCtrl() {
+        return stickyStateMachine != null && stickyStateMachine.isCtrlActive();
+    }
+
+    private boolean stickyAlt() {
+        return stickyStateMachine != null && stickyStateMachine.isAltActive();
     }
 
     private void consumeModifiers() {
@@ -133,10 +211,27 @@ public class TerminalInputConnection implements InputConnection {
 
     private boolean deleteText(int beforeLength, int afterLength, boolean codePoints) {
         if (closed || sink == null || beforeLength < 0 || afterLength < 0) return false;
-        int[] remaining = composition.delete(beforeLength, afterLength, codePoints);
-        for (int i = 0; i < remaining[0]; i++) sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL);
-        for (int i = 0; i < remaining[1]; i++) sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL);
+        if (beforeLength > 0 && pendingDeadAccent != 0) {
+            pendingDeadAccent = 0;
+            beforeLength--;
+        }
+        int[] remaining = deleteComposition(beforeLength, afterLength, codePoints);
+        for (int i = 0; i < remaining[0]; i++) {
+            String sequence = terminalKeySequence(KeyEvent.KEYCODE_DEL, stickyCtrl(), stickyAlt(), false);
+            if (!writeKeySequence(sequence)) return false;
+        }
+        for (int i = 0; i < remaining[1]; i++) {
+            String sequence = terminalKeySequence(KeyEvent.KEYCODE_FORWARD_DEL, stickyCtrl(), stickyAlt(), false);
+            if (!writeKeySequence(sequence)) return false;
+        }
         return true;
+    }
+
+    private int[] deleteComposition(int before, int after, boolean codePoints) {
+        int length = composition.length();
+        int[] remaining = composition.delete(before, after, codePoints);
+        if (composition.length() != length) publishComposition();
+        return remaining;
     }
 
     @Override
@@ -161,7 +256,9 @@ public class TerminalInputConnection implements InputConnection {
     private static boolean isHandledTerminalKeyCode(int keyCode) {
         return keyCode == KeyEvent.KEYCODE_DEL
                 || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
                 || keyCode == KeyEvent.KEYCODE_TAB
+                || keyCode == KeyEvent.KEYCODE_INSERT
                 || keyCode == KeyEvent.KEYCODE_FORWARD_DEL
                 || keyCode == KeyEvent.KEYCODE_DPAD_UP
                 || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
@@ -171,24 +268,55 @@ public class TerminalInputConnection implements InputConnection {
                 || keyCode == KeyEvent.KEYCODE_PAGE_DOWN
                 || keyCode == KeyEvent.KEYCODE_MOVE_HOME
                 || keyCode == KeyEvent.KEYCODE_MOVE_END
-                || keyCode == KeyEvent.KEYCODE_ESCAPE;
+                || keyCode == KeyEvent.KEYCODE_ESCAPE
+                || (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12);
     }
 
     public boolean sendKey(int action, int keyCode, int unicode) {
         return handleKeyEvent(action, keyCode, unicode, false, false);
     }
 
+    static boolean isClipboardShortcut(KeyEvent event) {
+        return event != null && clipboardShortcutAction(event.getKeyCode(), event.getMetaState()) != 0;
+    }
+
+    private static int clipboardShortcutAction(int keyCode, int meta) {
+        if ((meta & KeyEvent.META_CTRL_MASK) == 0 || (meta & KeyEvent.META_SHIFT_MASK) == 0) return 0;
+        return switch (keyCode) {
+            case KeyEvent.KEYCODE_C -> android.R.id.copy;
+            case KeyEvent.KEYCODE_V -> android.R.id.paste;
+            default -> 0;
+        };
+    }
+
     @Override
     public boolean sendKeyEvent(KeyEvent event) {
-        if (sink == null || event == null) {
+        if (closed || sink == null || event == null) {
             return false;
         }
         try {
             int action = event.getAction();
             int keyCode = event.getKeyCode();
+            int meta = event.getMetaState();
+            boolean repeating = action == KeyEvent.ACTION_DOWN && event.getRepeatCount() > 0;
+            boolean enterConsumed = suppressedEnterKey != KeyEvent.KEYCODE_UNKNOWN && keyCode == suppressedEnterKey;
+            if (repeating && (enterConsumed || (contextMenuHandler != null && isClipboardShortcut(event)))) {
+                return true;
+            }
+            if (enterConsumed) suppressedEnterKey = KeyEvent.KEYCODE_UNKNOWN;
+            if (localDeleteKey != KeyEvent.KEYCODE_UNKNOWN && keyCode == localDeleteKey) {
+                if (repeating) {
+                    // A press that started in preedit stays local until the key is released.
+                    boolean wasComposing = !composition.isEmpty();
+                    deleteLocalKey(keyCode);
+                    notifyHostCompositionCancelled(wasComposing);
+                    return true;
+                }
+                localDeleteKey = KeyEvent.KEYCODE_UNKNOWN;
+            }
             // Android's modified unicode can be zero for Ctrl keys, and Alt may compose
             // a layout character. Encode the terminal modifiers ourselves from the base key.
-            return sendKeyEvent(action, keyCode, event.getMetaState(), event::getUnicodeChar);
+            return sendKeyEvent(action, keyCode, meta, event::getUnicodeChar);
         } catch (Exception e) {
             return false;
         }
@@ -199,14 +327,19 @@ public class TerminalInputConnection implements InputConnection {
             java.util.function.IntUnaryOperator unicodeResolver) {
         if (closed || sink == null || unicodeResolver == null) return false;
         boolean ctrl = (meta & KeyEvent.META_CTRL_MASK) != 0;
+        boolean shift = (meta & KeyEvent.META_SHIFT_MASK) != 0;
+        int clipboardAction = contextMenuHandler == null ? 0 : clipboardShortcutAction(keyCode, meta);
+        if (clipboardAction != 0) {
+            if (action == KeyEvent.ACTION_DOWN) performContextMenuAction(clipboardAction);
+            return action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP;
+        }
         boolean altGr = (meta & KeyEvent.META_ALT_RIGHT_ON) != 0
                 && (meta & KeyEvent.META_ALT_LEFT_ON) == 0 && !ctrl;
         int layoutMeta = meta & ~KeyEvent.META_CTRL_MASK;
         if (!altGr) layoutMeta &= ~KeyEvent.META_ALT_MASK;
         int unicode = unicodeResolver.applyAsInt(layoutMeta);
         return handleKeyEvent(action, keyCode, unicode, ctrl,
-                !altGr && (meta & KeyEvent.META_ALT_MASK) != 0,
-                (meta & KeyEvent.META_SHIFT_MASK) != 0);
+                !altGr && (meta & KeyEvent.META_ALT_MASK) != 0, shift);
     }
 
     public boolean handleKeyEvent(int action, int keyCode, int unicode, boolean isCtrl, boolean isAlt) {
@@ -218,15 +351,96 @@ public class TerminalInputConnection implements InputConnection {
         if (closed || sink == null || isSystemKey(keyCode)) return false;
         if (action == KeyEvent.ACTION_UP) return isHandledTerminalKeyCode(keyCode) || unicode != 0;
         if (action != KeyEvent.ACTION_DOWN) return false;
-        ctrl |= stickyStateMachine != null && stickyStateMachine.isCtrlActive();
-        alt |= stickyStateMachine != null && stickyStateMachine.isAltActive();
+        boolean wasComposing = !composition.isEmpty();
+        boolean handled = handleTerminalKeyDown(keyCode, unicode, ctrl, alt, shift);
+        notifyHostCompositionCancelled(wasComposing);
+        return handled;
+    }
+
+    private boolean handleTerminalKeyDown(int keyCode, int unicode, boolean ctrl, boolean alt, boolean shift) {
+        ctrl |= stickyCtrl();
+        alt |= stickyAlt();
+
+        if (!composition.isEmpty()
+                && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            // A raw Enter that bypassed the IME cannot select a candidate or submit the guest line.
+            cancelComposition();
+            suppressedEnterKey = keyCode;
+            return true;
+        }
+        if (!ctrl && !alt && (!shift || keyCode == KeyEvent.KEYCODE_DEL) && deleteLocalKey(keyCode)) {
+            localDeleteKey = keyCode;
+            return true;
+        }
+
+        String sequence = terminalKeySequence(keyCode, ctrl, alt, shift);
+        if (sequence != null) {
+            cancelComposition();
+            return writeKeySequence(sequence);
+        }
+        if (unicode == 0 && keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+            unicode = (shift ? 'A' : 'a') + keyCode - KeyEvent.KEYCODE_A;
+        }
+        if ((unicode & android.view.KeyCharacterMap.COMBINING_ACCENT) != 0) {
+            int accent = unicode & android.view.KeyCharacterMap.COMBINING_ACCENT_MASK;
+            if (!isUnicodeScalar(accent)) return false;
+            clearComposition();
+            if (closed) return false;
+            if (pendingDeadAccent == accent) {
+                pendingDeadAccent = 0;
+                return writeCodePoint(accent, ctrl, alt);
+            }
+            if (pendingDeadAccent != 0 && !writeCodePoint(pendingDeadAccent, false, false)) return false;
+            pendingDeadAccent = accent;
+            return true;
+        }
+        if (unicode == 0 || !isUnicodeScalar(unicode)) return false;
+        clearComposition();
+        if (pendingDeadAccent != 0) {
+            int accent = pendingDeadAccent;
+            pendingDeadAccent = 0;
+            if (!ctrl && !alt) {
+                int combined = deadCharacterResolver.applyAsInt(accent, unicode);
+                if (combined != 0 && isUnicodeScalar(combined)) unicode = combined;
+                else if (!writeCodePoint(accent, false, false)) return false;
+            }
+        }
+        return writeCodePoint(unicode, ctrl, alt);
+    }
+
+    private boolean deleteLocalKey(int keyCode) {
+        boolean backward = keyCode == KeyEvent.KEYCODE_DEL;
+        if (!backward && keyCode != KeyEvent.KEYCODE_FORWARD_DEL) return false;
+        if (backward && pendingDeadAccent != 0) {
+            pendingDeadAccent = 0;
+            return true;
+        }
+        if (composition.isEmpty()) return false;
+        deleteComposition(backward ? 1 : 0, backward ? 0 : 1, true);
+        return true;
+    }
+
+    private boolean writeKeySequence(String sequence) {
+        if (!writeUtf8(sequence)) return false;
+        consumeModifiers();
+        return true;
+    }
+
+    private boolean writeUtf8(String text) {
+        if (closed) return false;
+        sink.sendBytes(text.getBytes(StandardCharsets.UTF_8));
+        return true;
+    }
+
+    private String terminalKeySequence(int keyCode, boolean ctrl, boolean alt, boolean shift) {
         int modifier = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
         String sequence = null;
         String finalKey = null;
         int tildeKey = 0;
         switch (keyCode) {
             case KeyEvent.KEYCODE_DEL: sequence = (alt ? "\u001b" : "") + (ctrl ? "\b" : "\u007f"); break;
-            case KeyEvent.KEYCODE_ENTER: sequence = (alt ? "\u001b" : "") + "\r"; break;
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: sequence = (alt ? "\u001b" : "") + "\r"; break;
             case KeyEvent.KEYCODE_TAB: sequence = shift ? "\u001b[Z" : (alt ? "\u001b\t" : "\t"); break;
             case KeyEvent.KEYCODE_ESCAPE: sequence = alt ? "\u001b\u001b" : "\u001b"; break;
             case KeyEvent.KEYCODE_DPAD_UP: finalKey = "A"; break;
@@ -250,45 +464,11 @@ public class TerminalInputConnection implements InputConnection {
             int index = keyCode - KeyEvent.KEYCODE_F1;
             if (index < 4) sequence = (modifier == 1 ? "\u001bO" : "\u001b[1;" + modifier) + (char) ('P' + index);
             else {
-                int number = new int[]{15, 17, 18, 19, 20, 21, 23, 24}[index - 4];
+                int number = FUNCTION_TILDE_KEYS[index - 4];
                 sequence = "\u001b[" + number + (modifier == 1 ? "" : ";" + modifier) + "~";
             }
         }
-        if (sequence != null) {
-            pendingDeadAccent = 0;
-            finishComposingText();
-            sink.sendBytes(sequence.getBytes(StandardCharsets.UTF_8));
-            consumeModifiers();
-            return true;
-        }
-        if (unicode == 0 && keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z)
-            unicode = 'a' + keyCode - KeyEvent.KEYCODE_A;
-        if ((unicode & android.view.KeyCharacterMap.COMBINING_ACCENT) != 0) {
-            int accent = unicode & android.view.KeyCharacterMap.COMBINING_ACCENT_MASK;
-            if (!isUnicodeScalar(accent)) return false;
-            finishComposingText();
-            if (pendingDeadAccent == accent) {
-                pendingDeadAccent = 0;
-                writeCodePoint(accent, ctrl, alt);
-            } else {
-                if (pendingDeadAccent != 0) writeCodePoint(pendingDeadAccent, false, false);
-                pendingDeadAccent = accent;
-            }
-            return true;
-        }
-        if (unicode == 0 || !isUnicodeScalar(unicode)) return false;
-        finishComposingText();
-        if (pendingDeadAccent != 0) {
-            int accent = pendingDeadAccent;
-            pendingDeadAccent = 0;
-            if (!ctrl && !alt) {
-                int combined = deadCharacterResolver.applyAsInt(accent, unicode);
-                if (combined != 0 && isUnicodeScalar(combined)) unicode = combined;
-                else writeCodePoint(accent, false, false);
-            }
-        }
-        writeCodePoint(unicode, ctrl, alt);
-        return true;
+        return sequence;
     }
 
     private static boolean isUnicodeScalar(int value) {
@@ -329,13 +509,15 @@ public class TerminalInputConnection implements InputConnection {
     @Override
     public boolean setComposingText(CharSequence text, int newCursorPosition) {
         if (closed) return false;
+        pendingDeadAccent = 0;
         composition.replace(text, newCursorPosition);
+        publishComposition();
         return true;
     }
 
     @Override
     public boolean setComposingRegion(int start, int end) {
-        return true;
+        return !closed;
     }
 
     @Override
@@ -361,12 +543,16 @@ public class TerminalInputConnection implements InputConnection {
 
     @Override
     public boolean setSelection(int start, int end) {
-        return composition.select(start, end);
+        if (closed) return false;
+        int previous = composition.cursor();
+        if (!composition.select(start, end)) return false;
+        if (previous != end) publishComposition();
+        return true;
     }
 
     @Override
     public boolean performContextMenuAction(int id) {
-        return !closed && contextMenuHandler.test(id);
+        return !closed && contextMenuHandler != null && contextMenuHandler.test(id);
     }
 
     @Override
@@ -406,9 +592,22 @@ public class TerminalInputConnection implements InputConnection {
 
     @Override
     public void closeConnection() {
-        composition.clear();
-        pendingDeadAccent = 0;
+        closeConnection(false);
+    }
+
+    void retireForImeRestart() {
+        closeConnection(true);
+    }
+
+    private void closeConnection(boolean keepDeadKey) {
+        if (closed) return;
         closed = true;
+        if (!keepDeadKey) pendingDeadAccent = 0;
+        clearComposition();
+        composingListener = null;
+        onHostCompositionCancelled = null;
+        bulkCommitHandler = null;
+        contextMenuHandler = null;
     }
 
     @Override

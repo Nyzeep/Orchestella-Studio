@@ -20,6 +20,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
 import io.github.nyzeep.orchestella.ui.motion.OrchestellaMotion
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigPreferences
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigSections
@@ -145,6 +146,12 @@ class SettingsSubActivity : AppCompatActivity() {
 
         ThemeApplier.bind(this)
         playContainerTransformEntrance()
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        // 视图状态恢复后再绑定响铃开关，以当前偏好为准。
+        if (currentSection == SECTION_ADVANCED) setupTerminalBellSection()
     }
 
     override fun onResume() {
@@ -670,15 +677,13 @@ class SettingsSubActivity : AppCompatActivity() {
     }
 
     /**
-     * W2-02：终端两开关（屏幕常亮 + Canvas 渲染器实验开关）。UI 只读写同一
-     * SettingsManager key；TerminalActivity 的 appearanceListener 会在任意
-     * 偏好变化时重放 applyAppearance，设置页无需跨 Activity 通知。
+     * 终端显示开关共享 SettingsManager，TerminalActivity 在偏好变化时应用设置。
      */
     private fun setupTerminalSection() {
-        val keepScreenOn = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
+        val keepScreenOn = findViewById<MaterialSwitch>(
             R.id.switch_settings_terminal_keep_screen_on
         ) ?: return
-        val canvasRenderer = findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
+        val canvasRenderer = findViewById<MaterialSwitch>(
             R.id.switch_settings_terminal_canvas_renderer
         ) ?: return
         // Assign state before the listener so a re-run never re-persists.
@@ -689,6 +694,21 @@ class SettingsSubActivity : AppCompatActivity() {
         canvasRenderer.isChecked = settingsManager.isTerminalCanvasRendererEnabled
         canvasRenderer.setOnCheckedChangeListener { _, isChecked ->
             settingsManager.isTerminalCanvasRendererEnabled = isChecked
+        }
+    }
+
+    private fun setupTerminalBellSection() {
+        findViewById<MaterialSwitch>(R.id.switch_settings_terminal_bell_haptic)?.apply {
+            isChecked = settingsManager.isTerminalBellHapticEnabled
+            setOnCheckedChangeListener { _, checked ->
+                settingsManager.isTerminalBellHapticEnabled = checked
+            }
+        }
+        findViewById<MaterialSwitch>(R.id.switch_settings_terminal_bell_flash)?.apply {
+            isChecked = settingsManager.isTerminalBellFlashEnabled
+            setOnCheckedChangeListener { _, checked ->
+                settingsManager.isTerminalBellFlashEnabled = checked
+            }
         }
     }
 }

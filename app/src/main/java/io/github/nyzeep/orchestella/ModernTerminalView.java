@@ -35,6 +35,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 import io.github.nyzeep.orchestella.terminal.TerminalCanvasAccessibilityHelper;
 import io.github.nyzeep.orchestella.terminal.TerminalCanvasRenderer;
+import io.github.nyzeep.orchestella.terminal.TerminalBellFeedback;
+import io.github.nyzeep.orchestella.terminal.TerminalPasteGuard;
 import io.github.nyzeep.orchestella.terminal.TerminalScreenModel;
 import io.github.nyzeep.orchestella.terminal.TerminalSelectionGeometry;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
@@ -46,8 +48,11 @@ public class ModernTerminalView extends ScrollView {
     private TerminalScreenModel screen = new TerminalScreenModel(80, 24);
     private boolean sessionScreen;
     private boolean sessionRenderPending;
-    /** A frame held back by {@code DECSET 2026} and still owed to the canvas/TextView. */
-    private boolean renderDeferred;
+    private boolean synchronizedOutputTimeoutScheduled;
+    private final Runnable synchronizedOutputTimeout = () -> {
+        synchronizedOutputTimeoutScheduled = false;
+        renderScreen(false);
+    };
     private final java.util.concurrent.ConcurrentLinkedQueue<String> pendingChunks =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final java.util.concurrent.atomic.AtomicBoolean flushScheduled =
@@ -63,6 +68,11 @@ public class ModernTerminalView extends ScrollView {
     private StickyModifierStateMachine stickyStateMachine;
     private TerminalInputConnection currentInputConnection;
     private boolean inputEnabled = true;
+    private boolean pasteConfirmationVisible;
+    private long pasteTargetGeneration;
+    private final TerminalCompositionOverlay compositionOverlay = new TerminalCompositionOverlay();
+    private final TerminalBellFeedback bellFeedback = new TerminalBellFeedback(this);
+    private boolean bellForeground;
     private final io.github.nyzeep.orchestella.terminal.TerminalScrollState scrollState =
             new io.github.nyzeep.orchestella.terminal.TerminalScrollState();
     private boolean selecting;
@@ -79,6 +89,9 @@ public class ModernTerminalView extends ScrollView {
     private boolean cursorEnabled = true;
     private boolean cursorVisible = true;
     private boolean cursorBlinkEnabled = true;
+    private boolean presentedCursorVisible = true;
+    private boolean presentedAlternateScreen;
+    private TerminalScreenModel.CursorShape presentedCursorShape = TerminalScreenModel.CursorShape.DEFAULT;
     private boolean suppressResponses;
     private int cursorOffset;
     private long lastEvictedHistoryRows;
@@ -96,6 +109,7 @@ public class ModernTerminalView extends ScrollView {
     private TerminalCanvasView canvasView;
     private TerminalCanvasAccessibilityHelper canvasAccessibility;
     private boolean canvasRenderingEnabled;
+    private TerminalScreenModel.Snapshot presentedSnapshot;
     private TerminalCanvasRenderer.LineModel canvasModel;
     private TerminalScreenModel.Snapshot canvasSnapshot;
     private java.util.List<TerminalScreenModel.Snapshot.CommandRange> lastCommandRanges = java.util.List.of();
@@ -124,6 +138,7 @@ public class ModernTerminalView extends ScrollView {
     public ModernTerminalView(Context context, AttributeSet attrs, int style) { super(context, attrs, style); init(context); }
 
     public void setInputSink(TerminalInputSink sink) {
+        if (inputSink != sink) pasteTargetGeneration++;
         inputSink = sink;
         resetInputConnection();
     }
@@ -139,21 +154,27 @@ public class ModernTerminalView extends ScrollView {
     }
 
     public void setSessionScreen(TerminalScreenModel model) {
+        pasteTargetGeneration++;
+        bellFeedback.setActiveScreen(null);
+        resetInputConnection();
+        if (selectionActionMode != null) selectionActionMode.finish();
         if (model != null && sessionScreen && screen == model) {
-            resetInputConnection();
             updateTerminalSize();
             renderScreen();
+            restartFocusedInput();
+            updateBellScreen();
             return;
         }
         sessionScreen = model != null;
         screen = model != null ? model : new TerminalScreenModel(screen.columns(), screen.rows());
-        resetInputConnection();
         if (canvasSelectionActive) clearCanvasSelection();
+        clearPresentedScreen();
         scrollState.follow();
         lastDisplayEpoch = screen.displayEpoch();
-        lastEvictedHistoryRows = screen.displaySnapshot().evictedHistoryRows;
+        lastEvictedHistoryRows = 0;
         pendingChunks.clear();
         sessionRenderPending = false;
+        cancelSynchronizedOutputTimeout();
         mainHandler.removeCallbacks(flushTask);
         flushScheduled.set(false);
         if (!sessionScreen) screen.setResponseSink(response -> {
@@ -161,18 +182,41 @@ public class ModernTerminalView extends ScrollView {
         });
         updateTerminalSize();
         renderScreen();
+        restartFocusedInput();
+        updateBellScreen();
     }
 
     public int getTerminalColumns() { return screen.columns(); }
     public int getTerminalRows() { return screen.rows(); }
     public TerminalInputConnection getCurrentInputConnection() { return ensureInputConnection(); }
+    long pasteTargetGeneration() { return pasteTargetGeneration; }
+
+    private boolean canWriteTerminalInput() {
+        return inputEnabled && !pasteConfirmationVisible && inputSink != null;
+    }
 
     private TerminalInputConnection ensureInputConnection() {
-        if (!inputEnabled || inputSink == null) return null;
+        if (!canWriteTerminalInput()) return null;
         if (currentInputConnection == null || currentInputConnection.isClosed()) {
-            currentInputConnection = new TerminalInputConnection(inputSink, stickyStateMachine);
-            currentInputConnection.setTerminalModes(screen::isApplicationCursorKeys, screen::isBracketedPaste);
-            currentInputConnection.setContextMenuHandler(this::performTerminalContextAction);
+            TerminalInputConnection connection = new TerminalInputConnection(inputSink, stickyStateMachine);
+            if (currentInputConnection != null) connection.continueKeyPressesFrom(currentInputConnection);
+            connection.setTerminalModes(screen::isApplicationCursorKeys, screen::isBracketedPaste);
+            connection.setContextMenuHandler(this::performTerminalContextAction);
+            connection.setBulkCommitHandler(this::interceptBulkImeCommit);
+            connection.setHostCompositionCancelledListener(() -> {
+                if (currentInputConnection != connection) return;
+                connection.retireForImeRestart();
+                // Preserve hardware key state across the IME restart. All text
+                // and callbacks from this retired binding are discarded.
+                restartFocusedInput();
+            });
+            connection.setComposingListener((text, cursor) -> {
+                if (connection == currentInputConnection) {
+                    boolean show = !selecting && isFocused() && (!isAttachedToWindow() || hasWindowFocus());
+                    if (compositionOverlay.update(show ? text : "", show ? cursor : 0)) invalidateActiveView();
+                }
+            });
+            currentInputConnection = connection;
         }
         return currentInputConnection;
     }
@@ -180,16 +224,40 @@ public class ModernTerminalView extends ScrollView {
     private void resetInputConnection() {
         if (currentInputConnection != null) currentInputConnection.closeConnection();
         currentInputConnection = null;
+        if (compositionOverlay.update("", 0)) invalidateActiveView();
+    }
+
+    private void restartFocusedInput() {
+        if (!onCheckIsTextEditor() || !isFocused() || !isAttachedToWindow()) return;
+        InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+        if (imm != null) imm.restartInput(this);
     }
 
     public void setTerminalInputEnabled(boolean enabled) {
+        boolean changed = inputEnabled != enabled;
+        if (changed) pasteTargetGeneration++;
         inputEnabled = enabled;
         setCursorEnabled(enabled);
         if (!enabled) {
             resetInputConnection();
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(getWindowToken(), 0);
+        } else if (changed) {
+            restartFocusedInput();
         }
+        updateBellScreen();
+    }
+
+    void setBellFeedbackEnabled(boolean haptic, boolean flash) { bellFeedback.setEnabled(haptic, flash); }
+
+    void setBellForeground(boolean foreground) {
+        bellForeground = foreground;
+        updateBellScreen();
+    }
+
+    private void updateBellScreen() {
+        bellFeedback.setActiveScreen(bellForeground && inputEnabled && sessionScreen
+                && isAttachedToWindow() && hasWindowFocus() ? screen : null);
     }
 
     // ── W2-02: Canvas renderer runtime switch, presentation probe, paste hook ──
@@ -221,7 +289,7 @@ public class ModernTerminalView extends ScrollView {
         }
         // Both paths rebuild from the same model, so content and scroll semantics stay identical.
         updateTerminalSize();
-        renderScreen();
+        if (!renderScreen() && presentedSnapshot != null) applyPresentedSnapshot();
     }
 
     /** Presentation probe fired once per content render's first draw (elapsedRealtimeNanos). */
@@ -279,36 +347,47 @@ public class ModernTerminalView extends ScrollView {
                 DraculaPalette.themedBackground(), DraculaPalette.themedForeground(), 0.35f);
     }
 
-    @Override public boolean onCheckIsTextEditor() { return inputEnabled; }
+    @Override public boolean onCheckIsTextEditor() { return inputEnabled && !pasteConfirmationVisible && !selecting; }
 
     @Override public InputConnection onCreateInputConnection(EditorInfo attributes) {
         if (attributes != null) {
-            attributes.inputType = android.text.InputType.TYPE_NULL;
+            attributes.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+            attributes.initialSelStart = 0;
+            attributes.initialSelEnd = 0;
             attributes.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                    | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+                    | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_ACTION_GO;
         }
-        resetInputConnection();
+        if (!onCheckIsTextEditor()) return null;
+        if (currentInputConnection != null) currentInputConnection.retireForImeRestart();
         return ensureInputConnection();
     }
 
     public void requestTerminalFocus() {
-        if (!inputEnabled || selecting) return;
-        requestFocus();
+        if (!onCheckIsTextEditor()) return;
+        boolean wasFocused = isFocused();
+        if (!requestFocus()) return;
+        if (wasFocused && (currentInputConnection == null || currentInputConnection.isClosed())) restartFocusedInput();
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
     }
 
+    @Override protected void onFocusChanged(boolean focused, int direction, Rect previouslyFocusedRect) {
+        super.onFocusChanged(focused, direction, previouslyFocusedRect);
+        if (!focused) resetInputConnection();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus) resetInputConnection();
+        updateBellScreen();
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (inputEnabled && event.isCtrlPressed() && event.isShiftPressed()
-                && (event.getKeyCode() == KeyEvent.KEYCODE_C || event.getKeyCode() == KeyEvent.KEYCODE_V)) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                if (event.getKeyCode() == KeyEvent.KEYCODE_C) copySelection(); else pasteFromClipboard();
-            }
-            return true;
-        }
+        if (pasteConfirmationVisible) return false;
+        boolean clipboardShortcut = TerminalInputConnection.isClipboardShortcut(event);
         TerminalInputConnection connection = ensureInputConnection();
-        if (!selecting && connection != null && connection.sendKeyEvent(event)) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) scrollToBottom();
+        if (connection != null && (!selecting || clipboardShortcut) && connection.sendKeyEvent(event)) {
+            if (!clipboardShortcut && event.getAction() == KeyEvent.ACTION_DOWN) scrollToBottom();
             return true;
         }
         return super.dispatchKeyEvent(event);
@@ -325,22 +404,46 @@ public class ModernTerminalView extends ScrollView {
     public boolean sendTerminalText(CharSequence text) {
         TerminalInputConnection connection = ensureInputConnection();
         if (connection == null) return false;
-        boolean sent = connection.commitText(text, 1);
+        boolean sent = connection.commitTerminalText(text);
         if (sent) scrollToBottom();
         return sent;
     }
 
     public boolean pasteFromClipboard() {
         ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-        TerminalInputConnection connection = ensureInputConnection();
-        if (clipboard == null || connection == null || !clipboard.hasPrimaryClip()) return false;
+        if (clipboard == null || ensureInputConnection() == null || !clipboard.hasPrimaryClip()) return false;
         ClipData clip = clipboard.getPrimaryClip();
         if (clip == null || clip.getItemCount() == 0) return false;
         CharSequence text = clip.getItemAt(0).coerceToText(getContext());
         if (text == null) return false;
-        // W2-02 hook: a multi-line paste confirmation can veto here and replay the
-        // paste later via sendTerminalText; null (default) pastes immediately.
-        if (pasteInterceptor != null && !pasteInterceptor.test(text.toString())) return false;
+        return requestPaste(text.toString());
+    }
+
+    private boolean interceptBulkImeCommit(String text) {
+        if (pasteInterceptor == null || !TerminalPasteGuard.requiresConfirmation(text)) return false;
+        requestPaste(text);
+        return true;
+    }
+
+    private boolean requestPaste(String text) {
+        if (text.isEmpty()) return false;
+        if (canvasSelectionActive) clearCanvasSelection();
+        else if (selectionActionMode != null) selectionActionMode.finish();
+        if (pasteInterceptor != null && !pasteInterceptor.test(text)) return true;
+        return pasteConfirmedText(text);
+    }
+
+    public boolean isBracketedPasteEnabled() { return screen.isBracketedPaste(); }
+
+    void setPasteConfirmationVisible(boolean visible) {
+        pasteConfirmationVisible = visible;
+        if (visible) resetInputConnection();
+    }
+
+    /** Sends approved clipboard content through terminal framing and escape filtering. */
+    public boolean pasteConfirmedText(String text) {
+        TerminalInputConnection connection = ensureInputConnection();
+        if (connection == null) return false;
         boolean sent = connection.pasteText(text);
         if (sent) scrollToBottom();
         return sent;
@@ -419,18 +522,27 @@ public class ModernTerminalView extends ScrollView {
         transcriptView.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
             @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) {
                 selecting = true;
+                resetInputConnection();
                 selectionActionMode = mode;
                 scrollState.selectionChanged(true, getScrollY());
                 transcriptView.invalidate();
+                addPasteMenuItem(menu);
                 return true;
             }
-            @Override public boolean onPrepareActionMode(ActionMode mode, Menu menu) { return false; }
-            @Override public boolean onActionItemClicked(ActionMode mode, MenuItem item) { return false; }
+            @Override public boolean onPrepareActionMode(ActionMode mode, Menu menu) {
+                return addPasteMenuItem(menu);
+            }
+            @Override public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+                return item.getItemId() == android.R.id.paste && pasteFromClipboard();
+            }
             @Override public void onDestroyActionMode(ActionMode mode) {
                 selecting = false;
                 selectionActionMode = null;
                 scrollState.selectionChanged(false, getScrollY());
-                post(() -> { renderScreen(); requestFocus(); });
+                post(() -> {
+                    renderScreen();
+                    if (onCheckIsTextEditor() && requestFocus()) restartFocusedInput();
+                });
             }
         });
         // W2-02: the Canvas child is built here but attached only when the runtime
@@ -557,7 +669,7 @@ public class ModernTerminalView extends ScrollView {
     private void restoreViewport() {
         if (activeContentView().isLayoutRequested()) return;
         viewportRestorePending = false;
-        int target = scrollState.targetY(maximumScrollY(), screen.isAlternateScreen());
+        int target = scrollState.targetY(maximumScrollY(), presentedAlternateScreen);
         if (target < 0 || userScrollAnimation) return;
         restoringViewport = true;
         scrollTo(0, target);
@@ -631,7 +743,7 @@ public class ModernTerminalView extends ScrollView {
         Runnable append = () -> {
             if (!sessionScreen) return;
             screen.append(text);
-            renderScreen();
+            renderScreen(false);
         };
         if (Looper.myLooper() == Looper.getMainLooper()) append.run();
         else mainHandler.post(append);
@@ -640,7 +752,7 @@ public class ModernTerminalView extends ScrollView {
     private void flushPendingOutput() {
         flushScheduled.set(false);
         String chunk;
-        boolean changed = sessionRenderPending || renderDeferred;
+        boolean changed = sessionRenderPending;
         sessionRenderPending = false;
         while ((chunk = pendingChunks.poll()) != null) {
             // Session screens share a model that their owner already writes to:
@@ -652,29 +764,49 @@ public class ModernTerminalView extends ScrollView {
             if (!sessionScreen) screen.append(chunk);
             changed = true;
         }
-        // W03-02: DECSET 2026 means "present this frame atomically". Hold the frame
-        // until the guest closes the block; the model keeps absorbing bytes, and the
-        // 200 ms guard inside the model bounds the wait so a broken guest cannot freeze
-        // the view. Retrying on the flush tick means the frame lands within one tick of
-        // `CSI ? 2026 l` (or of the guard expiring).
-        if (changed && screen.isSynchronizedOutputActive()) {
-            renderDeferred = true;
-            long delay = Math.max(1L, Math.min(FLUSH_INTERVAL_MS, screen.synchronizedOutputRemainingMillis()));
-            if (flushScheduled.compareAndSet(false, true)) mainHandler.postDelayed(flushTask, delay);
-            return;
-        }
-        renderDeferred = false;
-        if (changed) renderScreen();
+        if (changed) renderScreen(false);
         if (!pendingChunks.isEmpty() && flushScheduled.compareAndSet(false, true))
             mainHandler.postDelayed(flushTask, FLUSH_INTERVAL_MS);
     }
 
-    private void renderScreen() {
+    private void cancelSynchronizedOutputTimeout() {
+        if (!synchronizedOutputTimeoutScheduled) return;
+        mainHandler.removeCallbacks(synchronizedOutputTimeout);
+        synchronizedOutputTimeoutScheduled = false;
+    }
+
+    private boolean renderScreen() {
+        return renderScreen(true);
+    }
+
+    private boolean renderScreen(boolean forceProjection) {
         // While a gesture/selection owns the viewport, only the persistent model changes.
-        if (selecting || scrollState.isTouching() || userScrollAnimation) return;
+        if (selecting || scrollState.isTouching() || userScrollAnimation) return false;
+        TerminalScreenModel.Presentation presentation = screen.takePresentation();
+        long delay = presentation.retryAfterMillis();
+        if (delay == 0) {
+            cancelSynchronizedOutputTimeout();
+        } else if (!synchronizedOutputTimeoutScheduled) {
+            // Incoming output keeps its own flush timer. An idle guest needs
+            // only one wake-up at the protocol deadline to release the frame.
+            synchronizedOutputTimeoutScheduled = true;
+            mainHandler.postDelayed(synchronizedOutputTimeout, delay);
+        }
+        TerminalScreenModel.DisplayFrame frame = presentation.frame();
+        if (frame == null) return false;
+        TerminalScreenModel.Snapshot snapshot = frame.snapshot();
+        long epoch = frame.epoch();
+        TerminalScreenModel.CursorShape cursorShape = frame.cursorShape();
+        boolean screenCursorVisible = frame.cursorVisible();
+        boolean alternateScreen = frame.alternateScreen();
+        // The deadline can present before the pump's render notification reaches the UI.
+        if (snapshot == presentedSnapshot && epoch == lastDisplayEpoch
+                && presentedCursorShape == cursorShape && presentedCursorVisible == screenCursorVisible
+                && presentedAlternateScreen == alternateScreen) {
+            if (forceProjection) applyPresentedSnapshot();
+            return true;
+        }
         if (!viewportRestorePending) scrollState.captureAnchor(getScrollY());
-        TerminalScreenModel.Snapshot snapshot = screen.displaySnapshot();
-        long epoch = screen.displayEpoch();
         if (epoch != lastDisplayEpoch) {
             scrollState.displayCleared();
             lastDisplayEpoch = epoch;
@@ -684,6 +816,20 @@ public class ModernTerminalView extends ScrollView {
         long trimmedRows = Math.max(0, snapshot.evictedHistoryRows - lastEvictedHistoryRows);
         scrollState.rowsEvicted(trimmedRows, activeLineHeight());
         lastEvictedHistoryRows = snapshot.evictedHistoryRows;
+        presentedSnapshot = snapshot;
+        presentedCursorVisible = screenCursorVisible;
+        presentedCursorShape = cursorShape;
+        presentedAlternateScreen = alternateScreen;
+        // DECSCUSR belongs to the accepted snapshot, including when Canvas is detached.
+        canvasRenderer.setCursorStyle(cursorShape);
+        cursorVisible = true;
+        presentPending = true;
+        applyPresentedSnapshot();
+        return true;
+    }
+
+    private void applyPresentedSnapshot() {
+        TerminalScreenModel.Snapshot snapshot = presentedSnapshot;
         viewportRestorePending = true;
         if (canvasRenderingEnabled && canvasView != null) {
             if (snapshot != canvasSnapshot) {
@@ -693,8 +839,6 @@ public class ModernTerminalView extends ScrollView {
                 canvasAccessibility.invalidateRoot();
             }
             canvasView.setContentHeight(canvasRenderer.contentHeightPx(canvasModel.lineCount));
-            // DECSCUSR (W03-02): the guest's requested shape, painted by the renderer.
-            canvasRenderer.setCursorStyle(screen.cursorShape());
             canvasView.invalidate();
         } else {
             SpannableStringBuilder display = new SpannableStringBuilder();
@@ -704,10 +848,23 @@ public class ModernTerminalView extends ScrollView {
         // The layout was rebuilt, so the previously tracked cursor damage rect is meaningless;
         // the rebuilt view already invalidated itself for this frame.
         lastCursorRect.setEmpty();
-        cursorVisible = true;
-        presentPending = true;
         mainHandler.removeCallbacks(restoreViewportTask);
         mainHandler.post(restoreViewportTask);
+    }
+
+    private void clearPresentedScreen() {
+        cursorOffset = 0;
+        presentedSnapshot = null;
+        presentedCursorVisible = false;
+        presentedAlternateScreen = false;
+        presentPending = false;
+        transcriptView.setText("", TextView.BufferType.SPANNABLE);
+        canvasModel = null;
+        canvasSnapshot = null;
+        lastCommandRanges = java.util.List.of();
+        canvasView.setContentHeight(0);
+        canvasAccessibility.invalidateRoot();
+        invalidateActiveView();
     }
 
     private static void appendStyled(SpannableStringBuilder display, TerminalSpan span) {
@@ -751,11 +908,14 @@ public class ModernTerminalView extends ScrollView {
 
     /** Explicit UI display clear; guest Ctrl+L performs the real prompt/program redraw. */
     public void clearVisibleScreen() {
+        if (pasteConfirmationVisible) return;
+        resetInputConnection();
         if (selectionActionMode != null) selectionActionMode.finish();
         if (screen.clearVisibleHistory()) {
             scrollState.displayCleared();
             renderScreen();
         }
+        restartFocusedInput();
         if (inputEnabled && inputSink != null) {
             // CLEAR is an explicit control action, not text input or a sticky Alt chord.
             inputSink.sendBytes(new byte[]{0x0c});
@@ -814,7 +974,7 @@ public class ModernTerminalView extends ScrollView {
     /** Cursor damage rect in canvas-view coordinates; false when nothing to draw. */
     private boolean computeCanvasCursorRect(Rect out) {
         TerminalCanvasRenderer.LineModel model = canvasModel;
-        if (model == null || !cursorEnabled || !cursorVisible || !screen.isCursorVisible() || selecting) {
+        if (model == null || !cursorEnabled || !cursorVisible || !presentedCursorVisible || selecting) {
             return false;
         }
         int offset = Math.max(0, Math.min(cursorOffset, model.text.length()));
@@ -827,7 +987,7 @@ public class ModernTerminalView extends ScrollView {
     /** Computes the cursor bar bounds in transcript-view coordinates; false when there is nothing to draw. */
     private boolean computeCursorRect(Rect out) {
         Layout layout = transcriptView.getLayout();
-        if (layout == null || !cursorEnabled || !cursorVisible || !screen.isCursorVisible() || selecting) return false;
+        if (layout == null || !cursorEnabled || !cursorVisible || !presentedCursorVisible || selecting) return false;
         int offset = Math.max(0, Math.min(cursorOffset, transcriptView.getText().length()));
         int line = layout.getLineForOffset(offset);
         float barWidth = Math.max(2f, transcriptView.getTextSize() / 10f);
@@ -855,8 +1015,14 @@ public class ModernTerminalView extends ScrollView {
         cursorVisible = false;
         invalidateActiveView();
     }
-    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); startCursorBlink(); }
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        startCursorBlink();
+        updateBellScreen();
+    }
     @Override protected void onDetachedFromWindow() {
+        pasteTargetGeneration++;
+        bellFeedback.setActiveScreen(null);
         mainHandler.removeCallbacks(cursorBlinkTask);
         mainHandler.removeCallbacks(restoreViewportTask);
         mainHandler.removeCallbacks(finishUserScrollTask);
@@ -864,6 +1030,14 @@ public class ModernTerminalView extends ScrollView {
         if (canvasSelectionActive) clearCanvasSelection();
         resetInputConnection();
         super.onDetachedFromWindow();
+    }
+
+    @Override protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        int x = getScrollX();
+        int y = getScrollY();
+        bellFeedback.draw(canvas, x, y, x + getWidth(), y + getHeight(),
+                DraculaPalette.themedForeground());
     }
 
     public void applyTheme(io.github.nyzeep.orchestella.ui.theme.AppTheme theme,
@@ -928,6 +1102,7 @@ public class ModernTerminalView extends ScrollView {
     /** W2-02: visible-row Canvas child; the selectable TextView above stays as the fallback. */
     private final class TerminalCanvasView extends android.view.View {
         private int contentHeight;
+        private final TextPaint composingStyle = new TextPaint();
 
         TerminalCanvasView(Context context) {
             super(context);
@@ -982,11 +1157,25 @@ public class ModernTerminalView extends ScrollView {
             int saveCount = canvas.save();
             canvas.clipRect(0, viewportTop, getWidth(), viewportTop + viewportHeight);
             canvasRenderer.draw(canvas, model, cursorOffset,
-                    cursorEnabled && cursorVisible && screen.isCursorVisible() && !selecting,
+                    cursorEnabled && cursorVisible && presentedCursorVisible && !selecting,
                     canvasSelectionActive,
                     Math.min(canvasSelectionStart, canvasSelectionEnd),
                     Math.max(canvasSelectionStart, canvasSelectionEnd),
                     lastCommandRanges);
+            if (!compositionOverlay.isEmpty() && !selecting) {
+                int offset = Math.max(0, Math.min(cursorOffset, model.text.length()));
+                int row = model.lineOfOffset(offset);
+                int column = TerminalSelectionGeometry.columnAtOffset(
+                        model.text, model.lineStart(row), model.lineEnd(row), offset);
+                float x = canvasRenderer.originXPx() + column * canvasRenderer.cellStepPx();
+                int rowHeight = canvasRenderer.rowHeightPx();
+                float top = canvasRenderer.originYPx() + row * rowHeight;
+                composingStyle.set(transcriptView.getPaint());
+                composingStyle.setTextSize(canvasRenderer.textSizePx());
+                compositionOverlay.draw(canvas, composingStyle, x, top, top - canvasRenderer.ascentPx(), rowHeight,
+                        getPaddingLeft(), getWidth() - getPaddingRight(), viewportTop, viewportTop + viewportHeight,
+                        transcriptView.getCurrentTextColor(), DraculaPalette.themedBackground());
+            }
             canvas.restoreToCount(saveCount);
         }
     }
@@ -1025,6 +1214,7 @@ public class ModernTerminalView extends ScrollView {
         canvasSelectionActive = true;
         canvasSelectionDragged = false;
         selecting = true;
+        resetInputConnection();
         scrollState.selectionChanged(true, getScrollY());
         canvasView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         requestFocus();
@@ -1067,7 +1257,10 @@ public class ModernTerminalView extends ScrollView {
         if (hadSelection) {
             canvasView.invalidate();
             canvasAccessibility.invalidateRoot();
-            post(this::renderScreen);
+            post(() -> {
+                renderScreen();
+                restartFocusedInput();
+            });
         }
     }
 
@@ -1078,6 +1271,7 @@ public class ModernTerminalView extends ScrollView {
         if (!canvasSelectionActive) {
             canvasSelectionActive = true;
             selecting = true;
+            resetInputConnection();
             scrollState.selectionChanged(true, getScrollY());
         }
         canvasSelectionStart = 0;
@@ -1094,6 +1288,13 @@ public class ModernTerminalView extends ScrollView {
         return canvasSelectionActive && canvasSelectionStart != canvasSelectionEnd;
     }
 
+    private boolean addPasteMenuItem(Menu menu) {
+        if (!canWriteTerminalInput() || menu.findItem(android.R.id.paste) != null) return false;
+        menu.add(0, android.R.id.paste, 0, R.string.terminal_action_paste)
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
+        return true;
+    }
+
     private void startCanvasSelectionActionMode() {
         android.view.ActionMode.Callback2 callback = new android.view.ActionMode.Callback2() {
             @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) {
@@ -1102,8 +1303,7 @@ public class ModernTerminalView extends ScrollView {
                                 | android.view.MenuItem.SHOW_AS_ACTION_WITH_TEXT);
                 menu.add(0, android.R.id.selectAll, 0, R.string.terminal_action_select_all)
                         .setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_NEVER);
-                menu.add(0, android.R.id.paste, 0, R.string.terminal_action_paste)
-                        .setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_NEVER);
+                addPasteMenuItem(menu);
                 return true;
             }
 
@@ -1125,9 +1325,7 @@ public class ModernTerminalView extends ScrollView {
                     return true;
                 }
                 if (id == android.R.id.paste) {
-                    boolean pasted = pasteFromClipboard();
-                    if (pasted) mode.finish();
-                    return pasted;
+                    return pasteFromClipboard();
                 }
                 return false;
             }
@@ -1173,14 +1371,26 @@ public class ModernTerminalView extends ScrollView {
             super.onDraw(canvas);
             maybeFirePresentProbe();
             Layout layout = getLayout();
-            if (layout == null || !cursorEnabled || !cursorVisible || !screen.isCursorVisible() || selecting) return;
+            if (layout == null || selecting) return;
+            boolean drawCursor = cursorEnabled && cursorVisible && presentedCursorVisible;
+            if (!drawCursor && compositionOverlay.isEmpty()) return;
             int offset = Math.max(0, Math.min(cursorOffset, getText().length()));
             int line = layout.getLineForOffset(offset);
             float x = getTotalPaddingLeft() + layout.getPrimaryHorizontal(offset);
             float y = getTotalPaddingTop() + layout.getLineTop(line);
-            cursorPaint.setColor(DraculaPalette.themedForeground());
-            canvas.drawRect(x, y, x + Math.max(2f, getTextSize() / 10f),
-                    getTotalPaddingTop() + layout.getLineBottom(line), cursorPaint);
+            float bottom = getTotalPaddingTop() + layout.getLineBottom(line);
+            if (drawCursor) {
+                cursorPaint.setColor(DraculaPalette.themedForeground());
+                canvas.drawRect(x, y, x + Math.max(2f, getTextSize() / 10f), bottom, cursorPaint);
+            }
+            if (!compositionOverlay.isEmpty()) {
+                int viewportTop = ModernTerminalView.this.getScrollY();
+                int viewportHeight = ModernTerminalView.this.getHeight()
+                        - ModernTerminalView.this.getPaddingTop() - ModernTerminalView.this.getPaddingBottom();
+                compositionOverlay.draw(canvas, getPaint(), x, y, getTotalPaddingTop() + layout.getLineBaseline(line),
+                        bottom - y, getTotalPaddingLeft(), getWidth() - getTotalPaddingRight(),
+                        viewportTop, viewportTop + viewportHeight, getCurrentTextColor(), DraculaPalette.themedBackground());
+            }
         }
     }
 

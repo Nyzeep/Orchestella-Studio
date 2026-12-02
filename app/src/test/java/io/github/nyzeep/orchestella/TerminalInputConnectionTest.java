@@ -211,6 +211,148 @@ public final class TerminalInputConnectionTest {
         assertEquals("你", new String(ptyStream.toByteArray(), StandardCharsets.UTF_8));
     }
 
+    @Test public void escapeAndNavigationDiscardCompositionBeforeSendingTheKey() {
+        inputConnection.setComposingText("nihao", 1);
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE));
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+
+        inputConnection.setComposingText("zaijian", 1);
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT));
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+        assertArrayEquals(new byte[]{0x1b, 0x1b, '[', 'D'}, ptyStream.toByteArray());
+    }
+
+    @Test public void enterDiscardsUnclaimedCompositionBeforeASecondEnterReachesTheGuest() {
+        inputConnection.setComposingText("nihao", 1);
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals(0, ptyStream.size());
+
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+        assertArrayEquals(new byte[]{0x0d}, ptyStream.toByteArray());
+    }
+
+    @Test public void modifiedEnterCancelsPreeditWithoutSubmittingTheGuestLine() {
+        stickyStateMachine.onModifierClicked(Modifier.ALT, 1000);
+        inputConnection.setComposingText("nihao", 1);
+
+        assertTrue(inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.META_SHIFT_ON, meta -> 0));
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals(0, ptyStream.size());
+        assertEquals(State.LATCHED, stickyStateMachine.getState(Modifier.ALT));
+
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+        assertArrayEquals(new byte[]{0x1b, 0x0d}, ptyStream.toByteArray());
+        assertEquals(State.OFF, stickyStateMachine.getState(Modifier.ALT));
+    }
+
+    @Test public void hardwareBackspaceEditsCompositionLocally() {
+        inputConnection.setComposingText("ni😀", 1);
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+        assertEquals("ni", inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals(0, ptyStream.size());
+    }
+
+    @Test public void pasteDiscardsAnyPreeditWithoutSendingItToTheGuest() {
+        inputConnection.setComposingText("nihao", 1);
+        inputConnection.setTerminalModes(() -> false, () -> true);
+        assertTrue(inputConnection.pasteText("hello"));
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+        assertArrayEquals("\u001b[200~hello\u001b[201~".getBytes(StandardCharsets.UTF_8), ptyStream.toByteArray());
+    }
+
+    @Test public void composingListenerTracksTextAndUtf16CaretWithoutWritingToTheGuest() {
+        List<String> previews = new ArrayList<>();
+        inputConnection.setComposingListener((text, cursor) -> previews.add(text + ":" + cursor));
+        inputConnection.setComposingText("ni😀", 1);
+        inputConnection.setSelection(2, 2);
+        inputConnection.deleteSurroundingTextInCodePoints(0, 1);
+        assertEquals(List.of("ni😀:4", "ni😀:2", "ni:2"), previews);
+        assertEquals(0, ptyStream.size());
+
+        inputConnection.commitText("你好", 1);
+        assertEquals(List.of("ni😀:4", "ni😀:2", "ni:2", ":0"), previews);
+        assertArrayEquals("你好".getBytes(StandardCharsets.UTF_8), ptyStream.toByteArray());
+    }
+
+    @Test public void compositionSelectionAndCursorQueriesPreserveSupplementaryCharacters() {
+        inputConnection.setComposingText("a😀b", 1);
+        assertFalse(inputConnection.setSelection(2, 2));
+        assertFalse(inputConnection.setSelection(1, 3));
+        assertEquals("a😀b", inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals("", inputConnection.getSelectedText(0));
+
+        assertTrue(inputConnection.setSelection(1, 1));
+        assertEquals("", inputConnection.getTextAfterCursor(1, 0));
+        assertEquals("😀", inputConnection.getTextAfterCursor(2, 0));
+        assertTrue(inputConnection.setSelection(3, 3));
+        assertEquals("", inputConnection.getTextBeforeCursor(1, 0));
+        assertEquals("😀", inputConnection.getTextBeforeCursor(2, 0));
+
+        assertTrue(inputConnection.deleteSurroundingText(1, 0));
+        assertEquals("a", inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals("b", inputConnection.getTextAfterCursor(20, 0));
+        assertEquals(0, ptyStream.size());
+    }
+
+    @Test public void codePointDeletionWithUnpairedSurrogateLeavesPreeditAndPtyIntact() {
+        List<String> previews = new ArrayList<>();
+        inputConnection.setComposingListener((text, cursor) -> previews.add(text));
+        String preedit = "n" + Character.MIN_HIGH_SURROGATE;
+        inputConnection.setComposingText(preedit, 1);
+
+        assertTrue(inputConnection.deleteSurroundingTextInCodePoints(3, 0));
+        assertEquals(preedit, inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals(List.of(preedit), previews);
+        assertEquals(0, ptyStream.size());
+    }
+
+    @Test public void explicitFinishAndCloseBothRemoveThePreview() {
+        List<String> previews = new ArrayList<>();
+        inputConnection.setComposingListener((text, cursor) -> previews.add(text));
+        inputConnection.setComposingText("你", 1);
+        inputConnection.finishComposingText();
+        inputConnection.setComposingText("hao", 1);
+        inputConnection.closeConnection();
+        assertEquals(List.of("你", "", "hao", ""), previews);
+        assertArrayEquals("你".getBytes(StandardCharsets.UTF_8), ptyStream.toByteArray());
+    }
+
+    @Test public void imeCommitCanBeConsumedByThePasteGuardWithoutChangingOrdinaryEnter() {
+        List<String> bulkCommits = new ArrayList<>();
+        inputConnection.setBulkCommitHandler(text -> {
+            if (!text.contains("\n")) return false;
+            bulkCommits.add(text);
+            return true;
+        });
+        inputConnection.setComposingText("nihao", 1);
+        assertTrue(inputConnection.commitText("first\nsecond", 1));
+        assertEquals(List.of("first\nsecond"), bulkCommits);
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+        assertEquals(0, ptyStream.size());
+
+        assertTrue(inputConnection.commitText("\n", 1));
+        assertEquals(0, ptyStream.size());
+        assertTrue(inputConnection.performEditorAction(EditorInfo.IME_ACTION_GO));
+        assertTrue(inputConnection.commitText("你", 1));
+        assertArrayEquals("\r你".getBytes(StandardCharsets.UTF_8), ptyStream.toByteArray());
+        assertEquals(List.of("first\nsecond", "\n"), bulkCommits);
+    }
+
+    @Test public void imeShortcutUsesContextMenuEvenWhenPasteWaitsForConfirmation() {
+        List<Integer> actions = new ArrayList<>();
+        inputConnection.setContextMenuHandler(id -> {
+            actions.add(id);
+            return false;
+        });
+        int meta = KeyEvent.META_CTRL_ON | KeyEvent.META_SHIFT_ON;
+        assertTrue(inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_V, meta, ignored -> 'V'));
+        assertTrue(inputConnection.sendKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_V, meta, ignored -> 'V'));
+        assertEquals(List.of(android.R.id.paste), actions);
+        assertEquals(0, ptyStream.size());
+    }
+
     @Test public void composingBackspaceStaysLocalUntilGuestDeletionIsRequired() {
         inputConnection.setComposingText("ab😀", 1);
         assertTrue(inputConnection.deleteSurroundingTextInCodePoints(1, 0));
@@ -219,6 +361,21 @@ public final class TerminalInputConnectionTest {
         assertTrue(inputConnection.deleteSurroundingText(3, 0));
         assertArrayEquals(new byte[]{0x7f}, ptyStream.toByteArray());
         assertFalse(inputConnection.deleteSurroundingText(-1, 0));
+    }
+
+    @Test public void composingCandidateCommitsVerbatimWhileAltStaysLockedForTerminalKeys() {
+        stickyStateMachine.onModifierClicked(Modifier.ALT, 1000);
+        stickyStateMachine.onModifierClicked(Modifier.ALT, 1100);
+        inputConnection.setComposingText("nihao", 1);
+        assertEquals(0, ptyStream.size());
+
+        assertTrue(inputConnection.commitText("你好😀", 1));
+        assertEquals("", inputConnection.getTextBeforeCursor(20, 0));
+        assertArrayEquals("你好😀".getBytes(StandardCharsets.UTF_8), ptyStream.toByteArray());
+        assertEquals(State.LOCKED, stickyStateMachine.getState(Modifier.ALT));
+
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_B, 'b'));
+        assertArrayEquals("你好😀\u001bb".getBytes(StandardCharsets.UTF_8), ptyStream.toByteArray());
     }
 
     @Test public void ctrlAndAltCombineWithFullUnicodeAndConsumeOnce() {
@@ -257,6 +414,48 @@ public final class TerminalInputConnectionTest {
         inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F1);
         inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F12);
         assertEquals("\t\u001b[Z\u001bOP\u001b[24~", new String(ptyStream.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    @Test public void hardwareControlAndAltShortcutsEncodeKnownShellBindings() {
+        int[] controlKeys = {KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_Z,
+                KeyEvent.KEYCODE_L, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_E, KeyEvent.KEYCODE_R};
+        for (int keyCode : controlKeys) {
+            assertTrue(inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, keyCode, KeyEvent.META_CTRL_ON,
+                    meta -> 0));
+        }
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.META_CTRL_ON,
+                meta -> 0);
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.META_CTRL_ON,
+                meta -> 0);
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_B, KeyEvent.META_ALT_LEFT_ON,
+                meta -> 'b');
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F, KeyEvent.META_ALT_LEFT_ON,
+                meta -> 'f');
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, KeyEvent.META_ALT_LEFT_ON,
+                meta -> 0);
+
+        assertArrayEquals(new byte[]{3, 4, 26, 12, 1, 5, 18, 0x1b, '[', '1', ';', '5', 'C',
+                0x1b, '[', '1', ';', '5', 'D', 0x1b, 'b', 0x1b, 'f', 0x1b, 0x7f},
+                ptyStream.toByteArray());
+    }
+
+    @Test public void functionKeysHandleBothEventsAndKeepHardwareModifiers() {
+        for (int keyCode = KeyEvent.KEYCODE_F1; keyCode <= KeyEvent.KEYCODE_F12; keyCode++) {
+            assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, keyCode));
+            assertTrue(inputConnection.sendKey(KeyEvent.ACTION_UP, keyCode));
+        }
+        int altShift = KeyEvent.META_ALT_LEFT_ON | KeyEvent.META_SHIFT_ON;
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F1, altShift, meta -> 0);
+        inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F12, altShift, meta -> 0);
+        assertEquals("\u001bOP\u001bOQ\u001bOR\u001bOS\u001b[15~\u001b[17~\u001b[18~\u001b[19~"
+                + "\u001b[20~\u001b[21~\u001b[23~\u001b[24~\u001b[1;4P\u001b[24;4~",
+                new String(ptyStream.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    @Test public void shiftedHardwareLetterKeepsTheSameCaseWhenLayoutReturnsNoCharacter() {
+        assertTrue(inputConnection.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, KeyEvent.META_SHIFT_ON,
+                meta -> 0));
+        assertArrayEquals(new byte[]{'A'}, ptyStream.toByteArray());
     }
 
     @Test public void pasteNormalizesNewlinesAndBypassesLatchedCtrl() {
@@ -326,6 +525,26 @@ public final class TerminalInputConnectionTest {
                 ptyStream.toByteArray());
     }
 
+    @Test public void hardwareBackspaceCancelsADeadAccentWithoutDeletingGuestText() {
+        inputConnection.handleKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_APOSTROPHE,
+                0x80000000 | 0x00b4, false, false);
+
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+        assertEquals(0, ptyStream.size());
+
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_E, 'e'));
+        assertArrayEquals(new byte[]{'e'}, ptyStream.toByteArray());
+    }
+
+    @Test public void imeBackspaceConsumesALocalDeadAccentBeforeDeletingGuestText() {
+        inputConnection.handleKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_APOSTROPHE,
+                0x80000000 | 0x00b4, false, false);
+
+        assertTrue(inputConnection.deleteSurroundingTextInCodePoints(2, 0));
+        assertTrue(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_E, 'e'));
+        assertArrayEquals(new byte[]{0x7f, 'e'}, ptyStream.toByteArray());
+    }
+
     @Test public void deadAccentKeyUpDoesNotCommitAndCloseDiscardsIt() {
         inputConnection.handleKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_APOSTROPHE,
                 0x80000000 | 0x00b4, false, false);
@@ -336,6 +555,28 @@ public final class TerminalInputConnectionTest {
         assertFalse(inputConnection.finishComposingText());
         assertFalse(inputConnection.setComposingText("你", 1));
         assertFalse(inputConnection.pasteText("😀"));
+        assertEquals(0, ptyStream.size());
+    }
+
+    @Test public void closingTheConnectionDuringCompositionClearRejectsItsInFlightCommit() {
+        inputConnection.setComposingListener((text, cursor) -> {
+            if (text.isEmpty()) inputConnection.closeConnection();
+        });
+        inputConnection.setComposingText("nihao", 1);
+
+        assertFalse(inputConnection.commitText("你好", 1));
+        assertTrue(inputConnection.isClosed());
+        assertEquals(0, ptyStream.size());
+    }
+
+    @Test public void closingDuringPreviewClearAlsoRejectsTheNavigationSequence() {
+        inputConnection.setComposingListener((text, cursor) -> {
+            if (text.isEmpty()) inputConnection.closeConnection();
+        });
+        inputConnection.setComposingText("nihao", 1);
+
+        assertFalse(inputConnection.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT));
+        assertTrue(inputConnection.isClosed());
         assertEquals(0, ptyStream.size());
     }
 

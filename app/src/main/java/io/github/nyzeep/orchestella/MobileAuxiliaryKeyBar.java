@@ -11,7 +11,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import io.github.nyzeep.orchestella.StickyModifierStateMachine.Modifier;
@@ -21,7 +20,6 @@ import io.github.nyzeep.orchestella.ui.theme.AppTheme;
 import io.github.nyzeep.orchestella.ui.theme.SurfaceOpacity;
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors;
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -162,8 +160,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         addKeyButton(row, "^A", v -> pressCtrlA());
         addKeyButton(row, "^E", v -> pressCtrlE());
 
-        // CLR (Clear screen and reset line)
-        addKeyButton(row, "^L", v -> pressClr());
+        addKeyButton(row, "^L", v -> sendControl('\u000c'));
         addKeyButton(row, "COPY", v -> { if (terminalView != null) terminalView.copySelection(); });
         addKeyButton(row, "PASTE", v -> pressPaste());
 
@@ -281,21 +278,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     }
 
     public void pressPaste() {
-        if (terminalView != null) { terminalView.pasteFromClipboard(); return; }
-        android.content.ClipboardManager clipboard =
-                (android.content.ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null && clipboard.hasPrimaryClip()) {
-            android.content.ClipData clip = clipboard.getPrimaryClip();
-            if (clip != null && clip.getItemCount() > 0) {
-                CharSequence text = clip.getItemAt(0).coerceToText(getContext());
-                if (text != null && text.length() > 0) {
-                    String str = text.toString();
-                    if (inputSink != null) {
-                        new TerminalInputConnection(inputSink, stateMachine).pasteText(str);
-                    }
-                }
-            }
-        }
+        if (terminalView != null) terminalView.pasteFromClipboard();
     }
 
     public void pressHome() { sendKey(android.view.KeyEvent.KEYCODE_MOVE_HOME); }

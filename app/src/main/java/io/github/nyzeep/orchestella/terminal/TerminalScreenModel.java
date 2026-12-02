@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -25,6 +26,7 @@ public final class TerminalScreenModel {
      */
     private static final long SYNCHRONIZED_OUTPUT_TIMEOUT_NANOS = 200_000_000L;
     private static final TerminalSpan DEFAULT_STYLE = new TerminalSpan("", null, null, false, false, false, false);
+    private static final Runnable NO_BELL_LISTENER = () -> {};
     private final AnsiEscapeParser styles = new AnsiEscapeParser();
     private TerminalSpan style = defaultStyle();
     private int columns;
@@ -51,10 +53,13 @@ public final class TerminalScreenModel {
     private int clusterRow = -1;
     private Screen clusterScreen;
     private int clusterWidth;
-    private Runnable bellListener = () -> {};
+    private final AtomicReference<Runnable> bellListener = new AtomicReference<>(NO_BELL_LISTENER);
     private CursorShape cursorShape = CursorShape.DEFAULT;
     private boolean cursorStyleBlink = true;
     private boolean synchronizedOutput;
+    private boolean captureCompletedFrame;
+    private boolean synchronizedBlockClosed;
+    private DisplayFrame completedFrame;
     private long synchronizedOutputSinceNanos;
     private boolean graphemeClustering = true;
     private LongSupplier nanoClock = System::nanoTime;
@@ -164,6 +169,11 @@ public final class TerminalScreenModel {
         }
     }
 
+    public record DisplayFrame(Snapshot snapshot, long epoch, CursorShape cursorShape,
+                               boolean cursorVisible, boolean alternateScreen) {}
+
+    public record Presentation(DisplayFrame frame, long retryAfterMillis) {}
+
     public TerminalScreenModel(int columns, int rows) {
         this(columns, rows, true);
     }
@@ -198,9 +208,22 @@ public final class TerminalScreenModel {
     /**
      * W03-02: independent {@code BEL (0x07)} hook. Only a bell in the ordinary byte
      * stream fires it — the {@code BEL} that terminates an OSC/DCS string is consumed
-     * as a string terminator and must not ring.
+     * as a string terminator and must not ring. Callbacks run on the appending
+     * thread. Registration is independent of parsing, so a replaced callback
+     * already in flight may still finish.
      */
-    public synchronized void setBellListener(Runnable listener) { bellListener = listener == null ? () -> {} : listener; }
+    public void setBellListener(Runnable listener) {
+        bellListener.set(listener == null ? NO_BELL_LISTENER : listener);
+    }
+
+    /** Removes a view's registration without clearing a newer view's listener on the same screen. */
+    void clearBellListener(Runnable expected) {
+        bellListener.compareAndSet(expected, NO_BELL_LISTENER);
+    }
+
+    boolean hasBellListener(Runnable expected) {
+        return bellListener.get() == expected;
+    }
 
     /**
      * W03-02: {@code DECSET 2026} frame atomicity. While active the view must defer
@@ -218,10 +241,11 @@ public final class TerminalScreenModel {
         long elapsed = nanoClock.getAsLong() - synchronizedOutputSinceNanos;
         long remaining = SYNCHRONIZED_OUTPUT_TIMEOUT_NANOS - elapsed;
         if (remaining <= 0) {
-            synchronizedOutput = false;
+            finishSynchronizedOutput();
             return 0;
         }
-        return Math.max(1L, remaining / 1_000_000L);
+        // Round up so a whole-millisecond callback cannot fire before the deadline.
+        return 1L + (remaining - 1L) / 1_000_000L;
     }
 
     /** Monotonic timestamp of the {@code CSI ? 2026 h} that opened the current block (0 when none). */
@@ -256,6 +280,8 @@ public final class TerminalScreenModel {
         osc.setLength(0); oscString = oscOverflow = false;
         cluster.reset(); clusterColumn = -1; clusterWidth = 0;
         synchronizedOutput = false;
+        synchronizedBlockClosed = false;
+        completedFrame = null;
         graphemeClustering = true;
         cursorShape = CursorShape.DEFAULT; cursorStyleBlink = true;
         commandTranscript = shellIntegration ? new ShellCommandTranscript(columns, rows) : null;
@@ -373,7 +399,7 @@ public final class TerminalScreenModel {
             case '\n': case 11: case 12: index(); break;
             case '\b': screen.column = Math.max(0, screen.column - 1); screen.wrapPending = false; break;
             case '\t': screen.column = Math.min(columns - 1, (screen.column / 8 + 1) * 8); screen.wrapPending = false; break;
-            case 7: bellListener.run(); break;
+            case 7: bellListener.get().run(); break;
             case 14: decGraphics = true; break;
             case 15: decGraphics = false; break;
             default: break;
@@ -683,14 +709,12 @@ public final class TerminalScreenModel {
                     if (mode == 1049) saveCursor();
                     if (mode != 47) alternate = new Screen(columns, rows);
                     screen = alternate;
-                    // A full-screen switch ends any pending frame: the guest can no longer
-                    // be trusted to close a block it opened on the other buffer.
-                    synchronizedOutput = false;
+                    finishSynchronizedOutputForScreenSwitch();
                     closeCluster();
                 } else if (!enabled && screen != primary) {
                     screen = primary;
                     if (mode == 1049) restoreCursor();
-                    synchronizedOutput = false;
+                    finishSynchronizedOutputForScreenSwitch();
                     closeCluster();
                 }
                 break;
@@ -700,17 +724,36 @@ public final class TerminalScreenModel {
                 // Deliberately not refreshing an already-open block: a guest that keeps
                 // re-asserting 2026 h must not extend the anti-deadlock window forever.
                 if (enabled) {
-                    if (!synchronizedOutput) {
-                        synchronizedOutput = true;
-                        synchronizedOutputSinceNanos = nanoClock.getAsLong();
-                    }
+                    if (!synchronizedOutput) beginSynchronizedOutput();
                 } else {
-                    synchronizedOutput = false;
+                    finishSynchronizedOutput();
                 }
                 break;
             case 2027: graphemeClustering = enabled; break;
             default: break;
         }
+    }
+
+    private void beginSynchronizedOutput() {
+        synchronizedOutput = true;
+        synchronizedOutputSinceNanos = nanoClock.getAsLong();
+        if (synchronizedBlockClosed && captureCompletedFrame && completedFrame == null) {
+            // The pump can close and reopen blocks between UI ticks. Keep one complete
+            // frame available for that tick without building a snapshot for every block.
+            completedFrame = displayFrame(buildDisplaySnapshot());
+        }
+        synchronizedBlockClosed = false;
+    }
+
+    private void finishSynchronizedOutput() {
+        synchronizedBlockClosed |= synchronizedOutput;
+        synchronizedOutput = false;
+    }
+
+    private void finishSynchronizedOutputForScreenSwitch() {
+        finishSynchronizedOutput();
+        synchronizedBlockClosed |= completedFrame != null;
+        completedFrame = null;
     }
 
     private void saveCursor() {
@@ -844,11 +887,34 @@ public final class TerminalScreenModel {
         target.top = 0; target.bottom = height - 1; target.wrapPending = false;
     }
 
+    /** Takes the next complete frame and its cursor state under the PTY model lock. */
+    public synchronized Presentation takePresentation() {
+        captureCompletedFrame = true;
+        long remaining = synchronizedOutputRemainingMillis();
+        DisplayFrame frame = completedFrame;
+        completedFrame = null;
+        if (remaining == 0) {
+            synchronizedBlockClosed = false;
+            frame = displayFrame(displaySnapshot());
+        }
+        return new Presentation(frame, remaining);
+    }
+
+    private DisplayFrame displayFrame(Snapshot snapshot) {
+        return new DisplayFrame(snapshot, displayEpoch, cursorShape, cursorVisible, screen == alternate);
+    }
+
+    private Snapshot buildDisplaySnapshot() {
+        if (screen != primary || commandTranscript == null || !commandTranscript.enabled()) return snapshot();
+        // A synchronized frame can close before the PTY chunk has flushed its pane.
+        commandTranscript.flush();
+        return commandTranscript.snapshot();
+    }
+
     /** Display projection only; VT cursor reports and full-screen programs use the original grid. */
     public synchronized Snapshot displaySnapshot() {
         if (cachedDisplayVersion != snapshotVersion) {
-            cachedDisplaySnapshot = screen == primary && commandTranscript != null && commandTranscript.enabled()
-                    ? commandTranscript.snapshot() : snapshot();
+            cachedDisplaySnapshot = buildDisplaySnapshot();
             cachedDisplayVersion = snapshotVersion;
         }
         return cachedDisplaySnapshot;

@@ -217,6 +217,24 @@
                     android:checked="false" />
             </LinearLayout>
 
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switch_settings_terminal_bell_haptic"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="56dp"
+                android:text="@string/terminal_setting_bell_haptic_title"
+                android:textAppearance="@style/TextAppearance.Orchestella.Section"
+                android:textColor="?attr/colorOnSurface" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switch_settings_terminal_bell_flash"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="56dp"
+                android:text="@string/terminal_setting_bell_flash_title"
+                android:textAppearance="@style/TextAppearance.Orchestella.Section"
+                android:textColor="?attr/colorOnSurface" />
+
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 

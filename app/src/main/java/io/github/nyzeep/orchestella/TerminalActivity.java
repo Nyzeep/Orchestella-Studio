@@ -68,6 +68,7 @@ public class TerminalActivity extends ComponentActivity {
 
     private Handler ui;
     private ModernTerminalView terminalView;
+    private TerminalPasteConfirmation pasteConfirmation;
     private FrameLayout contentArea;
     private View offlineCardView;
     private View offlineCardSurface;
@@ -89,6 +90,7 @@ public class TerminalActivity extends ComponentActivity {
     private String commandDraft;
     private boolean commandDraftOffered;
     private volatile boolean foregroundActive;
+    private boolean terminalResumed;
     private volatile int foregroundGeneration;
     private volatile io.github.nyzeep.orchestella.runtime.contract.BridgeClient activeBridgeClient;
     private String bridgeStatus = "正在启动";
@@ -193,6 +195,10 @@ public class TerminalActivity extends ComponentActivity {
             }
         };
         terminalView.setInputSink(inputSink);
+        pasteConfirmation = new TerminalPasteConfirmation(this, terminalView,
+                () -> terminalResumed && terminalConnected && attachedHolder != null
+                        && !isFinishing() && !isDestroyed());
+        terminalView.setPasteInterceptor(pasteConfirmation::allowPaste);
         terminalView.setStickyStateMachine(stickyStateMachine);
         terminalView.setSizeListener((columns, rows) -> scheduleTerminalResize());
         terminalView.setTerminalInputEnabled(false);
@@ -544,6 +550,9 @@ public class TerminalActivity extends ComponentActivity {
                         store.terminalLetterSpacingEm(),
                         store.terminalLineSpacingPx());
                 terminalView.setCursorBlinkEnabled(settingsManager == null || settingsManager.isTerminalCursorBlinkEnabled());
+                terminalView.setBellFeedbackEnabled(
+                        settingsManager == null || settingsManager.isTerminalBellHapticEnabled(),
+                        settingsManager == null || settingsManager.isTerminalBellFlashEnabled());
                 // W2-02：Canvas 渲染器受控开关，默认关闭走 TextView 回退路径。
                 terminalView.setCanvasRenderingEnabled(settingsManager != null && settingsManager.isTerminalCanvasRendererEnabled());
                 applyTerminalBackground(store, theme);
@@ -719,6 +728,8 @@ public class TerminalActivity extends ComponentActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        terminalResumed = true;
+        if (terminalView != null) terminalView.setBellForeground(attachedHolder != null);
         if (terminalView != null && terminalView.getVisibility() == View.VISIBLE) {
             terminalView.post(() -> {
                 terminalView.scrollToBottomIfFollowing();
@@ -728,6 +739,14 @@ public class TerminalActivity extends ComponentActivity {
                 scheduleTerminalResize();
             });
         }
+    }
+
+    @Override
+    protected void onPause() {
+        terminalResumed = false;
+        if (terminalView != null) terminalView.setBellForeground(false);
+        if (pasteConfirmation != null) pasteConfirmation.dismiss();
+        super.onPause();
     }
 
     @Override
@@ -742,6 +761,8 @@ public class TerminalActivity extends ComponentActivity {
     }
 
     private void detachTerminalListener() {
+        if (pasteConfirmation != null) pasteConfirmation.dismiss();
+        if (terminalView != null) terminalView.setBellForeground(false);
         bindingGeneration++;
         if (attachedHolder != null) {
             attachedHolder.detach(terminalOutputListener);
@@ -1002,6 +1023,7 @@ public class TerminalActivity extends ComponentActivity {
         } else {
             terminalView.setSessionScreen(holder.getScreenModel());
         }
+        terminalView.setBellForeground(terminalResumed);
         startBridgeServingIfNecessary(session);
         scheduleTerminalResize();
         // After a fresh attach (snapshot replay included) land on the newest
@@ -1596,6 +1618,7 @@ public class TerminalActivity extends ComponentActivity {
         if (targetSession == null || terminalView == null) {
             return;
         }
+        if (pasteConfirmation != null) pasteConfirmation.dismiss();
         updateSessionChip(targetSession);
         stickyStateMachine.reset();
         PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;

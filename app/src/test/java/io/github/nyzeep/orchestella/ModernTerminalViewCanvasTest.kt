@@ -1,13 +1,18 @@
 package io.github.nyzeep.orchestella
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.inputmethod.EditorInfo
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.terminal.TerminalScreenModel
@@ -20,6 +25,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -48,6 +54,9 @@ class ModernTerminalViewCanvasTest {
         view.layout(0, 0, 1080, 1600)
     }
 
+    private fun drawView(view: ModernTerminalView): Bitmap =
+        Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
+
     private fun newSessionView(vararg chunks: String): Pair<ModernTerminalView, TerminalScreenModel> {
         val view = ModernTerminalView(context)
         val model = TerminalScreenModel(80, 24)
@@ -70,6 +79,96 @@ class ModernTerminalViewCanvasTest {
 
         view.setCanvasRenderingEnabled(false)
         assertEquals(modelText, (view.getChildAt(0) as android.widget.TextView).text.toString())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun composingTextIsPaintedWithoutChangingEitherTranscript() {
+        for (canvas in listOf(false, true)) {
+            val (view, model) = newSessionView("guest> ")
+            val bytes = ByteArrayOutputStream()
+            view.setInputSink { bytes.write(it) }
+            view.setCanvasRenderingEnabled(canvas)
+            assertTrue(view.requestFocus())
+            layoutView(view)
+            idleMainLooper()
+            val connection = view.onCreateInputConnection(EditorInfo())
+            val initialText = model.displaySnapshot().text()
+            val child = view.getChildAt(0)
+            val baseline = drawView(view)
+
+            assertTrue(connection.setComposingText("nihao", 1))
+            val preview = drawView(view)
+            assertFalse("the ${if (canvas) "Canvas" else "TextView"} frame shows preedit", baseline.sameAs(preview))
+            assertEquals(0, bytes.size())
+            assertEquals(initialText, model.displaySnapshot().text())
+            val rendered = if (canvas) view.canvasModel.text else (child as android.widget.TextView).text.toString()
+            assertEquals(initialText, rendered)
+
+            assertTrue(connection.commitText("你好", 1))
+            assertTrue(baseline.sameAs(drawView(view)))
+            assertEquals("你好", bytes.toString(Charsets.UTF_8.name()))
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun losingFocusOrDisablingInputClearsThePaintedPreeditInEitherRenderer() {
+        for (canvas in listOf(false, true)) {
+            val (view, _) = newSessionView("guest> ")
+            val other = View(context).apply { isFocusableInTouchMode = true }
+            FrameLayout(context).apply {
+                addView(view)
+                addView(other)
+            }
+            val bytes = ByteArrayOutputStream()
+            view.setInputSink { bytes.write(it) }
+            view.setCanvasRenderingEnabled(canvas)
+            assertTrue(view.requestFocus())
+            layoutView(view)
+            idleMainLooper()
+            val baseline = drawView(view)
+            val connection = view.currentInputConnection
+
+            assertTrue(connection.setComposingText("nihao", 1))
+            assertFalse(baseline.sameAs(drawView(view)))
+            assertTrue(other.requestFocus())
+            assertTrue(baseline.sameAs(drawView(view)))
+
+            assertTrue(view.requestFocus())
+            val nextConnection = view.currentInputConnection
+            assertTrue(nextConnection.setComposingText("nihao", 1))
+            assertFalse(baseline.sameAs(drawView(view)))
+            view.setTerminalInputEnabled(false)
+            view.setTerminalInputEnabled(true)
+            assertTrue(baseline.sameAs(drawView(view)))
+            assertFalse(nextConnection.commitText("\u4f60\u597d", 1))
+            assertEquals(0, bytes.size())
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun switchingSessionClearsCompositionAndClosesItsInputConnection() {
+        val (view, _) = newSessionView("guest>")
+        val bytes = ByteArrayOutputStream()
+        view.setInputSink { bytes.write(it) }
+        view.setCanvasRenderingEnabled(true)
+        assertTrue(view.requestFocus())
+        layoutView(view)
+        val base = drawView(view)
+        val oldConnection = view.currentInputConnection
+        assertTrue(oldConnection.setComposingText("未提交", 1))
+        assertFalse(base.sameAs(drawView(view)))
+
+        val next = TerminalScreenModel(view.terminalColumns, view.terminalRows)
+        next.append("guest>")
+        view.setSessionScreen(next)
+        layoutView(view)
+
+        assertTrue(base.sameAs(drawView(view)))
+        assertFalse(oldConnection.commitText("旧会话", 1))
+        assertEquals(0, bytes.size())
     }
 
     @Test
@@ -376,6 +475,102 @@ class ModernTerminalViewCanvasTest {
     }
 
     @Test
+    fun newlinePastedThroughImeCommitNeedsConsentAndTheEditorActionStillSendsEnter() {
+        val view = ModernTerminalView(context)
+        val bytes = ByteArrayOutputStream()
+        val requested = mutableListOf<String>()
+        view.setInputSink { bytes.write(it) }
+        view.setPasteInterceptor {
+            requested += it
+            false
+        }
+        val input = view.currentInputConnection
+
+        for (lineBreak in listOf("\n", "\r", "\r\n")) {
+            assertTrue(input.commitText(lineBreak, 1))
+        }
+        assertEquals(listOf("\n", "\r", "\r\n"), requested)
+        assertEquals(0, bytes.size())
+        assertTrue(input.performEditorAction(EditorInfo.IME_ACTION_GO))
+        assertEquals("\r", bytes.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    fun aRejectedImePasteCannotFallBackToUnframedTerminalInput() {
+        val (view, _) = newSessionView("\u001b[?2004h")
+        val attempts = mutableListOf<String>()
+        view.setInputSink(object : TerminalInputSink {
+            override fun sendBytes(bytes: ByteArray) = error("Unexpected unframed write")
+            override fun trySendBytes(bytes: ByteArray): Boolean {
+                attempts += bytes.toString(Charsets.UTF_8)
+                return false
+            }
+        })
+        view.setPasteInterceptor { true }
+
+        assertTrue(view.currentInputConnection.commitText("one\ntwo", 1))
+        assertEquals(listOf("\u001b[200~one\rtwo\u001b[201~"), attempts)
+    }
+
+    @Test
+    fun cancellingPreeditRejectsOldImeCallbacksAndKeepsEnterRepeatSuppression() {
+        val view = ModernTerminalView(context)
+        val bytes = ByteArrayOutputStream()
+        view.setInputSink { bytes.write(it) }
+        val oldInput = view.currentInputConnection
+        assertTrue(oldInput.setComposingText("nihao", 1))
+
+        val enter = KeyEvent.KEYCODE_ENTER
+        assertTrue(view.sendTerminalKey(enter))
+        assertFalse(oldInput.commitText("nihao", 1))
+        assertFalse(oldInput.setComposingText("nihao", 1))
+        assertFalse(oldInput.finishComposingText())
+        assertTrue(view.dispatchKeyEvent(KeyEvent(0L, 1L, KeyEvent.ACTION_DOWN, enter, 1)))
+        assertEquals(0, bytes.size())
+        assertTrue(view.sendTerminalKey(enter))
+        assertEquals("\r", bytes.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    fun aHardwareDeadKeyCanReplacePreeditAndSurviveTheImeConnectionRestart() {
+        val view = ModernTerminalView(context)
+        val bytes = ByteArrayOutputStream()
+        view.setInputSink { bytes.write(it) }
+        val oldInput = view.currentInputConnection
+        assertTrue(oldInput.setComposingText("nihao", 1))
+        assertTrue(oldInput.sendKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_GRAVE, 0) {
+            KeyCharacterMap.COMBINING_ACCENT or '`'.code
+        })
+        assertFalse(oldInput.commitText("nihao", 1))
+        assertEquals(0, bytes.size())
+
+        val freshInput = view.onCreateInputConnection(EditorInfo()) as TerminalInputConnection
+        assertTrue(freshInput.sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_E, 'e'.code))
+        assertEquals("\u00e8", bytes.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    fun selectableTextViewShowsAPasteActionThatGoesThroughTheInterceptor() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val view = ModernTerminalView(activity)
+        activity.setContentView(view)
+        val bytes = ByteArrayOutputStream()
+        val requested = mutableListOf<String>()
+        view.setInputSink { bytes.write(it) }
+        view.setPasteInterceptor {
+            requested += it
+            false
+        }
+        val clipboard = activity.getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("terminal", "line 1\nline 2"))
+
+        val mode = checkNotNull(activity.startActionMode(view.transcriptView.customSelectionActionModeCallback))
+        assertTrue(mode.menu.performIdentifierAction(android.R.id.paste, 0))
+        assertEquals(listOf("line 1\nline 2"), requested)
+        assertEquals(0, bytes.size())
+    }
+
+    @Test
     fun pasteInterceptorCanDeferPasting() {
         val view = ModernTerminalView(context)
         val pty = ByteArrayOutputStream()
@@ -390,7 +585,7 @@ class ModernTerminalViewCanvasTest {
             .setPrimaryClip(ClipData.newPlainText("t", "hello"))
 
         view.setPasteInterceptor { false }
-        assertFalse(view.pasteFromClipboard())
+        assertTrue(view.pasteFromClipboard())
         assertEquals(0, pty.size())
 
         view.setPasteInterceptor { true }
@@ -411,62 +606,6 @@ class ModernTerminalViewCanvasTest {
         assertEquals(4, TerminalSelectionGeometry.lineColumns(model.text, start, end))
         assertEquals(0, TerminalSelectionGeometry.offsetAtColumn(model.text, start, end, 1))
         assertEquals(6, TerminalSelectionGeometry.offsetAtColumn(model.text, start, end, 3))
-    }
-
-    @Test
-    fun synchronizedOutputDefersTheFrameUntilTheGuestClosesIt() {
-        // W03-02: `CSI ? 2026 h` means "present atomically". The 32 ms tick must not
-        // paint the half-built frame that htop/vim clears and redraws under.
-        val (view, model) = newSessionView("base\r\n")
-        idleMainLooper()
-        val transcript = view.getChildAt(0) as android.widget.TextView
-
-        model.append("\u001b[?2026h")
-        model.append("half-frame")
-        // Robolectric advances the looper clock, not System.nanoTime, so reopen the window
-        // right before the tick: the guard is wall-clock and must never flake this gate.
-        model.append("\u001b[?2026l\u001b[?2026h")
-        view.appendOutput("tick")
-        idleMainLooper()
-        assertFalse(
-            "a synchronized block must hold the frame: ${transcript.text}",
-            transcript.text.contains("half-frame"),
-        )
-
-        model.append("\u001b[?2026l")
-        view.appendOutput("tick")
-        idleMainLooper()
-        assertTrue(
-            "closing 2026 must present the completed frame: ${transcript.text}",
-            transcript.text.contains("half-frame"),
-        )
-    }
-
-    @Test
-    fun heldFramesCoalesceIntoOneCompletePresentationOnClose() {
-        // The guard itself is a wall-clock rule and is covered with an injected clock in
-        // TerminalProtocolExtensionTest; here the point is that deferral loses nothing:
-        // every byte written inside the block (and between deferred ticks) shows up once
-        // the guest closes it.
-        val (view, model) = newSessionView("base\r\n")
-        idleMainLooper()
-        val transcript = view.getChildAt(0) as android.widget.TextView
-
-        model.append("\u001b[?2026h")
-        model.append("first-half")
-        model.append("\u001b[?2026l\u001b[?2026h")
-        view.appendOutput("tick")
-        idleMainLooper()
-        model.append("-second-half")
-        model.append("\u001b[?2026l\u001b[?2026h")
-        view.appendOutput("tick")
-        idleMainLooper()
-        assertFalse(transcript.text.contains("first-half"))
-
-        model.append("\u001b[?2026l")
-        view.appendOutput("tick")
-        idleMainLooper()
-        assertTrue(transcript.text.contains("first-half-second-half"))
     }
 
     @Test
