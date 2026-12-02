@@ -674,6 +674,32 @@ class ModernTerminalViewCanvasTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun presentationProbeReportsTheDrawnModelVersionInBothRenderers() {
+        for (canvas in listOf(false, true)) {
+            val (view, model) = newSessionView()
+            view.setCanvasRenderingEnabled(canvas)
+            layoutView(view)
+            val presented = mutableListOf<Long>()
+            view.setModelPresentProbe({ true }) { source, _, version, snapshot, first, end ->
+                assertTrue(source === model)
+                assertTrue(snapshot.text().substring(first, end).contains("drawn version"))
+                presented.add(version)
+            }
+
+            view.appendSessionOutput("drawn version\r\n")
+            layoutView(view)
+            val drawnVersion = model.snapshotVersion()
+            model.append("newer PTY output not projected yet\r\n")
+            assertTrue(model.snapshotVersion() > drawnVersion)
+            assertTrue(presented.isEmpty())
+
+            drawView(view).recycle()
+            assertEquals(listOf(drawnVersion), presented)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun presentationProbeWorksThroughTheCanvasPathToo() {
         val (view, _) = newSessionView()
         var fired = 0

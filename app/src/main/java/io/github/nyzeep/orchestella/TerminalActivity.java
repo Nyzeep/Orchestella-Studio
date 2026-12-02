@@ -208,8 +208,15 @@ public class TerminalActivity extends ComponentActivity {
         // holder 每次经字段 attachedHolder 现读，会话切换无需重接探针。
         terminalView.setPresentProbe(nanos -> {
             PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
-            if (holder != null) {
-                holder.reportPresent(nanos);
+            if (holder != null) holder.reportPresent(nanos);
+        });
+        terminalView.setModelPresentProbe(() -> {
+            PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
+            return holder != null && holder.isTracingPresentation();
+        }, (model, nanos, snapshotVersion, snapshot, start, end) -> {
+            PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
+            if (holder != null && holder.getScreenModel() == model) {
+                holder.reportModelPresent(nanos, snapshotVersion, snapshot, start, end);
             }
         });
         contentArea.addView(terminalView, new FrameLayout.LayoutParams(
@@ -747,6 +754,10 @@ public class TerminalActivity extends ComponentActivity {
         if (terminalView != null) terminalView.setBellForeground(false);
         if (pasteConfirmation != null) pasteConfirmation.dismiss();
         super.onPause();
+    }
+
+    ModernTerminalView attachedTerminalView(PersistentTerminalSessionPool.SessionHolder holder) {
+        return terminalResumed && terminalConnected && attachedHolder == holder ? terminalView : null;
     }
 
     @Override

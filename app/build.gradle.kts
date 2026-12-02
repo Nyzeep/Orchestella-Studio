@@ -1,5 +1,6 @@
 import java.nio.file.Files
 import java.security.MessageDigest
+import com.android.build.api.artifact.SingleArtifact
 import java.time.Instant
 import java.util.Properties
 import org.gradle.api.DefaultTask
@@ -63,11 +64,20 @@ val buildChannel: String = providers.gradleProperty("orchestella.buildChannel")
 require(buildChannel in setOf("release", "dev", "qa")) {
     "orchestella.buildChannel must be one of release, dev, qa; got '$buildChannel'"
 }
-val buildPurpose: String? = providers.gradleProperty("orchestella.buildPurpose")
+val explicitBuildPurpose: String? = providers.gradleProperty("orchestella.buildPurpose")
     .orNull
     ?.trim()
     ?.lowercase()
     ?.ifEmpty { null }
+val qaPurposeAlias: String? = providers.gradleProperty("orchestella.qaPurpose")
+    .orNull
+    ?.trim()
+    ?.lowercase()
+    ?.ifEmpty { null }
+require(explicitBuildPurpose == null || qaPurposeAlias == null || explicitBuildPurpose == qaPurposeAlias) {
+    "orchestella.buildPurpose and orchestella.qaPurpose must name the same QA purpose"
+}
+val buildPurpose = explicitBuildPurpose ?: qaPurposeAlias
 if (buildChannel == "qa") {
     require(buildPurpose != null) {
         "orchestella.buildChannel=qa requires -Porchestella.buildPurpose=<purpose>"
@@ -339,6 +349,7 @@ android {
     // earlier probe source set: W02·03 and W02·04 drive the W01·05
     // full-validation probe instrumentation under their own applicationId.
     val qaPurposeAndroidTestDir: String? = when (buildPurpose) {
+        "w03" -> "w03Qa"
         "w303" -> "w303Qa"
         "w304" -> "w304Qa"
         "w305" -> "w305Qa"
@@ -347,10 +358,13 @@ android {
         "w0105", "w0203", "w0204", "w0205", "w0206", "w0207", "w0208", "w0209", "w0210", "w0211" -> "w0105Qa"
         else -> null
     }
+    sourceSets.getByName("test").java.srcDirs("src/w03ProbeSupport/java", "src/w0105QaShared/java")
     if (buildChannel == "qa" && qaPurposeAndroidTestDir != null) {
         sourceSets.getByName("androidTest") {
             manifest.srcFile("src/$qaPurposeAndroidTestDir/AndroidManifest.xml")
             java.srcDir("src/$qaPurposeAndroidTestDir/java")
+            if (buildPurpose == "w03") java.srcDir("src/w03ProbeSupport/java")
+            if (qaPurposeAndroidTestDir == "w0105Qa") java.srcDir("src/w0105QaShared/java")
         }
     }
 
@@ -1753,6 +1767,32 @@ tasks.matching {
 
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
+        if (buildChannel == "qa" && buildPurpose == "w03") {
+            val appApkLoader = variant.artifacts.getBuiltArtifactsLoader()
+            val appVersion = variant.outputs.single().versionName
+            val rawApk = variant.artifacts.get(SingleArtifact.APK).map { dir ->
+                val artifacts = requireNotNull(appApkLoader.load(dir)) { "Missing packaged W03 app APK" }
+                File(artifacts.elements.single().outputFile)
+            }
+            val candidateApk = if (pvmRepackEnabled) tasks.named("signFullpkg").map { task ->
+                task.outputs.files.single { it.name == "app-debug-fullpkg.apk" }
+            } else rawApk
+            val w03CandidateVersion = candidateApk.zip(appVersion) { appApk, version ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                appApk.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        digest.update(buffer, 0, count)
+                    }
+                }
+                "$version-apk.${digest.digest().joinToString("") { "%02x".format(it) }}"
+            }
+            variant.androidTest?.manifestPlaceholders?.put(
+                "w03CandidateVersion", w03CandidateVersion,
+            )
+        }
         val fullEnabled = buildChannel == "qa" && umlFullProfileDir != null
         val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
         val stageTask = tasks.register<StageUmlFullProfileTask>("stageUmlFullProfile$capName") {

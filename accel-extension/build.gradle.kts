@@ -102,6 +102,7 @@ val buildPurpose: String? = providers.gradleProperty("orchestella.buildPurpose")
     ?.trim()
     ?.lowercase()
     ?.ifEmpty { null }
+    ?: providers.gradleProperty("orchestella.qaPurpose").orNull?.trim()?.lowercase()?.ifEmpty { null }
 if (buildChannel == "qa") {
     require(buildPurpose != null) {
         "orchestella.buildChannel=qa requires orchestella.buildPurpose " +

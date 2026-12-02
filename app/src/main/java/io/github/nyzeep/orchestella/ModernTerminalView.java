@@ -130,11 +130,19 @@ public class ModernTerminalView extends ScrollView {
     // armed once per content render and a single field check inside onDraw, so an
     // absent probe costs nothing.
     private java.util.function.LongConsumer presentProbe;
+    private java.util.function.BooleanSupplier tracePresentation;
+    private ModelPresentProbe modelPresentProbe;
     private boolean presentPending;
+    private long presentedModelVersion;
     /** Optional paste gate (multi-line paste confirmation hook); false defers the paste. */
     private java.util.function.Predicate<String> pasteInterceptor;
 
     public interface SizeListener { void onTerminalSizeChanged(int columns, int rows); }
+
+    interface ModelPresentProbe {
+        void onPresented(TerminalScreenModel model, long nanos, long snapshotVersion,
+                         TerminalScreenModel.Snapshot snapshot, int firstOffset, int endOffset);
+    }
 
     public ModernTerminalView(Context context) { super(context); init(context); }
     public ModernTerminalView(Context context, AttributeSet attrs) { super(context, attrs); init(context); }
@@ -303,9 +311,16 @@ public class ModernTerminalView extends ScrollView {
         if (!renderScreen() && presentedSnapshot != null) applyPresentedSnapshot();
     }
 
+    boolean isCanvasRenderingEnabled() { return canvasRenderingEnabled; }
+
     /** Presentation probe fired once per content render's first draw (elapsedRealtimeNanos). */
     public void setPresentProbe(java.util.function.LongConsumer probe) {
         presentProbe = probe;
+    }
+
+    void setModelPresentProbe(java.util.function.BooleanSupplier enabled, ModelPresentProbe probe) {
+        tracePresentation = enabled;
+        modelPresentProbe = probe;
     }
 
     /** Multi-line paste confirmation hook; returning false defers the current paste. */
@@ -318,6 +333,16 @@ public class ModernTerminalView extends ScrollView {
             presentPending = false;
             presentProbe.accept(android.os.SystemClock.elapsedRealtimeNanos());
         }
+    }
+
+    private boolean traceViewport() {
+        return tracePresentation != null && presentedSnapshot != null && tracePresentation.getAsBoolean();
+    }
+
+    private void reportViewport(int firstOffset, int endOffset) {
+        if (endOffset <= firstOffset) return;
+        modelPresentProbe.onPresented(screen, android.os.SystemClock.elapsedRealtimeNanos(),
+                presentedModelVersion, presentedSnapshot, firstOffset, endOffset);
     }
 
     private View activeContentView() {
@@ -608,6 +633,8 @@ public class ModernTerminalView extends ScrollView {
             canvasView.invalidate();
             canvasAccessibility.invalidateRoot();
             refreshCanvasSelectionActionMode();
+        } else if (traceViewport()) {
+            transcriptView.invalidate();
         }
         if (!restoringViewport && !viewportRestorePending && (scrollState.isTouching() || userScrollAnimation)) {
             scrollState.userScrolled(y, maximumScrollY(), activeLineHeight());
@@ -798,6 +825,7 @@ public class ModernTerminalView extends ScrollView {
         scrollState.rowsEvicted(trimmedRows, activeLineHeight());
         lastEvictedHistoryRows = snapshot.evictedHistoryRows;
         presentedSnapshot = snapshot;
+        presentedModelVersion = frame.snapshotVersion();
         presentedCursorVisible = screenCursorVisible;
         presentedCursorShape = cursorShape;
         presentedCursorStyleBlink = frame.cursorStyleBlink();
@@ -1164,7 +1192,6 @@ public class ModernTerminalView extends ScrollView {
 
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            maybeFirePresentProbe();
             TerminalCanvasRenderer.LineModel model = canvasModel;
             if (model == null) return;
             // A hardware display list can record the entire child. Intersect it with
@@ -1192,6 +1219,14 @@ public class ModernTerminalView extends ScrollView {
                         transcriptView.getCurrentTextColor(), DraculaPalette.themedBackground());
             }
             canvas.restoreToCount(saveCount);
+            maybeFirePresentProbe();
+            if (traceViewport()) {
+                int rowHeight = canvasRenderer.rowHeightPx();
+                int origin = canvasRenderer.originYPx();
+                int first = Math.max(0, (viewportTop - origin + rowHeight - 1) / rowHeight);
+                int end = Math.min(model.lineCount, (viewportTop + viewportHeight - origin) / rowHeight);
+                if (first < end) reportViewport(model.lineStart(first), model.lineEnd(end - 1));
+            }
         }
     }
 
@@ -1681,6 +1716,15 @@ public class ModernTerminalView extends ScrollView {
             super.onDraw(canvas);
             maybeFirePresentProbe();
             Layout layout = getLayout();
+            if (layout != null && traceViewport()) {
+                int top = ModernTerminalView.this.getScrollY() - getTotalPaddingTop();
+                int bottom = top + viewportHeightPx();
+                int first = layout.getLineForVertical(top);
+                int last = layout.getLineForVertical(bottom - 1);
+                if (layout.getLineTop(first) < top) first++;
+                if (layout.getLineBottom(last) > bottom) last--;
+                if (first <= last) reportViewport(layout.getLineStart(first), layout.getLineEnd(last));
+            }
             if (layout == null || selecting) return;
             boolean drawCursor = cursorEnabled && cursorVisible && presentedCursorVisible;
             if (!drawCursor && compositionOverlay.isEmpty()) return;

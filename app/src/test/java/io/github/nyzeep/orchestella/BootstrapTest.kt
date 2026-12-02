@@ -6,7 +6,20 @@ import org.junit.Test
 class BootstrapTest {
     @Test
     fun applicationIdMatchesBootstrapChoice() {
-        assertEquals("io.github.nyzeep.orchestella", BuildConfig.APPLICATION_ID)
+        val base = "io.github.nyzeep.orchestella"
+        val expected = when (BuildConfig.BUILD_CHANNEL) {
+            "release" -> base
+            "dev" -> "$base.dev"
+            "qa" -> {
+                val version = requireNotNull(
+                    Regex("""-qa\.([a-z0-9]{1,32})\.[0-9a-f]{7,40}(?:\.dirty)?$""")
+                        .find(BuildConfig.VERSION_NAME)
+                ) { "QA version must encode its isolated purpose and commit" }
+                "$base.qa.${version.groupValues[1]}"
+            }
+            else -> error("Unexpected build channel ${BuildConfig.BUILD_CHANNEL}")
+        }
+        assertEquals(expected, BuildConfig.APPLICATION_ID)
     }
 
     @Test

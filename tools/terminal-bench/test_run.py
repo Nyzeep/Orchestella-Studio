@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import run as bench
 
@@ -354,6 +358,25 @@ class BaselineTests(unittest.TestCase):
         self.assertIn(f"NO_BASELINE bucket={ALIAS}/{API}", out)
         self.assertNotIn(f"BUCKET {DEVICE}/{API}", out)
 
+    def test_dry_run_rejects_missing_or_mixed_identity_in_any_fixture(self) -> None:
+        self.write_baseline(baseline_document())
+        for changed, token in (
+            ({"alias": ""}, "ALIAS_REQUIRED"),
+            ({"alias": "model with spaces"}, "ALIAS_INVALID"),
+            ({"alias": "192.0.2.5"}, "ALIAS_INVALID"),
+            ({"alias": "other-alias"}, "ALIAS_MISMATCH"),
+            ({"api": API + 1}, "API_MISMATCH"),
+        ):
+            with self.subTest(changed=changed):
+                measured = sample_results()
+                measured["resize_font"].update(changed)
+                code, out, err = self.run_gate(measured, extra=["--dry-run"])
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn(f"ERROR={token}", err)
+                self.assertNotIn(DEVICE, out + err)
+                self.assertNotIn("model with spaces", out + err)
+                self.assertNotIn("192.0.2.5", out + err)
+
     def test_update_baseline_rejects_api_mismatch(self) -> None:
         self.write_baseline(baseline_document())
         self.write_logcat(logcat_text(sample_results()))
@@ -412,6 +435,24 @@ class BaselineTests(unittest.TestCase):
 
         self.assertEqual(code, bench.EXIT_ENV)
         self.assertIn("ERROR=ARTIFACT_ROOT_REJECTED", err)
+
+    def test_legacy_logcat_export_removes_model_and_extra_payload(self) -> None:
+        document = baseline_document()
+        marker = "UNTRUSTED-EXTRA-PAYLOAD"
+        document["buckets"][f"{ALIAS}/{API}"]["capturedAt"] = {"private": marker}
+        self.write_baseline(document)
+        measured = sample_results()
+        measured["flood_seq"]["javaKb"] = marker
+        measured["flood_seq"]["unknown"] = {"nested": marker}
+        output = self.root / "export.json"
+
+        code, _, err = self.run_gate(measured, extra=["--dry-run", "--json-out", str(output)])
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        raw = output.read_text(encoding="utf-8")
+        self.assertNotIn(marker, raw)
+        self.assertNotIn(DEVICE, raw)
+        self.assertEqual(json.loads(raw)["results"]["flood_seq"]["p95"], 14.8)
 
     def test_thresholds_are_read_from_the_baseline_file(self) -> None:
         document = baseline_document()
@@ -487,6 +528,35 @@ class BaselineTests(unittest.TestCase):
         self.assertIn("flood_seq.p95:", out)
         self.assertIn("->", out)
 
+    def test_legacy_logcat_cannot_update_a_baseline_inside_a_git_repository(self) -> None:
+        project = self.root / "other-checkout"
+        (project / ".git").mkdir(parents=True)
+        self.baseline_path = project / "baseline.json"
+        self.write_baseline(bench.default_baseline())
+        before = self.baseline_path.read_bytes()
+
+        code, out, err = self.run_gate(sample_results(), extra=[
+            "--update-baseline", "--alias", ALIAS, "--api", str(API),
+        ])
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=BASELINE_REPLAY_READONLY", err)
+        self.assertEqual(self.baseline_path.read_bytes(), before)
+
+    def test_legacy_external_import_does_not_satisfy_release_gate(self) -> None:
+        document = baseline_document()
+        trusted = document["buckets"][f"{ALIAS}/{API}"]
+        document["buckets"] = {f"trusted-bench/{API}": dict(trusted, alias="trusted-bench")}
+        self.write_baseline(document)
+        code, _, err = self.run_gate(sample_results(), extra=[
+            "--update-baseline", "--alias", ALIAS, "--api", str(API),
+        ])
+        self.assertEqual(code, bench.EXIT_OK, err)
+
+        code, out, err = self.run_gate(sample_results(), extra=["--dry-run", "--require-baseline"])
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=BASELINE_PENDING", err)
+
     def test_update_baseline_requires_model_and_api(self) -> None:
         self.write_baseline(baseline_document())
         self.write_logcat(logcat_text(sample_results()))
@@ -516,6 +586,618 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(bench.bucket_key(" Model 7 ", 34), "Model 7/34")
 
 
+class RendererReplayTests(unittest.TestCase):
+    def test_canvas_does_not_gate_against_historical_textview(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            baseline_path = Path(temp) / "baseline.json"
+            baseline_path.write_text(json.dumps(baseline_document()), encoding="utf-8")
+            logcat = Path(temp) / "canvas.log"
+            result = dict(sample_results()["flood_seq"], renderer="canvas", p95=50.0)
+            logcat.write_text(logcat_text({"flood_seq": result}), encoding="utf-8")
+
+            code, out, err = call_main([
+                "--dry-run", "--renderer", "canvas", "--fixture", "flood_seq",
+                "--baseline", str(baseline_path), "--logcat", str(logcat),
+            ])
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertIn(f"NO_BASELINE bucket={ALIAS}/{API}/canvas", out)
+
+    def test_single_logcat_refuses_mixed_renderer_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            baseline_path = Path(temp) / "baseline.json"
+            baseline_path.write_text(json.dumps(baseline_document()), encoding="utf-8")
+            logcat = Path(temp) / "mixed.log"
+            results = sample_results()
+            results["type_100"]["renderer"] = "canvas"
+            results["resize_font"]["renderer"] = "textview"
+            logcat.write_text(logcat_text(results), encoding="utf-8")
+            code, out, err = call_main([
+                "--dry-run", "--baseline", str(baseline_path), "--logcat", str(logcat),
+            ])
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=RENDERER_MISMATCH", err)
+
+
+class PairedReplayTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.baseline = self.root / "baseline.json"
+        self.baseline.write_text(json.dumps(bench.default_baseline()), encoding="utf-8")
+        self.replay = self.root / "ab-evidence.json"
+        self.report = self.root / "report.json"
+
+    def evidence(self) -> dict:
+        digest = "a" * 64
+        state = {
+            "apkSha256": digest, "api": API, "batteryTempC": 33.0,
+            "powerSources": ["usb"], "thermalStatus": 0,
+        }
+        runs = []
+        for index, (renderer, p50, p95, janky, streak, pss) in enumerate((
+            ("textview", 20, 40, 0.40, 8, 100),
+            ("canvas", 10, 20, 0.10, 2, 90),
+            ("canvas", 30, 90, 0.05, 1, None),
+            ("textview", 90, 120, 0.10, 3, 180),
+        ), 1):
+            token = f"{index:032x}"
+            result = dict(
+                sample_results()["flood_seq"], device=ALIAS, renderer=renderer,
+                p50=p50, p95=p95, jankyRatio=janky, maxConsecutiveJanky=streak,
+                frameBudgetMs=1000 / 60.0, pssKb=pss, runToken=token, apkSha256=digest,
+            )
+            done = json.dumps({"runToken": token, "ok": True, "apkSha256": digest})
+            runs.append({
+                "renderer": renderer, "runToken": token,
+                "before": copy.deepcopy(state), "after": copy.deepcopy(state),
+                "logcat": logcat_text({"flood_seq": result}, done=False)
+                + f"I/OE_BENCH_DONE ( 4242): {done}\n",
+            })
+        return {
+            "schema": "terminal-bench-ab-v1", "package": "io.github.nyzeep.orchestella.qa.w03",
+            "alias": ALIAS, "api": API, "apkSha256": digest, "fixture": "flood_seq", "runs": runs,
+        }
+
+    def run_replay(self, evidence: dict, *extra: str) -> tuple[int, str, str]:
+        self.replay.write_text(json.dumps(evidence), encoding="utf-8")
+        return call_main([
+            "--dry-run", "--renderer", "both", "--replay", str(self.replay),
+            "--baseline", str(self.baseline), "--json-out", str(self.report),
+            "--adb", str(self.root / "missing-adb"), *extra,
+        ])
+
+    def test_dry_run_replays_ab_ba_and_reports_median_of_within_pair_changes(self) -> None:
+        code, out, err = self.run_replay(self.evidence())
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertIn("AB_COMPARE flood_seq", out)
+        row = json.loads(self.report.read_text(encoding="utf-8"))["comparison"]["flood_seq"]
+        self.assertAlmostEqual(row["p50ImprovementRatio"], 2.5)
+        self.assertAlmostEqual(row["p95ReductionPercent"], 37.5)
+        self.assertAlmostEqual(row["jankyReductionPoints"], 17.5)
+        self.assertEqual(row["maxConsecutiveJanky"], {"textview": 5.5, "canvas": 1.5, "reduction": 4})
+        self.assertEqual(row["pssDeltaKb"], -10)
+        self.assertEqual(row["pssPairs"], 1)
+
+    def test_paired_export_rebuilds_allowed_fields_and_current_token_records(self) -> None:
+        marker = "UNTRUSTED-EXTRA-PAYLOAD"
+        evidence = self.evidence()
+        evidence["unknown"] = {"secret": marker}
+        evidence["capturedAt"] = marker
+        evidence["comparison"] = {"flood_seq": {"p50ImprovementRatio": 99, "secret": marker}}
+        run = evidence["runs"][0]
+        run["unknown"] = marker
+        run["before"]["unknown"] = marker
+        run["after"]["observedAt"] = marker
+        lines = [f"D/unrelated ( 50): {marker}"]
+        for line in run["logcat"].splitlines():
+            if line.startswith(("I/OE_BENCH (", "I/OE_BENCH_DONE (")):
+                prefix, payload = line.split(": ", 1)
+                payload = json.loads(payload)
+                payload.update(private={"other": marker}, device=marker, javaKb=marker)
+                lines.append(f"{prefix}: {json.dumps(payload)}")
+        run["logcat"] = "\n".join(lines)
+        directory = self.root / "clean-export"
+
+        code, out, err = self.run_replay(evidence, "--out-dir", str(directory))
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertNotIn(marker, out + err)
+        for output in (self.report, directory / "ab-evidence.json"):
+            raw = output.read_text(encoding="utf-8")
+            self.assertNotIn(marker, raw)
+            cleaned = json.loads(raw)
+            self.assertEqual(cleaned["comparison"]["flood_seq"]["p50ImprovementRatio"], 2.5)
+            abridged = cleaned["runs"][0]["logcat"].splitlines()
+            self.assertEqual(len(abridged), 2)
+            self.assertTrue(all(run["runToken"] in line for line in abridged))
+        replay_code, _, replay_error = call_main([
+            "--dry-run", "--replay", str(self.report), "--baseline", str(self.baseline),
+        ])
+        self.assertEqual(replay_code, bench.EXIT_OK, replay_error)
+
+    def test_replay_rejects_an_ipv4_alias_in_evidence_or_result(self) -> None:
+        address = "192.0.2.5"
+        for in_envelope in (True, False):
+            with self.subTest(in_envelope=in_envelope):
+                evidence = self.evidence()
+                if in_envelope:
+                    evidence["alias"] = address
+                else:
+                    run = evidence["runs"][-1]
+                    run["logcat"] = run["logcat"].replace(f'"alias": "{ALIAS}"', f'"alias": "{address}"')
+
+                code, out, err = self.run_replay(evidence)
+
+                self.assertEqual(code, bench.EXIT_ENV)
+                self.assertIn("ERROR=ALIAS_INVALID", err)
+                self.assertNotIn(address, out + err)
+                self.assertFalse(self.report.exists())
+
+    def test_replay_refuses_mixed_candidate_or_device_conditions(self) -> None:
+        cases = (
+            ("apkSha256", "b" * 64, "APK_MISMATCH"),
+            ("apkSha256", None, "APK_MISMATCH"),
+            ("api", API + 1, "API_MISMATCH"),
+            ("batteryTempC", 35.1, "THERMAL_MISMATCH"),
+            ("thermalStatus", 1, "THERMAL_MISMATCH"),
+            ("powerSources", [], "POWER_MISMATCH"),
+        )
+        for field, value, token in cases:
+            with self.subTest(field=field, value=value):
+                evidence = self.evidence()
+                evidence["runs"][-1]["after"][field] = value
+                code, out, err = self.run_replay(evidence)
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn(f"ERROR={token}", err)
+                self.assertFalse(self.report.exists())
+
+    def test_replay_refuses_spliced_candidate_logs_even_if_the_run_token_matches(self) -> None:
+        other_candidate = "c" * 64
+        for tags in ({"OE_BENCH"}, {"OE_BENCH_DONE"}, {"OE_BENCH", "OE_BENCH_DONE"}):
+            with self.subTest(tags=tags):
+                evidence = self.evidence()
+                canvas = evidence["runs"][1]
+                # Replace the run's output with another APK's records, already relabeled with the expected token.
+                spliced = canvas["logcat"].replace(evidence["apkSha256"], other_candidate)
+                canvas["logcat"] = "\n".join(
+                    replacement if any(original.startswith(f"I/{tag} (") for tag in tags) else original
+                    for original, replacement in zip(canvas["logcat"].splitlines(), spliced.splitlines())
+                )
+
+                code, out, err = self.run_replay(evidence)
+
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn("ERROR=APK_MISMATCH", err)
+                self.assertFalse(self.report.exists())
+
+    def test_paired_replay_requires_the_activity_digest_in_every_result_and_done(self) -> None:
+        evidence = self.evidence()
+        digest_text = f', "apkSha256": "{evidence["apkSha256"]}"'
+        for tag in ("I/OE_BENCH (", "I/OE_BENCH_DONE ("):
+            with self.subTest(tag=tag):
+                damaged = copy.deepcopy(evidence)
+                run = damaged["runs"][0]
+                run["logcat"] = "\n".join(
+                    line.replace(digest_text, "") if line.startswith(tag) else line
+                    for line in run["logcat"].splitlines()
+                )
+                code, out, err = self.run_replay(damaged)
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn("ERROR=APK_MISMATCH", err)
+                self.assertFalse(self.report.exists())
+
+    def test_replay_refuses_a_different_refresh_tier_even_with_a_valid_frame_budget(self) -> None:
+        evidence = self.evidence()
+        evidence["runs"][1]["logcat"] = evidence["runs"][1]["logcat"].replace(
+            '"refreshHz": 60.0', '"refreshHz": 120.0'
+        ).replace('"frameBudgetMs": 16.666666666666668', '"frameBudgetMs": 8.333333333333334')
+
+        code, out, err = self.run_replay(evidence)
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=REFRESH_MISMATCH", err)
+        self.assertFalse(self.report.exists())
+
+    def test_replay_refuses_an_ab_ab_sequence_or_a_mislabeled_activity(self) -> None:
+        evidence = self.evidence()
+        evidence["runs"][2:] = reversed(evidence["runs"][2:])
+        code, out, err = self.run_replay(evidence)
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=AB_ORDER_MISMATCH", err)
+
+        evidence = self.evidence()
+        canvas = evidence["runs"][1]
+        canvas["logcat"] = canvas["logcat"].replace('"renderer": "canvas"', '"renderer": "textview"')
+        code, out, err = self.run_replay(evidence)
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=RENDERER_MISMATCH", err)
+        self.assertFalse(self.report.exists())
+
+    def test_replay_refuses_completion_from_a_different_process(self) -> None:
+        evidence = self.evidence()
+        canvas = evidence["runs"][1]
+        canvas["logcat"] = canvas["logcat"].replace("DONE ( 4242)", "DONE ( 4243)")
+
+        code, out, err = self.run_replay(evidence)
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=BENCH_MIXED_RUNS", err)
+        self.assertFalse(self.report.exists())
+
+    def test_required_baseline_judges_both_renderers_in_their_own_buckets(self) -> None:
+        baseline = baseline_document()
+        tv = baseline["buckets"][f"{ALIAS}/{API}"]["fixtures"]["flood_seq"]
+        tv.update(p95=100, refreshHz=60)
+        self.baseline.write_text(json.dumps(baseline), encoding="utf-8")
+
+        code, out, err = self.run_replay(self.evidence(), "--require-baseline")
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=BASELINE_PENDING", err)
+        self.assertIn(f"{ALIAS}/{API}/canvas", err)
+
+        canvas = dict(tv, p95=40)
+        baseline["buckets"][f"{ALIAS}/{API}/canvas"] = {
+            "alias": ALIAS, "api": API, "renderer": "canvas", "fixtures": {"flood_seq": canvas},
+        }
+        self.baseline.write_text(json.dumps(baseline), encoding="utf-8")
+        code, out, err = self.run_replay(self.evidence(), "--require-baseline")
+        self.assertEqual(code, bench.EXIT_REGRESSION, err)
+        self.assertIn("RESULT=REGRESSION failures=1", out)
+
+    def test_saved_paired_evidence_cannot_write_a_baseline(self) -> None:
+        self.replay.write_text(json.dumps(self.evidence()), encoding="utf-8")
+        original = self.baseline.read_bytes()
+        code, out, err = call_main([
+            "--replay", str(self.replay), "--baseline", str(self.baseline),
+            "--update-baseline", "--alias", ALIAS, "--api", str(API),
+        ])
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=BASELINE_REPLAY_READONLY", err)
+        self.assertEqual(self.baseline.read_bytes(), original)
+
+    def test_artifacts_cannot_enter_specs_git_checkouts_worktrees_or_bare_repos(self) -> None:
+        studio = self.root / "Orchestella_dev"
+        studio.mkdir()
+        specs = self.root / "Orchestella_spec"
+        specs.mkdir()
+        checkout = self.root / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: ../checkout/.git/worktrees/linked\n", encoding="utf-8")
+        bare = self.root / "remote.git"
+        (bare / "objects").mkdir(parents=True)
+        (bare / "refs").mkdir()
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+        with patch.object(bench, "REPO_ROOT", studio):
+            for repo in (specs, checkout, worktree, bare):
+                with self.subTest(repo=repo.name):
+                    code, out, err = self.run_replay(self.evidence(), "--json-out", str(repo / "proof.json"))
+                    self.assertEqual(code, bench.EXIT_ENV, out)
+                    self.assertIn("ERROR=ARTIFACT_ROOT_REJECTED", err)
+                    self.assertFalse((repo / "proof.json").exists())
+
+    def test_artifact_paths_resolve_aliases_into_git_and_specs(self) -> None:
+        studio = self.root / "Orchestella_dev"
+        studio.mkdir()
+        specs = self.root / "Orchestella_spec"
+        specs.mkdir()
+        checkout = self.root / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        for repo in (checkout, specs):
+            alias = self.root / (repo.name + "-alias")
+            try:
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(repo), str(alias))
+                else:
+                    alias.symlink_to(repo, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"directory symlink unavailable: {error}")
+            with self.subTest(repo=repo.name), patch.object(bench, "REPO_ROOT", studio):
+                code, out, err = self.run_replay(self.evidence(), "--out-dir", str(alias / "new-evidence"))
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn("ERROR=ARTIFACT_ROOT_REJECTED", err)
+                self.assertFalse((repo / "new-evidence").exists())
+
+
+class FakeBenchAdb:
+    serial = "synthetic-device"
+    package = "io.github.nyzeep.orchestella.qa.w03"
+    base_apk = "/data/app/~~fixture==/qa-fixture==/base.apk"
+
+    def __init__(self, apk: Path) -> None:
+        self.digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        self.swap_candidate = False
+        self.unplug_after_launch = False
+        self.mixed_activity_digest = False
+        self.staged_apk_bytes = None
+        self.commands = []
+        self.launches = []
+        self.logcat = "I/OE_BENCH_DONE ( 4241): " + json.dumps({"runToken": "0" * 32, "ok": True}) + "\n"
+
+    def __call__(self, cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+        if cmd[1:3] != ["-s", self.serial]:
+            raise AssertionError(f"ADB command did not pin the synthetic device: {cmd}")
+        args = tuple(cmd[3:])
+        self.commands.append(args)
+        output = ""
+        if args == ("get-state",):
+            output = "device"
+        elif args[:1] == ("install",):
+            self.staged_apk_bytes = Path(args[-1]).read_bytes()
+            output = "Success"
+        elif args == ("shell", "pm", "path", self.package):
+            output = f"package:{self.base_apk}"
+        elif args == ("shell", "sha256sum", self.base_apk):
+            digest = "b" * 64 if self.swap_candidate and self.launches else self.digest
+            output = f"{digest}  {self.base_apk}"
+        elif args == ("shell", "getprop", "ro.build.version.sdk"):
+            output = str(API)
+        elif args == ("shell", "dumpsys", "battery"):
+            usb = "false" if self.unplug_after_launch and self.launches else "true"
+            output = f"AC powered: false\nUSB powered: {usb}\nWireless powered: false\n  temperature: 332\n"
+        elif args == ("shell", "dumpsys", "thermalservice"):
+            output = "IsStatusOverride: false\nThermal Status: 0\nHAL Ready: true"
+        elif args == ("shell", "am", "force-stop", self.package):
+            pass
+        elif args[:3] == ("shell", "am", "start"):
+            renderer = args[args.index("renderer") + 1] if "renderer" in args else "textview"
+            token = args[args.index("runToken") + 1]
+            if args[args.index("-n") + 1] != f"{self.package}/{bench.ACTIVITY_CLASS}":
+                raise AssertionError("unexpected applicationId or Activity class")
+            self.launches.append(renderer)
+            result = dict(
+                sample_results()["flood_seq"], device=ALIAS, alias=args[args.index("alias") + 1],
+                renderer=renderer, jankyRatio=0.08, frameBudgetMs=1000 / 60.0,
+                maxConsecutiveJanky=4, pssKb=100, runToken=token, apkSha256=self.digest,
+            )
+            self.logcat += logcat_text({"flood_seq": result}, done=False)
+            self.logcat += "I/OE_BENCH_DONE ( 4242): " + json.dumps({
+                "runToken": token, "ok": True, "apkSha256": "c" * 64 if self.mixed_activity_digest else self.digest,
+            }) + "\n"
+        elif args[:2] == ("logcat", "-d"):
+            output = self.logcat
+        else:
+            raise AssertionError(f"unexpected ADB arguments: {args}")
+        return subprocess.CompletedProcess(cmd, 0, output, "")
+
+
+class FakeApkAnalyzer:
+    def __init__(self, path: Path, package: str) -> None:
+        self.path = path
+        self.package = package
+        self.debuggable = "true"
+        self.inspected = []
+        self.on_inspect = None
+
+    def __call__(self, cmd: list[str]) -> subprocess.CompletedProcess:
+        tool, topic, operation, apk = cmd
+        if tool != str(self.path) or topic != "manifest":
+            raise AssertionError(f"unexpected Android SDK tool command: {cmd}")
+        self.inspected.append((Path(apk), Path(apk).read_bytes()))
+        if self.on_inspect is not None:
+            self.on_inspect(operation)
+        output = {"application-id": self.package, "debuggable": self.debuggable}[operation]
+        return subprocess.CompletedProcess(cmd, 0, output + "\n", "")
+
+
+class PairedDeviceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.adb = self.root / "fake-adb"
+        self.adb.touch()
+        self.apk = self.root / "candidate.apk"
+        self.apk.write_bytes(b"synthetic candidate")
+        self.fake = FakeBenchAdb(self.apk)
+        analyzer = self.root / "apkanalyzer"
+        analyzer.touch()
+        self.analyzer = FakeApkAnalyzer(analyzer, self.fake.package)
+        self.baseline = self.root / "baseline.json"
+        self.baseline.write_text(json.dumps(bench.default_baseline()), encoding="utf-8")
+        self.out_dir = self.root / "ab-run"
+
+    def run_device(
+        self, *extra: str, renderer: str = "both", explicit_package: bool = True,
+    ) -> tuple[int, str, str]:
+        def run_command(cmd, **kwargs):
+            if cmd[0] == str(self.analyzer.path):
+                return self.analyzer(cmd)
+            return self.fake(cmd, **kwargs)
+
+        pair_options = ["--ab-pairs", "2", "--out-dir", str(self.out_dir)] if renderer == "both" else []
+        package_option = ["--package", self.fake.package] if explicit_package else []
+        with patch.object(bench.subprocess, "run", side_effect=run_command), patch.dict(
+            bench.os.environ, {"APKANALYZER": str(self.analyzer.path)},
+        ):
+            return call_main([
+                "--renderer", renderer, "--fixture", "flood_seq", "--alias", ALIAS,
+                "--baseline", str(self.baseline), "--adb", str(self.adb), "--serial", self.fake.serial,
+                "--apk", str(self.apk), *package_option, *pair_options, *extra,
+            ])
+
+    def test_wrong_candidate_application_id_causes_zero_adb_calls_for_any_renderer(self) -> None:
+        self.analyzer.package = "io.github.nyzeep.orchestella"
+        for renderer in ("both", "textview", "canvas"):
+            with self.subTest(renderer=renderer):
+                code, out, err = self.run_device(renderer=renderer)
+
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn("ERROR=APK_PACKAGE_MISMATCH", err)
+                self.assertEqual(self.fake.commands, [])
+                self.assertFalse(self.out_dir.exists())
+
+    def test_live_requires_an_explicit_isolated_package_and_a_debuggable_apk(self) -> None:
+        for options, switches, token in (
+            ([], {"explicit_package": False}, "LIVE_PACKAGE_REQUIRED"),
+            (["--package", "io.github.nyzeep.orchestella"], {}, "LIVE_PACKAGE_REQUIRED"),
+            (["--package", "io.github.nyzeep.orchestella.qa.w03.test"], {}, "LIVE_PACKAGE_REQUIRED"),
+            ([], {}, "APK_NOT_DEBUGGABLE"),
+            (["--no-install"], {}, "APK_NOT_DEBUGGABLE"),
+        ):
+            with self.subTest(options=options, switches=switches):
+                self.analyzer.debuggable = "false"
+                code, out, err = self.run_device(*options, **switches)
+                self.assertEqual(code, bench.EXIT_ENV, out)
+                self.assertIn(f"ERROR={token}", err)
+                self.assertEqual(self.fake.commands, [])
+
+    def test_single_renderer_installs_the_same_bytes_inspected_before_candidate_replacement(self) -> None:
+        self.fake.package = self.analyzer.package = "io.github.nyzeep.orchestella.dev"
+        original = self.apk.read_bytes()
+        def replace_original(operation):
+            if operation == "debuggable":
+                self.apk.write_bytes(b"replacement candidate")
+
+        self.analyzer.on_inspect = replace_original
+        code, out, err = self.run_device(renderer="canvas")
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertEqual(self.fake.launches, ["canvas"])
+        self.assertEqual(self.fake.staged_apk_bytes, original)
+        self.assertIn(f"NO_BASELINE bucket={ALIAS}/{API}/canvas", out)
+
+    def test_live_pair_rejects_wrong_activity_digest_with_correct_installed_snapshots(self) -> None:
+        self.fake.mixed_activity_digest = True
+
+        code, out, err = self.run_device("--no-install")
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=APK_MISMATCH", err)
+        self.assertEqual(self.fake.launches, ["textview"])
+        self.assertFalse(self.out_dir.exists())
+
+    def test_live_pair_installs_once_launches_ab_ba_and_writes_replayable_evidence(self) -> None:
+        code, out, err = self.run_device()
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertEqual(self.fake.launches, ["textview", "canvas", "canvas", "textview"])
+        installs = [args for args in self.fake.commands if args[0] == "install"]
+        staged_apk, inspected_bytes = self.analyzer.inspected[0]
+        self.assertNotEqual(staged_apk, self.apk)
+        self.assertEqual(inspected_bytes, self.apk.read_bytes())
+        self.assertEqual(installs, [("install", "-r", "-t", str(staged_apk))])
+        self.assertFalse(staged_apk.exists())
+        self.assertEqual(self.fake.commands.count(("shell", "sha256sum", self.fake.base_apk)), 8)
+        self.assertNotIn(self.fake.serial, out + err)
+
+        proof = self.out_dir / "ab-evidence.json"
+        evidence = json.loads(proof.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["apkSha256"], self.fake.digest)
+        self.assertNotIn(self.fake.serial, json.dumps(evidence))
+        self.assertNotIn("0" * 32, json.dumps(evidence))
+        with patch.object(bench.subprocess, "run", side_effect=AssertionError("replay invoked adb")):
+            replay, replay_out, replay_err = call_main([
+                "--dry-run", "--replay", str(proof), "--baseline", str(self.baseline),
+            ])
+        self.assertEqual(replay, bench.EXIT_OK, replay_err)
+        self.assertIn("AB_COMPARE flood_seq pairs=2", replay_out)
+
+    def test_live_pair_refuses_a_swapped_candidate_before_starting_the_second_run(self) -> None:
+        self.fake.swap_candidate = True
+
+        code, _, err = self.run_device("--no-install")
+
+        self.assertEqual(code, bench.EXIT_ENV)
+        self.assertIn("ERROR=APK_MISMATCH", err)
+        self.assertEqual(self.fake.launches, ["textview"])
+        self.assertFalse(any(args[0] == "install" for args in self.fake.commands))
+        self.assertFalse(self.out_dir.exists())
+
+    def test_live_pair_rejects_using_the_adb_serial_as_alias_before_installing(self) -> None:
+        code, out, err = self.run_device("--alias", self.fake.serial)
+
+        self.assertEqual(code, bench.EXIT_ENV, out)
+        self.assertIn("ERROR=ALIAS_INVALID", err)
+        self.assertNotIn(self.fake.serial, out + err)
+        self.assertEqual(self.fake.commands, [("get-state",)])
+
+    def test_live_pair_rejects_the_ipv4_part_of_the_wireless_serial_before_adb(self) -> None:
+        address = "192.0.2.5"
+        self.fake.serial = f"{address}:5555"
+
+        code, out, err = self.run_device("--alias", address)
+
+        self.assertEqual(code, bench.EXIT_ENV)
+        self.assertIn("ERROR=ALIAS_INVALID", err)
+        self.assertNotIn(address, out + err)
+        self.assertEqual(self.fake.commands, [])
+        self.assertFalse(self.out_dir.exists())
+
+    def test_live_pair_stops_before_launching_the_other_renderer_when_power_changes(self) -> None:
+        self.fake.unplug_after_launch = True
+
+        code, _, err = self.run_device("--no-install")
+
+        self.assertEqual(code, bench.EXIT_ENV)
+        self.assertIn("ERROR=POWER_MISMATCH", err)
+        self.assertEqual(self.fake.launches, ["textview"])
+        self.assertFalse(self.out_dir.exists())
+
+    def test_live_pair_updates_both_renderer_buckets_and_preserves_historical_v1(self) -> None:
+        legacy = baseline_document()
+        self.baseline.write_text(json.dumps(legacy), encoding="utf-8")
+
+        code, out, err = self.run_device("--no-install", "--update-baseline", "--api", str(API))
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertIn(f"BASELINE_UPDATE bucket={ALIAS}/{API}/canvas", out)
+        document = json.loads(self.baseline.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema"], legacy["schema"])
+        self.assertEqual(document["buckets"][f"{ALIAS}/{API}"], legacy["buckets"][f"{ALIAS}/{API}"])
+        for renderer in ("textview", "canvas"):
+            bucket = document["buckets"][f"{ALIAS}/{API}/{renderer}"]
+            self.assertEqual(bucket["renderer"], renderer)
+            fixture = bucket["fixtures"]["flood_seq"]
+            self.assertEqual(fixture["apkSha256"], self.fake.digest)
+            self.assertEqual(fixture["abPairs"], 2)
+            self.assertEqual(fixture["frames"], 1000)
+            self.assertEqual(fixture["p95"], 14.8)
+            self.assertEqual(fixture["pssKb"], 100)
+
+    def test_live_pair_leaves_both_buckets_untouched_if_one_refresh_tier_conflicts(self) -> None:
+        legacy = baseline_document()
+        legacy["buckets"][f"{ALIAS}/{API}/canvas"] = {
+            "renderer": "canvas", "fixtures": {"resize_font": {"refreshHz": 120}},
+        }
+        self.baseline.write_text(json.dumps(legacy), encoding="utf-8")
+        original = self.baseline.read_bytes()
+
+        code, _, err = self.run_device("--no-install", "--update-baseline", "--api", str(API))
+
+        self.assertEqual(code, bench.EXIT_ENV)
+        self.assertIn("ERROR=REFRESH_MISMATCH", err)
+        self.assertEqual(self.baseline.read_bytes(), original)
+
+    def test_live_partial_capture_does_not_promote_previous_offline_fixtures(self) -> None:
+        document = baseline_document()
+        key = f"{ALIAS}/{API}/canvas"
+        document["buckets"][key] = {
+            "renderer": "canvas", "source": "legacy-logcat",
+            "fixtures": {"resize_font": {"p95": 10.0}},
+        }
+        self.baseline.write_text(json.dumps(document), encoding="utf-8")
+
+        code, _, err = self.run_device(
+            "--no-install", "--update-baseline", "--api", str(API), renderer="canvas",
+        )
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        current = json.loads(self.baseline.read_text(encoding="utf-8"))["buckets"][key]
+        self.assertNotIn("source", current)
+        self.assertEqual(set(current["fixtures"]), {"flood_seq"})
+
+
 class DryRunTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
@@ -543,6 +1225,36 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("mode=dry-run", out)
         self.assertIn("DRY_RUN no measurements", out)
         self.assertIn("ADB_UNAVAILABLE", out)
+
+    def test_paired_dry_run_plans_alternation_and_points_to_paired_evidence(self) -> None:
+        self.baseline_path.write_text(json.dumps(bench.default_baseline()), encoding="utf-8")
+        with patch.object(bench.subprocess, "run", side_effect=AssertionError("dry run invoked adb")):
+            code, out, err = call_main([
+                "--dry-run", "--renderer", "both", "--ab-pairs", "3", "--baseline", str(self.baseline_path),
+            ])
+
+        self.assertEqual(code, bench.EXIT_OK, err)
+        self.assertIn("AB_PLAN pairs=3 order=AB/BA", out)
+        self.assertIn("--replay FILE", out)
+
+    def test_dry_run_rejects_ipv4_literals_and_preserves_non_address_aliases(self) -> None:
+        self.baseline_path.write_text(json.dumps(bench.default_baseline()), encoding="utf-8")
+        for alias, status in (
+            ("192.0.2.5", bench.EXIT_ENV),
+            ("192.000.002.005", bench.EXIT_ENV),
+            ("255.255.255.255", bench.EXIT_ENV),
+            ("bench.35.a-2", bench.EXIT_OK),
+            ("256.0.2.5", bench.EXIT_OK),
+        ):
+            with self.subTest(alias=alias):
+                code, out, err = call_main([
+                    "--dry-run", "--model", alias, "--baseline", str(self.baseline_path),
+                ])
+
+                self.assertEqual(code, status)
+                if status == bench.EXIT_ENV:
+                    self.assertIn("ERROR=ALIAS_INVALID", err)
+                    self.assertNotIn(alias, out + err)
 
     def test_dry_run_with_logcat_still_judges(self) -> None:
         baseline = baseline_document()

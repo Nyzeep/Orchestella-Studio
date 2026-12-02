@@ -44,12 +44,14 @@ public final class ShellCommandTranscriptTest {
         assertEquals(TerminalScreenModel.CursorShape.BLOCK, frozen.cursorShape());
         assertFalse(frozen.cursorStyleBlink());
         assertFalse(frozen.snapshot().text().contains("next"));
+        assertTrue(frozen.snapshotVersion() < model.snapshotVersion());
 
         model.append("\u001b[?2026l");
         TerminalScreenModel.DisplayFrame released = model.takePresentation().frame();
         assertEquals(TerminalScreenModel.CursorShape.UNDERLINE, released.cursorShape());
         assertTrue(released.cursorStyleBlink());
         assertTrue(released.snapshot().text().contains("next"));
+        assertEquals(model.snapshotVersion(), released.snapshotVersion());
     }
 
     @Test public void activeAndArchivedBlocksExposeOnlyTheBodyAsOutput() {
