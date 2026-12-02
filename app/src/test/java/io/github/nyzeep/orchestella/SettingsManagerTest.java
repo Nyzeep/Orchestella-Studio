@@ -142,6 +142,24 @@ public final class SettingsManagerTest {
     }
 
     @Test
+    public void terminalBellChannelsDefaultToOnAndPersistIndependently() {
+        FakeSharedPreferences backing = new FakeSharedPreferences();
+        SettingsManager settings = new SettingsManager(backing);
+        assertTrue(settings.isTerminalBellHapticEnabled());
+        assertTrue(settings.isTerminalBellFlashEnabled());
+
+        settings.setTerminalBellHapticEnabled(false);
+        SettingsManager reopened = new SettingsManager(backing);
+        assertFalse(reopened.isTerminalBellHapticEnabled());
+        assertTrue(reopened.isTerminalBellFlashEnabled());
+
+        reopened.setTerminalBellFlashEnabled(false);
+        reopened.setTerminalBellHapticEnabled(true);
+        assertTrue(settings.isTerminalBellHapticEnabled());
+        assertFalse(settings.isTerminalBellFlashEnabled());
+    }
+
+    @Test
     public void trackingLastActiveInstanceIdPersists() {
         settings.setLastActiveInstanceId("inst-alpine-123");
         assertEquals("inst-alpine-123", settings.getLastActiveInstanceId());

@@ -29,6 +29,8 @@ public final class SettingsManager {
     public static final String KEY_TERMINAL_KEEP_SCREEN_ON = "terminal_keep_screen_on";
     /** W2-02：终端 Canvas 渲染器受控开关；默认关闭走 TextView 回退路径。 */
     public static final String KEY_TERMINAL_CANVAS_RENDERER = "terminal_canvas_renderer";
+    public static final String KEY_TERMINAL_BELL_HAPTIC = "terminal_bell_haptic";
+    public static final String KEY_TERMINAL_BELL_FLASH = "terminal_bell_flash";
     public static final String KEY_ACCELERATOR_LANE = "accelerator_lane_enabled";
     /** Opt-in launch stage diagnostics (ticket 27); strictly off by default. */
     public static final String KEY_STAGE_TRACE_DIAGNOSTICS = "stage_trace_diagnostics_enabled";
@@ -170,6 +172,22 @@ public final class SettingsManager {
 
     public void setTerminalCanvasRendererEnabled(boolean enabled) {
         preferences.edit().putBoolean(KEY_TERMINAL_CANVAS_RENDERER, enabled).apply();
+    }
+
+    public boolean isTerminalBellHapticEnabled() {
+        return preferences.getBoolean(KEY_TERMINAL_BELL_HAPTIC, true);
+    }
+
+    public void setTerminalBellHapticEnabled(boolean enabled) {
+        preferences.edit().putBoolean(KEY_TERMINAL_BELL_HAPTIC, enabled).apply();
+    }
+
+    public boolean isTerminalBellFlashEnabled() {
+        return preferences.getBoolean(KEY_TERMINAL_BELL_FLASH, true);
+    }
+
+    public void setTerminalBellFlashEnabled(boolean enabled) {
+        preferences.edit().putBoolean(KEY_TERMINAL_BELL_FLASH, enabled).apply();
     }
 
     /**

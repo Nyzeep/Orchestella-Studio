@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_paste_confirm_title">确认粘贴</string>
+    <string name="terminal_paste_confirm_action">继续粘贴</string>
+    <string name="terminal_paste_cancel_action">取消</string>
+    <string name="terminal_paste_summary">%1$d 行 · %2$d 个字符</string>
+    <string name="terminal_paste_bracketed_on">打开确认框时 Bracketed Paste 已启用。终端模式可能变化，换行仍可能执行命令。</string>
+    <string name="terminal_paste_bracketed_off">Bracketed Paste 未启用。内容中的换行可能立即执行命令。</string>
+    <string name="terminal_paste_preview">前 %1$d 行预览\n%2$s</string>
+</resources>
