@@ -1,12 +1,14 @@
 package io.github.nyzeep.orchestella;
 
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -400,23 +402,39 @@ public class TerminalActivity extends ComponentActivity {
 
         setContentView(drawerLayout);
 
-        // WindowInsets handling: Edge-to-Edge status bar padding on rootLayout,
-        // while IME and navigation bar bottom insets are dynamically handled by auxiliaryKeyBar
+        // WindowInsets handling: Edge-to-Edge status bar padding on rootLayout, while IME and
+        // navigation bar bottom insets dock auxiliaryKeyBar unless landscape+IME would crush
+        // the terminal viewport below a usable minimum height.
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout, (v, insets) -> {
             Insets statusBarAndCutoutInsets = insets.getInsets(
                     WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.displayCutout());
             Insets navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars());
+            Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
             int leftInset = Math.max(statusBarAndCutoutInsets.left, navBars.left);
             int rightInset = Math.max(statusBarAndCutoutInsets.right, navBars.right);
-            v.setPadding(leftInset, statusBarAndCutoutInsets.top, rightInset, 0);
-            return insets;
-        });
-
-        ViewCompat.setOnApplyWindowInsetsListener(auxiliaryKeyBar, (v, insets) -> {
-            Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
-            Insets navInsets = insets.getInsets(WindowInsetsCompat.Type.navigationBars());
-            int targetBottomPadding = MobileAuxiliaryKeyBar.calculateTargetBottomPadding(imeInsets.bottom, navInsets.bottom);
-            v.setPadding(v.getPaddingLeft(), v.getPaddingTop(), v.getPaddingRight(), targetBottomPadding);
+            int targetBottomPadding = MobileAuxiliaryKeyBar.calculateTargetBottomPadding(
+                    imeInsets.bottom, navBars.bottom);
+            int displayHeight = getResources().getDisplayMetrics().heightPixels;
+            int availableRootHeight = isInMultiWindowMode() && v.getHeight() > 0
+                    ? v.getHeight() : displayHeight;
+            boolean collapseAuxBar = shouldCollapseAuxiliaryBarForViewport(
+                    availableRootHeight,
+                    statusBarAndCutoutInsets.top,
+                    imeInsets.bottom,
+                    dpToPx(64),
+                    dpToPx(96));
+            boolean terminalActive = terminalView != null && terminalView.getVisibility() == View.VISIBLE;
+            boolean showAuxBar = terminalActive && !collapseAuxBar;
+            auxiliaryKeyBar.setVisibility(showAuxBar ? View.VISIBLE : View.GONE);
+            v.setPadding(leftInset, statusBarAndCutoutInsets.top, rightInset,
+                    showAuxBar ? 0 : targetBottomPadding);
+            if (showAuxBar) {
+                auxiliaryKeyBar.setPadding(
+                        auxiliaryKeyBar.getPaddingLeft(),
+                        auxiliaryKeyBar.getPaddingTop(),
+                        auxiliaryKeyBar.getPaddingRight(),
+                        targetBottomPadding);
+            }
             if (terminalView != null) terminalView.scrollToBottomIfFollowing();
             return insets;
         });
@@ -732,6 +750,37 @@ public class TerminalActivity extends ComponentActivity {
         recoverControlOnForeground();
     }
 
+    static boolean shouldCollapseAuxiliaryBarForViewport(
+            int rootHeightPx,
+            int topInsetPx,
+            int imeBottomPx,
+            int auxBarHeightPx,
+            int minTerminalHeightPx) {
+        if (imeBottomPx <= 0 || rootHeightPx <= 0) {
+            return false;
+        }
+        int remainingWithAux = rootHeightPx - Math.max(0, topInsetPx) - imeBottomPx - Math.max(0, auxBarHeightPx);
+        return remainingWithAux < Math.max(0, minTerminalHeightPx);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+                && newConfig.screenHeightDp > 0
+                && newConfig.screenHeightDp < 480
+                && terminalView != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null && terminalView.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(terminalView.getWindowToken(), 0);
+            }
+        }
+        if (rootLayout != null) {
+            ViewCompat.requestApplyInsets(rootLayout);
+        }
+        scheduleTerminalResize();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -907,11 +956,14 @@ public class TerminalActivity extends ComponentActivity {
         if (offlineCardView != null) {
             offlineCardView.setVisibility(View.GONE);
         }
+        if (terminalView != null) {
+            terminalView.setVisibility(View.VISIBLE);
+        }
         if (auxiliaryKeyBar != null) {
             auxiliaryKeyBar.setVisibility(View.VISIBLE);
         }
-        if (terminalView != null) {
-            terminalView.setVisibility(View.VISIBLE);
+        if (rootLayout != null) {
+            ViewCompat.requestApplyInsets(rootLayout);
         }
         if (floatingSessionChip != null) {
             floatingSessionChip.setVisibility(View.VISIBLE);

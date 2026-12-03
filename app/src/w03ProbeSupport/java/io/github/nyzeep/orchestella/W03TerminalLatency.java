@@ -1,9 +1,8 @@
 package io.github.nyzeep.orchestella;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 /** Samples only the marked guest output and the first draw that included its model version. */
@@ -24,8 +23,8 @@ final class W03TerminalLatency {
     static final class Trial {
         private static final int MAX_PENDING_DRAWS = 128;
         private final EchoMarker marker;
-        private final ConcurrentLinkedQueue<Draw> draws = new ConcurrentLinkedQueue<>();
-        private final AtomicInteger pendingDraws = new AtomicInteger();
+        private final Object drawLock = new Object();
+        private final ArrayDeque<Draw> draws = new ArrayDeque<>(MAX_PENDING_DRAWS);
         private long submitted;
         private volatile Object writeKey;
         private volatile long written = -1;
@@ -54,16 +53,33 @@ final class W03TerminalLatency {
 
         void presented(long nanos, long version, Predicate<String> visibleEcho) {
             if (writeKey == null || presented >= 0 || lostDraws) return;
-            if (pendingDraws.incrementAndGet() > MAX_PENDING_DRAWS) {
-                lostDraws = true;
-                return;
+            ModelEvent appended = echo;
+            synchronized (drawLock) {
+                if (presented >= 0 || lostDraws) return;
+                if (draws.size() >= MAX_PENDING_DRAWS) {
+                    if (appended == null) {
+                        draws.pollFirst();
+                    } else {
+                        Draw oldest = draws.peekFirst();
+                        if (oldest != null
+                                && (oldest.version() < appended.version()
+                                        || oldest.nanos() < appended.nanos())) {
+                            draws.pollFirst();
+                        } else {
+                            lostDraws = true;
+                            return;
+                        }
+                    }
+                }
+                draws.addLast(new Draw(nanos, version, visibleEcho));
             }
-            draws.add(new Draw(nanos, version, visibleEcho));
         }
 
         boolean complete() {
             return !lostDraws && written >= 0 && hasPresentation();
         }
+
+        boolean hasWritten() { return written >= 0; }
 
         boolean hasEcho() { return echo != null; }
 
@@ -77,15 +93,20 @@ final class W03TerminalLatency {
             ModelEvent appended = echo;
             if (appended == null || lostDraws) return false;
             // The renderer can report before the pump's out-of-lock notification arrives.
-            for (Draw draw; (draw = draws.poll()) != null; ) {
-                pendingDraws.decrementAndGet();
+            for (; ; ) {
+                Draw draw;
+                synchronized (drawLock) {
+                    if (presented >= 0) return true;
+                    if (lostDraws) return false;
+                    draw = draws.pollFirst();
+                }
+                if (draw == null) return false;
                 if (draw.version() >= appended.version() && draw.nanos() >= appended.nanos()
                         && draw.visibleEcho().test(marker.pattern)) {
                     presented = draw.nanos();
                     return true;
                 }
             }
-            return false;
         }
     }
 
