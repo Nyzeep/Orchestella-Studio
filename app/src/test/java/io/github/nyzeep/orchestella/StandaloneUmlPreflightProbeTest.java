@@ -63,6 +63,22 @@ public final class StandaloneUmlPreflightProbeTest {
     }
 
     @Test
+    public void wave03QaCanResumeWave02CandidatesWithoutOpeningOtherChannels() {
+        String wave03Qa = "io.github.nyzeep.orchestella.qa.w03";
+        for (String candidate : java.util.List.of("arch", "almalinux", "rocky", "fedora", "opensuse")) {
+            assertTrue(candidate, StandaloneUmlPreflightProbe.allowsDistroValidation(true, wave03Qa, candidate));
+            assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, wave03Qa, candidate));
+            assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, wave03Qa + ".test", candidate));
+            assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                    true, "io.github.nyzeep.orchestella", candidate));
+            assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                    true, "io.github.nyzeep.orchestella.dev", candidate));
+        }
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, wave03Qa, "gentoo"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, wave03Qa, null));
+    }
+
+    @Test
     public void returnsReadyWhenCheckSucceedsWithinTimeout() {
         AtomicLong clock = new AtomicLong(1_000_000_000L);
         StandaloneUmlPreflightProbe probe = new StandaloneUmlPreflightProbe(
