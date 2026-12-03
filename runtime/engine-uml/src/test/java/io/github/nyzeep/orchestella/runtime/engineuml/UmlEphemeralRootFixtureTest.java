@@ -102,9 +102,11 @@ public class UmlEphemeralRootFixtureTest {
         }
         String promptScript = Files.readString(
                 shellDir.resolve("orchestella-prompt.sh"), StandardCharsets.UTF_8);
-        assertTrue("modern prompt must render the ❯ marker", promptScript.contains("❯"));
+        assertTrue("modern prompt must render bold magenta root sigil", promptScript.contains("1;35m"));
         assertTrue("modern prompt must render the ✗ status marker", promptScript.contains("✗"));
-        assertFalse("legacy single-line PS1 stub must be gone",
+        assertTrue("modern prompt must support smart path folding", promptScript.contains("…"));
+        assertFalse("modern prompt must not use retired newline arrow", promptScript.contains("❯"));
+        assertFalse("legacy uncolored PS1 stub must be gone",
                 promptScript.contains("\\\\u@\\\\h:\\\\w\\\\$"));
         String terminalHook = Files.readString(
                 shellDir.resolve("20-orchestella-terminal-integration.sh"), StandardCharsets.UTF_8);

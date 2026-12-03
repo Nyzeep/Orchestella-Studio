@@ -2660,6 +2660,18 @@ public final class UmlInstanceLauncherContractTest {
                 new io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry(),
                 new UmlInstanceRootfsProvisioner(
                         (spec, cols, rows) -> {
+                            if (spec.rootMode() == UmlLaunchSpec.RootMode.HOSTFS
+                                    && Files.isRegularFile(spec.ephemeralRootDir()
+                                            .resolve("guest-assets/shell-refresh/refresh.sh"))) {
+                                String script = new String(
+                                        Files.readAllBytes(spec.ephemeralRootDir().resolve("um-command.sh")),
+                                        StandardCharsets.UTF_8);
+                                assertFalse(script.contains("mkfs"));
+                                var marker = java.util.regex.Pattern.compile(
+                                        "ORCHESTELLA_UML_SHELL_REFRESH_OK [0-9a-f-]{36} ").matcher(script);
+                                assertTrue(marker.find());
+                                return new ImmediateConsoleProcess(0, marker.group() + "CURRENT\n");
+                            }
                             throw new AssertionError("SAF imported volume must not re-provision");
                         },
                         registry,
@@ -2922,8 +2934,28 @@ public final class UmlInstanceLauncherContractTest {
 
         UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
         AtomicInteger provisionSpawns = new AtomicInteger();
+        AtomicInteger shellRefreshSpawns = new AtomicInteger();
+        AtomicReference<Path> importedVolume = new AtomicReference<>();
         List<UmlLaunchSpec> bootSpecs = new ArrayList<>();
-        UmlProcessFactory sharedFactory = fakePersistentExt4Factory(provisionSpawns, bootSpecs, 6200L);
+        UmlProcessFactory normalFactory = fakePersistentExt4Factory(provisionSpawns, bootSpecs, 6200L);
+        UmlProcessFactory sharedFactory = (spec, cols, rows) -> {
+            if (spec.rootMode() == UmlLaunchSpec.RootMode.HOSTFS
+                    && Files.isRegularFile(spec.ephemeralRootDir().resolve("guest-assets/shell-refresh/refresh.sh"))) {
+                assertEquals(importedVolume.get(), spec.ubd0Path());
+                assertTrue(registry.isReserved(spec.ubd0Path()));
+                assertNull(spec.credsHostfsDir());
+                String script = new String(
+                        Files.readAllBytes(spec.ephemeralRootDir().resolve("um-command.sh")),
+                        StandardCharsets.UTF_8);
+                assertFalse(script.contains("mkfs"));
+                var marker = java.util.regex.Pattern.compile(
+                        "ORCHESTELLA_UML_SHELL_REFRESH_OK [0-9a-f-]{36} ").matcher(script);
+                assertTrue(marker.find());
+                shellRefreshSpawns.incrementAndGet();
+                return new ImmediateConsoleProcess(0, marker.group() + "UPDATED\n");
+            }
+            return normalFactory.spawn(spec, cols, rows);
+        };
         UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
                 sharedFactory, registry, stubProvisionToolchain(), path -> 8L * 1024L * 1024L * 1024L, FIXED_CLOCK);
 
@@ -3012,6 +3044,230 @@ public final class UmlInstanceLauncherContractTest {
         assertEquals(
                 UmlVolumeInspector.VolumeState.EXT4_READY,
                 UmlVolumeInspector.inspect(restored.rootVolume()).state());
+
+        // Restored roots have no local receipt. Refresh the managed shell on the existing
+        // image before booting it, even with the distribution seed absent.
+        importedVolume.set(restored.rootVolume().toAbsolutePath().normalize());
+        byte[] restoredHeader = readHeadBytes(restored.rootVolume(), 2048);
+        assertTrue(qaCoordinator.launch(restored) instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, restored.id()) && !registry.isReserved(restored.rootVolume()),
+                5_000, "restored Ubuntu did not stop");
+        assertEquals(1, shellRefreshSpawns.get());
+        assertEquals(1, provisionSpawns.get());
+        assertEquals(importedVolume.get(), bootSpecs.get(2).ubd0Path());
+        org.junit.Assert.assertArrayEquals(restoredHeader, readHeadBytes(restored.rootVolume(), 2048));
+
+        assertTrue(qaCoordinator.launch(store.load(restored.id()))
+                instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, restored.id()) && !registry.isReserved(restored.rootVolume()),
+                5_000, "restored Ubuntu did not stop after its second boot");
+        assertEquals(1, shellRefreshSpawns.get());
+        assertEquals(importedVolume.get(), bootSpecs.get(3).ubd0Path());
+    }
+
+    @Test
+    public void shellRefreshNonFatalFailureDegradesAndDisabledCachesReceiptWithoutReSpawning()
+            throws Exception {
+        File root = tmp.newFolder("uml-shell-refresh-resilience");
+        File nativeDir = new File(root, "native");
+        File filesDir = new File(root, "files");
+        assertTrue(nativeDir.mkdirs());
+        assertTrue(filesDir.mkdirs());
+        Map<String, String> expectedFullPins = writeFullAndFastBinaries(nativeDir.toPath());
+        Map<String, String> manifestDigests = new LinkedHashMap<>(expectedFullPins);
+
+        Path storeDir = filesDir.toPath().resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        InstanceLifecycle.Instance ubuntu = qaEntry.ensurePersistentUbuntuInstance(
+                store, controller, filesDir.toPath().resolve("qa-uml-roots"));
+        cleanupInstanceIds.add(ubuntu.id());
+        // Pre-write an assembled ext4 image with no local shell receipt so every first boot tries refresh.
+        Files.createDirectories(ubuntu.rootVolume().getParent());
+        writeMinimalExt4Header(ubuntu.rootVolume(), 1024L * 1024L);
+
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        AtomicInteger provisionSpawns = new AtomicInteger();
+        AtomicInteger refreshAttempts = new AtomicInteger();
+        AtomicReference<String> refreshReply = new AtomicReference<>("FAIL");
+        List<UmlLaunchSpec> bootSpecs = new ArrayList<>();
+        UmlProcessFactory normalFactory = fakePersistentExt4Factory(provisionSpawns, bootSpecs, 6400L);
+        UmlProcessFactory sharedFactory = (spec, cols, rows) -> {
+            if (spec.rootMode() == UmlLaunchSpec.RootMode.HOSTFS
+                    && Files.isRegularFile(spec.ephemeralRootDir().resolve("guest-assets/shell-refresh/refresh.sh"))) {
+                refreshAttempts.incrementAndGet();
+                String script = new String(
+                        Files.readAllBytes(spec.ephemeralRootDir().resolve("um-command.sh")),
+                        StandardCharsets.UTF_8);
+                var marker = java.util.regex.Pattern.compile(
+                        "ORCHESTELLA_UML_SHELL_REFRESH_OK [0-9a-f-]{36} ").matcher(script);
+                assertTrue(marker.find());
+                String mode = refreshReply.get();
+                if ("FAIL".equals(mode)) {
+                    return new ImmediateConsoleProcess(1, "simulated guest refresh failure\n");
+                }
+                return new ImmediateConsoleProcess(0, marker.group() + mode + "\n");
+            }
+            return normalFactory.spawn(spec, cols, rows);
+        };
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                sharedFactory, registry, stubProvisionToolchain(), path -> 8L * 1024L * 1024L * 1024L, FIXED_CLOCK);
+        AtomicLong mono = new AtomicLong(1_000_000L);
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir,
+                filesDir,
+                sharedFactory,
+                registry,
+                new UmlInstanceBudget(
+                        () -> new UmlInstanceBudget.HostMemorySnapshot(65536, 65536, false),
+                        () -> 0,
+                        UmlInstanceBudget.BudgetPolicy.defaults()),
+                new io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry(),
+                provisioner,
+                (params, distroId) -> {
+                    throw new AssertionError("existing ext4 image must not request a seed");
+                },
+                store.stateMonitor(),
+                store,
+                FIXED_CLOCK,
+                () -> mono.addAndGet(1_000_000L),
+                200L,
+                200L,
+                200L,
+                () -> true,
+                (profile, distroId, requireRootfsSeed) ->
+                        StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                                profile, distroId, 16384, nativeDir, manifestDigests,
+                                expectedFullPins, false, requireRootfsSeed, true));
+        InstanceLaunchCoordinator qaCoordinator = coordinator(
+                store, filesDir, true, launcher, new RecordingUmlFaceLane(), new RecordingUi());
+
+        // 1. Non-fatal shell-refresh failure degrades gracefully and still boots the VM.
+        assertTrue(qaCoordinator.launch(ubuntu) instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, ubuntu.id()) && !registry.isReserved(ubuntu.rootVolume()),
+                5_000, "degraded boot did not stop cleanly");
+        assertEquals(1, refreshAttempts.get());
+        assertEquals(1, bootSpecs.size());
+
+        // 2. DISABLED outcome records the host receipt so subsequent boots do NOT respawn a helper VM.
+        refreshReply.set("DISABLED");
+        assertTrue(qaCoordinator.launch(store.load(ubuntu.id()))
+                instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, ubuntu.id()) && !registry.isReserved(ubuntu.rootVolume()),
+                5_000, "disabled-refresh boot did not stop cleanly");
+        assertEquals(2, refreshAttempts.get());
+        assertEquals(2, bootSpecs.size());
+
+        assertTrue(qaCoordinator.launch(store.load(ubuntu.id()))
+                instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+        awaitCondition(() -> isStopped(store, ubuntu.id()) && !registry.isReserved(ubuntu.rootVolume()),
+                5_000, "cached-receipt boot did not stop cleanly");
+        assertEquals("DISABLED receipt must prevent redundant helper VM spawns", 2, refreshAttempts.get());
+        assertEquals(3, bootSpecs.size());
+    }
+
+    @Test
+    public void shellRefreshUnconfirmedStopRetainsReservationAndCleansUnusedBootCreds()
+            throws Exception {
+        File root = tmp.newFolder("uml-shell-refresh-unconfirmed");
+        File nativeDir = new File(root, "native");
+        File filesDir = new File(root, "files");
+        assertTrue(nativeDir.mkdirs());
+        assertTrue(filesDir.mkdirs());
+        Map<String, String> expectedFullPins = writeFullAndFastBinaries(nativeDir.toPath());
+        Map<String, String> manifestDigests = new LinkedHashMap<>(expectedFullPins);
+
+        Path storeDir = filesDir.toPath().resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        InstanceLifecycle.Instance ubuntu = qaEntry.ensurePersistentUbuntuInstance(
+                store, controller, filesDir.toPath().resolve("qa-uml-roots"));
+        cleanupInstanceIds.add(ubuntu.id());
+        Files.createDirectories(ubuntu.rootVolume().getParent());
+        writeMinimalExt4Header(ubuntu.rootVolume(), 1024L * 1024L);
+
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        AtomicInteger mainBootSpawns = new AtomicInteger();
+        UmlProcessFactory unkillableRefreshFactory = (spec, cols, rows) -> {
+            if (spec.rootMode() == UmlLaunchSpec.RootMode.HOSTFS
+                    && Files.isRegularFile(spec.ephemeralRootDir().resolve("guest-assets/shell-refresh/refresh.sh"))) {
+                FakeUmlProcessHandle stuck = new FakeUmlProcessHandle(6501L, new CountDownLatch(1), 0);
+                stuck.ignoreSignals = true;
+                Thread.currentThread().interrupt();
+                return stuck;
+            }
+            mainBootSpawns.incrementAndGet();
+            throw new AssertionError("main VM must not spawn after unconfirmed shell refresh stop");
+        };
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                unkillableRefreshFactory, registry, stubProvisionToolchain(),
+                path -> 8L * 1024L * 1024L * 1024L, FIXED_CLOCK);
+        AtomicLong mono = new AtomicLong(1_000_000L);
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir,
+                filesDir,
+                unkillableRefreshFactory,
+                registry,
+                new UmlInstanceBudget(
+                        () -> new UmlInstanceBudget.HostMemorySnapshot(65536, 65536, false),
+                        () -> 0,
+                        UmlInstanceBudget.BudgetPolicy.defaults()),
+                new io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry(),
+                provisioner,
+                (params, distroId) -> {
+                    throw new AssertionError("existing ext4 image must not request a seed");
+                },
+                store.stateMonitor(),
+                store,
+                FIXED_CLOCK,
+                () -> mono.addAndGet(1_000_000L),
+                20L,
+                20L,
+                20L,
+                () -> true,
+                (profile, distroId, requireRootfsSeed) ->
+                        StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                                profile, distroId, 16384, nativeDir, manifestDigests,
+                                expectedFullPins, false, requireRootfsSeed, true));
+
+        // unkillableRefreshFactory interrupts right after spawning the helper VM so runStagedGuest hits UNCONFIRMED.
+        Path runtimeDir = filesDir.toPath().resolve("uml-runtime").resolve(ubuntu.id());
+        try {
+            launcher.launch(new InstanceStrategyLauncher.LaunchParameters(
+                    ubuntu.id(),
+                    ubuntu.bridgeToken(),
+                    "ubuntu-24.04.5-uml-arm64-rootfs.tar.gz",
+                    ubuntu.rootVolume().toString(),
+                    runtimeDir.toString(),
+                    filesDir.toPath().resolve("distro-inputs").toString(),
+                    null,
+                    ubuntu.hardwareConfig(),
+                    null, null, null,
+                    ubuntu.hostname(),
+                    ubuntu.defaultUser(),
+                    false,
+                    null,
+                    ubuntu.kernelProfile()));
+            fail("expected unconfirmed shell refresh stop to abort launch");
+        } catch (UmlInstanceRootfsProvisioner.ProvisionException expected) {
+            assertEquals(UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED, expected.reason());
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals(0, mainBootSpawns.get());
+        assertTrue("root reservation must stay held while helper VM stop is unconfirmed",
+                registry.isReserved(ubuntu.rootVolume()));
+        assertEquals(
+                RuntimeProcessSupervisor.StopResult.UNCONFIRMED,
+                UmlInstanceLauncher.takeLastCleanupResult(ubuntu.id()));
+        if (Files.isDirectory(runtimeDir)) {
+            try (var entries = Files.list(runtimeDir)) {
+                assertTrue("unused boot-creds dir must be cleaned on unconfirmed refresh stop",
+                        entries.noneMatch(p -> p.getFileName().toString().startsWith("boot-creds-")));
+            }
+        }
     }
 
     private static InstanceLaunchCoordinator.FactsSource unarmedFacts() {

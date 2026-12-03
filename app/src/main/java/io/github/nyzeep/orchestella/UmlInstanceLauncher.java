@@ -673,14 +673,6 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         }
                         timeline.noteDegradation("provision-failed: "
                                 + summary.substring(0, Math.min(summary.length(), 1600)));
-                        if (UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(
-                                provFailure.reason())) {
-                            retainReservationOnUnconfirmedStop = true;
-                            LAST_FAILED_CLEANUP.put(
-                                    parameters.instanceId,
-                                    RuntimeProcessSupervisor.StopResult.UNCONFIRMED);
-                            timeline.markStopUnconfirmed();
-                        }
                         throw provFailure;
                     }
                 } else {
@@ -705,6 +697,39 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .runtimeDir(runtimeDir)
                         .extraArgs(List.of("console=tty0"))
                         .build();
+                try {
+                    instanceProvisioner.prepareShellAssetsForBoot(
+                            spec,
+                            plan.bootMode(),
+                            binaries.runtimeProfile(),
+                            reservation,
+                            (id, gen) -> !InstanceLaunchGuard.isSuperseded(id, gen),
+                            stopGraceMs,
+                            forceWaitMs,
+                            channelsCloseTimeoutMs);
+                } catch (UmlInstanceRootfsProvisioner.ProvisionException refreshFailure) {
+                    String reason = refreshFailure.reason();
+                    if (UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(reason)
+                            || UmlInstanceRootfsProvisioner.REASON_CANCELLED.equals(reason)
+                            || UmlInstanceRootfsProvisioner.REASON_STALE_GENERATION.equals(reason)) {
+                        throw refreshFailure;
+                    }
+                    String detail = refreshFailure.getMessage();
+                    timeline.noteDegradation("shell-refresh-failed: "
+                            + (detail != null && !detail.isBlank() ? detail : reason));
+                } catch (IOException refreshIo) {
+                    timeline.noteDegradation("shell-refresh-failed: " + refreshIo.getMessage());
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new UmlInstanceRootfsProvisioner.ProvisionException(
+                            UmlInstanceRootfsProvisioner.REASON_CANCELLED,
+                            "launch interrupted during shell asset refresh");
+                }
+                if (InstanceLaunchGuard.isSuperseded(parameters.instanceId, generation)) {
+                    throw new UmlInstanceRootfsProvisioner.ProvisionException(
+                            UmlInstanceRootfsProvisioner.REASON_STALE_GENERATION,
+                            "launch superseded during shell asset refresh");
+                }
             } else {
                 String distroId = requestedDistroId != null ? requestedDistroId : "alpine";
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile = resolveKernelProfile(parameters);
@@ -805,6 +830,21 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 throw new IOException("UML session registration failed", registrationFailure);
             }
         } catch (IOException | RuntimeException | Error failure) {
+            if (failure instanceof UmlInstanceRootfsProvisioner.ProvisionException provisionFailure
+                    && UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(
+                            provisionFailure.reason())) {
+                retainReservationOnUnconfirmedStop = true;
+                if (spawnedHandle == null && bootCredsDir != null) {
+                    try {
+                        deleteTempTree(bootCredsDir);
+                    } catch (IOException | RuntimeException ignored) {
+                        // Best-effort cleanup of unused credentials staging dir.
+                    }
+                }
+                LAST_FAILED_CLEANUP.put(
+                        parameters.instanceId, RuntimeProcessSupervisor.StopResult.UNCONFIRMED);
+                timeline.markStopUnconfirmed();
+            }
             if (registeredSession == null && spawnedHandle != null) {
                 if (spawnedNetworkSocket != null) {
                     try {

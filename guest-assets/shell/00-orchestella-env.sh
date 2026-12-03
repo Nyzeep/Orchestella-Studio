@@ -70,7 +70,7 @@ case "${0:-}" in
     /*) _or_asset_dir=$(dirname "$0" 2>/dev/null) ;;
 esac
 
-# Modern two-line prompt. The hook itself honours ORCHESTELLA_PROMPT_DISABLE.
+# Modern single-line theme-aware prompt. The hook itself honours ORCHESTELLA_PROMPT_DISABLE.
 for _or_prompt in \
         /etc/orchestella/shell/orchestella-prompt.sh \
         /etc/droidlayer/shell/droidlayer-prompt.sh \

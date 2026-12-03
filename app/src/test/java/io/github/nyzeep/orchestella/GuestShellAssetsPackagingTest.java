@@ -80,21 +80,23 @@ public final class GuestShellAssetsPackagingTest {
     }
 
     @Test
-    public void packagedPromptAssetContainsTwoLineStarshipStyling() throws IOException {
+    public void packagedPromptAssetContainsSingleLineThemeAwareStyling() throws IOException {
         Path promptAsset = getAssetsShellDir().resolve("orchestella-prompt.sh");
         byte[] bytes = Files.readAllBytes(promptAsset);
         String content = new String(bytes, StandardCharsets.UTF_8);
 
-        // Path (cyan \e[36m), Git (yellow \e[33m), Exit code (red \e[31m and ✗)
-        assertTrue("Must include cyan working directory coloring", content.contains("36m"));
+        // Identity (cyan \e[36m), Path (blue \e[34m), Git (yellow \e[33m), Exit code (red \e[31m and ✗)
+        assertTrue("Must include cyan identity coloring", content.contains("36m"));
+        assertTrue("Must include blue path coloring", content.contains("34m"));
         assertTrue("Must include yellow git branch coloring", content.contains("33m"));
         assertTrue("Must include red exit code coloring", content.contains("31m"));
         assertTrue("Must include ✗ symbol for non-zero exit", content.contains("✗"));
+        assertTrue("Must include … smart path folding marker", content.contains("…"));
 
-        // Modern arrow ❯ (green \e[32m for user, magenta \e[35m for root)
-        assertTrue("Must include modern arrow ❯", content.contains("❯"));
-        assertTrue("Must include green arrow for normal users", content.contains("32m"));
-        assertTrue("Must include magenta arrow for root user", content.contains("35m"));
+        // Bold sigils: green '$' for user (\e[1;32m), magenta '#' for root (\e[1;35m)
+        assertTrue("Must include bold green user sigil", content.contains("1;32m"));
+        assertTrue("Must include bold magenta root sigil", content.contains("1;35m"));
+        assertFalse("Must not use retired newline arrow ❯", content.contains("❯"));
 
         // Universal bash & ash support
         assertTrue("Must support BASH_VERSION mode", content.contains("BASH_VERSION"));

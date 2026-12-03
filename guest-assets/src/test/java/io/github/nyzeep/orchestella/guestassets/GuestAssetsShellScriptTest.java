@@ -49,24 +49,24 @@ final class GuestAssetsShellScriptTest {
     }
 
     @Test
-    void promptScriptImplementsTwoLineStarshipStructureAndColors() throws IOException {
+    void promptScriptImplementsSingleLineThemeAwareStructureAndColors() throws IOException {
         Path promptScript = getShellDir().resolve("orchestella-prompt.sh");
         String content = Files.readString(promptScript, StandardCharsets.UTF_8);
 
-        // Path in cyan (36m)
-        assertTrue(content.contains("36m"), "Prompt must render working directory in cyan (36m)");
+        // Identity in cyan (36m), path in blue (34m)
+        assertTrue(content.contains("36m"), "Prompt must render user@host in cyan (36m)");
+        assertTrue(content.contains("34m"), "Prompt must render working directory in blue (34m)");
         // Git branch in yellow (33m)
         assertTrue(content.contains("33m"), "Prompt must render git branch in yellow (33m)");
         // Exit code error symbol in red (31m) and ✗
         assertTrue(content.contains("31m"), "Prompt must render error state in red (31m)");
         assertTrue(content.contains("✗"), "Prompt must render ✗ error indicator on non-zero exit");
-        // Compact modern prompt arrow ❯ in green (32m) and magenta (35m) for root
-        assertTrue(content.contains("❯"), "Prompt must render compact modern arrow ❯");
-        assertTrue(content.contains("32m"), "Prompt must render user arrow in green (32m)");
-        assertTrue(content.contains("35m"), "Prompt must render root arrow in magenta (35m)");
-
-        // Two-line structure with newline
-        assertTrue(content.contains("\\n"), "Prompt must be a two-line structure separated by newline");
+        // Smart path folding with U+2026
+        assertTrue(content.contains("…"), "Prompt must support smart path folding with ellipsis");
+        // Single-line bold sigil: green $ (1;32m) for user and magenta # (1;35m) for root
+        assertTrue(content.contains("1;32m"), "Prompt must render user sigil in bold green (1;32m)");
+        assertTrue(content.contains("1;35m"), "Prompt must render root sigil in bold magenta (1;35m)");
+        assertFalse(content.contains("❯"), "Prompt must not emit the retired newline arrow");
 
         // Universal compatibility with bash and sh/ash
         assertTrue(content.contains("BASH_VERSION"), "Prompt must detect BASH_VERSION for bash mode");

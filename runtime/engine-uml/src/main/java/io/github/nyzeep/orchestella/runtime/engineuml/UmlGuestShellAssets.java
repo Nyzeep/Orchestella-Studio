@@ -3,7 +3,6 @@ package io.github.nyzeep.orchestella.runtime.engineuml;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 
@@ -81,7 +80,18 @@ final class UmlGuestShellAssets {
             digest.update(asset.content().getBytes(StandardCharsets.UTF_8));
             digest.update((byte) 0);
         }
-        return HexFormat.of().formatHex(digest.digest(), 0, 8);
+        return formatHex(digest.digest(), 8);
+    }
+
+    static String formatHex(byte[] bytes, int maxBytes) {
+        int len = Math.min(bytes.length, maxBytes);
+        char[] out = new char[len * 2];
+        for (int i = 0; i < len; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = Character.forDigit(v >>> 4, 16);
+            out[i * 2 + 1] = Character.forDigit(v & 0x0F, 16);
+        }
+        return new String(out);
     }
 
     /**

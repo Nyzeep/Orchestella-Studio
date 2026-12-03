@@ -16,34 +16,22 @@ class FakeTerminalShellTest {
         val screen = shell.render(theme)
         assertTrue(screen.contains("\u001B["))
         assertTrue(screen.contains(theme.displayName))
-        assertTwoLinePromptTail(screen)
+        assertSingleLinePromptTail(screen)
     }
 
     /**
-     * The preview must draw the same prompt as the guest's
-     * `orchestella-prompt.sh`: a cyan `user@host:path` line, then a green `❯ `.
-     * A single-line `user@host:~$ ` prompt is explicitly rejected — it hides the
-     * two-line shape the user actually meets in the VM.
+     * The preview must draw the same single-line theme-aware prompt as the guest's
+     * `orchestella-prompt.sh`: cyan `user@host`, theme-blue `~`, and bold green `$ `.
      */
     @Test
-    fun promptIsTheTwoLineOrchestellaStyle() {
+    fun promptIsTheSingleLineThemeAwareOrchestellaStyle() {
         val prompt = promptOnly()
 
-        assertEquals("prompt must be exactly two lines: $prompt", 2, prompt.split("\r\n").size)
-        val lines = prompt.split("\r\n")
-
-        val context = lines[0]
-        assertTrue("context line must be cyan: $context", context.startsWith("\u001B[36m"))
-        assertTrue("context line must name user@host:path: $context", context.contains("user@orchestella:~"))
-
-        val arrow = lines[1]
-        assertTrue("arrow line must be green: $arrow", arrow.startsWith("\u001B[32m"))
-        assertTrue("arrow line must end with `❯ ` and a space: $arrow", arrow.endsWith("❯\u001B[0m "))
-
-        // No shell-classic suffixes, no deprecated blue path segment.
-        assertFalse("prompt must not end with `$ `: $prompt", prompt.endsWith("$ "))
-        assertFalse("prompt must not end with `# `: $prompt", prompt.endsWith("# "))
-        assertFalse("prompt must not use the old blue `~`: $prompt", prompt.contains("\u001B[34m~"))
+        assertEquals("prompt must be a single line: $prompt", 1, prompt.split("\r\n").size)
+        assertTrue("user@host must be cyan: $prompt", prompt.startsWith("\u001B[36muser@orchestella\u001B[0m:"))
+        assertTrue("path must be theme blue: $prompt", prompt.contains(":\u001B[34m~\u001B[0m"))
+        assertTrue("user sigil must be bold green `$ `: $prompt", prompt.endsWith("\u001B[1;32m$\u001B[0m "))
+        assertFalse("prompt must not include the retired newline arrow: $prompt", prompt.contains("❯"))
     }
 
     /** `clear` hides the banner and empties the transcript, leaving only the prompt. */
@@ -53,13 +41,13 @@ class FakeTerminalShellTest {
         return shell.render(theme)
     }
 
-    private fun assertTwoLinePromptTail(screen: String) {
+    private fun assertSingleLinePromptTail(screen: String) {
         val lines = screen.split("\r\n")
-        assertTrue("prompt must end on the `❯ ` arrow line: $screen", lines.last().endsWith("❯\u001B[0m "))
-        assertTrue("prompt must carry the cyan context line: $screen", lines[lines.size - 2].contains("\u001B[36m"))
-        assertTrue("arrow line must be green: $screen", lines.last().startsWith("\u001B[32m"))
-        assertFalse("single-line `$ ` prompt is obsolete: $screen", screen.endsWith("$ "))
-        assertFalse("old blue `~` segment is obsolete: $screen", screen.contains("\u001B[34m~"))
+        val tail = lines.last()
+        assertTrue("prompt must carry cyan user@host: $tail", tail.contains("\u001B[36muser@orchestella\u001B[0m:"))
+        assertTrue("prompt must carry theme-blue path: $tail", tail.contains(":\u001B[34m~\u001B[0m"))
+        assertTrue("prompt must end with bold green `$ `: $tail", tail.endsWith("\u001B[1;32m$\u001B[0m "))
+        assertFalse("retired arrow must not appear: $tail", tail.contains("❯"))
     }
 
     @Test
@@ -117,7 +105,7 @@ class FakeTerminalShellTest {
         assertFalse(screen.contains("old"))
         assertFalse(screen.contains("Terminal Preview"))
         assertEquals("only the prompt survives a clear", promptOnly(), screen)
-        assertTrue(screen.endsWith("❯\u001B[0m "))
+        assertTrue(screen.endsWith("\u001B[1;32m$\u001B[0m "))
     }
 
     @Test
