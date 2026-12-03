@@ -537,7 +537,7 @@ def _parse_completed_result(output: str) -> dict[str, Any]:
     ):
         details = []
         for line in lines:
-            match = re.match(r"^INSTRUMENTATION_RESULT:\s*(w03_(?:stage|error))=([A-Za-z0-9_.,:= -]{1,96})$", line.strip())
+            match = re.match(r"^INSTRUMENTATION_RESULT:\s*(w03_(?:stage|error))=([A-Za-z0-9_.,:=+/ -]{1,128})$", line.strip())
             if match:
                 details.append(f"{match.group(1)}={match.group(2)}")
         suffix = f" ({', '.join(details)})" if details else ""
