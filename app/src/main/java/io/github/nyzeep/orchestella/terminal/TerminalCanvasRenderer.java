@@ -162,20 +162,30 @@ public final class TerminalCanvasRenderer {
         private int foreground;
         private LinePlan scratch;
         private LinePlan[] cachedPlans;
+        private boolean staticScrollActive;
         private boolean reuseThisFrame;
 
         void beginFrame(LineModel model, int firstRow, int visibleRows, int foreground) {
+            beginFrame(model, firstRow, visibleRows, foreground, true);
+        }
+
+        void beginFrame(LineModel model, int firstRow, int visibleRows, int foreground,
+                boolean allocateRowPlans) {
             if (this.model != model || this.foreground != foreground) {
                 this.model = model;
                 this.foreground = foreground;
+                staticScrollActive = false;
                 cachedPlans = null;
                 if (scratch != null) Arrays.fill(scratch.opStyle, null);
-            } else if (cachedPlans == null && firstVisibleRow != firstRow
+            } else if (!staticScrollActive && firstVisibleRow != firstRow
                     && visibleRows > 0 && visibleRows <= MAX_CACHED_ROWS) {
+                staticScrollActive = true;
+            }
+            if (staticScrollActive && allocateRowPlans && cachedPlans == null) {
                 cachedPlans = new LinePlan[MAX_CACHED_ROWS];
             }
             firstVisibleRow = firstRow;
-            reuseThisFrame = cachedPlans != null && visibleRows <= MAX_CACHED_ROWS;
+            reuseThisFrame = staticScrollActive && visibleRows > 0 && visibleRows <= MAX_CACHED_ROWS;
         }
 
         LinePlan get(int row, AdvanceOracle advance, float cellStep) {
@@ -183,7 +193,7 @@ public final class TerminalCanvasRenderer {
         }
 
         LinePlan get(int row, AdvanceOracle advance, float cellStep, boolean[] asciiFaithful) {
-            if (!reuseThisFrame) {
+            if (!reuseThisFrame || cachedPlans == null) {
                 if (scratch == null) scratch = new LinePlan();
                 planLine(model, row, advance, cellStep, asciiFaithful, scratch);
                 return scratch;
@@ -202,6 +212,7 @@ public final class TerminalCanvasRenderer {
             model = null;
             scratch = null;
             cachedPlans = null;
+            staticScrollActive = false;
             reuseThisFrame = false;
         }
     }
@@ -290,7 +301,7 @@ public final class TerminalCanvasRenderer {
         }
         codePointAdvances.clear();
         asciiGlyphTables = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                ? AsciiGlyphTables.build(styledTypefaces, textPaint)
+                ? new AsciiGlyphTables(styledTypefaces, textPaint)
                 : null;
         fillPaint.setStyle(Paint.Style.FILL);
         railPaint.setStyle(Paint.Style.FILL);
@@ -433,7 +444,7 @@ public final class TerminalCanvasRenderer {
         planLine(model, line, advance, cellStep, null, out);
     }
 
-    private static void planLine(LineModel model, int line, AdvanceOracle advance, float cellStep,
+    static void planLine(LineModel model, int line, AdvanceOracle advance, float cellStep,
             boolean[] precomputedAsciiFaithful, LinePlan out) {
         out.reset();
         out.row = line;
@@ -659,61 +670,63 @@ public final class TerminalCanvasRenderer {
                 && selectionHandleAnchor(model, to, false, endHandle);
         if (range[0] > range[1] && !showHandles) return;
 
-        int clampedCursor = Math.max(0, Math.min(cursorOffset, model.textLength));
-        int cursorLine = cursorShown ? model.lineOfOffset(clampedCursor) : -1;
-        boolean blockCursor = cursorShape == TerminalScreenModel.CursorShape.BLOCK;
-        if (cursorLine >= range[0] && cursorLine <= range[1]) {
-            setCursorBounds(model, cursorLine, clampedCursor);
-        }
-        int themeForeground = DraculaPalette.themedForeground();
-        linePlans.beginFrame(model, range[0], lastDrawnRowCount, themeForeground);
-        int recordingWidth = linePlans.reuseThisFrame && canvas.isHardwareAccelerated()
-                ? canvas.getWidth() : 0;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordingWidth > 0) {
-            RecordedGlyphTiles tiles = (RecordedGlyphTiles) recordedGlyphTiles;
-            if (tiles == null) {
-                tiles = new RecordedGlyphTiles();
-                recordedGlyphTiles = tiles;
+        if (range[0] <= range[1]) {
+            int clampedCursor = Math.max(0, Math.min(cursorOffset, model.textLength));
+            int cursorLine = cursorShown ? model.lineOfOffset(clampedCursor) : -1;
+            boolean blockCursor = cursorShape == TerminalScreenModel.CursorShape.BLOCK;
+            if (cursorLine >= range[0] && cursorLine <= range[1]) {
+                setCursorBounds(model, cursorLine, clampedCursor);
             }
-            tiles.draw(canvas, this, model, range[0], range[1], recordingWidth,
-                    themeForeground, DraculaPalette.themedBackground(),
-                    commandRanges, hasSelection, from, to, showHandles, clip,
-                    cursorLine, blockCursor, clampedCursor);
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordedGlyphTiles != null) {
-                ((RecordedGlyphTiles) recordedGlyphTiles).clear();
-            }
-            int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
-            for (int row = range[0]; row <= range[1]; row++) {
-                int top = originY + row * rowHeightPx;
-                int bottom = top + rowHeightPx;
-                while (commandRangeIndex < commandRanges.size() &&
-                        commandRanges.get(commandRangeIndex).endLineExclusive() <= row) {
-                    commandRangeIndex++;
+            int themeForeground = DraculaPalette.themedForeground();
+            boolean hardwareAccelerated = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    && canvas.isHardwareAccelerated() && canvas.getWidth() > 0;
+            linePlans.beginFrame(model, range[0], lastDrawnRowCount, themeForeground, !hardwareAccelerated);
+            if (hardwareAccelerated && linePlans.reuseThisFrame) {
+                RecordedGlyphTiles tiles = (RecordedGlyphTiles) recordedGlyphTiles;
+                if (tiles == null) {
+                    tiles = new RecordedGlyphTiles();
+                    recordedGlyphTiles = tiles;
                 }
-                if (commandRangeIndex < commandRanges.size() && commandRanges.get(commandRangeIndex).startLine() <= row) {
-                    float left = originX - railGapPx - railWidthPx;
-                    canvas.drawRect(left, top, left + railWidthPx, bottom, railPaint);
+                tiles.draw(canvas, this, model, range[0], range[1], canvas.getWidth(),
+                        themeForeground, DraculaPalette.themedBackground(),
+                        commandRanges, hasSelection, from, to, showHandles, clip,
+                        cursorLine, blockCursor, clampedCursor);
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordedGlyphTiles != null) {
+                    ((RecordedGlyphTiles) recordedGlyphTiles).clear();
                 }
-                LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx, asciiFaithful);
-                for (int i = 0; i < plan.bgRunCount; i++) {
-                    fillPaint.setColor(plan.bgArgb[i]);
-                    float left = originX + plan.bgColumn[i] * cellStepPx;
-                    float right = left + plan.bgWidth[i] * cellStepPx;
-                    canvas.drawRect(left, top, right, bottom, fillPaint);
-                }
-                if (hasSelection) {
-                    drawSelectionBand(canvas, model, row, top, bottom, from, to);
-                }
-                if (showHandles) drawSelectionHandles(canvas, clip, top, bottom);
-                if (row == cursorLine && blockCursor) {
-                    // Apply the wash below the original glyphs, preserving their foreground and emoji colors.
-                    blockCursorPaint.setColor(blockCursorColorAt(model, row, clampedCursor));
-                    canvas.drawRect(cursorBounds, blockCursorPaint);
-                }
-                drawTextRuns(canvas, model, plan, top - ascentPx);
-                if (row == cursorLine && !blockCursor) {
-                    canvas.drawRect(cursorBounds, cursorPaint);
+                int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
+                for (int row = range[0]; row <= range[1]; row++) {
+                    int top = originY + row * rowHeightPx;
+                    int bottom = top + rowHeightPx;
+                    while (commandRangeIndex < commandRanges.size() &&
+                            commandRanges.get(commandRangeIndex).endLineExclusive() <= row) {
+                        commandRangeIndex++;
+                    }
+                    if (commandRangeIndex < commandRanges.size() && commandRanges.get(commandRangeIndex).startLine() <= row) {
+                        float left = originX - railGapPx - railWidthPx;
+                        canvas.drawRect(left, top, left + railWidthPx, bottom, railPaint);
+                    }
+                    LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx, asciiFaithful);
+                    for (int i = 0; i < plan.bgRunCount; i++) {
+                        fillPaint.setColor(plan.bgArgb[i]);
+                        float left = originX + plan.bgColumn[i] * cellStepPx;
+                        float right = left + plan.bgWidth[i] * cellStepPx;
+                        canvas.drawRect(left, top, right, bottom, fillPaint);
+                    }
+                    if (hasSelection) {
+                        drawSelectionBand(canvas, model, row, top, bottom, from, to);
+                    }
+                    if (showHandles) drawSelectionHandles(canvas, clip, top, bottom);
+                    if (row == cursorLine && blockCursor) {
+                        // Apply the wash below the original glyphs, preserving their foreground and emoji colors.
+                        blockCursorPaint.setColor(blockCursorColorAt(model, row, clampedCursor));
+                        canvas.drawRect(cursorBounds, blockCursorPaint);
+                    }
+                    drawTextRuns(canvas, model, plan, top - ascentPx);
+                    if (row == cursorLine && !blockCursor) {
+                        canvas.drawRect(cursorBounds, cursorPaint);
+                    }
                 }
             }
         }
@@ -750,75 +763,79 @@ public final class TerminalCanvasRenderer {
     }
 
     /**
-     * Pre-shapes printable ASCII (0x20..0x7E) once per font configuration on API 31+ so cold
-     * monospace runs render via {@link Canvas#drawGlyphs} without per-line ICU BiDi, Minikin
-     * layout-cache hashing, or HarfBuzz shaping.
+     * Lazily pre-shapes printable ASCII (0x21..0x7E) per style on API 31+ so cold monospace
+     * runs render via {@link Canvas#drawGlyphs} without per-line ICU BiDi, Minikin layout-cache
+     * hashing, or HarfBuzz shaping while preserving exact shaped glyph X/Y offsets (including
+     * non-zero letterSpacing).
      */
     @RequiresApi(Build.VERSION_CODES.S)
     private static final class AsciiGlyphTables {
+        private final Typeface[] styledTypefaces;
+        private final TextPaint probePaint;
+        private final boolean[] attempted = new boolean[4];
         private final Font[] fonts = new Font[4];
         private final int[][] glyphIds = new int[4][];
+        private final float[][] glyphOffsetX = new float[4][];
+        private final float[][] glyphOffsetY = new float[4][];
 
-        static AsciiGlyphTables build(Typeface[] styledTypefaces, TextPaint basePaint) {
-            AsciiGlyphTables tables = new AsciiGlyphTables();
-            TextPaint probePaint = new TextPaint(basePaint);
-            probePaint.setUnderlineText(false);
+        AsciiGlyphTables(Typeface[] styledTypefaces, TextPaint basePaint) {
+            this.styledTypefaces = Arrays.copyOf(styledTypefaces, styledTypefaces.length);
+            this.probePaint = new TextPaint(basePaint);
+            this.probePaint.setUnderlineText(false);
+        }
+
+        private void ensureStyle(int styleIndex) {
+            if (attempted[styleIndex]) return;
+            attempted[styleIndex] = true;
+            Typeface tf = styledTypefaces[styleIndex];
+            if (tf == null) return;
+            probePaint.setTypeface(tf);
             char[] single = new char[1];
-            boolean anyStyleBuilt = false;
-            for (int styleIndex = 0; styleIndex < 4; styleIndex++) {
-                Typeface tf = styledTypefaces[styleIndex];
-                if (tf == null) continue;
-                probePaint.setTypeface(tf);
-                try {
-                    Font commonFont = null;
-                    int[] ids = new int[128];
-                    boolean ok = true;
-                    for (int ch = 0x21; ch < 0x7F; ch++) {
-                        single[0] = (char) ch;
-                        PositionedGlyphs shaped = TextRunShaper.shapeTextRun(
-                                single, 0, 1, 0, 1, 0f, 0f, false, probePaint);
-                        if (shaped.glyphCount() != 1) {
-                            ok = false;
-                            break;
-                        }
-                        Font font = shaped.getFont(0);
-                        int glyphId = shaped.getGlyphId(0);
-                        if (font == null || glyphId == 0) {
-                            ok = false;
-                            break;
-                        }
-                        if (commonFont == null) commonFont = font;
-                        else if (!commonFont.equals(font)) {
-                            ok = false;
-                            break;
-                        }
-                        ids[ch] = glyphId;
-                    }
-                    if (ok && commonFont != null) {
-                        boolean wantBold = (styleIndex & 1) != 0;
-                        boolean wantItalic = (styleIndex & 2) != 0;
-                        FontStyle fs = commonFont.getStyle();
-                        boolean boldMatches = !wantBold || fs.getWeight() >= FontStyle.FONT_WEIGHT_BOLD;
-                        boolean italicMatches = !wantItalic || fs.getSlant() != FontStyle.FONT_SLANT_UPRIGHT;
-                        if (boldMatches && italicMatches) {
-                            tables.fonts[styleIndex] = commonFont;
-                            tables.glyphIds[styleIndex] = ids;
-                            anyStyleBuilt = true;
-                        }
-                    }
-                } catch (Throwable ignored) {
-                    // Fall back to Canvas.drawText if the host runtime lacks TextRunShaper support.
+            try {
+                Font commonFont = null;
+                int[] ids = new int[128];
+                float[] xOff = new float[128];
+                float[] yOff = new float[128];
+                for (int ch = 0x21; ch < 0x7F; ch++) {
+                    single[0] = (char) ch;
+                    PositionedGlyphs shaped = TextRunShaper.shapeTextRun(
+                            single, 0, 1, 0, 1, 0f, 0f, false, probePaint);
+                    if (shaped.glyphCount() != 1) return;
+                    Font font = shaped.getFont(0);
+                    int glyphId = shaped.getGlyphId(0);
+                    if (font == null || glyphId == 0) return;
+                    if (commonFont == null) commonFont = font;
+                    else if (!commonFont.equals(font)) return;
+                    ids[ch] = glyphId;
+                    xOff[ch] = shaped.getGlyphX(0);
+                    yOff[ch] = shaped.getGlyphY(0);
                 }
+                if (commonFont == null) return;
+                boolean wantBold = (styleIndex & 1) != 0;
+                boolean wantItalic = (styleIndex & 2) != 0;
+                FontStyle fs = commonFont.getStyle();
+                boolean boldMatches = !wantBold || fs.getWeight() >= FontStyle.FONT_WEIGHT_BOLD;
+                boolean italicMatches = !wantItalic || fs.getSlant() != FontStyle.FONT_SLANT_UPRIGHT;
+                if (boldMatches && italicMatches) {
+                    fonts[styleIndex] = commonFont;
+                    glyphIds[styleIndex] = ids;
+                    glyphOffsetX[styleIndex] = xOff;
+                    glyphOffsetY[styleIndex] = yOff;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                // Fall back to Canvas.drawText if the host runtime lacks TextRunShaper support.
             }
-            return anyStyleBuilt ? tables : null;
         }
 
         boolean tryDrawAscii(Canvas canvas, int styleIndex, char[] chars, int count,
                 float x, float baseline, float cellStepPx, TextPaint paint,
                 int[] idScratch, float[] posScratch) {
+            if (!attempted[styleIndex]) ensureStyle(styleIndex);
             Font font = fonts[styleIndex];
             int[] table = glyphIds[styleIndex];
             if (font == null || table == null) return false;
+            float[] xOff = glyphOffsetX[styleIndex];
+            float[] yOff = glyphOffsetY[styleIndex];
             int[] ids = count <= idScratch.length ? idScratch : new int[count];
             float[] pos = (count * 2) <= posScratch.length ? posScratch : new float[count * 2];
             int emitted = 0;
@@ -828,8 +845,8 @@ public final class TerminalCanvasRenderer {
                 if (ch < 0x21 || ch >= 0x7F) return false;
                 ids[emitted] = table[ch];
                 int p = emitted * 2;
-                pos[p] = x + i * cellStepPx;
-                pos[p + 1] = baseline;
+                pos[p] = x + i * cellStepPx + xOff[ch];
+                pos[p + 1] = baseline + yOff[ch];
                 emitted++;
             }
             if (emitted > 0) {
@@ -873,6 +890,7 @@ public final class TerminalCanvasRenderer {
 
         private final Tile[] slots = new Tile[MAX_CACHED_TILES];
         private final LinePlan scratchPlan = new LinePlan();
+        private boolean hasActiveTiles;
         private LineModel model;
         private int width;
         private int foreground;
@@ -883,6 +901,7 @@ public final class TerminalCanvasRenderer {
         private int[] bgArgbScratch = new int[16];
 
         void clear() {
+            if (!hasActiveTiles && model == null) return;
             for (int i = 0; i < slots.length; i++) {
                 Tile existing = slots[i];
                 if (existing != null) {
@@ -891,6 +910,7 @@ public final class TerminalCanvasRenderer {
                 }
             }
             Arrays.fill(scratchPlan.opStyle, null);
+            hasActiveTiles = false;
             model = null;
         }
 
@@ -900,6 +920,7 @@ public final class TerminalCanvasRenderer {
                 boolean hasSelection, int selectionFrom, int selectionTo,
                 boolean showHandles, Rect clip,
                 int cursorLine, boolean blockCursor, int clampedCursor) {
+            if (firstRow > lastRow || firstRow < 0) return;
             if (this.model != model || this.width != width
                     || this.foreground != foreground || this.background != background) {
                 clear();
@@ -1035,6 +1056,7 @@ public final class TerminalCanvasRenderer {
                             Arrays.copyOf(bgWidthScratch, bgCount),
                             Arrays.copyOf(bgArgbScratch, bgCount));
             slots[slot] = recorded;
+            hasActiveTiles = true;
             return recorded;
         }
     }

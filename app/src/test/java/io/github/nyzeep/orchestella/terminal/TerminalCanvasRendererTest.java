@@ -168,6 +168,36 @@ public class TerminalCanvasRendererTest {
     }
 
     @Test
+    public void precomputedAsciiFaithfulFastPathMatchesSingleSpanAndOffGridLines() {
+        boolean[] faithful = new boolean[128];
+        java.util.Arrays.fill(faithful, 0x20, 0x7F, true);
+        faithful['!'] = false;
+
+        TerminalCanvasRenderer.LineModel singleSpan = modelOf("scrollback 42");
+        TerminalCanvasRenderer.LinePlan fastPlan = new TerminalCanvasRenderer.LinePlan();
+        TerminalCanvasRenderer.AdvanceOracle neverCalled = cp -> {
+            throw new AssertionError("precomputed fast path should not invoke oracle for ASCII");
+        };
+        TerminalCanvasRenderer.planLine(singleSpan, 0, neverCalled, 10f, faithful, fastPlan);
+        assertEquals(1, fastPlan.textOpCount);
+        assertEquals("scrollback 42", singleSpan.text.substring(fastPlan.opStart[0], fastPlan.opEnd[0]));
+        assertFalse(fastPlan.opSolo[0]);
+
+        TerminalCanvasRenderer.LineModel splitLine = modelOf("\u001b[41mA!B\u001b[0m");
+        TerminalCanvasRenderer.LinePlan splitPlan = new TerminalCanvasRenderer.LinePlan();
+        TerminalCanvasRenderer.planLine(splitLine, 0, neverCalled, 10f, faithful, splitPlan);
+        assertEquals(3, splitPlan.textOpCount);
+        assertEquals("A", splitLine.text.substring(splitPlan.opStart[0], splitPlan.opEnd[0]));
+        assertFalse(splitPlan.opSolo[0]);
+        assertEquals("!", splitLine.text.substring(splitPlan.opStart[1], splitPlan.opEnd[1]));
+        assertTrue(splitPlan.opSolo[1]);
+        assertEquals("B", splitLine.text.substring(splitPlan.opStart[2], splitPlan.opEnd[2]));
+        assertFalse(splitPlan.opSolo[2]);
+        assertEquals(1, splitPlan.bgRunCount);
+        assertEquals(3, splitPlan.bgWidth[0]);
+    }
+
+    @Test
     public void staticScrollingPlansOnlyTheRowEnteringTheViewportAfterWarmup() {
         TerminalCanvasRenderer.LineModel model = modelOf("A\r\nB\r\nC\r\n\u001b[4mD\u001b[0m");
         TerminalCanvasRenderer.ViewportLinePlans plans = new TerminalCanvasRenderer.ViewportLinePlans();
