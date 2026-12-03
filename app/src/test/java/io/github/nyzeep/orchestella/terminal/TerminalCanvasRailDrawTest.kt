@@ -302,6 +302,19 @@ class TerminalCanvasRailDrawTest {
                     immediateTextDraws++
                     super.drawText(text, index, count, x, y, paint)
                 }
+
+                override fun drawGlyphs(
+                    glyphIds: IntArray,
+                    glyphIdOffset: Int,
+                    positions: FloatArray,
+                    positionOffset: Int,
+                    glyphCount: Int,
+                    font: android.graphics.fonts.Font,
+                    paint: Paint,
+                ) {
+                    immediateTextDraws++
+                    super.drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, paint)
+                }
             }
             canvas.translate(0f, -(renderer.originYPx() + firstRow * rowHeight).toFloat())
             renderer.draw(canvas, model, 0, false, false, 0, 0, emptyList())
@@ -313,15 +326,15 @@ class TerminalCanvasRailDrawTest {
         assertTrue(drawViewport(350).isEmpty())
         assertTrue("The initial viewport must paint text directly", immediateTextDraws > 0)
 
-        // Scrolling across 48 visible rows batches glyphs into <= 4 16-row tiles (not 48 nodes).
+        // Scrolling across 48 visible rows batches glyphs into 12-13 4-row tiles (not 48 nodes).
         val nearBottom = drawViewport(340)
-        assertTrue("Expected <= 4 tile RenderNodes for 48 rows, got ${nearBottom.size}",
-            nearBottom.size in 3..4)
+        assertTrue("Expected 12..13 tile RenderNodes for 48 rows, got ${nearBottom.size}",
+            nearBottom.size in 12..13)
         assertEquals(nearBottom, drawViewport(340))
 
         // Scrolling > 200 rows away and returning still reuses the exact cached tile RenderNodes.
         val higher = drawViewport(60)
-        assertTrue(higher.size in 3..4)
+        assertTrue(higher.size in 12..13)
         val returned = drawViewport(340)
         assertEquals(nearBottom, returned)
 

@@ -8,6 +8,10 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.RenderNode;
 import android.graphics.Typeface;
+import android.graphics.fonts.Font;
+import android.graphics.fonts.FontStyle;
+import android.graphics.text.PositionedGlyphs;
+import android.graphics.text.TextRunShaper;
 import android.os.Build;
 import android.text.Layout;
 import android.text.TextPaint;
@@ -97,9 +101,8 @@ public final class TerminalCanvasRenderer {
             return TerminalSelectionGeometry.lineColumns(text, lineStart(line), lineEnd(line));
         }
 
-        /** Style run covering {@code offset} (clamped into the text). */
-        TerminalSpan styleAt(int offset) {
-            if (spans.length == 0) return null;
+        /** Span index covering {@code offset} (clamped into the text); caller checks non-empty spans. */
+        int spanIndexAt(int offset) {
             int probe = Math.max(0, Math.min(offset, textLength - 1));
             int low = 0;
             int high = spans.length - 1;
@@ -108,7 +111,13 @@ public final class TerminalCanvasRenderer {
                 if (spanStarts[mid] <= probe) low = mid;
                 else high = mid - 1;
             }
-            return spans[low];
+            return low;
+        }
+
+        /** Style run covering {@code offset} (clamped into the text). */
+        TerminalSpan styleAt(int offset) {
+            if (spans.length == 0) return null;
+            return spans[spanIndexAt(offset)];
         }
 
         /** Display line owning {@code offset}; public for cross-package selection geometry. */
@@ -170,9 +179,13 @@ public final class TerminalCanvasRenderer {
         }
 
         LinePlan get(int row, AdvanceOracle advance, float cellStep) {
+            return get(row, advance, cellStep, null);
+        }
+
+        LinePlan get(int row, AdvanceOracle advance, float cellStep, boolean[] asciiFaithful) {
             if (!reuseThisFrame) {
                 if (scratch == null) scratch = new LinePlan();
-                planLine(model, row, advance, cellStep, scratch);
+                planLine(model, row, advance, cellStep, asciiFaithful, scratch);
                 return scratch;
             }
             int slot = row % cachedPlans.length;
@@ -181,7 +194,7 @@ public final class TerminalCanvasRenderer {
                 plan = new LinePlan();
                 cachedPlans[slot] = plan;
             }
-            if (plan.row != row) planLine(model, row, advance, cellStep, plan);
+            if (plan.row != row) planLine(model, row, advance, cellStep, asciiFaithful, plan);
             return plan;
         }
 
@@ -224,6 +237,7 @@ public final class TerminalCanvasRenderer {
     private float handleVerticalGapPx;
 
     private final float[] asciiAdvances = new float[128];
+    private final boolean[] asciiFaithful = new boolean[128];
     private final java.util.HashMap<Integer, Float> codePointAdvances = new java.util.HashMap<>();
     // Draw-scratch reused across frames (single UI-thread caller).
     private Rect drawClipRect;
@@ -232,9 +246,12 @@ public final class TerminalCanvasRenderer {
     private final PointF endHandle = new PointF();
     private final ViewportLinePlans linePlans = new ViewportLinePlans();
     private Object recordedGlyphTiles;
+    private Object asciiGlyphTables;
     // Canvas's String overload can copy the entire snapshot through JNI before slicing it.
     // Pass only the current text run. Longer runs use a temporary array.
     private final char[] textRunBuffer = new char[256];
+    private final int[] glyphIdBuffer = new int[256];
+    private final float[] glyphPosBuffer = new float[512];
 
     /** Test probe: rows the last {@link #draw} actually walked (never scales with history). */
     public int lastDrawnRowCount;
@@ -263,7 +280,18 @@ public final class TerminalCanvasRenderer {
         styledTypefaces[2] = Typeface.create(typeface, Typeface.ITALIC);
         styledTypefaces[3] = Typeface.create(typeface, Typeface.BOLD_ITALIC);
         Arrays.fill(asciiAdvances, 0f);
+        float tolerance = cellStepPx * RUN_TOLERANCE;
+        char[] probeChar = new char[1];
+        for (int ch = 0x20; ch < 0x7F; ch++) {
+            probeChar[0] = (char) ch;
+            float adv = measurementPaint.measureText(probeChar, 0, 1);
+            asciiAdvances[ch] = adv;
+            asciiFaithful[ch] = Math.abs((adv + letterSpacingPx) - cellStepPx) <= tolerance;
+        }
         codePointAdvances.clear();
+        asciiGlyphTables = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? AsciiGlyphTables.build(styledTypefaces, textPaint)
+                : null;
         fillPaint.setStyle(Paint.Style.FILL);
         railPaint.setStyle(Paint.Style.FILL);
         railPaint.setColor(railArgb);
@@ -402,13 +430,103 @@ public final class TerminalCanvasRenderer {
      * group per effective color. Package-private and pure for tests.
      */
     static void planLine(LineModel model, int line, AdvanceOracle advance, float cellStep, LinePlan out) {
+        planLine(model, line, advance, cellStep, null, out);
+    }
+
+    private static void planLine(LineModel model, int line, AdvanceOracle advance, float cellStep,
+            boolean[] precomputedAsciiFaithful, LinePlan out) {
         out.reset();
         out.row = line;
+        int lineStart = model.lineStart(line);
+        int lineEnd = model.lineEnd(line);
+        if (lineStart >= lineEnd) return;
+        if (tryPlanPrintableAsciiLine(model, lineStart, lineEnd, advance, cellStep,
+                precomputedAsciiFaithful, out)) return;
         // The cell walk rides the shared geometry so the run/background grouping can
         // never drift from the selection and hit-test semantics.
         PlanWalker walker = new PlanWalker(model, advance, cellStep, out);
-        TerminalSelectionGeometry.forEachCell(model.text, model.lineStart(line), model.lineEnd(line), walker);
+        TerminalSelectionGeometry.forEachCell(model.text, lineStart, lineEnd, walker);
         walker.finish();
+    }
+
+    /**
+     * Fast path for pure printable ASCII lines (0x20..0x7E): every code unit is a single-column,
+     * non-joining UAX #29 grapheme, so we walk spans linearly without allocating a grapheme scanner
+     * or binary-searching styles per character.
+     */
+    private static boolean tryPlanPrintableAsciiLine(LineModel model, int lineStart, int lineEnd,
+            AdvanceOracle advance, float cellStep, boolean[] precomputedAsciiFaithful, LinePlan out) {
+        String text = model.text;
+        boolean allFaithful = precomputedAsciiFaithful != null;
+        for (int i = lineStart; i < lineEnd; i++) {
+            char ch = text.charAt(i);
+            if (ch < 0x20 || ch >= 0x7F) return false;
+            if (allFaithful && !precomputedAsciiFaithful[ch]) allFaithful = false;
+        }
+        if (model.spans.length == 0) return false;
+
+        int spanIndex = model.spanIndexAt(lineStart);
+        TerminalSpan style = model.spans[spanIndex];
+        int spanEnd = model.spanStarts[spanIndex + 1];
+        Integer firstBg = style.getEffectiveBackgroundColor();
+        int styleBgArgb = firstBg == null ? 0 : firstBg;
+
+        if (allFaithful && lineEnd <= spanEnd) {
+            emitText(out, lineStart, lineEnd, 0, style, false);
+            if (styleBgArgb != 0) emitBackground(out, 0, lineEnd - lineStart, styleBgArgb);
+            return true;
+        }
+
+        TerminalSpan runStyle = null;
+        int runStart = -1;
+        int runEnd = -1;
+        int runColumn = -1;
+        int bgColumn = -1;
+        int bgWidth = 0;
+        int bgArgb = 0;
+        float tolerance = cellStep * RUN_TOLERANCE;
+
+        for (int i = lineStart, column = 0; i < lineEnd; i++, column++) {
+            if (i >= spanEnd) {
+                while (spanIndex + 1 < model.spans.length && i >= model.spanStarts[spanIndex + 1]) {
+                    spanIndex++;
+                }
+                style = model.spans[spanIndex];
+                spanEnd = model.spanStarts[spanIndex + 1];
+                Integer nextBg = style.getEffectiveBackgroundColor();
+                styleBgArgb = nextBg == null ? 0 : nextBg;
+            }
+            if (styleBgArgb != bgArgb) {
+                if (bgColumn >= 0 && bgArgb != 0) emitBackground(out, bgColumn, bgWidth, bgArgb);
+                bgColumn = column;
+                bgArgb = styleBgArgb;
+            }
+            bgWidth = column + 1 - bgColumn;
+
+            char ch = text.charAt(i);
+            boolean faithful = precomputedAsciiFaithful != null
+                    ? precomputedAsciiFaithful[ch]
+                    : Math.abs(advance.advance(ch) - cellStep) <= tolerance;
+            if (faithful) {
+                if (runStart < 0 || runStyle != style) {
+                    if (runStart >= 0) emitText(out, runStart, runEnd, runColumn, runStyle, false);
+                    runStart = i;
+                    runEnd = i + 1;
+                    runColumn = column;
+                    runStyle = style;
+                } else {
+                    runEnd = i + 1;
+                }
+            } else {
+                if (runStart >= 0) emitText(out, runStart, runEnd, runColumn, runStyle, false);
+                emitText(out, i, i + 1, column, style, true);
+                runStart = -1;
+                runStyle = null;
+            }
+        }
+        if (runStart >= 0) emitText(out, runStart, runEnd, runColumn, runStyle, false);
+        if (bgColumn >= 0 && bgArgb != 0) emitBackground(out, bgColumn, bgWidth, bgArgb);
+        return true;
     }
 
     /** Accumulates run/background state while the shared cell walk feeds cells in. */
@@ -577,7 +695,7 @@ public final class TerminalCanvasRenderer {
                     float left = originX - railGapPx - railWidthPx;
                     canvas.drawRect(left, top, left + railWidthPx, bottom, railPaint);
                 }
-                LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx);
+                LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx, asciiFaithful);
                 for (int i = 0; i < plan.bgRunCount; i++) {
                     fillPaint.setColor(plan.bgArgb[i]);
                     float left = originX + plan.bgColumn[i] * cellStepPx;
@@ -606,32 +724,131 @@ public final class TerminalCanvasRenderer {
     }
 
     private void drawTextRuns(Canvas canvas, LineModel model, LinePlan plan, float baseline) {
+        AsciiGlyphTables glyphTables = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? (AsciiGlyphTables) asciiGlyphTables : null;
         for (int i = 0; i < plan.textOpCount; i++) {
             TerminalSpan style = plan.opStyle[i];
             if (style == null) continue;
             int styleIndex = (style.isBold() ? 1 : 0) | (style.isItalic() ? 2 : 0);
             textPaint.setTypeface(styledTypefaces[styleIndex]);
             textPaint.setColor(style.getEffectiveForegroundColor());
-            textPaint.setUnderlineText(style.isUnderline());
+            boolean underline = style.isUnderline();
+            textPaint.setUnderlineText(underline);
             int start = plan.opStart[i];
             int end = plan.opEnd[i];
             int count = end - start;
             char[] chars = count <= textRunBuffer.length ? textRunBuffer : new char[count];
             model.text.getChars(start, end, chars, 0);
-            canvas.drawText(chars, 0, count,
-                    originX + plan.opColumn[i] * cellStepPx, baseline, textPaint);
+            float x = originX + plan.opColumn[i] * cellStepPx;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !underline && glyphTables != null
+                    && glyphTables.tryDrawAscii(canvas, styleIndex, chars, count, x, baseline,
+                            cellStepPx, textPaint, glyphIdBuffer, glyphPosBuffer)) {
+                continue;
+            }
+            canvas.drawText(chars, 0, count, x, baseline, textPaint);
         }
     }
 
     /**
-     * Batches static-scroll glyphs into 16-row hardware {@link RenderNode} tiles so a 48-row
-     * viewport replays only 3-4 display lists and 2,000-line round-trip scrolls avoid thrashing.
+     * Pre-shapes printable ASCII (0x20..0x7E) once per font configuration on API 31+ so cold
+     * monospace runs render via {@link Canvas#drawGlyphs} without per-line ICU BiDi, Minikin
+     * layout-cache hashing, or HarfBuzz shaping.
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private static final class AsciiGlyphTables {
+        private final Font[] fonts = new Font[4];
+        private final int[][] glyphIds = new int[4][];
+
+        static AsciiGlyphTables build(Typeface[] styledTypefaces, TextPaint basePaint) {
+            AsciiGlyphTables tables = new AsciiGlyphTables();
+            TextPaint probePaint = new TextPaint(basePaint);
+            probePaint.setUnderlineText(false);
+            char[] single = new char[1];
+            boolean anyStyleBuilt = false;
+            for (int styleIndex = 0; styleIndex < 4; styleIndex++) {
+                Typeface tf = styledTypefaces[styleIndex];
+                if (tf == null) continue;
+                probePaint.setTypeface(tf);
+                try {
+                    Font commonFont = null;
+                    int[] ids = new int[128];
+                    boolean ok = true;
+                    for (int ch = 0x21; ch < 0x7F; ch++) {
+                        single[0] = (char) ch;
+                        PositionedGlyphs shaped = TextRunShaper.shapeTextRun(
+                                single, 0, 1, 0, 1, 0f, 0f, false, probePaint);
+                        if (shaped.glyphCount() != 1) {
+                            ok = false;
+                            break;
+                        }
+                        Font font = shaped.getFont(0);
+                        int glyphId = shaped.getGlyphId(0);
+                        if (font == null || glyphId == 0) {
+                            ok = false;
+                            break;
+                        }
+                        if (commonFont == null) commonFont = font;
+                        else if (!commonFont.equals(font)) {
+                            ok = false;
+                            break;
+                        }
+                        ids[ch] = glyphId;
+                    }
+                    if (ok && commonFont != null) {
+                        boolean wantBold = (styleIndex & 1) != 0;
+                        boolean wantItalic = (styleIndex & 2) != 0;
+                        FontStyle fs = commonFont.getStyle();
+                        boolean boldMatches = !wantBold || fs.getWeight() >= FontStyle.FONT_WEIGHT_BOLD;
+                        boolean italicMatches = !wantItalic || fs.getSlant() != FontStyle.FONT_SLANT_UPRIGHT;
+                        if (boldMatches && italicMatches) {
+                            tables.fonts[styleIndex] = commonFont;
+                            tables.glyphIds[styleIndex] = ids;
+                            anyStyleBuilt = true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Fall back to Canvas.drawText if the host runtime lacks TextRunShaper support.
+                }
+            }
+            return anyStyleBuilt ? tables : null;
+        }
+
+        boolean tryDrawAscii(Canvas canvas, int styleIndex, char[] chars, int count,
+                float x, float baseline, float cellStepPx, TextPaint paint,
+                int[] idScratch, float[] posScratch) {
+            Font font = fonts[styleIndex];
+            int[] table = glyphIds[styleIndex];
+            if (font == null || table == null) return false;
+            int[] ids = count <= idScratch.length ? idScratch : new int[count];
+            float[] pos = (count * 2) <= posScratch.length ? posScratch : new float[count * 2];
+            int emitted = 0;
+            for (int i = 0; i < count; i++) {
+                char ch = chars[i];
+                if (ch == ' ') continue;
+                if (ch < 0x21 || ch >= 0x7F) return false;
+                ids[emitted] = table[ch];
+                int p = emitted * 2;
+                pos[p] = x + i * cellStepPx;
+                pos[p + 1] = baseline;
+                emitted++;
+            }
+            if (emitted > 0) {
+                canvas.drawGlyphs(ids, 0, pos, 0, emitted, font, paint);
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Batches static-scroll glyphs into 4-row hardware {@link RenderNode} tiles across up to
+     * 2,048 rows so a 48-row viewport replays only 12-13 display lists, cold frames stay small,
+     * and eviction/clear immediately discards native display lists.
      */
     @RequiresApi(Build.VERSION_CODES.Q)
     private static final class RecordedGlyphTiles {
-        private static final int TILE_SHIFT = 4;
+        private static final int TILE_SHIFT = 2;
         private static final int ROWS_PER_TILE = 1 << TILE_SHIFT;
-        private static final int MAX_CACHED_TILES = 128;
+        private static final int MAX_CACHED_TILES = 512;
 
         private static final class Tile {
             final int tileIndex;
@@ -780,7 +997,8 @@ public final class TerminalCanvasRenderer {
             Canvas recording = node.beginRecording();
             try {
                 for (int row = startRow; row < endRow; row++) {
-                    planLine(model, row, renderer.measuredAdvance, renderer.cellStepPx, scratchPlan);
+                    planLine(model, row, renderer.measuredAdvance, renderer.cellStepPx,
+                            renderer.asciiFaithful, scratchPlan);
                     for (int i = 0; i < scratchPlan.bgRunCount; i++) {
                         if (bgCount >= bgRowScratch.length) {
                             bgRowScratch = growInt(bgRowScratch);
