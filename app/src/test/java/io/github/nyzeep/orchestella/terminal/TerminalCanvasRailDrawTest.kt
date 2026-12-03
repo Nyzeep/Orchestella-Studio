@@ -276,15 +276,20 @@ class TerminalCanvasRailDrawTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun hardwareScrollReusesRecordedVisibleRows() {
-        val model = lineModel("north\nwest\nsouth\neast\ncenter")
+    fun hardwareScrollBatchesRowsIntoReusableTilesAndDiscardsOnClear() {
+        val text = buildString {
+            for (row in 0 until 400) {
+                append("scrollback ").append(row).append(" abcdefghijklmnopqrstuvwxyz\n")
+            }
+        }
+        val model = lineModel(text)
         val renderer = canvasRenderer()
         val rowHeight = renderer.rowHeightPx()
         var immediateTextDraws = 0
 
-        fun drawViewport(firstRow: Int): List<RenderNode> {
+        fun drawViewport(firstRow: Int, visibleRows: Int = 48): List<RenderNode> {
             val nodes = mutableListOf<RenderNode>()
-            val bitmap = Bitmap.createBitmap(180, 2 * rowHeight, Bitmap.Config.ARGB_8888)
+            val bitmap = Bitmap.createBitmap(180, visibleRows * rowHeight, Bitmap.Config.ARGB_8888)
             val canvas = object : Canvas(bitmap) {
                 override fun isHardwareAccelerated(): Boolean = true
 
@@ -300,22 +305,80 @@ class TerminalCanvasRailDrawTest {
             }
             canvas.translate(0f, -(renderer.originYPx() + firstRow * rowHeight).toFloat())
             renderer.draw(canvas, model, 0, false, false, 0, 0, emptyList())
-            assertEquals(2, renderer.lastDrawnRowCount)
+            assertEquals(visibleRows, renderer.lastDrawnRowCount)
             return nodes
         }
 
-        assertTrue(drawViewport(0).isEmpty())
+        // First static frame paints directly without recording display lists.
+        assertTrue(drawViewport(350).isEmpty())
         assertTrue("The initial viewport must paint text directly", immediateTextDraws > 0)
-        val firstScroll = drawViewport(1)
-        assertEquals(2, firstScroll.size)
-        assertEquals(firstScroll, drawViewport(1))
-        val secondScroll = drawViewport(2)
-        assertEquals(2, secondScroll.size)
-        assertSame(firstScroll[1], secondScroll[0])
-        secondScroll[0].discardDisplayList()
-        val recovered = drawViewport(2)
-        assertNotSame(secondScroll[0], recovered[0])
-        assertSame(secondScroll[1], recovered[1])
+
+        // Scrolling across 48 visible rows batches glyphs into <= 4 16-row tiles (not 48 nodes).
+        val nearBottom = drawViewport(340)
+        assertTrue("Expected <= 4 tile RenderNodes for 48 rows, got ${nearBottom.size}",
+            nearBottom.size in 3..4)
+        assertEquals(nearBottom, drawViewport(340))
+
+        // Scrolling > 200 rows away and returning still reuses the exact cached tile RenderNodes.
+        val higher = drawViewport(60)
+        assertTrue(higher.size in 3..4)
+        val returned = drawViewport(340)
+        assertEquals(nearBottom, returned)
+
+        // Discarding one tile's display list transparently rebuilds only that tile.
+        returned[0].discardDisplayList()
+        val recovered = drawViewport(340)
+        assertNotSame(returned[0], recovered[0])
+        assertSame(returned[1], recovered[1])
+
+        // Clearing line plans immediately discards native display lists to bound native memory.
+        renderer.clearLinePlans()
+        for (node in recovered) {
+            assertTrue("Expected tile display list to be discarded on clear", !node.hasDisplayList())
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hardwareScrollTilesPreserveBackgroundRunsOnCacheHit() {
+        val spans = listOf(
+            TerminalSpan("row0\nrow1\n", Color.WHITE, null, false, false, false, false),
+            TerminalSpan("BG", Color.BLACK, Color.YELLOW, false, false, false, false),
+            TerminalSpan("\nrow3\nrow4", Color.WHITE, null, false, false, false, false),
+        )
+        val model = TerminalCanvasRenderer.LineModel.from(TerminalScreenModel.Snapshot(spans, 0, 0, 0L))
+        val renderer = canvasRenderer()
+        val rowHeight = renderer.rowHeightPx()
+
+        fun drawAt(firstRow: Int): Pair<List<Int>, Int> {
+            val bgColors = mutableListOf<Int>()
+            var tileNodes = 0
+            val bitmap = Bitmap.createBitmap(180, 3 * rowHeight, Bitmap.Config.ARGB_8888)
+            val canvas = object : Canvas(bitmap) {
+                override fun isHardwareAccelerated(): Boolean = true
+
+                override fun drawRect(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
+                    bgColors += paint.color
+                    super.drawRect(left, top, right, bottom, paint)
+                }
+
+                override fun drawRenderNode(renderNode: RenderNode) {
+                    assertTrue(renderNode.hasDisplayList())
+                    tileNodes++
+                }
+            }
+            canvas.translate(0f, -(renderer.originYPx() + firstRow * rowHeight).toFloat())
+            renderer.draw(canvas, model, 0, false, false, 0, 0, emptyList())
+            return bgColors to tileNodes
+        }
+
+        drawAt(0)
+        val (firstScrollBg, firstTiles) = drawAt(1)
+        val (cachedHitBg, cachedTiles) = drawAt(1)
+        assertEquals(1, firstTiles)
+        assertEquals(1, cachedTiles)
+        assertTrue(firstScrollBg.contains(Color.YELLOW))
+        assertTrue(cachedHitBg.contains(Color.YELLOW))
     }
 
     private data class DrawnRun(val text: String, val color: Int, val underlined: Boolean)

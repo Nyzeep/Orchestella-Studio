@@ -1074,6 +1074,7 @@ public class ModernTerminalView extends ScrollView {
         mainHandler.removeCallbacks(finishUserScrollTask);
         canvasGestures.cancel();
         if (canvasSelectionActive) clearCanvasSelection();
+        canvasRenderer.clearLinePlans();
         resetInputConnection();
         super.onDetachedFromWindow();
     }
