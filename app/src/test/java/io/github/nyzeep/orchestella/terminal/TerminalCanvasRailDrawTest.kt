@@ -394,6 +394,84 @@ class TerminalCanvasRailDrawTest {
         assertTrue(cachedHitBg.contains(Color.YELLOW))
     }
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hardwareScrollWithOnlyBottomMarginHandleVisibleDoesNotHangOrAllocateTiles() {
+        val model = lineModel("first\nsecond\nthird")
+        val renderer = canvasRenderer()
+        renderer.setSelectionHandleGeometry(4f, 2f, 5f, 0f)
+        val rowHeight = renderer.rowHeightPx()
+
+        fun drawAt(clipTop: Int, clipBottom: Int, selecting: Boolean): Int {
+            var tileNodes = 0
+            val bitmap = Bitmap.createBitmap(180, (clipBottom - clipTop).coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            val canvas = object : Canvas(bitmap) {
+                override fun isHardwareAccelerated(): Boolean = true
+
+                override fun drawRenderNode(renderNode: RenderNode) {
+                    tileNodes++
+                }
+            }
+            canvas.translate(0f, -clipTop.toFloat())
+            renderer.draw(canvas, model, 0, false, selecting, 0, model.text.length, emptyList())
+            return tileNodes
+        }
+
+        val origin = renderer.originYPx()
+        drawAt(origin, origin + rowHeight, false)
+        assertTrue(drawAt(origin + rowHeight, origin + 2 * rowHeight, false) > 0)
+
+        // Clip strictly below contentBottom so visibleRowRange returns {0, -1} while showHandles=true.
+        val contentBottom = origin + model.lineCount * rowHeight
+        val marginTiles = drawAt(contentBottom + 1, contentBottom + 10, true)
+        assertEquals(0, marginTiles)
+        assertEquals(0, renderer.lastDrawnRowCount)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun asciiGlyphFastPathHitsDrawGlyphsAndMatchesDrawTextWithLetterSpacing() {
+        val spans = listOf(
+            TerminalSpan("hello ", Color.WHITE, null, false, false, false, false),
+            TerminalSpan("under", Color.BLUE, null, false, false, true, false),
+            TerminalSpan(" 中", Color.RED, null, false, false, false, false),
+        )
+        val model = TerminalCanvasRenderer.LineModel.from(TerminalScreenModel.Snapshot(spans, 0, 0, 0L))
+        val renderer = TerminalCanvasRenderer().apply {
+            configure(Typeface.MONOSPACE, 20f, 0.25f, 0f,
+                0xFF534682.toInt(), 0xFF58BDF4.toInt(), 0xFFBD93F9.toInt())
+            setOrigin(16, 8)
+        }
+        val height = renderer.contentHeightPx(model.lineCount)
+        val bitmap = Bitmap.createBitmap(360, height, Bitmap.Config.ARGB_8888)
+        var glyphCalls = 0
+        var textCalls = 0
+        val canvas = object : Canvas(bitmap) {
+            override fun drawGlyphs(
+                glyphIds: IntArray,
+                glyphIdOffset: Int,
+                positions: FloatArray,
+                positionOffset: Int,
+                glyphCount: Int,
+                font: android.graphics.fonts.Font,
+                paint: Paint,
+            ) {
+                glyphCalls++
+                // Non-zero letterSpacing must preserve positive shaped X offset on glyph 0.
+                assertTrue("Expected positive letterSpacing glyph offset", positions[positionOffset] > renderer.originXPx())
+                super.drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, paint)
+            }
+
+            override fun drawText(text: CharArray, index: Int, count: Int, x: Float, y: Float, paint: Paint) {
+                textCalls++
+                super.drawText(text, index, count, x, y, paint)
+            }
+        }
+        renderer.draw(canvas, model, 0, false, false, 0, 0, emptyList())
+        assertEquals(1, glyphCalls)
+        assertEquals(2, textCalls) // underlined "under" and CJK "中"
+    }
+
     private data class DrawnRun(val text: String, val color: Int, val underlined: Boolean)
 
     private class TextRecordingCanvas(bitmap: Bitmap) : Canvas(bitmap) {

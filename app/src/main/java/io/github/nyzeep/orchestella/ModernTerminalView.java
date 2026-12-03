@@ -1065,6 +1065,13 @@ public class ModernTerminalView extends ScrollView {
         startCursorBlink();
         updateBellScreen();
     }
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility != VISIBLE) {
+            canvasRenderer.clearLinePlans();
+        }
+    }
+
     @Override protected void onDetachedFromWindow() {
         pasteTargetGeneration++;
         bellFeedback.setActiveScreen(null);
