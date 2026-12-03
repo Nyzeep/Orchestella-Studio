@@ -100,22 +100,19 @@ class FakeTerminalShell {
     }
 
     /**
-     * Two-line prompt mirroring `guest-assets/shell/orchestella-prompt.sh`, which
-     * prints its colours in exactly this order:
+     * Single-line theme-aware prompt mirroring `guest-assets/shell/orchestella-prompt.sh`:
      *
      * ```
-     * \e[36muser@orchestella:~\e[0m        <- cyan context line, no `#`/`$` suffix
-     * \e[32m❯\e[0m  + one space          <- green arrow, the actual input line
+     * \e[36muser@orchestella\e[0m:\e[34m~\e[0m\e[1;32m$\e[0m
      * ```
      *
-     * The preview must not show a third prompt shape (the old single-line
-     * `user@host:~$ `) or a user comparing it with the VM would see a different
-     * shell. `\r\n` matches the rest of the transcript (see [render]).
+     * Cyan user@host, theme-blue path, bold green `$` (or bold magenta `#` for
+     * root in the guest) so the Theme Studio preview stays 1:1 with real VMs.
      */
     private fun prompt(): String =
-        "\u001B[36m$PREVIEW_USER@$PREVIEW_HOST:$PREVIEW_PATH\u001B[0m" +
-            "\r\n" +
-            "\u001B[32m❯\u001B[0m "
+        "\u001B[36m$PREVIEW_USER@$PREVIEW_HOST\u001B[0m:" +
+            "\u001B[34m$PREVIEW_PATH\u001B[0m" +
+            "\u001B[1;32m$\u001B[0m "
 
     private fun banner(theme: AppTheme): String = listOf(
         "\u001B[1;36mOrchestella\u001B[0m \u001B[90mTerminal Preview\u001B[0m",

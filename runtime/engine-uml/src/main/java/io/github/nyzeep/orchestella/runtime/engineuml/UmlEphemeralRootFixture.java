@@ -149,9 +149,11 @@ public final class UmlEphemeralRootFixture {
             writeUtf8File(
                     shellDir.resolve(asset.fileName()), asset.content(), asset.modeOctal(), false);
         }
+        UmlDistroRuntimeProfile alpineProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "alpine", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
         writeUtf8File(
                 shellDir.resolve(UmlGuestShellAssets.STAMP_FILE),
-                UmlShellAssetUpgrader.stampBody(),
+                UmlShellAssetUpgrader.stampBody(alpineProfile),
                 0644,
                 false);
     }

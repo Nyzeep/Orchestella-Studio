@@ -14,6 +14,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -27,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -37,8 +39,8 @@ import java.util.stream.Collectors;
  * <p>Centralizes input validation (distro gate, path hygiene, tar size/digest, optional hostfs
  * seed attestation), host space preflight, same-directory {@code .part} sparse image allocation,
  * isolated guest {@code mkfs.ext4} + {@code tar -xzpf} assembly under {@link UmlRuntimeSupervisor},
- * post-exit superblock verification, and write-locked atomic publication. Never modifies an
- * existing volume until the replacement volume passes every verification check.
+ * post-exit superblock verification, and write-locked atomic publication. An existing volume
+ * can also refresh its managed shell files under the same exclusive root reservation.
  */
 public final class UmlInstanceRootfsProvisioner {
     public static final String REASON_DISTRO_REFUSED = "uml-provision-distro-refused";
@@ -100,6 +102,8 @@ public final class UmlInstanceRootfsProvisioner {
     /** Guest-side context lines carried into the failure message (bounded, no secrets). */
     private static final String PROVISION_DETAIL_PREFIX = "ORC_PROV_DETAIL=";
     private static final String PROVISION_FAILURE_PREFIX = "ORCHESTELLA_UML_PROVISION_FAIL ";
+    private static final String SHELL_REFRESH_OK_PREFIX = "ORCHESTELLA_UML_SHELL_REFRESH_OK ";
+    private static final long SHELL_REFRESH_TIMEOUT_MS = 45_000L;
     private static final int PROVISION_MARKER_VERSION = 1;
     private static final int MAX_GUEST_OUTPUT_BYTES = 256 * 1024;
     private static final Pattern SAFE_HOST_SEGMENT = Pattern.compile("[A-Za-z0-9._-]{1,80}");
@@ -515,6 +519,134 @@ public final class UmlInstanceRootfsProvisioner {
         return executeProvision(request, normalizedTarget, progress);
     }
 
+    /**
+     * Stage the current managed shell files before booting an ext4 root with no local receipt.
+     * First provisioning already wrote the bundle, so it only needs the matching receipt.
+     */
+    public void prepareShellAssetsForBoot(
+            UmlLaunchSpec boot,
+            UmlBootPlan.BootMode bootMode,
+            UmlDistroRuntimeProfile profile,
+            UmlRootReservationRegistry.Reservation reservation,
+            GenerationGuard generationGuard,
+            long stopGraceMs,
+            long forceWaitMs,
+            long channelsCloseTimeoutMs)
+            throws IOException {
+        Path root = validateTargetPath(boot.ubd0Path());
+        if (boot.rootMode() != UmlLaunchSpec.RootMode.EXT4_UBD
+                || !root.equals(reservation.normalizedPath()) || reservation.isReleased()) {
+            throw new IllegalArgumentException("shell refresh requires the active ext4 root reservation");
+        }
+        Path runtimeDir = boot.runtimeDir();
+        Path receipt = runtimeDir.resolve("uml-shell-bundle.receipt");
+        BasicFileAttributes rootAttributes = Files.readAttributes(
+                root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        String diskIdentity = Objects.toString(rootAttributes.fileKey(), rootAttributes.creationTime().toString());
+        String receiptBody = root.getFileName() + "\n" + diskIdentity + "\n" + rootAttributes.size() + "\n"
+                + profile.distroId() + "\n" + UmlShellAssetUpgrader.stampBody(profile);
+        if (Files.isRegularFile(receipt, LinkOption.NOFOLLOW_LINKS)
+                && receiptBody.equals(new String(Files.readAllBytes(receipt), StandardCharsets.UTF_8))) {
+            return;
+        }
+
+        GuestGenerationCheck checkGeneration = () -> validateCurrentGeneration(
+                reservation.instanceId(), reservation.generation(), generationGuard);
+        checkGeneration.run();
+        if (bootMode != UmlBootPlan.BootMode.FIRST_PROVISION) {
+            Path stageDir = Files.createTempDirectory(runtimeDir, "uml-shell-refresh-");
+            boolean stopUnconfirmed = false;
+            try {
+                applyModeBestEffort(stageDir, 0755);
+                toolchainStager.stageInto(stageDir);
+                UmlShellAssetUpgrader.stageGuestRefresh(
+                        stageDir.resolve("guest-assets/shell-refresh"), profile);
+                String marker = SHELL_REFRESH_OK_PREFIX + UUID.randomUUID() + " ";
+                writeUtf8(stageDir.resolve("um-command.sh"), shellRefreshCommand(marker), 0755, true);
+                UmlLaunchSpec refresh = UmlLaunchSpec.builder()
+                        .kernelPath(boot.kernelPath())
+                        .stubExePath(boot.stubExePath())
+                        .memMb(Math.min(boot.memMb(), profile.provisionMemMb()))
+                        .vcpus(boot.vcpus())
+                        .smpKernel(boot.smpKernel())
+                        .rootMode(UmlLaunchSpec.RootMode.HOSTFS)
+                        .ephemeralRootDir(stageDir)
+                        .ubd0Path(root)
+                        .runtimeDir(runtimeDir)
+                        .extraArgs(List.of("console=tty0"))
+                        .build();
+                checkGeneration.run();
+                String console = runStagedGuest(
+                        refresh, checkGeneration,
+                        new GuestTiming(SHELL_REFRESH_TIMEOUT_MS, stopGraceMs, forceWaitMs, channelsCloseTimeoutMs),
+                        ignored -> {},
+                        output -> hasShellRefreshResult(output, marker, "UPDATED", "CURRENT",
+                                "DISABLED", "USER_MODIFIED"));
+                if (!hasShellRefreshResult(console, marker, "UPDATED", "CURRENT",
+                        "DISABLED", "USER_MODIFIED")) {
+                    checkGeneration.run();
+                    return;
+                }
+            } catch (ProvisionException failure) {
+                stopUnconfirmed = REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());
+                throw failure;
+            } finally {
+                if (!stopUnconfirmed) deleteQuietly(stageDir);
+            }
+        }
+
+        checkGeneration.run();
+        Path pending = Files.createTempFile(runtimeDir, "uml-shell-bundle-", ".part");
+        try {
+            Files.write(pending, receiptBody.getBytes(StandardCharsets.UTF_8));
+            moveFileIntoPlace(pending, receipt);
+        } finally {
+            Files.deleteIfExists(pending);
+        }
+    }
+
+    private static boolean hasShellRefreshResult(String output, String marker, String... statuses) {
+        List<String> accepted = List.of(statuses);
+        for (String rawLine : output.split("\\R")) {
+            String line = rawLine.trim();
+            if (line.startsWith(marker) && accepted.contains(line.substring(marker.length()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String shellRefreshCommand(String marker) {
+        return String.format(Locale.ROOT, """
+                #!/bin/busybox sh
+                set -eu
+                BB=/bin/busybox
+                cleanup() {
+                    rc=$?
+                    "$BB" umount /mnt/target 2>/dev/null || :
+                    "$BB" sync 2>/dev/null || :
+                    "$BB" poweroff -f 2>/dev/null || :
+                    exit "$rc"
+                }
+                trap cleanup EXIT
+                "$BB" mkdir -p /dev /mnt/target
+                [ -b /dev/ubda ] || "$BB" mknod -m 0660 /dev/ubda b 98 0
+                "$BB" mount -t ext4 /dev/ubda /mnt/target
+                result=$("$BB" sh /guest-assets/shell-refresh/refresh.sh /mnt/target /guest-assets/shell-refresh "$BB")
+                case "$result" in
+                    UPDATED|CURRENT|DISABLED|USER_MODIFIED) ;;
+                    *) exit 1 ;;
+                esac
+                "$BB" sync
+                "$BB" umount /mnt/target
+                "$BB" sync
+                "$BB" printf '%%s\\n' '%s'"$result"
+                trap - EXIT
+                "$BB" poweroff -f 2>/dev/null || :
+                exit 0
+                """, marker);
+    }
+
     private ProvisionReceipt executeProvision(
             ProvisionRequest request,
             Path normalizedTarget,
@@ -849,13 +981,18 @@ public final class UmlInstanceRootfsProvisioner {
 
     private static void validateCurrentGeneration(ProvisionRequest request)
             throws ProvisionException {
+        validateCurrentGeneration(request.instanceId(), request.generation(), request.generationGuard());
+    }
+
+    private static void validateCurrentGeneration(String instanceId, String generation, GenerationGuard guard)
+            throws ProvisionException {
         if (Thread.currentThread().isInterrupted()) {
             throw new ProvisionException(REASON_CANCELLED, "provisioning interrupted");
         }
-        if (!request.generationGuard().isCurrent(request.instanceId(), request.generation())) {
+        if (!guard.isCurrent(instanceId, generation)) {
             throw new ProvisionException(
                     REASON_STALE_GENERATION,
-                    "stale provisioning generation: " + request.generation());
+                    "stale provisioning generation: " + generation);
         }
     }
 
@@ -865,7 +1002,8 @@ public final class UmlInstanceRootfsProvisioner {
      * directory verbatim into the new ext4 root, so a fresh instance and the QEMU guest share one
      * prompt, one LS_COLORS palette and one OSC 133 hook.
      */
-    private static void stageShellBundle(Path etcOrch) throws IOException {
+    private static void stageShellBundle(Path etcOrch, UmlDistroRuntimeProfile runtimeProfile)
+            throws IOException {
         Path shellDir = etcOrch.resolve("shell");
         Files.createDirectories(shellDir);
         applyModeBestEffort(shellDir, 0755);
@@ -878,7 +1016,7 @@ public final class UmlInstanceRootfsProvisioner {
         }
         writeUtf8(
                 shellDir.resolve(UmlGuestShellAssets.STAMP_FILE),
-                UmlShellAssetUpgrader.stampBody(),
+                UmlShellAssetUpgrader.stampBody(runtimeProfile),
                 0644,
                 false);
     }
@@ -967,7 +1105,7 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlGuestShellAssets.profileEnvLoader(),
                     0644,
                     false);
-            stageShellBundle(etcOrch);
+            stageShellBundle(etcOrch, runtimeProfile);
             writeUtf8(
                     systemdNetwork.resolve("10-orchestella-vec0.network"),
                     UmlPersistentGuestScripts.debianVec0NetworkdConfig(),
@@ -1080,7 +1218,7 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.ashRcScript(),
                     0644,
                     false);
-            stageShellBundle(etcOrch);
+            stageShellBundle(etcOrch, runtimeProfile);
             GuestProvisionSpec alpineSpec = request.guestProvisionSpec();
             if (alpineSpec != null && alpineSpec.hasMirrorConfig()) {
                 Path apkStageDir = guestAssets.resolve("etc/apk");
@@ -1144,6 +1282,33 @@ public final class UmlInstanceRootfsProvisioner {
                 .extraArgs(List.of("console=tty0"))
                 .build();
 
+        long timeoutMs = request.guestTimeoutMs() > 0L
+                ? request.guestTimeoutMs() : runtimeProfile.provisionTimeoutMs();
+        String expectedToken = expectedSuccessLine(
+                request.instanceId(),
+                request.seedInput().distroId().trim().toLowerCase(Locale.ROOT),
+                request.seedInput().expectedSha256().toLowerCase(Locale.ROOT),
+                volumeId);
+        runStagedGuest(spec, () -> validateCurrentGeneration(request),
+                new GuestTiming(timeoutMs, request.stopGraceMs(), request.forceWaitMs(),
+                        request.channelsCloseTimeoutMs()),
+                progress, output -> output.contains(expectedToken));
+    }
+
+    private record GuestTiming(long timeoutMs, long stopGraceMs, long forceWaitMs, long channelsCloseTimeoutMs) {}
+
+    @FunctionalInterface
+    private interface GuestGenerationCheck {
+        void run() throws ProvisionException;
+    }
+
+    private String runStagedGuest(
+            UmlLaunchSpec spec,
+            GuestGenerationCheck checkGeneration,
+            GuestTiming timing,
+            Consumer<ProvisionPhase> progress,
+            Predicate<String> hasCompletion)
+            throws IOException {
         UmlProcessHandle handle = processFactory.spawn(spec, 80, 24);
         // Never release caller/provision reservation inside the supervisor: we still need it
         // across ext4 inspection and atomic move; cleanup of reservation is owned by caller/finally.
@@ -1153,8 +1318,8 @@ public final class UmlInstanceRootfsProvisioner {
                 () -> {},
                 null,
                 null,
-                request.forceWaitMs(),
-                request.channelsCloseTimeoutMs(),
+                timing.forceWaitMs(),
+                timing.channelsCloseTimeoutMs(),
                 null);
 
         ByteArrayOutputStream captured = new ByteArrayOutputStream();
@@ -1164,14 +1329,10 @@ public final class UmlInstanceRootfsProvisioner {
 
         boolean timedOut;
         try {
-            long defaultTimeoutMs = runtimeProfile.provisionTimeoutMs();
-            long timeoutMs = request.guestTimeoutMs() > 0L
-                    ? request.guestTimeoutMs()
-                    : defaultTimeoutMs;
-            timedOut = !awaitProvisionExit(handle, request, timeoutMs);
+            timedOut = !awaitProvisionExit(handle, checkGeneration, timing.timeoutMs());
         } catch (InterruptedException interrupted) {
             try {
-                throw stopCancelledGuest(supervisor, request, new ProvisionException(
+                throw stopCancelledGuest(supervisor, timing.stopGraceMs(), new ProvisionException(
                         REASON_CANCELLED, "provisioning interrupted", interrupted));
             } finally {
                 Thread.currentThread().interrupt();
@@ -1180,7 +1341,7 @@ public final class UmlInstanceRootfsProvisioner {
             // Clear a pending interrupt during the bounded stop. Restore it after reaping.
             boolean interrupted = Thread.interrupted();
             try {
-                throw stopCancelledGuest(supervisor, request, cancelled);
+                throw stopCancelledGuest(supervisor, timing.stopGraceMs(), cancelled);
             } finally {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
@@ -1188,7 +1349,7 @@ public final class UmlInstanceRootfsProvisioner {
             }
         }
 
-        UmlRuntimeSupervisor.StopEvidence stopEvidence = supervisor.stop(request.stopGraceMs());
+        UmlRuntimeSupervisor.StopEvidence stopEvidence = supervisor.stop(timing.stopGraceMs());
         try {
             drain.join(1_000L);
         } catch (InterruptedException ignored) {
@@ -1207,26 +1368,22 @@ public final class UmlInstanceRootfsProvisioner {
                     "provision guest timed out before finishing ext4 assembly (tail="
                             + provisionDiagnostic(consoleLog) + ")");
         }
-        String expectedToken = expectedSuccessLine(
-                request.instanceId(),
-                request.seedInput().distroId().trim().toLowerCase(Locale.ROOT),
-                request.seedInput().expectedSha256().toLowerCase(Locale.ROOT),
-                volumeId);
-        if (stopEvidence.exitCode() != 0 || !consoleLog.contains(expectedToken)) {
+        if (stopEvidence.exitCode() != 0 || !hasCompletion.test(consoleLog)) {
             throw new ProvisionException(
                     REASON_GUEST_FAILED,
                     "provision guest did not emit verified OK marker (exitCode="
                             + stopEvidence.exitCode() + "): " + provisionDiagnostic(consoleLog));
         }
+        return consoleLog;
     }
 
     private static boolean awaitProvisionExit(
-            UmlProcessHandle handle, ProvisionRequest request, long timeoutMs)
+            UmlProcessHandle handle, GuestGenerationCheck checkGeneration, long timeoutMs)
             throws InterruptedException, ProvisionException {
         long start = System.nanoTime();
         long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         while (handle.isAlive()) {
-            validateCurrentGeneration(request);
+            checkGeneration.run();
             long remaining = timeoutNanos - (System.nanoTime() - start);
             if (remaining <= 0L) {
                 return !handle.isAlive();
@@ -1239,8 +1396,8 @@ public final class UmlInstanceRootfsProvisioner {
     }
 
     private static ProvisionException stopCancelledGuest(
-            UmlRuntimeSupervisor supervisor, ProvisionRequest request, ProvisionException cancelled) {
-        UmlRuntimeSupervisor.StopEvidence evidence = supervisor.stop(request.stopGraceMs());
+            UmlRuntimeSupervisor supervisor, long stopGraceMs, ProvisionException cancelled) {
+        UmlRuntimeSupervisor.StopEvidence evidence = supervisor.stop(stopGraceMs);
         if (evidence.result() == UmlRuntimeSupervisor.StopResult.UNCONFIRMED) {
             return new ProvisionException(
                     REASON_GUEST_STOP_UNCONFIRMED,

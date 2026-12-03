@@ -100,10 +100,12 @@ check "prompt renderer follows it" "$WORK/array.flat" '[1]="__orchestella_prompt
 check "after-prompt hook is last" "$WORK/array.flat" '[3]="__orchestella_terminal_after_prompt"'
 check "133;D carries the real status" "$WORK/array.flat" '133;D;42'
 check "d_rc preserves the status" "$WORK/array.flat" 'd_rc=42'
-check "two-line prompt keeps identity in cyan" "$WORK/array.flat" '<ESC>[36m'
+check "single-line prompt keeps user@host in cyan" "$WORK/array.flat" '<ESC>[36m'
+check "single-line prompt keeps path in theme blue" "$WORK/array.flat" '<ESC>[34m'
 check "prompt keeps git branch in yellow" "$WORK/array.flat" '<ESC>[33m'
 check "non-zero status renders the ✗ marker with the code" "$WORK/array.flat" '<ESC>[31m✗ 42<ESC>[0m'
-check "arrow line renders ❯ in green" "$WORK/array.flat" '<ESC>[32m❯<ESC>[0m'
+check_regex "single-line prompt renders bold green $ or bold magenta #" "$WORK/array.flat" '<ESC>\[1;3[25]m\\\][#$]\\\[<ESC>\[0m\\\] '
+reject "single-line prompt never renders retired newline arrow" "$WORK/array.flat" '❯'
 check "PS1 is wrapped by 133;A" "$WORK/array.flat" '133;A;orchestella=1'
 check "PS1 is closed by 133;B" "$WORK/array.flat" '133;B'
 check "readiness probe is emitted" "$WORK/array.flat" '133;B;orchestella=prompt'
@@ -113,7 +115,6 @@ reject "re-sourcing does not duplicate the lifecycle hook" "$WORK/array.flat" '[
 check "re-sourced PS2 is unchanged" "$WORK/array.flat" 'ps2again:\[\e]133;B;continuation=1\a\]> \[\e]133;B;continuation=2\a\]'
 # The bash path must not duplicate the POSIX renderer's inline readiness probe.
 reject_regex "bash PS1 does not embed the readiness probe" "$WORK/array.flat" '^MARK ps1:.*orchestella=prompt'
-reject "prompt never trails a bare # marker" "$WORK/array.flat" ':~#'
 reject "the hook never writes an error line" "$WORK/array.flat" 'unbound variable'
 
 # --------------------------------------------------------- PS2 edge casistics
@@ -174,7 +175,7 @@ SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile -i < "$WORK/disable.sh" > "$
 sed -e 's/\x1b/<ESC>/g' "$WORK/disable.out" > "$WORK/disable.flat"
 
 check "disable flag keeps the user PS1 text" "$WORK/disable.flat" 'unchanged> '
-reject "disable flag never injects the Orchestella prompt arrow" "$WORK/disable.flat" '❯'
+reject "disable flag never injects the Orchestella colored sigil" "$WORK/disable.flat" '[1;32m$'
 check "disable flag still keeps the OSC 133 wrapper" "$WORK/disable.flat" '133;A;orchestella=1'
 check "disable flag still emits the readiness probe" "$WORK/disable.flat" '133;B;orchestella=prompt'
 
@@ -191,8 +192,59 @@ SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile -i < "$WORK/foreign.sh" > "$
 sed -e 's/\x1b/<ESC>/g' "$WORK/foreign.out" > "$WORK/foreign.flat"
 
 check "an external prompt framework keeps its PS1" "$WORK/foreign.flat" 'ps1:starship> '
-reject "an external prompt framework is not given a ❯ prompt" "$WORK/foreign.flat" 'starship> .*❯'
+reject "an external prompt framework is not replaced by Orchestella colors" "$WORK/foreign.flat" 'starship> .*<ESC>\[1;32m'
 check "an external prompt framework gets no prompt hook" "$WORK/foreign.flat" 'pc:none'
+
+# ----------------------------------------------- smart path folding & root/user
+cat > "$WORK/folding.sh" <<'SCRIPT'
+export TERM=xterm-256color
+. "$SHELL_DIR/orchestella-prompt.sh" > /dev/null 2>&1
+HOME=/root
+PWD=/root
+__orchestella_prompt_dir
+echo "MARK home:$__orchestella_prompt_dir_value"
+PWD=/root/dev/orchestella/runtime/engine-uml
+__orchestella_prompt_dir
+echo "MARK deep:$__orchestella_prompt_dir_value"
+PWD=/root/workspace/very-long-parent-directory/super-long-leaf-name
+__orchestella_prompt_dir
+echo "MARK superlong:$__orchestella_prompt_dir_value"
+PWD=/usr/local/share/doc/manual
+__orchestella_prompt_dir
+echo "MARK abs:$__orchestella_prompt_dir_value"
+PWD=/usr/local/share/doc/orchestella-manual
+__orchestella_prompt_dir
+echo "MARK abslong:$__orchestella_prompt_dir_value"
+SCRIPT
+SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile "$WORK/folding.sh" > "$WORK/folding.out" 2>&1
+sed -e 's/\x1b/<ESC>/g' "$WORK/folding.out" > "$WORK/folding.flat"
+
+cat > "$WORK/root_posix.sh" <<'SCRIPT'
+export TERM=xterm-256color
+. "$SHELL_DIR/orchestella-prompt.sh" > /dev/null 2>&1
+USER=root HOSTNAME=orchestella HOME=/root PWD=/root
+__orchestella_prompt_is_root() { return 0; }
+printf 'MARK root_sh:%s\n' "$(__orchestella_build_prompt 0 sh)"
+printf 'MARK root_err:%s\n' "$(__orchestella_build_prompt 2 sh)"
+printf 'MARK root_bash:%s\n' "$(__orchestella_build_prompt 0 bash)"
+USER=dev HOSTNAME=orchestella HOME=/tmp/orchestella-dev PWD=/tmp/orchestella-dev
+__orchestella_prompt_is_root() { return 1; }
+printf 'MARK user_sh:%s\n' "$(__orchestella_build_prompt 0 sh)"
+printf 'MARK user_bash:%s\n' "$(__orchestella_build_prompt 0 bash)"
+SCRIPT
+SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile "$WORK/root_posix.sh" > "$WORK/root_posix.out" 2>&1
+sed -e 's/\x1b/<ESC>/g' "$WORK/root_posix.out" > "$WORK/root_posix.flat"
+
+check "home dir displays as tilde" "$WORK/folding.flat" 'MARK home:~'
+check "deep home path folds middle segments" "$WORK/folding.flat" 'MARK deep:~/…/runtime/engine-uml'
+check "very long parent+leaf folds to leaf" "$WORK/folding.flat" 'MARK superlong:~/…/super-long-leaf-name'
+check "deep absolute path folds middle segments" "$WORK/folding.flat" 'MARK abs:/…/doc/manual'
+check "very long absolute path folds to leaf" "$WORK/folding.flat" 'MARK abslong:/…/orchestella-manual'
+check "root prompt renders single-line root@orchestella:~# with bold magenta #" "$WORK/root_posix.flat" 'MARK root_sh:<ESC>[36mroot@orchestella<ESC>[0m:<ESC>[34m~<ESC>[0m<ESC>[1;35m#<ESC>[0m '
+check "root prompt separates non-zero exit before #" "$WORK/root_posix.flat" '<ESC>[31m✗ 2<ESC>[0m <ESC>[1;35m#<ESC>[0m '
+check "root bash prompt wraps escapes in readline brackets" "$WORK/root_posix.flat" 'MARK root_bash:\[<ESC>[36m\]root@orchestella\[<ESC>[0m\]:\[<ESC>[34m\]~\[<ESC>[0m\]\[<ESC>[1;35m\]#\[<ESC>[0m\] '
+check "user prompt renders single-line dev@orchestella:~$ with bold green $" "$WORK/root_posix.flat" 'MARK user_sh:<ESC>[36mdev@orchestella<ESC>[0m:<ESC>[34m~<ESC>[0m<ESC>[1;32m$<ESC>[0m '
+check "user bash prompt wraps escapes in readline brackets" "$WORK/root_posix.flat" 'MARK user_bash:\[<ESC>[36m\]dev@orchestella\[<ESC>[0m\]:\[<ESC>[34m\]~\[<ESC>[0m\]\[<ESC>[1;32m\]$\[<ESC>[0m\] '
 
 # --------------------------------------------------------------- POSIX branch
 cat > "$WORK/posix.sh" <<'SCRIPT'
@@ -212,7 +264,8 @@ sed -e 's/\x1b/<ESC>/g' "$WORK/posix.out" > "$WORK/posix.flat"
 check "POSIX renderer emits the BusyBox readiness probe" "$WORK/posix.flat" '133;B;orchestella=prompt'
 reject "POSIX renderer never opens an OSC 133;A block" "$WORK/posix.flat" '133;A'
 check "POSIX renderer shows the exit status" "$WORK/posix.flat" '✗ 7'
-check "POSIX renderer uses the ❯ arrow" "$WORK/posix.flat" '❯'
+check "POSIX renderer uses bold sigil" "$WORK/posix.flat" '<ESC>[1;3'
+reject "POSIX renderer never uses retired newline arrow" "$WORK/posix.flat" '❯'
 
 # ---------------------------------------------------------- sh source-ability
 cat > "$WORK/sh.sh" <<'SCRIPT'

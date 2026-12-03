@@ -61,24 +61,24 @@ public final class UmlGuestShellAssetsTest {
     }
 
     @Test
-    public void promptAssetCarriesTheModernTwoLineContract() {
+    public void promptAssetCarriesTheModernSingleLineContract() {
         String prompt = UmlGuestShellAssets.prompt();
 
-        // Colour slots: cyan identity, yellow branch, red failure, green/magenta arrow.
-        for (String slot : new String[] {"[36m", "[33m", "[31m", "32", "35"}) {
+        // Colour slots: cyan identity, blue path, yellow branch, red failure, bold green/magenta sigil.
+        for (String slot : new String[] {"[36m", "[34m", "[33m", "[31m", "1;32m", "1;35m"}) {
             assertTrue("prompt is missing colour slot " + slot, prompt.contains(slot));
         }
-        assertTrue("prompt must render the modern arrow", prompt.contains("❯"));
+        assertFalse("prompt must not render the retired newline arrow", prompt.contains("❯"));
         assertTrue("prompt must render the failure marker", prompt.contains("✗"));
-        // The legacy single-line PS1 is exactly what W03-01 removes. Build the needles from
-        // characters so the source never contains a bare backslash-u sequence.
+        assertTrue("prompt must fold deep paths with U+2026 ellipsis", prompt.contains("…"));
+        // Plain distro default PS1 tokens must not replace our theme-colored renderer.
         String legacyUserToken = "\\" + "u@";
         String legacyHostToken = "\\" + "h:";
         assertFalse("prompt must not fall back to the legacy PS1 user token",
                 prompt.contains(legacyUserToken));
         assertFalse("prompt must not fall back to the legacy PS1 host token",
                 prompt.contains(legacyHostToken));
-        assertFalse("prompt must never append a bare comment marker",
+        assertFalse("prompt must never emit an uncolored legacy PS1 stub",
                 prompt.contains("\\$ '") && prompt.contains("\\w"));
         // Opt-out and fork-free branch parsing are explicit contract points.
         assertTrue(prompt.contains("ORCHESTELLA_PROMPT_DISABLE"));

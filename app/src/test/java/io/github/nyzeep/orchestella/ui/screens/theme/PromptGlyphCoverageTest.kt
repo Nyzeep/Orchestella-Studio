@@ -36,6 +36,11 @@ class PromptGlyphCoverageTest {
         assertGlyphBundled(CROSS, "✗", "非零退出码标记")
     }
 
+    @Test
+    fun pathFoldingEllipsisGlyphIsBundledWithTheFont() {
+        assertGlyphBundled(ELLIPSIS, "…", "长路径折叠省略号")
+    }
+
     private fun assertGlyphBundled(codePoint: Int, symbol: String, usage: String) {
         val missing = BUNDLED_FONTS.filterNot { hasGlyph(it, codePoint) }
         assertTrue(
@@ -184,6 +189,7 @@ class PromptGlyphCoverageTest {
 
         const val ARROW = 0x276F // ❯
         const val CROSS = 0x2717 // ✗
+        const val ELLIPSIS = 0x2026 // …
 
         const val SFNT_TRUETYPE = 0x00010000
         const val TAG_TRUE = 0x74727565 // 'true'

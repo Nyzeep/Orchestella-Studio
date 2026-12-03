@@ -1,20 +1,23 @@
 #!/bin/sh
-# Orchestella modern two-line shell prompt.
+# Orchestella modern single-line theme-aware shell prompt.
 #
-# Design contract (W03-01):
-#   line 1  <user>@<host>:<path> (branch) ✗ <status>   cyan / yellow / red
-#   line 2  ❯                                          green (user) / magenta (root)
-# No trailing '#' or '$' is ever appended, so a continued line's PS2 marker is
-# never mistaken for a second prompt.
+# Design contract (W03-08 hybrid):
+#   <user>@<host>:<path> [(branch)] [✗ <status>]#   (root: bold magenta '#')
+#   <user>@<host>:<path> [(branch)] [✗ <status>]$   (user: bold green '$')
+#   - user@host uses theme cyan (36m), path uses theme blue (34m),
+#     git branch uses theme yellow (33m), non-zero exit uses theme red (31m).
+#   - Deep/long paths (> 24 chars, >= 3 segments) fold middle segments with
+#     U+2026 (…) to preserve horizontal input space on narrow mobile screens.
+#   - Semantic command spacing, submitted command highlight and the 2dp accent
+#     rail come from OSC 133 in 20-orchestella-terminal-integration.sh.
 #
-# Glyph choice is font-verified: the bundled JetBrains Mono NL has U+276F (❯) and
-# U+2717 (✗) but NOT U+2718 (✘). An uncovered glyph would fall back to an OEM
-# font and break the monospace grid, so the failure marker is BALLOT X.
+# Glyph choice is font-verified: the bundled JetBrains Mono NL ships U+2717 (✗)
+# and U+2026 (…) in both regular and bold weights (NOT U+2718 ✘).
 #
 # Runtime compatibility: POSIX sh, BusyBox ash, Debian dash and GNU bash. The
-# renderer below never forks an external binary: directory, branch and root
-# detection use shell builtins only, and BASH mode renders through a single
-# command substitution.
+# renderer below never forks an external binary: directory, path folding, branch
+# and root detection use shell builtins only, and BASH mode renders through a
+# single command substitution.
 #
 # Opt out: export ORCHESTELLA_PROMPT_DISABLE=1 before the first prompt (for
 # example in ~/.bashrc) and this file leaves PS1/PROMPT_COMMAND untouched. An
@@ -48,7 +51,9 @@ __orchestella_prompt_external_owner() {
 }
 
 # Sets __orchestella_prompt_dir_value to the display path: ~ for $HOME,
-# ~/sub/dir below it, the absolute path everywhere else.
+# ~/sub/dir below it, the absolute path everywhere else. Paths longer than 24
+# characters with 3+ segments fold middle components to ~/…/parent/leaf (or
+# ~/…/leaf when parent+leaf still exceeds 24 characters) using POSIX builtins.
 __orchestella_prompt_dir() {
     _or_cwd=${PWD:-}
     if [ -z "$_or_cwd" ]; then
@@ -58,6 +63,7 @@ __orchestella_prompt_dir() {
         __orchestella_prompt_dir_value='?'
         return 0
     fi
+    _or_path=$_or_cwd
     if [ -n "${HOME:-}" ]; then
         if [ "$_or_cwd" = "$HOME" ]; then
             __orchestella_prompt_dir_value='~'
@@ -65,12 +71,43 @@ __orchestella_prompt_dir() {
         fi
         case "$_or_cwd" in
             "$HOME"/*)
-                __orchestella_prompt_dir_value="~${_or_cwd#"$HOME"}"
-                return 0
+                _or_path="~${_or_cwd#"$HOME"}"
                 ;;
         esac
     fi
-    __orchestella_prompt_dir_value=$_or_cwd
+    if [ "${#_or_path}" -gt 24 ]; then
+        _or_prefix=''
+        _or_rest=''
+        case "$_or_path" in
+            '~/'*)
+                _or_prefix='~'
+                _or_rest=${_or_path#'~/'}
+                ;;
+            '/'*)
+                _or_prefix=''
+                _or_rest=${_or_path#'/'}
+                ;;
+        esac
+        if [ -n "$_or_rest" ]; then
+            _or_leaf=${_or_rest##*/}
+            _or_head=${_or_rest%/*}
+            if [ "$_or_head" != "$_or_rest" ]; then
+                case "$_or_head" in
+                    */*)
+                        _or_parent=${_or_head##*/}
+                        _or_folded="${_or_prefix}/…/${_or_parent}/${_or_leaf}"
+                        if [ "${#_or_folded}" -gt 24 ]; then
+                            _or_folded="${_or_prefix}/…/${_or_leaf}"
+                        fi
+                        if [ "${#_or_folded}" -lt "${#_or_path}" ]; then
+                            _or_path=$_or_folded
+                        fi
+                        ;;
+                esac
+            fi
+        fi
+    fi
+    __orchestella_prompt_dir_value=$_or_path
 }
 
 # Sets __orchestella_prompt_branch_value by reading .git/HEAD directly. A
@@ -141,8 +178,8 @@ __orchestella_prompt_is_root() {
     return 1
 }
 
-# Prints the two-line prompt. $1 is the previous exit status, $2 is "bash" for
-# PS1 assignment or "sh" for direct terminal output.
+# Prints the single-line theme-aware prompt. $1 is the previous exit status,
+# $2 is "bash" for PS1 assignment or "sh" for direct terminal output.
 __orchestella_build_prompt() {
     _or_status=${1:-0}
     _or_mode=${2:-sh}
@@ -165,46 +202,60 @@ __orchestella_build_prompt() {
         _or_host=$(hostname 2>/dev/null)
     fi
 
-    _or_identity=$__orchestella_prompt_dir_value
-    if [ -n "$_or_user" ] && [ -n "$_or_host" ]; then
-        _or_identity="$_or_user@$_or_host:$_or_identity"
-    fi
-
     _or_is_root=0
     if __orchestella_prompt_is_root; then
         _or_is_root=1
+    fi
+
+    _or_has_meta=0
+    if [ -n "$__orchestella_prompt_branch_value" ] || [ "$_or_status" != 0 ]; then
+        _or_has_meta=1
     fi
 
     if [ "$_or_mode" = bash ]; then
         # PS1 needs literal escape bytes inside \[ \] so bash can measure the
         # visible width. printf -v is a builtin, so this stays fork-free.
         printf -v _or_esc '\033'
-        _or_line1="\[${_or_esc}[36m\]$_or_identity\[${_or_esc}[0m\]"
+        if [ -n "$_or_user" ] && [ -n "$_or_host" ]; then
+            _or_line="\[${_or_esc}[36m\]${_or_user}@${_or_host}\[${_or_esc}[0m\]:\[${_or_esc}[34m\]${__orchestella_prompt_dir_value}\[${_or_esc}[0m\]"
+        else
+            _or_line="\[${_or_esc}[34m\]${__orchestella_prompt_dir_value}\[${_or_esc}[0m\]"
+        fi
         if [ -n "$__orchestella_prompt_branch_value" ]; then
-            _or_line1="$_or_line1 \[${_or_esc}[33m\]($__orchestella_prompt_branch_value)\[${_or_esc}[0m\]"
+            _or_line="$_or_line \[${_or_esc}[33m\]($__orchestella_prompt_branch_value)\[${_or_esc}[0m\]"
         fi
         if [ "$_or_status" != 0 ]; then
-            _or_line1="$_or_line1 \[${_or_esc}[31m\]✗ $_or_status\[${_or_esc}[0m\]"
+            _or_line="$_or_line \[${_or_esc}[31m\]✗ $_or_status\[${_or_esc}[0m\]"
+        fi
+        if [ "$_or_has_meta" -eq 1 ]; then
+            _or_line="$_or_line "
         fi
         if [ "$_or_is_root" -eq 1 ]; then
-            printf '%s\n\[%s[35m\]❯\[%s[0m\] ' "$_or_line1" "$_or_esc" "$_or_esc"
+            printf '%s\[%s[1;35m\]#\[%s[0m\] ' "$_or_line" "$_or_esc" "$_or_esc"
         else
-            printf '%s\n\[%s[32m\]❯\[%s[0m\] ' "$_or_line1" "$_or_esc" "$_or_esc"
+            printf '%s\[%s[1;32m\]$\[%s[0m\] ' "$_or_line" "$_or_esc" "$_or_esc"
         fi
     else
         # POSIX sh prints the prompt itself, so the escapes go straight into
         # printf's format and no colour variable is needed.
-        printf '\033[36m%s\033[0m' "$_or_identity"
+        if [ -n "$_or_user" ] && [ -n "$_or_host" ]; then
+            printf '\033[36m%s@%s\033[0m:\033[34m%s\033[0m' "$_or_user" "$_or_host" "$__orchestella_prompt_dir_value"
+        else
+            printf '\033[34m%s\033[0m' "$__orchestella_prompt_dir_value"
+        fi
         if [ -n "$__orchestella_prompt_branch_value" ]; then
             printf ' \033[33m(%s)\033[0m' "$__orchestella_prompt_branch_value"
         fi
         if [ "$_or_status" != 0 ]; then
             printf ' \033[31m✗ %s\033[0m' "$_or_status"
         fi
+        if [ "$_or_has_meta" -eq 1 ]; then
+            printf ' '
+        fi
         if [ "$_or_is_root" -eq 1 ]; then
-            printf '\n\033[35m❯\033[0m '
+            printf '\033[1;35m#\033[0m '
         else
-            printf '\n\033[32m❯\033[0m '
+            printf '\033[1;32m$\033[0m '
         fi
         # Only the POSIX/BusyBox path emits the readiness probe inline: this
         # shell has no PROMPT_COMMAND, and 133;B without a matching 133;A is
