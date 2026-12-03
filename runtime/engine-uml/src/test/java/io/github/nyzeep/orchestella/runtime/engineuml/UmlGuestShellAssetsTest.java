@@ -165,4 +165,45 @@ public final class UmlGuestShellAssetsTest {
             assertFalse(loader.contains("❯"));
         }
     }
+
+    @Test
+    public void posixShAssetsAvoidUnquotedBashArraySyntaxAtParseTime() {
+        // BusyBox ash and Debian dash parse every branch of an if/elif/fi compound command
+        // before executing it; bare Bash array assignments (NAME=(...)) or `[[` outside
+        // a single-quoted eval string abort sourcing with a syntax error on Alpine /bin/sh.
+        for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
+            String content = asset.content();
+            if (!content.startsWith("#!/bin/sh\n")) {
+                continue;
+            }
+            boolean inSingleQuoteEval = false;
+            int lineNo = 0;
+            for (String line : content.split("\n", -1)) {
+                lineNo++;
+                String trimmed = line.trim();
+                if (trimmed.startsWith("#")) {
+                    continue;
+                }
+                if (!inSingleQuoteEval && trimmed.equals("eval '")) {
+                    inSingleQuoteEval = true;
+                    continue;
+                }
+                if (inSingleQuoteEval) {
+                    if (trimmed.equals("'")) {
+                        inSingleQuoteEval = false;
+                    }
+                    continue;
+                }
+                if (trimmed.startsWith("eval '") && trimmed.endsWith("'")) {
+                    continue;
+                }
+                assertFalse(
+                        asset.fileName() + ":" + lineNo + " contains bare Bash array assignment",
+                        trimmed.matches(".*[A-Za-z_][A-Za-z0-9_]*=\\(.*"));
+                assertFalse(
+                        asset.fileName() + ":" + lineNo + " contains bare Bash [[ test",
+                        trimmed.contains("[[ "));
+            }
+        }
+    }
 }

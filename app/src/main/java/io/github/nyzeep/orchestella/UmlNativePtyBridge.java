@@ -71,6 +71,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
 
         Thread reaper = new Thread(() -> {
             int pid = -1;
+            NativeUmlProcessHandle spawnedHandle = null;
             try {
                 int[] fds = nativeSpawnUml(
                         executable, argv, envp, workingDir, initialColumns, initialRows, networked);
@@ -80,6 +81,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
                 pid = fds[0];
                 NativeUmlProcessHandle handle = new NativeUmlProcessHandle(
                         pid, fds[1], fds[2], fds[3], fds[4], exited, exitCode, exitLatch);
+                spawnedHandle = handle;
                 spawned.complete(handle);
                 if (callerAbandoned.get()) {
                     handle.destroyForcibly();
@@ -100,6 +102,9 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
                 exitCode.set(status);
             } finally {
                 exited.set(true);
+                if (spawnedHandle != null) {
+                    spawnedHandle.sigioGuard.close();
+                }
                 exitLatch.countDown();
             }
         }, "uml-reaper-" + THREAD_SEQ.incrementAndGet());
@@ -149,6 +154,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
         private final AtomicInteger exitCode;
         private final CountDownLatch exitLatch;
         private final AtomicBoolean channelsClosed = new AtomicBoolean(false);
+        private final UmlPtySigioGuard sigioGuard;
 
         NativeUmlProcessHandle(
                 int pid,
@@ -182,8 +188,11 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
                 this.ctrlWritePfd = cWrite;
                 this.ctrlReadPfd = cRead;
                 this.networkPfd = network;
-                this.terminalIn = new ParcelFileDescriptor.AutoCloseOutputStream(writeDup);
-                this.terminalOut = new ParcelFileDescriptor.AutoCloseInputStream(readDup);
+                this.sigioGuard = new UmlPtySigioGuard(
+                        () -> !exited.get() && !channelsClosed.get(),
+                        () -> nativeNudgeSigio(pid));
+                this.terminalIn = sigioGuard.wrapInput(new ParcelFileDescriptor.AutoCloseOutputStream(writeDup));
+                this.terminalOut = sigioGuard.wrapOutput(new ParcelFileDescriptor.AutoCloseInputStream(readDup));
                 this.controlIn = new ParcelFileDescriptor.AutoCloseOutputStream(cWrite);
                 this.controlOut = new ParcelFileDescriptor.AutoCloseInputStream(cRead);
             } catch (IOException | RuntimeException failure) {
@@ -220,6 +229,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
 
         @Override
         public void destroy() {
+            sigioGuard.close();
             if (exited.get()) {
                 return;
             }
@@ -228,6 +238,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
 
         @Override
         public void destroyForcibly() {
+            sigioGuard.close();
             if (exited.get()) {
                 return;
             }
@@ -270,6 +281,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
             if (!channelsClosed.compareAndSet(false, true)) {
                 return;
             }
+            sigioGuard.close();
             synchronized (fdLock) {
                 closeQuietly(controlIn);
                 closeQuietly(controlOut);
@@ -316,6 +328,8 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
     private static native int nativeWaitForExit(int pid);
 
     private static native boolean nativeSignalProcessGroup(int pid, int signal);
+
+    private static native boolean nativeNudgeSigio(int pid);
 
     private static native boolean nativeIsProcessAlive(int pid);
 }

@@ -5462,7 +5462,10 @@ __orchestella_prompt_external_owner() {
     [ -n "${STARSHIP_SHELL:-}" ] && return 0
     [ -n "${POSH_SHELL:-}" ] && return 0
     if [ -n "${BASH_VERSION:-}" ]; then
-        case "${PROMPT_COMMAND[*]:-}" in
+        _or_pc=''
+        # Evaluated dynamically so POSIX sh / BusyBox ash / dash never parse Bash array syntax.
+        eval '_or_pc="${PROMPT_COMMAND[*]:-}"'
+        case "$_or_pc" in
             *starship*|*_omp_*) return 0 ;;
         esac
     fi
@@ -5648,16 +5651,19 @@ elif [ -n "${BASH_VERSION:-}" ]; then
         return "$_or_last_status"
     }
     # Prepend without ever replacing an existing scalar or array PROMPT_COMMAND.
-    case "${PROMPT_COMMAND[*]:-}" in
-        *__orchestella_prompt_render*) ;;
-        *)
-            if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
-                PROMPT_COMMAND=(__orchestella_prompt_render ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"})
-            else
-                PROMPT_COMMAND="__orchestella_prompt_render${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
-            fi
-            ;;
-    esac
+    # Evaluated dynamically so POSIX sh / BusyBox ash / dash never parse Bash array syntax.
+    eval '
+        case "${PROMPT_COMMAND[*]:-}" in
+            *__orchestella_prompt_render*) ;;
+            *)
+                if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a "* ]]; then
+                    PROMPT_COMMAND=(__orchestella_prompt_render ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"})
+                else
+                    PROMPT_COMMAND="__orchestella_prompt_render${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+                fi
+                ;;
+        esac
+    '
     PS1="$(__orchestella_build_prompt 0 bash)"
 else
     # PS1 intentionally holds an unevaluated command substitution, re-evaluated

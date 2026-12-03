@@ -52,6 +52,11 @@ final class W03TerminalIoTrace implements PersistentTerminalSessionPool.TracedIo
 
     void clearTrial() { trial = null; }
 
+    long currentPhasePumpChars() {
+        Counters active = counters;
+        return active == null ? 0L : active.pumpChars.get();
+    }
+
     @Override public void onEnqueuing(long nanos, Object key) {
         if (Thread.currentThread() == uiThread && inputOnUi != null) {
             inputOnUi.enqueuing(nanos, key);

@@ -15,7 +15,7 @@ import org.json.JSONObject;
 
 /** Captures window frame reports on a private looper and summarizes closed phase windows. */
 final class W03TerminalFrames implements AutoCloseable {
-    private static final int MAX_REPORTS = 12_000;
+    private static final int MAX_REPORTS = 36_000;
 
     private record Frame(long durationNanos, int precedingDroppedReports) {}
 

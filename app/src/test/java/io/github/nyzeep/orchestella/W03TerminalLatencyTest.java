@@ -101,4 +101,39 @@ public class W03TerminalLatencyTest {
         assertEquals(99, quantiles.p99Ms(), 0);
         assertNull(W03TerminalLatency.quantiles(List.of()).p50Ms());
     }
+
+    @Test
+    public void evictsPreEchoDrawsDuringLongCommandsWithoutLosingPostEchoDraw() {
+        W03TerminalLatency.Trial trial = new W03TerminalLatency.Trial("marker");
+        Object write = new Object();
+        trial.enqueuing(MS, write);
+        trial.written(2 * MS, write);
+        for (int i = 1; i <= 250; i++) {
+            trial.presented((2L + i) * MS, i, marker -> true);
+        }
+        assertFalse(trial.complete());
+        trial.appended(253 * MS, "marker", 251);
+        trial.presented(255 * MS, 251, marker -> true);
+
+        assertTrue(trial.complete());
+        W03TerminalLatency.Summary result = W03TerminalLatency.summarize(List.of(trial));
+        assertEquals(0, result.incomplete());
+        assertEquals(2, result.echoToPresent().p50Ms(), 0);
+        assertEquals(254, result.submitToPresent().p50Ms(), 0);
+    }
+
+    @Test
+    public void stillMarksLostDrawsWhenPostEchoDrawsOverflow() {
+        W03TerminalLatency.Trial trial = new W03TerminalLatency.Trial("marker");
+        Object write = new Object();
+        trial.enqueuing(MS, write);
+        trial.written(2 * MS, write);
+        trial.appended(3 * MS, "marker", 7);
+        for (int i = 0; i < 129; i++) {
+            trial.presented((4L + i) * MS, 7 + i, marker -> false);
+        }
+        trial.presented(200 * MS, 200, marker -> true);
+
+        assertFalse(trial.complete());
+    }
 }

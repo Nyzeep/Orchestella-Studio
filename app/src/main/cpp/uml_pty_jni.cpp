@@ -484,6 +484,15 @@ Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeSignalProcessGroup(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeNudgeSigio(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint pid) {
+    if (pid <= 0) {
+        return JNI_FALSE;
+    }
+    return kill(static_cast<pid_t>(pid), SIGIO) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeIsProcessAlive(
         JNIEnv* /*env*/, jclass /*clazz*/, jint pid) {
     if (pid <= 0) {

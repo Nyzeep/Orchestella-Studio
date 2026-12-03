@@ -83,6 +83,19 @@ public final class MobileAuxiliaryKeyBarTest {
         assertEquals(0, targetPadding);
     }
 
+    @Test
+    public void testShouldCollapseAuxiliaryBarOnlyWhenLandscapeImeCrushesViewport() {
+        // Portrait 2400px with 850px IME leaves plenty of height -> keep auxiliary bar.
+        org.junit.Assert.assertFalse(
+                TerminalActivity.shouldCollapseAuxiliaryBarForViewport(2400, 90, 850, 192, 288));
+        // Landscape 1080px without IME -> keep auxiliary bar.
+        org.junit.Assert.assertFalse(
+                TerminalActivity.shouldCollapseAuxiliaryBarForViewport(1080, 90, 0, 192, 288));
+        // Landscape 1080px with 760px IME would crush viewport below 288px -> collapse auxiliary bar.
+        org.junit.Assert.assertTrue(
+                TerminalActivity.shouldCollapseAuxiliaryBarForViewport(1080, 90, 760, 192, 288));
+    }
+
     @Test public void visibleControlAndFunctionKeysReachTheSameTerminalConnection() {
         TerminalInputConnection connection = terminalView.getCurrentInputConnection();
         connection.setComposingText("nihao", 1);

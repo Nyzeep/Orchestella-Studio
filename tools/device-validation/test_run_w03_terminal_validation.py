@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -79,6 +80,78 @@ def probe_result(extras):
     return {"schema": "orchestella-w03-terminal-probe-v1", **extras, "phases": phases}
 
 
+def phase_result_v2(attempted, *, incomplete=0, overlaps=0, uml_rss_kb=65536, uml_hwm_kb=70000, uml_proc_count=2):
+    phase = phase_result(attempted, incomplete=incomplete, overlaps=overlaps)
+    phase["start"] = {
+        **phase["start"],
+        "uml_rss_kb": uml_rss_kb,
+        "uml_hwm_kb": uml_hwm_kb,
+        "uml_proc_count": uml_proc_count,
+    }
+    phase["end"] = {
+        **phase["end"],
+        "uml_rss_kb": uml_rss_kb + 128 if uml_rss_kb is not None else None,
+        "uml_hwm_kb": uml_hwm_kb + 128 if uml_hwm_kb is not None else None,
+        "uml_proc_count": uml_proc_count,
+    }
+    return phase
+
+
+def lifecycle_checks_v2(distro="alpine", profile="fast"):
+    pkg_modes = {
+        "alpine": "alpine-offline-apk",
+        "debian": "debian-offline-apt",
+        "ubuntu": "ubuntu-online-apt",
+    }
+    return {
+        "pkg_mode": pkg_modes[distro],
+        "pkg_ok": True,
+        "ctrl_c_interrupted_early": True,
+        "ctrl_c_latency_ms": 145.5,
+        "osc133_command_blocks": 6 if profile == "full" else 4,
+        "decset_2026_frames": 3,
+        "stty_landscape_match": True,
+        "stty_portrait_match": True,
+        "font_sizes_verified": [12, 18, 14],
+        "font_stty_all_match": True,
+        "drawer_new_ok": True,
+        "drawer_rename_ok": True,
+        "drawer_switch_ok": True,
+        "drawer_close_ok": True,
+        "reattach_bg_dwell_ms": 31200,
+        "reattach_same_holder": True,
+        "reattach_history_preserved": True,
+    }
+
+
+def probe_result_v2(extras):
+    phases = {
+        "typing": phase_result_v2(100),
+        "color_flood": phase_result_v2(5),
+        "pkg_output": phase_result_v2(4),
+        "flood_ctrl_c": phase_result_v2(2),
+        "sync_osc133": phase_result_v2(4),
+        "scroll_2000": phase_result_v2(3),
+        "landscape": phase_result_v2(3),
+        "portrait": phase_result_v2(3),
+        "font_resize": phase_result_v2(6),
+        "session_switch": phase_result_v2(2),
+        "reattach": phase_result_v2(2, overlaps=1),
+    }
+    distro = extras["distro"]
+    profile = extras["profile"]
+    return {
+        "schema": "orchestella-w03-terminal-probe-v2",
+        "suite": "pty-e2e",
+        "run_token": extras["run_token"],
+        "renderer": extras["renderer"],
+        "distro": distro,
+        "profile": profile,
+        "phases": phases,
+        "lifecycle_checks": lifecycle_checks_v2(distro, profile),
+    }
+
+
 def instrumentation_output(result):
     return (
         "INSTRUMENTATION_RESULT: w03_terminal_result=" + json.dumps(result) + "\n"
@@ -113,9 +186,24 @@ class FakeCommands:
         self.app_files = {}
         self.corrupt_seed_stream = False
         self.seed_uploads = 0
+        self.corrupt_fixture_stream = False
+        self.fixture_uploads = 0
+        self.chvt_stream_error = False
+        self.chvt_stream_returncode = 0
+        self.stream_fail_code = 0
+        self.tmp_files = {}
+        self.chmod_calls = []
+        self.ps_before_output = "PID NAME ARGS\n1 init /system/bin/init\n"
+        self.ps_after_output = "PID NAME ARGS\n1 init /system/bin/init\n"
+        self.ps_calls = 0
+        self.device_date = "12-03 18:00:00.000\n"
+        self.logcat_output = ""
+        self.logcat_returncode = 0
 
     @staticmethod
     def successful_output(extras):
+        if extras.get("suite") == "pty-e2e":
+            return instrumentation_output(probe_result_v2(extras))
         return instrumentation_output(probe_result(extras))
 
     def __call__(self, cmd, *, check=True, timeout=120, stdin=None):
@@ -171,30 +259,84 @@ class FakeCommands:
             elif action[:4] == ["shell", "pm", "list", "instrumentation"]:
                 stdout = self.registration + "\n"
             elif action[:2] == ["shell", "-T"]:
-                copy = re.fullmatch(
-                    rf"run-as {re.escape(APP)} sh -c 'umask 077 && cat > (files/distro-inputs/[^ ]+)'",
-                    action[2],
-                )
-                if copy is None or stdin is None:
-                    raise AssertionError("Seed was not streamed into exact w03 app storage")
-                self.seed_uploads += 1
-                stream = stdin.read()
-                self.app_files[copy[1]] = stream + (b"corrupt" if self.corrupt_seed_stream else b"")
+                if stdin is None:
+                    raise AssertionError("Stream upload missing stdin")
+                if self.chvt_stream_error:
+                    stdout = f"/system/bin/sh: chvt: can't find tty:  {action[2]}\r\n"
+                    code = self.chvt_stream_returncode
+                elif self.stream_fail_code != 0:
+                    code = self.stream_fail_code
+                else:
+                    outer = shlex.split(action[2])
+                    if outer[:4] != ["run-as", APP, "sh", "-c"] or len(outer) != 5:
+                        raise AssertionError(f"Unexpected stream command: {action[2]}")
+                    inner = shlex.split(outer[4])
+                    if inner[:5] != ["umask", "077", "&&", "cat", ">"] or len(inner) != 6:
+                        raise AssertionError(f"Unexpected stream inner command: {outer[4]}")
+                    dest_path = inner[5]
+                    if dest_path.startswith("files/distro-inputs/"):
+                        self.seed_uploads += 1
+                        corrupt = self.corrupt_seed_stream
+                    elif dest_path.startswith(("files/w0206-apk-fixtures/", "files/w0104-fixtures/")):
+                        self.fixture_uploads += 1
+                        corrupt = self.corrupt_fixture_stream
+                    else:
+                        raise AssertionError(f"File was not streamed into allowed w03 app storage: {dest_path}")
+                    stream = stdin.read()
+                    self.app_files[dest_path] = stream + (b"corrupt" if corrupt else b"")
+            elif action[0] == "push" and len(action) == 3 and action[2].startswith("/data/local/tmp/w03-stage-"):
+                self.tmp_files[action[2]] = Path(action[1]).read_bytes()
+            elif action[:3] == ["shell", "rm", "-f"] and len(action) == 4 and action[3].startswith("/data/local/tmp/w03-stage-"):
+                self.tmp_files.pop(action[3], None)
             elif action[:3] == ["shell", "run-as", APP]:
-                if action[3] == "sha256sum":
-                    path = action[4]
+                sub = shlex.split(" ".join(action[3:]))
+                if sub[:2] == ["sh", "-c"] and len(sub) == 3:
+                    inner = shlex.split(sub[2])
+                    if inner[:4] != ["umask", "077", "&&", "cat"] or len(inner) != 7 or inner[5] != ">":
+                        raise AssertionError(f"Unexpected fallback copy command: {sub[2]}")
+                    src_tmp, dest_path = inner[4], inner[6]
+                    if dest_path.startswith("files/distro-inputs/"):
+                        self.seed_uploads += 1
+                    elif dest_path.startswith(("files/w0206-apk-fixtures/", "files/w0104-fixtures/")):
+                        self.fixture_uploads += 1
+                    else:
+                        raise AssertionError(f"Unexpected fallback dest: {dest_path}")
+                    self.app_files[dest_path] = self.tmp_files[src_tmp]
+                elif sub[0] == "sha256sum" and len(sub) == 2:
+                    path = sub[1]
                     if path in self.app_files:
                         stdout = f"{hashlib.sha256(self.app_files[path]).hexdigest()}  {path}\n"
                     else:
                         code = 1
-                elif action[3:] == ["mkdir", "-p", "files/distro-inputs"]:
+                elif sub[:2] == ["mkdir", "-p"] and len(sub) == 3 and (
+                    sub[2] == "files/distro-inputs"
+                    or sub[2] in {"files/w0206-apk-fixtures", "files/w0104-fixtures"}
+                    or sub[2].startswith(("files/w0206-apk-fixtures/", "files/w0104-fixtures/"))
+                ):
                     pass
-                elif action[3:5] == ["mv", "-fT"]:
-                    self.app_files[action[6]] = self.app_files.pop(action[5])
-                elif action[3:5] == ["rm", "-f"] and ".w03-" in action[5]:
-                    self.app_files.pop(action[5], None)
+                elif sub[:2] == ["mv", "-fT"] and len(sub) == 4:
+                    self.app_files[sub[3]] = self.app_files.pop(sub[2])
+                elif sub[:2] == ["rm", "-f"] and len(sub) == 3 and ".w03-" in sub[2]:
+                    self.app_files.pop(sub[2], None)
+                elif sub[:3] == ["chmod", "-R", "a+rX"] and len(sub) == 4 and sub[3] in {
+                    "files/w0206-apk-fixtures", "files/w0104-fixtures",
+                }:
+                    self.chmod_calls.append(sub[3])
                 else:
                     raise AssertionError(f"Unexpected app filesystem operation: {action}")
+            elif action[:2] == ["shell", "ps"]:
+                ps_args = shlex.split(" ".join(action[1:]))
+                if ps_args != ["ps", "-A", "-o", "PID,NAME,ARGS"]:
+                    raise AssertionError(f"Unexpected ps command: {ps_args}")
+                stdout = self.ps_before_output if self.ps_calls == 0 else self.ps_after_output
+                self.ps_calls += 1
+            elif action[:2] == ["shell", "date"]:
+                stdout = self.device_date
+            elif action[:2] == ["shell", "logcat"]:
+                if action[:9] != ["shell", "logcat", "-d", "-b", "crash", "-b", "system", "-b", "main"]:
+                    raise AssertionError(f"Unexpected logcat buffers: {action}")
+                stdout = self.logcat_output
+                code = self.logcat_returncode
             elif action[:5] == ["shell", "am", "instrument", "-w", "-r"] and action[-1] == COMPONENT:
                 extras = {action[index + 1]: action[index + 2] for index in range(5, len(action) - 1, 3)}
                 stdout = self.instrument_output(extras)
@@ -720,6 +862,475 @@ class W03TerminalValidationTest(unittest.TestCase):
         self.assertEqual((status, stderr), (1, "ROOTFS_STAGE_DIGEST_MISMATCH: debian\n"))
         self.assertEqual(self.fake.app_files, {dest: b"retained original cache"})
         self.assertFalse(any(write[:3] == ("shell", "am", "instrument") for write in self.fake.adb_writes))
+
+
+def _create_alpine_fixtures(root: Path) -> Path:
+    fixtures = root / "w0206-apk-fixtures"
+    payloads = {
+        "keys/orchestella-w0206-test@orchestella.local.rsa.pub": b"-----BEGIN PUBLIC KEY-----\nTEST\n",
+        "repo/aarch64/orchestella-probe-1.0.0-r0.apk": b"fake-signed-apk-bytes",
+        "repo/aarch64/APKINDEX.tar.gz": b"fake-apkindex-bytes",
+    }
+    files_meta = {}
+    for rel, content in payloads.items():
+        fp = fixtures / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(content)
+        files_meta[rel] = {
+            "size_bytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+    lock = {
+        "schema_version": 1,
+        "fixture_id": "w0206-alpine-signed-apk-v1",
+        "files": files_meta,
+    }
+    (fixtures / "fixture-lock.json").write_text(json.dumps(lock, indent=2), encoding="utf-8")
+    return fixtures
+
+
+def _create_debian_fixtures(root: Path) -> Path:
+    fixtures = root / "w0104-fixtures"
+    keyring_rel = "apt-repo/qa-w0104-archive.gpg"
+    keyring_bytes = b"fake-gpg-keyring"
+    (fixtures / keyring_rel).parent.mkdir(parents=True, exist_ok=True)
+    (fixtures / keyring_rel).write_bytes(keyring_bytes)
+
+    pkg_index_rel = "apt-repo/dists/trixie/main/binary-arm64/Packages"
+    pkg_index_bytes = b"Package: ca-certificates\nVersion: 20250419+deb13u1\n"
+    (fixtures / pkg_index_rel).parent.mkdir(parents=True, exist_ok=True)
+    (fixtures / pkg_index_rel).write_bytes(pkg_index_bytes)
+
+    inrelease_rel = "apt-repo/dists/trixie/InRelease"
+    inrelease_text = (
+        "-----BEGIN PGP SIGNED MESSAGE-----\n"
+        "Hash: SHA256\n\n"
+        "Suite: trixie\n"
+        "SHA256:\n"
+        f" {'9' * 64} 262 Release\n"
+        f" {hashlib.sha256(pkg_index_bytes).hexdigest()} {len(pkg_index_bytes)} main/binary-arm64/Packages\n"
+        "-----BEGIN PGP SIGNATURE-----\n"
+        "FAKE\n"
+        "-----END PGP SIGNATURE-----\n"
+    )
+    inrelease_bytes = inrelease_text.encode("utf-8")
+    (fixtures / inrelease_rel).write_bytes(inrelease_bytes)
+
+    deb_rel = "pool/main/c/containerd/containerd_1.7.24~ds1-6+deb13u1_arm64.deb"
+    deb_bytes = b"fake-deb-payload-with-tilde-name"
+    deb_fp = fixtures / "apt-repo" / deb_rel
+    deb_fp.parent.mkdir(parents=True, exist_ok=True)
+    deb_fp.write_bytes(deb_bytes)
+
+    base_img_bytes = b"fake-base-image-tar"
+    (fixtures / "base-image-arm64.tar").write_bytes(base_img_bytes)
+
+    lock = {
+        "schema": 1,
+        "work_item": "W01.04",
+        "offline_apt_repo": {
+            "path": "apt-repo",
+            "public_keyring": keyring_rel,
+            "public_keyring_sha256": hashlib.sha256(keyring_bytes).hexdigest(),
+            "inrelease_path": inrelease_rel,
+            "inrelease_sha256": hashlib.sha256(inrelease_bytes).hexdigest(),
+            "inrelease_size": len(inrelease_bytes),
+        },
+        "packages": [
+            {
+                "name": "containerd",
+                "version": "1.7.24~ds1-6+deb13u1",
+                "filename": deb_rel,
+                "size": len(deb_bytes),
+                "sha256": hashlib.sha256(deb_bytes).hexdigest(),
+            }
+        ],
+        "base_image": {
+            "tar_file": "base-image-arm64.tar",
+            "tar_size": len(base_img_bytes),
+            "tar_sha256": hashlib.sha256(base_img_bytes).hexdigest(),
+        },
+    }
+    (fixtures / "w0104-lock.json").write_text(json.dumps(lock, indent=2), encoding="utf-8")
+    return fixtures
+
+
+class W03TerminalValidationV2Test(unittest.TestCase):
+    def setUp(self):
+        self.temp_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.fake = FakeCommands(self.temp_root)
+        self.evidence = self.temp_root / "evidence"
+
+    def invoke(self, *options, distro="alpine", profile="fast", renderer="canvas", run_cmd=None):
+        import run_w03_terminal_validation as runner
+
+        args = [
+            "--device-alias", "device-4k", "--renderer", renderer, "--distro", distro,
+            "--profile", profile, "--evidence-dir", str(self.evidence), "--studio-commit", COMMIT,
+            "--app-apk", str(self.fake.app_apk), "--test-apk", str(self.fake.test_apk),
+            "--adb", "fake-adb", "--apkanalyzer", "fake-analyzer", "--apksigner", "fake-signer",
+        ]
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            status = runner.main(args + list(options), run_cmd=run_cmd or self.fake)
+        return status, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    def records(self):
+        return [json.loads(line) for line in (self.evidence / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_v2_dry_run_plans_pty_e2e_with_fixtures_and_instance_id_offline(self):
+        fixtures = _create_alpine_fixtures(self.temp_root)
+        status, stdout, stderr = self.invoke(
+            "--dry-run", "--suite", "pty-e2e",
+            "--fixtures-dir", str(fixtures), "--instance-id", "w03_alpine-1.0",
+        )
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertFalse(any(cmd[0] == "fake-adb" for cmd in self.fake.commands))
+        self.assertFalse(self.evidence.exists())
+        plan = json.loads(stdout)
+        self.assertEqual(plan["suite"], "pty-e2e")
+        self.assertEqual(plan["instance_id"], "w03_alpine-1.0")
+        self.assertEqual(plan["fixtures"]["lock_file"], "fixture-lock.json")
+        self.assertEqual(plan["fixtures"]["lock_sha256"], digest(fixtures / "fixture-lock.json"))
+        self.assertEqual(plan["fixtures"]["file_count"], 4)
+        instr = plan["instrumentation_args"]
+        self.assertIn("pty-e2e", instr)
+        self.assertEqual(instr[instr.index("suite") - 1:instr.index("suite") + 2], ["-e", "suite", "pty-e2e"])
+        self.assertEqual(
+            instr[instr.index("instance_id") - 1:instr.index("instance_id") + 2],
+            ["-e", "instance_id", "w03_alpine-1.0"],
+        )
+
+    def test_v2_records_pty_e2e_probe_11_phases_lifecycle_and_host_checks(self):
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--instance-id", "inst-01")
+        self.assertEqual((status, stderr), (0, ""))
+        manifest = json.loads((self.evidence / "candidate-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema"], "orchestella-w03-terminal-validation-v2")
+        self.assertEqual(manifest["binding"]["suite"], "pty-e2e")
+        self.assertEqual(manifest["binding"]["instance_id"], "inst-01")
+        self.assertIsNone(manifest["binding"]["fixtures"])
+        [row] = self.records()
+        self.assertEqual(row["schema"], "orchestella-w03-terminal-validation-v2")
+        self.assertEqual(row["result"]["schema"], "orchestella-w03-terminal-probe-v2")
+        self.assertEqual(row["result"]["suite"], "pty-e2e")
+        self.assertEqual(len(row["result"]["phases"]), 11)
+        self.assertIn("pkg_output", row["result"]["phases"])
+        self.assertIn("flood_ctrl_c", row["result"]["phases"])
+        self.assertIn("sync_osc133", row["result"]["phases"])
+        self.assertEqual(row["result"]["phases"]["typing"]["start"]["uml_proc_count"], 2)
+        self.assertEqual(row["result"]["lifecycle_checks"]["pkg_mode"], "alpine-offline-apk")
+        self.assertEqual(row["host_checks"], {
+            "residual_before_count": 0,
+            "residual_after_count": 0,
+            "residual_after_processes": [],
+            "anr_detected": False,
+            "logcat_file": f"run-{row['result']['run_token']}-logcat.txt",
+        })
+        instr_writes = [w for w in self.fake.adb_writes if w[:3] == ("shell", "am", "instrument")]
+        self.assertEqual(len(instr_writes), 1)
+        self.assertIn("suite", instr_writes[0])
+        self.assertIn("pty-e2e", instr_writes[0])
+        self.assertIn("instance_id", instr_writes[0])
+        self.assertIn("inst-01", instr_writes[0])
+
+    def test_v2_resume_appends_and_validates_host_and_lifecycle_checks(self):
+        self.assertEqual(self.invoke("--suite", "pty-e2e")[0], 0)
+        manifest_bytes = (self.evidence / "candidate-manifest.json").read_bytes()
+        self.fake.commands.clear()
+        self.fake.ps_calls = 0
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--resume", "--skip-install")
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual((self.evidence / "candidate-manifest.json").read_bytes(), manifest_bytes)
+        first, second = self.records()
+        self.assertNotEqual(first["result"]["run_token"], second["result"]["run_token"])
+
+        # Cross-suite resume (v1 against v2 manifest) must fail before ADB mutations.
+        self.fake.commands.clear()
+        status, _, stderr = self.invoke("--resume", "--skip-install")
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("RESUME_"))
+        self.assertFalse(self.fake.adb_writes)
+
+        # Tampering host_checks or lifecycle_checks in ledger must fail on --resume before ADB.
+        ledger = self.evidence / "ledger.jsonl"
+        original_ledger = ledger.read_bytes()
+        for label, mutate in (
+            ("anr_detected true", lambda r: r["host_checks"].__setitem__("anr_detected", True)),
+            ("residual_after_count 1", lambda r: r["host_checks"].__setitem__("residual_after_count", 1)),
+            ("residual_after_processes non-empty", lambda r: r["host_checks"].__setitem__("residual_after_processes", [{"pid": 99}])),
+            ("missing host_checks", lambda r: r.pop("host_checks")),
+            ("low bg dwell", lambda r: (
+                r["result"]["lifecycle_checks"].__setitem__("reattach_bg_dwell_ms", 10000),
+                r.__setitem__(
+                    "result_sha256",
+                    hashlib.sha256(json.dumps(r["result"], sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
+                ),
+            )),
+        ):
+            with self.subTest(case=label):
+                tampered = json.loads(json.dumps(first))
+                mutate(tampered)
+                ledger.write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+                self.fake.commands.clear()
+                status, _, stderr = self.invoke("--suite", "pty-e2e", "--resume", "--skip-install")
+                self.assertEqual(status, 1)
+                self.assertTrue(stderr.startswith(("RESUME_", "PROBE_")))
+                self.assertFalse(self.fake.adb_writes)
+        ledger.write_bytes(original_ledger)
+
+    def test_v2_accepts_null_uml_rss_hwm_and_full_profile_osc133_threshold(self):
+        def debian_null_rss(extras):
+            res = probe_result_v2(extras)
+            res["phases"]["typing"]["start"]["uml_rss_kb"] = None
+            res["phases"]["typing"]["start"]["uml_hwm_kb"] = None
+            res["phases"]["typing"]["start"]["uml_proc_count"] = 0
+            res["lifecycle_checks"]["osc133_command_blocks"] = 6
+            return instrumentation_output(res)
+
+        self.fake.instrument_output = debian_null_rss
+        status, _, stderr = self.invoke("--suite", "pty-e2e", distro="debian", profile="full")
+        self.assertEqual((status, stderr), (0, ""))
+        [row] = self.records()
+        self.assertIsNone(row["result"]["phases"]["typing"]["start"]["uml_rss_kb"])
+        self.assertEqual(row["result"]["lifecycle_checks"]["pkg_mode"], "debian-offline-apt")
+
+    def test_v2_rejects_invalid_lifecycle_checks_and_v2_schema_violations(self):
+        cases = (
+            ("bg dwell too short", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("reattach_bg_dwell_ms", 29999)),
+            ("drawer_rename_ok false", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("drawer_rename_ok", False)),
+            ("pkg_ok int instead of bool", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("pkg_ok", 1)),
+            ("osc133 < 6 on full", "debian", "full", lambda r: r["lifecycle_checks"].__setitem__("osc133_command_blocks", 5)),
+            ("decset_2026_frames 0", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("decset_2026_frames", 0)),
+            ("pkg_mode mismatch", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("pkg_mode", "debian-offline-apt")),
+            ("wrong font_sizes_verified", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("font_sizes_verified", [12, 16, 14])),
+            ("float in font_sizes_verified", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("font_sizes_verified", [12.0, 18, 14])),
+            ("negative ctrl_c_latency_ms", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("ctrl_c_latency_ms", -0.5)),
+            ("nan ctrl_c_latency_ms", "alpine", "fast", lambda r: r["lifecycle_checks"].__setitem__("ctrl_c_latency_ms", float("nan"))),
+            ("missing lifecycle key", "alpine", "fast", lambda r: r["lifecycle_checks"].pop("drawer_close_ok")),
+            ("missing v2 phase", "alpine", "fast", lambda r: r["phases"].pop("flood_ctrl_c")),
+            ("wrong v2 schema", "alpine", "fast", lambda r: r.__setitem__("schema", "orchestella-w03-terminal-probe-v1")),
+            ("wrong v2 suite", "alpine", "fast", lambda r: r.__setitem__("suite", "v1")),
+            ("null uml_proc_count", "alpine", "fast", lambda r: r["phases"]["typing"]["start"].__setitem__("uml_proc_count", None)),
+            ("negative uml_rss_kb", "alpine", "fast", lambda r: r["phases"]["typing"]["start"].__setitem__("uml_rss_kb", -1)),
+            ("bool uml_hwm_kb", "alpine", "fast", lambda r: r["phases"]["typing"]["start"].__setitem__("uml_hwm_kb", True)),
+        )
+        for index, (label, distro, profile, mutate) in enumerate(cases):
+            with self.subTest(case=label):
+                self.evidence = self.temp_root / f"v2-invalid-{index}"
+                self.fake.ps_calls = 0
+
+                def emit(extras, fn=mutate):
+                    res = probe_result_v2(extras)
+                    fn(res)
+                    return instrumentation_output(res)
+
+                self.fake.instrument_output = emit
+                status, _, stderr = self.invoke("--suite", "pty-e2e", distro=distro, profile=profile)
+                self.assertEqual(status, 1)
+                self.assertIn("PROBE_", stderr)
+                self.assertFalse((self.evidence / "ledger.jsonl").exists())
+
+    def test_v2_fail_closed_on_residual_uml_processes_before_and_after_run(self):
+        # Residual process before run must abort before am instrument.
+        self.fake.ps_before_output = "PID NAME ARGS\n4321 libuml_kernel_full.so /data/local/libuml_kernel_full.so\n"
+        status, _, stderr = self.invoke("--suite", "pty-e2e")
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("RESIDUAL_UML_PROCESSES_BEFORE_RUN"))
+        self.assertFalse(any(w[:3] == ("shell", "am", "instrument") for w in self.fake.adb_writes))
+        self.assertFalse((self.evidence / "ledger.jsonl").exists())
+
+        # Residual process after run must abort and discard ledger row.
+        self.evidence = self.temp_root / "evidence-residual-after"
+        self.fake.commands.clear()
+        self.fake.ps_calls = 0
+        self.fake.ps_before_output = "PID NAME ARGS\n1 init /system/bin/init\n"
+        self.fake.ps_after_output = "PID NAME ARGS\n9876 libuml_stub_full.so /data/user/0/libuml_stub_full.so\n"
+        status, _, stderr = self.invoke("--suite", "pty-e2e")
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("RESIDUAL_UML_PROCESSES_AFTER_RUN"))
+        self.assertFalse((self.evidence / "ledger.jsonl").exists())
+
+    def test_v2_fail_closed_on_anr_or_fatal_exception_but_ignores_other_apps(self):
+        # Unrelated app ANR should NOT fail the run.
+        self.fake.logcat_output = "12-03 18:01:00.000  1000  1001 E ActivityManager: ANR in com.example.other\n"
+        status, _, stderr = self.invoke("--suite", "pty-e2e")
+        self.assertEqual((status, stderr), (0, ""))
+
+        # Target app ANR must fail closed with ANR_DETECTED.
+        for index, log_text in enumerate((
+            f"12-03 18:01:05.000  1000  1001 E ActivityManager: ANR in {APP} ({APP}/.MainActivity)\n",
+            f"12-03 18:01:06.000  2000  2001 E AndroidRuntime: FATAL EXCEPTION: main\n"
+            f"12-03 18:01:06.001  2000  2001 E AndroidRuntime: Process: {APP}, PID: 2000\n",
+        )):
+            with self.subTest(index=index):
+                self.evidence = self.temp_root / f"evidence-anr-{index}"
+                self.fake.ps_calls = 0
+                self.fake.logcat_output = log_text
+                status, _, stderr = self.invoke("--suite", "pty-e2e")
+                self.assertEqual(status, 1)
+                self.assertTrue(stderr.startswith("ANR_DETECTED"))
+                self.assertFalse((self.evidence / "ledger.jsonl").exists())
+
+    def test_alpine_fixtures_validation_and_idempotent_staging(self):
+        fixtures = _create_alpine_fixtures(self.temp_root)
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--fixtures-dir", str(fixtures))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(self.fake.fixture_uploads, 4)
+        self.assertIn("files/w0206-apk-fixtures/fixture-lock.json", self.fake.app_files)
+        self.assertIn("files/w0206-apk-fixtures/repo/aarch64/orchestella-probe-1.0.0-r0.apk", self.fake.app_files)
+        self.assertEqual(self.fake.chmod_calls, ["files/w0206-apk-fixtures"])
+
+        # Second run reuses staged files with ZERO re-uploads.
+        self.fake.ps_calls = 0
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--resume", "--skip-install", "--fixtures-dir", str(fixtures))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(self.fake.fixture_uploads, 4)
+
+        # Resume without --fixtures-dir mismatches binding.
+        self.fake.ps_calls = 0
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--resume", "--skip-install")
+        self.assertEqual(status, 1)
+        self.assertIn("RESUME_BINDING_MISMATCH: fixtures", stderr)
+
+        # Stream corruption keeps existing cache and never launches probe.
+        self.evidence = self.temp_root / "evidence-corrupt-stage"
+        self.fake.commands.clear()
+        self.fake.app_files.clear()
+        self.fake.app_files["files/w0206-apk-fixtures/repo/aarch64/APKINDEX.tar.gz"] = b"old-cache"
+        self.fake.corrupt_fixture_stream = True
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--fixtures-dir", str(fixtures))
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("FIXTURES_STAGE_DIGEST_MISMATCH"))
+        self.assertEqual(self.fake.app_files["files/w0206-apk-fixtures/repo/aarch64/APKINDEX.tar.gz"], b"old-cache")
+        self.assertFalse(any(w[:3] == ("shell", "am", "instrument") for w in self.fake.adb_writes))
+
+        # Host file tamper rejected offline before ADB.
+        self.fake.corrupt_fixture_stream = False
+        self.fake.commands.clear()
+        (fixtures / "repo/aarch64/APKINDEX.tar.gz").write_bytes(b"tampered")
+        status, _, stderr = self.invoke("--dry-run", "--suite", "pty-e2e", "--fixtures-dir", str(fixtures))
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("FIXTURES_"))
+        self.assertFalse(any(cmd[0] == "fake-adb" for cmd in self.fake.commands))
+
+    def test_debian_fixtures_validation_and_idempotent_staging(self):
+        fixtures = _create_debian_fixtures(self.temp_root)
+        status, _, stderr = self.invoke(
+            "--suite", "pty-e2e", "--fixtures-dir", str(fixtures),
+            distro="debian", profile="full", renderer="canvas",
+        )
+        self.assertEqual((status, stderr), (0, ""))
+        # 6 files: w0104-lock.json, base-image-arm64.tar, keyring, InRelease, Packages, .deb
+        self.assertEqual(self.fake.fixture_uploads, 6)
+        self.assertIn(
+            "files/w0104-fixtures/apt-repo/pool/main/c/containerd/containerd_1.7.24~ds1-6+deb13u1_arm64.deb",
+            self.fake.app_files,
+        )
+        self.assertIn("files/w0104-fixtures/apt-repo/dists/trixie/main/binary-arm64/Packages", self.fake.app_files)
+        self.assertEqual(self.records()[0]["binding"]["fixtures"]["file_count"], 6)
+
+        # Repeated run with TextView renderer reuses all 6 already-staged files with ZERO re-uploads!
+        self.evidence = self.temp_root / "evidence-debian-textview"
+        self.fake.ps_calls = 0
+        status, _, stderr = self.invoke(
+            "--suite", "pty-e2e", "--skip-install", "--fixtures-dir", str(fixtures),
+            distro="debian", profile="full", renderer="textview",
+        )
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(self.fake.fixture_uploads, 6)
+
+        # Corrupt .deb rejected offline before ADB.
+        self.fake.commands.clear()
+        (fixtures / "apt-repo/pool/main/c/containerd/containerd_1.7.24~ds1-6+deb13u1_arm64.deb").write_bytes(b"bad")
+        status, _, stderr = self.invoke(
+            "--dry-run", "--suite", "pty-e2e", "--fixtures-dir", str(fixtures),
+            distro="debian", profile="full",
+        )
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("FIXTURES_"))
+        self.assertFalse(any(cmd[0] == "fake-adb" for cmd in self.fake.commands))
+
+    def test_fixtures_dir_rejected_for_ubuntu_offline(self):
+        fixtures = _create_alpine_fixtures(self.temp_root)
+        for mode in (("--dry-run",), ()):
+            with self.subTest(mode=mode):
+                self.fake.commands.clear()
+                status, _, stderr = self.invoke(
+                    *mode, "--suite", "pty-e2e", "--fixtures-dir", str(fixtures),
+                    distro="ubuntu", profile="full",
+                )
+                self.assertEqual(status, 1)
+                self.assertTrue(stderr.startswith("FIXTURES_UNSUPPORTED_FOR_DISTRO"))
+                self.assertFalse(any(cmd[0] == "fake-adb" for cmd in self.fake.commands))
+
+    def test_instance_id_validation_and_resume_binding(self):
+        for bad_id in ("", "bad/id", "bad id", "a" * 65, "id;rm"):
+            with self.subTest(instance_id=bad_id):
+                self.fake.commands.clear()
+                status, _, stderr = self.invoke("--dry-run", "--suite", "pty-e2e", "--instance-id", bad_id)
+                self.assertEqual(status, 1)
+                self.assertTrue(stderr.startswith("INSTANCE_ID_INVALID"))
+                self.assertFalse(self.fake.commands)
+
+        self.assertEqual(self.invoke("--suite", "pty-e2e", "--instance-id", "inst-A")[0], 0)
+        self.fake.commands.clear()
+        self.fake.ps_calls = 0
+        status, _, stderr = self.invoke("--suite", "pty-e2e", "--resume", "--skip-install", "--instance-id", "inst-B")
+        self.assertEqual(status, 1)
+        self.assertIn("RESUME_BINDING_MISMATCH: instance_id", stderr)
+        self.assertFalse(self.fake.adb_writes)
+
+    def test_chvt_stream_error_falls_back_to_push_and_cleans_tmp(self):
+        seed = self.temp_root / "alpine-minirootfs-3.22.2-aarch64.tar.gz"
+        seed.write_bytes(b"fake pinned rootfs for chvt fallback")
+        self.fake.chvt_stream_error = True
+        self.fake.chvt_stream_returncode = 1
+        with patch.dict("run_w03_terminal_validation.ROOTFS_PINS", {"alpine": (seed.name, digest(seed))}):
+            status, _, stderr = self.invoke("--suite", "pty-e2e", "--seed", str(seed))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(self.fake.seed_uploads, 1)
+        self.assertEqual(self.fake.app_files[f"files/distro-inputs/{seed.name}"], seed.read_bytes())
+        self.assertEqual(self.fake.tmp_files, {})
+
+        # Non-chvt stream error must fail closed instead of silently skipping upload.
+        self.evidence = self.temp_root / "evidence-stream-fail"
+        self.fake.app_files.clear()
+        self.fake.chvt_stream_error = False
+        self.fake.stream_fail_code = 2
+        with patch.dict("run_w03_terminal_validation.ROOTFS_PINS", {"alpine": (seed.name, digest(seed))}):
+            status, _, stderr = self.invoke("--suite", "pty-e2e", "--seed", str(seed))
+        self.assertEqual(status, 1)
+        self.assertIn("COMMAND_FAILED", stderr)
+
+    def test_v2_logcat_archives_file_and_fails_closed_on_logcat_error(self):
+        self.fake.logcat_output = "12-03 18:01:00.000  1000  1001 I ActivityManager: normal line\n"
+        status, _, stderr = self.invoke("--suite", "pty-e2e")
+        self.assertEqual((status, stderr), (0, ""))
+        logcat_name = self.records()[0]["host_checks"]["logcat_file"]
+        logcat_path = self.evidence / logcat_name
+        self.assertTrue(logcat_path.is_file())
+        self.assertEqual(logcat_path.read_text(encoding="utf-8"), self.fake.logcat_output)
+
+        self.evidence = self.temp_root / "evidence-logcat-fail"
+        self.fake.ps_calls = 0
+        self.fake.logcat_returncode = 1
+        status, _, stderr = self.invoke("--suite", "pty-e2e")
+        self.assertEqual(status, 1)
+        self.assertIn("COMMAND_FAILED", stderr)
+        self.assertFalse((self.evidence / "ledger.jsonl").exists())
+
+    def test_v2_rejects_non_zero_write_queue_drops(self):
+        def dropped_output(extras):
+            payload = probe_result_v2(extras)
+            payload["phases"]["color_flood"]["queue"]["dropped"] = 1
+            return instrumentation_output(payload)
+
+        self.fake.instrument_output = dropped_output
+        status, _, stderr = self.invoke("--suite", "pty-e2e")
+        self.assertEqual(status, 1)
+        self.assertTrue(stderr.startswith("PROBE_WRITE_QUEUE_DROPPED: color_flood"))
+        self.assertFalse((self.evidence / "ledger.jsonl").exists())
 
 
 if __name__ == "__main__":
