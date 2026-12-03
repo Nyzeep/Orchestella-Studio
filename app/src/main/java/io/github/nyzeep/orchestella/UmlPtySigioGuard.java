@@ -25,7 +25,7 @@ import java.util.function.LongSupplier;
  */
 final class UmlPtySigioGuard implements AutoCloseable {
     static final long FIRST_NUDGE_DELAY_MS = 12L;
-    static final long SECOND_NUDGE_DELAY_MS = 60L;
+    static final long SECOND_NUDGE_DELAY_MS = 40L;
 
     private static final ScheduledExecutorService SHARED_SCHEDULER = createSharedScheduler();
 
@@ -76,22 +76,28 @@ final class UmlPtySigioGuard implements AutoCloseable {
             cancelQuietly(firstNudge);
             cancelQuietly(secondNudge);
             firstNudge = scheduler.schedule(
-                    () -> maybeNudge(writtenAt), FIRST_NUDGE_DELAY_MS, TimeUnit.MILLISECONDS);
+                    () -> maybeNudge(writtenAt, true), FIRST_NUDGE_DELAY_MS, TimeUnit.MILLISECONDS);
             secondNudge = scheduler.schedule(
-                    () -> maybeNudge(writtenAt), SECOND_NUDGE_DELAY_MS, TimeUnit.MILLISECONDS);
+                    () -> maybeNudge(writtenAt, false), SECOND_NUDGE_DELAY_MS, TimeUnit.MILLISECONDS);
         }
     }
 
-    private void maybeNudge(long writtenAt) {
+    private void maybeNudge(long writtenAt, boolean suppressOnOutput) {
         if (closed || !hasOutput || !canSignal.getAsBoolean()) {
             return;
         }
-        // Signed subtraction is immune to nanoTime wrap-around.
-        if (lastOutputNanos - writtenAt >= 0L) {
+        // Signed subtraction is immune to nanoTime wrap-around. The first check avoids
+        // signaling on the fast interactive echo path; the coalesced second check still
+        // fires once even if concurrent guest output (such as a prior command's prompt or
+        // an active flood during Ctrl+C) advanced lastOutputNanos without polling input.
+        if (suppressOnOutput && lastOutputNanos - writtenAt >= 0L) {
             return;
         }
         synchronized (lock) {
-            if (closed || !hasOutput || !canSignal.getAsBoolean() || lastOutputNanos - writtenAt >= 0L) {
+            if (closed || !hasOutput || !canSignal.getAsBoolean()) {
+                return;
+            }
+            if (suppressOnOutput && lastOutputNanos - writtenAt >= 0L) {
                 return;
             }
             nudgeAction.run();
