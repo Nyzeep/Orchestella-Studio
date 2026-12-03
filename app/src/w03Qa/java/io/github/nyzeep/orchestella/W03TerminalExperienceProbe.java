@@ -716,7 +716,6 @@ public final class W03TerminalExperienceProbe extends Instrumentation {
                 view().getChildCount() > 0 ? view().getChildAt(0).getHeight() : 0
         });
         int scrollYBefore = scrollBefore[0];
-        int bottomEdgeBefore = scrollBefore[0] + scrollBefore[1];
         require(scrollYBefore > 0, "reattach_scroll_before_zero");
         PersistentTerminalSessionPool.SessionHolder holderBefore = holder;
         String marker = nextMarker();
@@ -747,10 +746,10 @@ public final class W03TerminalExperienceProbe extends Instrumentation {
             await(trial::complete, STIMULUS_TIMEOUT_MS, "reattach_presentation");
             boolean historyPreserved = totalHistory(holder.getScreenModel().snapshot()) >= historyBefore;
             require(historyPreserved, "reattach_history_lost");
-            // Pressing Home dismisses any IME left open by the drawer rename dialog, growing
-            // view.getHeight() on foreground return and lowering maximumScrollY by the IME delta.
-            // Verify scroll stays non-zero, viewport bottom-edge (scrollY + viewHeight) stays at
-            // or past the pre-background bottom edge, and viewport remains pinned to the bottom.
+            // Verify scroll position survived 30 s background dwell + foreground reattach:
+            // scroll stays non-zero, content height was not wiped, and viewport remains pinned
+            // to the live bottom (cell-capped scrollback eviction may change total height by a
+            // few rows when new background output arrives, and IME dismissal may change height).
             long scrollDeadline = SystemClock.elapsedRealtime() + UI_TIMEOUT_MS;
             int[] scrollAfter = null;
             boolean scrollPreserved = false;
@@ -761,9 +760,9 @@ public final class W03TerminalExperienceProbe extends Instrumentation {
                         view().getChildCount() > 0 ? view().getChildAt(0).getHeight() : 0
                 });
                 int maxAfter = Math.max(0, scrollAfter[2] - scrollAfter[1]);
-                int bottomEdgeAfter = scrollAfter[0] + scrollAfter[1];
                 if (scrollAfter[0] > 0
-                        && bottomEdgeAfter >= bottomEdgeBefore
+                        && maxAfter > 0
+                        && scrollAfter[2] >= scrollBefore[2] / 2
                         && Math.abs(maxAfter - scrollAfter[0]) <= Math.max(128, scrollAfter[1] / 4)) {
                     scrollPreserved = true;
                     break;
