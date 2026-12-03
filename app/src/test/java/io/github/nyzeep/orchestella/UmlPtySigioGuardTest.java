@@ -36,8 +36,12 @@ public class UmlPtySigioGuardTest {
             clock.addAndGet(3_000_000L); // +3 ms echo arrived
             assertEquals('a', out.read());
 
-            scheduler.runAllDue(100L);
+            scheduler.runAllDue(UmlPtySigioGuard.FIRST_NUDGE_DELAY_MS);
             assertEquals(0, nudges.get());
+            // One coalesced safety-net nudge still fires at SECOND_NUDGE_DELAY_MS so concurrent
+            // output (e.g. flood during Ctrl+C or a trailing prompt) cannot mask a lost wakeup.
+            scheduler.runAllDue(100L);
+            assertEquals(1, nudges.get());
         }
     }
 
@@ -76,25 +80,43 @@ public class UmlPtySigioGuardTest {
                 }
             });
             in.write('x');
-            scheduler.runAllDue(100L);
+            scheduler.runAllDue(UmlPtySigioGuard.FIRST_NUDGE_DELAY_MS);
             assertEquals(0, nudges.get());
+            scheduler.runAllDue(100L);
+            assertEquals(1, nudges.get());
         }
     }
 
     @Test
-    public void sendsOneNudgeWhenFirstWakeupProducesOutputAndSkipsSecond() {
+    public void sendsSafetyNetNudgeEvenWhenConcurrentFloodOutputKeepsArriving() {
         FakeScheduler scheduler = new FakeScheduler();
         AtomicLong clock = new AtomicLong(10_000_000L);
         AtomicInteger nudges = new AtomicInteger();
-        java.util.concurrent.atomic.AtomicReference<UmlPtySigioGuard> ref =
-                new java.util.concurrent.atomic.AtomicReference<>();
         try (UmlPtySigioGuard guard = new UmlPtySigioGuard(
-                () -> true, () -> {
-                    nudges.incrementAndGet();
-                    clock.addAndGet(1_000_000L);
-                    ref.get().onOutputObserved();
-                }, clock::get, scheduler)) {
-            ref.set(guard);
+                () -> true, nudges::incrementAndGet, clock::get, scheduler)) {
+            guard.onOutputObserved();
+            clock.addAndGet(1_000_000L);
+            guard.onWriteFlushed();
+            // Simulate continuous guest flood output arriving before both checks.
+            clock.addAndGet(5_000_000L);
+            guard.onOutputObserved();
+            scheduler.runAllDue(UmlPtySigioGuard.FIRST_NUDGE_DELAY_MS);
+            assertEquals(0, nudges.get());
+
+            clock.addAndGet(25_000_000L);
+            guard.onOutputObserved();
+            scheduler.runAllDue(UmlPtySigioGuard.SECOND_NUDGE_DELAY_MS);
+            assertEquals(1, nudges.get());
+        }
+    }
+
+    @Test
+    public void sendsFirstAndCoalescedSafetyNetNudgeWhenNoOutputArrives() {
+        FakeScheduler scheduler = new FakeScheduler();
+        AtomicLong clock = new AtomicLong(10_000_000L);
+        AtomicInteger nudges = new AtomicInteger();
+        try (UmlPtySigioGuard guard = new UmlPtySigioGuard(
+                () -> true, nudges::incrementAndGet, clock::get, scheduler)) {
             guard.onOutputObserved();
             clock.addAndGet(1_000_000L);
             guard.onWriteFlushed();
@@ -103,7 +125,7 @@ public class UmlPtySigioGuardTest {
             assertEquals(1, nudges.get());
 
             scheduler.runAllDue(UmlPtySigioGuard.SECOND_NUDGE_DELAY_MS);
-            assertEquals(1, nudges.get());
+            assertEquals(2, nudges.get());
         }
     }
 
