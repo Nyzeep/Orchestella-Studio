@@ -126,7 +126,6 @@ public final class TerminalCanvasRenderer {
     /** Per-line draw plan: anchored text ops plus grouped background runs (tests read these). */
     static final class LinePlan {
         int row = -1;
-        private Object recordedGlyphs;
         int textOpCount;
         int[] opStart = new int[32];
         int[] opEnd = new int[32];
@@ -140,7 +139,6 @@ public final class TerminalCanvasRenderer {
         int[] bgArgb = new int[16];
 
         void reset() {
-            recordedGlyphs = null;
             textOpCount = 0;
             bgRunCount = 0;
         }
@@ -233,6 +231,7 @@ public final class TerminalCanvasRenderer {
     private final PointF startHandle = new PointF();
     private final PointF endHandle = new PointF();
     private final ViewportLinePlans linePlans = new ViewportLinePlans();
+    private Object recordedGlyphTiles;
     // Canvas's String overload can copy the entire snapshot through JNI before slicing it.
     // Pass only the current text run. Longer runs use a temporary array.
     private final char[] textRunBuffer = new char[256];
@@ -277,9 +276,12 @@ public final class TerminalCanvasRenderer {
         handlePaint.setColor(railArgb);
     }
 
-    /** Releases plans and style references with the displayed snapshot. */
+    /** Releases plans, style references, and hardware glyph display lists. */
     public void clearLinePlans() {
         linePlans.clear();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordedGlyphTiles != null) {
+            ((RecordedGlyphTiles) recordedGlyphTiles).clear();
+        }
     }
 
     public void setOrigin(int x, int y) {
@@ -545,45 +547,56 @@ public final class TerminalCanvasRenderer {
         if (cursorLine >= range[0] && cursorLine <= range[1]) {
             setCursorBounds(model, cursorLine, clampedCursor);
         }
-        linePlans.beginFrame(model, range[0], lastDrawnRowCount, DraculaPalette.themedForeground());
+        int themeForeground = DraculaPalette.themedForeground();
+        linePlans.beginFrame(model, range[0], lastDrawnRowCount, themeForeground);
         int recordingWidth = linePlans.reuseThisFrame && canvas.isHardwareAccelerated()
                 ? canvas.getWidth() : 0;
-        int themeBackground = recordingWidth > 0 ? DraculaPalette.themedBackground() : 0;
-        int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
-        for (int row = range[0]; row <= range[1]; row++) {
-            int top = originY + row * rowHeightPx;
-            int bottom = top + rowHeightPx;
-            while (commandRangeIndex < commandRanges.size() &&
-                    commandRanges.get(commandRangeIndex).endLineExclusive() <= row) {
-                commandRangeIndex++;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordingWidth > 0) {
+            RecordedGlyphTiles tiles = (RecordedGlyphTiles) recordedGlyphTiles;
+            if (tiles == null) {
+                tiles = new RecordedGlyphTiles();
+                recordedGlyphTiles = tiles;
             }
-            if (commandRangeIndex < commandRanges.size() && commandRanges.get(commandRangeIndex).startLine() <= row) {
-                float left = originX - railGapPx - railWidthPx;
-                canvas.drawRect(left, top, left + railWidthPx, bottom, railPaint);
+            tiles.draw(canvas, this, model, range[0], range[1], recordingWidth,
+                    themeForeground, DraculaPalette.themedBackground(),
+                    commandRanges, hasSelection, from, to, showHandles, clip,
+                    cursorLine, blockCursor, clampedCursor);
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordedGlyphTiles != null) {
+                ((RecordedGlyphTiles) recordedGlyphTiles).clear();
             }
-            LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx);
-            for (int i = 0; i < plan.bgRunCount; i++) {
-                fillPaint.setColor(plan.bgArgb[i]);
-                float left = originX + plan.bgColumn[i] * cellStepPx;
-                float right = left + plan.bgWidth[i] * cellStepPx;
-                canvas.drawRect(left, top, right, bottom, fillPaint);
-            }
-            if (hasSelection) {
-                drawSelectionBand(canvas, model, row, top, bottom, from, to);
-            }
-            if (showHandles) drawSelectionHandles(canvas, clip, top, bottom);
-            if (row == cursorLine && blockCursor) {
-                // Apply the wash below the original glyphs, preserving their foreground and emoji colors.
-                blockCursorPaint.setColor(blockCursorColorAt(model, row, clampedCursor));
-                canvas.drawRect(cursorBounds, blockCursorPaint);
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordingWidth > 0) {
-                RecordedGlyphRow.draw(canvas, this, model, plan, top, recordingWidth, themeBackground);
-            } else {
+            int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
+            for (int row = range[0]; row <= range[1]; row++) {
+                int top = originY + row * rowHeightPx;
+                int bottom = top + rowHeightPx;
+                while (commandRangeIndex < commandRanges.size() &&
+                        commandRanges.get(commandRangeIndex).endLineExclusive() <= row) {
+                    commandRangeIndex++;
+                }
+                if (commandRangeIndex < commandRanges.size() && commandRanges.get(commandRangeIndex).startLine() <= row) {
+                    float left = originX - railGapPx - railWidthPx;
+                    canvas.drawRect(left, top, left + railWidthPx, bottom, railPaint);
+                }
+                LinePlan plan = linePlans.get(row, measuredAdvance, cellStepPx);
+                for (int i = 0; i < plan.bgRunCount; i++) {
+                    fillPaint.setColor(plan.bgArgb[i]);
+                    float left = originX + plan.bgColumn[i] * cellStepPx;
+                    float right = left + plan.bgWidth[i] * cellStepPx;
+                    canvas.drawRect(left, top, right, bottom, fillPaint);
+                }
+                if (hasSelection) {
+                    drawSelectionBand(canvas, model, row, top, bottom, from, to);
+                }
+                if (showHandles) drawSelectionHandles(canvas, clip, top, bottom);
+                if (row == cursorLine && blockCursor) {
+                    // Apply the wash below the original glyphs, preserving their foreground and emoji colors.
+                    blockCursorPaint.setColor(blockCursorColorAt(model, row, clampedCursor));
+                    canvas.drawRect(cursorBounds, blockCursorPaint);
+                }
                 drawTextRuns(canvas, model, plan, top - ascentPx);
-            }
-            if (row == cursorLine && !blockCursor) {
-                canvas.drawRect(cursorBounds, cursorPaint);
+                if (row == cursorLine && !blockCursor) {
+                    canvas.drawRect(cursorBounds, cursorPaint);
+                }
             }
         }
         int contentBottom = originY + model.lineCount * rowHeightPx;
@@ -610,40 +623,201 @@ public final class TerminalCanvasRenderer {
         }
     }
 
+    /**
+     * Batches static-scroll glyphs into 16-row hardware {@link RenderNode} tiles so a 48-row
+     * viewport replays only 3-4 display lists and 2,000-line round-trip scrolls avoid thrashing.
+     */
     @RequiresApi(Build.VERSION_CODES.Q)
-    private static final class RecordedGlyphRow {
-        private final RenderNode node;
-        private final int width;
-        private final int background;
+    private static final class RecordedGlyphTiles {
+        private static final int TILE_SHIFT = 4;
+        private static final int ROWS_PER_TILE = 1 << TILE_SHIFT;
+        private static final int MAX_CACHED_TILES = 128;
 
-        private RecordedGlyphRow(RenderNode node, int width, int background) {
-            this.node = node;
-            this.width = width;
-            this.background = background;
+        private static final class Tile {
+            final int tileIndex;
+            final RenderNode node;
+            final int bgCount;
+            final int[] bgRow;
+            final int[] bgColumn;
+            final int[] bgWidth;
+            final int[] bgArgb;
+
+            Tile(int tileIndex, RenderNode node, int bgCount,
+                    int[] bgRow, int[] bgColumn, int[] bgWidth, int[] bgArgb) {
+                this.tileIndex = tileIndex;
+                this.node = node;
+                this.bgCount = bgCount;
+                this.bgRow = bgRow;
+                this.bgColumn = bgColumn;
+                this.bgWidth = bgWidth;
+                this.bgArgb = bgArgb;
+            }
         }
 
-        static void draw(Canvas canvas, TerminalCanvasRenderer renderer, LineModel model,
-                LinePlan plan, int top, int width, int background) {
-            if (plan.textOpCount == 0) return;
-            RecordedGlyphRow row = (RecordedGlyphRow) plan.recordedGlyphs;
-            if (row == null || row.width != width || row.background != background
-                    || !row.node.hasDisplayList()) {
-                RenderNode node = new RenderNode("Terminal glyph row");
-                int height = renderer.rowHeightPx;
-                node.setPosition(0, top, width, top + height);
-                // The parent viewport clips visible content while glyphs can overhang a row.
-                node.setClipToBounds(false);
-                Canvas recording = node.beginRecording();
-                try {
-                    renderer.drawTextRuns(recording, model, plan, -renderer.ascentPx);
-                } finally {
-                    node.endRecording();
+        private final Tile[] slots = new Tile[MAX_CACHED_TILES];
+        private final LinePlan scratchPlan = new LinePlan();
+        private LineModel model;
+        private int width;
+        private int foreground;
+        private int background;
+        private int[] bgRowScratch = new int[16];
+        private int[] bgColScratch = new int[16];
+        private int[] bgWidthScratch = new int[16];
+        private int[] bgArgbScratch = new int[16];
+
+        void clear() {
+            for (int i = 0; i < slots.length; i++) {
+                Tile existing = slots[i];
+                if (existing != null) {
+                    if (existing.node != null) existing.node.discardDisplayList();
+                    slots[i] = null;
                 }
-                // Parent display lists can still reference a previous node for this slot.
-                row = new RecordedGlyphRow(node, width, background);
-                plan.recordedGlyphs = row;
             }
-            canvas.drawRenderNode(row.node);
+            Arrays.fill(scratchPlan.opStyle, null);
+            model = null;
+        }
+
+        void draw(Canvas canvas, TerminalCanvasRenderer renderer, LineModel model,
+                int firstRow, int lastRow, int width, int foreground, int background,
+                List<TerminalScreenModel.Snapshot.CommandRange> commandRanges,
+                boolean hasSelection, int selectionFrom, int selectionTo,
+                boolean showHandles, Rect clip,
+                int cursorLine, boolean blockCursor, int clampedCursor) {
+            if (this.model != model || this.width != width
+                    || this.foreground != foreground || this.background != background) {
+                clear();
+                this.model = model;
+                this.width = width;
+                this.foreground = foreground;
+                this.background = background;
+            }
+
+            int firstTile = firstRow >>> TILE_SHIFT;
+            int lastTile = lastRow >>> TILE_SHIFT;
+            if (!commandRanges.isEmpty()) {
+                int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, firstRow);
+                float left = renderer.originX - renderer.railGapPx - renderer.railWidthPx;
+                for (int row = firstRow; row <= lastRow; row++) {
+                    while (commandRangeIndex < commandRanges.size()
+                            && commandRanges.get(commandRangeIndex).endLineExclusive() <= row) {
+                        commandRangeIndex++;
+                    }
+                    if (commandRangeIndex < commandRanges.size()
+                            && commandRanges.get(commandRangeIndex).startLine() <= row) {
+                        int top = renderer.originY + row * renderer.rowHeightPx;
+                        canvas.drawRect(left, top, left + renderer.railWidthPx,
+                                top + renderer.rowHeightPx, renderer.railPaint);
+                    }
+                }
+            }
+
+            for (int tileIndex = firstTile; tileIndex <= lastTile; tileIndex++) {
+                Tile tile = getOrRecord(tileIndex, renderer, model, width);
+                if (tile.bgCount > 0) {
+                    for (int i = 0; i < tile.bgCount; i++) {
+                        int row = tile.bgRow[i];
+                        if (row < firstRow || row > lastRow) continue;
+                        int top = renderer.originY + row * renderer.rowHeightPx;
+                        renderer.fillPaint.setColor(tile.bgArgb[i]);
+                        float left = renderer.originX + tile.bgColumn[i] * renderer.cellStepPx;
+                        float right = left + tile.bgWidth[i] * renderer.cellStepPx;
+                        canvas.drawRect(left, top, right, top + renderer.rowHeightPx, renderer.fillPaint);
+                    }
+                }
+            }
+
+            if (hasSelection || showHandles) {
+                for (int row = firstRow; row <= lastRow; row++) {
+                    int top = renderer.originY + row * renderer.rowHeightPx;
+                    int bottom = top + renderer.rowHeightPx;
+                    if (hasSelection) {
+                        renderer.drawSelectionBand(canvas, model, row, top, bottom, selectionFrom, selectionTo);
+                    }
+                    if (showHandles) renderer.drawSelectionHandles(canvas, clip, top, bottom);
+                }
+            }
+
+            if (cursorLine >= firstRow && cursorLine <= lastRow && blockCursor) {
+                renderer.blockCursorPaint.setColor(renderer.blockCursorColorAt(model, cursorLine, clampedCursor));
+                canvas.drawRect(renderer.cursorBounds, renderer.blockCursorPaint);
+            }
+
+            for (int tileIndex = firstTile; tileIndex <= lastTile; tileIndex++) {
+                Tile tile = slots[tileIndex & (MAX_CACHED_TILES - 1)];
+                if (tile != null && tile.tileIndex == tileIndex && tile.node != null) {
+                    canvas.drawRenderNode(tile.node);
+                }
+            }
+
+            if (cursorLine >= firstRow && cursorLine <= lastRow && !blockCursor) {
+                canvas.drawRect(renderer.cursorBounds, renderer.cursorPaint);
+            }
+        }
+
+        private Tile getOrRecord(int tileIndex, TerminalCanvasRenderer renderer,
+                LineModel model, int width) {
+            int slot = tileIndex & (MAX_CACHED_TILES - 1);
+            Tile existing = slots[slot];
+            if (existing != null && existing.tileIndex == tileIndex
+                    && (existing.node == null || existing.node.hasDisplayList())) {
+                return existing;
+            }
+            if (existing != null && existing.node != null) {
+                existing.node.discardDisplayList();
+            }
+
+            int startRow = tileIndex << TILE_SHIFT;
+            int endRow = Math.min(model.lineCount, startRow + ROWS_PER_TILE);
+            int tileTop = renderer.originY + startRow * renderer.rowHeightPx;
+            int tileHeight = (endRow - startRow) * renderer.rowHeightPx;
+            RenderNode node = new RenderNode("Terminal glyph tile");
+            node.setPosition(0, tileTop, width, tileTop + tileHeight);
+            // The parent viewport clips visible content while glyphs can overhang a row.
+            node.setClipToBounds(false);
+
+            int bgCount = 0;
+            boolean hasGlyphs = false;
+            Canvas recording = node.beginRecording();
+            try {
+                for (int row = startRow; row < endRow; row++) {
+                    planLine(model, row, renderer.measuredAdvance, renderer.cellStepPx, scratchPlan);
+                    for (int i = 0; i < scratchPlan.bgRunCount; i++) {
+                        if (bgCount >= bgRowScratch.length) {
+                            bgRowScratch = growInt(bgRowScratch);
+                            bgColScratch = growInt(bgColScratch);
+                            bgWidthScratch = growInt(bgWidthScratch);
+                            bgArgbScratch = growInt(bgArgbScratch);
+                        }
+                        bgRowScratch[bgCount] = row;
+                        bgColScratch[bgCount] = scratchPlan.bgColumn[i];
+                        bgWidthScratch[bgCount] = scratchPlan.bgWidth[i];
+                        bgArgbScratch[bgCount] = scratchPlan.bgArgb[i];
+                        bgCount++;
+                    }
+                    if (scratchPlan.textOpCount > 0) {
+                        hasGlyphs = true;
+                        float baseline = (row - startRow) * renderer.rowHeightPx - renderer.ascentPx;
+                        renderer.drawTextRuns(recording, model, scratchPlan, baseline);
+                    }
+                }
+            } finally {
+                node.endRecording();
+                Arrays.fill(scratchPlan.opStyle, null);
+            }
+
+            if (!hasGlyphs) {
+                node.discardDisplayList();
+                node = null;
+            }
+            Tile recorded = bgCount == 0
+                    ? new Tile(tileIndex, node, 0, null, null, null, null)
+                    : new Tile(tileIndex, node, bgCount,
+                            Arrays.copyOf(bgRowScratch, bgCount),
+                            Arrays.copyOf(bgColScratch, bgCount),
+                            Arrays.copyOf(bgWidthScratch, bgCount),
+                            Arrays.copyOf(bgArgbScratch, bgCount));
+            slots[slot] = recorded;
+            return recorded;
         }
     }
 
