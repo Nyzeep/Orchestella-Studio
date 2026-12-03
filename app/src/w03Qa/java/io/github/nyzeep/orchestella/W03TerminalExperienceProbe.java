@@ -710,7 +710,13 @@ public final class W03TerminalExperienceProbe extends Instrumentation {
 
     private void reattachV2(List<W03TerminalLatency.Trial> samples) throws Exception {
         long historyBefore = totalHistory(holder.getScreenModel().snapshot());
-        int scrollYBefore = onUi(() -> view().getScrollY());
+        int[] scrollBefore = onUi(() -> new int[] {
+                view().getScrollY(),
+                view().getHeight(),
+                view().getChildCount() > 0 ? view().getChildAt(0).getHeight() : 0
+        });
+        int scrollYBefore = scrollBefore[0];
+        int bottomEdgeBefore = scrollBefore[0] + scrollBefore[1];
         require(scrollYBefore > 0, "reattach_scroll_before_zero");
         PersistentTerminalSessionPool.SessionHolder holderBefore = holder;
         String marker = nextMarker();
@@ -741,7 +747,35 @@ public final class W03TerminalExperienceProbe extends Instrumentation {
             await(trial::complete, STIMULUS_TIMEOUT_MS, "reattach_presentation");
             boolean historyPreserved = totalHistory(holder.getScreenModel().snapshot()) >= historyBefore;
             require(historyPreserved, "reattach_history_lost");
-            await(() -> onUi(() -> view().getScrollY()) >= scrollYBefore, UI_TIMEOUT_MS, "reattach_scroll_lost");
+            // Pressing Home dismisses any IME left open by the drawer rename dialog, growing
+            // view.getHeight() on foreground return and lowering maximumScrollY by the IME delta.
+            // Verify scroll stays non-zero, viewport bottom-edge (scrollY + viewHeight) stays at
+            // or past the pre-background bottom edge, and viewport remains pinned to the bottom.
+            long scrollDeadline = SystemClock.elapsedRealtime() + UI_TIMEOUT_MS;
+            int[] scrollAfter = null;
+            boolean scrollPreserved = false;
+            while (SystemClock.elapsedRealtime() < scrollDeadline) {
+                scrollAfter = onUi(() -> new int[] {
+                        view().getScrollY(),
+                        view().getHeight(),
+                        view().getChildCount() > 0 ? view().getChildAt(0).getHeight() : 0
+                });
+                int maxAfter = Math.max(0, scrollAfter[2] - scrollAfter[1]);
+                int bottomEdgeAfter = scrollAfter[0] + scrollAfter[1];
+                if (scrollAfter[0] > 0
+                        && bottomEdgeAfter >= bottomEdgeBefore
+                        && Math.abs(maxAfter - scrollAfter[0]) <= Math.max(128, scrollAfter[1] / 4)) {
+                    scrollPreserved = true;
+                    break;
+                }
+                SystemClock.sleep(25);
+            }
+            if (!scrollPreserved) {
+                throw new ProbeFailure("reattach_scroll_lost:before="
+                        + scrollBefore[0] + "+" + scrollBefore[1] + "/" + scrollBefore[2]
+                        + ",after=" + (scrollAfter != null
+                        ? scrollAfter[0] + "+" + scrollAfter[1] + "/" + scrollAfter[2] : "null"));
+            }
             lifecycleChecks.put("reattach_bg_dwell_ms", bgDwellMs);
             lifecycleChecks.put("reattach_same_holder", sameHolder);
             lifecycleChecks.put("reattach_history_preserved", historyPreserved);
