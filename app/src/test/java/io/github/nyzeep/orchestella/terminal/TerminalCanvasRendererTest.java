@@ -141,6 +141,33 @@ public class TerminalCanvasRendererTest {
     }
 
     @Test
+    public void asciiFastPathMatchesMultiSpanBackgroundAndOffGridSplits() {
+        TerminalCanvasRenderer.LineModel lines = modelOf("\u001b[41mAB\u001b[42mC!D\u001b[0m");
+        TerminalCanvasRenderer.LinePlan plan = new TerminalCanvasRenderer.LinePlan();
+        TerminalCanvasRenderer.AdvanceOracle offGridBang = cp -> cp == '!' ? 15f : 10f;
+        TerminalCanvasRenderer.planLine(lines, 0, offGridBang, 10f, plan);
+
+        assertEquals(4, plan.textOpCount);
+        assertEquals("AB", lines.text.substring(plan.opStart[0], plan.opEnd[0]));
+        assertEquals(0, plan.opColumn[0]);
+        assertFalse(plan.opSolo[0]);
+        assertEquals("C", lines.text.substring(plan.opStart[1], plan.opEnd[1]));
+        assertEquals(2, plan.opColumn[1]);
+        assertFalse(plan.opSolo[1]);
+        assertEquals("!", lines.text.substring(plan.opStart[2], plan.opEnd[2]));
+        assertEquals(3, plan.opColumn[2]);
+        assertTrue(plan.opSolo[2]);
+        assertEquals("D", lines.text.substring(plan.opStart[3], plan.opEnd[3]));
+        assertEquals(4, plan.opColumn[3]);
+        assertFalse(plan.opSolo[3]);
+        assertEquals(2, plan.bgRunCount);
+        assertEquals(0, plan.bgColumn[0]);
+        assertEquals(2, plan.bgWidth[0]);
+        assertEquals(2, plan.bgColumn[1]);
+        assertEquals(3, plan.bgWidth[1]);
+    }
+
+    @Test
     public void staticScrollingPlansOnlyTheRowEnteringTheViewportAfterWarmup() {
         TerminalCanvasRenderer.LineModel model = modelOf("A\r\nB\r\nC\r\n\u001b[4mD\u001b[0m");
         TerminalCanvasRenderer.ViewportLinePlans plans = new TerminalCanvasRenderer.ViewportLinePlans();
