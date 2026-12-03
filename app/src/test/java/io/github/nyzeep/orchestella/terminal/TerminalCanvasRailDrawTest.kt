@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.Rect
+import android.graphics.RenderNode
 import android.graphics.Typeface
 import androidx.core.graphics.ColorUtils
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -19,6 +20,8 @@ import androidx.test.core.app.ApplicationProvider
 import android.content.Context
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -269,6 +272,50 @@ class TerminalCanvasRailDrawTest {
         )
         val largestTextInput = canvas.textInputSizes.max()
         assertTrue("Canvas received $largestTextInput UTF-16 units for a single short row", largestTextInput <= 256)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hardwareScrollReusesRecordedVisibleRows() {
+        val model = lineModel("north\nwest\nsouth\neast\ncenter")
+        val renderer = canvasRenderer()
+        val rowHeight = renderer.rowHeightPx()
+        var immediateTextDraws = 0
+
+        fun drawViewport(firstRow: Int): List<RenderNode> {
+            val nodes = mutableListOf<RenderNode>()
+            val bitmap = Bitmap.createBitmap(180, 2 * rowHeight, Bitmap.Config.ARGB_8888)
+            val canvas = object : Canvas(bitmap) {
+                override fun isHardwareAccelerated(): Boolean = true
+
+                override fun drawRenderNode(renderNode: RenderNode) {
+                    assertTrue(renderNode.hasDisplayList())
+                    nodes += renderNode
+                }
+
+                override fun drawText(text: CharArray, index: Int, count: Int, x: Float, y: Float, paint: Paint) {
+                    immediateTextDraws++
+                    super.drawText(text, index, count, x, y, paint)
+                }
+            }
+            canvas.translate(0f, -(renderer.originYPx() + firstRow * rowHeight).toFloat())
+            renderer.draw(canvas, model, 0, false, false, 0, 0, emptyList())
+            assertEquals(2, renderer.lastDrawnRowCount)
+            return nodes
+        }
+
+        assertTrue(drawViewport(0).isEmpty())
+        assertTrue("The initial viewport must paint text directly", immediateTextDraws > 0)
+        val firstScroll = drawViewport(1)
+        assertEquals(2, firstScroll.size)
+        assertEquals(firstScroll, drawViewport(1))
+        val secondScroll = drawViewport(2)
+        assertEquals(2, secondScroll.size)
+        assertSame(firstScroll[1], secondScroll[0])
+        secondScroll[0].discardDisplayList()
+        val recovered = drawViewport(2)
+        assertNotSame(secondScroll[0], recovered[0])
+        assertSame(secondScroll[1], recovered[1])
     }
 
     private data class DrawnRun(val text: String, val color: Int, val underlined: Boolean)
