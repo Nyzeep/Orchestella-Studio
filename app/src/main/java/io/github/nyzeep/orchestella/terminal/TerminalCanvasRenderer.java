@@ -6,9 +6,12 @@ import android.graphics.Paint;
 import android.graphics.PointF;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.RenderNode;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.text.Layout;
 import android.text.TextPaint;
+import androidx.annotation.RequiresApi;
 import androidx.core.graphics.ColorUtils;
 import io.github.nyzeep.orchestella.DraculaPalette;
 import io.github.nyzeep.orchestella.TerminalSpan;
@@ -123,6 +126,7 @@ public final class TerminalCanvasRenderer {
     /** Per-line draw plan: anchored text ops plus grouped background runs (tests read these). */
     static final class LinePlan {
         int row = -1;
+        private Object recordedGlyphs;
         int textOpCount;
         int[] opStart = new int[32];
         int[] opEnd = new int[32];
@@ -136,6 +140,7 @@ public final class TerminalCanvasRenderer {
         int[] bgArgb = new int[16];
 
         void reset() {
+            recordedGlyphs = null;
             textOpCount = 0;
             bgRunCount = 0;
         }
@@ -278,6 +283,7 @@ public final class TerminalCanvasRenderer {
     }
 
     public void setOrigin(int x, int y) {
+        if (originX != x || originY != y) clearLinePlans();
         this.originX = x;
         this.originY = y;
     }
@@ -540,6 +546,9 @@ public final class TerminalCanvasRenderer {
             setCursorBounds(model, cursorLine, clampedCursor);
         }
         linePlans.beginFrame(model, range[0], lastDrawnRowCount, DraculaPalette.themedForeground());
+        int recordingWidth = linePlans.reuseThisFrame && canvas.isHardwareAccelerated()
+                ? canvas.getWidth() : 0;
+        int themeBackground = recordingWidth > 0 ? DraculaPalette.themedBackground() : 0;
         int commandRangeIndex = firstCommandRangeAtOrAfter(commandRanges, range[0]);
         for (int row = range[0]; row <= range[1]; row++) {
             int top = originY + row * rowHeightPx;
@@ -568,20 +577,10 @@ public final class TerminalCanvasRenderer {
                 blockCursorPaint.setColor(blockCursorColorAt(model, row, clampedCursor));
                 canvas.drawRect(cursorBounds, blockCursorPaint);
             }
-            for (int i = 0; i < plan.textOpCount; i++) {
-                TerminalSpan style = plan.opStyle[i];
-                if (style == null) continue;
-                int styleIndex = (style.isBold() ? 1 : 0) | (style.isItalic() ? 2 : 0);
-                textPaint.setTypeface(styledTypefaces[styleIndex]);
-                textPaint.setColor(style.getEffectiveForegroundColor());
-                textPaint.setUnderlineText(style.isUnderline());
-                int start = plan.opStart[i];
-                int end = plan.opEnd[i];
-                int count = end - start;
-                char[] chars = count <= textRunBuffer.length ? textRunBuffer : new char[count];
-                model.text.getChars(start, end, chars, 0);
-                canvas.drawText(chars, 0, count,
-                        originX + plan.opColumn[i] * cellStepPx, top - ascentPx, textPaint);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordingWidth > 0) {
+                RecordedGlyphRow.draw(canvas, this, model, plan, top, recordingWidth, themeBackground);
+            } else {
+                drawTextRuns(canvas, model, plan, top - ascentPx);
             }
             if (row == cursorLine && !blockCursor) {
                 canvas.drawRect(cursorBounds, cursorPaint);
@@ -590,6 +589,61 @@ public final class TerminalCanvasRenderer {
         int contentBottom = originY + model.lineCount * rowHeightPx;
         if (showHandles && clip.bottom > contentBottom) {
             drawSelectionHandles(canvas, clip, contentBottom, clip.bottom);
+        }
+    }
+
+    private void drawTextRuns(Canvas canvas, LineModel model, LinePlan plan, float baseline) {
+        for (int i = 0; i < plan.textOpCount; i++) {
+            TerminalSpan style = plan.opStyle[i];
+            if (style == null) continue;
+            int styleIndex = (style.isBold() ? 1 : 0) | (style.isItalic() ? 2 : 0);
+            textPaint.setTypeface(styledTypefaces[styleIndex]);
+            textPaint.setColor(style.getEffectiveForegroundColor());
+            textPaint.setUnderlineText(style.isUnderline());
+            int start = plan.opStart[i];
+            int end = plan.opEnd[i];
+            int count = end - start;
+            char[] chars = count <= textRunBuffer.length ? textRunBuffer : new char[count];
+            model.text.getChars(start, end, chars, 0);
+            canvas.drawText(chars, 0, count,
+                    originX + plan.opColumn[i] * cellStepPx, baseline, textPaint);
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private static final class RecordedGlyphRow {
+        private final RenderNode node;
+        private final int width;
+        private final int background;
+
+        private RecordedGlyphRow(RenderNode node, int width, int background) {
+            this.node = node;
+            this.width = width;
+            this.background = background;
+        }
+
+        static void draw(Canvas canvas, TerminalCanvasRenderer renderer, LineModel model,
+                LinePlan plan, int top, int width, int background) {
+            if (plan.textOpCount == 0) return;
+            RecordedGlyphRow row = (RecordedGlyphRow) plan.recordedGlyphs;
+            if (row == null || row.width != width || row.background != background
+                    || !row.node.hasDisplayList()) {
+                RenderNode node = new RenderNode("Terminal glyph row");
+                int height = renderer.rowHeightPx;
+                node.setPosition(0, top, width, top + height);
+                // The parent viewport clips visible content while glyphs can overhang a row.
+                node.setClipToBounds(false);
+                Canvas recording = node.beginRecording();
+                try {
+                    renderer.drawTextRuns(recording, model, plan, -renderer.ascentPx);
+                } finally {
+                    node.endRecording();
+                }
+                // Parent display lists can still reference a previous node for this slot.
+                row = new RecordedGlyphRow(node, width, background);
+                plan.recordedGlyphs = row;
+            }
+            canvas.drawRenderNode(row.node);
         }
     }
 
