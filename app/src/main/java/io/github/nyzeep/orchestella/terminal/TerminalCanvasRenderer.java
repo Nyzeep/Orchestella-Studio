@@ -1125,8 +1125,9 @@ public final class TerminalCanvasRenderer {
                 cursorBounds.set(left, top, left + cells * cellStepPx, bottom);
                 break;
             case UNDERLINE:
+                int underlineCells = TerminalSelectionGeometry.cellWidthAtOffset(model.text, lineStart, lineEnd, offset);
                 float thickness = Math.max(2f, rowHeightPx * 0.1f);
-                cursorBounds.set(left, bottom - thickness, left + cellStepPx, bottom);
+                cursorBounds.set(left, bottom - thickness, left + underlineCells * cellStepPx, bottom);
                 break;
             case BAR:
             case DEFAULT:

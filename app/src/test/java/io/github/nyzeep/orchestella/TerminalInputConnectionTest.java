@@ -595,6 +595,14 @@ public final class TerminalInputConnectionTest {
     }
 
     @Test
+    public void bracketedPasteStripsEightBitCsiAlongsideEsc() {
+        inputConnection.setTerminalModes(() -> false, () -> true);
+        assertTrue(inputConnection.pasteText("a\u001b[201~b\u009b201~c"));
+        assertEquals("\u001b[200~a[201~b201~c\u001b[201~",
+                new String(ptyStream.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    @Test
     public void testNullOrEmptyCommitTextIsNoOp() {
         assertTrue(inputConnection.commitText(null, 1));
         assertTrue(inputConnection.commitText("", 1));

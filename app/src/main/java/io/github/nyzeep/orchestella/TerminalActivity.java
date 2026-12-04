@@ -591,7 +591,7 @@ public class TerminalActivity extends ComponentActivity {
                         settingsManager == null || settingsManager.isTerminalBellHapticEnabled(),
                         settingsManager == null || settingsManager.isTerminalBellFlashEnabled());
                 // 产品会话使用 SettingsManager 的默认值和用户偏好。
-                terminalView.setCanvasRenderingEnabled(settingsManager != null && settingsManager.isTerminalCanvasRendererEnabled());
+                terminalView.setCanvasRenderingEnabled(settingsManager == null || settingsManager.isTerminalCanvasRendererEnabled());
                 applyTerminalBackground(store, theme);
             }
             applyChromeColors(theme);

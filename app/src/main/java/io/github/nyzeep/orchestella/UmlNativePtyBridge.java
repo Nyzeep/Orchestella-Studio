@@ -98,6 +98,13 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
             }
 
             try {
+                // Wait without reaping first so the zombie keeps the PID pinned until
+                // exited=true and sigioGuard.close() have drained any concurrent SIGIO nudge.
+                nativeAwaitExitNoReap(pid);
+                exited.set(true);
+                if (spawnedHandle != null) {
+                    spawnedHandle.sigioGuard.close();
+                }
                 int status = nativeWaitForExit(pid);
                 exitCode.set(status);
             } finally {
@@ -324,6 +331,8 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
             boolean networked) throws IOException;
 
     private static native boolean nativeResizePty(int masterFd, int columns, int rows);
+
+    private static native boolean nativeAwaitExitNoReap(int pid);
 
     private static native int nativeWaitForExit(int pid);
 

@@ -1244,12 +1244,16 @@ public class ModernTerminalView extends ScrollView {
         pasteTargetGeneration++;
         bellFeedback.setActiveScreen(null);
         cursorBlinkRunning = false;
+        mainHandler.removeCallbacks(flushTask);
+        flushScheduled.set(false);
+        cancelSynchronizedOutputTimeout();
         mainHandler.removeCallbacks(cursorBlinkTask);
         mainHandler.removeCallbacks(restoreViewportTask);
         mainHandler.removeCallbacks(finishUserScrollTask);
         removeCallbacks(focusAfterTapTask);
         canvasGestures.cancel();
         if (canvasSelectionActive) clearCanvasSelection();
+        removeCallbacks(resumeAfterSelectionTask);
         canvasRenderer.clearLinePlans();
         resetInputConnection();
         super.onDetachedFromWindow();
@@ -1679,7 +1683,9 @@ public class ModernTerminalView extends ScrollView {
     }
 
     private int canvasRowAt(float y) {
-        return Math.max(0, Math.min(canvasModel.lineCount - 1,
+        TerminalCanvasRenderer.LineModel model = canvasModel;
+        if (model == null || model.lineCount <= 0) return 0;
+        return Math.max(0, Math.min(model.lineCount - 1,
                 (int) ((y - canvasRenderer.originYPx()) / canvasRenderer.rowHeightPx())));
     }
 
@@ -1694,6 +1700,7 @@ public class ModernTerminalView extends ScrollView {
 
     private int canvasCaretAt(float x, float y) {
         TerminalCanvasRenderer.LineModel model = canvasModel;
+        if (model == null) return 0;
         int row = canvasRowAt(y);
         float column = (x - canvasRenderer.originXPx()) / canvasRenderer.cellStepPx();
         return TerminalSelectionGeometry.nearestBoundaryAtColumn(model.text,

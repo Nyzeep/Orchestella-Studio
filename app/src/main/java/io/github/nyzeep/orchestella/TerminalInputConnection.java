@@ -117,8 +117,8 @@ public class TerminalInputConnection implements InputConnection {
         boolean wasComposing = !composition.isEmpty();
         cancelComposition();
         String value = text.toString().replace("\r\n", "\r").replace('\n', '\r');
-        // ESC must not be able to terminate a bracketed paste early.
-        value = value.replace("\u001b", "");
+        // Neither 7-bit ESC nor 8-bit C1 CSI may terminate a bracketed paste early.
+        value = value.replace("\u001b", "").replace("\u009b", "");
         if (bracketedPaste.getAsBoolean()) value = "\u001b[200~" + value + "\u001b[201~";
         boolean sent = !closed && sink.trySendBytes(value.getBytes(StandardCharsets.UTF_8));
         if (sent && onInputWritten != null) onInputWritten.run();
