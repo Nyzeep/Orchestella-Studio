@@ -92,6 +92,11 @@ public final class DesktopHudController {
         return DesktopHudTextPlane.composeStatusSuffix(displayStatus);
     }
 
+    /** Formats an already resolved runtime identity for the HUD without starting display. */
+    public static String formatRuntimeIdentity(ExecutionStrategyPresentation.RuntimeIdentity identity) {
+        return identity.getLabelWithGraphics();
+    }
+
     /** Badge container: semi-transparent collapsible pill inside the top bar. */
     public static LinearLayout buildHudContainer(Context context) {
         LinearLayout container = new LinearLayout(context);

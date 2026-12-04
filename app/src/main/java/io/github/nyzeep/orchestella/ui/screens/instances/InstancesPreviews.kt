@@ -2,6 +2,8 @@ package io.github.nyzeep.orchestella.ui.screens.instances
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
@@ -19,7 +21,7 @@ private fun previewRow(
     name: String,
     status: InstanceStatus,
     specs: String,
-    engine: String?,
+    engine: ExecutionStrategy?,
     ip: String?,
     terminal: Boolean,
     launch: Boolean,
@@ -27,13 +29,14 @@ private fun previewRow(
     power: Boolean,
     export: Boolean,
     delete: Boolean,
+    kernelProfile: String? = null,
 ) = InstanceRowUi(
     id = id,
     shortId = id.take(8),
     distroId = distroId,
     name = name,
     status = status,
-    engineLabel = engine,
+    runtimeIdentity = ExecutionStrategyPresentation.forStrategy(engine, kernelProfile),
     specsText = specs,
     ipAddress = ip,
     canOpenTerminal = terminal,
@@ -50,8 +53,8 @@ private val previewRunning = previewRow(
     distroId = "ubuntu",
     name = "Ubuntu 24.04",
     status = InstanceStatus.Running,
-    specs = "4 vCPU · 4096 MB · 16 GB · GPU加速",
-    engine = "QEMU 软件虚拟化",
+    specs = "4 vCPU · 4096 MB · 16 GB",
+    engine = ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
     ip = "192.0.2.42",
     terminal = true,
     launch = false,
@@ -67,7 +70,8 @@ private val previewStopped = previewRow(
     name = "Debian 12",
     status = InstanceStatus.Stopped,
     specs = "2 vCPU · 2048 MB · 8 GB",
-    engine = "QEMU 软件虚拟化",
+    engine = ExecutionStrategy.USER_MODE_KERNEL,
+    kernelProfile = "full-smp-arm64",
     ip = null,
     terminal = false,
     launch = true,
@@ -83,7 +87,7 @@ private val previewSuspended = previewRow(
     name = "openSUSE 24.04",
     status = InstanceStatus.Suspended,
     specs = "4 vCPU · 4096 MB · 16 GB",
-    engine = "AVF 硬件虚拟化",
+    engine = ExecutionStrategy.HARDWARE_VIRTUALIZATION,
     ip = null,
     terminal = false,
     launch = false,
@@ -99,7 +103,7 @@ private val previewCrashed = previewRow(
     name = "Rocky Linux 9",
     status = InstanceStatus.Crashed,
     specs = "2 vCPU · 2048 MB · 8 GB",
-    engine = "QEMU 软件虚拟化",
+    engine = ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
     ip = null,
     terminal = false,
     launch = false,

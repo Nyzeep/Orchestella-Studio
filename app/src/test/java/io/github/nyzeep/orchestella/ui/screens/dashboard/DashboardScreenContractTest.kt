@@ -98,6 +98,17 @@ class DashboardScreenContractTest {
     }
 
     @Test
+    fun theRecommendationAndPrimaryInstanceBothUseTheSharedRuntimeBadge() {
+        val screen = File(sourceRoot, "DashboardScreen.kt").readText()
+
+        assertEquals(
+            "The device recommendation and actual primary runtime each need an identity badge",
+            2,
+            Regex("""\bOe3RuntimeIdentityBadge\(""").findAll(screen).count(),
+        )
+    }
+
+    @Test
     fun previewsCoverTwoStatesThreeSurfacesAndTwoScales() {
         val previews = File(sourceRoot, "DashboardPreviews.kt").readText()
 

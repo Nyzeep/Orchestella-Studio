@@ -2,13 +2,18 @@ package io.github.nyzeep.orchestella;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy;
+import io.github.nyzeep.orchestella.runtime.contract.StorageContract.RootVolumeFormat;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
+import io.github.nyzeep.orchestella.ui.screens.wizard.WizardQualifiedQaFixture;
+import io.github.nyzeep.orchestella.ui.screens.wizard.WizardUiState;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -261,6 +266,36 @@ public final class DistroInstanceCreatorTest {
                 loaded.executionIdentity().strategy().strategy());
         assertEquals("orchdev", loaded.defaultUser());
     }
+
+    @Test
+    public void wizardSoftwareOverrideSurvivesCreationAndReload() throws Exception {
+        Path privateDirectory = temporaryFolder.newFolder("debian-compatibility").toPath();
+        Path storeDirectory = privateDirectory.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDirectory);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        DistroInstanceCreator creator = new DistroInstanceCreator(
+                debianManifest(), controller, privateDirectory, 16L * 1024L * 1024L);
+
+        WizardQualifiedQaFixture fixture = WizardQualifiedQaFixture.INSTANCE;
+        InstanceCreationWizardModel model = fixture.model(InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS);
+        assertEquals(ExecutionStrategy.USER_MODE_KERNEL,
+                WizardUiState.Companion.of(model, fixture.getFacts()).getHardware()
+                        .getExecutionStrategy().getSelectedStrategy());
+        model.selectExecutionStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION);
+        var strategy = WizardUiState.Companion.of(model, fixture.getFacts()).getHardware().getExecutionStrategy();
+
+        byte[] archive = "valid-debian".getBytes(StandardCharsets.US_ASCII);
+        InstanceLifecycle.Instance created = creator.create(
+                new ByteArrayInputStream(archive), archive.length, model.getHardwareConfig(),
+                model.getUserConfig(), fixture.getFacts().getDeviceFloor(), strategy.getCreationExecutionIdentity(), null);
+
+        InstanceLifecycle.Instance loaded = new InstanceLifecycle.FileStore(storeDirectory).load(created.id());
+        assertEquals(ExecutionStrategy.SOFTWARE_VIRTUALIZATION, loaded.executionIdentity().strategy().strategy());
+        assertEquals(RootVolumeFormat.RAW_SPARSE, loaded.executionIdentity().volumeFormat().format());
+        assertNull(loaded.kernelProfile());
+        assertEquals("QEMU 软件模拟", ExecutionStrategyPresentation.forInstance(loaded, null).getLabel());
+    }
+
     @Test
     public void almalinuxUmlProvisionFailsClosedUntilCandidateValidationIsAuthorized() throws Exception {
         Path root = temporaryFolder.newFolder("alma-uml-admission").toPath();

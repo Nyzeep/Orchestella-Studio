@@ -59,6 +59,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonSize
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityBadge
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3EmptyState
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SectionHeader
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
@@ -371,6 +372,7 @@ private fun InstanceCard(
         item.name,
         statusLabel,
         item.specsText,
+        listOfNotNull(item.runtimeIdentity.label, item.runtimeIdentity.graphicsLabel).joinToString("，"),
     )
     val primaryLabel = stringResource(item.primaryAction.labelRes)
     val primaryDescription = stringResource(
@@ -438,13 +440,11 @@ private fun InstanceCard(
         Spacer(Modifier.height(Oe3Spacing.xs))
         BadgeRow(
             statusChip = { StatusChip(status = item.status, instanceId = item.id) },
-            engineBadge = item.engineLabel?.let { engine ->
-                {
-                    Oe3Chip(
-                        label = engine,
-                        modifier = Modifier.testTag("instances-engine-${item.id}"),
-                    )
-                }
+            engineBadge = {
+                Oe3RuntimeIdentityBadge(
+                    identity = item.runtimeIdentity,
+                    modifier = Modifier.testTag("instances-engine-${item.id}"),
+                )
             },
         )
 
@@ -513,19 +513,14 @@ private fun StatusChip(status: InstanceStatus, instanceId: String) {
 /**
  * 状态 chip 与引擎徽标的自适应行。chip 内 Text 的单行省略会把测量宽度压回
  * 剩余空间，FlowRow 的换行判断因此失效（UI-16 真机复现：窄宽设备上徽标被
- * 挤在同一行截断）；这里先按理想宽度显式两段测量，放得下同行（与旧行为
- * 逐像素一致），放不下徽标换行独占一行。无徽标时保持旧行为。
+ * 挤在同一行截断）；这里按理想宽度决定徽标是否独占一行。
  */
 @Composable
 private fun BadgeRow(
     statusChip: @Composable () -> Unit,
-    engineBadge: (@Composable () -> Unit)?,
+    engineBadge: @Composable () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (engineBadge == null) {
-        Row(modifier = modifier) { statusChip() }
-        return
-    }
     SubcomposeLayout(modifier = modifier) { constraints ->
         val gap = Oe3Spacing.xs.roundToPx()
         val statusMeasurable = subcompose("badge-row-status", statusChip)
@@ -548,7 +543,7 @@ private fun BadgeRow(
                 )
             }
         } else {
-            // 徽标独占一行；若连一行都放不下，退回约束宽度由 chip 自身省略。
+            // 徽标独占一行，使用整张卡宽度换行。
             val statusPlaceable = statusMeasurable.first().measure(rowConstraints)
             val enginePlaced = engineMeasurable.first().measure(rowConstraints)
             val height = statusPlaceable.height + gap + enginePlaced.height

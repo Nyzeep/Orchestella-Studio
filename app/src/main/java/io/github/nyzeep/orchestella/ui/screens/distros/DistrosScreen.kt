@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.ui.screens.distros
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.tween
@@ -51,13 +52,17 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.UmlKernelAssets.RootfsDownload
+import io.github.nyzeep.orchestella.UmlRootfsProvisioner
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3EmptyState
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GridCard
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityBadge
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SectionHeader
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
+import io.github.nyzeep.orchestella.ui.oe3.components.oeCardTitleStyle
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageTopPadding
@@ -104,7 +109,6 @@ fun DistrosScreen(
     modifier: Modifier = Modifier,
     initialExpandedId: String? = null,
 ) {
-    val colors = Oe3ThemeValues.colors
     val motion = Oe3ThemeValues.motion
     var openId by rememberSaveable { mutableStateOf(initialExpandedId) }
     // 目录刷新后若打开的 id 已不存在，清掉保存值；否则同一 id 以后重新出现时
@@ -141,7 +145,7 @@ fun DistrosScreen(
             verticalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap),
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
-                DistrosHeader()
+                DistrosHeader(state)
             }
 
             if (state.distros.isEmpty()) {
@@ -174,18 +178,44 @@ fun DistrosScreen(
     }
 }
 
-/** 页头只剩目录说明；标题已在 OeScaffold 顶栏（UI-02）。 */
 @Composable
-private fun DistrosHeader() {
+private fun DistrosHeader(state: DistrosUiState) {
     val colors = Oe3ThemeValues.colors
-    Text(
-        text = stringResource(R.string.ui3_distros_meta_line),
-        style = Oe3Typography.style(Oe3TextRole.Meta),
-        color = colors.onSurfaceVariant.oe3Color(),
+    val recommendedRuntime = state.recommendedRuntime
+    val recommendationReason = state.recommendationReason?.takeUnless(String::isBlank)
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = Oe3Spacing.xs),
-    )
+        verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+    ) {
+        Text(
+            text = stringResource(R.string.ui3_distros_meta_line),
+            style = Oe3Typography.style(Oe3TextRole.Meta),
+            color = colors.onSurfaceVariant.oe3Color(),
+        )
+        if (recommendedRuntime != null || recommendationReason != null) {
+            Oe3Card(modifier = Modifier.fillMaxWidth(), shape = oeCardShape()) {
+                Column(verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
+                    Text(
+                        text = stringResource(R.string.wizard_page_title),
+                        style = oeCardTitleStyle(),
+                        color = colors.onSurface.oe3Color(),
+                    )
+                    recommendedRuntime?.let {
+                        Oe3RuntimeIdentityBadge(identity = it)
+                    }
+                    recommendationReason?.let {
+                        Text(
+                            text = it,
+                            style = Oe3Typography.style(Oe3TextRole.Body),
+                            color = colors.onSurfaceVariant.oe3Color(),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -235,6 +265,14 @@ private fun DistroGridCard(
             }
         }
 
+        distro.runtimeRecommendation?.let { recommendation ->
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Oe3RuntimeIdentityBadge(
+                identity = recommendation.identity,
+                compact = !expanded,
+            )
+        }
+
         distro.capability?.let { capability ->
             Spacer(Modifier.height(Oe3Spacing.xs))
             Oe3Chip(label = stringResource(capability.labelRes))
@@ -248,6 +286,14 @@ private fun DistroGridCard(
                 fadeOut(animationSpec = tween(animationMillis, easing = easing)),
         ) {
             Column {
+                distro.runtimeRecommendation?.reason?.takeUnless(String::isBlank)?.let { reason ->
+                    Spacer(Modifier.height(Oe3Spacing.xs))
+                    Text(
+                        text = reason,
+                        style = Oe3Typography.style(Oe3TextRole.Caption),
+                        color = colors.onSurfaceVariant.oe3Color(),
+                    )
+                }
                 distro.descriptionRes?.let { descriptionRes ->
                     Spacer(Modifier.height(Oe3Spacing.xs))
                     Text(
@@ -399,10 +445,25 @@ private fun umlStatusLine(uml: UmlRootfsUi): String = when (uml.phase) {
             },
         ),
     )
-    UmlRootfsPhase.Failed -> stringResource(
-        R.string.engine_uml_rootfs_failed,
-        uml.failureReason ?: "uml-rootfs-unknown-failure",
-    )
+    UmlRootfsPhase.Failed -> stringResource(compileResourceFailureMessage(uml.failureReason))
+}
+
+@StringRes
+private fun compileResourceFailureMessage(reason: String?): Int = when (reason) {
+    "uml-rootfs-transport-failure" -> R.string.ui3_distros_compile_resource_failure_transport
+    RootfsDownload.REASON_SIZE_MISMATCH,
+    RootfsDownload.REASON_CHECKSUM_MISMATCH -> R.string.ui3_distros_compile_resource_failure_integrity
+    RootfsDownload.REASON_SELF_CHECK_FAILED -> R.string.ui3_distros_compile_resource_failure_self_check
+    UmlRootfsProvisioner.REASON_ENTRY_ESCAPES_EXTRACT_ROOT,
+    UmlRootfsProvisioner.REASON_PARENT_SYMLINK_TRAVERSAL,
+    UmlRootfsProvisioner.REASON_PARENT_PATH_CONFLICT,
+    UmlRootfsProvisioner.REASON_DUPLICATE_ENTRY,
+    UmlRootfsProvisioner.REASON_ENTRY_TYPE_UNSUPPORTED,
+    UmlRootfsProvisioner.REASON_HARD_LINK_DANGLING,
+    UmlRootfsProvisioner.REASON_MALFORMED_LINK,
+    UmlRootfsProvisioner.REASON_ARCHIVE_UNREADABLE,
+    UmlRootfsProvisioner.REASON_LAUNCHER_INJECTION_FAILED -> R.string.ui3_distros_compile_resource_failure_setup
+    else -> R.string.engine_uml_rootfs_failed
 }
 
 @Composable

@@ -86,7 +86,7 @@ public final class FullLinuxContract {
             labels.put(
                     ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
                     new BadgeLabels(
-                            "完整 Linux · 软件模拟（较慢）",
+                            "QEMU 软件模拟",
                             "RFB 显示（本地套接字）",
                             "Wayland 原生通道（共享内存）",
                             "低延迟 PCM 音频（本地套接字 48kHz）",
@@ -94,7 +94,7 @@ public final class FullLinuxContract {
             labels.put(
                     ExecutionStrategy.HARDWARE_VIRTUALIZATION,
                     new BadgeLabels(
-                            "完整 Linux · 硬件加速",
+                            "AVF 硬件虚拟化",
                             "RFB 显示（vsock CPU 拷贝）",
                             "Wayland 原生通道（vsock 硬件加速）",
                             "低延迟 PCM 音频（vsock 硬件加速 48kHz）",
@@ -102,7 +102,7 @@ public final class FullLinuxContract {
             labels.put(
                     ExecutionStrategy.USER_MODE_KERNEL,
                     new BadgeLabels(
-                            "完整 Linux · 用户态内核（实验）",
+                            "UML 独立内核",
                             "无图形通道",
                             "无图形通道",
                             "无音频输出",

@@ -2,6 +2,8 @@ package io.github.nyzeep.orchestella.ui.screens.dashboard
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
@@ -21,7 +23,7 @@ private val previewWithInstances = DashboardUiState(    instanceCount = 3,
         distroId = "ubuntu",
         name = "Ubuntu 24.04",
         status = DashboardStatus.Running,
-        engineLabel = "QEMU 软件虚拟化",
+        runtimeIdentity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION),
         cpuCores = 4,
         ramMb = 4096,
         diskGb = 16,
@@ -168,7 +170,6 @@ fun DashboardEditingDarkPreview() {
 private fun primaryWith(status: DashboardStatus) = previewWithInstances.copy(
     primary = previewWithInstances.primary!!.copy(
         status = status,
-        engineLabel = null,
         canOpenTerminal = status.canOpenTerminal,
     ),
 )

@@ -9,6 +9,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.captureRoboImage
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
@@ -24,11 +26,8 @@ import org.robolectric.annotation.GraphicsMode
  * 暗色，共三张。
  *
  * golden 收进 `src/test/screenshots/ui3/dashboard/`，命名与 UI3-06/08 的
- * `<state>-<mode>` 约定一致；样本为纯静态 [DashboardUiState] 字面量
- * （与 `DashboardPreviews.kt` 的「有实例」矩阵同源，仅把示例实例 id
- * `preview-ubuntu` 改名 `golden-ubuntu`、第二条最近实例 Fedora 41 换成
- * Rocky Linux 9），动作全为空实现，动效关闭（编辑态摆动随 reduceMotion
- * 静止），所以干净检出重放得到同一批像素。编辑态用显式的内存
+ * `<state>-<mode>` 约定一致；样本用静态 [DashboardUiState] 展示 UML 新建推荐和
+ * 正在运行的 QEMU 主实例。动作全为空实现，动效关闭，编辑态用显式的内存
  * [DashboardEditState]，不读真实偏好。页面未暴露 screen testTag，
  * 按既有约定捕获整窗根节点（UI3-06 同款）。
  */
@@ -81,7 +80,7 @@ class DashboardScreenshotTest {
 
 private const val GIB = 1024L * 1024L * 1024L
 
-/** 概览样本：一台运行中的主实例 + 存储环 + 紧凑指标 + 两条最近实例。 */
+/** 概览样本：设备新建推荐、正在运行的主实例、存储环、指标与最近实例。 */
 internal fun dashboardOverviewScreenshotState() = DashboardUiState(
     instanceCount = 3,
     runningCount = 1,
@@ -90,7 +89,7 @@ internal fun dashboardOverviewScreenshotState() = DashboardUiState(
         distroId = "ubuntu",
         name = "Ubuntu 24.04",
         status = DashboardStatus.Running,
-        engineLabel = "QEMU 软件虚拟化",
+        runtimeIdentity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION),
         cpuCores = 4,
         ramMb = 4096,
         diskGb = 16,
@@ -113,4 +112,9 @@ internal fun dashboardOverviewScreenshotState() = DashboardUiState(
         DashboardRecentUi("golden-debian", "debian", "Debian 12", DashboardStatus.Stopped),
         DashboardRecentUi("golden-rocky", "rocky", "Rocky Linux 9", DashboardStatus.Crashed),
     ),
+    recommendedRuntime = ExecutionStrategyPresentation.forStrategy(
+        ExecutionStrategy.USER_MODE_KERNEL,
+        kernelProfile = "full-smp-arm64",
+    ),
+    recommendationReason = "Ubuntu 24.04 · 4 KB 物理设备通过隔离 QA 验证。",
 )

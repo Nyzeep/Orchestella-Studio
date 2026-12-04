@@ -6,6 +6,7 @@ import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -410,7 +411,7 @@ class WizardUiStateContractTest {
     // ---------- W02·04 QA Debian UML 完整档准入与 vCPU 门禁 ----------
 
     @Test
-    fun qaFullProfileEnablesDebianUserModeKernelOptInAndEnforcesTwoVcpuMinimum() {
+    fun qaFullProfileDefaultsDebianToUmlWithEnoughVcpus() {
         val debianManifest = DistroCatalogRegistry.getInstance().get("debian")!!
         val debian = InstanceCreationWizardModel(
             distroId = "debian",
@@ -426,7 +427,7 @@ class WizardUiStateContractTest {
                 io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.MINIMUM_SDK,
                 listOf("arm64-v8a"),
                 8L * GB,
-                true,
+                false,
             ),
         )
         val readyPreflight = io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
@@ -447,18 +448,24 @@ class WizardUiStateContractTest {
         assertFalse(standardStrategy.umlSelectable)
         assertNull(standardStrategy.resolvedUmlKernelProfile)
 
-        // QA 完整档启用时，Debian 提供可选 USER_MODE_KERNEL，解析为 FULL_SMP_ARM64。
+        // 默认开箱可用，用户无需手动调整硬件或翻到策略页切换。
         val qaFacts = standardFacts.copy(isolatedQaFullProfileEnabled = true)
         val qaBeforeSelect = WizardUiState.of(debian, qaFacts)
-        assertTrue(qaBeforeSelect.hardware.executionStrategy!!.umlSelectable)
+        val defaultSelection = qaBeforeSelect.hardware.executionStrategy!!
+        assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, defaultSelection.defaultStrategy)
+        assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, defaultSelection.selectedStrategy)
+        assertTrue(defaultSelection.umlSelectable)
         assertEquals(
             io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-            qaBeforeSelect.hardware.executionStrategy!!.resolvedUmlKernelProfile,
+            defaultSelection.resolvedUmlKernelProfile,
         )
+        assertEquals(UmlLaunchSpec.MIN_SMP_VCPUS, qaBeforeSelect.hardware.cpuCores)
+        assertTrue(qaBeforeSelect.canProceed)
+        assertEquals(1, debian.hardwareConfig.cpuCores())
 
         // 选中 USER_MODE_KERNEL 但 vCPU=1 时，徽标报 Error 且拦截下一步。
         debian.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
-        val qaSingleCore = WizardUiState.of(debian, qaFacts)
+        val qaSingleCore = WizardUiState.of(debian, qaFacts.copy(cpuCoresEdited = true))
         assertTrue(qaSingleCore.hardware.badge is HardwareBadge.Error)
         assertFalse(qaSingleCore.canProceed)
 

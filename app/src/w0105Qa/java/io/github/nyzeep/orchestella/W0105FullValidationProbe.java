@@ -1459,7 +1459,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
         shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-open"));
         evidence.put("wizard_open_texts", w0204UiSnapshot(ui));
 
-        // Steps 1-3: storage → network → hardware (select OFFICIAL mirror + USER_MODE_KERNEL + vCPU >= 2).
+        // Steps 1–3: choose the official mirror and verify the projected default CPU allocation.
         for (String step : new String[]{"存储与挂载", "网络与镜像源", "硬件配额分配"}) {
             require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
                     "wizard step not visible: " + step);
@@ -1580,25 +1580,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                                 false).probe();
                 evidence.put("wizard_uml_preflight_status", umlPreflight.status().name());
                 evidence.put("wizard_uml_preflight_detail", umlPreflight.detail());
-                // Check/set vCPU >= 2 first while the top of Step 3 is on-screen.
-                w0204EnsureVcpuAtLeastTwo(ui);
-                W0204UiDriver.scrollToAndClickText(
-                        ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
-                SystemClock.sleep(600L);
-                androidx.test.uiautomator.UiObject2 activeBadge =
-                        W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
-                if (activeBadge == null || activeBadge.getText() == null
-                        || activeBadge.getText().contains("软件模拟")) {
-                    W0204UiDriver.clickText(ui.device, "用户态内核（可选 CLI）", 10_000L);
-                    SystemClock.sleep(600L);
-                    activeBadge = W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
-                }
-                require(activeBadge != null && activeBadge.getText() != null
-                                && !activeBadge.getText().contains("软件模拟"),
-                        "UML strategy chip click did not switch active strategy: "
-                                + (activeBadge == null ? "null" : activeBadge.getText()));
-                evidence.put("uml_strategy_selected", true);
-                SystemClock.sleep(900L);
+                w0204RequireDefaultSmpVcpus(ui);
                 evidence.put("hardware_texts", w0204UiSnapshot(ui));
                 shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-hardware"));
             }
@@ -1612,12 +1594,15 @@ public final class W0105FullValidationProbe extends Instrumentation {
         // profilectl refuses root identity), then start creation.
         require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
                 "startup step not visible");
+        W0204UiDriver.requireWizardStrategySelected(
+                ui.device, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, W0204_UI_TIMEOUT_MS);
+        evidence.put("uml_strategy_selected", true);
         // Compose inputs expose no resource ids; the default draft renders as
         // the literal text "root" inside the username field. Set the ordinary
         // user through the accessibility set-text action (a single recorded
         // edit; every other interaction in this action is a real tap).
         androidx.test.uiautomator.UiObject2 draft =
-                W0204UiDriver.awaitText(ui.device, "root", 15_000L);
+                W0204UiDriver.tryScrollToText(ui.device, "root", 15_000L);
         boolean setViaA11y = false;
         if (draft != null) {
             try {
@@ -1684,8 +1669,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "wizard created unexpected volume format: " + created.executionIdentity());
         require("full-smp-arm64".equals(created.kernelProfile()),
                 "wizard did not persist full-smp-arm64 kernelProfile: " + created.kernelProfile());
-        require(created.hardwareConfig().cpuCores() >= 2,
-                "wizard created <2 vCPU: " + created.hardwareConfig().cpuCores());
+        require(created.hardwareConfig().cpuCores() >= UmlLaunchSpec.MIN_SMP_VCPUS,
+                "wizard persisted fewer than the SMP minimum vCPUs: " + created.hardwareConfig().cpuCores());
         Path mirrorFile = storeDir.resolve(createdCard + ".mirror");
         if (Files.isRegularFile(mirrorFile)) {
             String mirrorText = new String(Files.readAllBytes(mirrorFile), StandardCharsets.UTF_8);
@@ -1810,7 +1795,14 @@ public final class W0105FullValidationProbe extends Instrumentation {
         out.putString("w0105_summary", "w0204_wizard_create_ui_ok");
     }
 
-    /** Ensures the wizard vCPU stepper reaches >= 2 (full-smp needs ncpus>=2). */
+    private void w0204RequireDefaultSmpVcpus(UiDeviceRef ui) {
+        String expected = "虚拟 CPU：([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) 核.*";
+        require(W0204UiDriver.await(ui.device,
+                androidx.test.uiautomator.By.text(java.util.regex.Pattern.compile(expected)), 15_000L) != null,
+                "UML default vCPU allocation did not reach " + UmlLaunchSpec.MIN_SMP_VCPUS);
+    }
+
+    /** Ensures the vCPU stepper reaches the minimum before opting into a candidate profile. */
     private void w0204EnsureVcpuAtLeastTwo(UiDeviceRef ui) {
         androidx.test.uiautomator.UiObject2 info =
                 W0204UiDriver.awaitTextContains(ui.device, "虚拟 CPU：", 15_000L);
@@ -1824,7 +1816,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 throw new IllegalStateException("vcpu info unparsable: " + text);
             }
             int cores = Integer.parseInt(m.group(1));
-            if (cores >= 2) {
+            if (cores >= UmlLaunchSpec.MIN_SMP_VCPUS) {
                 return;
             }
             // The stepper is the closest sibling row after the slider; click the
@@ -2533,23 +2525,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         "Ubuntu UML preflight not READY: " + umlPreflight.detail());
                 evidence.put("wizard_uml_preflight_status", umlPreflight.status().name());
                 evidence.put("wizard_uml_preflight_detail", umlPreflight.detail());
-                w0204EnsureVcpuAtLeastTwo(ui);
-                W0204UiDriver.scrollToAndClickText(
-                        ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
-                SystemClock.sleep(600L);
-                androidx.test.uiautomator.UiObject2 activeBadge =
-                        W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
-                if (activeBadge == null || activeBadge.getText() == null
-                        || activeBadge.getText().contains("软件模拟")) {
-                    W0204UiDriver.clickText(ui.device, "用户态内核（可选 CLI）", 10_000L);
-                    SystemClock.sleep(600L);
-                    activeBadge = W0204UiDriver.awaitTextContains(ui.device, "当前适用策略：", 10_000L);
-                }
-                require(activeBadge != null && activeBadge.getText() != null
-                                && !activeBadge.getText().contains("软件模拟"),
-                        "Ubuntu UML strategy selection failed: "
-                                + (activeBadge == null ? "null" : activeBadge.getText()));
-                evidence.put("uml_strategy_selected", true);
+                w0204RequireDefaultSmpVcpus(ui);
                 shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-hardware"));
             }
             androidx.test.uiautomator.UiObject2 next = W0204UiDriver.awaitText(ui.device, "下一步", 20_000L);
@@ -2560,8 +2536,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
         require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
                 "startup step not visible");
+        W0204UiDriver.requireWizardStrategySelected(
+                ui.device, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, W0204_UI_TIMEOUT_MS);
+        evidence.put("uml_strategy_selected", true);
         androidx.test.uiautomator.UiObject2 draft =
-                W0204UiDriver.awaitText(ui.device, "root", 15_000L);
+                W0204UiDriver.tryScrollToText(ui.device, "root", 15_000L);
         boolean setViaA11y = false;
         if (draft != null) {
             try {
@@ -2623,8 +2602,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "expected RAW_SPARSE: " + created.executionIdentity());
         require("full-smp-arm64".equals(created.kernelProfile()),
                 "expected full-smp-arm64: " + created.kernelProfile());
-        require(created.hardwareConfig().cpuCores() >= 2,
-                "expected vCPU >= 2, got " + created.hardwareConfig().cpuCores());
+        require(created.hardwareConfig().cpuCores() >= UmlLaunchSpec.MIN_SMP_VCPUS,
+                "wizard persisted fewer than the SMP minimum vCPUs: " + created.hardwareConfig().cpuCores());
 
         Path mirrorFile = storeDir.resolve(createdId + ".mirror");
         require(Files.isRegularFile(mirrorFile), "missing persisted .mirror file");
@@ -3845,16 +3824,15 @@ public final class W0105FullValidationProbe extends Instrumentation {
             if ("硬件配额分配".equals(step)) {
                 w0204EnsureVcpuAtLeastTwo(ui);
                 lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
-                W0204UiDriver.scrollToAndClickText(ui.device, "vCPU 与 RAM 资源配置", "用户态内核（可选 CLI）", 25_000L);
-                SystemClock.sleep(400L);
-                lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
             }
             W0204UiDriver.clickText(ui.device, "下一步", 20_000L);
             SystemClock.sleep(600L);
         }
         require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
                 label + " wizard startup step missing");
-        androidx.test.uiautomator.UiObject2 username = W0204UiDriver.awaitText(ui.device, "root", 15_000L);
+        W0204UiDriver.selectWizardStrategy(
+                ui.device, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, W0204_UI_TIMEOUT_MS);
+        androidx.test.uiautomator.UiObject2 username = W0204UiDriver.tryScrollToText(ui.device, "root", 15_000L);
         require(username != null, label + " wizard username input missing");
         username.setText(W0204_USERNAME);
         W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);

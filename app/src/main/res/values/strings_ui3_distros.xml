@@ -34,6 +34,10 @@
     <string name="ui3_distros_empty_title">目录为空</string>
     <string name="ui3_distros_empty_body">没有可用的官方 rootfs。检查内置目录清单后再进入这里。</string>
 
-    <string name="ui3_distros_uml_section">UML</string>
-    <string name="ui3_distros_uml_title">UML rootfs (Alpine minirootfs)</string>
+    <string name="ui3_distros_uml_section">编译加速资源</string>
+    <string name="ui3_distros_uml_title">Alpine 构建环境</string>
+    <string name="ui3_distros_compile_resource_failure_transport">编译资源传输失败</string>
+    <string name="ui3_distros_compile_resource_failure_integrity">编译资源未通过完整性校验</string>
+    <string name="ui3_distros_compile_resource_failure_self_check">编译资源未通过内容自检</string>
+    <string name="ui3_distros_compile_resource_failure_setup">编译资源解包或装配失败</string>
 </resources>

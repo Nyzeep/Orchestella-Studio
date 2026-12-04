@@ -39,7 +39,7 @@ public final class FullLinuxContractAudioCapabilityTest {
         assertEquals("剪贴板双向同步（本地通道）", matrix.clipboardBadge(), "software clipboard badge");
         assertEquals("相对指针捕获（无边界）", matrix.pointerCaptureBadge(), "pointer capture badge");
         assertEquals("RFB 显示（本地套接字）", matrix.graphicsBadge(), "software graphics badge");
-        assertEquals("完整 Linux · 软件模拟（较慢）", matrix.performanceBadge(), "software performance badge");
+        assertEquals("QEMU 软件模拟", matrix.performanceBadge(), "software performance badge");
     }
 
     private static void exposesTransparentBadgesForHardwareVirtualization() {
@@ -51,7 +51,7 @@ public final class FullLinuxContractAudioCapabilityTest {
         assertEquals("剪贴板双向同步（vsock 硬件通道）", matrix.clipboardBadge(), "hardware clipboard badge");
         assertEquals("相对指针捕获（无边界）", matrix.pointerCaptureBadge(), "pointer capture badge");
         assertEquals("RFB 显示（vsock CPU 拷贝）", matrix.graphicsBadge(), "hardware graphics badge");
-        assertEquals("完整 Linux · 硬件加速", matrix.performanceBadge(), "hardware performance badge");
+        assertEquals("AVF 硬件虚拟化", matrix.performanceBadge(), "hardware performance badge");
     }
 
     private static void exposesBadgesWhenCapabilitiesAbsent() {

@@ -10,13 +10,16 @@ import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfLaunchAdmission
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 
 /**
@@ -53,8 +56,7 @@ data class WizardUiState(
 
     /**
      * 每步的通行门（旧 Activity 的按钮 isEnabled 语义）：
-     * 存储步要求预检通过（防抖检查未落时门保持关闭），硬件步要求分配安全，
-     * 其余步无额外门槛；创建进行中或设备低于支持地板一律阻断。
+     * 存储步要求预检通过，硬件与创建步要求分配安全。创建进行中关闭通行门。
      */
     val canProceed: Boolean
         get() = when (step) {
@@ -62,12 +64,15 @@ data class WizardUiState(
                 storage.gate == StorageGate.Ready && !storageCheckPending
             InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR -> true
             InstanceCreationWizardModel.CreationStep.STEP_HARDWARE -> hardware.badge !is HardwareBadge.Error
-            InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS -> deviceFloorRefusal == null
+            InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS ->
+                deviceFloorRefusal == null && hardware.badge !is HardwareBadge.Error &&
+                    hardware.executionStrategy?.awaitingDefaultPreflight != true
         } && !isCreating
 
     companion object {
 
         private const val BYTES_PER_GB: Double = 1024.0 * 1024.0 * 1024.0
+        private const val QA_HOST_PAGE_SIZE_BYTES = 4096
 
         /**
          * 模型 + Android 事实 → UI 快照。唯一的投影入口；不写模型任何字段
@@ -249,8 +254,18 @@ data class WizardUiState(
             val ram = ramRange(model, executionStrategy)
             val manifest = manifestOrNull(model, executionStrategy)
             val minimum = ram.minimumBootMb
-            val badge = hardwareBadge(model, manifest, minimum, executionStrategy)
-            val cpuAvfNotice = avfUi.severity == AvfSeverity.Green &&
+            val fullUmlSelected = executionStrategy?.selectedStrategy ==
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+                executionStrategy.resolvedUmlKernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+            val configuredCpuCores = model.hardwareConfig.cpuCores()
+            val cpuCores = if (fullUmlSelected && !facts.cpuCoresEdited) {
+                configuredCpuCores.coerceAtLeast(UmlLaunchSpec.MIN_SMP_VCPUS)
+            } else {
+                configuredCpuCores
+            }
+            val badge = hardwareBadge(model, manifest, minimum, fullUmlSelected, cpuCores)
+            val cpuAvfNotice = executionStrategy?.selectedStrategy != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+                executionStrategy?.hasExplicitSelection != true && avfUi.severity == AvfSeverity.Green &&
                 AvfLaunchAdmission.cpuSupport(model.hardwareConfig.cpuCores()) ==
                 AvfLaunchAdmission.CpuSupport.NEEDS_SINGLE_VCPU
             // W02·03: software launches run the UML kernel, whose CPU ceiling is the payload
@@ -259,7 +274,7 @@ data class WizardUiState(
             // silent observation-only number.
             val cpuUmlNotice = cpuUmlNoticeFor(executionStrategy, model.distroId)
             return HardwareUi(
-                cpuCores = model.hardwareConfig.cpuCores(),
+                cpuCores = cpuCores,
                 cpuMax = model.hardwareProfile.totalCores().coerceAtLeast(1),
                 ramMb = model.hardwareConfig.ramMegabytes(),
                 ramMinMb = ram.minMb,
@@ -278,7 +293,15 @@ data class WizardUiState(
         private data class StrategyProjection(
             val deviceFloorRefusal: String?,
             val strategyUi: ExecutionStrategyUi?,
+            val recommendation: WizardStrategyRecommendation?,
         )
+
+        /** The catalog uses the same projection with a fresh wizard model and collected host facts. */
+        internal fun recommendExecutionStrategy(
+            model: InstanceCreationWizardModel,
+            facts: WizardFacts,
+        ): WizardStrategyRecommendation? = executionStrategyProjection(model, facts, avfUi(model, facts))
+            .recommendation
 
         private fun executionStrategyProjection(
             model: InstanceCreationWizardModel,
@@ -286,7 +309,7 @@ data class WizardUiState(
             avfUi: AvfCardUi,
         ): StrategyProjection {
             if (facts.deviceFloor == null && facts.promotionEvidence == null && facts.umlPreflight == null) {
-                return StrategyProjection(deviceFloorRefusal = null, strategyUi = null)
+                return StrategyProjection(deviceFloorRefusal = null, strategyUi = null, recommendation = null)
             }
             val floor = facts.deviceFloor ?: DeviceCapabilityEvaluator.evaluate(
                 DeviceCapabilityEvaluator.DeviceProfile(
@@ -309,11 +332,11 @@ data class WizardUiState(
                 model.distroId,
                 UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
             )
-            val fullProfileVerdict = if (facts.isolatedQaFullProfileEnabled) {
+            val fullProfileVerdict = if (!distroVerdict.isCreatable()) {
                 UmlDistroCapabilityCatalog.evaluate(
                     model.distroId,
                     UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-                )
+                ).takeIf { it.status() != UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED }
             } else {
                 null
             }
@@ -339,46 +362,49 @@ data class WizardUiState(
                 facts.allowConditionalRecommendation,
                 facts.recommendationRevoked,
             )
-            val qaFullProfileEligible = facts.isolatedQaFullProfileEnabled &&
-                !distroVerdict.isCreatable() &&
-                fullProfileVerdict != null &&
-                fullProfileVerdict.canRunInQa(facts.distroCandidateValidationEnabled) &&
-                fullProfileVerdict.allowsHostPageSize(facts.umlPreflight?.hostPageSizeBytes() ?: -1) &&
-                (fullProfileVerdict.requiredHostPageSizeBytes() == 0 || floor.emulatorNotice() == null) &&
-                floor.canCreateFullLinuxInstance() &&
-                facts.umlPreflight?.status() ==
-                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY &&
-                !(requiresGpu ||
-                    model.desktopSelected ||
-                    model.mountHostSharedDirectory ||
-                    model.editorSelected ||
-                    model.podmanSelected)
-            val selectable = if (qaFullProfileEligible) {
-                listOf(existingStrategy, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
-            } else {
-                verdict.selectableStrategies()
+            val fullProfileWorkloadBlocker = fullProfileVerdict?.let {
+                fullProfileBlocker(model, facts, floor, workload, it)
             }
-            val offerMode = if (qaFullProfileEligible) {
-                ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN
-            } else {
-                verdict.offerMode()
+            val preflight = facts.umlPreflight
+            val status = preflight?.status()
+            val pageSize = preflight?.hostPageSizeBytes() ?: -1
+            val fullProfilePreflightPending = fullProfileVerdict?.isCreatable() == true &&
+                fullProfileWorkloadBlocker == null && preflight == null
+            val qaFullProfileSelectable = fullProfileVerdict != null && fullProfileWorkloadBlocker == null &&
+                status == StandalonePreflightStatus.READY && pageSize == QA_HOST_PAGE_SIZE_BYTES &&
+                fullProfileVerdict.allowsHostPageSize(pageSize)
+            val qaFullProfileEligible = qaFullProfileSelectable && fullProfileVerdict?.isCreatable() == true
+            val selectable = buildList {
+                addAll(verdict.selectableStrategies())
+                if (verdict.canCreateInstance() && (fullProfileVerdict != null ||
+                        model.selectedExecutionStrategy == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+                ) {
+                    add(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+                }
+                if (qaFullProfileSelectable) add(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+            }.distinct()
+            val offerMode = when {
+                qaFullProfileEligible -> ExecutionStrategyAdmissionEvaluator.OfferMode.CONDITIONAL_RECOMMENDED
+                qaFullProfileSelectable -> ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN
+                else -> verdict.offerMode()
             }
-            val defaultStrategy = if (qaFullProfileEligible) {
-                existingStrategy
-            } else {
-                verdict.defaultStrategy()
+            val defaultStrategy = when {
+                qaFullProfileEligible -> FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                fullProfileVerdict != null -> FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
+                else -> verdict.defaultStrategy()
             }
-            val selected = if (model.selectedExecutionStrategy != null &&
-                selectable.contains(model.selectedExecutionStrategy)
-            ) {
-                model.selectedExecutionStrategy!!
+            val explicitSelection = model.selectedExecutionStrategy?.takeIf { it in selectable }
+            val selected = explicitSelection ?: defaultStrategy
+            fun matrixFor(strategy: FullLinuxContract.ExecutionStrategy): FullLinuxContract.CapabilityMatrix =
+                when (strategy) {
+                    FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL -> verdict.umlCapabilityMatrix()
+                    existingStrategy -> verdict.existingStrategyCapabilities()
+                    else -> ExecutionStrategyPresentation.baselineMatrixFor(strategy)
+                }
+            val resolvedUmlProfile = if (qaFullProfileSelectable) {
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
             } else {
-                defaultStrategy
-            }
-            val activeMatrix = if (selected == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
-                verdict.umlCapabilityMatrix()
-            } else {
-                verdict.existingStrategyCapabilities()
+                null
             }
             val distroLabel = fullProfileVerdict?.let { candidateDistroName(it) }
             val candidateLabel = if (fullProfileVerdict?.distroId() == "arch") {
@@ -393,28 +419,44 @@ data class WizardUiState(
             } else {
                 ""
             }
-            val notice = when {
-                qaFullProfileEligible && candidateLabel != null ->
-                    "$candidateLabel 候选，仅供 4 KB 真机隔离验收。$policyNotice"
-                qaFullProfileEligible ->
-                    "QA 隔离通道已就绪（full-smp-arm64）：可选用独立用户态内核（需 >= 2 vCPU，支持原生 systemd 与 Docker Engine 功能控制面）。"
-                fullProfileVerdict?.requiredHostPageSizeBytes() == 4096 ->
-                    "${distroLabel ?: "UML 完整档"} 的 UML 完整档需要 4 KB 物理真机和隔离验收通道。${facts.umlPreflight?.detail().orEmpty()}"
+            val defaultNotice = when {
+                !verdict.canCreateInstance() -> verdict.userVisibleNotice()
+                qaFullProfileEligible -> {
+                    val distroName = WizardDistroCatalog.official.firstOrNull { it.id == model.distroId }?.name
+                        ?: model.distroId
+                    "$distroName ${fullProfileVerdict?.version().orEmpty()} 已通过 4 KB 物理设备的 UML 完整档隔离 QA 验证。预检和启动选项符合要求，建议用完整档新建实例。"
+                }
+                qaFullProfileSelectable && candidateLabel != null ->
+                    "$candidateLabel 候选，仅供 4 KB 真机隔离验收。新建实例默认使用软件模拟。$policyNotice"
+                fullProfilePreflightPending -> "正在检查 UML 完整档。等待预检结果，或选择兼容模式立即继续。"
+                fullProfileVerdict != null ->
+                    "${fullProfileWorkloadBlocker ?: fullProfilePreflightBlocker(status)} 新建实例默认使用软件模拟。"
+                !facts.isolatedQaFullProfileEnabled &&
+                    verdict.preflightVerdict().code() == ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED ->
+                    "新建实例沿用当前可用的执行策略。UML 完整档仅在 4 KB 物理设备的隔离 QA 通道开放。"
                 else -> verdict.userVisibleNotice()
+            }
+            val notice = when {
+                explicitSelection == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION &&
+                    (fullProfilePreflightPending || qaFullProfileEligible) ->
+                    "已选择兼容模式。新建实例将使用软件模拟。"
+                explicitSelection == FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION &&
+                    fullProfileVerdict != null -> "已选择硬件虚拟化。启动时会重新检查设备条件，必要时改用软件模拟。"
+                else -> defaultNotice
             }
             val strategyUi = ExecutionStrategyUi(
                 offerMode = offerMode,
                 defaultStrategy = defaultStrategy,
                 selectedStrategy = selected,
                 selectableStrategies = selectable,
-                activeCapabilityMatrix = activeMatrix,
+                activeCapabilityMatrix = matrixFor(selected),
                 umlCapabilityMatrix = verdict.umlCapabilityMatrix(),
-                preflightCode = if (qaFullProfileEligible) {
+                preflightCode = if (qaFullProfileSelectable) {
                     ExecutionPolicyContract.PreflightCode.READY
                 } else {
                     verdict.preflightVerdict().code()
                 },
-                fallbackReason = if (qaFullProfileEligible) {
+                fallbackReason = if (qaFullProfileSelectable) {
                     ExecutionPolicyContract.FallbackReason.NONE
                 } else {
                     verdict.fallbackReason()
@@ -423,17 +465,59 @@ data class WizardUiState(
                 unsupportedUmlCapabilities = ExecutionStrategyPresentation.unverifiedCapabilities(
                     verdict.umlCapabilityMatrix(),
                 ),
-                shouldShowCard = true,
-                resolvedUmlKernelProfile = if (qaFullProfileEligible) {
-                    UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
-                } else {
-                    null
-                },
+                shouldShowCard = verdict.canCreateInstance(),
+                resolvedUmlKernelProfile = resolvedUmlProfile,
+                hasExplicitSelection = explicitSelection != null,
+                awaitingDefaultPreflight = fullProfilePreflightPending && explicitSelection == null,
+                persistQemuDefault = fullProfileVerdict != null,
             )
             return StrategyProjection(
                 deviceFloorRefusal = if (verdict.canCreateInstance()) null else verdict.userVisibleNotice(),
                 strategyUi = strategyUi,
+                recommendation = WizardStrategyRecommendation(
+                    strategy = defaultStrategy.takeIf { verdict.canCreateInstance() && !fullProfilePreflightPending },
+                    kernelProfile = strategyUi.kernelProfileFor(defaultStrategy),
+                    matrix = matrixFor(defaultStrategy).takeIf { verdict.canCreateInstance() && !fullProfilePreflightPending },
+                    reason = defaultNotice,
+                ),
             )
+        }
+
+        private fun fullProfileBlocker(
+            model: InstanceCreationWizardModel,
+            facts: WizardFacts,
+            floor: DeviceCapabilityEvaluator.Assessment,
+            workload: ExecutionStrategyAdmissionEvaluator.WorkloadRequirements,
+            distro: UmlDistroCapabilityCatalog.DistroGateVerdict,
+        ): String? {
+            val preflight = facts.umlPreflight
+            val pageSize = preflight?.hostPageSizeBytes() ?: -1
+            return when {
+                !floor.canCreateFullLinuxInstance() -> floor.refusalReason() ?: "设备未满足实例创建条件。"
+                !facts.isolatedQaFullProfileEnabled -> "UML 完整档仅在 4 KB 物理设备的隔离 QA 通道开放。"
+                facts.recommendationRevoked -> "UML 完整档的新建推荐已撤回。"
+                !distro.canRunInQa(facts.distroCandidateValidationEnabled) -> "该发行版的 UML 完整档尚未通过验收。"
+                facts.deviceFloor == null -> "尚未确认宿主是否为 4 KB 物理设备。"
+                floor.emulatorNotice() != null -> "当前宿主为模拟器，UML 完整档仅在 4 KB 物理设备验证。"
+                pageSize == 16384 -> "当前宿主使用 16 KB 页，UML 完整档目前仅在 4 KB 物理设备验证。"
+                model.hardwareProfile.totalCores() < UmlLaunchSpec.MIN_SMP_VCPUS ->
+                    "UML 完整档至少需要 ${UmlLaunchSpec.MIN_SMP_VCPUS} 个 vCPU，当前宿主无法分配。"
+                workload.requiresDesktop() -> "已选择图形桌面，UML 完整档的桌面启动任务尚未验证。"
+                workload.requiresContainer() -> "已选择 Podman，UML 完整档的 Podman 启动任务尚未验证。"
+                workload.requiresGpu() -> "当前工作负载需要 GPU 加速，UML 完整档的 GPU 加速尚未验证。"
+                workload.requiresSharedDirectory() -> "已选择挂载共享目录，UML 完整档的共享目录尚未验证。"
+                workload.requiresEditor() -> "已选择编辑器，UML 完整档的编辑器启动任务尚未验证。"
+                else -> null
+            }
+        }
+
+        private fun fullProfilePreflightBlocker(status: StandalonePreflightStatus?): String = when (status) {
+            StandalonePreflightStatus.READY, StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE ->
+                "当前宿主页尺寸未通过 4 KB 隔离 QA 验证。"
+            StandalonePreflightStatus.TIMED_OUT -> "UML 完整档预检超时。"
+            StandalonePreflightStatus.ASSETS_MISSING -> "UML 完整档所需的启动资源缺失。"
+            StandalonePreflightStatus.UNAVAILABLE -> "当前设备的 UML 完整档预检未通过。"
+            StandalonePreflightStatus.INCOMPLETE, null -> "UML 完整档预检未确认可用。"
         }
 
         private val SYSTEMD_DISTROS = setOf(
@@ -449,7 +533,8 @@ data class WizardUiState(
             model: InstanceCreationWizardModel,
             manifest: DistroManifest?,
             minimumBootMb: Int?,
-            executionStrategy: ExecutionStrategyUi?,
+            fullUmlSelected: Boolean,
+            cpuCores: Int,
         ): HardwareBadge {
             if (manifest == null) {
                 return HardwareBadge.Error(WizardCopy.MANIFEST_MISSING)
@@ -459,14 +544,10 @@ data class WizardUiState(
             } catch (rejected: IllegalArgumentException) {
                 return HardwareBadge.Error(rejected.message ?: WizardCopy.MANIFEST_MISSING)
             }
-            if (executionStrategy?.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
-                executionStrategy.resolvedUmlKernelProfile ==
-                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64 &&
-                model.hardwareConfig.cpuCores() < UmlLaunchSpec.MIN_SMP_VCPUS
-            ) {
+            if (fullUmlSelected && cpuCores < UmlLaunchSpec.MIN_SMP_VCPUS) {
                 return HardwareBadge.Error("UML 完整档（SMP）至少需要 ${UmlLaunchSpec.MIN_SMP_VCPUS} 个 vCPU 核心")
             }
-            return when (model.safetyZone()) {
+            return when (model.hardwareProfile.evaluateOverallZone(cpuCores, model.hardwareConfig.ramMegabytes())) {
                 HostHardwareProfile.SafetyZone.GREEN -> HardwareBadge.Green
                 HostHardwareProfile.SafetyZone.YELLOW -> HardwareBadge.Yellow
                 HostHardwareProfile.SafetyZone.RED -> HardwareBadge.Error(
@@ -682,6 +763,7 @@ data class WizardFacts(
     val creationStatus: CreationStatusFacts? = null,
     /** W3-05 (R-05) 设备支持地板、独立 UML 预检与准入门禁证据（缺席时隐藏新卡，保持既有预览截图零漂移）。 */
     val deviceFloor: DeviceCapabilityEvaluator.Assessment? = null,
+    /** null 表示尚未收到结果。INCOMPLETE 表示探测已返回但未确认可用。 */
     val umlPreflight: ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight? = null,
     val promotionEvidence: ExecutionStrategyAdmissionEvaluator.PromotionEvidence? = null,
     val allowConditionalRecommendation: Boolean = false,
@@ -690,6 +772,7 @@ data class WizardFacts(
     val requiresGpuOverride: Boolean? = null,
     val isolatedQaFullProfileEnabled: Boolean = false,
     val distroCandidateValidationEnabled: Boolean = false,
+    val cpuCoresEdited: Boolean = false,
 )
 
 data class StorageUi(
@@ -736,7 +819,7 @@ data class HardwareUi(
     val badge: HardwareBadge,
     /** AVF 尚未授权时的「获取授权指引」入口可见性。 */
     val needsAuthEntry: Boolean,
-    /** W3-05 (R-05) 执行策略准入与能力矩阵只读投影；缺席时不在硬件步渲染。 */
+    /** 执行策略准入与能力矩阵；发行版、硬件和启动步共用。 */
     val executionStrategy: ExecutionStrategyUi? = null,
 )
 
@@ -779,13 +862,46 @@ data class ExecutionStrategyUi(
     val unsupportedUmlCapabilities: List<String>,
     val shouldShowCard: Boolean,
     val resolvedUmlKernelProfile: UmlDistroCapabilityCatalog.KernelProfile? = null,
+    val hasExplicitSelection: Boolean = false,
+    val awaitingDefaultPreflight: Boolean = false,
+    private val persistQemuDefault: Boolean = false,
 ) {
-    val activeStrategyBadge: String
-        get() = activeCapabilityMatrix.performanceBadge()
-
     val umlSelectable: Boolean
         get() = selectableStrategies.contains(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+
+    val creationExecutionIdentity: ExecutionPolicyContract.InstanceExecutionIdentity
+        get() {
+            val persistSelection = when (selectedStrategy) {
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL -> true
+                FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION -> hasExplicitSelection || persistQemuDefault
+                FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION -> false
+            }
+            return if (persistSelection && selectedStrategy in selectableStrategies) {
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                    selectedStrategy, StorageContract.RootVolumeFormat.RAW_SPARSE,
+                )
+            } else {
+                ExecutionPolicyContract.InstanceExecutionIdentity.legacyAbsent()
+            }
+        }
+
+    internal fun kernelProfileFor(strategy: FullLinuxContract.ExecutionStrategy): String? =
+        if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            UmlKernelPayloadContract.descriptorFor(
+                resolvedUmlKernelProfile ?: UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+            ).profileId()
+        } else {
+            null
+        }
 }
+
+/** Recommendation for a fresh wizard using the current host and default startup tasks. */
+data class WizardStrategyRecommendation(
+    val strategy: FullLinuxContract.ExecutionStrategy?,
+    val kernelProfile: String?,
+    val matrix: FullLinuxContract.CapabilityMatrix?,
+    val reason: String,
+)
 
 data class StartupUi(
     val username: String,

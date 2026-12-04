@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.captureRoboImage
+import io.github.nyzeep.orchestella.InstanceCreationWizardModel.CreationStep
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
@@ -21,10 +22,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * UI-12 向导金样（新增基线，只录向导）：四步 + 创建中 + 恢复保留态 +
- * 存储不足 E-STORAGE-FULL 文案态。全部使用设计态夹具（WizardPreviewStates），
- * 不跑探测链；输出到 `src/test/screenshots/ui3/wizard/`，与既有 ui3 golden
- * 约定一致。
+ * 向导金样覆盖四步设计态、创建与错误状态，以及由生产投影生成的 4 KB QA 默认策略。
+ * 输出到 `src/test/screenshots/ui3/wizard/`。
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -37,6 +36,14 @@ class WizardScreenshotTest {
     @Test
     fun step1StorageDark() {
         capture(name = "step1-storage-dark", state = WizardPreviewStates.storage)
+    }
+
+    @Test
+    fun step1StorageQaUmlDefaultDark() {
+        capture(
+            name = "step1-storage-qa-uml-default-dark",
+            state = WizardQualifiedQaFixture.state(CreationStep.STEP_STORAGE),
+        )
     }
 
     @Test
@@ -57,6 +64,14 @@ class WizardScreenshotTest {
     @Test
     fun step4StartupDark() {
         capture(name = "step4-startup-dark", state = WizardPreviewStates.startup)
+    }
+
+    @Test
+    fun step4StartupQaUmlDefaultDark() {
+        capture(
+            name = "step4-startup-qa-uml-default-dark",
+            state = WizardQualifiedQaFixture.state(CreationStep.STEP_STARTUP_TASKS),
+        )
     }
 
     @Test

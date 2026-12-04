@@ -1,0 +1,112 @@
+package io.github.nyzeep.orchestella.ui.screens.wizard
+
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.InstanceCreationWizardModel
+import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
+import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35], qualifiers = "zh-rCN-w360dp-h800dp-mdpi")
+class WizardRuntimeStrategyScreenTest {
+
+    @get:Rule
+    val compose = createAndroidComposeRule(ComponentActivity::class.java)
+
+    @Test
+    fun qualifiedDistroPreviewsUmlAndQemuCanBeKeptFromTheStartupStep() {
+        val controller = PreviewController(WizardQualifiedQaFixture.model(), WizardQualifiedQaFixture.facts)
+        compose.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                WizardScreen(controller = controller, onExit = {})
+            }
+        }
+        compose.onNodeWithText("UML 独立内核（完整档 SMP）").assertIsDisplayed()
+        compose.onNodeWithText("纯终端").assertIsDisplayed()
+        repeat(2) { compose.onNodeWithTag("wizard:next").performClick() }
+        compose.onNodeWithText(compose.activity.getString(R.string.wizard_config_vcpu_info, 2)).assertIsDisplayed()
+        compose.onNodeWithTag("wizard:next").assertIsEnabled().performClick()
+
+        compose.onNodeWithTag("wizard:strategy-option:USER_MODE_KERNEL").assertIsSelected()
+        compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").performClick()
+        compose.onNodeWithText("QEMU 软件模拟").assertIsDisplayed()
+        compose.onNodeWithTag("wizard:create").assertIsEnabled()
+
+        compose.onNodeWithTag("wizard:prev").performClick()
+        compose.onNodeWithTag("wizard:next").performClick()
+        compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").assertIsSelected()
+    }
+
+    @Test
+    fun pendingFullProfileWaitsForPreflightUnlessQemuIsExplicitlySelected() {
+        val controller = PreviewController(
+            WizardQualifiedQaFixture.model(InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS),
+            WizardQualifiedQaFixture.facts.copy(umlPreflight = null),
+        )
+        compose.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                WizardScreen(controller = controller, onExit = {})
+            }
+        }
+
+        val create = compose.onNodeWithTag("wizard:create")
+        create.assertIsNotEnabled()
+        compose.onNodeWithText("正在检查 UML 完整档", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").performClick()
+        create.assertIsEnabled()
+
+        compose.runOnIdle {
+            controller.selectExecutionStrategy(null)
+        }
+        create.assertIsNotEnabled()
+        compose.runOnIdle {
+            controller.updateFacts(WizardQualifiedQaFixture.facts)
+        }
+        create.assertIsEnabled()
+        compose.onNodeWithTag("wizard:strategy-option:USER_MODE_KERNEL").assertIsSelected()
+    }
+
+    private class PreviewController(
+        private val model: InstanceCreationWizardModel,
+        private var facts: WizardFacts,
+    ) : WizardScreenModel by WizardScreenModelStub(WizardUiState.of(model, facts)) {
+        private val projected = mutableStateOf(WizardUiState.of(model, facts))
+        override val state: State<WizardUiState> get() = projected
+
+        override fun goNext() {
+            model.nextStep()
+            projected.value = WizardUiState.of(model, facts)
+        }
+
+        override fun goBack() {
+            model.previousStep()
+            projected.value = WizardUiState.of(model, facts)
+        }
+
+        override fun selectExecutionStrategy(strategy: FullLinuxContract.ExecutionStrategy?) {
+            model.selectExecutionStrategy(strategy)
+            projected.value = WizardUiState.of(model, facts)
+        }
+
+        fun updateFacts(facts: WizardFacts) {
+            this.facts = facts
+            projected.value = WizardUiState.of(model, facts)
+        }
+    }
+}

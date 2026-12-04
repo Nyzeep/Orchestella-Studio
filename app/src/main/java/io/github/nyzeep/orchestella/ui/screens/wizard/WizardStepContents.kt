@@ -43,15 +43,16 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.GpuDeviceModelProbeOwner
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.R
-import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
@@ -62,6 +63,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Divider
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityBadge
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icon
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icons
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SwitchRow
@@ -93,6 +95,7 @@ fun StorageStepContent(
     controller: WizardScreenModel,
     onPickSharedDir: () -> Unit,
 ) {
+    ExecutionStrategyCard(state = state, controller = controller)
     WizardAvfCard(state = state, controller = controller)
 
     DistroSelectionCard(
@@ -144,12 +147,14 @@ private fun WizardAvfCard(state: WizardUiState, controller: WizardScreenModel) {
                 )
             }
         }
-        Spacer(Modifier.height(Oe3Spacing.xxs))
-        Text(
-            text = state.avf.summary,
-            style = Oe3Typography.style(Oe3TextRole.Body),
-            color = colors.onSurfaceVariant.oe3Color(),
-        )
+        if (state.avf.summary.isNotBlank()) {
+            Spacer(Modifier.height(Oe3Spacing.xxs))
+            Text(
+                text = state.avf.summary,
+                style = Oe3Typography.style(Oe3TextRole.Body),
+                color = colors.onSurfaceVariant.oe3Color(),
+            )
+        }
         val fadeSpec = tween<Float>(
             Oe3ThemeValues.motion.pageFade.durationMillis,
             easing = Oe3ThemeValues.motion.pageFade.easing,
@@ -720,29 +725,27 @@ fun HardwareStepContent(state: WizardUiState, controller: WizardScreenModel) {
         }
     }
 
-    state.hardware.executionStrategy?.takeIf { it.shouldShowCard }?.let { strategyUi ->
-        ExecutionStrategyCard(
-            strategyUi = strategyUi,
-            isCreating = state.isCreating,
-            onSelect = controller::selectExecutionStrategy,
-        )
-    }
+    ExecutionStrategyCard(state = state, controller = controller)
 }
 
-/**
- * W3-05 (R-05) 执行策略与能力矩阵卡：复用 [FullLinuxContract.CapabilityMatrix] 单源，
- * 仅在准入门禁与 CLI 能力交集全过时开放独立 UML 选择，其余情形诚实保留既有策略并写明原因。
- */
+/** 发行版预告、硬件配置与创建确认共用同一执行策略。 */
 @Composable
 private fun ExecutionStrategyCard(
-    strategyUi: ExecutionStrategyUi,
-    isCreating: Boolean,
-    onSelect: (FullLinuxContract.ExecutionStrategy?) -> Unit,
+    state: WizardUiState,
+    controller: WizardScreenModel,
+    hardwareError: String? = null,
 ) {
+    val strategyUi = state.hardware.executionStrategy?.takeIf { it.shouldShowCard } ?: return
+    val identity = ExecutionStrategyPresentation.forStrategy(
+        strategyUi.selectedStrategy,
+        strategyUi.kernelProfileFor(strategyUi.selectedStrategy),
+        strategyUi.activeCapabilityMatrix,
+    )
     val colors = Oe3ThemeValues.colors
     Oe3Card(
         modifier = Modifier
             .fillMaxWidth()
+            .semantics { testTagsAsResourceId = true }
             .testTag("wizard:execution-strategy-card"),
     ) {
         Text(
@@ -751,40 +754,11 @@ private fun ExecutionStrategyCard(
             color = colors.onSurface.oe3Color(),
         )
         Spacer(Modifier.height(Oe3Spacing.xxs))
-        Text(
-            text = stringResource(R.string.wizard_strategy_active_prefix, strategyUi.activeStrategyBadge),
-            style = Oe3Typography.style(Oe3TextRole.BodyStrong),
-            color = colors.primary.oe3Color(),
-            modifier = Modifier.testTag("wizard:execution-strategy-badge"),
-        )
-        if (strategyUi.selectableStrategies.size > 1) {
-            Spacer(Modifier.height(Oe3Spacing.xs))
-            @OptIn(ExperimentalLayoutApi::class)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
-                verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
-            ) {
-                strategyUi.selectableStrategies.forEach { strategy ->
-                    val label = when (strategy) {
-                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL ->
-                            if (strategyUi.offerMode == ExecutionStrategyAdmissionEvaluator.OfferMode.CONDITIONAL_RECOMMENDED) {
-                                stringResource(R.string.strategy_uml_cli_recommended)
-                            } else {
-                                stringResource(R.string.strategy_uml_cli_optin)
-                            }
-                        FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION ->
-                            stringResource(R.string.strategy_avf_label)
-                        FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION ->
-                            stringResource(R.string.strategy_qemu_label)
-                    }
-                    Oe3Chip(
-                        label = label,
-                        selected = strategyUi.selectedStrategy == strategy,
-                        onClick = { onSelect(strategy) },
-                        enabled = !isCreating,
-                    )
-                }
-            }
+        if (!strategyUi.awaitingDefaultPreflight) {
+            Oe3RuntimeIdentityBadge(
+                identity = identity,
+                modifier = Modifier.testTag("wizard:execution-strategy-badge"),
+            )
         }
         if (strategyUi.notice.isNotBlank()) {
             Spacer(Modifier.height(Oe3Spacing.xs))
@@ -795,24 +769,51 @@ private fun ExecutionStrategyCard(
                 modifier = Modifier.testTag("wizard:execution-strategy-notice"),
             )
         }
-        Spacer(Modifier.height(Oe3Spacing.xs))
-        Text(
-            text = stringResource(
-                R.string.wizard_strategy_capabilities_prefix,
-                "${strategyUi.activeCapabilityMatrix.graphicsBadge()} · ${strategyUi.activeCapabilityMatrix.gpuBadge()}",
-            ),
-            style = Oe3Typography.style(Oe3TextRole.Caption),
-            color = colors.onSurfaceVariant.oe3Color(),
-        )
-        Text(
-            text = stringResource(
-                R.string.wizard_strategy_unverified_prefix,
-                strategyUi.unsupportedUmlCapabilities.joinToString("、"),
-            ),
-            style = Oe3Typography.style(Oe3TextRole.Caption),
-            color = colors.onSurfaceVariant.oe3Color(),
-            modifier = Modifier.testTag("wizard:execution-strategy-unsupported"),
-        )
+        if (strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+            strategyUi.resolvedUmlKernelProfile == null && strategyUi.unsupportedUmlCapabilities.isNotEmpty()
+        ) {
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Text(
+                text = stringResource(
+                    R.string.wizard_strategy_unverified_prefix,
+                    strategyUi.unsupportedUmlCapabilities.joinToString("、"),
+                ),
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.onSurfaceVariant.oe3Color(),
+            )
+        }
+        if (strategyUi.selectableStrategies.size > 1 || strategyUi.awaitingDefaultPreflight) {
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+            ) {
+                strategyUi.selectableStrategies.forEach { strategy ->
+                    val option = ExecutionStrategyPresentation.forStrategy(strategy, strategyUi.kernelProfileFor(strategy))
+                    val label = if (strategy == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION) {
+                        "${option.label}（兼容模式）"
+                    } else {
+                        option.compactLabel
+                    }
+                    Oe3Chip(
+                        label = label,
+                        selected = !strategyUi.awaitingDefaultPreflight && strategyUi.selectedStrategy == strategy,
+                        onClick = { controller.selectExecutionStrategy(strategy) },
+                        enabled = !state.isCreating,
+                        modifier = Modifier.testTag("wizard:strategy-option:${strategy.name}"),
+                    )
+                }
+            }
+        }
+        if (hardwareError != null) {
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Text(
+                text = hardwareError,
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colorResource(R.color.zone_red),
+            )
+        }
     }
 }
 
@@ -845,6 +846,11 @@ private fun StepperRow(
 
 @Composable
 fun StartupStepContent(state: WizardUiState, controller: WizardScreenModel) {
+    ExecutionStrategyCard(
+        state = state,
+        controller = controller,
+        hardwareError = (state.hardware.badge as? HardwareBadge.Error)?.message,
+    )
     IdentityCard(state = state, controller = controller)
     OptionalFeaturesCard(state = state, controller = controller)
     // 进行中的进度面板在摘要卡之前：创建中的用户先看活进度，再看静态摘要。

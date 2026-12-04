@@ -1,0 +1,84 @@
+package io.github.nyzeep.orchestella.ui.oe3.components
+
+import android.graphics.drawable.GradientDrawable
+import android.widget.TextView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
+import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Typography
+import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+
+/** Passive badge. The containing screen or strategy control owns any interaction. */
+@Composable
+fun Oe3RuntimeIdentityBadge(
+    identity: RuntimeIdentity,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val colors = Oe3ThemeValues.colors
+    val fill = runtimeBadgeFill(identity, colors, ContextCompat.getColor(LocalContext.current, R.color.status_running))
+    val ink = ThemeColors.onColor(fill).oe3Color()
+    Column(
+        modifier = modifier
+            .background(fill.oe3Color(), Oe3Shapes.pill)
+            .heightIn(min = Oe3Sizes.sectionActionVisual)
+            .padding(horizontal = Oe3Spacing.md, vertical = Oe3Spacing.xs),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = if (compact) identity.compactLabel else identity.label,
+            style = Oe3Typography.style(Oe3TextRole.BodyStrong),
+            color = ink,
+        )
+        if (identity.graphicsLabel != null) {
+            Text(
+                text = identity.graphicsLabel,
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = ink,
+            )
+        }
+    }
+}
+
+/** Native rendering for the detail and terminal headers. Callers own the text layout. */
+object Oe3RuntimeIdentityView {
+    @JvmStatic
+    fun bind(view: TextView, identity: RuntimeIdentity, text: String = identity.label) {
+        val store = ThemeStore(view.context)
+        val colors = Oe3Colors.resolve(store.resolve(), store.uiPureBlack())
+        val fill = runtimeBadgeFill(identity, colors, ContextCompat.getColor(view.context, R.color.status_running))
+        ThemeApplier.setRole(view, ThemeApplier.Role.PRESERVE)
+        view.background = GradientDrawable().apply {
+            cornerRadius = view.resources.getDimension(R.dimen.oe_btn_pill_radius)
+            setColor(fill)
+        }
+        view.setTextColor(ThemeColors.onColor(fill))
+        view.text = text
+    }
+}
+
+private fun runtimeBadgeFill(identity: RuntimeIdentity, colors: Oe3ColorTokens, success: Int): Int =
+    when (identity.strategy) {
+        ExecutionStrategy.USER_MODE_KERNEL -> colors.primary
+        ExecutionStrategy.HARDWARE_VIRTUALIZATION -> success
+        ExecutionStrategy.SOFTWARE_VIRTUALIZATION, null -> colors.surfaceHigh
+    }

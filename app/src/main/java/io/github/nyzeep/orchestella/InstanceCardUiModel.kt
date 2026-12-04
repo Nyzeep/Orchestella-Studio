@@ -38,18 +38,18 @@ data class InstanceCardUiModel(
     val canDelete: Boolean,
     val hasCrashDiagnostic: Boolean,
     val crashDiagnostic: InstanceLifecycle.CrashDiagnostic?,
-    val explicitStrategyBadge: String? = null,
+    val runtimeIdentity: ExecutionStrategyPresentation.RuntimeIdentity,
 ) {
     companion object {
         @JvmOverloads
         fun from(
             instance: InstanceLifecycle.Instance,
-            strategyBadge: String = "QEMU 软模拟",
             supportsDesktop: Boolean = false,
             guestIp: String? = null,
             capabilityMatrix: FullLinuxContract.CapabilityMatrix? = null,
             gpuAccelerationStatus: GpuAccelerationStatus? = null,
             gpuCapability: GpuCapabilityEvaluator.Assessment? = null,
+            session: ExecutionSession? = null,
         ): InstanceCardUiModel {
             val distroId = instance.distro().id()
             val distroDisplayName = distroId.replaceFirstChar { it.uppercase() }
@@ -63,7 +63,7 @@ data class InstanceCardUiModel(
             val isProvisioning = state == InstanceLifecycle.State.PROVISIONING
 
             val stateBadgeText = when (state) {
-                InstanceLifecycle.State.RUNNING -> "● 运行中 · $strategyBadge"
+                InstanceLifecycle.State.RUNNING -> "● 运行中"
                 InstanceLifecycle.State.STOPPED -> "■ 已停止"
                 InstanceLifecycle.State.CRASHED -> "▲ 异常终止（可重新启动或查看诊断）"
                 InstanceLifecycle.State.INTERRUPTED -> "⚠️ 运行中断"
@@ -86,19 +86,11 @@ data class InstanceCardUiModel(
             val cpuCores = hw?.cpuCores() ?: 2
             val ramMb = hw?.ramMegabytes() ?: 2048
             val diskGb = (hw?.diskCapacityBytes() ?: (8L * 1024L * 1024L * 1024L)).let { (it / (1024L * 1024L * 1024L)).toInt() }
-            val gpuSession = if (isRunning && gpuAccelerationStatus == null) {
-                ExecutionSessionRegistry.get(instance.id())
-            } else {
-                null
-            }
-            val gpuStatus = if (isRunning) {
-                gpuAccelerationStatus ?: gpuSession?.gpuAccelerationStatus()
-            } else {
-                null
-            }
+            val liveMatrix = session?.capabilityMatrix() ?: capabilityMatrix.takeIf { isRunning }
+            val gpuStatus = if (isRunning) gpuAccelerationStatus ?: session?.gpuAccelerationStatus() else null
             // ACTIVE reports device wiring. The badge also requires verified guest rendering.
             val gpuEnabled = gpuStatus?.gpuDeviceActive() == true &&
-                (gpuSession?.capabilityMatrix() ?: capabilityMatrix)?.supportsGpuAcceleration() == true &&
+                liveMatrix?.supportsGpuAcceleration() == true &&
                 (gpuCapability ?: GpuCapabilityEvaluator.evaluate(
                     VirglJniBridge.isAvailable(),
                     GpuDeviceModelProbeOwner.supportedOrConservativeFalse(),
@@ -120,8 +112,10 @@ data class InstanceCardUiModel(
             }
 
             val strategyDecl = instance.executionIdentity().strategy()
-            val explicitStrategyBadge = ExecutionStrategyPresentation.explicitStrategyBadge(strategyDecl)
-            val matrixSupportsDesktop = capabilityMatrix?.supportsRfbDisplay()
+            val runtimeIdentity = ExecutionStrategyPresentation.presentInstance(
+                instance, liveMatrix, session?.kernelProfile(),
+            )
+            val matrixSupportsDesktop = liveMatrix?.supportsRfbDisplay()
                 ?: ExecutionStrategyPresentation.strategySupportsGraphics(strategyDecl.strategy())
             val effectiveCanLaunchDesktop =
                 DesktopEntryPolicy.canLaunchDesktop(isRunning, supportsDesktop) &&
@@ -153,7 +147,7 @@ data class InstanceCardUiModel(
                 canDelete = isStopped || isCreated || isCrashed,
                 hasCrashDiagnostic = instance.crashDiagnostic() != null,
                 crashDiagnostic = instance.crashDiagnostic(),
-                explicitStrategyBadge = explicitStrategyBadge,
+                runtimeIdentity = runtimeIdentity,
             )
         }
     }

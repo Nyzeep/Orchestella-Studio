@@ -19,6 +19,7 @@ import androidx.test.uiautomator.Direction;
 import androidx.test.uiautomator.StaleObjectException;
 import androidx.test.uiautomator.UiDevice;
 import androidx.test.uiautomator.UiObject2;
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy;
 import io.github.nyzeep.orchestella.W0204ScrollGeometry.Move;
 import io.github.nyzeep.orchestella.W0204ScrollGeometry.Position;
 import io.github.nyzeep.orchestella.W0204ScrollGeometry.Search;
@@ -180,7 +181,7 @@ final class W0204UiDriver {
     static void clickText(UiDevice ui, String text, long timeoutMs) {
         // The existing W0105 entry point also opens lazy distro cards by title.
         if (isDistroTitle(text)) {
-            scrollToAndClick(ui, null, By.text(text), "text not found for click: " + text, timeoutMs, true);
+            scrollToTarget(ui, null, By.text(text), "text not found for click: " + text, timeoutMs, true, true);
             return;
         }
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
@@ -239,19 +240,50 @@ final class W0204UiDriver {
      */
     static void scrollToAndClickText(
             UiDevice ui, String anchorText, String text, long timeoutMs) {
-        scrollToAndClick(ui, anchorText, By.text(text), "text not found after scroll: " + text,
-                timeoutMs, isDistroTitle(text));
+        scrollToTarget(ui, anchorText, By.text(text), "text not found after scroll: " + text,
+                timeoutMs, isDistroTitle(text), true);
     }
 
     /** Scrolls until text containing {@code fragment} is visible, then clicks it; fails closed. */
     static void scrollToAndClickTextContains(UiDevice ui, String fragment, long timeoutMs) {
-        scrollToAndClick(ui, null, By.textContains(fragment),
-                "text fragment not found after scroll: " + fragment, timeoutMs, isDistroTitle(fragment));
+        scrollToTarget(ui, null, By.textContains(fragment), "text fragment not found after scroll: " + fragment,
+                timeoutMs, isDistroTitle(fragment), true);
     }
 
-    private static void scrollToAndClick(
+    static UiObject2 tryScrollToText(UiDevice ui, String text, long timeoutMs) {
+        return scrollToTarget(ui, null, By.text(text), "text not found after scroll: " + text,
+                timeoutMs, false, false);
+    }
+
+    static void selectWizardStrategy(UiDevice ui, ExecutionStrategy strategy, long timeoutMs) {
+        scrollToTarget(ui, "执行策略与能力边界", wizardStrategyOption(strategy),
+                "wizard strategy option not found: " + strategy, timeoutMs, false, true);
+        requireWizardStrategySelected(ui, strategy, timeoutMs);
+    }
+
+    static void requireWizardStrategySelected(UiDevice ui, ExecutionStrategy strategy, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        BySelector selector = wizardStrategyOption(strategy);
+        while (SystemClock.elapsedRealtime() < deadline) {
+            try {
+                UiObject2 option = ui.findObject(selector);
+                if (option != null && option.isSelected()) return;
+            } catch (StaleObjectException stale) {
+                // Compose may replace the selected option as the preflight completes.
+            }
+            SystemClock.sleep(POLL_INTERVAL_MS);
+        }
+        throw new IllegalStateException("wizard strategy is not selected: " + strategy
+                + "; visible=" + visibleTexts(ui, 80));
+    }
+
+    private static BySelector wizardStrategyOption(ExecutionStrategy strategy) {
+        return By.res("wizard:strategy-option:" + strategy.name());
+    }
+
+    private static UiObject2 scrollToTarget(
             UiDevice ui, String anchorText, BySelector selector, String notFound, long timeoutMs,
-            boolean distroPage) {
+            boolean distroPage, boolean click) {
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         long nextScrollAt = SystemClock.elapsedRealtime() + SCROLL_SETTLE_MS;
         boolean reachedBoundary = false;
@@ -263,8 +295,8 @@ final class W0204UiDriver {
                 Rect bounds = target == null ? null : target.getVisibleBounds();
                 Position position = positionOf(viewport, bounds);
                 if (position == Position.VISIBLE) {
-                    if (ui.click(bounds.centerX(), bounds.centerY())) {
-                        return;
+                    if (!click || ui.click(bounds.centerX(), bounds.centerY())) {
+                        return target;
                     }
                 } else if (SystemClock.elapsedRealtime() >= nextScrollAt) {
                     Move move = search.next(position, reachedBoundary);
@@ -279,7 +311,8 @@ final class W0204UiDriver {
             }
             SystemClock.sleep(POLL_INTERVAL_MS);
         }
-        throw new IllegalStateException(notFound + "; visible=" + visibleTexts(ui, 80));
+        if (click) throw new IllegalStateException(notFound + "; visible=" + visibleTexts(ui, 80));
+        return null;
     }
 
     static void swipeUp(UiDevice ui) {

@@ -5,6 +5,7 @@ import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -28,6 +29,7 @@ import io.github.nyzeep.orchestella.ui.design.components.OeDialogs;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
 import io.github.nyzeep.orchestella.ui.design.tokens.OeTypeRole;
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityView;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors;
 import io.github.nyzeep.orchestella.ui.theme.AppTheme;
@@ -60,6 +62,7 @@ public class TerminalActivity extends ComponentActivity {
      * to run it and against which prompt.
      */
     public static final String EXTRA_COMMAND_DRAFT = "commandDraft";
+    private static final String STATE_INSTANCE_ID = "terminalInstanceId";
 
     /**
      * W1-05 (T-14): single-batch budget for the coalescing UI buffer. A stalled
@@ -127,6 +130,7 @@ public class TerminalActivity extends ComponentActivity {
      * overlay that costs zero layout height and dims itself when idle.
      */
     private TextView floatingSessionChip;
+    private ExecutionStrategyPresentation.RuntimeIdentity sessionRuntimeIdentity;
     private final Runnable dimSessionChip = () -> {
         if (floatingSessionChip != null) floatingSessionChip.setAlpha(0.38f);
     };
@@ -160,8 +164,12 @@ public class TerminalActivity extends ComponentActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-        bridgeToken = getIntent().getStringExtra("bridgeToken");
-        instanceId = getIntent().getStringExtra("instanceId");
+        String requestedId = getIntent().getStringExtra("instanceId");
+        String restoredId = savedInstanceState != null ? savedInstanceState.getString(STATE_INSTANCE_ID) : null;
+        instanceId = restoredId != null ? restoredId : requestedId;
+        if (restoredId == null || restoredId.equals(requestedId)) {
+            bridgeToken = getIntent().getStringExtra("bridgeToken");
+        }
         commandDraft = getIntent().getStringExtra(EXTRA_COMMAND_DRAFT);
         // Direct launch (desktop shortcut / notification) may carry no instanceId.
         // The store read used to run synchronously here on the main thread; since
@@ -238,6 +246,8 @@ public class TerminalActivity extends ComponentActivity {
         floatingSessionChip = new TextView(this);
         OeLegacyViewStyle.text(floatingSessionChip, OeTypeRole.Caption);
         floatingSessionChip.setSingleLine(true);
+        floatingSessionChip.setEllipsize(TextUtils.TruncateAt.END);
+        floatingSessionChip.setMaxWidth(dpToPx(180));
         floatingSessionChip.setGravity(Gravity.CENTER);
         floatingSessionChip.setPadding(dpToPx(10), dpToPx(4), dpToPx(10), dpToPx(4));
         applyChromeColors(themeStore.resolve());
@@ -291,8 +301,9 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onSessionSelected(TerminalSessionInstance targetSession) {
-                if (multiManager != null && instanceId != null) {
-                    multiManager.switchActiveSession(instanceId, targetSession.getSessionId());
+                if (!targetSession.getInstanceId().equals(instanceId)
+                        || !multiManager.switchActiveSession(instanceId, targetSession.getSessionId())) {
+                    return;
                 }
                 if (drawerLayout != null) {
                     drawerLayout.closeDrawer(GravityCompat.END);
@@ -323,8 +334,8 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onSessionRenamed(TerminalSessionInstance targetSession, String newTitle) {
-                if (multiManager != null && instanceId != null) {
-                    multiManager.renameSession(instanceId, targetSession.getSessionId(), newTitle);
+                if (targetSession.getInstanceId().equals(instanceId)
+                        && multiManager.renameSession(instanceId, targetSession.getSessionId(), newTitle)) {
                     TerminalSessionInstance currentActive = multiManager.getActiveSession(instanceId);
                     updateSessionChip(currentActive);
                     if (drawerPanel != null) {
@@ -335,7 +346,7 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onSessionClosed(TerminalSessionInstance targetSession) {
-                if (multiManager != null && instanceId != null) {
+                if (targetSession.getInstanceId().equals(instanceId)) {
                     boolean wasActive = targetSession.getSessionId().equals(
                             multiManager.getActiveSession(instanceId) != null
                                     ? multiManager.getActiveSession(instanceId).getSessionId()
@@ -621,8 +632,13 @@ public class TerminalActivity extends ComponentActivity {
         Oe3ColorTokens colors = Oe3Colors.INSTANCE.resolve(theme, theme.isDark() && themeStore.uiPureBlack());
         float pillRadius = getResources().getDimension(R.dimen.oe_btn_pill_radius);
         if (floatingSessionChip != null) {
-            floatingSessionChip.setTextColor(colors.getOnSurface());
-            floatingSessionChip.setBackground(chromeSurface(colors.getSurfaceRaised(), pillRadius));
+            if (sessionRuntimeIdentity == null) {
+                floatingSessionChip.setTextColor(colors.getOnSurface());
+                floatingSessionChip.setBackground(chromeSurface(colors.getSurfaceRaised(), pillRadius));
+            } else {
+                Oe3RuntimeIdentityView.bind(floatingSessionChip, sessionRuntimeIdentity,
+                        floatingSessionChip.getText().toString());
+            }
         }
         if (offlineCardView != null) offlineCardView.setBackgroundColor(colors.getBackground());
         if (offlineCardSurface != null) {
@@ -874,7 +890,10 @@ public class TerminalActivity extends ComponentActivity {
                 detachTerminalListener();
                 terminalConnected = false;
                 this.instanceId = newInstanceId;
+                bridgeToken = null;
                 session = null;
+                sessionRuntimeIdentity = null;
+                floatingSessionChip.setVisibility(View.GONE);
                 stickyStateMachine.reset();
                 if (terminalView != null) {
                     terminalView.setTerminalInputEnabled(false);
@@ -906,6 +925,12 @@ public class TerminalActivity extends ComponentActivity {
                 else dispatch.run();
             }
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(STATE_INSTANCE_ID, instanceId);
     }
 
     @Override
@@ -956,7 +981,10 @@ public class TerminalActivity extends ComponentActivity {
             switch (result.status()) {
                 case ATTACHED:
                     captureBridgeToken(result.instance());
-                    showTerminalSession(result.sessionHolder());
+                    PersistentTerminalSessionPool.SessionHolder holder = result.sessionHolder();
+                    boolean consoleConnected = holder.isAlive();
+                    updateRuntimeIdentity(result.instance(), holder, consoleConnected);
+                    showTerminalSession(holder, consoleConnected);
                     break;
                 case OFFLINE:
                     captureBridgeToken(result.instance());
@@ -982,7 +1010,27 @@ public class TerminalActivity extends ComponentActivity {
         }
     }
 
-    private void showTerminalSession(PersistentTerminalSessionPool.SessionHolder holder) {
+    private void updateRuntimeIdentity(InstanceLifecycle.Instance instance,
+            PersistentTerminalSessionPool.SessionHolder holder, boolean consoleConnected) {
+        ExecutionSession owner = holder != null && holder.hasOwner() ? holder.rawSession() : null;
+        ExecutionStrategyPresentation.RuntimeIdentity identity = ExecutionStrategyPresentation.forInstance(instance, owner);
+        String label = identity.getLabel();
+        if (owner == null) {
+            sessionRuntimeIdentity = null;
+            if (identity.getStrategy() != null) {
+                label = getString(R.string.terminal_drawer_saved_runtime, label);
+            }
+            drawerPanel.setRuntimeIdentitySubtitle(TextUtils.isEmpty(instanceId) ? null : label);
+            return;
+        }
+        sessionRuntimeIdentity = identity;
+        drawerPanel.setRuntimeIdentitySubtitle(consoleConnected
+                ? identity.getLabelWithGraphics()
+                : getString(R.string.terminal_drawer_disconnected_runtime, label,
+                        getString(R.string.terminal_connection_disconnected)));
+    }
+
+    private void showTerminalSession(PersistentTerminalSessionPool.SessionHolder holder, boolean consoleConnected) {
         if (offlineCardView != null) {
             offlineCardView.setVisibility(View.GONE);
         }
@@ -999,16 +1047,17 @@ public class TerminalActivity extends ComponentActivity {
             floatingSessionChip.setVisibility(View.VISIBLE);
         }
 
+        TerminalSessionInstance selected = null;
         if (instanceId != null) {
             if (multiManager == null) {
                 multiManager = MultiTerminalSessionManager.getInstance();
             }
-            TerminalSessionInstance active = multiManager.getActiveSession(instanceId);
-            if (active == null) {
-                active = multiManager.createSession(instanceId, "终端 1");
+            selected = multiManager.getActiveSession(instanceId);
+            if (selected == null) {
+                selected = multiManager.createSession(instanceId, "终端 1");
                 String snapshot = holder.getTranscript();
                 if (snapshot != null && !snapshot.isEmpty()) {
-                    active.appendOutput(snapshot);
+                    selected.appendOutput(snapshot);
                 }
             }
             // W1-05 (T-14): every session of the instance renders the console's
@@ -1020,7 +1069,6 @@ public class TerminalActivity extends ComponentActivity {
             for (TerminalSessionInstance candidate : multiManager.listSessions(instanceId)) {
                 candidate.bindScreenModel(holder.getScreenModel());
             }
-            updateSessionChip(active);
             if (drawerPanel != null) {
                 drawerPanel.refresh();
             }
@@ -1028,11 +1076,12 @@ public class TerminalActivity extends ComponentActivity {
 
         if (session != holder.rawSession()) bridgeStatus = "正在启动";
         session = holder.rawSession();
-        terminalConnected = true;
-        terminalView.setTerminalInputEnabled(true);
+        terminalConnected = consoleConnected;
+        terminalView.setTerminalInputEnabled(consoleConnected);
         terminalView.startCursorBlink();
-        offerCommandDraftOnce();
+        if (consoleConnected) offerCommandDraftOnce();
         if (attachedHolder == holder) {
+            updateSessionChip(selected);
             scheduleTerminalResize();
             return;
         }
@@ -1099,20 +1148,20 @@ public class TerminalActivity extends ComponentActivity {
             });
         };
         attachedHolder = holder;
+        updateSessionChip(selected);
         sessionDeathHandled.set(false);
         holder.setSessionEndListener(id -> ui.post(() -> {
             if (generation != bindingGeneration || attachedHolder != holder) return;
             if (!holder.hasOwner() || sessionDeathHandled.compareAndSet(false, true)) reconcileAndConnect();
         }));
         String replay = holder.attach(terminalOutputListener);
-        TerminalSessionInstance active = multiManager.getActiveSession(boundInstanceId);
         TerminalSessionInstance primary = multiManager.getPrimarySession(boundInstanceId);
-        if (active != null && active == primary) {
+        if (selected != null && selected == primary) {
             terminalView.setSessionScreen(holder.getScreenModel());
-            active.clear();
-            active.appendOutput(replay);
-        } else if (active != null) {
-            terminalView.setSessionScreen(active.getScreenModel());
+            selected.clear();
+            selected.appendOutput(replay);
+        } else if (selected != null) {
+            terminalView.setSessionScreen(selected.getScreenModel());
         } else {
             terminalView.setSessionScreen(holder.getScreenModel());
         }
@@ -1130,6 +1179,7 @@ public class TerminalActivity extends ComponentActivity {
         detachTerminalListener();
         terminalConnected = false;
         session = null;
+        updateRuntimeIdentity(instance, null, false);
         stickyStateMachine.reset();
         if (terminalView != null) terminalView.setTerminalInputEnabled(false);
         if (offlineCardView != null) {
@@ -1193,6 +1243,7 @@ public class TerminalActivity extends ComponentActivity {
         detachTerminalListener();
         terminalConnected = false;
         session = null;
+        updateRuntimeIdentity(null, null, false);
         if (terminalView != null) terminalView.setTerminalInputEnabled(false);
         if (offlineCardView != null) {
             offlineCardView.setVisibility(View.VISIBLE);
@@ -1724,7 +1775,7 @@ public class TerminalActivity extends ComponentActivity {
             // The primary session is the console itself: re-attach so its canonical
             // screen model (and the live listener generation) is the one on screen.
             detachTerminalListener();
-            showTerminalSession(holder);
+            showTerminalSession(holder, holder.isAlive());
         } else {
             io.github.nyzeep.orchestella.terminal.TerminalScreenModel bound =
                     bindSessionScreenForSwitch(holder, targetSession, primary);
@@ -1743,7 +1794,7 @@ public class TerminalActivity extends ComponentActivity {
         }
     }
 
-    private void updateSessionChip(TerminalSessionInstance session) {
+    private void updateSessionChip(TerminalSessionInstance selected) {
         if (floatingSessionChip == null) {
             return;
         }
@@ -1751,11 +1802,20 @@ public class TerminalActivity extends ComponentActivity {
         if (multiManager != null && instanceId != null) {
             count = multiManager.listSessions(instanceId).size();
         }
-        String status = bridgeStatus.isEmpty() ? "" : bridgeStatus + " · ";
-        floatingSessionChip.setText(getString(R.string.terminal_chip_label, count));
-        floatingSessionChip.setContentDescription(bridgeStatus.isEmpty()
+        String title = selected != null ? selected.getTitle() : getString(R.string.terminal_chip_label, count);
+        String status = terminalConnected ? bridgeStatus : getString(R.string.terminal_connection_disconnected);
+        String action = status.isEmpty()
                 ? getString(R.string.terminal_chip_content_desc, count)
-                : getString(R.string.terminal_chip_content_desc_busy, bridgeStatus, count));
+                : getString(R.string.terminal_chip_content_desc_busy, status, count);
+        if (sessionRuntimeIdentity == null) {
+            floatingSessionChip.setText(title);
+            floatingSessionChip.setContentDescription(action);
+        } else {
+            Oe3RuntimeIdentityView.bind(floatingSessionChip, sessionRuntimeIdentity,
+                    getString(R.string.terminal_chip_runtime_label, sessionRuntimeIdentity.getCompactLabel(), title));
+            floatingSessionChip.setContentDescription(getString(R.string.terminal_chip_runtime_content_desc,
+                    sessionRuntimeIdentity.getLabel(), title, action));
+        }
         floatingSessionChip.setAlpha(0.92f);
         if (ui != null) {
             ui.removeCallbacks(dimSessionChip);

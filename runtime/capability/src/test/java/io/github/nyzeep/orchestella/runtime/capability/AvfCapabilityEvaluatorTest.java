@@ -346,7 +346,7 @@ public final class AvfCapabilityEvaluatorTest {
                 "missing MANAGE_VIRTUAL_MACHINE authorization needs the wizard");
         assertTrue(readiness.wizardEligible(), "authorization wizard is shown");
         assertEquals(
-                "完整 Linux · 软件模拟（较慢）",
+                "QEMU 软件模拟",
                 readiness.performanceBadge(),
                 "badge stays honest until authorization completes");
     }

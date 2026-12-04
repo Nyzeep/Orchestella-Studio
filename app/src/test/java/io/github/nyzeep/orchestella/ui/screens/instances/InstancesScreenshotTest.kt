@@ -9,6 +9,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.captureRoboImage
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
@@ -82,18 +84,19 @@ private fun row(
     distroId: String,
     name: String,
     status: InstanceStatus,
-    engine: String?,
+    engine: ExecutionStrategy?,
     ip: String?,
     terminal: Boolean,
     launch: Boolean,
     delete: Boolean,
+    kernelProfile: String? = null,
 ) = InstanceRowUi(
     id = id,
     shortId = id.take(8),
     distroId = distroId,
     name = name,
     status = status,
-    engineLabel = engine,
+    runtimeIdentity = ExecutionStrategyPresentation.forStrategy(engine, kernelProfile),
     specsText = "2 vCPU · 2048 MB · 8 GB",
     ipAddress = ip,
     canOpenTerminal = terminal,
@@ -115,7 +118,7 @@ internal fun instancesWithRowsScreenshotState() = InstancesUiState(
                     distroId = "ubuntu",
                     name = "Ubuntu 24.04",
                     status = InstanceStatus.Running,
-                    engine = "QEMU 软件虚拟化",
+                    engine = ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
                     ip = "192.0.2.42",
                     terminal = true,
                     launch = false,
@@ -131,7 +134,8 @@ internal fun instancesWithRowsScreenshotState() = InstancesUiState(
                     distroId = "debian",
                     name = "Debian 12",
                     status = InstanceStatus.Stopped,
-                    engine = "QEMU 软件虚拟化",
+                    engine = ExecutionStrategy.USER_MODE_KERNEL,
+                    kernelProfile = "full-smp-arm64",
                     ip = null,
                     terminal = false,
                     launch = true,

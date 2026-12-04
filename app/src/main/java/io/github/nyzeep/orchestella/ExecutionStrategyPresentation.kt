@@ -2,14 +2,99 @@ package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 
 /**
  * Pure-JVM presentation helpers shared across Wizard, Instance List, and Instance Detail
  * so strategy labels, capability gaps, and root-disk descriptions follow one CapabilityMatrix source.
  */
 object ExecutionStrategyPresentation {
+
+    data class RuntimeIdentity internal constructor(
+        val strategy: ExecutionStrategy?,
+        val label: String,
+        val compactLabel: String,
+        val graphicsLabel: String?,
+        val kernelProfile: String? = null,
+    ) {
+        val labelWithGraphics: String
+            get() = graphicsLabel?.let { "$label · $it" } ?: label
+    }
+
+    private val unresolved = RuntimeIdentity(null, "运行引擎待确认", "引擎待确认", null)
+    private val unknown = RuntimeIdentity(null, "未识别策略（已阻断启动）", "未知引擎", null)
+
+    @JvmStatic
+    fun forStrategy(
+        strategy: ExecutionStrategy?,
+        kernelProfile: String? = null,
+        matrix: FullLinuxContract.CapabilityMatrix? = null,
+    ): RuntimeIdentity {
+        if (strategy == null) return unresolved
+        val capabilities = matrix?.takeIf { it.executionStrategy() == strategy } ?: baselineMatrixFor(strategy)
+        val engine = capabilities.performanceBadge()
+        val profile = if (strategy == ExecutionStrategy.USER_MODE_KERNEL && !kernelProfile.isNullOrBlank()) {
+            try {
+                UmlKernelPayloadContract.fromProfileId(kernelProfile)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        } else {
+            null
+        }
+        val label = when (profile) {
+            KernelProfile.FULL_SMP_ARM64 -> "$engine（完整档 SMP）"
+            KernelProfile.FAST_UP_ARM64 -> "$engine（快启档）"
+            null -> engine
+        }
+        val compactLabel = when (strategy) {
+            ExecutionStrategy.USER_MODE_KERNEL -> when (profile) {
+                KernelProfile.FULL_SMP_ARM64, null -> engine
+                KernelProfile.FAST_UP_ARM64 -> "UML 快启"
+            }
+            ExecutionStrategy.SOFTWARE_VIRTUALIZATION -> "QEMU 模拟"
+            ExecutionStrategy.HARDWARE_VIRTUALIZATION -> "AVF 硬件"
+        }
+        val graphicsLabel = when {
+            capabilities.supportsGpuAcceleration() -> "GPU 硬件加速"
+            capabilities.supportsRfbDisplay() ||
+                capabilities.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND) -> "2D 软件渲染"
+            else -> "纯终端"
+        }
+        return RuntimeIdentity(
+            strategy, label, compactLabel, graphicsLabel,
+            profile?.let { UmlKernelPayloadContract.descriptorFor(it).profileId() },
+        )
+    }
+
+    @JvmStatic
+    fun forInstance(instance: InstanceLifecycle.Instance?, session: ExecutionSession?): RuntimeIdentity =
+        presentInstance(instance, session?.capabilityMatrix(), session?.kernelProfile())
+
+    internal fun presentInstance(
+        instance: InstanceLifecycle.Instance?,
+        liveMatrix: FullLinuxContract.CapabilityMatrix?,
+        liveKernelProfile: String? = null,
+    ): RuntimeIdentity {
+        val declared = instance?.executionIdentity()?.strategy()
+        // A legacy explicit UML declaration without a profile launches the fast UP payload.
+        val savedProfile = if (declared?.strategy() == ExecutionStrategy.USER_MODE_KERNEL) {
+            instance?.kernelProfile()?.takeUnless { it.isBlank() }
+                ?: UmlKernelPayloadContract.descriptorFor(KernelProfile.FAST_UP_ARM64).profileId()
+        } else {
+            null
+        }
+        return when {
+            liveMatrix != null -> forStrategy(liveMatrix.executionStrategy(), liveKernelProfile ?: savedProfile, liveMatrix)
+            declared?.isUnknown == true -> unknown
+            else -> forStrategy(declared?.strategy(), savedProfile)
+        }
+    }
 
     fun baselineMatrixFor(
         strategy: FullLinuxContract.ExecutionStrategy?,
@@ -20,14 +105,6 @@ object ExecutionStrategyPresentation {
             FullLinuxContract.CapabilityMatrix.hardwareVirtualizationBaseline()
         FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, null ->
             FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline()
-    }
-
-    fun explicitStrategyBadge(
-        strategyDecl: ExecutionPolicyContract.StrategyDeclaration,
-    ): String? = when {
-        strategyDecl.isKnown -> baselineMatrixFor(strategyDecl.strategy()).performanceBadge()
-        strategyDecl.isUnknown -> "未识别策略（已阻断启动）"
-        else -> null
     }
 
     fun strategySupportsGraphics(strategy: FullLinuxContract.ExecutionStrategy?): Boolean {
@@ -44,11 +121,13 @@ object ExecutionStrategyPresentation {
 
     fun strategyBindingLabel(
         identity: ExecutionPolicyContract.InstanceExecutionIdentity,
-        matrix: FullLinuxContract.CapabilityMatrix,
+        runtime: RuntimeIdentity,
     ): String = when {
-        identity.strategy().isUnknown -> "未识别执行策略 · 已拒绝启动以保护原盘"
-        identity.strategy().isKnown -> "${matrix.performanceBadge()}（显式指定）"
-        else -> "${matrix.performanceBadge()}（默认路由）"
+        identity.strategy().isUnknown -> unknown.label
+        identity.strategy().strategy() == runtime.strategy && identity.strategy().isKnown ->
+            "${runtime.label} · 显式指定"
+        identity.strategy().isKnown -> "${runtime.label} · 本次运行"
+        else -> "${runtime.label} · 默认路由"
     }
 
     fun rootVolumeFormatLabel(

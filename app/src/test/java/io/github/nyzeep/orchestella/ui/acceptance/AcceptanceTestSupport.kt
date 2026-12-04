@@ -14,9 +14,11 @@ import androidx.compose.ui.test.junit4.ComposeTestRule
 import org.robolectric.Shadows
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigOptions
@@ -529,7 +531,7 @@ object AcceptanceTestSupport {
             distroId = "ubuntu",
             name = "Ubuntu 24.04",
             status = DashboardStatus.Running,
-            engineLabel = "AVF",
+            runtimeIdentity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.HARDWARE_VIRTUALIZATION),
             cpuCores = 4,
             ramMb = 4096,
             diskGb = 16,
@@ -564,15 +566,21 @@ object AcceptanceTestSupport {
     )
 
     fun sampleInstancesState(
-        engineLabel: String = "AVF 虚拟化",
+        engineLabel: String? = null,
     ): InstancesUiState {
+        val engine = if (engineLabel == null) {
+            ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.HARDWARE_VIRTUALIZATION)
+        } else {
+            ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+                .copy(label = engineLabel)
+        }
         val running = InstanceRowUi(
             id = "inst-ubuntu-01",
             shortId = "u2404a1b",
             distroId = "ubuntu",
             name = "Ubuntu 24.04",
             status = InstanceStatus.Running,
-            engineLabel = engineLabel,
+            runtimeIdentity = engine,
             specsText = "4 vCPU · 4 GB · 16 GB",
             ipAddress = "10.0.2.15",
             canOpenTerminal = true,
@@ -589,7 +597,7 @@ object AcceptanceTestSupport {
             distroId = "debian",
             name = "Debian 13",
             status = InstanceStatus.Stopped,
-            engineLabel = engineLabel,
+            runtimeIdentity = engine,
             specsText = "2 vCPU · 2 GB · 8 GB",
             ipAddress = null,
             canOpenTerminal = false,
@@ -606,7 +614,7 @@ object AcceptanceTestSupport {
             distroId = "fedora",
             name = "Fedora 43",
             status = InstanceStatus.Crashed,
-            engineLabel = engineLabel,
+            runtimeIdentity = engine,
             specsText = "2 vCPU · 2 GB · 8 GB",
             ipAddress = null,
             canOpenTerminal = false,

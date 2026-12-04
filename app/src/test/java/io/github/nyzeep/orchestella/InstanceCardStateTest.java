@@ -58,7 +58,7 @@ public final class InstanceCardStateTest {
         controller.completeProvisioning(instance.id());
         instance = controller.start(instance.id());
 
-        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, "pKVM 硬件虚拟化", true);
+        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance);
         assertTrue(model.isBreathing());
         assertFalse(model.getCanDelete());
         assertFalse(model.getCanConfigureHardware());
@@ -76,7 +76,7 @@ public final class InstanceCardStateTest {
         controller.beginProvisioning(instance.id());
         instance = controller.completeProvisioning(instance.id());
 
-        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, "QEMU 软模拟", false);
+        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance);
         assertFalse(model.isBreathing());
         assertTrue(model.getCanDelete());
         assertTrue(model.getCanConfigureHardware());

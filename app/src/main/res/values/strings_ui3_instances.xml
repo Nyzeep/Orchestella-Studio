@@ -25,7 +25,7 @@
 
     <string name="ui3_instances_card_id">ID %1$s</string>
     <string name="ui3_instances_card_ip">IP %1$s</string>
-    <string name="ui3_instances_card_description">%1$s，%2$s，%3$s</string>
+    <string name="ui3_instances_card_description">%1$s，%2$s，%3$s，%4$s</string>
 
     <string name="ui3_instances_sheet_power">电源</string>
     <string name="ui3_instances_sheet_desktop">桌面</string>

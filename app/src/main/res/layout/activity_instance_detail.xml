@@ -120,6 +120,17 @@
                             android:textColor="@color/status_stopped" />
                     </LinearLayout>
 
+                    <TextView
+                        android:id="@+id/detail_runtime_badge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/oe_space_sm"
+                        android:gravity="center_vertical"
+                        android:paddingHorizontal="@dimen/oe_space_md"
+                        android:paddingVertical="@dimen/oe_space_xs"
+                        android:textAppearance="@style/TextAppearance.Orchestella.Caption"
+                        android:textStyle="bold" />
+
                     <!-- Realtime specs & IP status banner
                          卡片层级：二级数据卡（well 档：id 前缀 well_ → 运行时
                          ThemeApplier 重涂 surfaceLow，比 card 档低一阶） -->
