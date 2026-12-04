@@ -158,9 +158,10 @@ public final class StandaloneUmlPreflightProbe {
         if (!isolatedQa || distroId == null) {
             return false;
         }
-        // Wave 03 inherits the Wave 02 QA instances without widening public admission.
+        // Wave 03 / Wave 04 inherit the Wave 02 QA instances without widening public admission.
         if ("io.github.nyzeep.orchestella.qa.w0211".equals(applicationId)
-                || "io.github.nyzeep.orchestella.qa.w03".equals(applicationId)) {
+                || "io.github.nyzeep.orchestella.qa.w03".equals(applicationId)
+                || "io.github.nyzeep.orchestella.qa.w04".equals(applicationId)) {
             return switch (distroId) {
                 case "arch", "almalinux", "rocky", "fedora", "opensuse" -> true;
                 default -> false;

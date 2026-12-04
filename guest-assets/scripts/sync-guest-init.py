@@ -36,6 +36,12 @@ feature_inputs = [("features/" + name, name, "0755" if name != "inputs.json" els
                   for name in ("profilectl", "profilectl.py", "inputs.json", "bootstrap-python.sh", "feature-session.py", "rootless-probe.py")]
 feature_inputs.append(("display/display-relay.py", "display-relay.py", "0755"))
 feature_inputs.append(("audio/audio-relay.py", "audio-relay.py", "0755"))
+feature_inputs.extend([
+    ("scripts/desktop/labwc/rc.xml", "desktop-labwc-rc.xml", "0644"),
+    ("scripts/desktop/labwc/menu.xml", "desktop-labwc-menu.xml", "0644"),
+    ("scripts/desktop/pulseaudio/default.pa", "desktop-pulse-default.pa", "0644"),
+    ("scripts/orchestella-desktop-launch.sh", "orchestella-desktop-launch.sh", "0755"),
+])
 for relative, destination, mode in feature_inputs:
     content = (assets / relative).read_text(encoding="utf-8")
     delimiter = "ORCHESTELLA_FEATURE_" + hashlib.sha256(content.encode()).hexdigest()[:16].upper()

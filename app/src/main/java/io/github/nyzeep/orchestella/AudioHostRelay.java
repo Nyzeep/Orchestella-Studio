@@ -133,6 +133,17 @@ public final class AudioHostRelay implements AutoCloseable {
                 TRANSPORT_RETRY_DELAY_MS, HANDSHAKE_TIMEOUT_MS, STANDBY_RETRY_DELAY_MS);
     }
 
+    /**
+     * Production shape with an engine-supplied guest transport factory (e.g. UML authenticated
+     * loopback relay) bridged to the per-instance abstract consumer socket.
+     */
+    public static AudioHostRelay forConsumerSocket(String consumerSocketName,
+            TransportFactory transportFactory, String bridgeToken, EventSink sink) {
+        return new AudioHostRelay(new LocalSocketAcceptor(consumerSocketName, sink),
+                transportFactory, bridgeToken, sink,
+                TRANSPORT_RETRY_DELAY_MS, HANDSHAKE_TIMEOUT_MS, STANDBY_RETRY_DELAY_MS);
+    }
+
     /** Spawns the accept and transport daemon threads; does no blocking work on the caller. */
     public AudioHostRelay start() {
         if (closed.get() || !started.compareAndSet(false, true)) {

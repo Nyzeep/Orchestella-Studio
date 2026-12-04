@@ -16,5 +16,15 @@ public final class UmlNetworkProfileTest {
         assertEquals("10.0.2.3", UmlNetworkProfile.GUEST_DNS);
         assertTrue(UmlNetworkProfile.GUEST_RELAY_PORT >= 1 && UmlNetworkProfile.GUEST_RELAY_PORT <= 65535);
         assertFalse(PortForwardingRule.isReservedHostPort(UmlNetworkProfile.GUEST_RELAY_PORT));
+        assertEquals(65353, UmlNetworkProfile.GUEST_RELAY_PORT);
+        assertEquals(65354, UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT);
+        assertEquals(65355, UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT);
+        assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_RELAY_PORT));
+        assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT));
+        assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT));
+        assertFalse(UmlNetworkProfile.isInternalRelayPort(22));
+        assertFalse(UmlNetworkProfile.isInternalRelayPort(8080));
+        assertFalse(UmlNetworkProfile.isInternalRelayPort(65352));
+        assertFalse(UmlNetworkProfile.isInternalRelayPort(65356));
     }
 }

@@ -56,8 +56,11 @@ public final class FullLinuxContract {
         /** Capabilities structurally reachable by the standalone CLI user-mode kernel strategy. */
         public static final Set<Capability> USER_MODE_KERNEL_ALLOWED_CAPABILITIES =
                 Collections.unmodifiableSet(
-                        EnumSet.of(Capability.TERMINAL, Capability.BRIDGE_HANDSHAKE,
-                                Capability.PORT_FORWARDING));
+                        EnumSet.of(
+                                Capability.TERMINAL,
+                                Capability.BRIDGE_HANDSHAKE,
+                                Capability.PORT_FORWARDING,
+                                Capability.GRAPHICS_RFB));
         /** The default assumes no verified adapters for an arbitrary standalone UML launch. */
         public static final Set<Capability> USER_MODE_KERNEL_VERIFIED_PROFILE =
                 Collections.emptySet();
@@ -103,7 +106,7 @@ public final class FullLinuxContract {
                     ExecutionStrategy.USER_MODE_KERNEL,
                     new BadgeLabels(
                             "UML 独立内核",
-                            "无图形通道",
+                            "RFB 显示（UML 私有回环）",
                             "无图形通道",
                             "无音频输出",
                             "无剪贴板同步"));

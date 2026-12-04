@@ -349,7 +349,7 @@ android {
     // earlier probe source set: W02·03 and W02·04 drive the W01·05
     // full-validation probe instrumentation under their own applicationId.
     val qaPurposeAndroidTestDir: String? = when (buildPurpose) {
-        "w03" -> "w03Qa"
+        "w03", "w04" -> "w03Qa"
         "w303" -> "w303Qa"
         "w304" -> "w304Qa"
         "w305" -> "w305Qa"
@@ -363,7 +363,7 @@ android {
         sourceSets.getByName("androidTest") {
             manifest.srcFile("src/$qaPurposeAndroidTestDir/AndroidManifest.xml")
             java.srcDir("src/$qaPurposeAndroidTestDir/java")
-            if (buildPurpose == "w03") java.srcDir("src/w03ProbeSupport/java")
+            if (qaPurposeAndroidTestDir == "w03Qa") java.srcDir("src/w03ProbeSupport/java")
             if (qaPurposeAndroidTestDir == "w0105Qa") java.srcDir("src/w0105QaShared/java")
         }
     }
@@ -1767,7 +1767,7 @@ tasks.matching {
 
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
-        if (buildChannel == "qa" && buildPurpose == "w03") {
+        if (buildChannel == "qa" && (buildPurpose == "w03" || buildPurpose == "w04")) {
             val appApkLoader = variant.artifacts.getBuiltArtifactsLoader()
             val appVersion = variant.outputs.single().versionName
             val rawApk = variant.artifacts.get(SingleArtifact.APK).map { dir ->

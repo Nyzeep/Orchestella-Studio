@@ -234,9 +234,11 @@ public final class DesktopSessionCoordinator {
         if (!isCurrentDisplay(target, client, lifecycle)) return false;
         String state = guest.optString("state");
         if (!"awaiting-frame".equals(state) && !"ready".equals(state)) {
+            target.markDesktopFeatureReady(GuestFeatureSessionPolicy.isDesktopFeatureReadyState(state));
             presentationGate.invalidate();
             return false;
         }
+        target.markDesktopFeatureReady(true);
         boolean changed = presentationGate.observe(guest.optString("generation"), guest.optString("capture_generation"),
                 guest.optInt("capture_width"), guest.optInt("capture_height"), System.nanoTime());
         if (changed) {

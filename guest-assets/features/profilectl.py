@@ -75,12 +75,15 @@ load-module module-native-protocol-unix
 
 .nofail
 """
+DEFAULT_LABWC_RC_XML = '<?xml version="1.0"?><labwc_config><core><decoration>server</decoration></core><theme><name>Clearlooks</name></theme><keyboard><keybind key="W-Return"><action name="Execute" command="foot"/></keybind></keyboard></labwc_config>\n'
+DEFAULT_LABWC_MENU_XML = '<?xml version="1.0" encoding="UTF-8"?>\n<openbox_menu><menu id="root-menu" label="Orchestella Desktop"><item label="Terminal (foot)"><action name="Execute" command="foot"/></item></menu></openbox_menu>\n'
 STATES = ("planned", "installing", "installed", "starting", "awaiting-frame", "ready", "failed", "cancelled")
 STATE_DIR = "/var/lib/orchestella/features"
 PAYLOAD = "/usr/local/lib/orchestella"
 IDENTITY_FILE = "/etc/orchestella/instance-user"
 MAX_LINE = 4096
 MAX_OUTPUT = 65536
+UML_DISPLAY_RELAY_PORT = 65354
 
 
 class Failure(Exception):
@@ -279,6 +282,19 @@ class Controller:
             (lock / "owner.json").unlink(missing_ok=True)
             lock.rmdir()
 
+    def provision_state(self):
+        path = self.path("/var/lib/orchestella/provision/state")
+        values = {}
+        if path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key] = value
+        return values
+
+    def is_uml_runtime(self):
+        return self.provision_state().get("runtime") == "uml"
+
     def distro(self):
         try:
             lines = self.path("/etc/os-release").read_text(encoding="utf-8").splitlines()
@@ -296,7 +312,12 @@ class Controller:
         if arch not in ("aarch64", "arm64"):
             raise Failure("unsupported-architecture")
         distro = (values.get("ID"), values.get("VERSION_ID"))
-        supported = (("debian", "13"),) if self.profile in ("desktop-labwc", "docker-cli", "docker-engine") else (("debian", "13"), ("ubuntu", "24.04"))
+        if self.profile == "desktop-labwc" and self.is_uml_runtime():
+            supported = (("debian", "13"), ("ubuntu", "24.04"))
+        elif self.profile in ("desktop-labwc", "docker-cli", "docker-engine"):
+            supported = (("debian", "13"),)
+        else:
+            supported = (("debian", "13"), ("ubuntu", "24.04"))
         if distro not in supported:
             raise Failure("unsupported-distro")
         return {"distro": distro[0], "distro_version": distro[1], "architecture": "arm64"}
@@ -463,14 +484,53 @@ class Controller:
     def home(self):
         return "/home/" + self.username
 
+    def _provision_uml_account(self, name):
+        self.run(["useradd", "-m", "-s", "/bin/bash", name], reason="ordinary-user-provision-failed")
+        if self.testing:
+            passwd = self.path("/etc/passwd")
+            entries = passwd.read_text(encoding="utf-8").splitlines() if passwd.exists() else []
+            if not any(entry.startswith(name + ":") for entry in entries):
+                home_dir = "/home/" + name
+                entries.append(":".join((name, "x", "1000", "1000", "", home_dir, "/bin/bash")))
+                passwd.write_text("\n".join(entries) + "\n", encoding="utf-8", newline="\n")
+                self.path(home_dir).mkdir(parents=True, exist_ok=True)
+
     def user(self, create=False):
-        # Account creation belongs to baseline provisioning. A profile never guesses another user.
+        # Account creation belongs to baseline provisioning on QEMU/AVF; on UML
+        # configure() idempotently provisions the default ordinary account if absent.
         if not self.testing and hasattr(self, "_user_ids"):
             return self._user_ids
+        if create and self.is_uml_runtime():
+            marker = self.path(IDENTITY_FILE)
+            if not marker.exists() and not marker.is_symlink():
+                default_name = "orchestella"
+                exists = False
+                if self.testing:
+                    entries = self.path("/etc/passwd").read_text().splitlines() if self.path("/etc/passwd").exists() else []
+                    exists = any(entry.startswith(default_name + ":") for entry in entries)
+                else:
+                    import pwd
+                    try:
+                        pwd.getpwnam(default_name)
+                        exists = True
+                    except KeyError:
+                        exists = False
+                if not exists:
+                    self._provision_uml_account(default_name)
+                marker.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                if not self.testing:
+                    os.chmod(marker.parent, 0o755)
+                atomic_bytes(marker, (default_name + "\n").encode("ascii"), 0o600)
+                if hasattr(self, "_username"):
+                    delattr(self, "_username")
         name = self.username
         if self.testing:
             entries = self.path("/etc/passwd").read_text().splitlines() if self.path("/etc/passwd").exists() else []
             entry = next((entry.split(":") for entry in entries if entry.startswith(name + ":")), None)
+            if entry is None and create and self.is_uml_runtime():
+                self._provision_uml_account(name)
+                entries = self.path("/etc/passwd").read_text().splitlines() if self.path("/etc/passwd").exists() else []
+                entry = next((entry.split(":") for entry in entries if entry.startswith(name + ":")), None)
             if entry is None:
                 raise Failure("ordinary-user-missing")
             if len(entry) != 7:
@@ -481,7 +541,14 @@ class Controller:
             try:
                 entry = pwd.getpwnam(name)
             except KeyError:
-                raise Failure("ordinary-user-missing") from None
+                if create and self.is_uml_runtime():
+                    self._provision_uml_account(name)
+                    try:
+                        entry = pwd.getpwnam(name)
+                    except KeyError:
+                        raise Failure("ordinary-user-missing") from None
+                else:
+                    raise Failure("ordinary-user-missing") from None
             uid, gid, home, shell = entry.pw_uid, entry.pw_gid, entry.pw_dir, entry.pw_shell
         groups = self.fixture.get("groups", [gid]) if self.testing else os.getgrouplist(name, gid)
         if uid < 1000 or uid == 65534 or gid <= 0 or gid == 65534 or 0 in groups or home != self.home or shell not in ("/bin/bash", "/bin/sh", "/usr/bin/bash"):
@@ -573,7 +640,13 @@ class Controller:
             for package, minimum in self.inputs()["docker_engine"]["minimum_versions"].items():
                 self.run(["dpkg", "--compare-versions", versions[package], "ge", minimum], reason="package-version-unsupported")
         if self.profile == "desktop-labwc":
-            for package, minimum in self.inputs()["desktop"]["minimum_versions"].items():
+            desktop = self.inputs()["desktop"]
+            distro_info = self.distro()
+            distro_key = f"{distro_info['distro']}-{distro_info['distro_version']}"
+            minimums = desktop.get("minimum_versions_by_distro", {}).get(
+                distro_key, desktop["minimum_versions"]
+            )
+            for package, minimum in minimums.items():
                 self.run(["dpkg", "--compare-versions", versions[package], "ge", minimum], reason="package-version-unsupported")
         return versions
 
@@ -592,13 +665,7 @@ class Controller:
         deadline = time.monotonic() + (self.fixture.get("base_wait_seconds", 2) if self.testing else 600)
         while time.monotonic() < deadline:
             self.check_cancel()
-            path = self.path("/var/lib/orchestella/provision/state")
-            values = {}
-            if path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096:
-                for line in path.read_text().splitlines():
-                    if "=" in line:
-                        key, value = line.split("=", 1)
-                        values[key] = value
+            values = self.provision_state()
             if values.get("status") == "failed":
                 raise Failure("base-provision-failed")
             comm = self.path("/proc/1/comm")
@@ -757,18 +824,36 @@ class Controller:
             restart=True,
         )
 
+    def payload_text(self, name, default):
+        path = self.path(PAYLOAD + "/" + name)
+        if path.is_file() and not path.is_symlink():
+            if not self.testing and (path.stat().st_uid != 0 or path.stat().st_mode & 0o022):
+                raise Failure("unsafe-payload-asset")
+            if path.stat().st_size <= MAX_OUTPUT:
+                return path.read_text(encoding="utf-8")
+        return default
+
     def configure(self):
         uid, gid = self.user(create=True)
         self.private_dir(self.home + "/.config", uid, gid)
+        if self.is_uml_runtime():
+            run_user_parent = self.path("/run/user")
+            if not run_user_parent.exists():
+                run_user_parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                if not self.testing:
+                    os.chmod(run_user_parent, 0o755)
+            self.private_dir("/run/user/%d" % uid, uid, gid)
+            self.private_dir("/run/user/%d/orchestella" % uid, uid, gid)
         if self.profile == "desktop-labwc":
             self.retire_desktop_system_units()
-            self.config(self.home + "/.config/labwc/rc.xml", '<?xml version="1.0"?><labwc_config><core><decoration>server</decoration></core><theme><name>Clearlooks</name></theme><keyboard><keybind key="W-Return"><action name="Execute" command="foot"/></keybind></keyboard></labwc_config>\n')
+            self.config(self.home + "/.config/labwc/rc.xml", self.payload_text("desktop-labwc-rc.xml", DEFAULT_LABWC_RC_XML))
+            self.config(self.home + "/.config/labwc/menu.xml", self.payload_text("desktop-labwc-menu.xml", DEFAULT_LABWC_MENU_XML))
             self.config(self.home + "/.config/foot/foot.ini", "[main]\nfont=monospace:size=12\n")
             self.config(self.home + "/.config/waybar/config", '{"layer":"top","modules-left":["wlr/taskbar"],"modules-right":["clock"],"clock":{"format":"{:%H:%M}"}}\n')
             self.config(self.home + "/.config/orchestella/wayvnc.conf", "enable_auth=false\n")
             # DW-04: the fixed 9104 endpoint for audio-relay is session configuration
             # of the installed pulseaudio package; user edits of default.pa survive.
-            self.config(self.home + "/.config/pulse/default.pa", PULSE_DEFAULT_PA)
+            self.config(self.home + "/.config/pulse/default.pa", self.payload_text("desktop-pulse-default.pa", PULSE_DEFAULT_PA))
             self.config(self.home + "/.config/pulse/client.conf", "autospawn = no\n")
             extra = "Environment=WLR_BACKENDS=headless\nEnvironment=WLR_RENDERER=pixman\nEnvironment=WLR_HEADLESS_OUTPUTS=1\n"
             self.user_unit(UNITS[self.profile][0], self.user_service_body("/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'", extra))
@@ -783,7 +868,10 @@ class Controller:
             # G-05: audio data plane. Same root supervisor + privilege drop as the display
             # relay; the worker exits with "unavailable" until the guest PulseAudio endpoint
             # (127.0.0.1:9104) exists, and systemd restarts it. Not a readiness gate.
-            self.unit(UNITS[self.profile][3], self.service_body("/usr/bin/python3 -B /usr/local/lib/orchestella/audio-relay.py --user " + self.username, user=False, dependency="StartLimitIntervalSec=0\n", restart=True))
+            audio_exec = "/usr/bin/python3 -B /usr/local/lib/orchestella/audio-relay.py --user " + self.username
+            if self.audio_transport() == "uml-loopback":
+                audio_exec += " --transport uml-loopback"
+            self.unit(UNITS[self.profile][3], self.service_body(audio_exec, user=False, dependency="StartLimitIntervalSec=0\n", restart=True))
             self.enable_linger()
             self.user_reload()
         elif self.profile == "podman":
@@ -1182,6 +1270,8 @@ class Controller:
         raise Failure("display-socket-timeout")
 
     def display_transport(self):
+        if self.is_uml_runtime():
+            return "uml-loopback"
         file = self.path("/proc/cmdline")
         words = file.read_text().split() if file.is_file() and file.stat().st_size < 4096 else []
         markers = [word for word in words if word.startswith("droidlayer.vsock_control_port=")]
@@ -1191,10 +1281,30 @@ class Controller:
             return "vsock"
         raise Failure("display-transport-unsupported")
 
+    def audio_transport(self):
+        return "uml-loopback" if self.is_uml_runtime() else "virtio"
+
     def prepare_display_transport(self):
         transport = self.display_transport()
         if transport == "virtio":
             self.prepare_display_device()
+        elif transport == "uml-loopback":
+            if self.testing:
+                if self.fixture.get("uml_loopback_unsupported"):
+                    raise Failure("display-transport-unsupported")
+            else:
+                if not Path(PAYLOAD + "/display-relay.py").is_file():
+                    raise Failure("display-relay-unavailable")
+                rc, _ = self.unit_ctl(["is-active", "--quiet", UNITS[self.profile][2]], required=False)
+                if rc:
+                    import socket
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            probe.bind(("127.0.0.1", UML_DISPLAY_RELAY_PORT))
+                            probe.listen(1)
+                    except OSError:
+                        raise Failure("display-transport-unsupported") from None
         else:
             if self.testing:
                 if not self.fixture.get("vsock_supported"):
@@ -1366,6 +1476,10 @@ class Controller:
             self.start_docker_engine()
 
     def prepare_audio_device(self):
+        if self.audio_transport() == "uml-loopback":
+            if not self.testing and not Path(PAYLOAD + "/audio-relay.py").is_file():
+                raise Failure("audio-relay-unavailable")
+            return
         if self.testing:
             return
         link = Path("/dev/virtio-ports/orchestella.audio")
@@ -1389,7 +1503,7 @@ class Controller:
     def ensure_desktop_audio_unit(self):
         uid, gid = self.user()
         self.private_dir(self.home + "/.config", uid, gid)
-        self.config(self.home + "/.config/pulse/default.pa", PULSE_DEFAULT_PA)
+        self.config(self.home + "/.config/pulse/default.pa", self.payload_text("desktop-pulse-default.pa", PULSE_DEFAULT_PA))
         self.config(self.home + "/.config/pulse/client.conf", "autospawn = no\n")
         unit_path = self.path(self.home + "/.config/systemd/user/" + DESKTOP_AUDIO_USER_UNIT)
         if not unit_path.exists():
@@ -1837,7 +1951,16 @@ class Controller:
     def command(self):
         action = self.options.action
         if action not in ("stop", "cancel", "unexpose"):
-            self.user()
+            if self.is_uml_runtime() and action in ("install", "probe", "status", "recover"):
+                marker = self.path(IDENTITY_FILE)
+                if marker.exists() or marker.is_symlink():
+                    try:
+                        self.user()
+                    except Failure as error:
+                        if error.reason != "ordinary-user-missing":
+                            raise
+            else:
+                self.user()
         if self.options.worker:
             return self.worker()
         if action == "status":
@@ -1916,8 +2039,13 @@ class Controller:
             return self.launch(action)
         if action in ("install", "start", "stop"):
             current = self.state()
-            if action == "install" and current["state"] in ("installed", "ready", "awaiting-frame") and current["installed"] and current.get("user") == self.username and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
-                return self.public(), 0
+            if action == "install" and current["state"] in ("installed", "ready", "awaiting-frame") and current["installed"]:
+                try:
+                    current_user = self.username
+                except Failure:
+                    current_user = None
+                if current_user is not None and current.get("user") == current_user and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
+                    return self.public(), 0
             if action == "start" and current["state"] in ("ready", "awaiting-frame") and current.get("user") == self.username and current.get("verified_boot") == self.boot_id():
                 running = all(self.units_active(self.profile, timeout=0.6))
                 if self.profile == "code-server":

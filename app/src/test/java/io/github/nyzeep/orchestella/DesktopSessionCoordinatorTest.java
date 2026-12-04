@@ -77,6 +77,7 @@ public final class DesktopSessionCoordinatorTest {
         BridgeClient client;
         boolean reconnectReturnValue = true;
         final List<boolean[]> reconnectCalls = new ArrayList<>();
+        final List<Boolean> desktopFeatureReadyCalls = new ArrayList<>();
 
         @Override public int waitFor() {
             return 0;
@@ -112,6 +113,10 @@ public final class DesktopSessionCoordinatorTest {
         @Override public boolean reconnectDisplay(boolean keyboard, boolean unicodeText, boolean pointer) {
             reconnectCalls.add(new boolean[] {keyboard, unicodeText, pointer});
             return reconnectReturnValue;
+        }
+
+        @Override public void markDesktopFeatureReady(boolean ready) {
+            desktopFeatureReadyCalls.add(ready);
         }
     }
 
@@ -571,7 +576,7 @@ public final class DesktopSessionCoordinatorTest {
 
         assertEquals(1, session.reconnectCalls.size());
         assertEquals(GENERATION_A, coordinator.observedGenerationForTest());
-        assertEquals(GENERATION_A, coordinator.observedGenerationForTest());
+        assertEquals(List.of(Boolean.TRUE), session.desktopFeatureReadyCalls);
 
         // Same evidence again: the gate sees an unchanged generation, no reconnect.
         ScriptedClient repeat = new ScriptedClient(
@@ -637,6 +642,7 @@ public final class DesktopSessionCoordinatorTest {
         coordinator.pollOnce(); // neither awaiting-frame nor ready: gate invalidated, no reconnect
         assertEquals(0, session.reconnectCalls.size());
         assertNull(coordinator.observedGenerationForTest());
+        assertEquals(List.of(Boolean.FALSE), session.desktopFeatureReadyCalls);
     }
 
     // ---------------------------------------------------------------- frame confirmation

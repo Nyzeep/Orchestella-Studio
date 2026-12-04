@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -59,6 +60,7 @@ class GuestFeaturesActivity : AppCompatActivity() {
     private val statusMap = mutableStateMapOf<String, String>()
     private val recoveryRequiredMap = mutableStateMapOf<String, Boolean>()
     private var busy by mutableStateOf(false)
+    private var capabilityVersion by mutableIntStateOf(0)
     private var active = false
 
     private val refresh = object : Runnable {
@@ -79,7 +81,7 @@ class GuestFeaturesActivity : AppCompatActivity() {
         }
 
         setOe3HostContent {
-            val session = ExecutionSessionRegistry.get(id)
+            val session = capabilityVersion.let { ExecutionSessionRegistry.get(id) }
             val desktopRunning = session != null
             val supportsRfb = session?.capabilityMatrix()?.supportsRfbDisplay() == true
             val desktopEnabled = DesktopEntryPolicy.effectiveCanLaunchDesktop(desktopRunning, supportsRfb)
@@ -143,6 +145,7 @@ class GuestFeaturesActivity : AppCompatActivity() {
         worker.execute {
             val result = mutableMapOf<String, String>()
             val recoveryUpdates = mutableMapOf<String, Boolean>()
+            var desktopReadyUpdate: Boolean? = null
             val offline = isHostOffline()
             try {
                 val client = ExecutionSessionRegistry.get(id)?.bridgeClient()
@@ -164,18 +167,30 @@ class GuestFeaturesActivity : AppCompatActivity() {
                             offline,
                         )
                         recoveryUpdates[profile] = false
+                        if (profile == "desktop-labwc") {
+                            desktopReadyUpdate = false
+                        }
                     } else {
                         val state = JSONObject(response.payload() ?: "{}")
                         val (formatted, needsRecovery) = GuestFeaturesRecoveryPolicy.formatStatus(state)
                         result[profile] = formatted
                         recoveryUpdates[profile] = needsRecovery
+                        if (profile == "desktop-labwc") {
+                            desktopReadyUpdate = GuestFeatureSessionPolicy.isDesktopFeatureReadyState(
+                                state.optString("state"),
+                            )
+                        }
                     }
                 }
             } catch (failure: Exception) {
                 val offlineHint = if (offline && action == "INSTALL") "（宿主网络离线）" else ""
-                (if (selected == null) statusMap.keys else setOf(selected)).forEach {
+                val failedTargets = if (selected == null) statusMap.keys else setOf(selected)
+                failedTargets.forEach {
                     result[it] = (failure.message ?: "连接失败") + offlineHint
                     recoveryUpdates[it] = false
+                }
+                if ("desktop-labwc" in failedTargets) {
+                    desktopReadyUpdate = false
                 }
             }
             main.post {
@@ -183,6 +198,10 @@ class GuestFeaturesActivity : AppCompatActivity() {
                     result.forEach { (profile, text) -> statusMap[profile] = text }
                     recoveryUpdates.forEach { (profile, needsRecovery) ->
                         recoveryRequiredMap[profile] = needsRecovery
+                    }
+                    desktopReadyUpdate?.let { ready ->
+                        ExecutionSessionRegistry.get(id)?.markDesktopFeatureReady(ready)
+                        capabilityVersion++
                     }
                     busy = false
                 }
@@ -264,7 +283,7 @@ class GuestFeaturesActivity : AppCompatActivity() {
     companion object {
         private const val POLL_INTERVAL_MS = 2500L
         private val ALL_PROFILES = linkedMapOf(
-            "desktop-labwc" to "labwc 轻量 Wayland 桌面 · Debian 13",
+            "desktop-labwc" to "labwc 轻量 Wayland 桌面 · Debian 13 / Ubuntu 24.04",
             "podman" to "Rootless Podman · 普通用户容器",
             "code-server" to "code-server · 本机开发服务",
             "docker-cli" to "Docker CLI · 仅客户端（未验证 daemon）",

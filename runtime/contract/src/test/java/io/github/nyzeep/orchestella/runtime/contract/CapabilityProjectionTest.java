@@ -219,19 +219,42 @@ public final class CapabilityProjectionTest {
                 .terminal(true)
                 .bridge(false)
                 .display(SessionCapabilities.DisplayTransport.RFB)
+                .audioOutput(true)
                 .build();
         FullLinuxContract.CapabilityMatrix intersected = FullLinuxContract.CapabilityMatrix.from(
                 partialDescriptor,
                 java.util.EnumSet.of(
                         FullLinuxContract.Capability.TERMINAL,
                         FullLinuxContract.Capability.BRIDGE_HANDSHAKE,
-                        FullLinuxContract.Capability.GRAPHICS_RFB));
+                        FullLinuxContract.Capability.GRAPHICS_RFB,
+                        FullLinuxContract.Capability.AUDIO_OUTPUT));
         assertTrue(intersected.supports(FullLinuxContract.Capability.TERMINAL),
                 "verified and assembled terminal is exposed");
         assertFalse(intersected.supports(FullLinuxContract.Capability.BRIDGE_HANDSHAKE),
                 "unassembled bridge stays off even if verified");
-        assertFalse(intersected.supports(FullLinuxContract.Capability.GRAPHICS_RFB),
-                "disallowed UML graphics never enters capability matrix");
+        assertTrue(intersected.supports(FullLinuxContract.Capability.GRAPHICS_RFB),
+                "verified and assembled UML RFB display is structurally allowed");
+        assertEquals("RFB 显示（UML 私有回环）", intersected.graphicsBadge(),
+                "UML RFB graphics badge names UML private loopback");
+        assertFalse(intersected.graphicsBadge().contains("Wayland"),
+                "UML RFB graphics badge never says Wayland");
+        assertFalse(intersected.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND),
+                "UML RFB display never claims Wayland");
+        assertFalse(intersected.supports(FullLinuxContract.Capability.AUDIO_OUTPUT),
+                "disallowed UML audio never enters capability matrix");
+
+        SessionCapabilities waylandDescriptor = SessionCapabilities.builder(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+                .terminal(true)
+                .display(SessionCapabilities.DisplayTransport.WAYLAND)
+                .build();
+        FullLinuxContract.CapabilityMatrix waylandIntersected = FullLinuxContract.CapabilityMatrix.from(
+                waylandDescriptor,
+                java.util.EnumSet.of(
+                        FullLinuxContract.Capability.TERMINAL,
+                        FullLinuxContract.Capability.GRAPHICS_WAYLAND));
+        assertFalse(waylandIntersected.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND),
+                "disallowed UML Wayland graphics never enters capability matrix");
     }
 
     private static void assertTrue(boolean condition, String description) {

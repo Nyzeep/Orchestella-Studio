@@ -6,6 +6,9 @@
     "version": "13",
     "architecture": "arm64",
     "minimum_versions": {"labwc": "0.8.3", "wayvnc": "0.9.1", "wlr-randr": "0.4.1"},
+    "minimum_versions_by_distro": {
+      "ubuntu-24.04": {"labwc": "0.7.1", "wayvnc": "0.7.2", "wlr-randr": "0.3.0"}
+    },
     "evidence": "2026-10-13-phase5-desktop-matrix.md: signed Debian 13 ARM64 metadata; guest execution unverified"
   },
   "code_server": {

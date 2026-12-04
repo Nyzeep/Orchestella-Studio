@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Original authenticated private display relay (Python >= 3.9, Linux).
 
-Public CLI: --user orchestella --transport virtio|vsock. No path overrides, TCP listeners,
-shell commands, wtype, control protocol, framebuffer synthesis or GPU claims.
+Public CLI: --user orchestella --transport virtio|vsock|uml-loopback. No path overrides,
+wildcard TCP listeners, shell commands, wtype, control protocol, framebuffer synthesis or GPU claims.
 
 The root supervisor reads the fixed 0600 token and authenticates the dedicated host stream.
 It launches a NEW Python interpreter as the normal user with empty supplementary groups.
@@ -27,11 +27,16 @@ import sys
 import time
 
 TOKEN_FILE = "/etc/droidlayer/bridge.token"
+UML_TOKEN_FILE = "/run/orchestella/bridge.token"
 DISPLAY_DEVICE = "/dev/virtio-ports/orchestella.display"
 VSOCK_PORT = 9103
+UML_LOOPBACK_HOST = "127.0.0.1"
+UML_LOOPBACK_PORT = 65354
 MAX_LINE = 128
 MAX_DRAIN = 4096
 MAX_AUTH_ATTEMPTS = 64
+UML_LOOPBACK_MAX_AUTH_ATTEMPTS = 4
+UML_LOOPBACK_AUTH_TIMEOUT = 5.0
 MAX_BUFFER = 65536
 CHUNK = 16384
 AUTH_TIMEOUT = 10.0
@@ -90,10 +95,10 @@ def read_auth_line(fd, timeout=AUTH_TIMEOUT):
     raise Rejected("auth-framing")
 
 
-def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT):
+def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
     if not re.fullmatch(b"[0-9a-f]{64}", token):
         raise Rejected("token-format")
-    for _ in range(MAX_AUTH_ATTEMPTS):
+    for _ in range(max_attempts):
         try:
             line = read_auth_line(read_fd, timeout)
         except Rejected:
@@ -192,9 +197,10 @@ def serve_session(read_fd, write_fd, connect_backend):
         backend.close()
 
 
-def serve_host(read_fd, write_fd, token, start_session):
+def serve_host(read_fd, write_fd, token, start_session,
+               auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
     """Root preamble loop. Callback performs isolated privilege drop/exec or a local test peer."""
-    while authorize(read_fd, write_fd, token):
+    while authorize(read_fd, write_fd, token, timeout=auth_timeout, max_attempts=max_attempts):
         if start_session():
             return True
     return False
@@ -213,13 +219,12 @@ def _checked_directory(path, owner, mode=None, dir_fd=None):
         raise
 
 
-def read_token_file():
-    """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
-    etc = _checked_directory("/etc", 0)
+def _read_checked_token(root_dir, sub_dir):
+    root_fd = _checked_directory(root_dir, 0)
     config = None
     token_fd = None
     try:
-        config = _checked_directory("droidlayer", 0, dir_fd=etc)
+        config = _checked_directory(sub_dir, 0, dir_fd=root_fd)
         token_fd = os.open("bridge.token", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=config)
         info = os.fstat(token_fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
@@ -236,7 +241,17 @@ def read_token_file():
             os.close(token_fd)
         if config is not None:
             os.close(config)
-        os.close(etc)
+        os.close(root_fd)
+
+
+def read_token_file(transport="virtio"):
+    """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
+    if transport == "uml-loopback":
+        try:
+            return _read_checked_token("/run", "orchestella")
+        except FileNotFoundError:
+            return _read_checked_token("/etc", "droidlayer")
+    return _read_checked_token("/etc", "droidlayer")
 
 
 def normal_user(name):
@@ -341,6 +356,39 @@ def create_vsock_listener():
         raise
 
 
+def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
+    """Bind strictly to 127.0.0.1 for UML loopback transport; never bind a wildcard address."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((UML_LOOPBACK_HOST, port))
+        listener.listen(1)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def serve_uml_loopback(listener, supervisor, max_connections=None):
+    """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
+    handled = 0
+    while max_connections is None or handled < max_connections:
+        host, address = listener.accept()
+        handled += 1
+        with host:
+            if not address or address[0] != UML_LOOPBACK_HOST:
+                continue
+            try:
+                host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            host.setblocking(False)
+            try:
+                supervisor(host.fileno(), host.fileno())
+            except (OSError, Rejected):
+                pass
+
+
 def launch_worker(user, read_fd, write_fd):
     """Exec clears root token memory. No shell, user text, environment credentials or control FDs."""
     script = os.path.realpath(__file__)
@@ -391,7 +439,7 @@ def wait_virtio_host_ready(fd, poll_interval=0.05):
 def main(argv=None):
     parser = _Arguments(description="Private authenticated display relay; CPU-copy bytes, capture unverified.")
     parser.add_argument("--user", default="orchestella")
-    parser.add_argument("--transport", choices=("virtio", "vsock"), default="virtio")
+    parser.add_argument("--transport", choices=("virtio", "vsock", "uml-loopback"), default="virtio")
     parser.add_argument("--session", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.session is not None:
@@ -403,7 +451,7 @@ def main(argv=None):
     if os.geteuid() != 0:
         raise Rejected("supervisor-identity")
     user = normal_user(args.user)
-    token = read_token_file()
+    token = read_token_file(args.transport)
 
     def supervisor(read_fd, write_fd):
         result = [0]
@@ -414,7 +462,9 @@ def main(argv=None):
                 write_error(write_fd, "unavailable")
                 return False
             return result[0] != 2
-        serve_host(read_fd, write_fd, token, start)
+        auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if args.transport == "uml-loopback" else AUTH_TIMEOUT
+        max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if args.transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
+        serve_host(read_fd, write_fd, token, start, auth_timeout=auth_timeout, max_attempts=max_attempts)
         return result[0]
 
     if args.transport == "virtio":
@@ -427,6 +477,10 @@ def main(argv=None):
                     time.sleep(0.2)
         finally:
             os.close(fd)
+    if args.transport == "uml-loopback":
+        with create_uml_loopback_listener() as listener:
+            serve_uml_loopback(listener, supervisor)
+        return 0
     with create_vsock_listener() as listener:
         while True:
             host, address = listener.accept()

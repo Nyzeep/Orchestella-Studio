@@ -29,6 +29,7 @@ LEGACY_CTRL_TERM_RE = re.compile(
 
 TARGET_FILES: dict[str, str] = {
     "QemuInstanceLauncher.java": "app/src/main/java/io/github/nyzeep/orchestella/QemuInstanceLauncher.java",
+    "UmlInstanceLauncher.java": "app/src/main/java/io/github/nyzeep/orchestella/UmlInstanceLauncher.java",
     "TerminalActivity.java": "app/src/main/java/io/github/nyzeep/orchestella/TerminalActivity.java",
     "DesktopPeripheralController.java": "app/src/main/java/io/github/nyzeep/orchestella/DesktopPeripheralController.java",
     "PvmProbeInstrumentation.java": "app/src/androidTest/java/io/github/nyzeep/orchestella/PvmProbeInstrumentation.java",
@@ -55,6 +56,12 @@ PREFIX_CHECKS: tuple[tuple[str, str, str, str], ...] = (
         "audio prefix",
         rf'return\s+"{re.escape(AUDIO_PREFIX)}"\s*\+\s*shortAudioInstanceId\(',
         f'expected return "{AUDIO_PREFIX}" + shortAudioInstanceId(...)',
+    ),
+    (
+        "UmlInstanceLauncher.java",
+        "audio socket delegation",
+        r'return\s+QemuInstanceLauncher\.audioConsumerSocketName\(',
+        "expected delegation to QemuInstanceLauncher.audioConsumerSocketName(...)",
     ),
     (
         "TerminalActivity.java",
@@ -110,6 +117,7 @@ LEGACY_CTRL_TERM_TARGETS = (
 
 SHARED_AUDIO_BAN_TARGETS = (
     "QemuInstanceLauncher.java",
+    "UmlInstanceLauncher.java",
     "DesktopPeripheralController.java",
 )
 
