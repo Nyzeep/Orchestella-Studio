@@ -370,6 +370,16 @@ public class TerminalActivity extends ComponentActivity {
         drawerPanel.setInstanceRunningProvider(() ->
                 instanceId != null && ExecutionSessionRegistry.get(instanceId) != null);
 
+        Button advancedSettings = new Button(this, null, android.R.attr.buttonStyleSmall);
+        advancedSettings.setText(R.string.terminal_drawer_advanced_settings);
+        OeLegacyViewStyle.action(advancedSettings);
+        advancedSettings.setOnClickListener(v -> {
+            drawerLayout.closeDrawer(GravityCompat.END, false);
+            startActivity(SettingsSubActivity.Companion.intent(this, SettingsSubActivity.SECTION_ADVANCED));
+        });
+        drawerPanel.addView(advancedSettings, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         drawerPowerButton = new Button(this, null, android.R.attr.buttonStyleSmall);
         drawerPowerButton.setText(R.string.console_btn_power);
         OeLegacyViewStyle.action(drawerPowerButton);

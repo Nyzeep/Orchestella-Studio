@@ -4,13 +4,13 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Bundle
+import android.view.ContextThemeWrapper
+import android.view.LayoutInflater
 import android.view.View
+import android.widget.LinearLayout
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
-import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
-import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
-import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,7 +24,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = Application::class, qualifiers = "zh-rCN-w393dp-h851dp-mdpi")
+@Config(sdk = [35], application = Application::class, qualifiers = "zh-rCN-w412dp-h851dp-notnight-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class SettingsSubActivityCanvasTest {
@@ -64,27 +64,22 @@ class SettingsSubActivityCanvasTest {
 
     @Test
     fun defaultRendererSettingRow() {
-        ThemeStore(app).apply {
-            setThemeId(ThemeCatalog.mascotLight.id)
-            setMode(ThemeStore.Mode.LIGHT)
-            setTextScale(OeTextScaleMode.Custom, 100)
-        }
-        advancedSettings().setup().use { controller ->
-            val activity = controller.get()
-            val switch = activity.rendererSwitch()
-            switch.jumpDrawablesToCurrentState()
-            val row = switch.parent as View
-            row.measure(
-                View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
-            row.layout(0, 0, row.measuredWidth, row.measuredHeight)
-            val bitmap = Bitmap.createBitmap(row.width, row.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            canvas.drawColor(MaterialColors.getColor(row, com.google.android.material.R.attr.colorSurface))
-            row.draw(canvas)
-            bitmap.captureRoboImage("src/test/screenshots/terminal/canvas-setting-light-100.png")
-        }
+        val context = ContextThemeWrapper(app, R.style.Theme_Orchestella)
+        val settings = LayoutInflater.from(context).inflate(R.layout.layout_settings_section_advanced, null)
+        val switch = settings.findViewById<MaterialSwitch>(R.id.switch_settings_terminal_canvas_renderer)
+        switch.isChecked = true
+        switch.jumpDrawablesToCurrentState()
+        val row = switch.parent as LinearLayout
+        row.measure(
+            View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        row.layout(0, 0, row.measuredWidth, row.measuredHeight)
+        val bitmap = Bitmap.createBitmap(row.width, row.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(MaterialColors.getColor(row, com.google.android.material.R.attr.colorSurfaceContainer))
+        row.draw(canvas)
+        bitmap.captureRoboImage("src/test/screenshots/terminal/canvas-setting-light-100.png")
     }
 
     private fun SettingsSubActivity.rendererSwitch(): MaterialSwitch =
