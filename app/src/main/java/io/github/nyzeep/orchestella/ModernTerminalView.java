@@ -10,6 +10,7 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.Selection;
 import android.text.Spannable;
@@ -89,6 +90,7 @@ public class ModernTerminalView extends ScrollView {
     private HistoryPosition pendingAlternatePosition;
     private boolean restoringViewport;
     private boolean userScrollAnimation;
+    private boolean ignoreTouchUntilDown;
     private long lastDisplayEpoch;
     private android.view.ActionMode selectionActionMode;
     private final Runnable restoreViewportTask = this::restoreViewport;
@@ -298,7 +300,10 @@ public class ModernTerminalView extends ScrollView {
         if (canvasRenderingEnabled == enabled) return;
         boolean restoreFocus = hasFocus();
         TerminalScrollState activeScroll = activeScrollState();
-        if (activeScroll.isTouching()) activeScroll.endTouch(getScrollY(), maximumScrollY(), activeLineHeight());
+        if (activeScroll.isTouching()) {
+            cancelRendererTouch();
+            activeScroll.endTouch(getScrollY(), maximumScrollY(), activeLineHeight());
+        }
         mainHandler.removeCallbacks(finishUserScrollTask);
         userScrollAnimation = false;
         if (!presentedAlternateScreen) {
@@ -677,10 +682,25 @@ public class ModernTerminalView extends ScrollView {
         if (onCheckIsTextEditor() && (canvasRenderingEnabled || requestFocus())) restartFocusedInput();
     }
 
+    private void cancelRendererTouch() {
+        ignoreTouchUntilDown = true;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0);
+        try {
+            // Let ScrollView and its outgoing child release their touch state before the swap.
+            super.dispatchTouchEvent(cancel);
+        } finally {
+            cancel.recycle();
+        }
+    }
+
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
+        // The parent can still deliver the tail of the canceled physical gesture.
+        if (ignoreTouchUntilDown && action != MotionEvent.ACTION_DOWN) return true;
         TerminalScrollState activeScroll = activeScrollState();
         if (action == MotionEvent.ACTION_DOWN) {
+            ignoreTouchUntilDown = false;
             mainHandler.removeCallbacks(finishUserScrollTask);
             mainHandler.removeCallbacks(restoreViewportTask);
             userScrollAnimation = false;
