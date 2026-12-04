@@ -107,7 +107,7 @@ import kotlinx.coroutines.launch
 /** 页面级几何常量；语义与命中区断言直接读这里。 */
 object DashboardSpec {
     /** “打开终端”是主卡唯一主动作，命中区不得低于 48dp。 */
-    val terminalButtonHeight = 48.dp
+    val terminalButtonHeight = Oe3Sizes.button
 
     /** 存储环是页面主视觉。 */
     val ringDiameter = 120.dp

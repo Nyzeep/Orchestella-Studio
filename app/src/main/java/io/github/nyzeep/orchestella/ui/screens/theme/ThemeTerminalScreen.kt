@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.components.OeSlider
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonSize
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SwitchRow
@@ -228,6 +229,7 @@ fun ThemeTerminalScreen(
                             onClick = { onPickTerminalBackground?.invoke() },
                             enabled = onPickTerminalBackground != null,
                             style = Oe3ButtonStyle.Tonal,
+                            size = Oe3ButtonSize.Compact,
                             modifier = Modifier.testTag("theme-terminal:bg-pick"),
                         )
                         Oe3Button(

@@ -14,8 +14,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -46,13 +46,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3DialogSpringEnterMotion
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3MotionSystem
@@ -277,6 +277,7 @@ class OeDialogAction(
     val onClick: (String) -> Unit = {},
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OeDialogOverlay(spec: OeDialogSpec, onDismiss: () -> Boolean) {
     val colors = Oe3ThemeValues.colors
@@ -401,45 +402,27 @@ private fun OeDialogOverlay(spec: OeDialogSpec, onDismiss: () -> Boolean) {
                     }
                 }
 
-                // 三个及以上动作时竖排：横排会在 360dp 宽的中文按钮上挤成
-                // 两行省略号（AVF 授权链就是三动作）。两动作保持右对齐横排。
                 val actions = buildList {
                     addAll(listOfNotNull(spec.neutral, spec.negative))
                     spec.positive?.let { add(it) }
                 }
-                if (actions.size > 2) {
-                    Column(
+                if (actions.isNotEmpty()) {
+                    // 三个及以上动作继续竖排。两动作在窄窗或大字时也可换行。
+                    val stacked = actions.size > 2
+                    val actionWidth = if (stacked) Modifier.fillMaxWidth() else Modifier
+                    FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = Oe3Spacing.sm),
-                        horizontalAlignment = Alignment.End,
-                    ) {
-                        actions.forEach { action ->
-                            OeDialogTextButton(
-                                label = action.label,
-                                color = action.color(),
-                                fillWidth = true,
-                                modifier = actionFocus(action),
-                                onClick = {
-                                    if (onDismiss()) action.onClick(input)
-                                },
-                            )
-                        }
-                    }
-                } else if (actions.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = Oe3Spacing.md),
+                            .padding(top = if (stacked) Oe3Spacing.sm else Oe3Spacing.md),
                         horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically,
+                        maxItemsInEachRow = if (stacked) 1 else 2,
                     ) {
-                        Spacer(Modifier.weight(1f))
                         actions.forEach { action ->
-                            OeDialogTextButton(
-                                label = action.label,
-                                color = action.color(),
-                                modifier = actionFocus(action),
+                            Oe3DialogButton(
+                                text = action.label,
+                                destructive = action.destructive,
+                                containerColor = colors.surface.oe3Color(),
+                                modifier = actionFocus(action).then(actionWidth),
                                 onClick = {
                                     if (onDismiss()) action.onClick(input)
                                 },
@@ -449,37 +432,6 @@ private fun OeDialogOverlay(spec: OeDialogSpec, onDismiss: () -> Boolean) {
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun OeDialogAction.color(): Color {
-    val colors = Oe3ThemeValues.colors
-    return if (destructive) colors.error.oe3Color() else colors.primary.oe3Color()
-}
-
-@Composable
-private fun OeDialogTextButton(
-    label: String,
-    color: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    fillWidth: Boolean = false,
-) {
-    Box(
-        modifier = modifier
-            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
-            .heightIn(min = 48.dp)
-            .clip(OeShape.pill)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = Oe3Spacing.md),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = Oe3Typography.style(Oe3TextRole.BodyStrong),
-            color = color,
-        )
     }
 }
 

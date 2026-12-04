@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella;
 
 import android.app.Activity;
 import android.content.Context;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.hardware.input.InputManager;
 import android.os.Handler;
@@ -18,6 +19,8 @@ import io.github.nyzeep.orchestella.ModifierKeyStateMachine.ModifierState;
 import io.github.nyzeep.orchestella.peripherals.PointerCaptureHandler;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogs;
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
 import java.util.function.Supplier;
 
 /**
@@ -181,19 +184,23 @@ public final class DesktopInputController {
         return scroll;
     }
 
-    private void styleModifierButton(Button button, int labelRes) {
-        button.setText(labelRes);
-        button.setTextSize(11f);
-        button.setMinHeight(dp(48));
-        button.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(48)));
-    }
-
     private Button keyBarButton(int labelRes, int widthDp, int textSizeSp) {
         Button button = new Button(activity);
+        Typeface keyTypeface = button.getTypeface();
+        float lineSpacing = button.getLineSpacingExtra();
+        float lineMultiplier = button.getLineSpacingMultiplier();
+        OeLegacyViewStyle.action(button, ButtonSize.COMPACT);
         button.setText(labelRes);
+        button.setTypeface(keyTypeface);
         button.setTextSize(textSizeSp);
-        button.setMinHeight(dp(48));
-        button.setLayoutParams(new LinearLayout.LayoutParams(dp(widthDp), dp(48)));
+        button.setLineSpacing(lineSpacing, lineMultiplier);
+        int spacing = activity.getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
+        button.setPaddingRelative(spacing, button.getPaddingTop(), spacing, button.getPaddingBottom());
+        int targetSize = activity.getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                Math.max(dp(widthDp), targetSize), targetSize);
+        params.setMarginEnd(spacing);
+        button.setLayoutParams(params);
         return button;
     }
 

@@ -15,6 +15,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import androidx.activity.ComponentActivity;
 import com.google.android.material.button.MaterialButton;
@@ -97,7 +98,7 @@ public class DesktopActivity extends ComponentActivity
         WaylandSurfaceView surface = surfaceController.view();
         root.addView(surface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        root.addView(buildTopBar(surface), new FrameLayout.LayoutParams(
+        root.addView(buildTopBar(), new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
         root.addView(inputController.buildKeyBar(), new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
@@ -106,12 +107,14 @@ public class DesktopActivity extends ComponentActivity
     }
 
     /** Top bar: terminal switch, pointer capture, touch sensitivity and the HUD badge. */
-    private LinearLayout buildTopBar(WaylandSurfaceView surface) {
+    private View buildTopBar() {
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBaselineAligned(false);
         int barPad = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
         int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
+        int actionHeight = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
         topBar.setPadding(barPad, barPad, barPad, barPad);
 
         btnSwitchTerminal = topBarButton(R.string.desktop_open_terminal, false);
@@ -124,9 +127,9 @@ public class DesktopActivity extends ComponentActivity
         inputController.attachTouchModeButton(btnToggleTouchMode);
 
         LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams.WRAP_CONTENT, actionHeight);
         LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams.WRAP_CONTENT, actionHeight);
         gapParams.leftMargin = gap;
         LinearLayout.LayoutParams hudParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -135,7 +138,10 @@ public class DesktopActivity extends ComponentActivity
         topBar.addView(btnPointerCapture, gapParams);
         topBar.addView(btnToggleTouchMode, gapParams);
         topBar.addView(hudController.hudContainer(), hudParams);
-        return topBar;
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.addView(topBar);
+        return scroll;
     }
 
     /**
@@ -150,7 +156,7 @@ public class DesktopActivity extends ComponentActivity
         button.setText(labelRes);
         OeLegacyViewStyle.action(button);
         int pad = getResources().getDimensionPixelSize(R.dimen.oe_space_md);
-        button.setPadding(pad, 0, pad, 0);
+        button.setPaddingRelative(pad, button.getPaddingTop(), pad, button.getPaddingBottom());
         if (outlined) {
             button.setStrokeWidth(Math.max(1, dp(1)));
             button.setStrokeColor(ColorStateList.valueOf(resolveThemeColor(

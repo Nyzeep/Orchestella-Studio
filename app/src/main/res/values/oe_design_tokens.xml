@@ -63,7 +63,7 @@
     <dimen name="oe_stroke_hairline">1dp</dimen>
 
     <!-- 16dp inline icon: the compound-drawable replacement size (see
-         Widget.Orchestella.InlineIcon) and the detail-tab leading icon size. -->
+         Widget.Orchestella.InlineIcon). -->
     <dimen name="oe_icon_inline">16dp</dimen>
 
     <!-- UI 重新设计轮（2026-11-14）语义 token：卡片/按钮的层级几何。
@@ -74,8 +74,12 @@
     <dimen name="oe_card_gap">12dp</dimen>
     <!-- View mirrors of the Compose toolbar and action geometry. -->
     <dimen name="oe_top_bar">72dp</dimen>
+    <!-- 48dp hit bounds. The insets leave 44dp and 36dp for Standard and Compact. -->
     <dimen name="oe_btn_h_secondary">48dp</dimen>
     <dimen name="oe_btn_visual_inset">2dp</dimen>
     <dimen name="oe_btn_section_visual_inset">6dp</dimen>
     <dimen name="oe_btn_pill_radius">22dp</dimen>
+    <dimen name="oe_btn_compact_pill_radius">18dp</dimen>
+    <dimen name="oe_btn_icon">18dp</dimen>
+    <dimen name="oe_btn_icon_primary">20dp</dimen>
 </resources>

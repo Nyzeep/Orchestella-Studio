@@ -65,7 +65,16 @@
         <item name="android:minWidth">@dimen/oe_btn_h_secondary</item>
         <item name="android:insetTop">@dimen/oe_btn_visual_inset</item>
         <item name="android:insetBottom">@dimen/oe_btn_visual_inset</item>
+        <item name="android:paddingStart">@dimen/oe_space_xl</item>
+        <item name="android:paddingEnd">@dimen/oe_space_xl</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
         <item name="android:textAppearance">@style/TextAppearance.Orchestella.LabelEmphasized</item>
+        <item name="iconGravity">textStart</item>
+        <item name="iconPadding">@dimen/oe_space_sm</item>
+        <item name="iconSize">@dimen/oe_btn_icon</item>
     </style>
 
     <style name="Widget.Orchestella.Button.Tonal" parent="Widget.Material3.Button.TonalButton">
@@ -74,7 +83,16 @@
         <item name="android:minWidth">@dimen/oe_btn_h_secondary</item>
         <item name="android:insetTop">@dimen/oe_btn_visual_inset</item>
         <item name="android:insetBottom">@dimen/oe_btn_visual_inset</item>
+        <item name="android:paddingStart">@dimen/oe_space_xl</item>
+        <item name="android:paddingEnd">@dimen/oe_space_xl</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
         <item name="android:textAppearance">@style/TextAppearance.Orchestella.LabelEmphasized</item>
+        <item name="iconGravity">textStart</item>
+        <item name="iconPadding">@dimen/oe_space_sm</item>
+        <item name="iconSize">@dimen/oe_btn_icon</item>
     </style>
 
     <style name="Widget.Orchestella.Button.Outlined" parent="Widget.Material3.Button.OutlinedButton">
@@ -83,7 +101,16 @@
         <item name="android:minWidth">@dimen/oe_btn_h_secondary</item>
         <item name="android:insetTop">@dimen/oe_btn_visual_inset</item>
         <item name="android:insetBottom">@dimen/oe_btn_visual_inset</item>
+        <item name="android:paddingStart">@dimen/oe_space_xl</item>
+        <item name="android:paddingEnd">@dimen/oe_space_xl</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
         <item name="android:textAppearance">@style/TextAppearance.Orchestella.LabelEmphasized</item>
+        <item name="iconGravity">textStart</item>
+        <item name="iconPadding">@dimen/oe_space_sm</item>
+        <item name="iconSize">@dimen/oe_btn_icon</item>
     </style>
 
     <style name="Widget.Orchestella.Button.Text" parent="Widget.Material3.Button.TextButton">
@@ -92,26 +119,33 @@
         <item name="android:minWidth">@dimen/oe_btn_h_secondary</item>
         <item name="android:insetTop">@dimen/oe_btn_section_visual_inset</item>
         <item name="android:insetBottom">@dimen/oe_btn_section_visual_inset</item>
+        <item name="android:paddingStart">@dimen/oe_space_md</item>
+        <item name="android:paddingEnd">@dimen/oe_space_md</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
         <item name="android:textAppearance">@style/TextAppearance.Orchestella.LabelEmphasized</item>
     </style>
 
-    <!-- ==================================================== -->
-    <!-- 页签条样式: detail page segmented tab strip -->
-    <!-- ==================================================== -->
+    <style name="Widget.Orchestella.Button.Dialog" parent="Widget.Orchestella.Button.Text">
+        <item name="android:singleLine">false</item>
+    </style>
 
-    <style name="Widget.Orchestella.DetailTab" parent="Widget.Material3.Button.OutlinedButton">
-        <item name="cornerRadius">@dimen/oe_corner_md</item>
-        <item name="android:layout_width">wrap_content</item>
-        <item name="android:layout_height">@dimen/oe_btn_h_secondary</item>
-        <item name="android:insetTop">@dimen/oe_btn_visual_inset</item>
-        <item name="android:insetBottom">@dimen/oe_btn_visual_inset</item>
+    <style name="Widget.Orchestella.Button.Segment" parent="Widget.Orchestella.Button.Tonal">
+        <item name="cornerRadius">@dimen/oe_btn_compact_pill_radius</item>
+        <item name="android:insetTop">@dimen/oe_btn_section_visual_inset</item>
+        <item name="android:insetBottom">@dimen/oe_btn_section_visual_inset</item>
         <item name="android:paddingStart">@dimen/oe_space_md</item>
         <item name="android:paddingEnd">@dimen/oe_space_md</item>
-        <item name="android:singleLine">true</item>
-        <item name="android:textSize">13sp</item>
-        <item name="android:letterSpacing">0.01</item>
-        <item name="iconGravity">textStart</item>
-        <item name="iconSize">@dimen/oe_icon_inline</item>
+        <item name="iconPadding">@dimen/oe_space_xs</item>
+    </style>
+
+    <style name="Widget.Orchestella.ActionRow" parent="">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:fillViewport">true</item>
+        <item name="android:scrollbars">horizontal</item>
     </style>
 
     <!-- ==================================================== -->

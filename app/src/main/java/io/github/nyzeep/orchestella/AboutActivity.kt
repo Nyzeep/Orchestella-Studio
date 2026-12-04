@@ -32,7 +32,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +53,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3DialogEnterMotion
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
@@ -158,9 +158,10 @@ class AboutActivity : AppCompatActivity() {
                             )
                         },
                         confirmButton = {
-                            TextButton(onClick = { noticesText = null }) {
-                                Text(stringResource(R.string.credentials_close))
-                            }
+                            Oe3DialogButton(
+                                text = stringResource(R.string.credentials_close),
+                                onClick = { noticesText = null },
+                            )
                         },
                     )
                 }
@@ -184,19 +185,19 @@ class AboutActivity : AppCompatActivity() {
                             )
                         },
                         confirmButton = {
-                            TextButton(
+                            Oe3DialogButton(
+                                text = stringResource(R.string.version_update_open_releases),
                                 onClick = {
                                     failureDialogVisible = false
                                     openUrl("$PROJECT_REPO_URL/releases")
                                 },
-                            ) {
-                                Text(stringResource(R.string.version_update_open_releases))
-                            }
+                            )
                         },
                         dismissButton = {
-                            TextButton(onClick = { failureDialogVisible = false }) {
-                                Text(stringResource(R.string.version_update_dismiss))
-                            }
+                            Oe3DialogButton(
+                                text = stringResource(R.string.version_update_dismiss),
+                                onClick = { failureDialogVisible = false },
+                            )
                         },
                     )
                 }

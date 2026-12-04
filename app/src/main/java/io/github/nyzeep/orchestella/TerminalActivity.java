@@ -26,6 +26,7 @@ import io.github.nyzeep.orchestella.runtime.contract.BridgeControl;
 import io.github.nyzeep.orchestella.runtime.engineqemu.QemuProcessLauncher;
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogs;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
 import io.github.nyzeep.orchestella.ui.design.tokens.OeTypeRole;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors;
@@ -111,6 +112,7 @@ public class TerminalActivity extends ComponentActivity {
     private DrawerLayout drawerLayout;
     private LinearLayout rootLayout;
     private TerminalDrawerPanel drawerPanel;
+    private Button drawerSettingsButton;
     private Button drawerPowerButton;
     private final java.util.concurrent.ExecutorService powerExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -374,20 +376,20 @@ public class TerminalActivity extends ComponentActivity {
         drawerTopActions.setOrientation(LinearLayout.HORIZONTAL);
         drawerTopActions.setGravity(Gravity.CENTER_VERTICAL);
 
-        Button advancedSettings = new Button(this, null, android.R.attr.buttonStyleSmall);
-        advancedSettings.setText(R.string.terminal_drawer_advanced_settings);
-        OeLegacyViewStyle.action(advancedSettings);
-        advancedSettings.setOnClickListener(v -> {
+        drawerSettingsButton = new Button(this);
+        drawerSettingsButton.setText(R.string.terminal_drawer_advanced_settings);
+        OeLegacyViewStyle.action(drawerSettingsButton, ButtonSize.COMPACT);
+        drawerSettingsButton.setOnClickListener(v -> {
             drawerLayout.closeDrawer(GravityCompat.END, false);
             startActivity(SettingsSubActivity.Companion.intent(this, SettingsSubActivity.SECTION_ADVANCED));
         });
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-        drawerTopActions.addView(advancedSettings, settingsLp);
+        drawerTopActions.addView(drawerSettingsButton, settingsLp);
 
-        drawerPowerButton = new Button(this, null, android.R.attr.buttonStyleSmall);
+        drawerPowerButton = new Button(this);
         drawerPowerButton.setText(R.string.console_btn_power);
-        OeLegacyViewStyle.action(drawerPowerButton);
+        OeLegacyViewStyle.action(drawerPowerButton, ButtonSize.COMPACT);
         drawerPowerButton.setOnClickListener(v -> showInstancePowerMenu());
         LinearLayout.LayoutParams powerLp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
@@ -634,16 +636,20 @@ public class TerminalActivity extends ComponentActivity {
         if (tvOfflineTitle != null) tvOfflineTitle.setTextColor(colors.getOnSurface());
         if (tvOfflineMessage != null) tvOfflineMessage.setTextColor(colors.getOnSurfaceVariant());
         if (btnOfflineAction != null) {
-            btnOfflineAction.setTextColor(colors.getOnPrimary());
-            btnOfflineAction.setBackground(chromeSurface(colors.getPrimary(), pillRadius));
+            OeLegacyViewStyle.nativeButtonColors(btnOfflineAction, ButtonSize.STANDARD,
+                    colors.getPrimary(), colors.getOnPrimary());
         }
         if (btnOfflineBack != null) {
-            btnOfflineBack.setTextColor(colors.getOnSurface());
-            btnOfflineBack.setBackground(chromeSurface(colors.getSurfaceHigh(), pillRadius));
+            OeLegacyViewStyle.nativeButtonColors(btnOfflineBack, ButtonSize.STANDARD,
+                    colors.getSurfaceHigh(), colors.getOnSurface());
+        }
+        if (drawerSettingsButton != null) {
+            OeLegacyViewStyle.nativeButtonColors(drawerSettingsButton, ButtonSize.COMPACT,
+                    colors.getPrimary(), colors.getOnPrimary());
         }
         if (drawerPowerButton != null) {
-            drawerPowerButton.setTextColor(colors.getOnSurface());
-            drawerPowerButton.setBackground(chromeSurface(colors.getSurfaceHigh(), pillRadius));
+            OeLegacyViewStyle.nativeButtonColors(drawerPowerButton, ButtonSize.COMPACT,
+                    colors.getSurfaceHigh(), colors.getOnSurface());
         }
     }
 
@@ -1232,15 +1238,18 @@ public class TerminalActivity extends ComponentActivity {
         msgLp.setMargins(0, dpToPx(12), 0, dpToPx(24));
         card.addView(tvOfflineMessage, msgLp);
 
-        btnOfflineAction = new Button(this, null, android.R.attr.buttonStyleSmall);
+        btnOfflineAction = new Button(this);
         OeLegacyViewStyle.action(btnOfflineAction);
-        btnOfflineAction.setPadding(cardPadding, dpToPx(10), cardPadding, dpToPx(10));
+        btnOfflineAction.setPaddingRelative(cardPadding, btnOfflineAction.getPaddingTop(),
+                cardPadding, btnOfflineAction.getPaddingBottom());
         card.addView(btnOfflineAction);
 
-        btnOfflineBack = new Button(this, null, android.R.attr.buttonStyleSmall);
+        btnOfflineBack = new Button(this);
         btnOfflineBack.setText("返回实例列表");
         OeLegacyViewStyle.action(btnOfflineBack);
-        btnOfflineBack.setPadding(dpToPx(16), dpToPx(8), dpToPx(16), dpToPx(8));
+        int backPadding = getResources().getDimensionPixelSize(R.dimen.oe_space_lg);
+        btnOfflineBack.setPaddingRelative(backPadding, btnOfflineBack.getPaddingTop(),
+                backPadding, btnOfflineBack.getPaddingBottom());
         LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         backLp.setMargins(0, dpToPx(12), 0, 0);

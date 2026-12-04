@@ -65,6 +65,7 @@ import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icon
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icons
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Typography
@@ -83,7 +84,7 @@ object DistrosSpec {
     val iconSize = 32.dp
 
     /** 展开后的主 CTA 命中区下限。 */
-    val installButtonHeight = 48.dp
+    val installButtonHeight = Oe3Sizes.button
 
     /** UML 下载进度条视觉高度。 */
     val progressHeight = 4.dp

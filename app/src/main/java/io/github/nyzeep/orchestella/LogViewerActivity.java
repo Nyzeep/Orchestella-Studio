@@ -18,6 +18,7 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
 import io.github.nyzeep.orchestella.ui.design.tokens.OeTypeRole;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors;
@@ -125,23 +126,30 @@ public class LogViewerActivity extends Activity {
         android.widget.LinearLayout row = new android.widget.LinearLayout(this);
         row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
+        row.setBaselineAligned(false);
         row.setPadding(0, dp(4), 0, dp(8));
 
         row.addView(makeActionButton("刷新", v -> refresh()));
         row.addView(makeActionButton("复制", v -> copyAll()));
         row.addView(makeActionButton("分享", v -> shareAll()));
         row.addView(makeActionButton("清空", v -> clearLog()));
-        return row;
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.addView(row);
+        return scroll;
     }
 
     private Button makeActionButton(String label, View.OnClickListener listener) {
-        Button button = new Button(this, null, android.R.attr.buttonStyleSmall);
+        Button button = new Button(this);
         button.setText(label);
-        OeLegacyViewStyle.action(button);
-        button.setTextColor(colors.getPrimary());
+        OeLegacyViewStyle.action(button, ButtonSize.COMPACT);
+        OeLegacyViewStyle.nativeButtonColors(button, ButtonSize.COMPACT,
+                colors.getSurfaceHigh(), colors.getPrimary());
         button.setOnClickListener(listener);
+        int actionSize = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
         android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
-                0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                actionSize, actionSize, 1f);
         lp.setMargins(dp(2), 0, dp(2), 0);
         button.setLayoutParams(lp);
         return button;

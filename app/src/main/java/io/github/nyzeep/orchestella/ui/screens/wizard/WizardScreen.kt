@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,7 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +52,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
@@ -460,6 +462,7 @@ private fun creationDistroName(state: WizardUiState): String =
  * `motion.dialog` 语义的 250ms easeOutCubic（减动效归零）。主确认 + 可选
  * 两个次级动作（旧平台 AlertDialog 的三按钮形态）。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WizardAlertDialog(
     title: String,
@@ -490,17 +493,18 @@ private fun WizardAlertDialog(
             )
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(confirmLabel) }
+            Oe3DialogButton(text = confirmLabel, onClick = onConfirm)
         },
         dismissButton = {
             if (dismissLabel != null) {
-                TextButton(onClick = onDismiss) { Text(dismissLabel) }
+                Oe3DialogButton(text = dismissLabel, onClick = onDismiss)
             } else if (otherLabels.isNotEmpty()) {
-                Row {
+                FlowRow(horizontalArrangement = Arrangement.End) {
                     otherLabels.forEachIndexed { index, label ->
-                        TextButton(
+                        Oe3DialogButton(
+                            text = label,
                             onClick = onOther.getOrElse(index) { onDismiss },
-                        ) { Text(label) }
+                        )
                     }
                 }
             }

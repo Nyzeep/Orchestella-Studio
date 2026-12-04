@@ -72,39 +72,35 @@
                 android:paddingStart="@dimen/oe_space_md"
                 android:paddingEnd="@dimen/oe_space_md" />
 
-            <!-- Speed test & Auto-select row (44dp 次级档，行内化) -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/oe_space_md"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
+            <HorizontalScrollView
+                style="@style/Widget.Orchestella.ActionRow"
+                android:layout_marginTop="@dimen/oe_space_md">
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btn_settings_speed_test"
-                    style="@style/Widget.Orchestella.Button.Tonal"
-                    android:layout_width="0dp"
-                    android:layout_height="@dimen/oe_btn_h_secondary"
-                    android:minHeight="@dimen/oe_btn_h_secondary"
-                    android:gravity="center"
-                    android:layout_weight="1"
-                    android:layout_marginEnd="@dimen/oe_icon_inline_gap"
-                    app:icon="@drawable/ic_sym_lan"
-                    app:iconSize="18dp"
-                    android:text="一键测速并优选"
-                    android:textStyle="bold" />
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:baselineAligned="false"
+                    android:orientation="horizontal">
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btn_settings_reset_mirror"
-                    style="@style/Widget.Orchestella.Button.Outlined"
-                    android:layout_width="0dp"
-                    android:layout_height="@dimen/oe_btn_h_secondary"
-                    android:minHeight="@dimen/oe_btn_h_secondary"
-                    android:gravity="center"
-                    android:layout_weight="1"
-                    android:layout_marginStart="@dimen/oe_icon_inline_gap"
-                    android:text="恢复默认配置" />
-            </LinearLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_settings_speed_test"
+                        style="@style/Widget.Orchestella.Button.Tonal"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
+                        android:layout_weight="1"
+                        android:layout_marginEnd="@dimen/oe_space_sm"
+                        app:icon="@drawable/ic_sym_lan"
+                        android:text="@string/config_mirror_speed_test_action" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_settings_reset_mirror"
+                        style="@style/Widget.Orchestella.Button.Outlined"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
+                        android:layout_weight="1"
+                        android:text="@string/config_mirror_reset_action" />
+                </LinearLayout>
+            </HorizontalScrollView>
 
             <TextView
                 android:id="@+id/txt_settings_speed_test_results"

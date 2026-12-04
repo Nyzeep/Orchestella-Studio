@@ -1,9 +1,11 @@
 package io.github.nyzeep.orchestella.ui
 
 import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
 
 /**
  * Wave 5（UI-15）的机械验收：把六项「扫描零命中」固化成测试，防止后续波次
@@ -33,6 +35,64 @@ class ConsistencySweepTest {
                 .filter { (_, line) -> predicate(line) }
                 .map { (index, line) -> "${file.name}:${index + 1}: ${line.trim()}" }
         }
+
+    @Test
+    fun noBareMaterial3Buttons() {
+        val material3Button = Regex(
+            """\bandroidx\.compose\.material3\.(?:Button|OutlinedButton|TextButton|FilledTonalButton)\b""",
+        )
+        val wildcardImport = Regex("""^\s*import\s+androidx\.compose\.material3\.\*""")
+        val kotlinSources = files("java", ".kt")
+        val hits = offenders(kotlinSources) { material3Button.containsMatchIn(it) } +
+            offenders(files("java/io/github/nyzeep/orchestella/ui/screens", ".kt")) {
+                wildcardImport.containsMatchIn(it)
+            }
+        assertTrue("Use Oe3Button or OeDialogAction for page actions: $hits", hits.isEmpty())
+    }
+
+    @Test
+    fun xmlButtonsUseOeGeometry() {
+        val res = File(sourceRoot(), "res")
+        val parser = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }.newDocumentBuilder()
+        val widgets = setOf("Button", "AppCompatButton", "MaterialButton", "ToggleButton", "ImageButton")
+        val android = "http://schemas.android.com/apk/res/android"
+        val geometryOverrides = setOf("cornerRadius", "shapeAppearance", "shapeAppearanceOverlay")
+        val layouts = res.listFiles().orEmpty().filter { it.name == "layout" || it.name.startsWith("layout-") }
+        val hits = layouts.flatMap { directory ->
+            directory.listFiles().orEmpty().filter { it.isFile && it.extension == "xml" }.flatMap { file ->
+                val nodes = parser.parse(file).getElementsByTagName("*")
+                buildList {
+                    for (index in 0 until nodes.length) {
+                        val element = nodes.item(index) as Element
+                        val widget = if (element.tagName == "view") element.getAttribute("class") else element.tagName
+                        if (widget == "com.google.android.material.button.MaterialButtonToggleGroup") {
+                            add("${file.relativeTo(res)}: MaterialButtonToggleGroup flattens the inner corners")
+                        }
+                        if (widget.substringAfterLast('.') !in widgets) continue
+
+                        val id = element.getAttributeNS(android, "id").ifEmpty { widget }
+                        val location = "${file.relativeTo(res)} $id"
+                        val height = element.getAttributeNS(android, "layout_height")
+                        val style = element.getAttribute("style")
+                        if (height != "@dimen/oe_btn_h_secondary") add("$location: layout_height=$height")
+                        if (!style.startsWith("@style/Widget.Orchestella.Button.")) add("$location: style=$style")
+                        val attrs = element.attributes
+                        for (attr in 0 until attrs.length) {
+                            val name = attrs.item(attr).localName
+                            if (name in geometryOverrides) add("$location: button shape override $name")
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue("XML buttons must use the shared 48dp target and OE button shape: $hits", hits.isEmpty())
+    }
+
+    @Test
+    fun noPlatformSmallButtonStyle() {
+        val hits = offenders(files("java", ".java") + files("java", ".kt")) { "buttonStyleSmall" in it }
+        assertTrue("Use OeLegacyViewStyle for programmatic buttons: $hits", hits.isEmpty())
+    }
 
     @Test
     fun noZeroCornerRadiusInLayouts() {
