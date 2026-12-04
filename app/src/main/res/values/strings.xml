@@ -520,6 +520,7 @@
     <string name="terminal_drawer_close_title">关闭终端</string>
     <string name="terminal_drawer_desktop">桌面模式</string>
     <string name="terminal_drawer_desktop_content_desc">切换到桌面模式（可用性由 DesktopEntryPolicy 单源判定）</string>
+    <string name="terminal_drawer_advanced_settings">高级设置</string>
     <string name="terminal_power_force_message">强制断电会直接停止虚拟机，可能丢失未写入的数据。</string>
     <string name="terminal_power_force_confirm">确认断电</string>
     <string name="terminal_power_requested">关机请求已发送，等待实例退出</string>

@@ -431,6 +431,55 @@ class ModernTerminalViewCanvasTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun lateSelectionCannotReopenAfterReturningToTextView() {
+        val (view, activity) = attachedCanvas(300, "select this text")
+        view.setCanvasRenderingEnabled(false)
+        val oldCallback = view.transcriptView.customSelectionActionModeCallback
+        view.post { activity.startActionMode(oldCallback, ActionMode.TYPE_FLOATING) }
+
+        view.setCanvasRenderingEnabled(true)
+        view.setCanvasRenderingEnabled(false)
+        layoutView(view, 400, 300)
+        idleMainLooper()
+
+        assertNull(activity.floatingMode)
+        assertTrue(view.onCheckIsTextEditor())
+        val currentCallback = view.transcriptView.customSelectionActionModeCallback
+        checkNotNull(activity.startActionMode(currentCallback, ActionMode.TYPE_FLOATING)).finish()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aQueuedTapOnlyRequestsTheKeyboardForItsOwnRenderer() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        var focusRequests = 0
+        val view = object : ModernTerminalView(activity) {
+            override fun requestTerminalFocus() { focusRequests++ }
+        }
+        activity.setContentView(view)
+        view.setSessionScreen(TerminalScreenModel(80, 24))
+        view.appendSessionOutput("tap here")
+        layoutView(view, 400, 300)
+        idleMainLooper()
+
+        for ((index, canvas) in listOf(false, true).withIndex()) {
+            val time = 1000L * (index + 1)
+            view.setCanvasRenderingEnabled(canvas)
+            layoutView(view, 400, 300)
+
+            tap(view, time, 30f, 20f)
+            idleMainLooper()
+            assertEquals(index + 1, focusRequests)
+
+            tap(view, time + 500, 30f, 20f)
+            view.setCanvasRenderingEnabled(!canvas)
+            idleMainLooper()
+            assertEquals(index + 1, focusRequests)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun hotSwitchFinishesBothSelectionModesAndIgnoresAnOldDestroyCallback() {
         val (view, activity) = attachedCanvas(300, "select this text")
         view.selectAllTerminalText()
@@ -548,6 +597,76 @@ class ModernTerminalViewCanvasTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anOldFlingCannotScrollOverTheRestoredHistoryRow() {
+        val (view, _) = newSessionView()
+        view.transcriptView.setLineSpacing(10f, 1f)
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+        view.appendSessionOutput((0..219).joinToString("\r\n") { "History row $it" })
+        layoutView(view, 400, 300)
+
+        val renderer = view.canvasRenderer
+        view.scrollTo(0, renderer.originYPx() + 100 * renderer.rowHeightPx())
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 100f, 100f)
+        touch(view, MotionEvent.ACTION_CANCEL, 100, 110, 100f, 100f)
+        view.fling(2200)
+
+        view.setCanvasRenderingEnabled(false)
+        layoutView(view, 400, 300)
+        val transcript = view.transcriptView
+        val row = transcript.layout.getLineForOffset(transcript.text.indexOf("History row 100"))
+        val expectedY = transcript.totalPaddingTop + transcript.layout.getLineTop(row)
+        assertEquals(expectedY, view.scrollY)
+
+        view.computeScroll()
+        assertEquals("the old animation cannot replay its pixel position", expectedY, view.scrollY)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun tallerFallbackKeepsTheAlternateScreensFirstRowVisibleAndItsFooterReachable() {
+        val (view, model) = newSessionView()
+        view.transcriptView.setLineSpacing(10f, 1f)
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+        val sizes = mutableListOf<Pair<Int, Int>>()
+        view.setSizeListener { columns, rows -> sizes += columns to rows }
+        val rows = model.rows()
+        view.appendSessionOutput("\u001b[?1049h\u001b[HTUI title\u001b[${rows};1HTUI footer")
+        layoutView(view, 400, 300)
+
+        view.setCanvasRenderingEnabled(false)
+        view.setSessionScreen(model)
+        layoutView(view, 400, 300)
+        val transcript = view.transcriptView
+        val footer = transcript.text.indexOf("TUI footer")
+        assertTrue(footer >= 0)
+        fun isRowVisible(offset: Int): Boolean {
+            val layout = checkNotNull(transcript.layout)
+            val row = layout.getLineForOffset(offset)
+            val top = transcript.top + transcript.totalPaddingTop + layout.getLineTop(row)
+            val bottom = transcript.top + transcript.totalPaddingTop + layout.getLineBottom(row)
+            return top >= view.scrollY && bottom <= view.scrollY + view.height
+        }
+
+        assertTrue("the first TUI row remains visible after the switch", isRowVisible(0))
+        assertFalse("the test needs a footer below the viewport", isRowVisible(footer))
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 120f, 240f)
+        touch(view, MotionEvent.ACTION_MOVE, 100, 180, 120f, 175f)
+        touch(view, MotionEvent.ACTION_MOVE, 100, 260, 120f, 25f)
+        touch(view, MotionEvent.ACTION_CANCEL, 100, 280, 120f, 25f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(120))
+        assertTrue("a swipe can bring the TUI footer into view", isRowVisible(footer))
+
+        view.appendSessionOutput("!")
+        layoutView(view, 400, 300)
+        assertTrue("a TUI update keeps the footer in view", isRowVisible(footer))
+        assertEquals(rows, model.rows())
+        assertEquals(1, sizes.size)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun alternateScreenSurvivesTheRoundTripAndRestoresTheMainHistoryViewport() {
         val (view, model) = newSessionView()
         val pty = ByteArrayOutputStream()
@@ -581,8 +700,11 @@ class ModernTerminalViewCanvasTest {
         }
 
         val up = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP)
-        assertTrue(view.onCreateInputConnection(EditorInfo()).sendKeyEvent(up))
-        assertEquals("\u001bOA", pty.toString(Charsets.UTF_8.name()))
+        assertTrue(view.dispatchKeyEvent(up))
+        assertTrue(view.sendTerminalKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue(view.sendTerminalText("j"))
+        assertTrue(view.pasteConfirmedText("pasted"))
+        assertEquals("\u001bOA\u001bOBjpasted", pty.toString(Charsets.UTF_8.name()))
         view.appendSessionOutput("\u001b[?1l\u001b[?1049l")
         layoutView(view, 400, 300)
         assertEquals(mainHistoryY, view.scrollY)
