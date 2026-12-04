@@ -21,7 +21,7 @@ public final class DeviceCapabilityEvaluatorTest {
 
         assertTrue(assessment.canCreateFullLinuxInstance(), "supported device may create an Instance");
         assertEquals(
-                "完整 Linux · 软件模拟（较慢）",
+                "QEMU 软件模拟",
                 assessment.performanceBadge(),
                 "honest software-virtualization badge");
         assertEquals(null, assessment.emulatorNotice(), "physical device has no emulator notice");

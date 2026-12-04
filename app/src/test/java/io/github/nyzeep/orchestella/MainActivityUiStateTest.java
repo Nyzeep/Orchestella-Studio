@@ -66,8 +66,8 @@ public final class MainActivityUiStateTest {
         List<InstanceLifecycle.Instance> all = store.list();
         assertEquals(2, all.size());
 
-        InstanceCardUiModel card1 = InstanceCardUiModel.Companion.from(inst1, "QEMU 软模拟", false);
-        InstanceCardUiModel card2 = InstanceCardUiModel.Companion.from(inst2, "pKVM 硬件虚拟化", true);
+        InstanceCardUiModel card1 = InstanceCardUiModel.Companion.from(inst1);
+        InstanceCardUiModel card2 = InstanceCardUiModel.Companion.from(inst2);
 
         assertEquals("Alpine", card1.getDistroDisplayName());
         assertEquals("Debian", card2.getDistroDisplayName());

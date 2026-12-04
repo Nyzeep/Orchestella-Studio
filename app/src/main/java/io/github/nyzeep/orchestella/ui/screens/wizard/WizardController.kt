@@ -42,16 +42,12 @@ import io.github.nyzeep.orchestella.runtime.capability.AvfAuthorizationWizardMod
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
-import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
-import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
-import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
-import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
 import io.github.nyzeep.orchestella.runtime.network.download.DownloadProgressCallback
 import io.github.nyzeep.orchestella.runtime.network.download.MirrorHealthProbe
@@ -125,7 +121,7 @@ class WizardController(
     private val settingsManager = SettingsManager(context)
     private val hostProfile: HostHardwareProfile = HostHardwareDetector.detect(context)
     private val deviceFloorAssessment: DeviceCapabilityEvaluator.Assessment =
-        DeviceCapabilityEvaluator.evaluate(hostDeviceProfile())
+        assessDeviceFloor(context, hostProfile)
 
     // ---------------- 事实（快照状态；下载回调线程可写） ----------------
 
@@ -138,14 +134,10 @@ class WizardController(
     private var liveCreationPhase by mutableStateOf<CreationPhase?>(null)
     private var liveCreationStatus by mutableStateOf<CreationStatusFacts?>(null)
     private var avfFacts by mutableStateOf<WizardAvfFacts?>(null)
-    private var umlPreflightFacts by mutableStateOf(
-        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.INCOMPLETE,
-            -1,
-            0L,
-            "独立 UML 预检尚未完成",
-        ),
-    )
+    private var umlPreflightFacts: ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight? = null
+    private var creationPreflight: ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight? = null
+    private var cpuCoresEdited = false
+    private var ramMegabytesEdited = false
     private var draftNotice by mutableStateOf<String?>(null)
 
     /** 创建门禁的身份校验结论（视图按字段渲染行内错误）。 */
@@ -166,6 +158,7 @@ class WizardController(
     private var authWizardModel: AvfAuthorizationWizardModel? = null
     private var avfReadiness: AvfCapabilityEvaluator.AvfReadiness? = null
     private var storageCheckJob: Job? = null
+    private var umlPreflightJob: Job? = null
 
     // ---------------- 模型与投影 ----------------
 
@@ -183,11 +176,10 @@ class WizardController(
         }
         diskInputText = model.diskSizeGb.toString()
         refreshAvfCard()
-        refreshRamSuggestion()
         probeNetwork()
         probeStandaloneUmlPreflight()
         revalidateStorage()
-        render()
+        render(suggestRam = true)
     }
 
     fun dispose() {
@@ -199,8 +191,15 @@ class WizardController(
     // ------------------------------------------------------------------
 
     /** 模型 + 事实 → 投影。所有命令路径的收尾都走这里。 */
-    private fun render() {
-        _state.value = WizardUiState.of(model, currentFacts())
+    private fun render(suggestRam: Boolean = false) {
+        val facts = currentFacts()
+        val projected = WizardUiState.of(model, facts)
+        if (suggestRam && !ramMegabytesEdited && !model.isCreating) {
+            refreshRamSuggestion(resolveEffectiveManifest(model.distroId, projected.hardware.executionStrategy))
+            _state.value = WizardUiState.of(model, facts)
+        } else {
+            _state.value = projected
+        }
     }
 
     private fun currentFacts(): WizardFacts = WizardFacts(
@@ -213,10 +212,11 @@ class WizardController(
         creationPhase = liveCreationPhase,
         creationStatus = liveCreationStatus,
         deviceFloor = deviceFloorAssessment,
-        umlPreflight = umlPreflightFacts,
+        umlPreflight = if (model.isCreating) creationPreflight else umlPreflightFacts,
         promotionEvidence = UmlReleaseEvidenceCatalog.current(),
-        isolatedQaFullProfileEnabled = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
+        isolatedQaFullProfileEnabled = isolatedQaFullProfileEnabled,
         distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(model.distroId),
+        cpuCoresEdited = cpuCoresEdited,
     )
 
     // ------------------------------------------------------------------
@@ -238,10 +238,9 @@ class WizardController(
         // 凭据连续性：随机生成的密码不在草稿字段里（userConfig 由模型持有）。
         model.setUserConfig(previous.userConfig)
         WizardDraft.fromModel(previous).applyTo(model)
-        refreshRamSuggestion()
-        revalidateStorage()
         probeStandaloneUmlPreflight()
-        render()
+        revalidateStorage()
+        render(suggestRam = true)
     }
 
     override fun selectDiskPreset(gb: Int) {
@@ -281,7 +280,7 @@ class WizardController(
         if (!checked) model.setHostSharedDirectoryPath(null)
         model.setMountHostSharedDirectory(checked)
         // 勾选且无既往路径时由视图层发起 SAF 选择器（launcher 在组合内）。
-        render()
+        render(suggestRam = true)
     }
 
     /** 旧 OpenDocumentTree 回调（含取消腿与 takePersistableUriPermission 尽力语义）。 */
@@ -302,7 +301,7 @@ class WizardController(
             // 无既往路径的取消：勾选框与模型重新对齐。
             model.setMountHostSharedDirectory(false)
         }
-        render()
+        render(suggestRam = true)
     }
 
     // ------------------------------------------------------------------
@@ -368,35 +367,24 @@ class WizardController(
 
     override fun onCpuCoresChange(cores: Int) {
         if (model.isCreating) return
+        cpuCoresEdited = true
         model.updateCpuCores(cores)
         render()
     }
 
     override fun onRamMbChange(mb: Int) {
         if (model.isCreating) return
+        ramMegabytesEdited = true
         model.updateRamMegabytes(mb)
         render()
     }
 
     override fun selectExecutionStrategy(strategy: FullLinuxContract.ExecutionStrategy?) {
         if (model.isCreating) return
-        if (strategy == null) {
-            model.selectExecutionStrategy(null)
-            render()
-            return
-        }
         val selectable = state.value.hardware.executionStrategy?.selectableStrategies.orEmpty()
-        if (strategy !in selectable) return
-        if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
-            state.value.hardware.executionStrategy?.resolvedUmlKernelProfile ==
-            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64 &&
-            model.hardwareConfig.cpuCores() < UmlLaunchSpec.MIN_SMP_VCPUS
-        ) {
-            model.updateCpuCores(UmlLaunchSpec.MIN_SMP_VCPUS)
-        }
+        if (strategy != null && strategy !in selectable) return
         model.selectExecutionStrategy(strategy)
-        refreshRamSuggestion()
-        render()
+        render(suggestRam = true)
     }
 
     override fun toggleAvfDetails() {
@@ -423,7 +411,7 @@ class WizardController(
     override fun onOptionalProfileChange(desktop: Boolean, podman: Boolean, editor: Boolean) {
         if (model.isCreating) return
         model.setOptionalProfiles(desktop, podman, editor)
-        render()
+        render(suggestRam = true)
     }
 
     override fun onAutoUpdateChange(enabled: Boolean) {
@@ -490,6 +478,10 @@ class WizardController(
      */
     override fun startCreation() {
         if (model.isCreating) return
+        state.value.hardware.executionStrategy?.takeIf { it.awaitingDefaultPreflight }?.let {
+            toast(it.notice)
+            return
+        }
         if (!deviceFloorAssessment.canCreateFullLinuxInstance()) {
             toast(
                 state.value.deviceFloorRefusal
@@ -538,7 +530,8 @@ class WizardController(
             toast(WizardCopy.MANIFEST_MISSING)
             return
         }
-        val strategyUi = state.value.hardware.executionStrategy
+        val hardwareUi = state.value.hardware
+        val strategyUi = hardwareUi.executionStrategy
         val umlSelected = strategyUi?.selectedStrategy ==
             FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
         val umlRootMinimum = if (umlSelected) {
@@ -581,6 +574,8 @@ class WizardController(
             return
         }
         if (!model.tryBeginCreation()) return
+        creationPreflight = umlPreflightFacts
+        val creationHardware = model.hardwareConfig.withCpuCores(hardwareUi.cpuCores)
         liveCreationPhase = CreationPhase.Fetching
         liveCreationStatus = CreationStatusFacts(
             statusLine = context.getString(
@@ -592,12 +587,13 @@ class WizardController(
             mirrorLine = context.getString(R.string.wizard_download_mirror_pending),
         )
         render()
-        launchCreationPipeline(manifest, strategyUi, stagedUml)
+        launchCreationPipeline(manifest, strategyUi, creationHardware, stagedUml)
     }
 
     private fun launchCreationPipeline(
         manifest: DistroManifest,
         strategyUi: ExecutionStrategyUi?,
+        creationHardware: VmHardwareConfig,
         stagedUml: Boolean,
     ) {
         val selectedProfiles = buildSet {
@@ -642,7 +638,7 @@ class WizardController(
                 )
                 render()
                 withContext(Dispatchers.IO) {
-                    provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, stagedUml)
+                    provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, creationHardware, stagedUml)
                 }
                 if (!settingsManager.isOnboardingCompleted()) {
                     settingsManager.setOnboardingCompleted(true)
@@ -725,6 +721,7 @@ class WizardController(
         targetPath: java.nio.file.Path,
         selectedProfiles: Set<String>,
         strategyUi: ExecutionStrategyUi?,
+        creationHardware: VmHardwareConfig,
         stagedUml: Boolean,
     ): InstanceLifecycle.Instance {
         val instancesDir = context.filesDir.toPath().resolve("instances")
@@ -736,39 +733,21 @@ class WizardController(
             context.filesDir.toPath(),
             model.requestedDiskBytes,
         )
-        val executionIdentity = if (
-            strategyUi != null &&
-            strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
-            strategyUi.umlSelectable
-        ) {
-            ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
-                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
-                StorageContract.RootVolumeFormat.RAW_SPARSE,
-            )
-        } else {
-            ExecutionPolicyContract.InstanceExecutionIdentity.legacyAbsent()
-        }
+        val executionIdentity = strategyUi?.creationExecutionIdentity
         val effectiveHardware = if (
-            executionIdentity.strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+            executionIdentity?.strategy()?.strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
         ) {
             VmHardwareConfig.builder()
-                .cpuCores(model.hardwareConfig.cpuCores())
-                .ramMegabytes(model.hardwareConfig.ramMegabytes())
-                .diskCapacityBytes(model.hardwareConfig.diskCapacityBytes())
+                .cpuCores(creationHardware.cpuCores())
+                .ramMegabytes(creationHardware.ramMegabytes())
+                .diskCapacityBytes(creationHardware.diskCapacityBytes())
                 .gpuAccelerationEnabled(false)
-                .extraKernelArguments(model.hardwareConfig.extraKernelArguments())
+                .extraKernelArguments(creationHardware.extraKernelArguments())
                 .build()
         } else {
-            model.hardwareConfig
+            creationHardware
         }
-        val kernelProfileId = if (
-            executionIdentity.strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
-            strategyUi?.resolvedUmlKernelProfile != null
-        ) {
-            UmlKernelPayloadContract.descriptorFor(strategyUi.resolvedUmlKernelProfile).profileId()
-        } else {
-            null
-        }
+        val kernelProfileId = strategyUi?.kernelProfileFor(strategyUi.selectedStrategy)
         val createdInstance = if (stagedUml) {
             creator.createFromStagedArchive(
                 effectiveHardware,
@@ -932,60 +911,15 @@ class WizardController(
      * 与编译伴跑面（UmlFaceStatusRegistry）完全解耦。
      */
     private fun probeStandaloneUmlPreflight() {
-        val targetDistro = model.distroId
-        val fullProfileQa = BuildConfig.IS_ISOLATED_QA_BUILD &&
-            BuildConfig.UML_BUNDLED_FULL_PROFILE &&
-            UmlDistroCapabilityCatalog.evaluate(
-                targetDistro,
-                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-            ).canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(targetDistro)) &&
-            !UmlDistroCapabilityCatalog.evaluate(
-                targetDistro,
-                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
-            ).isCreatable()
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                if (fullProfileQa) {
-                    StandaloneUmlPreflightProbe.forAndroid(
-                        context,
-                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-                        targetDistro,
-                        false,
-                    ).probe()
-                } else {
-                    StandaloneUmlPreflightProbe.forAndroid(context).probe()
-                }
+        umlPreflightJob?.cancel()
+        umlPreflightFacts = null
+        val target = fullProfileProbeDistro(model.distroId)
+        umlPreflightJob = scope.launch {
+            umlPreflightFacts = withContext(Dispatchers.IO) {
+                probeStandaloneUml(context, target)
             }
-            if (model.distroId == targetDistro) {
-                umlPreflightFacts = result
-                render()
-            }
+            render(suggestRam = true)
         }
-    }
-
-    private fun hostDeviceProfile(): DeviceCapabilityEvaluator.DeviceProfile {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val memoryInfo = ActivityManager.MemoryInfo()
-        activityManager?.getMemoryInfo(memoryInfo)
-        val totalMem = if (memoryInfo.totalMem > 0L) {
-            memoryInfo.totalMem
-        } else {
-            hostProfile.totalRamMb().toLong() * 1024L * 1024L
-        }
-        val emulator = Build.FINGERPRINT.startsWith("generic") ||
-            Build.FINGERPRINT.startsWith("unknown") ||
-            Build.MODEL.contains("google_sdk", ignoreCase = true) ||
-            Build.MODEL.contains("Emulator", ignoreCase = true) ||
-            Build.MANUFACTURER.contains("Genymotion", ignoreCase = true) ||
-            Build.BRAND.startsWith("generic") ||
-            Build.DEVICE.startsWith("generic") ||
-            "google_sdk" == Build.PRODUCT
-        return DeviceCapabilityEvaluator.DeviceProfile(
-            Build.VERSION.SDK_INT,
-            Build.SUPPORTED_ABIS.toList(),
-            totalMem,
-            emulator,
-        )
     }
 
     /** 旧 bindStep2Network：连接方式 / IP / 网关 / DNS 探测（启动时一次）。 */
@@ -1108,27 +1042,27 @@ class WizardController(
             )
             AvfCapabilityEvaluator.AvfStatus.MODE_UNSUPPORTED -> Triple(
                 BadgeCopy.avfUnsupportedEntryLabel(),
-                "$factsSummary\n此功能依赖设备的硬件虚拟化能力，你的设备上不可用（不影响其他功能）。当前使用 QEMU。\n$launchNotice",
+                "$factsSummary\n此设备无法使用该 AVF 模式。\n$launchNotice",
                 true,
             )
             AvfCapabilityEvaluator.AvfStatus.MODE_UNKNOWN -> Triple(
                 "AVF 模式未验证",
-                "$factsSummary\n$reasons\n授权不会改变 VM 模式；当前使用 QEMU。\n$launchNotice",
+                "$factsSummary\n$reasons\n授权不会改变 VM 模式。\n$launchNotice",
                 true,
             )
             AvfCapabilityEvaluator.AvfStatus.HIDDEN_API_BLOCKED -> Triple(
                 "AVF 平台接口受限",
-                "$factsSummary\n$reasons\n这是系统隐藏 API 限制，不是权限问题；当前使用 QEMU。\n$launchNotice",
+                "$factsSummary\n$reasons\n此设备的隐藏 API 受到系统限制。\n$launchNotice",
                 true,
             )
             AvfCapabilityEvaluator.AvfStatus.REFLECTION_UNAVAILABLE -> Triple(
                 "AVF 平台接口缺失",
-                "$factsSummary\n$reasons\n当前系统未提供该平台接口；当前使用 QEMU。\n$launchNotice",
+                "$factsSummary\n$reasons\n当前系统未提供该平台接口。\n$launchNotice",
                 true,
             )
             AvfCapabilityEvaluator.AvfStatus.UNSUPPORTED -> Triple(
                 "AVF 预检未满足",
-                "$factsSummary\n预检原因：$reasons\n启动路径：QEMU\n$launchNotice",
+                "$factsSummary\n$reasons\n$launchNotice",
                 true,
             )
             else -> Triple(
@@ -1140,7 +1074,11 @@ class WizardController(
         avfFacts = WizardAvfFacts(
             status = readiness.status(),
             badge = badge,
-            summary = WizardAvfDiagnostics.summaryLine(readiness.status()),
+            summary = if (readiness.status() == AvfCapabilityEvaluator.AvfStatus.READY) {
+                WizardAvfDiagnostics.summaryLine(readiness.status())
+            } else {
+                readiness.reasons().firstOrNull().orEmpty()
+            },
             details = details,
             expanded = avfDetailExpanded,
             fallbackVisible = fallbackVisible,
@@ -1156,9 +1094,9 @@ class WizardController(
         "$millis（时间戳）"
     }
 
-    /** 旧 bindRamHardware 的模型写入腿：发行版切换/初始绑定后的建议值落账。 */
-    private fun refreshRamSuggestion() {
-        val manifest = manifest() ?: return
+    /** 旧 bindRamHardware 的模型写入腿：新镜像或策略选定后的建议值落账。 */
+    private fun refreshRamSuggestion(manifest: DistroManifest?) {
+        if (manifest == null) return
         val minimumRam = try {
             DistroResourceRequirements.minimumBootRamMb(manifest.sizeBytes())
         } catch (_: IllegalArgumentException) {
@@ -1175,21 +1113,8 @@ class WizardController(
         model.updateRamMegabytes(suggestedRam)
     }
 
-    private fun hardwareValidationMessage(): String? {
-        val manifest = manifest() ?: return WizardCopy.MANIFEST_MISSING
-        try {
-            DistroResourceRequirements.requireBootRam(
-                manifest.sizeBytes(), model.hardwareConfig.ramMegabytes(),
-            )
-        } catch (rejected: IllegalArgumentException) {
-            return rejected.message
-        }
-        if (model.safetyZone() == HostHardwareProfile.SafetyZone.RED) {
-            val minimumRam = DistroResourceRequirements.minimumBootRamMb(manifest.sizeBytes())
-            return WizardCopy.redZoneBelowMinimum(minimumRam)
-        }
-        return null
-    }
+    private fun hardwareValidationMessage(): String? =
+        (state.value.hardware.badge as? HardwareBadge.Error)?.message
 
     private fun manifest(): DistroManifest? =
         resolveEffectiveManifest(model.distroId, state.value.hardware.executionStrategy)
@@ -1219,7 +1144,10 @@ class WizardController(
     // 草稿（进程死亡恢复，旧 onSaveInstanceState/restoreDraft 语义）
     // ------------------------------------------------------------------
 
-    fun saveDraft(): Map<String, String> = model.saveDraft()
+    fun saveDraft(): Map<String, String> = model.saveDraft() + mapOf(
+        DRAFT_CPU_CORES_EDITED to cpuCoresEdited.toString(),
+        DRAFT_RAM_EDITED to ramMegabytesEdited.toString(),
+    )
 
     val distroId: String get() = model.distroId
 
@@ -1232,11 +1160,15 @@ class WizardController(
             val versions = WizardDistroCatalog.official.mapNotNull { item ->
                 DistroCatalogRegistry.getInstance().get(item.id)?.let { item.id to it.version() }
             }.toMap()
-            model = InstanceCreationWizardModel.restoreDraft(draft, hostProfile, versions) { id ->
+            val modelDraft = draft - DRAFT_CPU_CORES_EDITED - DRAFT_RAM_EDITED
+            model = InstanceCreationWizardModel.restoreDraft(modelDraft, hostProfile, versions) { id ->
                 DistroResourceRequirements.minimumBootRamMb(
                     requireNotNull(DistroCatalogRegistry.getInstance().get(id)).sizeBytes(),
                 )
             }
+            // Older drafts already contain a hardware allocation. Preserve it as an edit.
+            cpuCoresEdited = draft[DRAFT_CPU_CORES_EDITED]?.toBooleanStrictOrNull() ?: true
+            ramMegabytesEdited = draft[DRAFT_RAM_EDITED]?.toBooleanStrictOrNull() ?: true
         } catch (_: Exception) {
             val wasCreating = try {
                 draft["creating"] == "true"
@@ -1267,6 +1199,93 @@ class WizardController(
     companion object {
         /** grand-optimization-20261109 §8 risk 4：键入防抖窗宽（原样迁移）。 */
         const val STORAGE_CHECK_DEBOUNCE_MS = 300L
+        private const val DRAFT_CPU_CORES_EDITED = "wizardCpuCoresEdited"
+        private const val DRAFT_RAM_EDITED = "wizardRamEdited"
+        private val isolatedQaFullProfileEnabled =
+            BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
+
+        /** Per-distro recommendation for the dashboard and catalog, using current wizard host facts. */
+        suspend fun recommendExecutionStrategies(
+            context: Context,
+            distroIds: Collection<String>,
+        ): Map<String, WizardStrategyRecommendation> = withContext(Dispatchers.IO) {
+            if (distroIds.isEmpty()) return@withContext emptyMap()
+            val host = HostHardwareDetector.detect(context)
+            val avfStatus = AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(context)).status()
+            val hostFacts = WizardFacts(
+                deviceFloor = assessDeviceFloor(context, host),
+                avf = WizardAvfFacts(avfStatus, "", "", ""),
+                promotionEvidence = UmlReleaseEvidenceCatalog.current(),
+                isolatedQaFullProfileEnabled = isolatedQaFullProfileEnabled,
+            )
+            val preflights = mutableMapOf<String?, ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight>()
+            distroIds.distinct().associateWith { id ->
+                val manifest = DistroCatalogRegistry.getInstance().get(id.trim().lowercase(Locale.ROOT))
+                if (manifest == null) {
+                    WizardStrategyRecommendation(null, null, null, "发行版镜像清单不可用，暂无法建议执行策略。")
+                } else {
+                    val model = InstanceCreationWizardModel(manifest.id(), manifest.version(), host)
+                    val target = fullProfileProbeDistro(manifest.id())
+                    val facts = hostFacts.copy(
+                        umlPreflight = preflights.getOrPut(target) { probeStandaloneUml(context, target) },
+                        distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(manifest.id()),
+                    )
+                    requireNotNull(WizardUiState.recommendExecutionStrategy(model, facts))
+                }
+            }
+        }
+
+        private fun fullProfileProbeDistro(distroId: String): String? = distroId.takeIf {
+            isolatedQaFullProfileEnabled &&
+                UmlDistroCapabilityCatalog.evaluate(it, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                    .canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(it)) &&
+                !UmlDistroCapabilityCatalog.evaluate(it, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
+                    .isCreatable()
+        }
+
+        private fun probeStandaloneUml(
+            context: Context,
+            fullProfileDistro: String?,
+        ): ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight {
+            val probe = if (fullProfileDistro == null) {
+                StandaloneUmlPreflightProbe.forAndroid(context)
+            } else {
+                StandaloneUmlPreflightProbe.forAndroid(
+                    context,
+                    UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                    fullProfileDistro,
+                    false,
+                )
+            }
+            return probe.probe()
+        }
+
+        private fun assessDeviceFloor(
+            context: Context,
+            hostProfile: HostHardwareProfile,
+        ): DeviceCapabilityEvaluator.Assessment {
+            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memoryInfo = ActivityManager.MemoryInfo()
+            activityManager?.getMemoryInfo(memoryInfo)
+            val totalMem = memoryInfo.totalMem.takeIf { it > 0L }
+                ?: hostProfile.totalRamMb().toLong() * 1024L * 1024L
+            val emulator = Build.FINGERPRINT.startsWith("generic") ||
+                Build.FINGERPRINT.startsWith("unknown") ||
+                Build.MODEL.contains("google_sdk", ignoreCase = true) ||
+                Build.MODEL.contains("Emulator", ignoreCase = true) ||
+                Build.MANUFACTURER.contains("Genymotion", ignoreCase = true) ||
+                Build.BRAND.startsWith("generic") ||
+                Build.DEVICE.startsWith("generic") ||
+                "google_sdk" == Build.PRODUCT
+            return DeviceCapabilityEvaluator.evaluate(
+                DeviceCapabilityEvaluator.DeviceProfile(
+                    Build.VERSION.SDK_INT,
+                    Build.SUPPORTED_ABIS.toList(),
+                    totalMem,
+                    emulator,
+                ),
+            )
+        }
 
         /**
          * Resolves the effective [DistroManifest] for wizard download, size preflight, and creation.

@@ -553,11 +553,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             Files.createDirectories(runtimeDir.resolve("tmp"));
 
             final UmlLaunchSpec spec;
+            final String kernelProfileId;
             if (persistentVolumeMode) {
                 UmlBootPlan plan = resolvePersistentBootPlan(
                         parameters, requestedDistroId, rootVolumePath);
                 ResolvedLaunchBinaries binaries = verifyAndResolveBinaries(
                         parameters, plan.runtimeProfile(), plan.requireRootfsSeed());
+                kernelProfileId = binaries.runtimeProfile().profileDescriptor().profileId();
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile =
                         binaries.runtimeProfile().profileDescriptor().profile();
                 // W02·03: single validated CPU selection point — requested (metadata) is
@@ -735,6 +737,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile = resolveKernelProfile(parameters);
                 UmlDistroRuntimeProfile runtimeProfile =
                         UmlDistroCapabilityCatalog.resolveRuntimeProfile(distroId, kernelProfile);
+                kernelProfileId = runtimeProfile.profileDescriptor().profileId();
                 // W02·03: same single validated CPU selection point for the ephemeral path.
                 // See the persistent-branch note: a null hardwareConfig resolves to the
                 // 2-core default and an SMP payload emits ncpus=2 for it.
@@ -802,7 +805,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     forceWaitMs,
                     channelsCloseTimeoutMs,
                     DEFAULT_TERMINATE_GRACE_MS,
-                    DEFAULT_CLOSE_GRACE_MS);
+                    DEFAULT_CLOSE_GRACE_MS,
+                    kernelProfileId);
             registeredSession = session;
 
             try {
@@ -1336,6 +1340,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     public static final class Session implements ExecutionSession, RuntimeOwnedSession {
         private final String instanceId;
         private final String generation;
+        private final String kernelProfile;
         private final UmlProcessHandle handle;
         private final UmlPasstNetwork network;
         private final Path ephemeralRootDir;
@@ -1392,7 +1397,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     forceWaitMs,
                     channelsCloseTimeoutMs,
                     terminateGraceMs,
-                    closeGraceMs);
+                    closeGraceMs,
+                    null);
         }
 
         Session(
@@ -1412,9 +1418,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 long forceWaitMs,
                 long channelsCloseTimeoutMs,
                 long terminateGraceMs,
-                long closeGraceMs) {
+                long closeGraceMs,
+                String kernelProfile) {
             this.instanceId = instanceId;
             this.generation = generation;
+            this.kernelProfile = kernelProfile;
             this.handle = handle;
             this.network = network;
             this.ephemeralRootDir = ephemeralRootDir;
@@ -1500,6 +1508,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         @Override
         public String launchGeneration() {
             return generation;
+        }
+
+        @Override
+        public String kernelProfile() {
+            return kernelProfile;
         }
 
         String generation() {

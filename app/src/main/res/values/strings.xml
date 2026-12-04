@@ -468,18 +468,18 @@
          （官方镜像本身不含 um-command.sh，由 provisioner 注入，0755 幂等）；
          READY 尾句按构建形态分流（wired 可随实例启动供 hostfs 通道，
          unwired 构建不消费该树）。 -->
-    <string name="engine_uml_rootfs_tag">UML</string>
-    <string name="engine_uml_rootfs_desc">为 UML 引擎准备的 guest 根文件系统：自 Alpine 官方 CDN 下载，sha256 pin 校验 + 五阶段内容自检，通过后安全解包，并注入 UML 启动脚本（um-command.sh，官方镜像本身不含）。</string>
-    <string name="engine_uml_rootfs_status_not_ready">未就绪 · 下载并解包后可供给 UML hostfs 通道</string>
+    <string name="engine_uml_rootfs_tag">加速依赖</string>
+    <string name="engine_uml_rootfs_desc">从 Alpine 官方 CDN 下载编译加速所需的根文件系统，校验 SHA-256 和文件内容后解包，并注入启动脚本。</string>
+    <string name="engine_uml_rootfs_status_not_ready">资源未就绪 · 下载并验证后可供编译通道使用</string>
     <string name="engine_uml_rootfs_downloading">下载中 %1$d%%（下载后进行 sha256 pin 校验与内容自检）</string>
     <string name="engine_uml_rootfs_connecting">连接中…（网络类失败由引擎重试与镜像容灾，校验类失败将如实拒绝）</string>
     <string name="engine_uml_rootfs_downloading_action">下载中…</string>
-    <string name="engine_uml_rootfs_ready">已就绪</string>
-    <string name="engine_uml_rootfs_ready_provenance">已就绪（重复入口命中，本次零网络流量）</string>
+    <string name="engine_uml_rootfs_ready">资源已就绪</string>
+    <string name="engine_uml_rootfs_ready_provenance">资源已就绪（沿用本地缓存）</string>
     <string name="engine_uml_rootfs_ready_line">%1$s · 已验证+已解包 %2$d 项 · %3$s</string>
-    <string name="engine_uml_rootfs_ready_wired">已注入 UML 启动脚本（um-command.sh），可随实例启动供 hostfs 通道</string>
-    <string name="engine_uml_rootfs_ready_unwired">已注入 UML 启动脚本（um-command.sh）· 编译通道未接线的构建不消费该树</string>
-    <string name="engine_uml_rootfs_failed">失败：%1$s · 下载/校验/解包任一层拒绝都如实呈现，可重试</string>
+    <string name="engine_uml_rootfs_ready_wired">启动脚本已准备，可供编译通道使用</string>
+    <string name="engine_uml_rootfs_ready_unwired">启动脚本已准备，当前构建未启用编译通道</string>
+    <string name="engine_uml_rootfs_failed">编译资源准备失败</string>
     <string name="engine_uml_rootfs_download_action">下载并验证（约 3.8 MB）→</string>
     <string name="engine_uml_rootfs_retry_action">重试 →</string>
 
@@ -522,8 +522,13 @@
     <string name="terminal_chip_label">%1$d 终端</string>
     <string name="terminal_chip_content_desc">%1$d 个终端，点按打开终端列表</string>
     <string name="terminal_chip_content_desc_busy">%1$s，%2$d 个终端，点按打开终端列表</string>
+    <string name="terminal_chip_runtime_label">%1$s · %2$s</string>
+    <string name="terminal_chip_runtime_content_desc">%1$s，%2$s，%3$s</string>
+    <string name="terminal_connection_disconnected">终端已断开</string>
     <string name="terminal_drawer_title">终端</string>
     <string name="terminal_drawer_hint">新建终端 = 空白输出视图，自创建起独立记录（当前共用同一 Shell；分屏多会话待 guest PTY 通道）</string>
+    <string name="terminal_drawer_saved_runtime">已保存 · %1$s</string>
+    <string name="terminal_drawer_disconnected_runtime">%1$s · %2$s</string>
     <string name="terminal_drawer_new">+ 新建终端</string>
     <string name="terminal_drawer_rename_title">重命名终端</string>
     <string name="terminal_drawer_close_title">关闭终端</string>
@@ -571,19 +576,13 @@
     <string name="ui3_scaffold_more_actions">更多操作</string>
 
     <!-- W3-05 (R-05)：执行策略准入、能力矩阵与实例详情展示文案（遵循 terminology.md）。 -->
-    <string name="strategy_avf_label">AVF 硬件虚拟化</string>
-    <string name="strategy_qemu_label">QEMU 软件模拟</string>
-    <string name="strategy_uml_cli_optin">用户态内核（可选 CLI）</string>
-    <string name="strategy_uml_cli_recommended">用户态内核（推荐 CLI）</string>
     <string name="wizard_strategy_card_title">执行策略与能力边界</string>
-    <string name="wizard_strategy_active_prefix">当前适用策略：%1$s</string>
-    <string name="wizard_strategy_capabilities_prefix">能力声明：%1$s</string>
     <string name="wizard_strategy_unverified_prefix">当前策略未声明能力（需要时保留既有策略）：%1$s</string>
     <string name="detail_strategy_line">• 执行策略：%1$s</string>
     <string name="detail_capability_line">• %1$s</string>
     <string name="detail_root_volume_line">• 根盘格式：%1$s</string>
     <string name="detail_diagnostic_line">• %1$s</string>
-    <string name="detail_strategy_default_placeholder">• 执行策略：完整 Linux · 软件模拟（默认路由）</string>
+    <string name="detail_strategy_default_placeholder">• 执行策略：正在读取</string>
     <string name="detail_capability_default_placeholder">• 能力矩阵：终端 · Bridge 控制面</string>
     <string name="detail_volume_default_placeholder">• 根盘格式：稀疏原始盘（历史默认）</string>
     <string name="detail_btn_cli_only">仅 CLI 终端</string>

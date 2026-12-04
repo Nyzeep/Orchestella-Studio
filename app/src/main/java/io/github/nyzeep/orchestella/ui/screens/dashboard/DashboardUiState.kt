@@ -1,14 +1,14 @@
 package io.github.nyzeep.orchestella.ui.screens.dashboard
 
-import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
-
 import androidx.annotation.StringRes
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.InstanceCardUiModel
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.startup.DashboardSnapshot
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
-import kotlin.math.roundToInt
+import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
 
 /**
  * 工作站页的纯数据状态。
@@ -26,6 +26,8 @@ data class DashboardUiState(
     val cpu: DashboardCpuUi,
     val ram: DashboardRamUi,
     val recent: List<DashboardRecentUi>,
+    val recommendedRuntime: RuntimeIdentity? = null,
+    val recommendationReason: String? = null,
 ) {
     val hasInstances: Boolean get() = instanceCount > 0
 
@@ -41,14 +43,15 @@ data class DashboardUiState(
         /**
          * @param card 主实例的展示模型；来自其他实例或为 null 时按快照自身状态
          *   渲染，避免调用方传错卡片后状态 chip 与实例不符。
-         * @param engineLabel 引擎 chip 文案；由接线方（UI3-12）按实际启动策略传入，
-         *   null 或空白时不显示 chip，而不是猜一个引擎。
+         * @param recommendedRuntime 当前设备和通道的新建实例推荐，由向导统一推导。
+         * @param recommendationReason 向导给出的推荐条件或回退说明。
          */
         fun from(
             snapshot: DashboardSnapshot,
             card: InstanceCardUiModel?,
             storage: StorageFacts,
-            engineLabel: String? = null,
+            recommendedRuntime: RuntimeIdentity? = null,
+            recommendationReason: String? = null,
         ): DashboardUiState {
             val instances = snapshot.instances
             val primary = snapshot.primary
@@ -66,7 +69,8 @@ data class DashboardUiState(
                     distroId = instance.distro().id(),
                     name = instanceName(instance),
                     status = DashboardStatus.of(instance.state()),
-                    engineLabel = engineLabel?.trim()?.takeIf { it.isNotEmpty() },
+                    runtimeIdentity = primaryCard?.runtimeIdentity
+                        ?: ExecutionStrategyPresentation.forInstance(instance, null),
                     cpuCores = primaryCard?.cpuCores ?: hardware?.cpuCores() ?: DEFAULT_CORES,
                     ramMb = primaryCard?.ramMb ?: hardware?.ramMegabytes() ?: DEFAULT_RAM_MB,
                     diskGb = primaryCard?.diskGb
@@ -131,6 +135,8 @@ data class DashboardUiState(
                     enabled = primaryUi != null,
                 ),
                 recent = recent,
+                recommendedRuntime = recommendedRuntime,
+                recommendationReason = recommendationReason,
             )
         }
 
@@ -150,7 +156,7 @@ data class DashboardInstanceUi(
     val distroId: String,
     val name: String,
     val status: DashboardStatus,
-    val engineLabel: String?,
+    val runtimeIdentity: RuntimeIdentity,
     val cpuCores: Int,
     val ramMb: Int,
     val diskGb: Int,

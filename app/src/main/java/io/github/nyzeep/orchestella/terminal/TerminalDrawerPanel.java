@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.terminal;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -11,6 +12,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.graphics.ColorUtils;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -54,12 +56,16 @@ public final class TerminalDrawerPanel extends LinearLayout {
 
     private String instanceId;
 
-    public void setInstanceId(String id) { instanceId = id; refresh(); }
+    public void setInstanceId(String id) {
+        instanceId = id;
+        setRuntimeIdentitySubtitle(null);
+        refresh();
+    }
     private final DrawerCallback callback;
     private final SessionListAdapter adapter;
     private final TextView tvSessionCount;
     private final TextView tvHeader;
-    private final TextView tvHeaderHint;
+    private final TextView tvHeaderSubtitle;
     private final Button btnNewTerminal;
     private final Button btnDesktopMode;
     private final TextView tvDesktopReason;
@@ -106,6 +112,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         btnNewTerminal = new Button(context);
         OeLegacyViewStyle.action(btnNewTerminal, ButtonSize.COMPACT);
         btnNewTerminal.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_new));
+        btnNewTerminal.setTooltipText(context.getString(R.string.terminal_drawer_hint));
         btnNewTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         btnNewTerminal.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
         btnNewTerminal.setOnClickListener(v -> {
@@ -117,15 +124,17 @@ public final class TerminalDrawerPanel extends LinearLayout {
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         addView(headerRow, headerRowLp);
 
-        // Honest labeling: each entry is an independent output view over the one guest shell.
-        tvHeaderHint = new TextView(context);
-        tvHeaderHint.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_hint));
-        tvHeaderHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tvHeaderHint.setTextColor(theme.getTextDim());
+        // Reuse the subtitle row so the runtime identity takes no extra drawer height.
+        tvHeaderSubtitle = new TextView(context);
+        tvHeaderSubtitle.setText(context.getString(R.string.terminal_drawer_hint));
+        tvHeaderSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvHeaderSubtitle.setTextColor(theme.getTextDim());
+        tvHeaderSubtitle.setMaxLines(2);
+        tvHeaderSubtitle.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         hintLp.setMargins(0, 0, 0, dpToPx(4));
-        addView(tvHeaderHint, hintLp);
+        addView(tvHeaderSubtitle, hintLp);
 
         // Center: Sessions RecyclerView (primary interactive region in the drawer)
         RecyclerView recyclerView = new RecyclerView(context);
@@ -197,6 +206,10 @@ public final class TerminalDrawerPanel extends LinearLayout {
         refresh();
     }
 
+    public void setRuntimeIdentitySubtitle(@Nullable String subtitle) {
+        tvHeaderSubtitle.setText(subtitle != null ? subtitle : getContext().getString(R.string.terminal_drawer_hint));
+    }
+
     public void refresh() {
         refreshDesktopEntry();
         if (instanceId == null) {
@@ -242,7 +255,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         this.theme = theme;
         setBackgroundColor(effectiveSurface());
         tvHeader.setTextColor(theme.getText());
-        tvHeaderHint.setTextColor(theme.getTextDim());
+        tvHeaderSubtitle.setTextColor(theme.getTextDim());
         tvDesktopReason.setTextColor(theme.getTextDim());
         tvSessionCount.setTextColor(theme.getTextDim());
         int surface = theme.getSurface();

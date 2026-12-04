@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.ui.screens.wizard
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.UmlReleaseEvidenceCatalog
+import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
@@ -110,6 +111,9 @@ class WizardAdmissionProjectionTest {
     @Test
     fun currentRepositoryEvidenceKeepsStandaloneUmlLockedHonestAndFailClosed() {
         val current = UmlReleaseEvidenceCatalog.current()
+        assertFalse(current.phase1SignedOff())
+        assertFalse(current.host16kMatrixPassed())
+        assertEquals("ACR-20261123", current.acrReference())
         assertNotNull(current.coldProvisioned())
         assertNotNull(current.warmBoot())
         assertTrue(current.coldProvisioned()!!.speedupOverQemuRatio() >= 0.80)
@@ -132,8 +136,7 @@ class WizardAdmissionProjectionTest {
         assertFalse(strategy.umlSelectable)
         assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy.selectedStrategy)
         assertEquals(ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED, strategy.preflightCode)
-        assertTrue(strategy.notice.contains("ACR-20261123"))
-        assertTrue(strategy.notice.contains("16 KB"))
+        assertTrue(strategy.notice.contains("4 KB 物理设备的隔离 QA 通道"))
     }
 
     @Test
@@ -310,6 +313,159 @@ class WizardAdmissionProjectionTest {
         assertEquals(ExecutionPolicyContract.PreflightCode.UML_PREFLIGHT_TIMEOUT, strategy.preflightCode)
         assertEquals(ExecutionPolicyContract.FallbackReason.UML_PREFLIGHT_TIMEOUT, strategy.fallbackReason)
         assertTrue(strategy.notice.contains("超时"))
+    }
+
+    @Test
+    fun releaseEvidenceKeepsTheFastProfileLockedEvenWithReadyAssets() {
+        val alpine = InstanceCreationWizardModel("alpine", "3.22.2", profile)
+        val facts = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            promotionEvidence = UmlReleaseEvidenceCatalog.current(),
+            allowConditionalRecommendation = true,
+        )
+        for (snapshot in listOf(facts, facts.copy(isolatedQaFullProfileEnabled = true))) {
+            val strategy = requireNotNull(WizardUiState.of(alpine, snapshot).hardware.executionStrategy)
+            assertFalse(strategy.umlSelectable)
+            assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy.selectedStrategy)
+            assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                WizardUiState.recommendExecutionStrategy(alpine, snapshot)?.strategy)
+        }
+    }
+
+    @Test
+    fun fullProfileCreationWaitsOnlyUntilPreflightReturns() {
+        val model = InstanceCreationWizardModel(
+            "debian", "13", profile, InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS,
+        )
+        val pending = WizardFacts(
+            deviceFloor = compliantFloor,
+            promotionEvidence = UmlReleaseEvidenceCatalog.current(),
+            isolatedQaFullProfileEnabled = true,
+        )
+        val qemu = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
+
+        assertFalse(WizardUiState.of(model, pending).canProceed)
+        assertNull(WizardUiState.recommendExecutionStrategy(model, pending)?.strategy)
+
+        val incomplete = pending.copy(
+            umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.INCOMPLETE,
+                -1, 18L, "检查未确认可用",
+            ),
+        )
+        val completed = WizardUiState.of(model, incomplete)
+        val strategy = requireNotNull(completed.hardware.executionStrategy)
+        assertTrue(completed.canProceed)
+        assertFalse(strategy.umlSelectable)
+        assertEquals(qemu, strategy.creationExecutionIdentity.strategy().strategy())
+        assertTrue(strategy.notice, strategy.notice.contains("预检未确认可用"))
+        assertEquals(qemu, WizardUiState.recommendExecutionStrategy(model, incomplete)?.strategy)
+
+        model.selectExecutionStrategy(qemu)
+        assertTrue(WizardUiState.of(model, pending).canProceed)
+        val ready = WizardUiState.of(model, pending.copy(umlPreflight = readyPreflight))
+        assertEquals(qemu, ready.hardware.executionStrategy?.creationExecutionIdentity?.strategy()?.strategy())
+    }
+
+    @Test
+    fun fullProfileFallsBackWithTheReasonForTheCurrentHostOrWorkload() {
+        val debian = InstanceCreationWizardModel("debian", "13", profile)
+        val qa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+        )
+        val host16k = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            16384,
+            18L,
+            "ready",
+        )
+        val emulator = DeviceCapabilityEvaluator.evaluate(
+            DeviceCapabilityEvaluator.DeviceProfile(35, listOf("arm64-v8a"), 8L shl 30, true),
+        )
+        val recommendation = requireNotNull(WizardUiState.recommendExecutionStrategy(debian, qa))
+        assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, recommendation.strategy)
+        assertEquals("full-smp-arm64", recommendation.kernelProfile)
+        assertTrue(recommendation.reason, recommendation.reason.contains("Debian Stable 13"))
+        for ((facts, reason) in listOf(
+            qa.copy(isolatedQaFullProfileEnabled = false) to "隔离 QA",
+            qa.copy(umlPreflight = host16k) to "16 KB",
+            qa.copy(deviceFloor = emulator) to "模拟器",
+        )) {
+            val strategy = requireNotNull(WizardUiState.of(debian, facts).hardware.executionStrategy)
+            assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy.selectedStrategy)
+            assertFalse(strategy.umlSelectable)
+            assertTrue(strategy.notice, strategy.notice.contains(reason))
+        }
+
+        debian.setOptionalProfiles(desktop = true, podman = false, editor = false)
+        val desktop = requireNotNull(WizardUiState.of(debian, qa).hardware.executionStrategy)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, desktop.selectedStrategy)
+        assertFalse(desktop.umlSelectable)
+        assertTrue(desktop.notice, desktop.notice.contains("图形桌面"))
+    }
+
+    @Test
+    fun fullProfileFallbackDefaultsToQemuButKeepsAnAdmittedAvfChoice() {
+        val debian = InstanceCreationWizardModel("debian", "13", profile).apply { updateCpuCores(1) }
+        val qa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+            avf = WizardAvfFacts(AvfCapabilityEvaluator.AvfStatus.READY, "", "", ""),
+        )
+        val host16k = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY, 16384, 18L, "",
+        )
+        val qemu = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
+        val avf = FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION
+        for (facts in listOf(qa.copy(isolatedQaFullProfileEnabled = false), qa.copy(umlPreflight = host16k))) {
+            val strategy = requireNotNull(WizardUiState.of(debian, facts).hardware.executionStrategy)
+            assertEquals(qemu, strategy.defaultStrategy)
+            assertEquals(qemu, strategy.creationExecutionIdentity.strategy().strategy())
+            assertTrue(avf in strategy.selectableStrategies)
+        }
+
+        debian.setOptionalProfiles(desktop = true, podman = false, editor = false)
+        assertEquals(qemu, WizardUiState.of(debian, qa).hardware.executionStrategy?.selectedStrategy)
+        debian.selectExecutionStrategy(avf)
+        val explicitAvf = requireNotNull(WizardUiState.of(debian, qa).hardware.executionStrategy)
+        assertEquals(avf, explicitAvf.selectedStrategy)
+        assertTrue(explicitAvf.creationExecutionIdentity.isLegacyAbsent)
+
+        val alpine = InstanceCreationWizardModel("alpine", "3.22.2", profile).apply { updateCpuCores(1) }
+        val automaticAvf = requireNotNull(WizardUiState.of(alpine, qa).hardware.executionStrategy)
+        assertEquals(avf, automaticAvf.defaultStrategy)
+        assertTrue(automaticAvf.creationExecutionIdentity.strategy().isAbsent)
+    }
+
+    @Test
+    fun explicitQemuKeepsTheUserCpuAndStaysSelectedWhenUmlBecomesIneligible() {
+        val debian = InstanceCreationWizardModel("debian", "13", profile).apply {
+            updateCpuCores(1)
+            selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+        }
+        val qa = WizardFacts(
+            deviceFloor = compliantFloor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+            cpuCoresEdited = true,
+            avf = WizardAvfFacts(AvfCapabilityEvaluator.AvfStatus.READY, "", "", ""),
+        )
+        val qualifiedState = WizardUiState.of(debian, qa)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            qualifiedState.hardware.executionStrategy?.selectedStrategy)
+        assertEquals(1, qualifiedState.hardware.cpuCores)
+
+        debian.setOptionalProfiles(desktop = true, podman = false, editor = false)
+        val desktopState = WizardUiState.of(debian, qa)
+        val compatible = requireNotNull(desktopState.hardware.executionStrategy)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, compatible.selectedStrategy)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            compatible.creationExecutionIdentity.strategy().strategy())
+        assertEquals(1, desktopState.hardware.cpuCores)
     }
 
     @Test

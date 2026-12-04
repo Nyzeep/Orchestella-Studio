@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.ui
 
 import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
+import io.github.nyzeep.orchestella.ExecutionSession
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.HostHardwareProfile
@@ -30,7 +31,7 @@ class InstanceDetailViewModel(
     val hostProfile: HostHardwareProfile? = null,
     val supportsDesktop: Boolean = false,
     val runningGuestIpProvider: (String) -> String? = { null },
-    val activeCapabilityMatrixProvider: (String) -> FullLinuxContract.CapabilityMatrix? = { null },
+    val activeSessionProvider: (String) -> ExecutionSession? = { null },
     val launchDiagnosticProvider: (String) -> ExecutionPolicyContract.LaunchDiagnostic? = {
         LaunchDiagnosticStore.latest(it)
     },
@@ -77,6 +78,7 @@ class InstanceDetailViewModel(
         val executionIdentity: ExecutionPolicyContract.InstanceExecutionIdentity =
             ExecutionPolicyContract.InstanceExecutionIdentity.legacyAbsent(),
         val effectiveStrategy: FullLinuxContract.ExecutionStrategy? = null,
+        val runtimeIdentity: ExecutionStrategyPresentation.RuntimeIdentity,
         val executionStrategyLabel: String = "",
         val rootVolumeFormatLabel: String = "",
         val capabilityMatrix: FullLinuxContract.CapabilityMatrix =
@@ -241,13 +243,17 @@ class InstanceDetailViewModel(
         }
 
         val identity = instance.executionIdentity()
-        val liveMatrix = if (isRunning) activeCapabilityMatrixProvider(instance.id()) else null
+        val liveSession = activeSessionProvider(instance.id())
+        val liveMatrix = liveSession?.capabilityMatrix()
         val launchDiagnostic = launchDiagnosticProvider(instance.id())
         val effectiveStrategy = liveMatrix?.executionStrategy()
             ?: launchDiagnostic?.resolvedStrategy()
             ?: identity.strategy().strategy()
         val capabilityMatrix = liveMatrix ?: ExecutionStrategyPresentation.baselineMatrixFor(effectiveStrategy)
-        val executionStrategyLabel = ExecutionStrategyPresentation.strategyBindingLabel(identity, capabilityMatrix)
+        val runtimeIdentity = ExecutionStrategyPresentation.presentInstance(
+            instance, liveMatrix, liveSession?.kernelProfile(),
+        )
+        val executionStrategyLabel = ExecutionStrategyPresentation.strategyBindingLabel(identity, runtimeIdentity)
         val rootVolumeFormatLabel = ExecutionStrategyPresentation.rootVolumeFormatLabel(identity.volumeFormat())
         val capabilitySummary = buildCapabilitySummary(capabilityMatrix)
         val unverified = ExecutionStrategyPresentation.unverifiedCapabilities(capabilityMatrix)
@@ -308,6 +314,7 @@ class InstanceDetailViewModel(
             crashDiagnostic = instance.crashDiagnostic(),
             executionIdentity = identity,
             effectiveStrategy = effectiveStrategy,
+            runtimeIdentity = runtimeIdentity,
             executionStrategyLabel = executionStrategyLabel,
             rootVolumeFormatLabel = rootVolumeFormatLabel,
             capabilityMatrix = capabilityMatrix,

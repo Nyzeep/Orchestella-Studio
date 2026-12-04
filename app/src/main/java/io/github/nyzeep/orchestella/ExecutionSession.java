@@ -23,6 +23,11 @@ public interface ExecutionSession {
         return null;
     }
 
+    /** Resolved UML payload profile for this launch, when applicable. */
+    default String kernelProfile() {
+        return null;
+    }
+
     /** Blocks until the guest exits; returns its exit status. */
     int waitFor() throws InterruptedException;
 

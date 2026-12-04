@@ -41,6 +41,7 @@ import io.github.nyzeep.orchestella.ui.InstanceDetailViewModel.InstanceDetailUiS
 import io.github.nyzeep.orchestella.ui.InstanceDetailViewModel.UpdateHardwareResult
 import io.github.nyzeep.orchestella.ui.motion.OrchestellaMotion
 import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityView
 import java.io.IOException
 import java.time.Clock
 import java.util.Locale
@@ -87,6 +88,7 @@ class InstanceDetailActivity : AppCompatActivity() {
     private lateinit var instanceTitle: TextView
     private lateinit var instanceIdText: TextView
     private lateinit var statusBadge: TextView
+    private lateinit var runtimeBadge: TextView
     private lateinit var specsSummary: TextView
     private lateinit var ipAddressText: TextView
     private lateinit var btnTerminal: MaterialButton
@@ -266,9 +268,7 @@ class InstanceDetailActivity : AppCompatActivity() {
                     else -> null
                 }
             },
-            activeCapabilityMatrixProvider = { id ->
-                ExecutionSessionRegistry.get(id)?.capabilityMatrix()
-            },
+            activeSessionProvider = ExecutionSessionRegistry::get,
         )
 
         viewModel.onStateChanged = { state ->
@@ -341,6 +341,10 @@ class InstanceDetailActivity : AppCompatActivity() {
         instanceTitle = findViewById(R.id.detail_instance_title)
         instanceIdText = findViewById(R.id.detail_instance_id)
         statusBadge = findViewById(R.id.detail_status_badge)
+        runtimeBadge = findViewById<TextView>(R.id.detail_runtime_badge).apply {
+            minHeight = resources.getDimensionPixelSize(R.dimen.oe_btn_h_secondary) -
+                2 * resources.getDimensionPixelSize(R.dimen.oe_btn_section_visual_inset)
+        }
         specsSummary = findViewById(R.id.detail_specs_summary)
         ipAddressText = findViewById(R.id.detail_ip_address)
         btnTerminal = findViewById(R.id.btn_detail_terminal)
@@ -484,6 +488,7 @@ class InstanceDetailActivity : AppCompatActivity() {
         instanceIdText.setOnClickListener { showCredentialsDialog(state.instance) }
         statusBadge.text = state.stateBadgeText
         statusBadge.setTextColor(getColor(state.stateBadgeColorRes))
+        Oe3RuntimeIdentityView.bind(runtimeBadge, state.runtimeIdentity, state.runtimeIdentity.labelWithGraphics)
 
         if (state.hasCrashDiagnostic) {
             statusBadge.setOnClickListener { showCrashDiagnosticDialog(state.instance) }

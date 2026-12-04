@@ -169,6 +169,7 @@ public final class UmlInstanceLauncherContractTest {
         awaitCondition(() -> ui.successes.size() == 1, 3_000, "UI navigation not surfaced");
         assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
                 session.capabilityMatrix().executionStrategy());
+        assertEquals("fast-up-arm64", session.kernelProfile());
         assertFalse(session.capabilityMatrix().supports(FullLinuxContract.Capability.GRAPHICS_RFB));
         assertFalse(session.capabilityMatrix().supports(FullLinuxContract.Capability.AUDIO_OUTPUT));
         assertFalse(session.capabilityMatrix().supports(FullLinuxContract.Capability.HARDWARE_ACCELERATION));

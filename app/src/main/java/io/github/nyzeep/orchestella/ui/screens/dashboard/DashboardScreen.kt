@@ -72,6 +72,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3EmptyState
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ListRow
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Ring
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityBadge
 import io.github.nyzeep.orchestella.ui.oe3.components.OeCardHeader
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
 import io.github.nyzeep.orchestella.ui.oe3.components.oeCardTitleStyle
@@ -147,6 +148,7 @@ private val FigureTextStyle = TextStyle(
 
 /** LazyColumn 的固定槽位 key；卡片 key 由 [DashboardCardId.itemKey] 生成。 */
 private const val KEY_META = "dashboard:meta"
+private const val KEY_RUNTIME_RECOMMENDATION = "dashboard:runtime-recommendation"
 private const val KEY_RESTORE = "dashboard:restore"
 
 private fun DashboardCardId.itemKey(): String = "card:$name"
@@ -297,6 +299,8 @@ private fun DashboardCardList(
     val moveUpLabel = stringResource(R.string.ui3_dashboard_edit_move_up)
     val moveDownLabel = stringResource(R.string.ui3_dashboard_edit_move_down)
     val hideLabel = stringResource(R.string.ui3_dashboard_edit_hide)
+    val recommendedRuntime = state.recommendedRuntime
+    val recommendationReason = state.recommendationReason?.takeUnless(String::isBlank)
 
     LazyColumn(
         state = listState,
@@ -318,6 +322,30 @@ private fun DashboardCardList(
                 color = Oe3ThemeValues.colors.onSurfaceVariant.oe3Color(),
                 modifier = Modifier.padding(bottom = Oe3Spacing.xs),
             )
+        }
+        if (recommendedRuntime != null || recommendationReason != null) {
+            item(key = KEY_RUNTIME_RECOMMENDATION) {
+                Oe3Card(modifier = Modifier.fillMaxWidth(), shape = oeCardShape()) {
+                    val colors = Oe3ThemeValues.colors
+                    Column(verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
+                        Text(
+                            text = stringResource(R.string.wizard_page_title),
+                            style = oeCardTitleStyle(),
+                            color = colors.onSurface.oe3Color(),
+                        )
+                        recommendedRuntime?.let {
+                            Oe3RuntimeIdentityBadge(identity = it)
+                        }
+                        recommendationReason?.let {
+                            Text(
+                                text = it,
+                                style = Oe3Typography.style(Oe3TextRole.Body),
+                                color = colors.onSurfaceVariant.oe3Color(),
+                            )
+                        }
+                    }
+                }
+            }
         }
         items(edit.visible, key = { it.itemKey() }) { cardId ->
             Oe3CardEnterMotion(
@@ -628,13 +656,8 @@ private fun PrimaryInstanceCard(
             Spacer(Modifier.width(Oe3Spacing.sm))
             DashboardPill(label = stringResource(instance.status.labelRes), tone = instance.status.tone)
         }
-        if (instance.engineLabel != null) {
-            Spacer(Modifier.height(Oe3Spacing.sm))
-            DashboardPill(
-                label = instance.engineLabel,
-                tone = DashboardStatusTone.Idle,
-            )
-        }
+        Spacer(Modifier.height(Oe3Spacing.sm))
+        Oe3RuntimeIdentityBadge(identity = instance.runtimeIdentity)
         Spacer(Modifier.height(Oe3Spacing.md))
         Oe3Button(
             text = stringResource(R.string.ui3_dashboard_open_terminal),

@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.instances
 
 import io.github.nyzeep.orchestella.InstanceCardUiModel
+import io.github.nyzeep.orchestella.PresentationSession
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
@@ -105,7 +106,7 @@ class InstancesUiStateTest {
     }
 
     private fun card(instance: InstanceLifecycle.Instance): InstanceCardUiModel =
-        InstanceCardUiModel.from(instance, "QEMU 软件虚拟化")
+        InstanceCardUiModel.from(instance)
 
     /** 七个状态各一份；先收敛非运行状态，最后才启动唯一允许的 RUNNING。 */
     private fun oneCardPerState(): List<InstanceCardUiModel> = listOf(
@@ -298,18 +299,11 @@ class InstancesUiStateTest {
     }
 
     @Test
-    fun engineLabelIsTrimmedAndBlankCollapsesToNull() {
-        val labelled = InstancesUiState.from(
-            listOf(card(stopped("debian"))),
-            engineLabel = "  QEMU 软件虚拟化  ",
-        )
-        assertEquals("QEMU 软件虚拟化", labelled.groups.single().items.single().engineLabel)
-
-        val blank = InstancesUiState.from(
-            listOf(card(stopped("debian"))),
-            engineLabel = "   ",
-        )
-        assertNull(blank.groups.single().items.single().engineLabel)
+    fun offlineLegacyInstanceWithoutAStrategyDoesNotGuessAnEngine() {
+        val state = InstancesUiState.from(listOf(card(stopped("debian"))))
+        val row = state.groups.single().items.single()
+        assertEquals("运行引擎待确认", row.runtimeIdentity.label)
+        assertNull(row.runtimeIdentity.graphicsLabel)
     }
 
     @Test
@@ -379,7 +373,7 @@ class InstancesUiStateTest {
     }
 
     @Test
-    fun runningInstancePrefersLiveEngineLabelOverPersistedExplicitStrategyBadge() {
+    fun runningInstancePrefersLiveEngineOverStoredIdentity() {
         val disk = tempDir.resolve("uml-fallback-alpine.raw")
         Files.createFile(disk)
         val hardware = VmHardwareConfig.builder()
@@ -401,30 +395,29 @@ class InstancesUiStateTest {
         controller.beginProvisioning(created.id())
         val stoppedInstance = controller.completeProvisioning(created.id())
 
-        // Stopped keeps explicit strategy badge even if global fallback badge is passed.
         val stoppedRow = InstancesUiState.from(
-            cards = listOf(InstanceCardUiModel.from(stoppedInstance, "QEMU 软件模拟")),
-            engineLabel = "QEMU 软件模拟",
+            cards = listOf(InstanceCardUiModel.from(stoppedInstance)),
         ).groups.single().items.single()
-        assertEquals(
-            FullLinuxContract.CapabilityMatrix.userModeKernelBaseline().performanceBadge(),
-            stoppedRow.engineLabel,
-        )
+        assertEquals("UML 独立内核（快启档）", stoppedRow.runtimeIdentity.label)
 
         // Running (e.g., atomic QEMU fallback) must display the live session badge, not persisted UML.
         val liveQemuMatrix = FullLinuxContract.CapabilityMatrix.softwareVirtualizationWithGraphics()
+        val session = PresentationSession(liveQemuMatrix)
+        val staleCard = InstanceCardUiModel.from(stoppedInstance, supportsDesktop = true, session = session)
+        assertEquals("QEMU 软件模拟", staleCard.runtimeIdentity.label)
+        assertFalse(staleCard.canLaunchDesktop)
+
         val runningInstance = controller.start(stoppedInstance.id())
         val runningCard = InstanceCardUiModel.from(
             instance = runningInstance,
-            strategyBadge = "QEMU 软件模拟",
             supportsDesktop = true,
-            capabilityMatrix = liveQemuMatrix,
+            session = session,
         )
         val runningRow = InstancesUiState.from(
             cards = listOf(runningCard),
-            engineLabel = "QEMU 软件模拟",
         ).groups.single().items.single()
-        assertEquals("QEMU 软件模拟", runningRow.engineLabel)
+        assertEquals("QEMU 软件模拟", runningRow.runtimeIdentity.label)
+        assertEquals("2D 软件渲染", runningRow.runtimeIdentity.graphicsLabel)
         assertTrue(runningCard.canLaunchDesktop)
     }
 }

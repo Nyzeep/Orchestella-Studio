@@ -1,10 +1,15 @@
 package io.github.nyzeep.orchestella.ui.screens.distros
 
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.UmlRootfsCardState
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Motion
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -87,6 +92,57 @@ class DistrosScreenContractTest {
         assertTrue("Oe3GridCard must keep 12dp padding", gridCardBody.contains("Oe3Spacing.sm"))
         assertTrue("Oe3GridCard must use the shared card surface", gridCardBody.contains("Oe3Card("))
         assertFalse("Oe3GridCard must inherit the preferred card corner", gridCardBody.contains("shape ="))
+    }
+
+    @Test
+    fun theCatalogHeaderAndEachDistroUseTheSharedRuntimeBadge() {
+        val screen = File(sourceRoot, "DistrosScreen.kt").readText()
+
+        assertEquals(
+            "The catalog header and distro cards each need a recommendation badge",
+            2,
+            Regex("""\bOe3RuntimeIdentityBadge\(""").findAll(screen).count(),
+        )
+    }
+
+    @Test
+    fun readyRootfsDoesNotTurnAnUnqualifiedDistroIntoAUmlRecommendation() {
+        val qualified = DistroRuntimeRecommendation(
+            identity = ExecutionStrategyPresentation.forStrategy(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                kernelProfile = "full-smp-arm64",
+            ),
+            reason = "4 KB 真机通过隔离 QA 条件",
+        )
+        val fallback = DistroRuntimeRecommendation(
+            identity = ExecutionStrategyPresentation.forStrategy(
+                FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            ),
+            reason = "当前发行版尚未完成此通道的验证",
+        )
+        val state = DistrosUiState.from(
+            catalog = DistroCatalogRegistry.createDefault(),
+            umlModel = UmlRootfsCardState.CardModel(
+                UmlRootfsCardState.Phase.READY,
+                UmlRootfsCardState.CardModel.PROGRESS_INDETERMINATE,
+                null,
+                64,
+                true,
+            ),
+            recommendedRuntime = qualified.identity,
+            recommendationReason = qualified.reason,
+            distroRecommendations = mapOf("debian" to qualified, "fedora" to fallback),
+        )
+
+        val distrosById = state.distros.associateBy { it.id }
+        assertEquals(UmlRootfsPhase.Ready, state.uml?.phase)
+        assertEquals(qualified.identity, state.recommendedRuntime)
+        assertEquals(qualified.reason, state.recommendationReason)
+        assertEquals(qualified, distrosById.getValue("debian").runtimeRecommendation)
+        val fedora = distrosById.getValue("fedora").runtimeRecommendation
+        assertEquals("QEMU 软件模拟", fedora?.identity?.label)
+        assertEquals("当前发行版尚未完成此通道的验证", fedora?.reason)
+        assertNull(distrosById.getValue("ubuntu").runtimeRecommendation)
     }
 
     @Test

@@ -22,6 +22,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import org.junit.Assert.assertEquals
@@ -51,7 +54,7 @@ class InstancesScreenSemanticsTest {
         id: String,
         name: String,
         status: InstanceStatus,
-        engine: String?,
+        engine: RuntimeIdentity,
         terminal: Boolean,
         launch: Boolean,
     ) = InstanceRowUi(
@@ -60,7 +63,7 @@ class InstancesScreenSemanticsTest {
         distroId = "ubuntu",
         name = name,
         status = status,
-        engineLabel = engine,
+        runtimeIdentity = engine,
         specsText = "2 vCPU · 2048 MB · 8 GB",
         ipAddress = if (terminal) "192.0.2.42" else null,
         canOpenTerminal = terminal,
@@ -85,7 +88,7 @@ class InstancesScreenSemanticsTest {
         id = "running-1",
         name = "Ubuntu 24.04",
         status = InstanceStatus.Running,
-        engine = "QEMU 软件虚拟化",
+        engine = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION),
         terminal = true,
         launch = false,
     )
@@ -93,7 +96,7 @@ class InstancesScreenSemanticsTest {
         id = "stopped-2",
         name = "Debian 12",
         status = InstanceStatus.Stopped,
-        engine = null,
+        engine = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.USER_MODE_KERNEL, "full-smp-arm64"),
         terminal = false,
         launch = true,
     )
@@ -101,7 +104,7 @@ class InstancesScreenSemanticsTest {
         id = "prov-3",
         name = "Fedora 41",
         status = InstanceStatus.Provisioning,
-        engine = null,
+        engine = ExecutionStrategyPresentation.forStrategy(null),
         terminal = false,
         launch = false,
     )
@@ -133,6 +136,7 @@ class InstancesScreenSemanticsTest {
         card.assertHasClickAction()
             .assert(containsDescription("Ubuntu 24.04"))
             .assert(containsDescription("运行中"))
+            .assert(containsDescription("QEMU 软件模拟"))
         card.performClick()
 
         assertEquals("running-1", opened)
@@ -146,12 +150,13 @@ class InstancesScreenSemanticsTest {
         content()
 
         compose.onNodeWithText("运行中", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("QEMU 软件模拟", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("装配中", useUnmergedTree = true).assertExists()
         // UI-02 起页面有 72dp 单标题栏，可视区变短：末组必须先滚进来，
         // 断言本身不变（仍是「状态 chip 文本可读」）。
         compose.onNodeWithTag("instances-list").performScrollToNode(hasText("已停止"))
         compose.onNodeWithText("已停止", useUnmergedTree = true).assertExists()
-        compose.onNodeWithText("QEMU 软件虚拟化", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("UML 独立内核（完整档 SMP）", useUnmergedTree = true).assertExists()
     }
 
     @Test
@@ -160,7 +165,8 @@ class InstancesScreenSemanticsTest {
             id = "badge-5",
             name = "Debian 13",
             status = InstanceStatus.Created,
-            engine = "完整 Linux · 软件模拟（较慢）",
+            engine = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.USER_MODE_KERNEL, "full-smp-arm64")
+                .copy(label = "UML 独立内核（完整档 SMP，用于验证窄窗换行）"),
             terminal = false,
             launch = true,
         )
@@ -250,7 +256,7 @@ class InstancesScreenSemanticsTest {
             id = "suspended-4",
             name = "openSUSE 24.04",
             status = InstanceStatus.Suspended,
-            engine = null,
+            engine = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.HARDWARE_VIRTUALIZATION),
             terminal = false,
             launch = false,
         )

@@ -56,7 +56,7 @@ public final class AvfCapabilityMatrixAudioTest {
         assertEquals("无指针捕获", matrix.pointerCaptureBadge(), "pointer badge must say there is no capture");
         assertEquals("RFB 显示（vsock CPU 拷贝）", matrix.graphicsBadge(), "graphics badge must name RFB");
         assertEquals("无 GPU 加速（软件光栅）", matrix.gpuBadge(), "GPU badge must stay absent");
-        assertEquals("完整 Linux · 硬件加速", matrix.performanceBadge(), "performance badge reflects hardware acceleration");
+        assertEquals("AVF 硬件虚拟化", matrix.performanceBadge(), "performance badge reflects hardware acceleration");
     }
 
     private static void assertTrue(boolean condition, String message) {

@@ -6,11 +6,14 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
+import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus;
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuFallbackReason;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -76,13 +79,14 @@ public final class InstanceCardUiModelTest {
 
         assertEquals(InstanceLifecycle.State.RUNNING, instance.state());
 
-        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, "pKVM 硬件虚拟化", true);
+        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(
+                instance, true, null, FullLinuxContract.CapabilityMatrix.hardwareVirtualizationWithGraphics());
 
         assertEquals("Alpine", model.getDistroDisplayName());
         assertEquals("3.20", model.getDistroVersion());
         assertTrue("RUNNING state must have breathing animation enabled", model.isBreathing());
         assertTrue(model.getStateBadgeText().contains("运行中"));
-        assertTrue(model.getStateBadgeText().contains("pKVM 硬件虚拟化"));
+        assertEquals("AVF 硬件虚拟化", model.getRuntimeIdentity().getLabel());
         assertEquals(R.color.status_running, model.getStateBadgeColorRes());
 
         // Safety assertions
@@ -102,7 +106,8 @@ public final class InstanceCardUiModelTest {
 
         assertEquals("运行中", model.getIpAddress());
         InstanceCardUiModel qemuModel = InstanceCardUiModel.Companion.from(
-                instance, "QEMU 软件虚拟化", true, NetworkGatewayDaemon.GUEST_IP);
+                instance, true, NetworkGatewayDaemon.GUEST_IP,
+                FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline());
         assertEquals(NetworkGatewayDaemon.GUEST_IP, qemuModel.getIpAddress());
     }
 
@@ -119,7 +124,7 @@ public final class InstanceCardUiModelTest {
 
         assertEquals(InstanceLifecycle.State.STOPPED, instance.state());
 
-        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, "QEMU 软模拟", false);
+        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance);
 
         assertEquals("Debian", model.getDistroDisplayName());
         assertFalse("STOPPED state must not have breathing animation", model.isBreathing());
@@ -132,6 +137,46 @@ public final class InstanceCardUiModelTest {
         assertTrue("Can launch when stopped", model.getCanLaunch());
         assertFalse("Cannot open terminal when stopped", model.getCanOpenTerminal());
         assertFalse("Cannot launch desktop when stopped", model.getCanLaunchDesktop());
+    }
+
+    @Test
+    public void showsFullSmpIdentityForAnOfflineUmlInstance() throws Exception {
+        var disk = Files.createFile(tempDir.resolve("debian-uml.raw"));
+        var created = controller.create(
+                new InstanceLifecycle.DistroReference("debian", "13"),
+                disk,
+                VmHardwareConfig.defaultConfig(),
+                InstanceUserConfig.defaultRoot(),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE),
+                "full-smp-arm64");
+        controller.beginProvisioning(created.id());
+        var stopped = controller.completeProvisioning(created.id());
+
+        var card = InstanceCardUiModel.Companion.from(stopped);
+
+        assertEquals("UML 独立内核（完整档 SMP）", card.getRuntimeIdentity().getLabel());
+        assertEquals("纯终端", card.getRuntimeIdentity().getGraphicsLabel());
+        assertFalse(card.getStateBadgeText().contains("QEMU"));
+    }
+
+    @Test
+    public void keepsTheExplicitQemuIdentityAfterReloadingMetadata() throws Exception {
+        var disk = Files.createFile(tempDir.resolve("debian-qemu.raw"));
+        var created = controller.create(
+                new InstanceLifecycle.DistroReference("debian", "13"),
+                disk,
+                VmHardwareConfig.defaultConfig(),
+                InstanceUserConfig.defaultRoot(),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE));
+
+        var card = InstanceCardUiModel.Companion.from(store.load(created.id()));
+
+        assertEquals("QEMU 软件模拟", card.getRuntimeIdentity().getLabel());
+        assertEquals("○ 已创建", card.getStateBadgeText());
     }
 
     @Test
@@ -158,7 +203,7 @@ public final class InstanceCardUiModelTest {
 
         assertEquals(InstanceLifecycle.State.CRASHED, instance.state());
 
-        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, "QEMU 软模拟", true);
+        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, true);
 
         assertFalse("CRASHED must not be breathing", model.isBreathing());
         assertTrue(model.getStateBadgeText().contains("异常终止"));
@@ -214,22 +259,22 @@ public final class InstanceCardUiModelTest {
                 GpuFallbackReason.QEMU_DEVICE_MODEL_UNSUPPORTED, 0, 1024);
 
         var wiringOnly = InstanceCardUiModel.Companion.from(
-                running, "QEMU 软模拟", false, null, baseline, active, supported);
+                running, false, null, baseline, active, supported);
         assertFalse(wiringOnly.getGpuEnabled());
         assertFalse(wiringOnly.getHardwareSpecsText().contains("GPU加速"));
 
         var incompatible = InstanceCardUiModel.Companion.from(
-                running, "QEMU 软模拟", false, null, verified, active, unsupported);
+                running, false, null, verified, active, unsupported);
         assertFalse(incompatible.getGpuEnabled());
         assertFalse(incompatible.getHardwareSpecsText().contains("GPU加速"));
 
         var software = InstanceCardUiModel.Companion.from(
-                running, "QEMU 软模拟", false, null, verified, fallback, unsupported);
+                running, false, null, verified, fallback, unsupported);
         assertFalse(software.getGpuEnabled());
         assertTrue(software.getHardwareSpecsText().endsWith(" · 2D 回退"));
 
         var accelerated = InstanceCardUiModel.Companion.from(
-                running, "QEMU 软模拟", false, null, verified, active, supported);
+                running, false, null, verified, active, supported);
         assertTrue(accelerated.getGpuEnabled());
         assertTrue(accelerated.getHardwareSpecsText().endsWith(" · GPU加速"));
     }
@@ -251,7 +296,7 @@ public final class InstanceCardUiModelTest {
                 rootVol,
                 config);
 
-        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance, "QEMU 软模拟", false);
+        InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance);
         assertFalse(model.getGpuEnabled());
         assertEquals("2 vCPU · 2048 MB · 8 GB", model.getHardwareSpecsText());
     }

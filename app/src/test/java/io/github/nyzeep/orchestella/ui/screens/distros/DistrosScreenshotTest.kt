@@ -6,8 +6,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.captureRoboImage
@@ -21,10 +28,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * 票面要求的三张暗色截图：折叠 / 展开 / 空目录。
- *
- * 输出到 `src/test/screenshots/ui3/distros/`，与 UI3-06/11 的 golden 约定一致；
- * 只新增本页的 3 张，不改 UI3-11 已有的 8 张。
+ * 公开渠道的折叠目录、4 KB 隔离 QA 的展开目录，以及空目录。
+ * 固定样本同时覆盖页头建议和发行版卡片的引擎徽章。
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -36,24 +41,50 @@ class DistrosScreenshotTest {
 
     @Test
     fun collapsedDark() {
-        capture(name = "collapsed-dark", state = DistrosPreviewStates.collapsed, expandedId = null)
+        val publicCatalog = DistrosPreviewStates.publicCatalog
+        render(publicCatalog)
+
+        compose.onNodeWithText("QEMU 软件模拟").assertIsDisplayed()
+        compose.onNodeWithText("完整档仅在 4 KB 物理设备的隔离 QA 通道开放。", substring = true)
+            .assertIsDisplayed()
+        publicCatalog.distros.forEach { distro -> assertCardText(distro.id, "QEMU 模拟") }
+        compose.onAllNodesWithText("UML", substring = true, useUnmergedTree = true).assertCountEquals(0)
+
+        capture("collapsed-dark")
     }
 
     @Test
     fun expandedDark() {
-        capture(
-            name = "expanded-dark",
-            state = DistrosPreviewStates.expanded,
-            expandedId = "ubuntu",
-        )
+        render(DistrosPreviewStates.expanded, expandedId = "ubuntu")
+
+        val fullProfileLabel = "UML 独立内核（完整档 SMP）"
+        compose.onNode(
+            hasText(fullProfileLabel) and !hasAnyAncestor(hasTestTag("distro-card-ubuntu")),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        assertCardText("ubuntu", fullProfileLabel)
+        assertCardText("ubuntu", "纯终端")
+        assertCardText("ubuntu", "4 KB 物理设备与当前启动选项通过隔离 QA 验证。")
+        assertCardText("debian", "UML 独立内核")
+        assertCardText("fedora", "QEMU 模拟")
+
+        capture("expanded-dark")
     }
 
     @Test
     fun emptyDark() {
-        capture(name = "empty-dark", state = DistrosPreviewStates.empty, expandedId = null)
+        render(DistrosPreviewStates.empty)
+        capture("empty-dark")
     }
 
-    private fun capture(name: String, state: DistrosUiState, expandedId: String?) {
+    private fun assertCardText(distroId: String, text: String) {
+        compose.onNode(
+            hasText(text) and hasAnyAncestor(hasTestTag("distro-card-$distroId")),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+    }
+
+    private fun render(state: DistrosUiState, expandedId: String? = null) {
         compose.setContent {
             Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
                 Box(
@@ -71,6 +102,9 @@ class DistrosScreenshotTest {
                 }
             }
         }
+    }
+
+    private fun capture(name: String) {
         compose.onNodeWithTag("distros-shot").captureRoboImage(
             "src/test/screenshots/ui3/distros/$name.png",
         )

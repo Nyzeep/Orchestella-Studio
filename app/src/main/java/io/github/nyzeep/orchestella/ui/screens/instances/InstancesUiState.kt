@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.instances
 
 import androidx.annotation.StringRes
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.InstanceCardUiModel
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -11,8 +12,7 @@ import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
  *
  * 页面不读 Context、不测量、不推断引擎：[from] 只把既有的
  * [InstanceCardUiModel]（单实例展示事实，与旧列表同一份数据）折算成四组
- * 渲染输入。引擎是设备级事实（同一时刻只有一个运行实例），文案由接线方按
- * 当前启动策略传入，空白即不显示，不猜一个引擎。
+ * 渲染输入。每行沿用该实例的运行时身份。
  */
 data class InstancesUiState(
     val groups: List<InstanceGroupUi>,
@@ -27,16 +27,14 @@ data class InstancesUiState(
         /** 固定组序：运行中 → 装配中 → 已停止 → 异常。 */
         fun from(
             cards: List<InstanceCardUiModel>,
-            engineLabel: String? = null,
             progress: InstancesProgressUi? = null,
             isRefreshing: Boolean = false,
         ): InstancesUiState {
-            val engine = engineLabel?.trim()?.takeIf { it.isNotEmpty() }
             // 同一实例在快照切换期间可能重复出现；卡片模型不带时间戳，无法
             // 判断哪份更新，按调用方给的快照顺序保留第一份，key 才唯一。
             val rows = cards
                 .distinctBy { it.instanceId }
-                .map { it.toRow(engine) }
+                .map { it.toRow() }
             val byGroup = rows.groupBy { it.status.group }
             val groups = InstanceGroup.entries.mapNotNull { kind ->
                 byGroup[kind]?.let { items -> InstanceGroupUi(kind = kind, items = items) }
@@ -50,20 +48,15 @@ data class InstancesUiState(
             )
         }
 
-        private fun InstanceCardUiModel.toRow(engineLabel: String?): InstanceRowUi {
+        private fun InstanceCardUiModel.toRow(): InstanceRowUi {
             val status = InstanceStatus.of(state)
-            val resolvedEngineLabel = if (status == InstanceStatus.Running) {
-                engineLabel ?: explicitStrategyBadge
-            } else {
-                explicitStrategyBadge ?: engineLabel
-            }
             return InstanceRowUi(
                 id = instanceId,
                 shortId = shortId,
                 distroId = distroId,
                 name = displayName(),
                 status = status,
-                engineLabel = resolvedEngineLabel,
+                runtimeIdentity = runtimeIdentity,
                 specsText = hardwareSpecsText,
                 ipAddress = realIpOrNull(ipAddress),
                 canOpenTerminal = canOpenTerminal,
@@ -193,7 +186,7 @@ data class InstanceRowUi(
     val distroId: String,
     val name: String,
     val status: InstanceStatus,
-    val engineLabel: String?,
+    val runtimeIdentity: RuntimeIdentity,
     val specsText: String,
     val ipAddress: String?,
     val canOpenTerminal: Boolean,

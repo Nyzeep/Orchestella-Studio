@@ -5,6 +5,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix;
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.Test;
@@ -54,6 +56,15 @@ public final class DesktopHudControllerTest {
                 "\nRFB CPU 拷贝呈现通路 · 显示数据面不可用"
                         + "\n触摸使用鼠标回退；Unicode 输入未验证。帧流连接不代表 GPU 加速或设备验收",
                 DesktopHudController.composeStatusSuffix("显示数据面不可用"));
+    }
+
+    @Test
+    public void runtimeIdentityUsesTheResolvedProfileAndGraphicsLabel() {
+        assertEquals("UML 独立内核（完整档 SMP） · 纯终端", DesktopHudController.formatRuntimeIdentity(
+                ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.USER_MODE_KERNEL,
+                        "full-smp-arm64", CapabilityMatrix.userModeKernelBaseline())));
+        assertEquals("运行引擎待确认", DesktopHudController.formatRuntimeIdentity(
+                ExecutionStrategyPresentation.forInstance(null, null)));
     }
 
     @Test

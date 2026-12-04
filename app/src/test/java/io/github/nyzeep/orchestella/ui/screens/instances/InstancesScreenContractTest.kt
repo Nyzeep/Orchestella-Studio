@@ -71,6 +71,7 @@ class InstancesScreenContractTest {
             "Oe3Card(",
             "Oe3SectionHeader(",
             "Oe3Chip(",
+            "Oe3RuntimeIdentityBadge(",
             "Oe3Button(",
             "Oe3EmptyState(",
             "Oe3DistroIcons.of(",

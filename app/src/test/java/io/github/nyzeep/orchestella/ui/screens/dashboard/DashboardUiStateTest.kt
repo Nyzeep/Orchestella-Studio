@@ -1,7 +1,9 @@
 package io.github.nyzeep.orchestella.ui.screens.dashboard
 
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCardUiModel
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.startup.DashboardSnapshot
@@ -350,13 +352,13 @@ class DashboardUiStateTest {
     fun cardForAnotherInstanceCannotOverrideThePrimaryRow() {
         val primary = running("ubuntu", cores = 4)
         val other = stopped("debian", cores = 6)
-        val staleCard = InstanceCardUiModel.from(other, "AVF 硬件虚拟化")
+        val staleCard = InstanceCardUiModel.from(other)
 
         val state = stateOf(snapshot(listOf(primary, other)), card = staleCard)
 
         assertEquals(primary.id(), state.primary!!.id)
         assertEquals(DashboardStatus.Running, state.primary!!.status)
-        assertNull(state.primary!!.engineLabel)
+        assertEquals("运行引擎待确认", state.primary!!.runtimeIdentity.label)
         // 硬件事实取自主实例，而不是那张 6 核的旧卡。
         assertEquals(4, state.primary!!.cpuCores)
         assertTrue(state.primary!!.canOpenTerminal)
@@ -365,7 +367,10 @@ class DashboardUiStateTest {
     @Test
     fun staleCardForTheSameInstanceCannotKeepTheTerminalOpenAfterAStop() {
         val instance = running("ubuntu", cores = 4)
-        val runningCard = InstanceCardUiModel.from(instance, "QEMU 软件虚拟化")
+        val runningCard = InstanceCardUiModel.from(
+            instance,
+            capabilityMatrix = FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline(),
+        )
         assertTrue(runningCard.canOpenTerminal)
 
         controller.forceStop(instance.id())
@@ -373,35 +378,41 @@ class DashboardUiStateTest {
 
         assertEquals(DashboardStatus.Stopped, state.primary!!.status)
         assertFalse(state.primary!!.canOpenTerminal)
+        assertEquals("运行引擎待确认", state.primary!!.runtimeIdentity.label)
         assertEquals(4, state.primary!!.cpuCores)
     }
 
     @Test
-    fun cardForThePrimarySuppliesEngineLabelAndTerminalRule() {
+    fun channelRecommendationDoesNotReplaceThePrimaryInstancesActualRuntime() {
         val primary = running("ubuntu")
-        val card = InstanceCardUiModel.from(primary, "AVF 硬件虚拟化")
+        val card = InstanceCardUiModel.from(
+            primary,
+            capabilityMatrix = FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline(),
+        )
+        val recommended = ExecutionStrategyPresentation.forStrategy(
+            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            kernelProfile = "full-smp-arm64",
+        )
         val state = DashboardUiState.from(
             snapshot = snapshot(listOf(primary)),
             card = card,
             storage = StorageFacts(totalBytes = 128L * GB, freeBytes = 64L * GB),
-            engineLabel = "AVF 硬件虚拟化",
+            recommendedRuntime = recommended,
+            recommendationReason = "4 KB 真机通过隔离 QA 条件",
         )
 
-        assertEquals("AVF 硬件虚拟化", state.primary!!.engineLabel)
+        assertEquals(recommended, state.recommendedRuntime)
+        assertEquals("4 KB 真机通过隔离 QA 条件", state.recommendationReason)
+        assertEquals("QEMU 软件模拟", state.primary!!.runtimeIdentity.label)
         assertTrue(state.primary!!.canOpenTerminal)
     }
 
     @Test
-    fun blankEngineLabelCollapsesToNull() {
+    fun thePrimaryWithoutSavedOrLiveIdentityShowsThatItsRuntimeIsUnconfirmed() {
         val primary = running("ubuntu")
-        val blank = DashboardUiState.from(
-            snapshot = snapshot(listOf(primary)),
-            card = null,
-            storage = StorageFacts(totalBytes = 128L * GB, freeBytes = 64L * GB),
-            engineLabel = "   ",
-        )
+        val state = stateOf(snapshot(listOf(primary)))
 
-        assertNull(blank.primary!!.engineLabel)
+        assertEquals("运行引擎待确认", state.primary!!.runtimeIdentity.label)
     }
 
     @Test

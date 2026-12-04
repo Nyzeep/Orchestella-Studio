@@ -8,16 +8,22 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.UmlKernelAssets.RootfsDownload
+import io.github.nyzeep.orchestella.UmlRootfsCardState
+import io.github.nyzeep.orchestella.UmlRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -156,6 +162,41 @@ class DistrosSemanticsTest {
         compose.onNodeWithTag("distro-card-ubuntu").assert(
             SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"),
         )
+    }
+
+    @Test
+    fun compileResourceFailuresExplainTheFailedStageWithoutShowingExceptionDetails() {
+        val detail = "diagnostic-only-sample"
+        val cases = listOf(
+            UmlRootfsCardState.failed(IOException(detail)).failureReason() to "编译资源传输失败",
+            RootfsDownload.REASON_CHECKSUM_MISMATCH to "编译资源未通过完整性校验",
+            RootfsDownload.REASON_SELF_CHECK_FAILED to "编译资源未通过内容自检",
+            UmlRootfsProvisioner.REASON_LAUNCHER_INJECTION_FAILED to "编译资源解包或装配失败",
+            detail to "编译资源准备失败",
+        )
+        val reason = mutableStateOf(cases.first().first)
+        compose.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                val failure = UmlRootfsCardState.CardModel(
+                    UmlRootfsCardState.Phase.FAILED,
+                    UmlRootfsCardState.CardModel.PROGRESS_INDETERMINATE,
+                    reason.value,
+                    0,
+                    false,
+                )
+                DistrosScreen(
+                    state = DistrosUiState(distros = emptyList(), uml = UmlRootfsUi.from(failure, compileBridgeWired = false)),
+                    actions = DistrosActions(),
+                )
+            }
+        }
+
+        cases.forEach { (code, expected) ->
+            compose.runOnIdle { reason.value = code }
+            compose.onNodeWithText(expected).assertIsDisplayed()
+            compose.onNodeWithText(detail, substring = true).assertDoesNotExist()
+        }
+        compose.onNodeWithTag("uml-rootfs-action", useUnmergedTree = true).assertIsEnabled().assertHasClickAction()
     }
 
     @Test

@@ -19,7 +19,7 @@ public final class FullLinuxContractTest {
                 FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
                 matrix.executionStrategy(),
                 "selected strategy");
-        assertEquals("完整 Linux · 软件模拟（较慢）", matrix.performanceBadge(), "honest performance badge");
+        assertEquals("QEMU 软件模拟", matrix.performanceBadge(), "honest performance badge");
         assertTrue(matrix.supports(FullLinuxContract.Capability.TERMINAL), "terminal capability");
         assertTrue(matrix.supports(FullLinuxContract.Capability.BRIDGE_HANDSHAKE), "bridge capability");
         assertFalse(matrix.supports(FullLinuxContract.Capability.HARDWARE_ACCELERATION), "no false hardware claim");
@@ -59,7 +59,7 @@ public final class FullLinuxContractTest {
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
                 umlBaseline.executionStrategy(),
                 "UML strategy");
-        assertEquals("完整 Linux · 用户态内核（实验）", umlBaseline.performanceBadge(), "UML performance badge");
+        assertEquals("UML 独立内核", umlBaseline.performanceBadge(), "UML performance badge");
         assertEquals("无图形通道", umlBaseline.graphicsBadge(), "UML graphics badge");
         assertEquals("无音频输出", umlBaseline.audioBadge(), "UML audio badge");
         assertEquals("无剪贴板同步", umlBaseline.clipboardBadge(), "UML clipboard badge");

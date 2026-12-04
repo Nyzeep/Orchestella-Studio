@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.ui
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.NetworkGatewayDaemon
+import io.github.nyzeep.orchestella.PresentationSession
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
@@ -310,7 +311,7 @@ class InstanceDetailViewModelTest {
             viewModel.loadInstance(instance.id())
             val state = viewModel.uiState!!
             assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, state.effectiveStrategy)
-            assertTrue(state.executionStrategyLabel.contains("完整 Linux · 用户态内核（实验）"))
+            assertTrue(state.executionStrategyLabel.contains("UML 独立内核（快启档）"))
             assertTrue(state.executionStrategyLabel.contains("显式指定"))
             assertFalse(state.executionStrategyLabel.contains("USER_MODE_KERNEL"))
             assertTrue(state.rootVolumeFormatLabel.contains("稀疏原始盘"))
@@ -369,25 +370,28 @@ class InstanceDetailViewModelTest {
         controller.completeProvisioning(instance.id())
         controller.start(instance.id())
 
+        val session = PresentationSession(FullLinuxContract.CapabilityMatrix.userModeKernelBaseline(), "full-smp-arm64")
         val qaVm = InstanceDetailViewModel(
             store,
             controller,
             hostProfile,
             supportsDesktop = true,
-            activeCapabilityMatrixProvider = { FullLinuxContract.CapabilityMatrix.userModeKernelBaseline() },
+            activeSessionProvider = { session },
             isolatedQaFullProfileEnabled = true,
         )
         val qaState = qaVm.loadInstance(instance.id())!!
         assertFalse(qaState.canLaunchDesktop)
         assertFalse(qaState.allowsDesktopEntry)
         assertTrue(qaState.allowsFeatureControlPlaneEntry)
+        assertEquals("UML 独立内核（完整档 SMP）", qaState.runtimeIdentity.label)
+        assertEquals("纯终端", qaState.runtimeIdentity.graphicsLabel)
 
         val stdVm = InstanceDetailViewModel(
             store,
             controller,
             hostProfile,
             supportsDesktop = true,
-            activeCapabilityMatrixProvider = { FullLinuxContract.CapabilityMatrix.userModeKernelBaseline() },
+            activeSessionProvider = { session },
             isolatedQaFullProfileEnabled = false,
         )
         val stdState = stdVm.loadInstance(instance.id())!!

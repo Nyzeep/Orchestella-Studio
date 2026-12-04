@@ -16,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassChrome
 import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassChromeState
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
@@ -160,7 +162,7 @@ class Oe3TabReselectScrollToTopTest {
                 distroId = "ubuntu",
                 name = "Ubuntu 24.04",
                 status = DashboardStatus.Running,
-                engineLabel = "QEMU 软件虚拟化",
+                runtimeIdentity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION),
                 cpuCores = 4,
                 ramMb = 4096,
                 diskGb = 16,
@@ -187,7 +189,7 @@ class Oe3TabReselectScrollToTopTest {
         distroId = "ubuntu",
         name = name,
         status = status,
-        engineLabel = "QEMU",
+        runtimeIdentity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION),
         specsText = "2 vCPU · 2048 MB · 8 GB",
         ipAddress = null,
         canOpenTerminal = status == InstanceStatus.Running,

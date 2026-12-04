@@ -32,6 +32,7 @@ import androidx.core.os.BundleCompat
 import androidx.core.view.doOnAttach
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorMode
@@ -67,6 +68,8 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import io.github.nyzeep.orchestella.runtime.capability.AvfAuthorizationWizardModel
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigDestination
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigOptions
@@ -81,6 +84,7 @@ import io.github.nyzeep.orchestella.ui.screens.connections.SshManagerPage
 import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardActions
 import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardScreen
 import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardUiState
+import io.github.nyzeep.orchestella.ui.screens.distros.DistroRuntimeRecommendation
 import io.github.nyzeep.orchestella.ui.screens.distros.DistrosActions
 import io.github.nyzeep.orchestella.ui.screens.distros.DistrosScreen
 import io.github.nyzeep.orchestella.ui.screens.distros.DistrosUiState
@@ -179,6 +183,13 @@ class MainActivity : AppCompatActivity() {
 
     /** 五页状态；null 期间壳层渲染占位页（首帧快照落地前短暂存在）。 */
     private val oe3DashboardState = mutableStateOf<DashboardUiState?>(null)
+    private var distroRuntimeRecommendations by mutableStateOf(emptyMap<String, DistroRuntimeRecommendation>())
+    private var runtimeRecommendationRefresh: Job? = null
+
+    private val recommendedRuntime: DistroRuntimeRecommendation?
+        get() = distroRuntimeRecommendations.values.firstOrNull {
+            it.identity.strategy == ExecutionStrategy.USER_MODE_KERNEL
+        } ?: distroRuntimeRecommendations["ubuntu"]
     private val oe3InstancesState = mutableStateOf<InstancesUiState?>(null)
     private val oe3InstancesRefreshingState = mutableStateOf(false)
     private val oe3HardwareState = mutableStateOf<HardwareUiState?>(null)
@@ -740,7 +751,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildOe3Pages(): Oe3Pages = Oe3Pages(
         workstation = {
-            oe3DashboardState.value?.let { DashboardScreen(it, oe3DashboardActions) }
+            oe3DashboardState.value?.let { state ->
+                val recommendation = recommendedRuntime
+                DashboardScreen(
+                    state.copy(
+                        recommendedRuntime = recommendation?.identity,
+                        recommendationReason = recommendation?.reason,
+                    ),
+                    oe3DashboardActions,
+                )
+            }
         },
         instances = {
             oe3InstancesState.value?.let { InstancesScreen(it, oe3InstancesActions) }
@@ -750,10 +770,14 @@ class MainActivity : AppCompatActivity() {
         },
         distros = {
             val model = umlRootfsCardModel
+            val recommendation = recommendedRuntime
             DistrosScreen(
                 DistrosUiState.from(
                     umlModel = model,
                     compileBridgeWired = BuildConfig.UML_COMPILE_BRIDGE,
+                    recommendedRuntime = recommendation?.identity,
+                    recommendationReason = recommendation?.reason,
+                    distroRecommendations = distroRuntimeRecommendations,
                 ),
                 oe3DistrosActions,
             )
@@ -1002,31 +1026,41 @@ class MainActivity : AppCompatActivity() {
      * 每一页的输入都来自快照里已有的读数与既有判定，不做二次探测。
      */
     private fun updateOe3Pages(snapshot: DashboardSnapshot) {
-        val badge = currentBadge(DeviceCapabilityEvaluator.evaluate(deviceProfile()))
         oe3HardwareProfile = snapshot.hardwareProfile
         oe3Storage = StorageFacts.from(snapshot)
 
-        val primaryCard = snapshot.primary?.let {
-            buildInstanceUiModel(it, badge, snapshot.acceleratorLaneReady)
-        }
+        val primaryCard = snapshot.primary?.let(::buildInstanceUiModel)
         oe3DashboardState.value = DashboardUiState.from(
             snapshot = snapshot,
             card = primaryCard,
             storage = oe3Storage,
-            engineLabel = badge,
         )
-        val cards = snapshot.instances.map {
-            buildInstanceUiModel(it, badge, snapshot.acceleratorLaneReady)
-        }
+        val cards = snapshot.instances.map(::buildInstanceUiModel)
         oe3InstancesState.value = InstancesUiState.from(
             cards = cards,
-            engineLabel = badge,
             progress = InstancesProgressUi.of(oe3ProgressText.value, fraction = null),
             isRefreshing = oe3InstancesRefreshingState.value,
         )
         refreshOe3HardwareState()
         refreshOe3ConfigState()
         oe3InstancesRefreshingState.value = false
+    }
+
+    private fun refreshRuntimeRecommendations() {
+        runtimeRecommendationRefresh?.cancel()
+        distroRuntimeRecommendations = emptyMap()
+        runtimeRecommendationRefresh = lifecycleScope.launch {
+            val distroIds = DistroCatalogRegistry.getInstance().listAll().map { it.id() }
+            distroRuntimeRecommendations = WizardController.recommendExecutionStrategies(applicationContext, distroIds)
+                .mapValues { (_, recommendation) ->
+                    DistroRuntimeRecommendation(
+                        ExecutionStrategyPresentation.forStrategy(
+                            recommendation.strategy, recommendation.kernelProfile, recommendation.matrix,
+                        ),
+                        recommendation.reason,
+                    )
+                }
+        }
     }
 
     private fun refreshOe3Hardware() {
@@ -1391,19 +1425,8 @@ class MainActivity : AppCompatActivity() {
     /** 单实例 UI 模型推导（原旧壳循环内联逻辑原位迁移，Oe3 两页共用）。 */
     private fun buildInstanceUiModel(
         instance: InstanceLifecycle.Instance,
-        strategyBadge: String,
-        laneReady: Boolean,
     ): InstanceCardUiModel {
         val session = ExecutionSessionRegistry.get(instance.id())
-        val runningStrategy = when (session) {
-            is QemuInstanceLauncher.Session ->
-                // Session-18 W-B (user-approved copy): when the pVM lane is
-                // really ready, say so; otherwise the plain software
-                // virtualization wording stays — no fake acceleration.
-                if (laneReady) BadgeCopy.derive(true, "") else "QEMU 软件模拟"
-            is AvfInstanceLauncher.AvfSession -> "AVF 硬件虚拟化"
-            else -> session?.capabilityMatrix()?.performanceBadge() ?: strategyBadge
-        }
         val guestIp = when (session) {
             is QemuInstanceLauncher.Session -> NetworkGatewayDaemon.GUEST_IP
             is UmlInstanceLauncher.Session -> io.github.nyzeep.orchestella.runtime.engineuml.UmlNetworkProfile.GUEST_ADDRESS
@@ -1412,12 +1435,11 @@ class MainActivity : AppCompatActivity() {
         // G-04：卡片/sheet 的桌面能力位与三档入口共用 DesktopEntryPolicy 单源判定。
         return InstanceCardUiModel.from(
             instance,
-            runningStrategy,
             supportsDesktop = DesktopEntryPolicy.effectiveSupportsDesktop(
                 session?.capabilityMatrix()?.supportsRfbDisplay() == true,
             ),
             guestIp = guestIp,
-            capabilityMatrix = session?.capabilityMatrix(),
+            session = session,
         )
     }
 
@@ -2076,6 +2098,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshRuntimeRecommendations()
         oe3GlassGateResumed = true
         // Theme Studio 在壳内做的偏好改动随快照周期生效；返回前台先补一轮判定。
         refreshOe3ShellSnapshot()

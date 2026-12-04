@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.distros
 
 import androidx.annotation.StringRes
+import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.UmlRootfsCardState
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
@@ -18,6 +19,8 @@ import java.util.Locale
 data class DistrosUiState(
     val distros: List<DistroCardUi>,
     val uml: UmlRootfsUi? = null,
+    val recommendedRuntime: RuntimeIdentity? = null,
+    val recommendationReason: String? = null,
 ) {
     val isEmpty: Boolean get() = distros.isEmpty()
 
@@ -27,14 +30,24 @@ data class DistrosUiState(
          * @param umlModel UML rootfs 卡的状态机输出；null 表示本次不展示该组。
          * @param compileBridgeWired READY 文案的 flag 事实，由接线方传入
          *   `BuildConfig.UML_COMPILE_BRIDGE`，页面不自行读取构建常量。
+         * @param recommendedRuntime 当前设备和通道的新建实例推荐，由向导统一推导。
+         * @param recommendationReason 向导给出的推荐条件或回退说明。
+         * @param distroRecommendations 同一向导推荐按发行版 ID 投影，供目录卡片使用。
          */
         fun from(
             catalog: DistroCatalogRegistry = DistroCatalogRegistry.getInstance(),
             umlModel: UmlRootfsCardState.CardModel? = null,
             compileBridgeWired: Boolean = false,
+            recommendedRuntime: RuntimeIdentity? = null,
+            recommendationReason: String? = null,
+            distroRecommendations: Map<String, DistroRuntimeRecommendation> = emptyMap(),
         ): DistrosUiState = DistrosUiState(
-            distros = catalog.listAll().map(DistroCardUi::from),
+            distros = catalog.listAll().map { manifest ->
+                DistroCardUi.from(manifest, distroRecommendations[manifest.id()])
+            },
             uml = umlModel?.let { UmlRootfsUi.from(it, compileBridgeWired) },
+            recommendedRuntime = recommendedRuntime,
+            recommendationReason = recommendationReason,
         )
     }
 }
@@ -55,12 +68,16 @@ data class DistroCardUi(
     val sha256: String,
     val capability: DistroCapability?,
     @StringRes val descriptionRes: Int?,
+    val runtimeRecommendation: DistroRuntimeRecommendation? = null,
 ) {
     /** SHA 摘要只展示前 8 位；完整值留在 [sha256] 供接线方校验。 */
     val shaSummary: String get() = sha256.take(8)
 
     companion object {
-        fun from(manifest: DistroManifest): DistroCardUi {
+        fun from(
+            manifest: DistroManifest,
+            runtimeRecommendation: DistroRuntimeRecommendation? = null,
+        ): DistroCardUi {
             val id = manifest.id()
             val copy = DistrosCopy.of(id)
             return DistroCardUi(
@@ -73,13 +90,20 @@ data class DistroCardUi(
                 sha256 = manifest.sha256(),
                 capability = copy?.capability,
                 descriptionRes = copy?.descriptionRes,
+                runtimeRecommendation = runtimeRecommendation,
             )
         }
     }
 }
 
+/** 此发行版在当前设备和通道下的向导默认引擎及原因。 */
+data class DistroRuntimeRecommendation(
+    val identity: RuntimeIdentity,
+    val reason: String? = null,
+)
+
 /**
- * 折叠卡上的唯一能力 chip。词汇比票面示例多两档，因为 Fedora / openSUSE /
+ * 折叠卡上的发行版特性 chip。词汇比票面示例多两档，因为 Fedora / openSUSE /
  * AlmaLinux / Rocky 既不是 LTS 也不是滚动发布，硬套会写出不实文案。
  */
 enum class DistroCapability(@StringRes val labelRes: Int) {
