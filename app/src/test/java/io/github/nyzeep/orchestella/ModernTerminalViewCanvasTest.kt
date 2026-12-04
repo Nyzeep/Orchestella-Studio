@@ -27,6 +27,8 @@ import java.time.Duration
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -51,12 +53,12 @@ class ModernTerminalViewCanvasTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(64))
     }
 
-    private fun layoutView(view: ModernTerminalView) {
+    private fun layoutView(view: ModernTerminalView, width: Int = 1080, height: Int = 1600) {
         view.measure(
-            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
         )
-        view.layout(0, 0, 1080, 1600)
+        view.layout(0, 0, width, height)
     }
 
     private fun drawView(view: ModernTerminalView): Bitmap =
@@ -90,6 +92,11 @@ class ModernTerminalViewCanvasTest {
         override fun onActionModeStarted(mode: ActionMode) {
             super.onActionModeStarted(mode)
             if (mode.type == ActionMode.TYPE_FLOATING) floatingMode = mode
+        }
+
+        override fun onActionModeFinished(mode: ActionMode) {
+            super.onActionModeFinished(mode)
+            if (floatingMode === mode) floatingMode = null
         }
     }
 
@@ -403,6 +410,208 @@ class ModernTerminalViewCanvasTest {
 
         view.setCanvasRenderingEnabled(false)
         assertEquals(modelText, (view.getChildAt(0) as android.widget.TextView).text.toString())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun lateTextSelectionCannotOpenAnActionModeAfterSwitchingToCanvas() {
+        val (view, activity) = attachedCanvas(300, "select this text")
+        view.setCanvasRenderingEnabled(false)
+        val transcript = view.transcriptView
+        val callback = transcript.customSelectionActionModeCallback
+
+        // Deliver the framework callback on the next UI turn, as text classification can do.
+        view.post { activity.startActionMode(callback, ActionMode.TYPE_FLOATING) }
+        view.setCanvasRenderingEnabled(true)
+        idleMainLooper()
+
+        assertNull(activity.floatingMode)
+        assertTrue(view.onCheckIsTextEditor())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hotSwitchFinishesBothSelectionModesAndIgnoresAnOldDestroyCallback() {
+        val (view, activity) = attachedCanvas(300, "select this text")
+        view.selectAllTerminalText()
+        assertTrue(view.copySelection())
+        checkNotNull(activity.floatingMode)
+
+        view.setCanvasRenderingEnabled(false)
+        assertNull(activity.floatingMode)
+        assertFalse(view.copySelection())
+        assertTrue(view.onCheckIsTextEditor())
+
+        val transcript = view.transcriptView
+        android.text.Selection.setSelection(transcript.text as android.text.Spannable, 0, 6)
+        val callback = transcript.customSelectionActionModeCallback
+        val oldMode = checkNotNull(activity.startActionMode(callback, ActionMode.TYPE_FLOATING))
+        assertTrue(view.copySelection())
+
+        view.setCanvasRenderingEnabled(true)
+        assertNull(activity.floatingMode)
+        assertFalse(view.copySelection())
+        assertFalse(transcript.hasSelection())
+        assertTrue(view.onCheckIsTextEditor())
+
+        view.selectAllTerminalText()
+        val currentMode = checkNotNull(activity.floatingMode)
+        view.post { callback.onDestroyActionMode(oldMode) }
+        idleMainLooper()
+
+        assertSame(currentMode, activity.floatingMode)
+        assertTrue(view.copySelection())
+        assertFalse(view.onCheckIsTextEditor())
+    }
+
+    @Test
+    fun realRendererSwitchDiscardsPreeditWhileReapplyingTheRendererIsANoop() {
+        val (view, _) = newSessionView("guest> ")
+        val pty = ByteArrayOutputStream()
+        view.setInputSink { pty.write(it) }
+        view.setCanvasRenderingEnabled(true)
+        assertTrue(view.requestFocus())
+        layoutView(view)
+
+        for (canvas in listOf(true, false)) {
+            val child = view.getChildAt(0)
+            val composing = view.onCreateInputConnection(EditorInfo())
+            assertTrue(composing.setComposingText("\u672a\u63d0\u4ea4", 1))
+
+            view.setCanvasRenderingEnabled(canvas)
+            assertSame(child, view.getChildAt(0))
+            assertEquals("\u672a\u63d0\u4ea4", composing.getTextBeforeCursor(8, 0).toString())
+
+            view.setCanvasRenderingEnabled(!canvas)
+            layoutView(view)
+            assertTrue(view.isFocused)
+            assertFalse(composing.finishComposingText())
+            assertFalse(composing.commitText("\u65e7", 1))
+            assertEquals(0, pty.size())
+        }
+
+        val input = view.onCreateInputConnection(EditorInfo())
+        assertTrue(input.commitText("\u4f60\u597d", 1))
+        assertEquals("\u4f60\u597d", pty.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun rendererRoundTripKeepsTheHistoryRowAndContinuesFollowingTheBottom() {
+        val (view, _) = newSessionView()
+        view.applyTheme(ThemeCatalog.constructivistWorkstation, 14, 0f, 1.5f)
+        // Exercise children with different row heights, as with Android font/layout rounding.
+        view.transcriptView.setLineSpacing(4f, 1f)
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+        view.appendSessionOutput((0..359).joinToString("\r\n") { "History row $it" })
+        layoutView(view, 400, 300)
+
+        val renderer = view.canvasRenderer
+        view.scrollTo(0, renderer.originYPx() + 180 * renderer.rowHeightPx() + 3)
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 100f, 100f)
+        touch(view, MotionEvent.ACTION_CANCEL, 100, 110, 100f, 100f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(120))
+
+        fun topVisibleText(canvas: Boolean): String = if (canvas) {
+            val row = (view.scrollY - renderer.originYPx()) / renderer.rowHeightPx()
+            val model = view.canvasModel
+            model.text.substring(model.lineStart(row), model.lineEnd(row))
+        } else {
+            val transcript = view.transcriptView
+            val layout = transcript.layout
+            val row = layout.getLineForVertical(view.scrollY - transcript.totalPaddingTop)
+            transcript.text.subSequence(layout.getLineStart(row), layout.getLineEnd(row)).toString().trimEnd()
+        }
+
+        assertEquals("History row 180", topVisibleText(true))
+        for (canvas in listOf(false, true)) {
+            view.setCanvasRenderingEnabled(canvas)
+            layoutView(view, 400, 300)
+            assertEquals("History row 180", topVisibleText(canvas))
+            view.appendSessionOutput("\r\nWhile reading")
+            layoutView(view, 400, 300)
+            assertEquals("History row 180", topVisibleText(canvas))
+        }
+
+        view.scrollToBottom()
+        idleMainLooper()
+        for (canvas in listOf(false, true)) {
+            view.setCanvasRenderingEnabled(canvas)
+            layoutView(view, 400, 300)
+            assertEquals(view.getChildAt(0).height - view.height, view.scrollY)
+            view.appendSessionOutput("\r\nWhile following")
+            layoutView(view, 400, 300)
+            assertEquals(view.getChildAt(0).height - view.height, view.scrollY)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun alternateScreenSurvivesTheRoundTripAndRestoresTheMainHistoryViewport() {
+        val (view, model) = newSessionView()
+        val pty = ByteArrayOutputStream()
+        view.setInputSink { pty.write(it) }
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+        view.appendSessionOutput((0..259).joinToString("\r\n") { "Primary row $it" })
+        layoutView(view, 400, 300)
+
+        val renderer = view.canvasRenderer
+        val mainHistoryY = renderer.originYPx() + 100 * renderer.rowHeightPx()
+        view.scrollTo(0, mainHistoryY)
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 100f, 100f)
+        touch(view, MotionEvent.ACTION_CANCEL, 100, 110, 100f, 100f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(120))
+        assertEquals(mainHistoryY, view.scrollY)
+
+        view.appendSessionOutput("\u001b[?1049h\u001b[?1h\u001b[HTUI title\u001b[${model.rows()};1HTUI footer")
+        layoutView(view, 400, 300)
+        val alternateText = model.displaySnapshot().text()
+        assertTrue(alternateText.startsWith("TUI title\n"))
+        assertTrue(alternateText.trimEnd().endsWith("TUI footer"))
+
+        for (canvas in listOf(false, true)) {
+            view.setCanvasRenderingEnabled(canvas)
+            view.setSessionScreen(model)
+            layoutView(view, 400, 300)
+            assertTrue(model.isAlternateScreen)
+            val text = if (canvas) view.canvasModel.text else view.transcriptView.text.toString()
+            assertEquals(alternateText, text)
+        }
+
+        val up = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP)
+        assertTrue(view.onCreateInputConnection(EditorInfo()).sendKeyEvent(up))
+        assertEquals("\u001bOA", pty.toString(Charsets.UTF_8.name()))
+        view.appendSessionOutput("\u001b[?1l\u001b[?1049l")
+        layoutView(view, 400, 300)
+        assertEquals(mainHistoryY, view.scrollY)
+        assertTrue(view.canvasModel.text.contains("Primary row 259"))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun hotSwitchAndSameSessionRebindKeepThePtyGridUntilTheViewportResizes() {
+        val (view, model) = newSessionView()
+        view.transcriptView.setLineSpacing(4f, 1f)
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+        val sizes = mutableListOf<Pair<Int, Int>>()
+        view.setSizeListener { columns, rows -> sizes += columns to rows }
+        val initialSize = sizes.single()
+
+        for (canvas in listOf(false, true)) {
+            view.setCanvasRenderingEnabled(canvas)
+            view.setSessionScreen(model)
+            layoutView(view, 400, 300)
+            assertEquals(initialSize, model.columns() to model.rows())
+        }
+        assertEquals(listOf(initialSize), sizes)
+
+        layoutView(view, 400, 400)
+        assertEquals(2, sizes.size)
+        assertTrue(sizes.last().second > initialSize.second)
+        assertEquals(sizes.last(), model.columns() to model.rows())
     }
 
     @Test

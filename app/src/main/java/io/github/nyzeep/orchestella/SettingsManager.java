@@ -27,7 +27,7 @@ public final class SettingsManager {
     public static final String KEY_TERMINAL_CURSOR_BLINK = "terminal_cursor_blink";
     /** W2-02：终端页屏幕常亮开关；默认关闭，避免长任务期间熄屏可被用户显式打开。 */
     public static final String KEY_TERMINAL_KEEP_SCREEN_ON = "terminal_keep_screen_on";
-    /** W2-02：终端 Canvas 渲染器受控开关；默认关闭走 TextView 回退路径。 */
+    /** 终端 Canvas 渲染器偏好，关闭时使用经典文本视图。 */
     public static final String KEY_TERMINAL_CANVAS_RENDERER = "terminal_canvas_renderer";
     public static final String KEY_TERMINAL_BELL_HAPTIC = "terminal_bell_haptic";
     public static final String KEY_TERMINAL_BELL_FLASH = "terminal_bell_flash";
@@ -162,12 +162,9 @@ public final class SettingsManager {
         preferences.edit().putBoolean(KEY_TERMINAL_KEEP_SCREEN_ON, enabled).apply();
     }
 
-    /**
-     * 终端 Canvas 渲染器开关（W2-02 受控开关）：默认走 TextView 回退路径，
-     * 真机全夹具验收稳定后再评估翻转默认值。
-     */
+    /** 终端默认使用 Canvas，已显式关闭的用户继续使用经典文本视图。 */
     public boolean isTerminalCanvasRendererEnabled() {
-        return preferences.getBoolean(KEY_TERMINAL_CANVAS_RENDERER, false);
+        return preferences.getBoolean(KEY_TERMINAL_CANVAS_RENDERER, true);
     }
 
     public void setTerminalCanvasRendererEnabled(boolean enabled) {

@@ -528,8 +528,8 @@
     <!-- W2-02：终端设置两开关（高级设置页「诊断与开发者选项」卡内追加）。 -->
     <string name="terminal_setting_keep_screen_on_title">终端屏幕常亮（默认关）</string>
     <string name="terminal_setting_keep_screen_on_desc">开启后，终端页面保持屏幕常亮，防止长时间任务运行中熄屏；关闭时跟随系统自动熄屏</string>
-    <string name="terminal_setting_canvas_renderer_title">终端 Canvas 渲染器（实验）</string>
-    <string name="terminal_setting_canvas_renderer_desc">逐格锚定可见行渲染，替代默认的文本视图回退路径；出现显示异常时可关闭回退</string>
+    <string name="terminal_setting_canvas_renderer_title">Canvas 终端渲染器</string>
+    <string name="terminal_setting_canvas_renderer_desc">默认启用，滚动更流畅，字符按网格对齐。遇到显示或兼容问题时，关闭即可切回经典文本视图。</string>
 
     <!-- ZD-W2 Toast 全文化（gap 12 + wave4 P3 漂移）：MainActivity 硬编码中文
          Toast 全部进资源。拼异常串的失败提示改为中性文案（现象 + 下一步，
