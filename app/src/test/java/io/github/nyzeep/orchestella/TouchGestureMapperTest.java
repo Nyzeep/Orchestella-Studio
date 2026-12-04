@@ -362,4 +362,130 @@ public final class TouchGestureMapperTest {
         assertTrue(mapper.getCursorX() > 500.0);
         assertFalse(channel.events.isEmpty());
     }
+
+    @Test
+    public void testStationaryLongPressFiresViaSchedulerWithoutAnyMoveEvent() {
+        final List<Runnable> scheduled = new ArrayList<>();
+        final List<Long> delays = new ArrayList<>();
+        TouchGestureMapper.LongPressScheduler fakeScheduler = new TouchGestureMapper.LongPressScheduler() {
+            @Override public void schedule(Runnable task, long delayMs) {
+                scheduled.add(task);
+                delays.add(delayMs);
+            }
+            @Override public void cancel(Runnable task) {
+                scheduled.remove(task);
+            }
+        };
+        TouchGestureMapper timedMapper = new TouchGestureMapper(channel, mapping, fakeScheduler);
+
+        long t0 = 1_000_000_000L;
+        timedMapper.onDown(0, 300f, 300f, t0);
+        assertEquals(1, scheduled.size());
+        assertEquals(TouchGestureMapper.DEFAULT_LONG_PRESS_TIMEOUT_MS, delays.get(0).longValue());
+
+        // Fire scheduled callback while finger stayed completely stationary (no onMove)
+        scheduled.get(0).run();
+
+        List<PointerEvent> rightClicks = new ArrayList<>();
+        for (InputEvent ev : channel.events) {
+            if (ev instanceof PointerEvent && ((PointerEvent) ev).button() == PointerEvent.BUTTON_RIGHT) {
+                rightClicks.add((PointerEvent) ev);
+            }
+        }
+        assertEquals(2, rightClicks.size());
+        assertEquals(PointerEvent.Action.BUTTON_DOWN, rightClicks.get(0).action());
+        assertEquals(PointerEvent.Action.BUTTON_UP, rightClicks.get(1).action());
+
+        // Releasing after stationary long-press must not emit a left click
+        channel.events.clear();
+        timedMapper.onUp(0, 300f, 300f, t0 + 600_000_000L);
+        for (InputEvent ev : channel.events) {
+            if (ev instanceof PointerEvent) {
+                assertFalse(((PointerEvent) ev).button() == PointerEvent.BUTTON_LEFT);
+            }
+        }
+    }
+
+    @Test
+    public void testDoubleTapAndHoldDragsWithLeftButtonHeld() {
+        mapper.setTouchMode(TouchMode.TRACKPAD);
+        mapper.setCursorPosition(500.0, 500.0);
+        long t0 = 1_000_000_000L;
+
+        // Tap 1: down + up within 100ms
+        mapper.onDown(0, 300f, 300f, t0);
+        mapper.onUp(0, 301f, 300f, t0 + 80_000_000L);
+        channel.events.clear();
+
+        // Press 2 within 250ms, then drag past slop
+        mapper.onDown(0, 302f, 300f, t0 + 180_000_000L);
+        mapper.onMove(0, 340f, 300f, t0 + 230_000_000L);
+        mapper.onMove(0, 380f, 320f, t0 + 280_000_000L);
+        mapper.onUp(0, 380f, 320f, t0 + 330_000_000L);
+
+        int downIdx = -1;
+        int moveAfterDown = 0;
+        int upIdx = -1;
+        for (int i = 0; i < channel.events.size(); i++) {
+            PointerEvent pe = (PointerEvent) channel.events.get(i);
+            if (pe.action() == PointerEvent.Action.BUTTON_DOWN && pe.button() == PointerEvent.BUTTON_LEFT) {
+                downIdx = i;
+            } else if (pe.action() == PointerEvent.Action.MOVE && downIdx >= 0 && upIdx < 0) {
+                moveAfterDown++;
+            } else if (pe.action() == PointerEvent.Action.BUTTON_UP && pe.button() == PointerEvent.BUTTON_LEFT) {
+                upIdx = i;
+            }
+        }
+        assertTrue("Double-tap-and-hold must press BTN_LEFT before drag motion", downIdx >= 0);
+        assertTrue("Must emit MOVE while BTN_LEFT is held", moveAfterDown >= 2);
+        assertTrue("Must release BTN_LEFT on ACTION_UP", upIdx > downIdx);
+    }
+
+    @Test
+    public void testTwoFingerScrollScalesToNotchesAndClampsWithinRfbBounds() {
+        long t0 = 1_000_000_000L;
+        mapper.onDown(0, 500f, 500f, t0);
+        mapper.onPointerDown(1, 550f, 500f, t0 + 10_000_000L);
+
+        // Normal 64px vertical swipe -> 64 / 32 = 2.0 notches
+        mapper.onTwoFingerMove(new int[]{0, 1}, new float[]{500f, 550f}, new float[]{564f, 564f}, t0 + 30_000_000L);
+        PointerEvent normalScroll = (PointerEvent) channel.events.get(channel.events.size() - 1);
+        assertEquals(PointerEvent.Action.SCROLL, normalScroll.action());
+        assertEquals(2.0, normalScroll.deltaY(), 0.01);
+
+        // Extreme +5000px swipe -> clamped to +32.0 notches so RfbInputEncoder never rejects it
+        mapper.onTwoFingerMove(new int[]{0, 1}, new float[]{500f, 550f}, new float[]{5564f, 5564f}, t0 + 50_000_000L);
+        PointerEvent clampedScroll = (PointerEvent) channel.events.get(channel.events.size() - 1);
+        assertEquals(PointerEvent.Action.SCROLL, clampedScroll.action());
+        assertEquals(32.0, clampedScroll.deltaY(), 0.01);
+        assertTrue(Math.abs(clampedScroll.deltaX()) <= 32.0);
+        assertTrue(Math.abs(clampedScroll.deltaY()) <= 32.0);
+    }
+
+    @Test
+    public void testMultiFingerLiftSuppressesCursorJumpUntilFreshTouchDown() {
+        mapper.setTouchMode(TouchMode.TRACKPAD);
+        mapper.setCursorPosition(500.0, 500.0);
+        long t0 = 1_000_000_000L;
+
+        // Start two-finger scroll
+        mapper.onDown(0, 400f, 400f, t0);
+        mapper.onPointerDown(1, 460f, 400f, t0 + 10_000_000L);
+        mapper.onTwoFingerMove(new int[]{0, 1}, new float[]{400f, 460f}, new float[]{464f, 464f}, t0 + 40_000_000L);
+        // Lift secondary finger; remaining primary finger moves sharply before lifting
+        mapper.onPointerUp(1, 460f, 464f, t0 + 60_000_000L);
+        channel.events.clear();
+
+        mapper.onMove(0, 600f, 600f, t0 + 80_000_000L);
+        assertEquals("Cursor must not jump on single-finger move after multi-finger lift",
+                500.0, mapper.getCursorX(), 0.001);
+        assertEquals(500.0, mapper.getCursorY(), 0.001);
+        assertTrue("No pointer MOVE events should be emitted while suppressed", channel.events.isEmpty());
+
+        // Final finger lifts -> next fresh single-finger gesture moves cursor normally
+        mapper.onUp(0, 600f, 600f, t0 + 100_000_000L);
+        mapper.onDown(0, 300f, 300f, t0 + 200_000_000L);
+        mapper.onMove(0, 350f, 320f, t0 + 250_000_000L);
+        assertTrue("Fresh gesture after all fingers lifted must move cursor", mapper.getCursorX() > 500.0);
+    }
 }

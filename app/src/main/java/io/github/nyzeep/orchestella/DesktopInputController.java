@@ -47,7 +47,7 @@ public final class DesktopInputController {
     };
 
     private final Activity activity;
-    private final DisplayChannel channel;
+    private DisplayChannel channel;
     private final Supplier<DisplayChannel> dispatchChannelSupplier;
     private final Handler uiHandler;
     private final VirtualKeyBar virtualKeyBar;
@@ -64,6 +64,25 @@ public final class DesktopInputController {
         this.dispatchChannelSupplier = dispatchChannelSupplier;
         this.uiHandler = uiHandler;
         this.virtualKeyBar = new VirtualKeyBar(channel);
+    }
+
+    /** Updates the active DisplayChannel across the virtual key bar and pointer capture handler. */
+    public void setChannel(DisplayChannel channel) {
+        this.channel = channel;
+        this.virtualKeyBar.setChannel(channel);
+        if (pointerCaptureHandler != null && surfaceView != null && channel != null) {
+            pointerCaptureHandler.attach(surfaceView, channel);
+        }
+    }
+
+    /** Exposes the virtual key bar state machine holder (also used by JVM unit tests). */
+    public VirtualKeyBar virtualKeyBar() {
+        return virtualKeyBar;
+    }
+
+    /** Human-readable touch mode toggle label ("触控板" / "直触"). */
+    public static String touchModeLabel(TouchGestureMapper.TouchMode mode) {
+        return mode == TouchGestureMapper.TouchMode.TOUCHSCREEN ? "直触" : "触控板";
     }
 
     /** Modifier label: LATCHED marks with * and LOCKED with #, matching the pre-split copy. */
@@ -122,26 +141,32 @@ public final class DesktopInputController {
         this.btnSuper = btnSuperLocal;
 
         btnEsc.setOnClickListener(v -> {
+            syncVirtualKeyBarChannel();
             virtualKeyBar.pressEsc();
             updateModifierButtons();
         });
         btnTab.setOnClickListener(v -> {
+            syncVirtualKeyBarChannel();
             virtualKeyBar.pressTab();
             updateModifierButtons();
         });
         btnUp.setOnClickListener(v -> {
+            syncVirtualKeyBarChannel();
             virtualKeyBar.pressUp();
             updateModifierButtons();
         });
         btnDown.setOnClickListener(v -> {
+            syncVirtualKeyBarChannel();
             virtualKeyBar.pressDown();
             updateModifierButtons();
         });
         btnLeft.setOnClickListener(v -> {
+            syncVirtualKeyBarChannel();
             virtualKeyBar.pressLeft();
             updateModifierButtons();
         });
         btnRight.setOnClickListener(v -> {
+            syncVirtualKeyBarChannel();
             virtualKeyBar.pressRight();
             updateModifierButtons();
         });
@@ -165,7 +190,11 @@ public final class DesktopInputController {
         virtualKeyBar.setOnSoftKeyboardToggleListener(() -> {
             InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null && surfaceView != null) {
-                imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+                surfaceView.requestFocus();
+                boolean shown = imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT);
+                if (!shown) {
+                    imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+                }
             }
         });
         btnToggleIme.setOnClickListener(v -> virtualKeyBar.toggleSoftKeyboard());
@@ -225,14 +254,35 @@ public final class DesktopInputController {
         }
     }
 
+    private void postUpdateModifierButtons() {
+        if (uiHandler != null) {
+            uiHandler.post(this::updateModifierButtons);
+        } else {
+            updateModifierButtons();
+        }
+    }
+
+    private DisplayChannel resolveDispatchChannel() {
+        DisplayChannel supplied = dispatchChannelSupplier != null ? dispatchChannelSupplier.get() : null;
+        return supplied != null ? supplied : channel;
+    }
+
+    private void syncVirtualKeyBarChannel() {
+        DisplayChannel active = resolveDispatchChannel();
+        if (active != null && virtualKeyBar.getChannel() != active) {
+            virtualKeyBar.setChannel(active);
+        }
+    }
+
     /**
-     * Hands the surface over: pointer capture handler, tap-to-capture and the capture
-     * state listener driving the button label.
+     * Hands the surface over: pointer capture handler, virtual modifier state machine for IME
+     * shortcuts, tap-to-capture and the capture state listener driving the button label.
      */
     public void attachSurface(WaylandSurfaceView surface) {
         this.surfaceView = surface;
         if (surface == null) return;
-        pointerCaptureHandler = new PointerCaptureHandler(surface, channel);
+        surface.setModifierKeyStateMachine(virtualKeyBar.getStateMachine(), this::postUpdateModifierButtons);
+        pointerCaptureHandler = new PointerCaptureHandler(surface, resolveDispatchChannel());
         surface.setPointerCaptureHandler(pointerCaptureHandler);
         surface.setOnClickListener(v -> {
             if (pointerCaptureHandler != null && !pointerCaptureHandler.isCaptured()) {
@@ -240,11 +290,13 @@ public final class DesktopInputController {
             }
         });
         pointerCaptureHandler.addCaptureStateListener(isCaptured -> {
-            uiHandler.post(() -> {
-                if (btnPointerCapture != null) {
-                    btnPointerCapture.setText(isCaptured ? R.string.mouse_release : R.string.mouse_capture);
-                }
-            });
+            if (uiHandler != null) {
+                uiHandler.post(() -> {
+                    if (btnPointerCapture != null) {
+                        btnPointerCapture.setText(isCaptured ? R.string.mouse_release : R.string.mouse_capture);
+                    }
+                });
+            }
         });
     }
 
@@ -263,13 +315,20 @@ public final class DesktopInputController {
         }
     }
 
-    /** Wires the touch-mode button into the sensitivity dialog (click and long-press). */
+    /**
+     * Wires the touch-mode button: click toggles TRACKPAD <-> TOUCHSCREEN and updates
+     * the label ("触控板" / "直触"); long-press opens the trackpad sensitivity dialog.
+     */
     public void attachTouchModeButton(Button button) {
         if (button != null && surfaceView != null) {
             updateTouchModeButtonText(button);
-            button.setText("触控板灵敏度");
-            button.setContentDescription("当前触摸转换为鼠标事件，调整触控板灵敏度");
-            button.setOnClickListener(v -> showSensitivityAdjustmentDialog());
+            button.setOnClickListener(v -> {
+                TouchGestureMapper mapper = surfaceView != null ? surfaceView.getTouchGestureMapper() : null;
+                if (mapper != null) {
+                    mapper.toggleTouchMode();
+                    updateTouchModeButtonText(button);
+                }
+            });
             button.setOnLongClickListener(v -> {
                 showSensitivityAdjustmentDialog();
                 return true;
@@ -304,10 +363,13 @@ public final class DesktopInputController {
 
     /**
      * Key dispatch: captured pointer keys first, then the Linux key mapping onto the
-     * live session channel. Returns {@code null} when the activity must fall through
-     * to {@code super.dispatchKeyEvent}.
+     * live session channel with merged physical + virtual modifiers. Returns {@code null}
+     * when the activity must fall through to {@code super.dispatchKeyEvent}.
      */
     public Boolean dispatchKeyEvent(KeyEvent event) {
+        if (event == null) {
+            return null;
+        }
         if (pointerCaptureHandler != null && pointerCaptureHandler.isCaptured()) {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 if (pointerCaptureHandler.onKeyDown(event.getKeyCode(), event)) {
@@ -315,15 +377,30 @@ public final class DesktopInputController {
                 }
             }
         }
-        DisplayChannel dispatchChannel = dispatchChannelSupplier != null ? dispatchChannelSupplier.get() : null;
-        int linuxCode = DesktopKeyMapper.linuxCode(event.getKeyCode());
+        return dispatchKey(event.getKeyCode(), event.getAction(), event.getMetaState());
+    }
+
+    /** Pure-JVM testable seam for key mapping and virtual modifier merging. */
+    Boolean dispatchKey(int androidKeyCode, int action, int androidMetaState) {
+        DisplayChannel dispatchChannel = resolveDispatchChannel();
+        if (dispatchChannel != null && virtualKeyBar.getChannel() != dispatchChannel) {
+            virtualKeyBar.setChannel(dispatchChannel);
+        }
+        int linuxCode = DesktopKeyMapper.linuxCode(androidKeyCode);
         if (dispatchChannel != null && linuxCode != 0
-                && (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)) {
-            int modifiers = DesktopKeyMapper.modifiers(event.getMetaState());
-            io.github.nyzeep.orchestella.runtime.contract.KeyEvent input = event.getAction() == KeyEvent.ACTION_DOWN
+                && (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)) {
+            int physicalMods = DesktopKeyMapper.modifiers(androidMetaState);
+            int virtualMods = virtualKeyBar.getStateMachine().getActiveModifiers();
+            int modifiers = physicalMods | virtualMods;
+            io.github.nyzeep.orchestella.runtime.contract.KeyEvent input = action == KeyEvent.ACTION_DOWN
                     ? io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(linuxCode, modifiers, System.nanoTime())
                     : io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(linuxCode, modifiers, System.nanoTime());
-            return dispatchChannel.sendInputEvent(input);
+            boolean sent = dispatchChannel.sendInputEvent(input);
+            if (action == KeyEvent.ACTION_DOWN && virtualMods != 0 && !DesktopKeyMapper.isModifierKey(linuxCode)) {
+                virtualKeyBar.getStateMachine().onNonModifierKeyPressed();
+                postUpdateModifierButtons();
+            }
+            return sent;
         }
         return null;
     }
@@ -354,8 +431,10 @@ public final class DesktopInputController {
         TouchGestureMapper mapper = surfaceView != null ? surfaceView.getTouchGestureMapper() : null;
         if (mapper != null && mapper.getTouchMode() == TouchGestureMapper.TouchMode.TOUCHSCREEN) {
             button.setText(R.string.touch_mode_touchscreen_label);
+            button.setContentDescription("当前直触模式，点击切换触控板，长按调整灵敏度");
         } else {
             button.setText(R.string.touch_mode_trackpad_label);
+            button.setContentDescription("当前触控板模式，点击切换直触，长按调整灵敏度");
         }
     }
 

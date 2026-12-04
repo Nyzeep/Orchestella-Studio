@@ -251,4 +251,95 @@ public final class ImeBridgeInputConnectionTest {
                 200.0f, 800, 2400, 32.0f);
         assertEquals(0.0f, panOffset, 0.001f);
     }
+
+    @Test
+    public void virtualCtrlModifierTurnsCommitTextIntoCtrlShortcutAndConsumesLatch() {
+        ModifierKeyStateMachine sm = new ModifierKeyStateMachine();
+        final int[] consumedCallbacks = {0};
+        ImeBridgeInputConnection conn = new ImeBridgeInputConnection(channel, sm, () -> consumedCallbacks[0]++);
+
+        sm.onModifierClicked(ModifierKeyStateMachine.ModifierKey.CTRL, 100L);
+        assertTrue(conn.commitText("c", 1));
+
+        assertEquals(2, channel.sentEvents.size());
+        KeyEvent press = (KeyEvent) channel.sentEvents.get(0);
+        KeyEvent release = (KeyEvent) channel.sentEvents.get(1);
+        assertEquals(KeyEvent.Action.PRESS, press.action());
+        assertEquals(KeyEvent.KEY_C, press.keyCode());
+        assertEquals(KeyEvent.MOD_CTRL, press.modifiers());
+        assertEquals(KeyEvent.Action.RELEASE, release.action());
+        assertEquals(KeyEvent.KEY_C, release.keyCode());
+        assertEquals(KeyEvent.MOD_CTRL, release.modifiers());
+
+        assertEquals(ModifierKeyStateMachine.ModifierState.RELEASED,
+                sm.getState(ModifierKeyStateMachine.ModifierKey.CTRL));
+        assertEquals(1, consumedCallbacks[0]);
+    }
+
+    @Test
+    public void virtualSuperAndAltShortcutsWorkFromCommitText() {
+        ModifierKeyStateMachine sm = new ModifierKeyStateMachine();
+        ImeBridgeInputConnection conn = new ImeBridgeInputConnection(channel, sm, null);
+
+        // Super + Space
+        sm.onModifierClicked(ModifierKeyStateMachine.ModifierKey.SUPER, 100L);
+        assertTrue(conn.commitText(" ", 1));
+        KeyEvent superSpace = (KeyEvent) channel.sentEvents.get(0);
+        assertEquals(KeyEvent.KEY_SPACE, superSpace.keyCode());
+        assertEquals(KeyEvent.MOD_SUPER, superSpace.modifiers());
+
+        // Alt + Tab
+        channel.sentEvents.clear();
+        sm.onModifierClicked(ModifierKeyStateMachine.ModifierKey.ALT, 200L);
+        assertTrue(conn.commitText("\t", 1));
+        KeyEvent altTab = (KeyEvent) channel.sentEvents.get(0);
+        assertEquals(KeyEvent.KEY_TAB, altTab.keyCode());
+        assertEquals(KeyEvent.MOD_ALT, altTab.modifiers());
+    }
+
+    @Test
+    public void chineseImeCommitPassesThroughTextCommitEvenWhenModifierLatched() {
+        ModifierKeyStateMachine sm = new ModifierKeyStateMachine();
+        ImeBridgeInputConnection conn = new ImeBridgeInputConnection(channel, sm, null);
+        sm.onModifierClicked(ModifierKeyStateMachine.ModifierKey.CTRL, 100L);
+
+        assertTrue(conn.commitText("你好", 1));
+        assertEquals(1, channel.sentEvents.size());
+        assertTrue(channel.sentEvents.get(0) instanceof TextCommitEvent);
+        assertEquals("你好", ((TextCommitEvent) channel.sentEvents.get(0)).text());
+    }
+
+    @Test
+    public void sendMappedKeyMergesPhysicalAndVirtualModifiersAndConsumesLatch() {
+        ModifierKeyStateMachine sm = new ModifierKeyStateMachine();
+        final int[] consumed = {0};
+        ImeBridgeInputConnection conn = new ImeBridgeInputConnection(channel, sm, () -> consumed[0]++);
+        sm.onModifierClicked(ModifierKeyStateMachine.ModifierKey.CTRL, 100L);
+
+        // Android KEYCODE_V = 50 -> Linux 47, combined with physical Shift
+        assertTrue(conn.sendMappedKey(50, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.META_SHIFT_ON));
+        assertTrue(conn.sendMappedKey(50, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.META_SHIFT_ON));
+
+        assertEquals(2, channel.sentEvents.size());
+        KeyEvent down = (KeyEvent) channel.sentEvents.get(0);
+        KeyEvent up = (KeyEvent) channel.sentEvents.get(1);
+        assertEquals(47, down.keyCode());
+        assertEquals(KeyEvent.MOD_CTRL | KeyEvent.MOD_SHIFT, down.modifiers());
+        assertEquals(KeyEvent.MOD_SHIFT, up.modifiers());
+        assertEquals(1, consumed[0]);
+    }
+
+    @Test
+    public void rejectionMessageUsesUpdatedCopyWithoutObsoleteUnicodeDisclaimer() {
+        DisplayChannel rejecting = new FakeDisplayChannel() {
+            @Override public boolean sendInputEvent(InputEvent event) { return false; }
+        };
+        ImeBridgeInputConnection conn = new ImeBridgeInputConnection(rejecting);
+        final String[] captured = {null};
+        conn.setUnsupportedInputListener(msg -> captured[0] = msg);
+
+        assertFalse(conn.commitText("测试", 1));
+        assertEquals("桌面输入通道暂不可用，请稍后重试", captured[0]);
+        assertFalse(captured[0].contains("Unicode 输入请先使用 Linux 终端"));
+    }
 }

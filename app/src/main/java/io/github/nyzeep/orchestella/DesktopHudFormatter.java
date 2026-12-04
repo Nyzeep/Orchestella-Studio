@@ -15,6 +15,139 @@ public final class DesktopHudFormatter {
     private DesktopHudFormatter() {}
 
     /**
+     * Immutable unified runtime badge context (engine · protocol · encoding · renderer).
+     * Renderer label is strictly {@code 2D} unless GPU acceleration is genuinely verified.
+     */
+    public static final class RuntimeContext {
+        private final String engineLabel;
+        private final String displayProtocol;
+        private final String encodingLabel;
+        private final boolean gpuAccelerated;
+
+        public RuntimeContext(
+                String engineLabel,
+                String displayProtocol,
+                String encodingLabel,
+                boolean gpuAccelerated) {
+            this.engineLabel = (engineLabel == null || engineLabel.trim().isEmpty())
+                    ? "未知引擎" : engineLabel.trim();
+            this.displayProtocol = (displayProtocol == null || displayProtocol.trim().isEmpty())
+                    ? "Wayland" : displayProtocol.trim();
+            this.encodingLabel = (encodingLabel == null || encodingLabel.trim().isEmpty())
+                    ? "Raw" : encodingLabel.trim();
+            this.gpuAccelerated = gpuAccelerated;
+        }
+
+        public String engineLabel() {
+            return engineLabel;
+        }
+
+        public String displayProtocol() {
+            return displayProtocol;
+        }
+
+        public String encodingLabel() {
+            return encodingLabel;
+        }
+
+        public boolean gpuAccelerated() {
+            return gpuAccelerated;
+        }
+
+        public String rendererLabel() {
+            return gpuAccelerated ? "GPU" : "2D";
+        }
+
+        public RuntimeContext withEncodingLabel(String newEncodingLabel) {
+            return new RuntimeContext(engineLabel, displayProtocol, newEncodingLabel, gpuAccelerated);
+        }
+    }
+
+    /** Short unified engine token ({@code UML} / {@code QEMU} / {@code AVF}). */
+    public static String shortEngineLabel(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            FullLinuxContract.CapabilityMatrix matrix) {
+        FullLinuxContract.ExecutionStrategy strategy = (identity != null && identity.getStrategy() != null)
+                ? identity.getStrategy()
+                : (matrix != null ? matrix.executionStrategy() : null);
+        if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            return "UML";
+        }
+        if (strategy == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION) {
+            return "QEMU";
+        }
+        if (strategy == FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION) {
+            return "AVF";
+        }
+        if (identity != null && identity.getCompactLabel() != null && !identity.getCompactLabel().trim().isEmpty()) {
+            return identity.getCompactLabel().trim();
+        }
+        return "未知引擎";
+    }
+
+    /**
+     * Resolves a unified {@link RuntimeContext}, strictly preventing false GPU disclosure:
+     * {@code GPU} is reported only when the capability matrix genuinely declares GPU acceleration.
+     */
+    public static RuntimeContext resolveRuntimeContext(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            FullLinuxContract.CapabilityMatrix matrix,
+            String encodingLabel,
+            boolean requestedGpuAccelerated) {
+        boolean honestGpu;
+        if (matrix != null) {
+            honestGpu = requestedGpuAccelerated && matrix.supportsGpuAcceleration();
+        } else {
+            honestGpu = requestedGpuAccelerated
+                    && identity != null
+                    && "GPU 硬件加速".equals(identity.getGraphicsLabel());
+        }
+        return new RuntimeContext(shortEngineLabel(identity, matrix), "Wayland", encodingLabel, honestGpu);
+    }
+
+    /** Formats collapsed unified runtime capsule (e.g. {@code UML · Wayland · ZRLE · 2D · 60 FPS}). */
+    public static String formatUnifiedCollapsed(
+            WaylandSurfaceController.HudBadgeInfo info,
+            RuntimeContext context) {
+        RuntimeContext safe = context != null
+                ? context
+                : new RuntimeContext("未知引擎", "Wayland", "Raw", false);
+        int fps = info != null ? info.fps() : 0;
+        return String.format(
+                Locale.ROOT,
+                "%s · %s · %s · %s · %s",
+                safe.engineLabel(),
+                safe.displayProtocol(),
+                safe.encodingLabel(),
+                safe.rendererLabel(),
+                formatFps(fps));
+    }
+
+    /** Formats expanded unified runtime capsule adding resolution/scale and connection state. */
+    public static String formatUnifiedExpanded(
+            WaylandSurfaceController.HudBadgeInfo info,
+            RuntimeContext context) {
+        String head = formatUnifiedCollapsed(info, context);
+        if (info == null) {
+            return String.format(
+                    Locale.ROOT,
+                    "%s | %s | %s",
+                    head,
+                    formatResolution(0, 0, 1.0),
+                    formatConnectionState(DisplayChannel.ConnectionState.DISCONNECTED));
+        }
+        int w = info.contentWidth() > 0 ? info.contentWidth() : info.viewportWidth();
+        int h = info.contentHeight() > 0 ? info.contentHeight() : info.viewportHeight();
+        double scale = info.scale() > 0.0 ? info.scale() : 1.0;
+        return String.format(
+                Locale.ROOT,
+                "%s | %s | %s",
+                head,
+                formatResolution(w, h, scale),
+                formatConnectionState(info.connectionState()));
+    }
+
+    /**
      * Formats frame rate into human-readable FPS string. Clamps non-positive values to 0 FPS.
      */
     public static String formatFps(int fps) {

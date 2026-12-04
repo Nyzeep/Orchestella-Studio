@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
 
 public final class DisplayResizeDebounceTest {
@@ -352,5 +353,117 @@ public final class DisplayResizeDebounceTest {
             Thread.sleep(10);
         } while (System.nanoTime() < deadlineNs);
         assertFalse("DisplayResizeDebounce thread must terminate after close()", threadAlive);
+    }
+
+    @Test
+    public void defaultDebounceWindowIs150Ms() {
+        assertEquals(150L, DisplayResizeDebounce.DEFAULT_DEBOUNCE_MS);
+        TestScheduler scheduler = new TestScheduler();
+        List<RecordedResize> dispatches = new ArrayList<>();
+        DisplayResizeDebounce debounce = new DisplayResizeDebounce(
+                (w, h) -> {
+                    dispatches.add(new RecordedResize(w, h));
+                    return true;
+                },
+                DisplayResizeDebounce.DEFAULT_DEBOUNCE_MS,
+                scheduler);
+
+        debounce.requestResize(1920, 1080);
+        scheduler.advanceTime(149);
+        assertEquals(0, dispatches.size());
+        assertTrue(debounce.hasPendingResize());
+
+        scheduler.advanceTime(1);
+        assertEquals(1, dispatches.size());
+        assertEquals(1920, dispatches.get(0).width);
+        assertEquals(1080, dispatches.get(0).height);
+    }
+
+    @Test
+    public void rapidThreeRotationsCoalesceAndIncrementMonotonicGenerationWithObserver() {
+        TestScheduler scheduler = new TestScheduler();
+        AtomicLong clockNs = new AtomicLong(1_000_000L);
+        List<RecordedResize> dispatches = new ArrayList<>();
+        List<String> observed = new ArrayList<>();
+
+        DisplayResizeDebounce debounce = new DisplayResizeDebounce(
+                (w, h) -> {
+                    dispatches.add(new RecordedResize(w, h));
+                    return true;
+                },
+                DisplayResizeDebounce.DEFAULT_DEBOUNCE_MS,
+                scheduler,
+                clockNs::get);
+        debounce.setResizeRequestObserver((gen, w, h, ts) ->
+                observed.add(gen + ":" + w + "x" + h + "@" + ts));
+
+        assertEquals(0L, debounce.latestGeneration());
+
+        // Rotation 1: portrait -> landscape
+        debounce.requestResize(2400, 1080);
+        assertEquals(1L, debounce.latestGeneration());
+
+        scheduler.advanceTime(40);
+        clockNs.addAndGet(40_000_000L);
+        // Rotation 2: back to portrait
+        debounce.requestResize(1080, 2400);
+        assertEquals(2L, debounce.latestGeneration());
+
+        scheduler.advanceTime(40);
+        clockNs.addAndGet(40_000_000L);
+        // Rotation 3: landscape again (final)
+        debounce.requestResize(2400, 1080);
+        assertEquals(3L, debounce.latestGeneration());
+
+        assertEquals(0, dispatches.size());
+        assertEquals(
+                List.of(
+                        "1:2400x1080@1000000",
+                        "2:1080x2400@41000000",
+                        "3:2400x1080@81000000"),
+                observed);
+
+        scheduler.advanceTime(149);
+        assertEquals(0, dispatches.size());
+        scheduler.advanceTime(1);
+        assertEquals(1, dispatches.size());
+        assertEquals(2400, dispatches.get(0).width);
+        assertEquals(1080, dispatches.get(0).height);
+
+        // Reset clears pending/history but never regresses the monotonic generation.
+        debounce.reset();
+        assertEquals(3L, debounce.latestGeneration());
+        clockNs.addAndGet(10_000_000L);
+        debounce.requestResize(1280, 720);
+        assertEquals(4L, debounce.latestGeneration());
+    }
+
+    @Test
+    public void oddDimensionsAreEvenAlignedBeforeEnqueueAndDispatch() {
+        TestScheduler scheduler = new TestScheduler();
+        List<RecordedResize> dispatches = new ArrayList<>();
+        List<String> observed = new ArrayList<>();
+
+        DisplayResizeDebounce debounce = new DisplayResizeDebounce(
+                (w, h) -> {
+                    dispatches.add(new RecordedResize(w, h));
+                    return true;
+                },
+                DisplayResizeDebounce.DEFAULT_DEBOUNCE_MS,
+                scheduler,
+                () -> 5_000L);
+        debounce.setResizeRequestObserver((gen, w, h, ts) -> observed.add(gen + ":" + w + "x" + h));
+
+        debounce.requestResize(1081, 2401);
+        assertEquals(1080, debounce.getPendingWidth());
+        assertEquals(2400, debounce.getPendingHeight());
+        assertEquals(0, debounce.getPendingWidth() % 2);
+        assertEquals(0, debounce.getPendingHeight() % 2);
+        assertEquals(List.of("1:1080x2400"), observed);
+
+        scheduler.advanceTime(150);
+        assertEquals(1, dispatches.size());
+        assertEquals(1080, dispatches.get(0).width);
+        assertEquals(2400, dispatches.get(0).height);
     }
 }

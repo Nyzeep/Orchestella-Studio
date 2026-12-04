@@ -194,12 +194,25 @@ public class PointerCaptureHandler {
         return dispatchInternal(pointerEvent);
     }
 
+    /** Maximum RFB scroll notch magnitude accepted by RfbInputEncoder.supports(). */
+    public static final float MAX_SCROLL_DELTA = 32.0f;
+
     /**
-     * Pure JVM seam for scroll motion.
+     * Pure JVM seam for scroll motion. Clamps deltas to [-32.0, 32.0] so high-DPI
+     * scroll wheels are never rejected by RfbInputEncoder.
      */
     public boolean onCapturedScroll(float deltaX, float deltaY, long timestampNs) {
-        PointerEvent scrollEvent = PointerEvent.scroll(0.0, 0.0, deltaX, deltaY, timestampNs);
+        double clampedX = clampScrollDelta(deltaX);
+        double clampedY = clampScrollDelta(deltaY);
+        PointerEvent scrollEvent = PointerEvent.scroll(0.0, 0.0, clampedX, clampedY, timestampNs);
         return dispatchInternal(scrollEvent);
+    }
+
+    private static double clampScrollDelta(float delta) {
+        if (!Float.isFinite(delta)) {
+            return 0.0;
+        }
+        return Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, delta));
     }
 
     /**

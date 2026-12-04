@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 /**
  * Control-plane coordinator split out of DesktopActivity (G-03): launch negotiation
@@ -39,6 +40,49 @@ public final class DesktopSessionCoordinator {
         void onNegotiationFailed(ExecutionSession target, DesktopControlClient client, long lifecycle, String message);
     }
 
+    /**
+     * Immutable three-stage monotonic resize telemetry snapshot (W04·04):
+     * Stage 1 ({@code tResizeEnqueuedNs}) -> Stage 2 ({@code tCompositorAppliedNs})
+     * -> Stage 3 ({@code tGenerationFirstFramePresentedNs}).
+     */
+    public record ResizeTelemetrySnapshot(
+            long generation,
+            int width,
+            int height,
+            double scale,
+            long tResizeEnqueuedNs,
+            long tCompositorAppliedNs,
+            long tGenerationFirstFramePresentedNs,
+            int staleConfirmationsDropped) {
+
+        public static final ResizeTelemetrySnapshot EMPTY =
+                new ResizeTelemetrySnapshot(0L, 0, 0, 1.0, 0L, 0L, 0L, 0);
+
+        public boolean isCompositorApplied() {
+            return tCompositorAppliedNs != 0L;
+        }
+
+        public boolean isFirstFramePresented() {
+            return tGenerationFirstFramePresentedNs != 0L;
+        }
+
+        public long enqueueToAppliedNanos() {
+            return isCompositorApplied() ? Math.max(0L, tCompositorAppliedNs - tResizeEnqueuedNs) : 0L;
+        }
+
+        public long appliedToPresentedNanos() {
+            return (isCompositorApplied() && isFirstFramePresented())
+                    ? Math.max(0L, tGenerationFirstFramePresentedNs - tCompositorAppliedNs)
+                    : 0L;
+        }
+
+        public long totalNanos() {
+            return isFirstFramePresented()
+                    ? Math.max(0L, tGenerationFirstFramePresentedNs - tResizeEnqueuedNs)
+                    : 0L;
+        }
+    }
+
     private final ExecutionSession session;
     private final String instanceId;
     private final DisplayChannel waylandChannel;
@@ -49,16 +93,28 @@ public final class DesktopSessionCoordinator {
     private final NegotiationFailureSink failureSink;
     private final ScheduledExecutorService displayEvidence;
     private final Function<ExecutionSession, DesktopControlClient> controlClientResolver;
+    private final LongSupplier monotonicClockNs;
     private final DesktopPresentationGate presentationGate = new DesktopPresentationGate();
+    private final Object resizeTelemetryLock = new Object();
     private volatile boolean displayForeground;
     private volatile long displayGeneration;
+    private long resizeGenerationSeq;
+    private long activeResizeGeneration;
+    private int activeResizeWidth;
+    private int activeResizeHeight;
+    private double activeResizeScale = 1.0;
+    private long tResizeEnqueuedNs;
+    private long tCompositorAppliedNs;
+    private long tGenerationFirstFramePresentedNs;
+    private long pendingFirstFramePresentedNs;
+    private int staleConfirmationsDropped;
 
     /** Production constructor: the control client is re-derived from the session at each entry point. */
     public DesktopSessionCoordinator(ExecutionSession session, String instanceId, DisplayChannel waylandChannel,
             int screenWidth, int screenHeight, double targetScale, Host host, NegotiationFailureSink failureSink,
             ScheduledExecutorService displayEvidence) {
         this(session, instanceId, waylandChannel, screenWidth, screenHeight, targetScale, host, failureSink,
-                displayEvidence, target -> DesktopControlClient.of(target.bridgeClient()));
+                displayEvidence, target -> DesktopControlClient.of(target.bridgeClient()), System::nanoTime);
     }
 
     /** Test constructor: the resolver injects a controllable control-client seam. */
@@ -66,6 +122,16 @@ public final class DesktopSessionCoordinator {
             int screenWidth, int screenHeight, double targetScale, Host host, NegotiationFailureSink failureSink,
             ScheduledExecutorService displayEvidence,
             Function<ExecutionSession, DesktopControlClient> controlClientResolver) {
+        this(session, instanceId, waylandChannel, screenWidth, screenHeight, targetScale, host, failureSink,
+                displayEvidence, controlClientResolver, System::nanoTime);
+    }
+
+    /** Test constructor: injects both a control-client seam and a monotonic nanosecond clock. */
+    public DesktopSessionCoordinator(ExecutionSession session, String instanceId, DisplayChannel waylandChannel,
+            int screenWidth, int screenHeight, double targetScale, Host host, NegotiationFailureSink failureSink,
+            ScheduledExecutorService displayEvidence,
+            Function<ExecutionSession, DesktopControlClient> controlClientResolver,
+            LongSupplier monotonicClockNs) {
         this.session = session;
         this.instanceId = instanceId;
         this.waylandChannel = waylandChannel;
@@ -76,6 +142,7 @@ public final class DesktopSessionCoordinator {
         this.failureSink = failureSink;
         this.displayEvidence = displayEvidence;
         this.controlClientResolver = controlClientResolver;
+        this.monotonicClockNs = monotonicClockNs != null ? monotonicClockNs : System::nanoTime;
     }
 
     /**
@@ -92,14 +159,162 @@ public final class DesktopSessionCoordinator {
     public void onBackground() {
         displayForeground = false;
         displayGeneration++;
+        invalidateActiveResize();
         presentationGate.invalidate();
     }
 
     /** Activity teardown: stops the shared evidence executor and invalidates the gate. */
     public void onActivityDestroyed() {
         displayForeground = false;
+        invalidateActiveResize();
         displayEvidence.shutdown();
         presentationGate.invalidate();
+    }
+
+    /**
+     * Stage 1 of W04·04 resize telemetry: fits raw dimensions via {@link DisplayViewportBudget},
+     * advances the monotonic resize generation, and stamps {@code t_resize_enqueued}.
+     */
+    public long enqueueResize(int rawWidth, int rawHeight, double scale) {
+        DisplayViewportBudget.FittedViewport fitted =
+                DisplayViewportBudget.fitWithinBudget(rawWidth, rawHeight, scale);
+        synchronized (resizeTelemetryLock) {
+            long nowNs = monotonicClockNs.getAsLong();
+            long generation = ++resizeGenerationSeq;
+            activeResizeGeneration = generation;
+            activeResizeWidth = fitted.width();
+            activeResizeHeight = fitted.height();
+            activeResizeScale = fitted.displayScale();
+            tResizeEnqueuedNs = nowNs;
+            tCompositorAppliedNs = 0L;
+            tGenerationFirstFramePresentedNs = 0L;
+            pendingFirstFramePresentedNs = 0L;
+            return generation;
+        }
+    }
+
+    /**
+     * Stage 2 of W04·04 resize telemetry with strict out-of-order and lifecycle guarding.
+     * Delayed confirmations from superseded or background-invalidated generations are dropped
+     * and never overwrite the current generation's state.
+     */
+    public boolean onResizeCompositorApplied(long generation, boolean accepted) {
+        synchronized (resizeTelemetryLock) {
+            if (!displayForeground || generation <= 0L || generation != activeResizeGeneration) {
+                if (generation > 0L && (generation < activeResizeGeneration
+                        || (activeResizeGeneration == 0L && generation <= resizeGenerationSeq))) {
+                    staleConfirmationsDropped++;
+                }
+                return false;
+            }
+            if (!accepted || tCompositorAppliedNs != 0L) {
+                return false;
+            }
+            long nowNs = monotonicClockNs.getAsLong();
+            tCompositorAppliedNs = Math.max(nowNs, tResizeEnqueuedNs);
+            if (pendingFirstFramePresentedNs != 0L && tGenerationFirstFramePresentedNs == 0L) {
+                tGenerationFirstFramePresentedNs = Math.max(tCompositorAppliedNs, pendingFirstFramePresentedNs);
+                pendingFirstFramePresentedNs = 0L;
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Non-blocking live resize entry point for {@link WaylandSurfaceController} and
+     * {@link DesktopSurfaceController}: enqueues a monotonic generation and dispatches
+     * {@code DISPLAY MODE} on the coordinator's background executor.
+     */
+    public boolean requestLiveResize(int width, int height, double scale) {
+        ExecutionSession target = session;
+        DesktopControlClient client = target != null ? controlClientResolver.apply(target) : null;
+        long lifecycle = displayGeneration;
+        if (client == null || !client.isReady() || !isCurrentDisplay(target, client, lifecycle)) {
+            return false;
+        }
+        if (width < DisplayViewportBudget.MIN_EDGE || height < DisplayViewportBudget.MIN_EDGE) {
+            return false;
+        }
+        DisplayViewportBudget.FittedViewport fitted =
+                DisplayViewportBudget.fitWithinBudget(width, height, scale);
+        long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
+        try {
+            displayEvidence.execute(() -> {
+                if (!isCurrentDisplay(target, client, lifecycle) || !isActiveResizeGeneration(resizeGen)) {
+                    onResizeCompositorApplied(resizeGen, false);
+                    return;
+                }
+                boolean applied = false;
+                try {
+                    BridgeClient.Result result = client.displayMode(
+                            fitted.width(), fitted.height(), fitted.displayScale());
+                    applied = result.accepted() && isCurrentDisplay(target, client, lifecycle);
+                } catch (Exception ignored) {
+                    applied = false;
+                }
+                onResizeCompositorApplied(resizeGen, applied);
+            });
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            onResizeCompositorApplied(resizeGen, false);
+            return false;
+        }
+    }
+
+    /** Returns an immutable snapshot of the latest three-stage resize telemetry. */
+    public ResizeTelemetrySnapshot latestResizeTelemetry() {
+        synchronized (resizeTelemetryLock) {
+            return new ResizeTelemetrySnapshot(
+                    activeResizeGeneration,
+                    activeResizeWidth,
+                    activeResizeHeight,
+                    activeResizeScale,
+                    tResizeEnqueuedNs,
+                    tCompositorAppliedNs,
+                    tGenerationFirstFramePresentedNs,
+                    staleConfirmationsDropped);
+        }
+    }
+
+    private void invalidateActiveResize() {
+        synchronized (resizeTelemetryLock) {
+            activeResizeGeneration = 0L;
+            activeResizeWidth = 0;
+            activeResizeHeight = 0;
+            tResizeEnqueuedNs = 0L;
+            tCompositorAppliedNs = 0L;
+            tGenerationFirstFramePresentedNs = 0L;
+            pendingFirstFramePresentedNs = 0L;
+        }
+    }
+
+    private boolean isActiveResizeGeneration(long generation) {
+        synchronized (resizeTelemetryLock) {
+            return displayForeground && generation > 0L && generation == activeResizeGeneration;
+        }
+    }
+
+    private void recordResizeFirstFramePresented(DisplayChannel.FrameData frame) {
+        if (frame == null || !displayForeground || (host != null && (host.isFinishing() || host.isDestroyed()))) {
+            return;
+        }
+        synchronized (resizeTelemetryLock) {
+            if (!displayForeground
+                    || activeResizeGeneration <= 0L
+                    || tGenerationFirstFramePresentedNs != 0L) {
+                return;
+            }
+            if (frame.width() != activeResizeWidth || frame.height() != activeResizeHeight) {
+                return;
+            }
+            long nowNs = monotonicClockNs.getAsLong();
+            if (tCompositorAppliedNs != 0L) {
+                tGenerationFirstFramePresentedNs = Math.max(nowNs, tCompositorAppliedNs);
+            } else if (tResizeEnqueuedNs != 0L && pendingFirstFramePresentedNs == 0L) {
+                // RFB delivered and rendered the resized WxH frame before the control bridge ack returned.
+                pendingFirstFramePresentedNs = Math.max(nowNs, tResizeEnqueuedNs);
+            }
+        }
     }
 
     /**
@@ -112,6 +327,7 @@ public final class DesktopSessionCoordinator {
 
     /** The frame-confirmation observer for the surface renderer; owns the presentation gate semantics. */
     public void confirmFrame(DisplayChannel.FrameData frame) {
+        recordResizeFirstFramePresented(frame);
         ExecutionSession target = session;
         DesktopControlClient client = target != null ? controlClientResolver.apply(target) : null;
         long lifecycle = displayGeneration;
@@ -205,8 +421,10 @@ public final class DesktopSessionCoordinator {
             if (!isCurrentDisplay(target, client, lifecycle)) return;
             DisplayViewportBudget.FittedViewport fitted =
                     DesktopSurfaceController.negotiateViewport(screenWidth, screenHeight, targetScale);
+            long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
             BridgeClient.Result mode = client.displayMode(
                     fitted.width(), fitted.height(), fitted.displayScale());
+            onResizeCompositorApplied(resizeGen, mode.accepted() && isCurrentDisplay(target, client, lifecycle));
             if (!mode.accepted()) throw new IOException(mode.responseKind());
         } catch (Exception failure) {
             failureSink.onNegotiationFailed(target, client, lifecycle,
@@ -243,8 +461,10 @@ public final class DesktopSessionCoordinator {
                 guest.optInt("capture_width"), guest.optInt("capture_height"), System.nanoTime());
         if (changed) {
             org.json.JSONObject inputs = guest.optJSONObject("input");
-            return session.reconnectDisplay(inputs != null && inputs.optBoolean("keyboard"),
-                    inputs != null && inputs.optBoolean("unicodeText"), inputs != null && inputs.optBoolean("pointer"));
+            boolean keyboard = inputs != null && inputs.optBoolean("keyboard");
+            boolean unicodeText = keyboard && (!inputs.has("unicodeText") || inputs.optBoolean("unicodeText"));
+            boolean pointer = inputs != null && inputs.optBoolean("pointer");
+            return session.reconnectDisplay(keyboard, unicodeText, pointer);
         }
         return session.displayChannel() != null;
     }

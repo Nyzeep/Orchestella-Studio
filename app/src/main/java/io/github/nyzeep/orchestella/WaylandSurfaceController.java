@@ -37,6 +37,12 @@ public final class WaylandSurfaceController {
         DESTROYED
     }
 
+    /** Optional coordinator-owned live resize handler invoked after debounce settles. */
+    @FunctionalInterface
+    public interface ResizeHandler {
+        boolean onResize(int width, int height, double scale);
+    }
+
     /**
      * Snapshot container for head-up display (HUD) badge metrics.
      */
@@ -288,6 +294,7 @@ public final class WaylandSurfaceController {
     private LifecycleState lifecycleState = LifecycleState.RESUMED;
 
     private DisplayControl displayControl = null;
+    private volatile ResizeHandler resizeHandler = null;
     private DisplayChannel waylandChannel = null;
     private DisplayChannel.StateListener channelStateListener;
     private DisplayChannel.FrameListener channelFrameListener;
@@ -301,12 +308,7 @@ public final class WaylandSurfaceController {
             DisplayResizeDebounce.TaskScheduler scheduler) {
         this.renderer = Objects.requireNonNull(renderer, "renderer");
         this.resizeDebounce = new DisplayResizeDebounce(
-                (w, h) -> {
-                    if (displayControl != null) {
-                        return displayControl.setMode(w, h, targetScale);
-                    }
-                    return false;
-                },
+                this::dispatchResize,
                 DisplayResizeDebounce.DEFAULT_DEBOUNCE_MS,
                 scheduler != null ? scheduler : (delay, task) -> () -> {}
         );
@@ -324,14 +326,27 @@ public final class WaylandSurfaceController {
                 new NativeGlesSurfacePresenter(holder),
                 new ChoreographerVsyncScheduler()
         );
-        this.resizeDebounce = new DisplayResizeDebounce(
-                (w, h) -> {
-                    if (displayControl != null) {
-                        return displayControl.setMode(w, h, targetScale);
-                    }
-                    return false;
-                }
-        );
+        this.resizeDebounce = new DisplayResizeDebounce(this::dispatchResize);
+    }
+
+    private boolean dispatchResize(int width, int height) {
+        ResizeHandler handler = this.resizeHandler;
+        if (handler != null) {
+            return handler.onResize(width, height, targetScale);
+        }
+        DisplayControl control = this.displayControl;
+        if (control != null) {
+            return control.setMode(width, height, targetScale);
+        }
+        return false;
+    }
+
+    public synchronized void setResizeHandler(ResizeHandler resizeHandler) {
+        this.resizeHandler = resizeHandler;
+    }
+
+    public synchronized ResizeHandler getResizeHandler() {
+        return resizeHandler;
     }
 
     public synchronized void setTargetScale(double scale) {
@@ -463,6 +478,7 @@ public final class WaylandSurfaceController {
 
     public synchronized void onDestroy() {
         this.lifecycleState = LifecycleState.DESTROYED;
+        this.resizeHandler = null;
         unbind();
         resizeDebounce.close();
         renderer.release();

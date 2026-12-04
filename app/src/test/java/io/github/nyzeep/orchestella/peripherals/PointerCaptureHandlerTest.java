@@ -182,4 +182,20 @@ public final class PointerCaptureHandlerTest {
         assertFalse(viewSeam.hasPointerCapture());
         assertFalse(viewSeam.nullIconSet);
     }
+
+    @Test
+    public void testCapturedScrollClampsHighDpiAndNonFiniteDeltasWithinRfbLimit() {
+        handler.requestCapture();
+
+        assertTrue(handler.onCapturedScroll(120.0f, -95.5f, 5000L));
+        PointerEvent clamped = (PointerEvent) waylandChannel.events.get(0);
+        assertEquals(PointerEvent.Action.SCROLL, clamped.action());
+        assertEquals(32.0, clamped.deltaX(), 0.001);
+        assertEquals(-32.0, clamped.deltaY(), 0.001);
+
+        assertTrue(handler.onCapturedScroll(Float.NaN, Float.POSITIVE_INFINITY, 6000L));
+        PointerEvent sanitized = (PointerEvent) waylandChannel.events.get(1);
+        assertEquals(0.0, sanitized.deltaX(), 0.001);
+        assertEquals(0.0, sanitized.deltaY(), 0.001);
+    }
 }

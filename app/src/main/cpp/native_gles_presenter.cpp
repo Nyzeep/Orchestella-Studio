@@ -96,6 +96,40 @@ Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativePresentRgba(
     return presented ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativePresentRgbaDirty(
+    JNIEnv* env, jclass /*clazz*/, jlong handle, jobject rgbaBuffer, jint offsetBytes,
+    jint width, jint height, jint strideBytes,
+    jint dirtyX, jint dirtyY, jint dirtyWidth, jint dirtyHeight,
+    jint destX, jint destY, jint destWidth, jint destHeight,
+    jint viewportWidth, jint viewportHeight) {
+    if (handle == 0 || rgbaBuffer == nullptr || offsetBytes < 0
+        || width <= 0 || height <= 0 || width > 4096 || height > 4096
+        || static_cast<int64_t>(width) * height > 4194304
+        || strideBytes < static_cast<int64_t>(width) * 4 || (strideBytes & 3) != 0
+        || static_cast<int64_t>(strideBytes) * height > 16777216
+        || dirtyX < 0 || dirtyY < 0 || dirtyWidth <= 0 || dirtyHeight <= 0
+        || static_cast<int64_t>(dirtyX) + dirtyWidth > width
+        || static_cast<int64_t>(dirtyY) + dirtyHeight > height) {
+        return JNI_FALSE;
+    }
+    void* base = env->GetDirectBufferAddress(rgbaBuffer);
+    jlong capacity = env->GetDirectBufferCapacity(rgbaBuffer);
+    const int64_t requiredBytes = static_cast<int64_t>(strideBytes) * height;
+    if (base == nullptr || capacity < static_cast<int64_t>(offsetBytes) + requiredBytes) {
+        return JNI_FALSE;
+    }
+    auto* presenter = reinterpret_cast<orchestella::NativeGlesPresenter*>(handle);
+    const auto* rgba = static_cast<const uint8_t*>(base) + offsetBytes;
+    const orchestella::ViewportRect viewport{
+        destX, destY, destWidth, destHeight, viewportWidth, viewportHeight
+    };
+    bool presented = presenter->presentRgbaDirty(
+            rgba, width, height, strideBytes,
+            dirtyX, dirtyY, dirtyWidth, dirtyHeight, viewport);
+    return presented ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativeClear(
     JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jint argbColor) {

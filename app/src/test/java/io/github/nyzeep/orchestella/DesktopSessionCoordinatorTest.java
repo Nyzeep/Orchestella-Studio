@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -754,6 +755,221 @@ public final class DesktopSessionCoordinatorTest {
         coordinator.onForeground();
         assertTrue(afterForeground > first);
         assertTrue(coordinator.generationForTest() > afterForeground);
+    }
+
+    // ---------------------------------------------------------------- W04·04 three-stage resize telemetry
+
+    @Test
+    public void threeRapidRotationsDropOutOfOrderConfirmationsAndGuardStaleFrames() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        FakeHost host = new FakeHost();
+        RecordingFailureSink sink = new RecordingFailureSink();
+        AtomicLong clockNs = new AtomicLong(1_000_000L);
+
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, session.channel, 1920, 1080, 1.0, host, sink,
+                new DirectExecutor(), target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        long g1 = coordinator.enqueueResize(1920, 1080, 1.0);
+        clockNs.set(2_000_000L);
+        long g2 = coordinator.enqueueResize(1080, 2400, 2.0);
+        clockNs.set(3_000_000L);
+        long g3 = coordinator.enqueueResize(2401, 1081, 1.5);
+
+        assertEquals(1L, g1);
+        assertEquals(2L, g2);
+        assertEquals(3L, g3);
+
+        // Delayed completions for G1 and G2 arrive out of order and must be dropped without touching G3.
+        clockNs.set(4_000_000L);
+        assertFalse(coordinator.onResizeCompositorApplied(g1, true));
+        clockNs.set(5_000_000L);
+        assertFalse(coordinator.onResizeCompositorApplied(g2, true));
+
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot afterDrops = coordinator.latestResizeTelemetry();
+        assertEquals(g3, afterDrops.generation());
+        assertEquals(2400, afterDrops.width());
+        assertEquals(1080, afterDrops.height());
+        assertEquals(1.5, afterDrops.scale(), 0.0001);
+        assertEquals(3_000_000L, afterDrops.tResizeEnqueuedNs());
+        assertFalse(afterDrops.isCompositorApplied());
+        assertFalse(afterDrops.isFirstFramePresented());
+        assertEquals(2, afterDrops.staleConfirmationsDropped());
+
+        // G3 compositor confirmation succeeds.
+        clockNs.set(6_000_000L);
+        assertTrue(coordinator.onResizeCompositorApplied(g3, true));
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot afterApplied = coordinator.latestResizeTelemetry();
+        assertTrue(afterApplied.isCompositorApplied());
+        assertFalse(afterApplied.isFirstFramePresented());
+        assertEquals(6_000_000L, afterApplied.tCompositorAppliedNs());
+        assertEquals(3_000_000L, afterApplied.enqueueToAppliedNanos());
+
+        // Stale frame with G1 dimensions must NOT stamp t_generation_first_frame_presented.
+        clockNs.set(7_000_000L);
+        coordinator.confirmFrame(frameOf(1920, 1080));
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot afterStaleFrame = coordinator.latestResizeTelemetry();
+        assertFalse(afterStaleFrame.isFirstFramePresented());
+        assertEquals(0L, afterStaleFrame.tGenerationFirstFramePresentedNs());
+
+        // Matching frame with G3 dimensions stamps stage 3 with monotonic timestamps.
+        clockNs.set(9_500_000L);
+        coordinator.confirmFrame(frameOf(2400, 1080));
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot presented = coordinator.latestResizeTelemetry();
+        assertTrue(presented.isCompositorApplied());
+        assertTrue(presented.isFirstFramePresented());
+        assertEquals(9_500_000L, presented.tGenerationFirstFramePresentedNs());
+        assertEquals(3_000_000L, presented.enqueueToAppliedNanos());
+        assertEquals(3_500_000L, presented.appliedToPresentedNanos());
+        assertEquals(6_500_000L, presented.totalNanos());
+        assertTrue(presented.tResizeEnqueuedNs() <= presented.tCompositorAppliedNs());
+        assertTrue(presented.tCompositorAppliedNs() <= presented.tGenerationFirstFramePresentedNs());
+        assertEquals(2, presented.staleConfirmationsDropped());
+
+        // Subsequent matching frames must not overwrite the first-frame timestamp.
+        clockNs.set(12_000_000L);
+        coordinator.confirmFrame(frameOf(2400, 1080));
+        assertEquals(9_500_000L, coordinator.latestResizeTelemetry().tGenerationFirstFramePresentedNs());
+    }
+
+    @Test
+    public void backgroundInvalidatesInFlightResizeSoDelayedCompletionIsDropped() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        FakeHost host = new FakeHost();
+        RecordingFailureSink sink = new RecordingFailureSink();
+        AtomicLong clockNs = new AtomicLong(10_000L);
+
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, session.channel, 1920, 1080, 1.0, host, sink,
+                new DirectExecutor(), target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        long gen = coordinator.enqueueResize(1920, 1080, 1.0);
+        assertEquals(1L, gen);
+
+        coordinator.onBackground();
+        clockNs.set(20_000L);
+        assertFalse(coordinator.onResizeCompositorApplied(gen, true));
+
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot snapshot = coordinator.latestResizeTelemetry();
+        assertEquals(0L, snapshot.generation());
+        assertFalse(snapshot.isCompositorApplied());
+        assertFalse(snapshot.isFirstFramePresented());
+        assertEquals(1, snapshot.staleConfirmationsDropped());
+
+        // Even after returning to foreground, the invalidated pre-background generation stays dropped.
+        coordinator.onForeground();
+        assertFalse(coordinator.onResizeCompositorApplied(gen, true));
+        assertEquals(2, coordinator.latestResizeTelemetry().staleConfirmationsDropped());
+    }
+
+    @Test
+    public void surfaceControllerRoutesDebouncedLiveResizeThroughCoordinatorTelemetry() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient("ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        FakeHost host = new FakeHost();
+        RecordingFailureSink sink = new RecordingFailureSink();
+        AtomicLong clockNs = new AtomicLong(5_000_000L);
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1920, 1080, 2.0, host, sink,
+                new DirectExecutor(), target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        List<Runnable> scheduled = new ArrayList<>();
+        DoubleBufferedRenderer.SurfacePresenter noopPresenter = new DoubleBufferedRenderer.SurfacePresenter() {
+            private boolean ready;
+            @Override public boolean isReady() { return ready; }
+            @Override public void setReady(boolean ready) { this.ready = ready; }
+            @Override public void present(int[] pixels, int width, int height,
+                    ViewportAspectCalculator.ViewportMapping mapping) {}
+            @Override public void clear(int color) {}
+            @Override public void release() { ready = false; }
+        };
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(noopPresenter, Runnable::run);
+        WaylandSurfaceController surfaceCtrl = new WaylandSurfaceController(
+                renderer,
+                (delayMs, task) -> {
+                    scheduled.add(task);
+                    return () -> scheduled.remove(task);
+                });
+        WaylandSurfaceView view = new WaylandSurfaceView(
+                org.robolectric.RuntimeEnvironment.getApplication(), surfaceCtrl);
+        DesktopSurfaceController desktopSurface =
+                new DesktopSurfaceController(view, session, channel, 2.0, coordinator);
+
+        view.surfaceChanged(new FakeSurfaceHolder(), 0, 1441, 3121);
+        assertEquals(1, scheduled.size());
+
+        clockNs.set(6_000_000L);
+        scheduled.remove(0).run();
+
+        assertTrue("live resize must reach bridge DISPLAY MODE with budgeted even dimensions",
+                client.requests().contains("ORCHESTELLA/DISPLAY MODE 1390 3014 2.0"));
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot applied = coordinator.latestResizeTelemetry();
+        assertEquals(1L, applied.generation());
+        assertEquals(1390, applied.width());
+        assertEquals(3014, applied.height());
+        assertTrue(applied.isCompositorApplied());
+        assertFalse(applied.isFirstFramePresented());
+
+        clockNs.set(8_500_000L);
+        coordinator.confirmFrame(frameOf(1390, 3014));
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot presented = coordinator.latestResizeTelemetry();
+        assertTrue(presented.isFirstFramePresented());
+        assertEquals(8_500_000L, presented.tGenerationFirstFramePresentedNs());
+
+        desktopSurface.onActivityDestroyed();
+    }
+
+    @Test
+    public void applyDesktopEvidenceDefaultsUnicodeTextToTrueWhenKeyboardEnabledUnlessDisabled() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient();
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        FakeHost host = new FakeHost();
+        RecordingFailureSink sink = new RecordingFailureSink();
+        DesktopSessionCoordinator coordinator = coordinator(session, host, sink, new DirectExecutor());
+        coordinator.onForeground();
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+
+        // Omitted unicodeText with keyboard=true -> defaults unicodeText=true.
+        org.json.JSONObject omittedUnicode = new org.json.JSONObject(
+                "{\"state\":\"awaiting-frame\",\"generation\":\"" + GENERATION_A
+                        + "\",\"capture_generation\":\"" + GENERATION_A
+                        + "\",\"capture_width\":1920,\"capture_height\":1080,"
+                        + "\"input\":{\"keyboard\":true,\"pointer\":true}}");
+        assertTrue(coordinator.applyDesktopEvidence(omittedUnicode, session, control, 1L));
+        assertEquals(1, session.reconnectCalls.size());
+        assertTrue(session.reconnectCalls.get(0)[0]);
+        assertTrue(session.reconnectCalls.get(0)[1]);
+        assertTrue(session.reconnectCalls.get(0)[2]);
+
+        // Explicitly disabled unicodeText=false -> respected as false.
+        org.json.JSONObject disabledUnicode = new org.json.JSONObject(
+                "{\"state\":\"awaiting-frame\",\"generation\":\"" + GENERATION_B
+                        + "\",\"capture_generation\":\"" + GENERATION_B
+                        + "\",\"capture_width\":1920,\"capture_height\":1080,"
+                        + "\"input\":{\"keyboard\":true,\"unicodeText\":false,\"pointer\":true}}");
+        assertTrue(coordinator.applyDesktopEvidence(disabledUnicode, session, control, 1L));
+        assertEquals(2, session.reconnectCalls.size());
+        assertTrue(session.reconnectCalls.get(1)[0]);
+        assertFalse(session.reconnectCalls.get(1)[1]);
+        assertTrue(session.reconnectCalls.get(1)[2]);
     }
 
     // ---------------------------------------------------------------- helpers

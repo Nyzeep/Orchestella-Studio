@@ -1,8 +1,10 @@
 package io.github.nyzeep.orchestella;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -16,14 +18,29 @@ public final class DesktopHudTextPlaneTest {
 
     @Test
     public void composeStatusSuffixIsByteIdenticalToControllerContract() {
+        String suffix = DesktopHudTextPlane.composeStatusSuffix("实例未运行");
         assertEquals(
-                "\nRFB CPU 拷贝呈现通路 · 实例未运行"
-                        + "\n触摸使用鼠标回退；Unicode 输入未验证。帧流连接不代表 GPU 加速或设备验收",
-                DesktopHudTextPlane.composeStatusSuffix("实例未运行"));
-        assertEquals(DesktopHudController.composeStatusSuffix("实例未运行"),
-                DesktopHudTextPlane.composeStatusSuffix("实例未运行"));
+                "\nRFB 显示通路 · 实例未运行\n2D 软件渲染 · 帧流连接不代表 GPU 加速",
+                suffix);
+        assertFalse("Obsolete Unicode disclaimer must be removed", suffix.contains("Unicode 输入未验证"));
+        assertTrue(suffix.contains("2D 软件渲染"));
+        assertEquals(DesktopHudController.composeStatusSuffix("实例未运行"), suffix);
         assertEquals(DesktopHudController.composeStatusSuffix("显示数据面不可用"),
                 DesktopHudTextPlane.composeStatusSuffix("显示数据面不可用"));
+    }
+
+    @Test
+    public void composeStatusSuffixDistinguishes2DAndGpuHonestly() {
+        String gpuSuffix = DesktopHudTextPlane.composeStatusSuffix("已连接", true);
+        assertEquals("\nRFB 显示通路 · 已连接\nGPU 硬件加速", gpuSuffix);
+        assertEquals(DesktopHudController.composeStatusSuffix("已连接", true), gpuSuffix);
+
+        DesktopHudTextPlane plane = new DesktopHudTextPlane();
+        String first = plane.composeTickText(BADGE, "已连接");
+        assertTrue(first.contains("2D 软件渲染"));
+        plane.setGpuAccelerated(true);
+        String second = plane.composeTickText(BADGE, "已连接");
+        assertTrue(second.contains("GPU 硬件加速"));
     }
 
     @Test

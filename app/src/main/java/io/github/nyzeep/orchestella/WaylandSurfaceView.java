@@ -6,6 +6,7 @@ import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.ViewConfiguration;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import io.github.nyzeep.orchestella.peripherals.PointerCaptureHandler;
@@ -28,10 +29,18 @@ import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
  */
 public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
 
+    public static final float MIN_VIEWPORT_ZOOM = 1.0f;
+    public static final float MAX_VIEWPORT_ZOOM = 4.0f;
+
     private WaylandSurfaceController controller;
     private TouchGestureMapper touchGestureMapper;
     private ImeBridgeInputConnection imeBridge;
     private PointerCaptureHandler pointerCaptureHandler;
+    private ModifierKeyStateMachine modifierStateMachine;
+    private Runnable onModifierConsumed;
+    private float viewportZoom = MIN_VIEWPORT_ZOOM;
+    private float pinchBaseZoom = MIN_VIEWPORT_ZOOM;
+    private boolean pinchGestureActive;
     private volatile DisplayChannel boundChannel;
     private DisplayChannel.FrameListener sizeObserver;
     private final java.util.concurrent.atomic.AtomicBoolean mappingPending = new java.util.concurrent.atomic.AtomicBoolean();
@@ -136,6 +145,89 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
         this.pointerCaptureHandler = pointerCaptureHandler;
     }
 
+    /**
+     * Binds the virtual modifier state machine so soft-keyboard {@code commitText} and
+     * {@code sendKeyEvent} inherit Ctrl/Alt/Super/Shift latches across rebinds.
+     */
+    public void setModifierKeyStateMachine(
+            ModifierKeyStateMachine modifierStateMachine,
+            Runnable onModifierConsumed) {
+        this.modifierStateMachine = modifierStateMachine;
+        this.onModifierConsumed = onModifierConsumed;
+        if (this.imeBridge != null) {
+            this.imeBridge.setModifierStateMachine(modifierStateMachine, onModifierConsumed);
+        }
+    }
+
+    /** Current local pinch-to-zoom multiplier (1.0x..4.0x). */
+    public float getViewportZoom() {
+        return viewportZoom;
+    }
+
+    /** Resets local viewport pinch zoom back to 1.0x. */
+    public void resetViewportZoom() {
+        viewportZoom = MIN_VIEWPORT_ZOOM;
+        pinchBaseZoom = MIN_VIEWPORT_ZOOM;
+        pinchGestureActive = false;
+        try {
+            setScaleX(MIN_VIEWPORT_ZOOM);
+            setScaleY(MIN_VIEWPORT_ZOOM);
+            setTranslationX(0f);
+            setTranslationY(0f);
+        } catch (Exception ignored) {
+            // Pure JVM view stubs may ignore transform calls.
+        }
+    }
+
+    void applyPinchZoom(double scaleFactor, double focusX, double focusY) {
+        if (!Double.isFinite(scaleFactor) || scaleFactor <= 0.0) {
+            return;
+        }
+        if (!pinchGestureActive) {
+            pinchGestureActive = true;
+            pinchBaseZoom = viewportZoom;
+        }
+        float target = Math.max(MIN_VIEWPORT_ZOOM,
+                Math.min(MAX_VIEWPORT_ZOOM, (float) (pinchBaseZoom * scaleFactor)));
+        if (target < 1.02f) {
+            target = MIN_VIEWPORT_ZOOM;
+        }
+        viewportZoom = target;
+        try {
+            int w = getWidth();
+            int h = getHeight();
+            if (w > 0 && h > 0) {
+                setPivotX((float) Math.max(0.0, Math.min(focusX, w)));
+                setPivotY((float) Math.max(0.0, Math.min(focusY, h)));
+            }
+            setScaleX(target);
+            setScaleY(target);
+            if (target <= MIN_VIEWPORT_ZOOM) {
+                setTranslationX(0f);
+                setTranslationY(0f);
+            }
+        } catch (Exception ignored) {
+            // Pure JVM view stubs may ignore transform calls.
+        }
+    }
+
+    private void applyScaledTouchSlop(TouchGestureMapper mapper) {
+        if (mapper == null) {
+            return;
+        }
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+                if (slop > 0) {
+                    mapper.setTapSlopPx((float) slop);
+                }
+            }
+        } catch (Exception ignored) {
+            // Pure JVM tests retain TouchGestureMapper.DEFAULT_TAP_SLOP_PX (8.0f).
+        }
+    }
+
     public void bind(DisplayControl displayControl, DisplayChannel waylandChannel) {
         if (waylandChannel == null) { unbind(); return; }
         if (imeBridge != null) imeBridge.closeConnection();
@@ -160,7 +252,10 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
             ViewportAspectCalculator.ViewportMapping mapping =
                     ViewportAspectCalculator.calculate(cw, ch, vw, vh);
             this.touchGestureMapper = new TouchGestureMapper(waylandChannel, mapping);
-            this.imeBridge = new ImeBridgeInputConnection(waylandChannel);
+            applyScaledTouchSlop(this.touchGestureMapper);
+            this.touchGestureMapper.setPinchListener(this::applyPinchZoom);
+            this.imeBridge = new ImeBridgeInputConnection(
+                    waylandChannel, modifierStateMachine, onModifierConsumed);
             this.imeBridge.setUnsupportedInputListener(message -> post(() -> android.widget.Toast.makeText(
                     getContext(), message, android.widget.Toast.LENGTH_SHORT).show()));
             waylandChannel.registerFrameListener(sizeObserver);
@@ -171,6 +266,7 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
         if (imeBridge != null) imeBridge.closeConnection();
         if (boundChannel != null) boundChannel.unregisterFrameListener(sizeObserver);
         boundChannel = null;
+        resetViewportZoom();
         controller.unbind();
         this.touchGestureMapper = null;
         this.imeBridge = null;
@@ -209,6 +305,14 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if (event != null) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL
+                    || action == MotionEvent.ACTION_POINTER_UP) {
+                pinchGestureActive = false;
+            }
+        }
         if (touchGestureMapper != null && touchGestureMapper.onTouchEvent(event)) {
             return true;
         }

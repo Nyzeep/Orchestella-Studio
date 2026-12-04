@@ -160,6 +160,12 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                 ViewportAspectCalculator.ViewportMapping mapping) {
             return false;
         }
+        default boolean presentRgbaDirty(long handle, ByteBuffer directRgba, int offsetBytes,
+                int width, int height, int strideBytes,
+                int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                ViewportAspectCalculator.ViewportMapping mapping) {
+            return presentRgba(handle, directRgba, offsetBytes, width, height, strideBytes, mapping);
+        }
         void clear(long handle, int color);
         float lastPresentTimeMs(long handle);
     }
@@ -184,6 +190,15 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                     mapping.destX(), mapping.destY(), mapping.destWidth(), mapping.destHeight(),
                     mapping.viewportWidth(), mapping.viewportHeight());
         }
+        @Override public boolean presentRgbaDirty(long handle, ByteBuffer directRgba, int offsetBytes,
+                int width, int height, int strideBytes,
+                int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                ViewportAspectCalculator.ViewportMapping mapping) {
+            return nativePresentRgbaDirty(handle, directRgba, offsetBytes, width, height, strideBytes,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight,
+                    mapping.destX(), mapping.destY(), mapping.destWidth(), mapping.destHeight(),
+                    mapping.viewportWidth(), mapping.viewportHeight());
+        }
         @Override public void clear(long handle, int color) { nativeClear(handle, color); }
         @Override public float lastPresentTimeMs(long handle) { return nativeGetLastPresentTimeMs(handle); }
     };
@@ -203,6 +218,10 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
     private volatile long nextRecoveryNs;
     private volatile boolean lastSuccess;
     private ByteBuffer stagingDirectBuffer = null;
+    private boolean stagingValidForCurrentFrame = false;
+    private int stagingWidth = 0;
+    private int stagingHeight = 0;
+    private int stagingStride = 0;
 
     @Override
     public boolean lastPresentationSucceeded() {
@@ -310,6 +329,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         ready = false;
         lastSuccess = false;
         lastPresentTimeMs = Float.NaN;
+        invalidateStaging();
         nextRecoveryNs = System.nanoTime() + 2_000_000_000L;
         if (nativeAdapter.available()) {
             initHandleOnRenderThread();
@@ -355,6 +375,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         ready = false;
         lastSuccess = false;
         lastPresentTimeMs = Float.NaN;
+        invalidateStaging();
         if (!released && surface != null && nativeAdapter.available() && nativeHandle != 0) {
             try {
                 nativeAdapter.surfaceDestroyed(nativeHandle);
@@ -390,6 +411,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         if (!isReady()) {
             return;
         }
+        invalidateStaging();
         lastPresentTimeMs = Float.NaN;
         try {
             if (nativeAdapter.present(nativeHandle, pixels, width, height, mapping)) {
@@ -409,13 +431,32 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             int height,
             int strideBytes,
             ViewportAspectCalculator.ViewportMapping mapping) {
+        presentRgba(rgbaPixels, width, height, strideBytes, 0, 0, width, height, mapping);
+    }
+
+    @Override
+    public void presentRgba(
+            ByteBuffer rgbaPixels,
+            int width,
+            int height,
+            int strideBytes,
+            int dirtyX,
+            int dirtyY,
+            int dirtyWidth,
+            int dirtyHeight,
+            ViewportAspectCalculator.ViewportMapping mapping) {
         if (rgbaPixels == null || mapping == null || !isWithinRenderBudget(width, height)
                 || strideBytes < width * 4 || (strideBytes & 3) != 0
-                || (long) strideBytes * height > DisplayViewportBudget.MAX_BYTES) {
+                || (long) strideBytes * height > DisplayViewportBudget.MAX_BYTES
+                || dirtyX < 0 || dirtyY < 0 || dirtyWidth <= 0 || dirtyHeight <= 0
+                || (long) dirtyX + dirtyWidth > width
+                || (long) dirtyY + dirtyHeight > height) {
             lastSuccess = false;
             return;
         }
-        renderExecutor.runSync(() -> presentRgbaOnRenderThread(rgbaPixels, width, height, strideBytes, mapping));
+        renderExecutor.runSync(() -> presentRgbaOnRenderThread(
+                rgbaPixels, width, height, strideBytes,
+                dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping));
     }
 
     private void presentRgbaOnRenderThread(
@@ -423,6 +464,10 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             int width,
             int height,
             int strideBytes,
+            int dirtyX,
+            int dirtyY,
+            int dirtyWidth,
+            int dirtyHeight,
             ViewportAspectCalculator.ViewportMapping mapping) {
         lastSuccess = false;
         int requiredBytes = strideBytes * height;
@@ -436,21 +481,47 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             directBuffer = rgbaPixels;
             offsetBytes = rgbaPixels.position();
         } else {
-            if (stagingDirectBuffer == null || stagingDirectBuffer.capacity() < requiredBytes) {
-                stagingDirectBuffer = ByteBuffer.allocateDirect(requiredBytes);
+            boolean stagingMatches = stagingValidForCurrentFrame
+                    && stagingDirectBuffer != null
+                    && stagingDirectBuffer.capacity() >= requiredBytes
+                    && stagingWidth == width
+                    && stagingHeight == height
+                    && stagingStride == strideBytes;
+            boolean isStrictSubRect = !(dirtyX == 0 && dirtyY == 0
+                    && dirtyWidth == width && dirtyHeight == height);
+            if (stagingMatches && isStrictSubRect) {
+                ByteBuffer srcBase = rgbaPixels.slice();
+                int copyRowBytes = dirtyWidth * 4;
+                int xOffsetBytes = dirtyX * 4;
+                for (int row = 0; row < dirtyHeight; row++) {
+                    int rowOffset = (dirtyY + row) * strideBytes + xOffsetBytes;
+                    srcBase.limit(requiredBytes).position(rowOffset).limit(rowOffset + copyRowBytes);
+                    stagingDirectBuffer.limit(requiredBytes).position(rowOffset).limit(rowOffset + copyRowBytes);
+                    stagingDirectBuffer.put(srcBase);
+                }
+                stagingDirectBuffer.limit(requiredBytes).position(0);
+            } else {
+                if (stagingDirectBuffer == null || stagingDirectBuffer.capacity() < requiredBytes) {
+                    stagingDirectBuffer = ByteBuffer.allocateDirect(requiredBytes);
+                }
+                stagingDirectBuffer.clear();
+                ByteBuffer sourceSlice = rgbaPixels.slice();
+                sourceSlice.limit(requiredBytes);
+                stagingDirectBuffer.put(sourceSlice);
+                stagingDirectBuffer.flip();
+                stagingValidForCurrentFrame = true;
+                stagingWidth = width;
+                stagingHeight = height;
+                stagingStride = strideBytes;
             }
-            stagingDirectBuffer.clear();
-            ByteBuffer sourceSlice = rgbaPixels.slice();
-            sourceSlice.limit(requiredBytes);
-            stagingDirectBuffer.put(sourceSlice);
-            stagingDirectBuffer.flip();
             directBuffer = stagingDirectBuffer;
             offsetBytes = 0;
         }
 
         try {
-            if (nativeAdapter.presentRgba(
-                    nativeHandle, directBuffer, offsetBytes, width, height, strideBytes, mapping)) {
+            if (nativeAdapter.presentRgbaDirty(
+                    nativeHandle, directBuffer, offsetBytes, width, height, strideBytes,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping)) {
                 recordSuccessfulPresent();
                 return;
             }
@@ -458,6 +529,13 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             // A failed JNI call has no presentation evidence.
         }
         markPresentationFailed();
+    }
+
+    private void invalidateStaging() {
+        stagingValidForCurrentFrame = false;
+        stagingWidth = 0;
+        stagingHeight = 0;
+        stagingStride = 0;
     }
 
     private static boolean isWithinRenderBudget(int width, int height) {
@@ -469,6 +547,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
 
     private void markPresentationFailed() {
         ready = false;
+        invalidateStaging();
         nextRecoveryNs = System.nanoTime() + 2_000_000_000L;
     }
 
@@ -516,6 +595,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             this.released = true;
             this.holder = null;
             this.stagingDirectBuffer = null;
+            invalidateStaging();
 
             if (nativeHandle != 0) {
                 long handle = nativeHandle;
@@ -604,6 +684,23 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             int width,
             int height,
             int strideBytes,
+            int destX,
+            int destY,
+            int destWidth,
+            int destHeight,
+            int viewportWidth,
+            int viewportHeight);
+    private static native boolean nativePresentRgbaDirty(
+            long handle,
+            ByteBuffer rgbaBuffer,
+            int offsetBytes,
+            int width,
+            int height,
+            int strideBytes,
+            int dirtyX,
+            int dirtyY,
+            int dirtyWidth,
+            int dirtyHeight,
             int destX,
             int destY,
             int destWidth,

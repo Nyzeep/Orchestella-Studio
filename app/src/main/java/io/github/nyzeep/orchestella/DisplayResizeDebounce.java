@@ -8,6 +8,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Debounces rapid display resize events (such as orientation changes and split-screen animations)
@@ -24,6 +25,11 @@ public final class DisplayResizeDebounce implements AutoCloseable {
     }
 
     @FunctionalInterface
+    public interface ResizeRequestObserver {
+        void onResizeEnqueued(long generation, int width, int height, long enqueuedAtNs);
+    }
+
+    @FunctionalInterface
     public interface TaskScheduler {
         Cancellable schedule(long delayMs, Runnable task);
 
@@ -34,7 +40,7 @@ public final class DisplayResizeDebounce implements AutoCloseable {
         void cancel();
     }
 
-    public static final long DEFAULT_DEBOUNCE_MS = 200;
+    public static final long DEFAULT_DEBOUNCE_MS = 150;
 
     private static final class DefaultExecutorScheduler implements TaskScheduler {
         private ScheduledExecutorService executor;
@@ -80,11 +86,15 @@ public final class DisplayResizeDebounce implements AutoCloseable {
     private final ResizeDispatcher dispatcher;
     private final long debounceMs;
     private final TaskScheduler scheduler;
+    private final LongSupplier monotonicClockNs;
 
     private int pendingWidth = -1;
     private int pendingHeight = -1;
     private boolean hasPending = false;
     private Cancellable pendingTask = null;
+
+    private long enqueueGeneration = 0L;
+    private ResizeRequestObserver resizeRequestObserver = null;
 
     private int lastDispatchedWidth = -1;
     private int lastDispatchedHeight = -1;
@@ -92,16 +102,33 @@ public final class DisplayResizeDebounce implements AutoCloseable {
     private boolean closed = false;
 
     public DisplayResizeDebounce(ResizeDispatcher dispatcher) {
-        this(dispatcher, DEFAULT_DEBOUNCE_MS, new DefaultExecutorScheduler());
+        this(dispatcher, DEFAULT_DEBOUNCE_MS, new DefaultExecutorScheduler(), System::nanoTime);
     }
 
     public DisplayResizeDebounce(ResizeDispatcher dispatcher, long debounceMs, TaskScheduler scheduler) {
+        this(dispatcher, debounceMs, scheduler, System::nanoTime);
+    }
+
+    public DisplayResizeDebounce(
+            ResizeDispatcher dispatcher,
+            long debounceMs,
+            TaskScheduler scheduler,
+            LongSupplier monotonicClockNs) {
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         if (debounceMs < 0) {
             throw new IllegalArgumentException("debounceMs cannot be negative: " + debounceMs);
         }
         this.debounceMs = debounceMs;
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
+        this.monotonicClockNs = monotonicClockNs != null ? monotonicClockNs : System::nanoTime;
+    }
+
+    public synchronized void setResizeRequestObserver(ResizeRequestObserver observer) {
+        this.resizeRequestObserver = observer;
+    }
+
+    public synchronized long latestGeneration() {
+        return enqueueGeneration;
     }
 
     /**
@@ -129,9 +156,17 @@ public final class DisplayResizeDebounce implements AutoCloseable {
             pendingTask = null;
         }
 
+        long generation = ++enqueueGeneration;
+        long enqueuedAtNs = monotonicClockNs.getAsLong();
+
         this.pendingWidth = targetWidth;
         this.pendingHeight = targetHeight;
         this.hasPending = true;
+
+        ResizeRequestObserver observer = this.resizeRequestObserver;
+        if (observer != null) {
+            observer.onResizeEnqueued(generation, targetWidth, targetHeight, enqueuedAtNs);
+        }
 
         if (debounceMs == 0) {
             flush();

@@ -15,6 +15,7 @@ import io.github.nyzeep.orchestella.clipboard.ClipboardBridgeManager;
 import io.github.nyzeep.orchestella.peripherals.FileDropTargetListener;
 import io.github.nyzeep.orchestella.runtime.contract.AudioStreamContract;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import java.io.IOException;
 import java.util.function.Function;
 
@@ -49,18 +50,25 @@ public final class DesktopPeripheralController {
         assembleClipboardAndServe();
     }
 
-    private DesktopPeripheralController(LowLatencyAudioPlayer audioPlayer) {
+    private DesktopPeripheralController(LowLatencyAudioPlayer audioPlayer,
+            ClipboardBridgeManager clipboardManager) {
         this.activity = null;
         this.session = null;
         this.bridgeClient = null;
         this.bridgeToken = null;
         this.controlClientResolver = null;
         this.audioPlayer = audioPlayer;
+        this.clipboardManager = clipboardManager;
     }
 
     /** JVM test factory exercising foreground audio recovery without an Android Activity. */
     static DesktopPeripheralController forAudioTesting(LowLatencyAudioPlayer audioPlayer) {
-        return new DesktopPeripheralController(audioPlayer);
+        return new DesktopPeripheralController(audioPlayer, null);
+    }
+
+    /** JVM test factory exercising clipboard channel wiring and toggle without an Android Activity. */
+    static DesktopPeripheralController forClipboardTesting(ClipboardBridgeManager clipboardManager) {
+        return new DesktopPeripheralController(null, clipboardManager);
     }
 
     /** PAUSED resumes, IDLE and recoverable ERROR start; every other state keeps current playback. */
@@ -136,7 +144,12 @@ public final class DesktopPeripheralController {
                     text -> sendClipboardThrough(session, controlClientResolver, text)
             );
         }
+        clipboardManager.setEnabled(readClipboardSyncPreference());
         if (session != null) {
+            DisplayChannel channel = session.displayChannel();
+            if (channel != null) {
+                clipboardManager.attachDisplayChannel(channel);
+            }
             session.registerClipboardBridge(clipboardManager);
             if (bridgeToken != null && session.markBridgeServing()) {
                 new Thread(() -> {
@@ -176,14 +189,54 @@ public final class DesktopPeripheralController {
         }
     }
 
+    /** Binds or updates the DisplayChannel used for RFB bidirectional clipboard sync. */
+    public void attachDisplayChannel(DisplayChannel channel) {
+        if (clipboardManager != null) {
+            clipboardManager.attachDisplayChannel(channel);
+        }
+    }
+
+    /** Detaches any DisplayChannel from the clipboard bridge. */
+    public void detachDisplayChannel() {
+        if (clipboardManager != null) {
+            clipboardManager.detachDisplayChannel();
+        }
+    }
+
+    /** Updates bidirectional clipboard sync enablement on the live bridge. */
+    public void setClipboardSyncEnabled(boolean enabled) {
+        if (clipboardManager != null) {
+            clipboardManager.setEnabled(enabled);
+        }
+    }
+
+    /** Returns true when desktop bidirectional clipboard sync is active. */
+    public boolean isClipboardSyncEnabled() {
+        return clipboardManager != null && clipboardManager.isEnabled();
+    }
+
+    private boolean readClipboardSyncPreference() {
+        if (activity == null) {
+            return true;
+        }
+        try {
+            return new SettingsManager(activity).isDesktopClipboardSyncEnabled();
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
     public void onWindowFocusChanged(boolean hasFocus) {
         if (clipboardManager != null) {
             clipboardManager.onWindowFocusChanged(hasFocus);
         }
     }
 
-    /** Foreground audio entry: PAUSED resumes, IDLE or ERROR starts. */
+    /** Foreground audio entry: PAUSED resumes, IDLE or ERROR starts. Also refreshes clipboard setting. */
     public void onForeground() {
+        if (clipboardManager != null && activity != null) {
+            clipboardManager.setEnabled(readClipboardSyncPreference());
+        }
         if (audioPlayer != null) {
             AudioForegroundAction action = foregroundAudioActionFor(audioPlayer.state());
             if (action == AudioForegroundAction.RESUME) {
@@ -208,6 +261,7 @@ public final class DesktopPeripheralController {
             audioPlayer = null;
         }
         if (clipboardManager != null) {
+            clipboardManager.detachDisplayChannel();
             clipboardManager.detach();
             clipboardManager = null;
         }

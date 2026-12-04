@@ -144,7 +144,7 @@ public final class AvfInstanceLauncher {
                     return new io.github.nyzeep.orchestella.runtime.contract.display.RfbDisplayChannel.Streams(
                             channel.inputStream(), channel.outputStream(), channel);
                 } catch (AvfEngineException failure) { throw new IOException("AVF display transport unavailable", failure); }
-            }, token, this::bridgeClient);
+            }, token, this::bridgeClient, false, true, 15);
             this.capabilities = SessionCapabilities.builder(
                             FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION)
                     .ownership(SessionCapabilities.Ownership.RUNTIME_OWNED)

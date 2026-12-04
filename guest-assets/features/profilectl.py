@@ -337,7 +337,7 @@ class Controller:
         for key in ("pid", "process_identity", "operation", "config_sha256", "resize_width", "resize_height", "resize_scale"):
             result.pop(key, None)
         verified = (result["state"] in ("awaiting-frame", "ready") and result.get("generation") == result.get("capture_generation") and result["capture"] == "verified" and result["protocols"] == "verified")
-        result["input"] = {"keyboard": verified, "unicodeText": False, "pointer": verified}
+        result["input"] = {"keyboard": verified, "unicodeText": verified, "pointer": verified}
         result["exposed"] = result.get("guest_relay", False) is True
         result["job_active"] = bool(self.live_job(self.job_owner()))
         result["job_active_verified"] = True
@@ -1752,6 +1752,17 @@ class Controller:
                 raise Failure("listener-still-present")
             self.path("/run/user/%d/orchestella/code-server-relay.json" % uid).unlink(missing_ok=True)
 
+    def _apply_wlr_randr(self, width, height, scale):
+        rc, _ = self.as_user(
+            ["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "%dx%d@60Hz" % (width, height), "--scale", str(scale)],
+            timeout=2, required=False,
+        )
+        if rc != 0:
+            self.as_user(
+                ["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "%dx%d" % (width, height), "--scale", str(scale)],
+                timeout=2, reason="resize-unavailable",
+            )
+
     def resize(self):
         import math
         current = self.state()
@@ -1762,7 +1773,9 @@ class Controller:
             scale = float(self.options.arguments[2])
         except ValueError:
             raise Failure("invalid-display-size") from None
-        if not 1 <= width <= 4096 or not 1 <= height <= 4096 or width * height > 4194304 or not math.isfinite(scale) or not 0.1 <= scale <= 5:
+        if (not 100 <= width <= 4096 or not 100 <= height <= 4096
+                or width * height > 4194304 or width % 2 != 0 or height % 2 != 0
+                or not math.isfinite(scale) or not 0.1 <= scale <= 5):
             raise Failure("invalid-display-size")
         active = self.units_active(self.profile, timeout=0.6)
         if all(active):
@@ -1776,8 +1789,7 @@ class Controller:
                 return self.public(current)
             if self.live_job(self.job_owner(allow_corrupt=True)):
                 raise Failure("busy")
-            self.as_user(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "%dx%d" % (width, height), "--scale", str(scale)],
-                         timeout=2, reason="resize-unavailable")
+            self._apply_wlr_randr(width, height, scale)
             new_generation = os.urandom(16).hex()
             self.job = new_generation
             try:
@@ -1798,8 +1810,7 @@ class Controller:
                 self.job = None
             return self.public(self.state())
         if active[0]:
-            self.as_user(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "%dx%d" % (width, height), "--scale", str(scale)],
-                         timeout=2, reason="resize-unavailable")
+            self._apply_wlr_randr(width, height, scale)
         state, _ = self.launch("start")
         return state
 

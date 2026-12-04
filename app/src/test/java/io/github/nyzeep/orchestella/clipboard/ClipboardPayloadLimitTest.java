@@ -152,4 +152,22 @@ public final class ClipboardPayloadLimitTest {
         assertEquals("Local copy over 256KB must be intercepted and rejected", 0, remoteSender.sentTexts.size());
         assertTrue(manager.getDroppedPayloadCount() >= 1);
     }
+
+    @Test
+    public void testMultibyteUtf8CapUsesByteLengthNotCharCount() {
+        // Each Chinese character is 3 UTF-8 bytes: 87,382 chars = 262,146 bytes (> 262,144),
+        // even though char length (87,382) is far below 262,144.
+        StringBuilder sb = new StringBuilder(87_382);
+        for (int i = 0; i < 87_382; i++) {
+            sb.append('中');
+        }
+        String oversizedCjk = sb.toString();
+        assertTrue(oversizedCjk.length() < ClipboardBridgeManager.MAX_PAYLOAD_BYTES);
+        assertTrue(oversizedCjk.getBytes(StandardCharsets.UTF_8).length > ClipboardBridgeManager.MAX_PAYLOAD_BYTES);
+
+        assertFalse("Multi-byte UTF-8 exceeding 256 KiB bytes must be rejected",
+                manager.onClipboardPut(oversizedCjk));
+        systemClipboard.simulateUserCopy(oversizedCjk);
+        assertEquals(0, remoteSender.sentTexts.size());
+    }
 }

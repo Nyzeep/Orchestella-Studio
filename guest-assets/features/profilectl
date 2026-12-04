@@ -17,4 +17,322 @@ if [ "${1:-}" = status ] && [ "$#" -eq 2 ]; then
         fi ;;
     esac
 fi
+
+# W04-04: Lightweight wlr-randr resize fast path (stays inside guest-agent's 3 s budget).
+if [ "${1:-}" = resize ] && [ "${2:-}" = desktop-labwc ] && [ "$#" -eq 5 ] \
+        && [ "${ORCHESTELLA_PROFILECTL_DISABLE_FAST_RESIZE:-0}" != 1 ]; then
+    fast_w="$3"
+    fast_h="$4"
+    fast_scale="$5"
+    fast_valid=1
+    case "$fast_w" in ''|0*|*[!0-9]*) fast_valid=0 ;; esac
+    case "$fast_h" in ''|0*|*[!0-9]*) fast_valid=0 ;; esac
+    if [ "$fast_valid" -eq 1 ]; then
+        if [ "${#fast_w}" -gt 4 ] || [ "${#fast_h}" -gt 4 ] \
+                || [ "$fast_w" -lt 100 ] || [ "$fast_w" -gt 4096 ] \
+                || [ "$fast_h" -lt 100 ] || [ "$fast_h" -gt 4096 ] \
+                || [ $((fast_w * fast_h)) -gt 4194304 ] \
+                || [ $((fast_w % 2)) -ne 0 ] || [ $((fast_h % 2)) -ne 0 ]; then
+            fast_valid=0
+        fi
+    fi
+    fast_scale_num=""
+    if [ "$fast_valid" -eq 1 ]; then
+        case "$fast_scale" in
+            ''|*[!0-9.]*|*.*.*|.*|*.) fast_valid=0 ;;
+        esac
+    fi
+    if [ "$fast_valid" -eq 1 ]; then
+        fast_s_int="${fast_scale%%.*}"
+        case "$fast_scale" in
+            *.*) fast_s_frac="${fast_scale#*.}" ;;
+            *) fast_s_frac="" ;;
+        esac
+        while :; do
+            case "$fast_s_int" in
+                0?*) fast_s_int="${fast_s_int#0}" ;;
+                *) break ;;
+            esac
+        done
+        if [ "${#fast_s_int}" -gt 1 ]; then
+            fast_valid=0
+        else
+            case "$fast_s_int" in
+                0)
+                    case "$fast_s_frac" in
+                        [1-9]*) ;;
+                        *) fast_valid=0 ;;
+                    esac ;;
+                1|2|3|4) ;;
+                5)
+                    case "$fast_s_frac" in
+                        *[!0]*) fast_valid=0 ;;
+                    esac ;;
+                *) fast_valid=0 ;;
+            esac
+        fi
+        if [ -n "$fast_s_frac" ]; then
+            fast_scale_num="${fast_s_int}.${fast_s_frac}"
+        else
+            fast_scale_num="$fast_s_int"
+        fi
+    fi
+    if [ "$fast_valid" -eq 0 ]; then
+        printf '%s\n' '{"version":1,"profile":"desktop-labwc","state":"failed","installed":true,"reason":"invalid-display-size"}'
+        exit 1
+    fi
+
+    fast_root=""
+    if [ -n "${ORCHESTELLA_PROFILECTL_TEST_ROOT:-}" ] \
+            && [ -f "${ORCHESTELLA_PROFILECTL_TEST_ROOT}/.orchestella-profile-test-root" ]; then
+        fast_root="$ORCHESTELLA_PROFILECTL_TEST_ROOT"
+    fi
+    fast_state_dir="${fast_root}/var/lib/orchestella/features"
+    fast_state_file="${fast_state_dir}/desktop-labwc.json"
+    fast_identity_file="${fast_root}/etc/orchestella/instance-user"
+    fast_wlr_randr="${fast_root}/usr/bin/wlr-randr"
+    fast_setpriv="setpriv"
+    if [ -n "$fast_root" ] && [ -x "${fast_root}/usr/bin/setpriv" ]; then
+        fast_setpriv="${fast_root}/usr/bin/setpriv"
+    fi
+
+    fast_ok=1
+    if [ ! -f "$fast_state_file" ] || [ -L "$fast_state_file" ] \
+            || [ -e "${fast_state_dir}/install.lock" ] || [ -e "${fast_state_dir}/command.lock" ] \
+            || [ ! -f "$fast_identity_file" ] || [ -L "$fast_identity_file" ] \
+            || [ ! -x "$fast_wlr_randr" ] \
+            || ! command -v "$fast_setpriv" >/dev/null 2>&1; then
+        fast_ok=0
+    fi
+
+    fast_user=""
+    if [ "$fast_ok" -eq 1 ]; then
+        IFS= read -r fast_user < "$fast_identity_file" || [ -n "$fast_user" ] || fast_ok=0
+        case "$fast_user" in
+            root|''|?|*[!a-z0-9_-]*|[0-9-]*|?????????????????*) fast_ok=0 ;;
+        esac
+    fi
+
+    fast_uid=""
+    fast_gid=""
+    if [ "$fast_ok" -eq 1 ]; then
+        if [ -n "$fast_root" ]; then
+            if [ -f "${fast_root}/etc/passwd" ] && [ ! -L "${fast_root}/etc/passwd" ]; then
+                fast_passwd_line="$(awk -F: -v u="$fast_user" '$1 == u { print $3 ":" $4; exit }' "${fast_root}/etc/passwd" 2>/dev/null || true)"
+                fast_uid="${fast_passwd_line%%:*}"
+                fast_gid="${fast_passwd_line#*:}"
+                [ "$fast_passwd_line" != "$fast_uid" ] || fast_ok=0
+            else
+                fast_ok=0
+            fi
+        else
+            fast_uid="$(id -u "$fast_user" 2>/dev/null || true)"
+            fast_gid="$(id -g "$fast_user" 2>/dev/null || true)"
+        fi
+        case "$fast_uid" in ''|*[!0-9]*) fast_ok=0 ;; esac
+        case "$fast_gid" in ''|*[!0-9]*) fast_ok=0 ;; esac
+        if [ "$fast_ok" -eq 1 ]; then
+            if [ "$fast_uid" -lt 1000 ] || [ "$fast_uid" -eq 65534 ] \
+                    || [ "$fast_gid" -le 0 ] || [ "$fast_gid" -eq 65534 ]; then
+                fast_ok=0
+            fi
+        fi
+    fi
+
+    fast_display=""
+    fast_run_dir=""
+    if [ "$fast_ok" -eq 1 ]; then
+        fast_run_dir="${fast_root}/run/user/${fast_uid}"
+        fast_clients="${fast_run_dir}/orchestella/desktop-clients.json"
+        if [ -f "$fast_clients" ] && [ ! -L "$fast_clients" ]; then
+            fast_display="$(sed -n 's/.*"display"[[:space:]]*:[[:space:]]*"\(wayland-[0-9][0-9]*\)".*/\1/p' "$fast_clients" 2>/dev/null | head -n 1 || true)"
+        fi
+        case "$fast_display" in
+            wayland-[0-9]*)
+                fast_disp_num="${fast_display#wayland-}"
+                case "$fast_disp_num" in ''|*[!0-9]*) fast_ok=0 ;; esac ;;
+            *) fast_ok=0 ;;
+        esac
+    fi
+
+    if [ "$fast_ok" -eq 1 ]; then
+        fast_wl_sock="${fast_run_dir}/${fast_display}"
+        fast_vnc_sock="${fast_run_dir}/orchestella/wayvnc.sock"
+        if [ -n "$fast_root" ]; then
+            if [ ! -e "$fast_wl_sock" ] || [ -L "$fast_wl_sock" ] \
+                    || [ ! -e "$fast_vnc_sock" ] || [ -L "$fast_vnc_sock" ]; then
+                fast_ok=0
+            fi
+        else
+            if [ ! -S "$fast_wl_sock" ] || [ -L "$fast_wl_sock" ] \
+                    || [ ! -S "$fast_vnc_sock" ] || [ -L "$fast_vnc_sock" ]; then
+                fast_ok=0
+            fi
+        fi
+    fi
+
+    fast_state_raw=""
+    fast_boot_id=""
+    if [ "$fast_ok" -eq 1 ]; then
+        if [ -n "$fast_root" ]; then
+            if [ -r "${fast_root}/proc/sys/kernel/random/boot_id" ]; then
+                IFS= read -r fast_boot_id < "${fast_root}/proc/sys/kernel/random/boot_id" || [ -n "$fast_boot_id" ] || fast_boot_id=""
+            else
+                fast_boot_id="synthetic-boot"
+            fi
+        elif [ -r /proc/sys/kernel/random/boot_id ]; then
+            IFS= read -r fast_boot_id < /proc/sys/kernel/random/boot_id || [ -n "$fast_boot_id" ] || fast_boot_id=""
+        fi
+        IFS= read -r fast_state_raw < "$fast_state_file" || [ -n "$fast_state_raw" ] || fast_ok=0
+        case "$fast_state_raw" in
+            '{'*'}') ;;
+            *) fast_ok=0 ;;
+        esac
+        case "$fast_state_raw" in
+            *'"profile":"desktop-labwc"'*) ;;
+            *) fast_ok=0 ;;
+        esac
+        case "$fast_state_raw" in
+            *'"installed":true'*) ;;
+            *) fast_ok=0 ;;
+        esac
+        case "$fast_state_raw" in
+            *'"capture":"verified"'*) ;;
+            *) fast_ok=0 ;;
+        esac
+        case "$fast_state_raw" in
+            *'"protocols":"verified"'*) ;;
+            *) fast_ok=0 ;;
+        esac
+        case "$fast_state_raw" in
+            *'"state":"ready"'*|*'"state":"awaiting-frame"'*) ;;
+            *) fast_ok=0 ;;
+        esac
+        if [ -n "$fast_boot_id" ]; then
+            case "$fast_state_raw" in
+                *"\"verified_boot\":\"${fast_boot_id}\""*) ;;
+                *) fast_ok=0 ;;
+            esac
+        fi
+    fi
+
+    fast_lock_held=0
+    if [ "$fast_ok" -eq 1 ]; then
+        if mkdir "${fast_state_dir}/command.lock" 2>/dev/null; then
+            fast_lock_held=1
+            trap 'rmdir "${fast_state_dir}/command.lock" 2>/dev/null || true' EXIT INT TERM
+        else
+            fast_ok=0
+        fi
+    fi
+
+    if [ "$fast_ok" -eq 1 ]; then
+        fast_applied=0
+        if command -v timeout >/dev/null 2>&1; then
+            if timeout 2 "$fast_setpriv" --reuid="$fast_uid" --regid="$fast_gid" --clear-groups \
+                    env -i "HOME=/home/${fast_user}" "XDG_RUNTIME_DIR=${fast_run_dir}" "WAYLAND_DISPLAY=${fast_display}" \
+                    "$fast_wlr_randr" --output HEADLESS-1 --custom-mode "${fast_w}x${fast_h}@60Hz" --scale "$fast_scale" >/dev/null 2>&1; then
+                fast_applied=1
+            elif timeout 2 "$fast_setpriv" --reuid="$fast_uid" --regid="$fast_gid" --clear-groups \
+                    env -i "HOME=/home/${fast_user}" "XDG_RUNTIME_DIR=${fast_run_dir}" "WAYLAND_DISPLAY=${fast_display}" \
+                    "$fast_wlr_randr" --output HEADLESS-1 --custom-mode "${fast_w}x${fast_h}" --scale "$fast_scale" >/dev/null 2>&1; then
+                fast_applied=1
+            fi
+        elif "$fast_setpriv" --reuid="$fast_uid" --regid="$fast_gid" --clear-groups \
+                env -i "HOME=/home/${fast_user}" "XDG_RUNTIME_DIR=${fast_run_dir}" "WAYLAND_DISPLAY=${fast_display}" \
+                "$fast_wlr_randr" --output HEADLESS-1 --custom-mode "${fast_w}x${fast_h}@60Hz" --scale "$fast_scale" >/dev/null 2>&1; then
+            fast_applied=1
+        elif "$fast_setpriv" --reuid="$fast_uid" --regid="$fast_gid" --clear-groups \
+                env -i "HOME=/home/${fast_user}" "XDG_RUNTIME_DIR=${fast_run_dir}" "WAYLAND_DISPLAY=${fast_display}" \
+                "$fast_wlr_randr" --output HEADLESS-1 --custom-mode "${fast_w}x${fast_h}" --scale "$fast_scale" >/dev/null 2>&1; then
+            fast_applied=1
+        fi
+
+        if [ "$fast_applied" -eq 1 ]; then
+            fast_uuid_file="/proc/sys/kernel/random/uuid"
+            if [ -n "$fast_root" ] && [ -r "${fast_root}/proc/sys/kernel/random/uuid" ]; then
+                fast_uuid_file="${fast_root}/proc/sys/kernel/random/uuid"
+            fi
+            fast_gen=""
+            if [ -r "$fast_uuid_file" ]; then
+                IFS= read -r fast_raw_uuid < "$fast_uuid_file" || [ -n "$fast_raw_uuid" ] || fast_raw_uuid=""
+                fast_gen="$(printf '%s' "$fast_raw_uuid" | tr -d '-' | tr '[:upper:]' '[:lower:]')"
+            fi
+            case "$fast_gen" in
+                *[!0-9a-f]*) fast_gen="" ;;
+            esac
+            if [ "${#fast_gen}" -eq 32 ]; then
+                fast_now="$(date +%s 2>/dev/null || printf '0')"
+                case "$fast_now" in ''|*[!0-9]*) fast_now=0 ;; esac
+                fast_updated="$(awk \
+                    -v gen="$fast_gen" \
+                    -v w="$fast_w" \
+                    -v h="$fast_h" \
+                    -v sc="$fast_scale_num" \
+                    -v ts="$fast_now" '
+                    function set_str(s, k, v,   pat, rep) {
+                        pat = "\"" k "\":(\"[^\"]*\"|null)"
+                        rep = "\"" k "\":\"" v "\""
+                        if (match(s, pat)) {
+                            return substr(s, 1, RSTART - 1) rep substr(s, RSTART + RLENGTH)
+                        }
+                        return substr(s, 1, length(s) - 1) "," rep "}"
+                    }
+                    function set_num(s, k, v,   pat, rep) {
+                        pat = "\"" k "\":(-?[0-9]+(\\.[0-9]+)?|null)"
+                        rep = "\"" k "\":" v
+                        if (match(s, pat)) {
+                            return substr(s, 1, RSTART - 1) rep substr(s, RSTART + RLENGTH)
+                        }
+                        return substr(s, 1, length(s) - 1) "," rep "}"
+                    }
+                    {
+                        s = $0
+                        s = set_str(s, "state", "awaiting-frame")
+                        s = set_str(s, "phase", "host-frame-confirmation")
+                        s = set_str(s, "reason", "awaiting-host-frame")
+                        s = set_str(s, "generation", gen)
+                        s = set_str(s, "capture_generation", gen)
+                        s = set_str(s, "capture", "verified")
+                        s = set_num(s, "capture_width", w)
+                        s = set_num(s, "capture_height", h)
+                        s = set_num(s, "width", w)
+                        s = set_num(s, "height", h)
+                        s = set_num(s, "resize_width", w)
+                        s = set_num(s, "resize_height", h)
+                        s = set_num(s, "resize_scale", sc)
+                        s = set_num(s, "updated_at", ts)
+                        print s
+                        exit
+                    }' "$fast_state_file" 2>/dev/null || true)"
+                case "$fast_updated" in
+                    '{'*'}')
+                        fast_tmp="${fast_state_dir}/.desktop-labwc.json.$$.${fast_gen}"
+                        if (umask 077 && printf '%s\n' "$fast_updated" > "$fast_tmp") \
+                                && mv -f "$fast_tmp" "$fast_state_file"; then
+                            rmdir "${fast_state_dir}/command.lock" 2>/dev/null || true
+                            trap - EXIT INT TERM
+                            printf '{"version":1,"profile":"desktop-labwc","state":"awaiting-frame","installed":true,"reason":"awaiting-host-frame","phase":"host-frame-confirmation","generation":"%s","capture_generation":"%s","capture":"verified","protocols":"verified","capture_width":%s,"capture_height":%s,"width":%s,"height":%s,"display":"%s","input":{"keyboard":true,"unicodeText":true,"pointer":true},"exposed":false,"job_active":false,"job_active_verified":true,"authenticationConfigured":false,"updated_at":%s}\n' \
+                                "$fast_gen" "$fast_gen" "$fast_w" "$fast_h" "$fast_w" "$fast_h" "$fast_display" "$fast_now"
+                            exit 0
+                        fi
+                        rm -f "$fast_tmp" 2>/dev/null || true
+                        ;;
+                esac
+            fi
+        fi
+    fi
+    if [ "$fast_lock_held" -eq 1 ]; then
+        rmdir "${fast_state_dir}/command.lock" 2>/dev/null || true
+        trap - EXIT INT TERM
+    fi
+fi
+
+if [ -n "${ORCHESTELLA_PROFILECTL_TEST_ROOT:-}" ] \
+        && [ -n "${ORCHESTELLA_PROFILECTL_TEST_RUNNER:-}" ] \
+        && [ -f "${ORCHESTELLA_PROFILECTL_TEST_ROOT}/.orchestella-profile-test-root" ]; then
+    exec python3 -S "${0%/*}/profilectl.py" \
+        --test-root "$ORCHESTELLA_PROFILECTL_TEST_ROOT" \
+        --test-runner "$ORCHESTELLA_PROFILECTL_TEST_RUNNER" "$@"
+fi
 exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"

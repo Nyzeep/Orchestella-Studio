@@ -34,7 +34,14 @@ public class ImeBridgeInputConnection implements InputConnection {
     public static final int LINUX_KEY_DELETE = 111;
     public static final int MAX_SAFE_CHUNK_CHARS = 400;
 
+    private static final int SHORTCUT_MODIFIER_MASK =
+            io.github.nyzeep.orchestella.runtime.contract.KeyEvent.MOD_CTRL
+                    | io.github.nyzeep.orchestella.runtime.contract.KeyEvent.MOD_ALT
+                    | io.github.nyzeep.orchestella.runtime.contract.KeyEvent.MOD_SUPER;
+
     private DisplayChannel channel;
+    private ModifierKeyStateMachine modifierStateMachine;
+    private Runnable onModifierConsumed;
     private final io.github.nyzeep.orchestella.terminal.ImeCompositionBuffer composition =
             new io.github.nyzeep.orchestella.terminal.ImeCompositionBuffer();
     private boolean closed;
@@ -45,7 +52,29 @@ public class ImeBridgeInputConnection implements InputConnection {
     }
 
     public ImeBridgeInputConnection(DisplayChannel channel) {
+        this(channel, null, null);
+    }
+
+    public ImeBridgeInputConnection(
+            DisplayChannel channel,
+            ModifierKeyStateMachine modifierStateMachine,
+            Runnable onModifierConsumed) {
         this.channel = channel;
+        this.modifierStateMachine = modifierStateMachine;
+        this.onModifierConsumed = onModifierConsumed;
+    }
+
+    public void setModifierStateMachine(
+            ModifierKeyStateMachine modifierStateMachine,
+            Runnable onModifierConsumed) {
+        this.modifierStateMachine = modifierStateMachine;
+        this.onModifierConsumed = onModifierConsumed;
+    }
+
+    private void notifyModifierConsumed() {
+        if (onModifierConsumed != null) {
+            onModifierConsumed.run();
+        }
     }
 
     public void setChannel(DisplayChannel channel) {
@@ -86,13 +115,29 @@ public class ImeBridgeInputConnection implements InputConnection {
         if (text == null || text.length() == 0) { composition.clear(); return true; }
         if (channel == null || !channel.isConnected()) return false;
         composition.clear();
+        if (modifierStateMachine != null && text.length() == 1) {
+            int activeMods = modifierStateMachine.getActiveModifiers();
+            if ((activeMods & SHORTCUT_MODIFIER_MASK) != 0) {
+                int linuxKeycode = DesktopKeyMapper.mapAsciiCharToLinuxKeycode(text.charAt(0));
+                if (linuxKeycode > 0) {
+                    long now = System.nanoTime();
+                    boolean pressSent = channel.sendInputEvent(
+                            io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(linuxKeycode, activeMods, now));
+                    boolean releaseSent = channel.sendInputEvent(
+                            io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(linuxKeycode, activeMods, now + 1L));
+                    modifierStateMachine.onNonModifierKeyPressed();
+                    notifyModifierConsumed();
+                    return pressSent && releaseSent;
+                }
+            }
+        }
         String content = text.toString();
         for (int offset = 0; offset < content.length();) {
             int end = Math.min(content.length(), offset + MAX_SAFE_CHUNK_CHARS);
             if (end < content.length() && Character.isHighSurrogate(content.charAt(end - 1))
                     && Character.isLowSurrogate(content.charAt(end))) end--;
             if (!channel.sendInputEvent(new TextCommitEvent(content.substring(offset, end), System.nanoTime()))) {
-                unsupportedInput.accept("当前桌面输入能力未验证或传输不可用；Unicode 输入请先使用 Linux 终端。");
+                unsupportedInput.accept("桌面输入通道暂不可用，请稍后重试");
                 return false;
             }
             offset = end;
@@ -141,39 +186,46 @@ public class ImeBridgeInputConnection implements InputConnection {
 
     @Override
     public boolean sendKeyEvent(KeyEvent event) {
-        if (closed || channel == null || !channel.isConnected() || event == null) {
+        if (event == null) {
             return false;
         }
         try {
-            int keyCode = event.getKeyCode();
-            int action = event.getAction();
-            long now = System.nanoTime();
-
-            int linuxKey;
-            switch (keyCode) {
-                case KeyEvent.KEYCODE_DEL:
-                    linuxKey = LINUX_KEY_BACKSPACE;
-                    break;
-                case KeyEvent.KEYCODE_ENTER:
-                    linuxKey = LINUX_KEY_ENTER;
-                    break;
-                case KeyEvent.KEYCODE_FORWARD_DEL:
-                    linuxKey = LINUX_KEY_DELETE;
-                    break;
-                default:
-                    return false;
-            }
-
-            if (action == KeyEvent.ACTION_DOWN) {
-                return channel.sendInputEvent(
-                        io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(linuxKey, 0, now));
-            } else if (action == KeyEvent.ACTION_UP) {
-                return channel.sendInputEvent(
-                        io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(linuxKey, 0, now));
-            }
+            return sendMappedKey(event.getKeyCode(), event.getAction(), event.getMetaState());
         } catch (Exception ignored) {
             // Nothing is swallowed silently: the false return below is the failure surface
             // the IME framework already understands (event not delivered).
+            return false;
+        }
+    }
+
+    /**
+     * Pure-JVM testable seam for {@link #sendKeyEvent(KeyEvent)} mapping all supported Android
+     * key codes via {@link DesktopKeyMapper} and OR-ing active virtual modifiers.
+     */
+    boolean sendMappedKey(int androidKeyCode, int action, int androidMetaState) {
+        if (closed || channel == null || !channel.isConnected()) {
+            return false;
+        }
+        int linuxKey = DesktopKeyMapper.linuxCode(androidKeyCode);
+        if (linuxKey == 0) {
+            return false;
+        }
+        int physicalMods = DesktopKeyMapper.modifiers(androidMetaState);
+        int virtualMods = modifierStateMachine != null ? modifierStateMachine.getActiveModifiers() : 0;
+        int effectiveMods = physicalMods | virtualMods;
+        long now = System.nanoTime();
+
+        if (action == KeyEvent.ACTION_DOWN) {
+            boolean sent = channel.sendInputEvent(
+                    io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(linuxKey, effectiveMods, now));
+            if (modifierStateMachine != null && virtualMods != 0 && !DesktopKeyMapper.isModifierKey(linuxKey)) {
+                modifierStateMachine.onNonModifierKeyPressed();
+                notifyModifierConsumed();
+            }
+            return sent;
+        } else if (action == KeyEvent.ACTION_UP) {
+            return channel.sendInputEvent(
+                    io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(linuxKey, effectiveMods, now));
         }
         return false;
     }

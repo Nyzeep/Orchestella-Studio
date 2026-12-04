@@ -40,6 +40,9 @@ object DesktopEntryPolicy {
     @Volatile
     private var qaExperimentalZrleOverride: Boolean = false
 
+    @Volatile
+    private var qaForceRawFallbackOverride: Boolean = false
+
     /**
      * guest 图形帧/输入通道是否就绪——唯一判定处（当前恒 false：Phase 5 通道
      * 未真机验收）。三档入口的 enabled 全部经由此处或其派生重载。
@@ -78,6 +81,22 @@ object DesktopEntryPolicy {
 
     @JvmStatic
     fun isQaExperimentalZrleEnabled(): Boolean = BuildConfig.IS_ISOLATED_QA_BUILD && qaExperimentalZrleOverride
+
+    /**
+     * 仅隔离 QA 构建允许切换诊断性 Raw 回退开关；非 QA 构建强制保持 false。
+     */
+    @JvmStatic
+    fun setQaForceRawFallbackEnabled(enabled: Boolean): Boolean {
+        if (!BuildConfig.IS_ISOLATED_QA_BUILD) {
+            qaForceRawFallbackOverride = false
+            return false
+        }
+        qaForceRawFallbackOverride = enabled
+        return enabled
+    }
+
+    @JvmStatic
+    fun isQaForceRawFallbackEnabled(): Boolean = BuildConfig.IS_ISOLATED_QA_BUILD && qaForceRawFallbackOverride
 
     /** 纯 JVM 可测的 QA 通道就绪判定：生产口径不变，QA 仅在开关与 RFB 能力均就绪时放行。 */
     @JvmStatic
