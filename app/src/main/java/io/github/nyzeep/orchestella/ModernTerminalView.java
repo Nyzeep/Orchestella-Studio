@@ -11,6 +11,8 @@ import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Layout;
+import android.text.Selection;
+import android.text.Spannable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextPaint;
@@ -82,11 +84,13 @@ public class ModernTerminalView extends ScrollView {
             new io.github.nyzeep.orchestella.terminal.TerminalScrollState();
     private boolean selecting;
     private boolean viewportRestorePending;
+    private HistoryPosition pendingHistoryPosition;
     private boolean restoringViewport;
     private boolean userScrollAnimation;
     private long lastDisplayEpoch;
     private android.view.ActionMode selectionActionMode;
     private final Runnable restoreViewportTask = this::restoreViewport;
+    private final Runnable resumeAfterSelectionTask = this::resumeAfterSelection;
     private final Runnable finishUserScrollTask = () -> {
         userScrollAnimation = false;
         renderScreen();
@@ -106,6 +110,8 @@ public class ModernTerminalView extends ScrollView {
     private float touchDownY;
     private long touchDownTime;
     private SizeListener sizeListener;
+    // Keep the established PTY grid across renderer changes at the same viewport and font size.
+    private boolean canvasGridSizing;
     // Terminal-only background image (below the transcript, above the solid color).
     private boolean hasBackgroundImage;
     private int scrimColor;
@@ -143,6 +149,8 @@ public class ModernTerminalView extends ScrollView {
         void onPresented(TerminalScreenModel model, long nanos, long snapshotVersion,
                          TerminalScreenModel.Snapshot snapshot, int firstOffset, int endOffset);
     }
+
+    private record HistoryPosition(int row, int offsetInRow) {}
 
     public ModernTerminalView(Context context) { super(context); init(context); }
     public ModernTerminalView(Context context, AttributeSet attrs) { super(context, attrs); init(context); }
@@ -182,6 +190,7 @@ public class ModernTerminalView extends ScrollView {
         if (canvasSelectionActive) clearCanvasSelection();
         clearPresentedScreen();
         scrollState.follow();
+        pendingHistoryPosition = null;
         lastDisplayEpoch = screen.displayEpoch();
         lastEvictedHistoryRows = 0;
         pendingChunks.clear();
@@ -280,25 +289,31 @@ public class ModernTerminalView extends ScrollView {
 
     /**
      * Toggles between the visible-row Canvas child and the selectable TextView
-     * fallback. A ScrollView hosts exactly one direct child, so the switch swaps
-     * which view is attached; the detached view keeps its state untouched, which is
-     * what keeps the fallback instantly available.
+     * fallback. Both children present the same session model.
      */
     public void setCanvasRenderingEnabled(boolean enabled) {
         if (canvasRenderingEnabled == enabled) return;
+        boolean restoreFocus = hasFocus();
+        if (scrollState.isTouching()) scrollState.endTouch(getScrollY(), maximumScrollY(), activeLineHeight());
+        if (userScrollAnimation) fling(0);
+        mainHandler.removeCallbacks(finishUserScrollTask);
+        userScrollAnimation = false;
+        rememberHistoryPosition();
+        viewportRestorePending = true;
+        // Discard preedit and reject callbacks from the old IME binding without committing text.
+        if (currentInputConnection != null) currentInputConnection.retireForImeRestart();
         canvasRenderingEnabled = enabled;
         if (canvasView == null) return;
         commandNavigationRow = -1;
         scheduleCursorBlink();
         if (enabled) {
-            if (selectionActionMode != null) selectionActionMode.finish();
+            closeTranscriptSelection();
             removeView(transcriptView);
             if (canvasView.getParent() == null) {
                 addView(canvasView, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             }
         } else {
-            canvasGestures.cancel();
-            if (canvasSelectionActive) clearCanvasSelection();
+            clearCanvasSelection();
             removeView(canvasView);
             canvasAccessibility.retireVirtualRows();
             canvasModel = null;
@@ -307,9 +322,9 @@ public class ModernTerminalView extends ScrollView {
             lastCommandRanges = java.util.List.of();
             addView(transcriptView, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         }
-        // Both paths rebuild from the same model, so content and scroll semantics stay identical.
-        updateTerminalSize();
+        removeCallbacks(resumeAfterSelectionTask);
         if (!renderScreen() && presentedSnapshot != null) applyPresentedSnapshot();
+        if (restoreFocus && onCheckIsTextEditor() && requestFocus()) restartFocusedInput();
     }
 
     boolean isCanvasRenderingEnabled() { return canvasRenderingEnabled; }
@@ -566,6 +581,8 @@ public class ModernTerminalView extends ScrollView {
         });
         transcriptView.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
             @Override public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                // Android may deliver a text-classification result after the renderer changed.
+                if (canvasRenderingEnabled || !transcriptView.isAttachedToWindow()) return false;
                 selecting = true;
                 resetInputConnection();
                 selectionActionMode = mode;
@@ -581,13 +598,11 @@ public class ModernTerminalView extends ScrollView {
                 return item.getItemId() == android.R.id.paste && pasteFromClipboard();
             }
             @Override public void onDestroyActionMode(ActionMode mode) {
+                if (selectionActionMode != mode) return;
                 selecting = false;
                 selectionActionMode = null;
                 scrollState.selectionChanged(false, getScrollY());
-                post(() -> {
-                    renderScreen();
-                    if (onCheckIsTextEditor() && requestFocus()) restartFocusedInput();
-                });
+                post(resumeAfterSelectionTask);
             }
         });
         // W2-02: the Canvas child is built here but attached only when the runtime
@@ -609,6 +624,27 @@ public class ModernTerminalView extends ScrollView {
         });
     }
 
+    private void closeTranscriptSelection() {
+        transcriptView.cancelPendingInputEvents();
+        // Release ownership before finish(), including when onDestroyActionMode is deferred.
+        ActionMode mode = selectionActionMode;
+        selectionActionMode = null;
+        if (selecting) {
+            selecting = false;
+            scrollState.selectionChanged(false, getScrollY());
+        }
+        if (mode != null) mode.finish();
+        if (transcriptView.getText() instanceof Spannable) {
+            Selection.removeSelection((Spannable) transcriptView.getText());
+        }
+    }
+
+    private void resumeAfterSelection() {
+        if (selecting) return;
+        renderScreen();
+        if (onCheckIsTextEditor() && (canvasRenderingEnabled || requestFocus())) restartFocusedInput();
+    }
+
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
@@ -616,6 +652,7 @@ public class ModernTerminalView extends ScrollView {
             mainHandler.removeCallbacks(restoreViewportTask);
             userScrollAnimation = false;
             viewportRestorePending = false;
+            if (!presentedAlternateScreen) pendingHistoryPosition = null;
             scrollState.beginTouch(getScrollY());
         }
         boolean handled = super.dispatchTouchEvent(event);
@@ -669,11 +706,46 @@ public class ModernTerminalView extends ScrollView {
         return Math.max(0, activeContentView().getHeight() - viewportHeightPx());
     }
 
+    private int activeRowsTop() {
+        return canvasRenderingEnabled ? canvasRenderer.originYPx() : transcriptView.getPaddingTop();
+    }
+
+    private void rememberHistoryPosition() {
+        if (presentedAlternateScreen || scrollState.isFollowing() || pendingHistoryPosition != null) return;
+        int anchorY = viewportRestorePending ? scrollState.targetY(Integer.MAX_VALUE, false) : -1;
+        int contentY = (anchorY < 0 ? getScrollY() : anchorY) - activeRowsTop();
+        Layout layout = canvasRenderingEnabled ? null : transcriptView.getLayout();
+        int row = layout == null ? Math.max(0, contentY / activeLineHeight()) : layout.getLineForVertical(contentY);
+        int rowTop = layout == null ? row * activeLineHeight() : layout.getLineTop(row);
+        pendingHistoryPosition = new HistoryPosition(row, contentY - rowTop);
+    }
+
+    private int scrollYFor(HistoryPosition position) {
+        Layout layout = canvasRenderingEnabled ? null : transcriptView.getLayout();
+        int row = position.row();
+        int rowHeight = activeLineHeight();
+        int rowTop = row * rowHeight;
+        if (layout != null) {
+            row = Math.min(row, layout.getLineCount() - 1);
+            rowTop = layout.getLineTop(row);
+            rowHeight = layout.getLineBottom(row) - rowTop;
+        }
+        return activeRowsTop() + rowTop + Math.min(position.offsetInRow(), rowHeight - 1);
+    }
+
     private void restoreViewport() {
         if (activeContentView().isLayoutRequested()) return;
         viewportRestorePending = false;
-        int target = scrollState.targetY(maximumScrollY(), presentedAlternateScreen);
+        int maxScrollY = maximumScrollY();
+        int target = scrollState.targetY(maxScrollY, presentedAlternateScreen);
         if (target < 0 || userScrollAnimation) return;
+        if (!presentedAlternateScreen && pendingHistoryPosition != null) {
+            if (!scrollState.isFollowing()) {
+                target = Math.max(0, Math.min(maxScrollY, scrollYFor(pendingHistoryPosition)));
+                scrollState.captureAnchor(target);
+            }
+            pendingHistoryPosition = null;
+        }
         restoringViewport = true;
         scrollTo(0, target);
         restoringViewport = false;
@@ -690,21 +762,23 @@ public class ModernTerminalView extends ScrollView {
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
+        canvasGridSizing = canvasRenderingEnabled;
         updateTerminalSize();
         if (canvasRenderingEnabled) canvasAccessibility.invalidateRoot();
     }
 
     private void updateTerminalSize() {
         if (transcriptView == null || getWidth() <= 0 || getHeight() <= 0) return;
-        // Measure the additional mono cell with the active paint. Differencing cancels
-        // edge spacing and includes inter-cell tracking once (W1-06 P2-2). Canvas mode
-        // reuses the renderer's identical metrics so both modes agree on the grid.
-        TextPaint paint = transcriptView.getPaint();
-        float cellWidth = Layout.getDesiredWidth("MM", paint) - Layout.getDesiredWidth("M", paint);
-        int lineHeight = transcriptView.getLineHeight();
-        if (canvasRenderingEnabled) {
+        float cellWidth;
+        int lineHeight;
+        if (canvasGridSizing) {
             cellWidth = canvasRenderer.cellStepPx();
             lineHeight = canvasRenderer.rowHeightPx();
+        } else {
+            // Differencing cancels edge spacing and counts the inter-cell tracking once.
+            TextPaint paint = transcriptView.getPaint();
+            cellWidth = Layout.getDesiredWidth("MM", paint) - Layout.getDesiredWidth("M", paint);
+            lineHeight = transcriptView.getLineHeight();
         }
         int width = getWidth() - getPaddingLeft() - getPaddingRight()
                 - transcriptView.getPaddingLeft() - transcriptView.getPaddingRight();
@@ -811,20 +885,29 @@ public class ModernTerminalView extends ScrollView {
             if (forceProjection) applyPresentedSnapshot();
             return true;
         }
-        if (!viewportRestorePending) scrollState.captureAnchor(getScrollY());
+        if (alternateScreen && !presentedAlternateScreen) rememberHistoryPosition();
+        if (!presentedAlternateScreen && !viewportRestorePending) scrollState.captureAnchor(getScrollY());
         if (epoch != lastDisplayEpoch || alternateScreen != presentedAlternateScreen) {
             canvasGestures.resetTapSequence();
             canvasAccessibility.retireVirtualRows();
         }
         if (epoch != lastDisplayEpoch) {
             scrollState.displayCleared();
+            pendingHistoryPosition = null;
             lastDisplayEpoch = epoch;
             lastEvictedHistoryRows = snapshot.evictedHistoryRows;
         }
         cursorOffset = snapshot.cursorOffset;
-        long trimmedRows = Math.max(0, snapshot.evictedHistoryRows - lastEvictedHistoryRows);
-        scrollState.rowsEvicted(trimmedRows, activeLineHeight());
-        lastEvictedHistoryRows = snapshot.evictedHistoryRows;
+        if (!alternateScreen) {
+            long trimmedRows = Math.max(0, snapshot.evictedHistoryRows - lastEvictedHistoryRows);
+            scrollState.rowsEvicted(trimmedRows, activeLineHeight());
+            if (trimmedRows > 0 && pendingHistoryPosition != null) {
+                HistoryPosition position = pendingHistoryPosition;
+                pendingHistoryPosition = trimmedRows > position.row() ? new HistoryPosition(0, -activeRowsTop())
+                        : new HistoryPosition((int) (position.row() - trimmedRows), position.offsetInRow());
+            }
+            lastEvictedHistoryRows = snapshot.evictedHistoryRows;
+        }
         presentedSnapshot = snapshot;
         presentedModelVersion = frame.snapshotVersion();
         presentedCursorVisible = screenCursorVisible;
@@ -917,6 +1000,7 @@ public class ModernTerminalView extends ScrollView {
     public void scrollToBottom() {
         commandNavigationRow = -1;
         scrollState.follow();
+        pendingHistoryPosition = null;
         mainHandler.removeCallbacks(restoreViewportTask);
         mainHandler.post(restoreViewportTask);
     }
@@ -1096,6 +1180,9 @@ public class ModernTerminalView extends ScrollView {
 
     public void applyTheme(io.github.nyzeep.orchestella.ui.theme.AppTheme theme,
             int fontSizeSp, float letterSpacingEm, float lineSpacingExtraPx) {
+        float previousTextSize = transcriptView.getTextSize();
+        boolean spacingChanged = transcriptView.getLetterSpacing() != letterSpacingEm
+                || transcriptView.getLineSpacingExtra() != lineSpacingExtraPx;
         // A picked image survives theme switches; only the scrim color follows the theme.
         if (hasBackgroundImage) {
             applyScrimColor();
@@ -1114,6 +1201,9 @@ public class ModernTerminalView extends ScrollView {
                 TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, getResources().getDisplayMetrics()),
                 letterSpacingEm, lineSpacingExtraPx,
                 canvasSelectionColor(), DraculaPalette.themedForeground(), theme.getAccent());
+        if (spacingChanged || transcriptView.getTextSize() != previousTextSize) {
+            canvasGridSizing = canvasRenderingEnabled;
+        }
         updateTerminalSize();
         renderScreen();
     }
@@ -1577,10 +1667,7 @@ public class ModernTerminalView extends ScrollView {
         if (hadSelection) {
             canvasView.invalidate();
             canvasAccessibility.invalidateRoot();
-            post(() -> {
-                renderScreen();
-                restartFocusedInput();
-            });
+            post(resumeAfterSelectionTask);
         }
     }
 
@@ -1688,8 +1775,9 @@ public class ModernTerminalView extends ScrollView {
             }
 
             @Override public void onDestroyActionMode(ActionMode mode) {
-                if (selectionActionMode == mode) selectionActionMode = null;
-                if (canvasSelectionActive) clearCanvasSelection();
+                if (selectionActionMode != mode) return;
+                selectionActionMode = null;
+                clearCanvasSelection();
             }
 
             @Override public void onGetContentRect(ActionMode mode, View view, Rect outRect) {

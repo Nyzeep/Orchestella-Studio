@@ -122,23 +122,25 @@ public final class SettingsManagerTest {
     }
 
     @Test
-    public void terminalCanvasRendererDefaultsToOffAndPersistsUnderSharedKey() {
-        // W2-02: the canvas renderer is a controlled switch — the default path
-        // stays the TextView fallback until the on-device gate is captured.
-        assertFalse("terminal canvas renderer must be off by default", settings.isTerminalCanvasRendererEnabled());
-
-        settings.setTerminalCanvasRendererEnabled(true);
-        assertTrue(settings.isTerminalCanvasRendererEnabled());
-
+    public void terminalCanvasRendererDefaultsToOnWithoutWritingAPreference() {
         FakeSharedPreferences backing = new FakeSharedPreferences();
-        SettingsManager uiMirror = new SettingsManager(backing);
-        uiMirror.setTerminalCanvasRendererEnabled(true);
-        assertTrue("UI write must land on the shared canvas renderer key",
-                backing.getBoolean(SettingsManager.KEY_TERMINAL_CANVAS_RENDERER, false));
+        assertTrue(new SettingsManager(backing).isTerminalCanvasRendererEnabled());
+        assertFalse(backing.contains(SettingsManager.KEY_TERMINAL_CANVAS_RENDERER));
+    }
+
+    @Test
+    public void explicitlyDisabledTerminalCanvasRendererStaysOffUntilReenabled() {
+        FakeSharedPreferences backing = new FakeSharedPreferences();
+        backing.edit().putBoolean("terminal_canvas_renderer", false).commit();
+
+        SettingsManager upgraded = new SettingsManager(backing);
+        assertFalse(upgraded.isTerminalCanvasRendererEnabled());
+
+        upgraded.setTerminalCanvasRendererEnabled(true);
         assertTrue(new SettingsManager(backing).isTerminalCanvasRendererEnabled());
 
-        settings.setTerminalCanvasRendererEnabled(false);
-        assertFalse("turning the switch off must persist off", settings.isTerminalCanvasRendererEnabled());
+        upgraded.setTerminalCanvasRendererEnabled(false);
+        assertFalse(new SettingsManager(backing).isTerminalCanvasRendererEnabled());
     }
 
     @Test
@@ -186,6 +188,7 @@ public final class SettingsManagerTest {
                 .putBoolean(SettingsManager.KEY_ONBOARDING_COMPLETED, true)
                 .putString(SettingsManager.KEY_BATTERY_POLICY, BatteryPolicy.PERFORMANCE.name())
                 .putString(SettingsManager.KEY_LAST_ACTIVE_INSTANCE_ID, "inst-migrated-999")
+                .putBoolean("terminal_canvas_renderer", false)
                 .apply();
 
         FakeSharedPreferences currentPrefs = new FakeSharedPreferences();
@@ -195,5 +198,6 @@ public final class SettingsManagerTest {
         assertTrue("onboarding status must be migrated", migratedManager.isOnboardingCompleted());
         assertEquals("battery policy must be migrated", BatteryPolicy.PERFORMANCE, migratedManager.getBatteryPolicy());
         assertEquals("last active instance ID must be migrated", "inst-migrated-999", migratedManager.getLastActiveInstanceId());
+        assertFalse(migratedManager.isTerminalCanvasRendererEnabled());
     }
 }

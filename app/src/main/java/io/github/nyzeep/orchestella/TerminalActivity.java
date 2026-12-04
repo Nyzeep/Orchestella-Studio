@@ -578,7 +578,7 @@ public class TerminalActivity extends ComponentActivity {
                 terminalView.setBellFeedbackEnabled(
                         settingsManager == null || settingsManager.isTerminalBellHapticEnabled(),
                         settingsManager == null || settingsManager.isTerminalBellFlashEnabled());
-                // W2-02：Canvas 渲染器受控开关，默认关闭走 TextView 回退路径。
+                // 产品会话使用 SettingsManager 的默认值和用户偏好。
                 terminalView.setCanvasRenderingEnabled(settingsManager != null && settingsManager.isTerminalCanvasRendererEnabled());
                 applyTerminalBackground(store, theme);
             }
