@@ -82,19 +82,40 @@ public final class TerminalDrawerPanel extends LinearLayout {
         setOrientation(VERTICAL);
         setBackgroundColor(effectiveSurface());
 
-        int pad = dpToPx(16);
+        int pad = dpToPx(12);
         setPadding(pad, pad, pad, pad);
 
-        // Header Title
+        // Compact header bar: title on the left, "+ 新建终端" action pill on the right so the
+        // session RecyclerView keeps generous vertical room even when the soft keyboard is open.
+        LinearLayout headerRow = new LinearLayout(context);
+        headerRow.setOrientation(HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams headerRowLp = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        headerRowLp.setMargins(0, dpToPx(2), 0, dpToPx(2));
+
         tvHeader = new TextView(context);
         tvHeader.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_title));
-        tvHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        tvHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         tvHeader.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
         tvHeader.setTextColor(theme.getText());
-        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        headerLp.setMargins(0, dpToPx(8), 0, dpToPx(2));
-        addView(tvHeader, headerLp);
+        headerRow.addView(tvHeader, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f));
+
+        btnNewTerminal = new Button(context, null, android.R.attr.buttonStyleSmall);
+        btnNewTerminal.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_new));
+        btnNewTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        btnNewTerminal.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
+        btnNewTerminal.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
+        btnNewTerminal.setBackground(createPillBackground(theme.getPrimary(), theme.getPrimary(), 10f));
+        btnNewTerminal.setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6));
+        btnNewTerminal.setOnClickListener(v -> {
+            if (this.callback != null) {
+                this.callback.onNewSessionRequested();
+            }
+        });
+        headerRow.addView(btnNewTerminal, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        addView(headerRow, headerRowLp);
 
         // Honest labeling: each entry is an independent output view over the one guest shell.
         tvHeaderHint = new TextView(context);
@@ -103,57 +124,10 @@ public final class TerminalDrawerPanel extends LinearLayout {
         tvHeaderHint.setTextColor(theme.getTextDim());
         LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        hintLp.setMargins(0, 0, 0, dpToPx(10));
+        hintLp.setMargins(0, 0, 0, dpToPx(4));
         addView(tvHeaderHint, hintLp);
 
-        // Top: "+ 新建终端" prominent action button
-        btnNewTerminal = new Button(context, null, android.R.attr.buttonStyleSmall);
-        btnNewTerminal.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_new));
-        btnNewTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        btnNewTerminal.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
-        btnNewTerminal.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-        btnNewTerminal.setBackground(createPillBackground(theme.getPrimary(), theme.getPrimary(), 10f));
-        btnNewTerminal.setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(8));
-        btnNewTerminal.setOnClickListener(v -> {
-            if (this.callback != null) {
-                this.callback.onNewSessionRequested();
-            }
-        });
-        LinearLayout.LayoutParams newBtnLp = new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        newBtnLp.setMargins(0, 0, 0, dpToPx(4));
-        addView(btnNewTerminal, newBtnLp);
-
-        // G-04：桌面模式入口（Terminal→Desktop）。可见性/enabled/禁用原因全部走
-        // DesktopEntryPolicy 单一来源（与 instances sheet、GuestFeatures 同源）；
-        // 通道未就绪或实例未运行时呈现诚实禁用态 + 统一原因文案。
-        btnDesktopMode = new Button(context, null, android.R.attr.buttonStyleSmall);
-        btnDesktopMode.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_desktop));
-        btnDesktopMode.setContentDescription(context.getString(
-                io.github.nyzeep.orchestella.R.string.terminal_drawer_desktop_content_desc));
-        btnDesktopMode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        btnDesktopMode.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
-        btnDesktopMode.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-        btnDesktopMode.setBackground(createPillBackground(
-                alphaDerive(theme.getPrimary(), 0x22000000), theme.getPrimary(), 10f));
-        btnDesktopMode.setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(8));
-        btnDesktopMode.setOnClickListener(v -> {
-            if (this.callback != null && btnDesktopMode.isEnabled()) {
-                this.callback.onDesktopModeRequested();
-            }
-        });
-        addView(btnDesktopMode, new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-        tvDesktopReason = new TextView(context);
-        tvDesktopReason.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tvDesktopReason.setTextColor(theme.getTextDim());
-        LinearLayout.LayoutParams reasonLp = new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        reasonLp.setMargins(0, dpToPx(4), 0, dpToPx(12));
-        addView(tvDesktopReason, reasonLp);
-
-        // Center: Sessions RecyclerView
+        // Center: Sessions RecyclerView (primary interactive region in the drawer)
         RecyclerView recyclerView = new RecyclerView(context);
         recyclerView.setLayoutManager(new LinearLayoutManager(context));
         adapter = new SessionListAdapter();
@@ -162,11 +136,42 @@ public final class TerminalDrawerPanel extends LinearLayout {
                 LayoutParams.MATCH_PARENT, 0, 1.0f);
         addView(recyclerView, recyclerLp);
 
+        // G-04：桌面模式入口（Terminal→Desktop）。可见性/enabled/禁用原因全部走
+        // DesktopEntryPolicy 单一来源（与 instances sheet、GuestFeatures 同源）；
+        // 通道未就绪或实例未运行时呈现诚实禁用态 + 统一原因文案。
+        btnDesktopMode = new Button(context, null, android.R.attr.buttonStyleSmall);
+        btnDesktopMode.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_desktop));
+        btnDesktopMode.setContentDescription(context.getString(
+                io.github.nyzeep.orchestella.R.string.terminal_drawer_desktop_content_desc));
+        btnDesktopMode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        btnDesktopMode.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
+        btnDesktopMode.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
+        btnDesktopMode.setBackground(createPillBackground(
+                alphaDerive(theme.getPrimary(), 0x22000000), theme.getPrimary(), 10f));
+        btnDesktopMode.setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6));
+        btnDesktopMode.setOnClickListener(v -> {
+            if (this.callback != null && btnDesktopMode.isEnabled()) {
+                this.callback.onDesktopModeRequested();
+            }
+        });
+        LinearLayout.LayoutParams desktopBtnLp = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        desktopBtnLp.setMargins(0, dpToPx(4), 0, 0);
+        addView(btnDesktopMode, desktopBtnLp);
+
+        tvDesktopReason = new TextView(context);
+        tvDesktopReason.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvDesktopReason.setTextColor(theme.getTextDim());
+        LinearLayout.LayoutParams reasonLp = new LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        reasonLp.setMargins(0, dpToPx(2), 0, dpToPx(4));
+        addView(tvDesktopReason, reasonLp);
+
         // Bottom section: session count and collapse button
         LinearLayout bottomBar = new LinearLayout(context);
         bottomBar.setOrientation(HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
-        bottomBar.setPadding(0, dpToPx(12), 0, dpToPx(8));
+        bottomBar.setPadding(0, dpToPx(6), 0, dpToPx(4));
 
         tvSessionCount = new TextView(context);
         tvSessionCount.setText("共 0 个视图");
@@ -308,10 +313,10 @@ public final class TerminalDrawerPanel extends LinearLayout {
             LinearLayout row = (LinearLayout) itemView;
             row.setOrientation(HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8));
+            row.setPadding(dpToPx(10), dpToPx(4), dpToPx(10), dpToPx(4));
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-            rowLp.setMargins(0, dpToPx(4), 0, dpToPx(4));
+            rowLp.setMargins(0, dpToPx(2), 0, dpToPx(2));
             row.setLayoutParams(rowLp);
 
             // Status indicator dot
