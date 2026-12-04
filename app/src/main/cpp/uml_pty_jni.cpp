@@ -448,6 +448,21 @@ Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeResizePty(
     return ioctl(masterFd, TIOCSWINSZ, &ws) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeAwaitExitNoReap(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint pid) {
+    if (pid <= 0) {
+        return JNI_FALSE;
+    }
+    siginfo_t info {};
+    int rc;
+    do {
+        info = {};
+        rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL
 Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeWaitForExit(
         JNIEnv* /*env*/, jclass /*clazz*/, jint pid) {

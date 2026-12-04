@@ -1348,4 +1348,31 @@ class ModernTerminalViewCanvasTest {
         assertEquals("beta", nodeFor(2).text.toString())
         assertEquals(0, node0.actions and androidx.core.view.accessibility.AccessibilityNodeInfoCompat.ACTION_COPY)
     }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun detachCancelsPendingFlushSyncTimeoutAndSelectionResume() {
+        val (view, _) = newSessionView("alpha beta\r\n")
+        idleMainLooper()
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+
+        // Arm selection, synchronized-output deadline (DECSET 2026), and a pending output flush.
+        view.selectAllTerminalText()
+        view.appendSessionOutput("\u001b[?2026hdeferred")
+        view.appendOutput("trailing")
+
+        val modelBeforeDetach = view.canvasModel
+        val presentCount = java.util.concurrent.atomic.AtomicInteger(0)
+        view.setPresentProbe { presentCount.incrementAndGet() }
+
+        val host = android.widget.FrameLayout(context)
+        host.addView(view)
+        host.removeView(view)
+
+        // Advancing past both the 32 ms flush and 200 ms sync-output deadlines must not render a detached view.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        assertEquals(0, presentCount.get())
+        assertTrue(view.canvasModel === modelBeforeDetach)
+    }
 }

@@ -195,6 +195,56 @@ check "an external prompt framework keeps its PS1" "$WORK/foreign.flat" 'ps1:sta
 reject "an external prompt framework is not replaced by Orchestella colors" "$WORK/foreign.flat" 'starship> .*<ESC>\[1;32m'
 check "an external prompt framework gets no prompt hook" "$WORK/foreign.flat" 'pc:none'
 
+# ----------------------------------------- ~/.bashrc-order late opt-out & promptvars safety
+cat > "$WORK/late_optout.sh" <<'SCRIPT'
+export TERM=xterm-256color
+. "$SHELL_DIR/orchestella-prompt.sh"
+# Simulate ~/.bashrc running AFTER /etc/profile.d already installed __orchestella_prompt_render.
+ORCHESTELLA_PROMPT_DISABLE=1
+export ORCHESTELLA_PROMPT_DISABLE
+PS1='custom-bashrc> '
+__orchestella_prompt_render
+echo "MARK late_disable_ps1:$PS1"
+unset ORCHESTELLA_PROMPT_DISABLE
+STARSHIP_SHELL=bash
+export STARSHIP_SHELL
+PS1='late-starship> '
+__orchestella_prompt_render
+echo "MARK late_starship_ps1:$PS1"
+SCRIPT
+SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile "$WORK/late_optout.sh" > "$WORK/late_optout.out" 2>&1
+sed -e 's/\x1b/<ESC>/g' "$WORK/late_optout.out" > "$WORK/late_optout.flat"
+
+check "late ~/.bashrc ORCHESTELLA_PROMPT_DISABLE=1 preserves user PS1" "$WORK/late_optout.flat" 'MARK late_disable_ps1:custom-bashrc> '
+check "late ~/.bashrc STARSHIP_SHELL preserves external PS1" "$WORK/late_optout.flat" 'MARK late_starship_ps1:late-starship> '
+
+cat > "$WORK/promptvars_safety.sh" <<'SCRIPT'
+export TERM=xterm-256color
+shopt -s promptvars
+. "$SHELL_DIR/orchestella-prompt.sh"
+PWN_MARKER="$WORK/pwned-marker"
+rm -f "$PWN_MARKER"
+EVIL_DIR="$WORK/dir-\$(touch $PWN_MARKER)-\`touch $PWN_MARKER\`-\$HOME-\\w"
+mkdir -p "$EVIL_DIR/.git"
+printf 'ref: refs/heads/feat/$(touch %s)\n' "$PWN_MARKER" > "$EVIL_DIR/.git/HEAD"
+USER=dev HOSTNAME=host HOME=/tmp/none PWD="$EVIL_DIR"
+__orchestella_prompt_is_root() { return 1; }
+PS1="$(__orchestella_build_prompt 0 bash)"
+RENDERED="${PS1@P}"
+echo "MARK expanded:$RENDERED"
+if [ -e "$PWN_MARKER" ]; then
+    echo "MARK pwned:YES"
+else
+    echo "MARK pwned:NO"
+fi
+SCRIPT
+WORK=$WORK SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile "$WORK/promptvars_safety.sh" > "$WORK/promptvars_safety.out" 2>&1
+sed -e 's/\x1b/<ESC>/g' "$WORK/promptvars_safety.out" > "$WORK/promptvars_safety.flat"
+
+check "promptvars never executes command substitution in dir or branch" "$WORK/promptvars_safety.flat" 'MARK pwned:NO'
+check "promptvars preserves literal backslash-w and dollar in expanded PS1" "$WORK/promptvars_safety.flat" '$HOME-\w'
+check "promptvars preserves literal command substitution text in branch" "$WORK/promptvars_safety.flat" 'feat/$(touch '
+
 # ----------------------------------------------- smart path folding & root/user
 cat > "$WORK/folding.sh" <<'SCRIPT'
 export TERM=xterm-256color

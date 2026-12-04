@@ -63,6 +63,27 @@ class SettingsSubActivityCanvasTest {
     }
 
     @Test
+    fun keepScreenOnSwitchUsesCurrentPreferenceAfterRestoration() {
+        val settings = SettingsManager(app)
+        val savedState = Bundle()
+
+        advancedSettings().setup().use { controller ->
+            val switch = controller.get().keepScreenOnSwitch()
+            assertFalse(switch.isChecked)
+            switch.performClick()
+            assertTrue(settings.isTerminalKeepScreenOn)
+            controller.saveInstanceState(savedState)
+        }
+
+        // Preference changed externally before recreation; stale saved view state must not overwrite it.
+        settings.isTerminalKeepScreenOn = false
+        advancedSettings().setup(savedState).use { controller ->
+            assertFalse(controller.get().keepScreenOnSwitch().isChecked)
+            assertFalse(settings.isTerminalKeepScreenOn)
+        }
+    }
+
+    @Test
     fun defaultRendererSettingRow() {
         val context = ContextThemeWrapper(app, R.style.Theme_Orchestella)
         val settings = LayoutInflater.from(context).inflate(R.layout.layout_settings_section_advanced, null)
@@ -84,4 +105,7 @@ class SettingsSubActivityCanvasTest {
 
     private fun SettingsSubActivity.rendererSwitch(): MaterialSwitch =
         findViewById(R.id.switch_settings_terminal_canvas_renderer)
+
+    private fun SettingsSubActivity.keepScreenOnSwitch(): MaterialSwitch =
+        findViewById(R.id.switch_settings_terminal_keep_screen_on)
 }

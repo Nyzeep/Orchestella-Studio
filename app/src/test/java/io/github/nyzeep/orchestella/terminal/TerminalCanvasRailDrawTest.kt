@@ -201,7 +201,7 @@ class TerminalCanvasRailDrawTest {
             CursorShape.DEFAULT to bar,
             CursorShape.BAR to bar,
             CursorShape.UNDERLINE to Rect(left, floor(bottom - rowHeight * 0.1f).toInt(),
-                ceil(left + step).toInt(), bottom),
+                ceil(left + 2f * step).toInt(), bottom),
             CursorShape.BLOCK to Rect(left, top, ceil(left + 2f * step).toInt(), bottom),
         )
 

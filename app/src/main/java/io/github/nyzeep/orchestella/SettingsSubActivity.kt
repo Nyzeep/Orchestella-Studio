@@ -150,8 +150,11 @@ class SettingsSubActivity : AppCompatActivity() {
 
     override fun onPostCreate(savedInstanceState: Bundle?) {
         super.onPostCreate(savedInstanceState)
-        // 视图状态恢复后再绑定响铃开关，以当前偏好为准。
-        if (currentSection == SECTION_ADVANCED) setupTerminalBellSection()
+        // 视图状态恢复后再绑定终端与响铃开关，以当前偏好为准。
+        if (currentSection == SECTION_ADVANCED) {
+            setupTerminalSection()
+            setupTerminalBellSection()
+        }
     }
 
     override fun onResume() {
@@ -516,7 +519,6 @@ class SettingsSubActivity : AppCompatActivity() {
         layoutInflater.inflate(R.layout.layout_settings_section_advanced, container, true)
         setupAcceleratorSection()
         setupDiagnosticsSection()
-        setupTerminalSection()
     }
 
     /**

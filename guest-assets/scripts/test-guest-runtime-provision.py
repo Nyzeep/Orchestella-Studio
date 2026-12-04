@@ -1119,7 +1119,8 @@ canonical_prompt = (assets / "shell/orchestella-prompt.sh").read_text()
 prompt_anchor = 'cat > "$target_root/etc/orchestella/shell/orchestella-prompt.sh" <<\'EOF\'\n'
 embedded_prompt = launcher_source.split(prompt_anchor, 1)[1].split("EOF\n", 1)[0]
 assert embedded_prompt == canonical_prompt
-assert "_prompt_user" in embedded_prompt and "_prompt_host" in embedded_prompt
+assert "_or_user" in embedded_prompt and "_or_host" in embedded_prompt
+assert "${_or_ps1_user}@${_or_ps1_host}" in embedded_prompt
 checks.append("terminal_worker_user_host_prompt_embedded_exactly")
 # Generated dispatcher/recovery path is syntactically checked and contains no success-before-handoff.
 assert "select_native_guest_init" in launcher_source

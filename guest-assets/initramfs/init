@@ -5603,6 +5603,24 @@ __orchestella_prompt_is_root() {
     return 1
 }
 
+# Escapes literal \, $, `, and " for Bash PS1 so shopt -s promptvars never
+# expands command substitutions or prompt backslash escapes inside user/host/dir/branch.
+# Evaluated dynamically so POSIX sh / BusyBox ash / dash never parse Bash substitutions.
+__orchestella_escape_ps1() {
+    eval '
+        _or_val=$1
+        if shopt -q promptvars 2>/dev/null; then
+            _or_val=${_or_val//\\/\\\\\\\\}
+            _or_val=${_or_val//\$/\\\\\$}
+            _or_val=${_or_val//\`/\\\\\`}
+            _or_val=${_or_val//\"/\\\\\"}
+        else
+            _or_val=${_or_val//\\/\\\\}
+        fi
+        __orchestella_escape_ps1_value=$_or_val
+    '
+}
+
 # Prints the single-line theme-aware prompt. $1 is the previous exit status,
 # $2 is "bash" for PS1 assignment or "sh" for direct terminal output.
 __orchestella_build_prompt() {
@@ -5641,13 +5659,21 @@ __orchestella_build_prompt() {
         # PS1 needs literal escape bytes inside \[ \] so bash can measure the
         # visible width. printf -v is a builtin, so this stays fork-free.
         printf -v _or_esc '\033'
+        __orchestella_escape_ps1 "$_or_user"
+        _or_ps1_user=$__orchestella_escape_ps1_value
+        __orchestella_escape_ps1 "$_or_host"
+        _or_ps1_host=$__orchestella_escape_ps1_value
+        __orchestella_escape_ps1 "$__orchestella_prompt_dir_value"
+        _or_ps1_dir=$__orchestella_escape_ps1_value
+        __orchestella_escape_ps1 "$__orchestella_prompt_branch_value"
+        _or_ps1_branch=$__orchestella_escape_ps1_value
         if [ -n "$_or_user" ] && [ -n "$_or_host" ]; then
-            _or_line="\[${_or_esc}[36m\]${_or_user}@${_or_host}\[${_or_esc}[0m\]:\[${_or_esc}[34m\]${__orchestella_prompt_dir_value}\[${_or_esc}[0m\]"
+            _or_line="\[${_or_esc}[36m\]${_or_ps1_user}@${_or_ps1_host}\[${_or_esc}[0m\]:\[${_or_esc}[34m\]${_or_ps1_dir}\[${_or_esc}[0m\]"
         else
-            _or_line="\[${_or_esc}[34m\]${__orchestella_prompt_dir_value}\[${_or_esc}[0m\]"
+            _or_line="\[${_or_esc}[34m\]${_or_ps1_dir}\[${_or_esc}[0m\]"
         fi
         if [ -n "$__orchestella_prompt_branch_value" ]; then
-            _or_line="$_or_line \[${_or_esc}[33m\]($__orchestella_prompt_branch_value)\[${_or_esc}[0m\]"
+            _or_line="$_or_line \[${_or_esc}[33m\](${_or_ps1_branch})\[${_or_esc}[0m\]"
         fi
         if [ "$_or_status" != 0 ]; then
             _or_line="$_or_line \[${_or_esc}[31m\]✗ $_or_status\[${_or_esc}[0m\]"
@@ -5698,7 +5724,9 @@ elif [ -n "${BASH_VERSION:-}" ]; then
     # PROMPT_COMMAND entry (distribution title hook, OSC 3008) still sees it.
     __orchestella_prompt_render() {
         _or_last_status=$?
-        PS1="$(__orchestella_build_prompt "$_or_last_status" bash)"
+        if ! __orchestella_prompt_disabled && ! __orchestella_prompt_external_owner; then
+            PS1="$(__orchestella_build_prompt "$_or_last_status" bash)"
+        fi
         return "$_or_last_status"
     }
     # Prepend without ever replacing an existing scalar or array PROMPT_COMMAND.
