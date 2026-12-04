@@ -199,6 +199,7 @@ public final class DesktopSessionCoordinator {
      * and never overwrite the current generation's state.
      */
     public boolean onResizeCompositorApplied(long generation, boolean accepted) {
+        ResizeTelemetrySnapshot completed = null;
         synchronized (resizeTelemetryLock) {
             if (!displayForeground || generation <= 0L || generation != activeResizeGeneration) {
                 if (generation > 0L && (generation < activeResizeGeneration
@@ -215,9 +216,13 @@ public final class DesktopSessionCoordinator {
             if (pendingFirstFramePresentedNs != 0L && tGenerationFirstFramePresentedNs == 0L) {
                 tGenerationFirstFramePresentedNs = Math.max(tCompositorAppliedNs, pendingFirstFramePresentedNs);
                 pendingFirstFramePresentedNs = 0L;
+                completed = snapshotLocked();
             }
-            return true;
         }
+        if (completed != null) {
+            logResizeBench(completed);
+        }
+        return true;
     }
 
     /**
@@ -264,15 +269,46 @@ public final class DesktopSessionCoordinator {
     /** Returns an immutable snapshot of the latest three-stage resize telemetry. */
     public ResizeTelemetrySnapshot latestResizeTelemetry() {
         synchronized (resizeTelemetryLock) {
-            return new ResizeTelemetrySnapshot(
-                    activeResizeGeneration,
-                    activeResizeWidth,
-                    activeResizeHeight,
-                    activeResizeScale,
-                    tResizeEnqueuedNs,
-                    tCompositorAppliedNs,
-                    tGenerationFirstFramePresentedNs,
-                    staleConfirmationsDropped);
+            return snapshotLocked();
+        }
+    }
+
+    private ResizeTelemetrySnapshot snapshotLocked() {
+        return new ResizeTelemetrySnapshot(
+                activeResizeGeneration,
+                activeResizeWidth,
+                activeResizeHeight,
+                activeResizeScale,
+                tResizeEnqueuedNs,
+                tCompositorAppliedNs,
+                tGenerationFirstFramePresentedNs,
+                staleConfirmationsDropped);
+    }
+
+    static String formatResizeBenchLine(ResizeTelemetrySnapshot snapshot) {
+        long enqueueToCompositorMs = TimeUnit.NANOSECONDS.toMillis(snapshot.enqueueToAppliedNanos());
+        long compositorToFirstFrameMs = TimeUnit.NANOSECONDS.toMillis(snapshot.appliedToPresentedNanos());
+        long totalMs = TimeUnit.NANOSECONDS.toMillis(snapshot.totalNanos());
+        return String.format(
+                java.util.Locale.US,
+                "gen=%d size=%dx%d enqueueToCompositorMs=%d compositorToFirstFrameMs=%d totalMs=%d staleDropped=%d",
+                snapshot.generation(),
+                snapshot.width(),
+                snapshot.height(),
+                enqueueToCompositorMs,
+                compositorToFirstFrameMs,
+                totalMs,
+                snapshot.staleConfirmationsDropped());
+    }
+
+    private static void logResizeBench(ResizeTelemetrySnapshot snapshot) {
+        if (!BuildConfig.IS_ISOLATED_QA_BUILD || snapshot == null) {
+            return;
+        }
+        try {
+            android.util.Log.i("OrchestellaResizeBench", formatResizeBenchLine(snapshot));
+        } catch (RuntimeException ignored) {
+            // Plain JVM unit tests use the unmocked android.jar stub.
         }
     }
 
@@ -298,6 +334,7 @@ public final class DesktopSessionCoordinator {
         if (frame == null || !displayForeground || (host != null && (host.isFinishing() || host.isDestroyed()))) {
             return;
         }
+        ResizeTelemetrySnapshot completed = null;
         synchronized (resizeTelemetryLock) {
             if (!displayForeground
                     || activeResizeGeneration <= 0L
@@ -310,10 +347,14 @@ public final class DesktopSessionCoordinator {
             long nowNs = monotonicClockNs.getAsLong();
             if (tCompositorAppliedNs != 0L) {
                 tGenerationFirstFramePresentedNs = Math.max(nowNs, tCompositorAppliedNs);
+                completed = snapshotLocked();
             } else if (tResizeEnqueuedNs != 0L && pendingFirstFramePresentedNs == 0L) {
                 // RFB delivered and rendered the resized WxH frame before the control bridge ack returned.
                 pendingFirstFramePresentedNs = Math.max(nowNs, tResizeEnqueuedNs);
             }
+        }
+        if (completed != null) {
+            logResizeBench(completed);
         }
     }
 

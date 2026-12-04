@@ -1626,6 +1626,78 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("profilectl-handoff-failed", state["reason"], state)
         self.assertFalse((features_dir / "docker-engine.json").exists())
 
+    def test_bootstrap_status_heals_stale_installing_state_without_live_process(self):
+        runner = FEATURES / "tests/fake-runner.py"
+        os.chmod(runner, 0o755)
+        features_dir = self.root / "var/lib/orchestella/features"
+        features_dir.mkdir(parents=True, exist_ok=True)
+        lock_dir = features_dir / "python-bootstrap.lock"
+
+        def run_status(profile):
+            res = subprocess.run(
+                ["bash", str(FEATURES / "bootstrap-python.sh"),
+                 "--test-root", self.root.as_posix(),
+                 "--test-runner", runner.as_posix(),
+                 "status", profile],
+                capture_output=True, text=True, timeout=5,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            self.assertEqual(0, res.returncode, res.stderr)
+            self.assertEqual("", res.stderr)
+            return json.loads(res.stdout)
+
+        def write_installing(profile):
+            state_path = features_dir / f"bootstrap-{profile}.json"
+            state_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "profile": profile,
+                    "state": "installing",
+                    "installed": False,
+                    "reason": "none",
+                    "phase": "bootstrap-python",
+                    "generation": "none",
+                    "input": {"keyboard": False, "unicodeText": False, "pointer": False},
+                    "authenticationConfigured": False,
+                }, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            return state_path
+
+        # 1. Stale installing state with dead lock PID/pgrp heals and clears the stale lock.
+        state_file = write_installing("desktop-labwc")
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        (lock_dir / "pid").write_text("999999\n", encoding="utf-8")
+        (lock_dir / "pgrp").write_text("999999\n", encoding="utf-8")
+        (lock_dir / "profile").write_text("desktop-labwc\n", encoding="utf-8")
+        healed = run_status("desktop-labwc")
+        self.assertEqual("failed", healed["state"], healed)
+        self.assertEqual("interrupted", healed["reason"], healed)
+        self.assertEqual("recovery-required", healed["phase"], healed)
+        self.assertFalse(lock_dir.exists(), "stale lock directory must be cleaned on status self-heal")
+        persisted = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual("failed", persisted["state"], persisted)
+        self.assertEqual("interrupted", persisted["reason"], persisted)
+        self.assertEqual("recovery-required", persisted["phase"], persisted)
+
+        # 2. Stale installing state with missing lock directory also self-heals.
+        podman_state = write_installing("podman")
+        healed_missing_lock = run_status("podman")
+        self.assertEqual("failed", healed_missing_lock["state"], healed_missing_lock)
+        self.assertEqual("interrupted", healed_missing_lock["reason"], healed_missing_lock)
+        self.assertEqual("recovery-required", healed_missing_lock["phase"], healed_missing_lock)
+        self.assertEqual("failed", json.loads(podman_state.read_text(encoding="utf-8"))["state"])
+
+        # 3. Active installing state with a live lock PID must remain installing and keep its lock.
+        live_state = write_installing("docker-engine")
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        (lock_dir / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        (lock_dir / "profile").write_text("docker-engine\n", encoding="utf-8")
+        live = run_status("docker-engine")
+        self.assertEqual("installing", live["state"], live)
+        self.assertTrue(lock_dir.exists(), "active lock directory must not be removed")
+        self.assertEqual("installing", json.loads(live_state.read_text(encoding="utf-8"))["state"])
+
     def test_docker_engine_version_pin_accepts_debian_tilde(self):
         # Debian 13 trixie ships containerd 1.7.24~ds1-6+deb13u1; inputs.json must accept it.
         self.fixture(package_versions={"containerd": "1.7.24~ds1-6+deb13u1"})

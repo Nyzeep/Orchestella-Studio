@@ -442,4 +442,37 @@ public final class DoubleBufferedRendererTest {
         org.junit.Assert.assertArrayEquals(new int[] {0, 0, 80, 60}, dirtyRects.get(5));
         assertEquals(0, slotPin.get());
     }
+
+    @Test
+    public void formatRenderBenchLineAndLastPresentTimeMsDelegateHonestly() {
+        assertEquals(
+                "fps=28 rendered=120 dropped=3 viewport=1920x1080",
+                DoubleBufferedRenderer.formatRenderBenchLine(28, 120, 3, 1920, 1080));
+
+        TestPresenter nonGles = new TestPresenter();
+        DoubleBufferedRenderer nonGlesRenderer = new DoubleBufferedRenderer(nonGles, Runnable::run);
+        assertTrue(Float.isNaN(nonGlesRenderer.getLastPresentTimeMs()));
+
+        NativeGlesSurfacePresenter glesPresenter = new NativeGlesSurfacePresenter(
+                new NativeGlesSurfacePresenter.NativeAdapter() {
+                    @Override public boolean available() { return true; }
+                    @Override public boolean isSurfaceValid(android.view.Surface surface) { return true; }
+                    @Override public long create() { return 42L; }
+                    @Override public void release(long handle) {}
+                    @Override public boolean surfaceCreated(long handle, android.view.Surface surface) { return true; }
+                    @Override public void surfaceChanged(long handle, int width, int height) {}
+                    @Override public void surfaceDestroyed(long handle) {}
+                    @Override public boolean present(long handle, int[] pixels, int width, int height,
+                            ViewportAspectCalculator.ViewportMapping mapping) { return true; }
+                    @Override public boolean presentRgba(long handle, java.nio.ByteBuffer directRgba,
+                            int offsetBytes, int width, int height, int strideBytes,
+                            ViewportAspectCalculator.ViewportMapping mapping) { return true; }
+                    @Override public void clear(long handle, int color) {}
+                    @Override public float lastPresentTimeMs(long handle) { return 4.25f; }
+                },
+                NativeGlesSurfacePresenter.RenderExecutor.DIRECT);
+        DoubleBufferedRenderer glesRenderer = new DoubleBufferedRenderer(glesPresenter, Runnable::run);
+        assertEquals(0.0f, glesRenderer.getLastPresentTimeMs(), 0.001f);
+        glesRenderer.release();
+    }
 }

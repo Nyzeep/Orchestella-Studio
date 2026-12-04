@@ -569,7 +569,10 @@ public final class DesktopPeripheralControllerTest {
 
         controller.detachDisplayChannel();
         assertEquals(0, listeners.size());
+        assertEquals(bridge, controller.clipboardManagerForQa());
+        assertNull(controller.audioPlayerForQa());
         controller.onActivityDestroyed();
         assertFalse(controller.isClipboardSyncEnabled());
+        assertNull(controller.clipboardManagerForQa());
     }
 }

@@ -544,9 +544,67 @@ class UmlLoopbackTransportTests(unittest.TestCase):
         self.assertEqual(TOKEN, token)
         self.assertEqual(["/run", "orchestella", "bridge.token"], paths)
 
-        token, paths = run_case(uml_exists=False)
+        def run_chain_case(missing_pairs, fail_pair=None, fail_changes=None):
+            descriptors = []
+            token_fd = os.memfd_create("uml-audio-token-chain-fixture", os.MFD_CLOEXEC)
+            os.write(token_fd, TOKEN + b"\n")
+            os.lseek(token_fd, 0, os.SEEK_SET)
+            paths = []
+            current_root = [None]
+            current_sub = [None]
+
+            def opened(path, flags, **kwargs):
+                paths.append(path)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                if path in ("/run", "/etc"):
+                    current_root[0] = path
+                    current_sub[0] = None
+                elif path in ("orchestella", "droidlayer"):
+                    current_sub[0] = path
+                    if (current_root[0], current_sub[0]) in missing_pairs:
+                        raise FileNotFoundError(path)
+                elif path == "bridge.token":
+                    descriptors.append(token_fd)
+                    return token_fd
+                fd = os.memfd_create("uml-audio-dir-chain-fixture", os.MFD_CLOEXEC)
+                descriptors.append(fd)
+                return fd
+
+            def metadata(fd):
+                if fd != token_fd:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+                actual = original_fstat(fd)
+                changes = fail_changes if (current_root[0], current_sub[0]) == fail_pair and fail_changes else {}
+                return SimpleNamespace(
+                    st_mode=changes.get("mode", stat.S_IFREG | 0o600),
+                    st_uid=changes.get("owner", 0),
+                    st_nlink=changes.get("links", 1),
+                    st_size=changes.get("size", actual.st_size),
+                )
+
+            try:
+                with patch.object(relay.os, "open", side_effect=opened), \
+                     patch.object(relay.os, "fstat", side_effect=metadata):
+                    return relay.read_token_file("uml-loopback"), paths
+            finally:
+                for fd in set(descriptors + [token_fd]):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+        token, paths = run_chain_case(missing_pairs={("/run", "orchestella")})
         self.assertEqual(TOKEN, token)
-        self.assertEqual(["/run", "orchestella", "/etc", "droidlayer", "bridge.token"], paths)
+        self.assertEqual(["/run", "orchestella", "/etc", "orchestella", "bridge.token"], paths)
+
+        token, paths = run_chain_case(missing_pairs={("/run", "orchestella"), ("/etc", "orchestella")})
+        self.assertEqual(TOKEN, token)
+        self.assertEqual(["/run", "orchestella", "/etc", "orchestella", "/etc", "droidlayer", "bridge.token"], paths)
+
+        with self.assertRaises(relay.Rejected):
+            run_chain_case(
+                missing_pairs={("/run", "orchestella")},
+                fail_pair=("/etc", "orchestella"),
+                fail_changes={"mode": stat.S_IFREG | 0o644},
+            )
 
         for changes, content in (
             ({"mode": stat.S_IFREG | 0o644}, TOKEN),
@@ -556,6 +614,38 @@ class UmlLoopbackTransportTests(unittest.TestCase):
         ):
             with self.assertRaises(relay.Rejected):
                 run_case(uml_exists=True, uml_changes=changes, uml_content=content)
+
+    def test_uml_loopback_enables_tcp_keepalive_best_effort(self):
+        sockopts = []
+        fake_host = Mock()
+        fake_host.__enter__ = Mock(return_value=fake_host)
+        fake_host.__exit__ = Mock(return_value=False)
+        fake_host.fileno.return_value = 99
+        fake_host.setsockopt.side_effect = lambda level, opt, val: sockopts.append((level, opt, val))
+        fake_listener = Mock()
+        fake_listener.accept.return_value = (fake_host, ("127.0.0.1", 43210))
+        called = []
+        relay.serve_uml_loopback(fake_listener, lambda r, w: called.append((r, w)), max_connections=1)
+        self.assertEqual([(99, 99)], called)
+        self.assertIn((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), sockopts)
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), sockopts)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10), sockopts)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3), sockopts)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3), sockopts)
+
+        fake_host2 = Mock()
+        fake_host2.__enter__ = Mock(return_value=fake_host2)
+        fake_host2.__exit__ = Mock(return_value=False)
+        fake_host2.fileno.return_value = 100
+        fake_host2.setsockopt.side_effect = OSError("unsupported")
+        fake_listener2 = Mock()
+        fake_listener2.accept.return_value = (fake_host2, ("127.0.0.1", 43211))
+        called2 = []
+        relay.serve_uml_loopback(fake_listener2, lambda r, w: called2.append((r, w)), max_connections=1)
+        self.assertEqual([(100, 100)], called2)
 
 
 if __name__ == "__main__" and "--wire-peer" in sys.argv:

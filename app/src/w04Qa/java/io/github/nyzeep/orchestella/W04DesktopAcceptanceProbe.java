@@ -1,0 +1,1990 @@
+package io.github.nyzeep.orchestella;
+
+import android.app.Activity;
+import android.app.Application;
+import android.app.Instrumentation;
+import android.app.KeyguardManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.util.Log;
+import android.view.Display;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import androidx.test.uiautomator.By;
+import androidx.test.uiautomator.UiDevice;
+import androidx.test.uiautomator.UiObject2;
+import androidx.test.uiautomator.Until;
+import io.github.nyzeep.orchestella.audio.LowLatencyAudioPlayer;
+import io.github.nyzeep.orchestella.clipboard.ClipboardBridgeManager;
+import io.github.nyzeep.orchestella.runtime.contract.AudioStreamContract;
+import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
+import io.github.nyzeep.orchestella.runtime.contract.PointerEvent;
+import io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Isolated QA acceptance instrumentation for Wave 04 real-device UML GUI desktop verification
+ * in {@code io.github.nyzeep.orchestella.qa.w04}.
+ *
+ * <p>Drives strictly real UI, Bridge v1, Wayland/labwc/wayvnc RFB, IME, clipboard, resize,
+ * dual-mode navigation, and PulseAudio PCM paths without faking results or GPU claims.
+ * Never logs or serializes {@code bridgeToken} or clipboard plaintext.
+ */
+public final class W04DesktopAcceptanceProbe extends Instrumentation {
+    private static final String TAG = "W04DesktopProbe";
+    private static final String QA_PACKAGE = "io.github.nyzeep.orchestella.qa.w04";
+    private static final String SCHEMA = "orchestella-w04-desktop-probe-v1";
+    private static final String RESULT_FILE_NAME = "w04-probe-result.json";
+    private static final String READY_SCREENCAP_FILE_NAME = "w04-desktop-ready.png";
+    private static final String AUDIO_SOCKET_REGEX = "orchestella-audio-[a-z0-9]{1,12}-[a-z0-9]{8}";
+    private static final String IME_CHECK_TEXT = "你好世界Orchestella中文输入";
+    private static final int LINUX_KEY_D = 32;
+    private static final int LINUX_KEY_LEFTALT = 56;
+    private static final int LINUX_KEY_ESC = io.github.nyzeep.orchestella.runtime.contract.KeyEvent.KEY_ESC;
+    private static final long BOOT_TIMEOUT_MS = 720_000L;
+    private static final long INSTALL_TIMEOUT_MS = 1_200_000L;
+    private static final long DESKTOP_START_TIMEOUT_MS = 120_000L;
+    private static final long FIRST_FRAME_TIMEOUT_MS = 45_000L;
+    private static final long UI_TIMEOUT_MS = 15_000L;
+    private static final long RESIZE_TIMEOUT_MS = 5_000L;
+    private static final long RESIZE_BUDGET_MS = 3_000L;
+    private static final long BACKGROUND_DWELL_MS = 15_000L;
+    private static final int DEFAULT_BENCH_SECONDS = 20;
+    private static final int DEFAULT_DEBIAN_DESKTOP_RAM_MB = 2048;
+    private static final long DEFAULT_DEBIAN_DESKTOP_DISK_BYTES = 6L * 1024L * 1024L * 1024L;
+    private static final Set<String> VALID_PHASES = Set.of(
+            "full", "boot_desktop", "interactive", "resize", "dual_hop", "audio", "bench", "stop");
+
+    private Bundle arguments;
+    private Context target;
+    private UiDevice device;
+    private String runToken;
+    private String phase;
+    private String requestedInstanceId;
+    private int benchSeconds;
+    private boolean skipStop;
+
+    private String stage = "arguments";
+    private String instanceId;
+    private String bridgeToken; // Session-only memory; never logged or written to disk/JSON.
+    private UmlInstanceLauncher.Session session;
+    private PersistentTerminalSessionPool.SessionHolder holder;
+    private W04GuestShell guestShell;
+    private final ActivityTracker activities = new ActivityTracker();
+
+    @Override
+    public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        this.arguments = arguments == null ? new Bundle() : arguments;
+        start();
+    }
+
+    @Override
+    public void onStart() {
+        Bundle result = new Bundle();
+        JSONObject payload = new JSONObject();
+        try {
+            target = getTargetContext();
+            require(BuildConfig.IS_ISOLATED_QA_BUILD && QA_PACKAGE.equals(target.getPackageName()), "package");
+            runToken = arguments.getString("run_token", "");
+            phase = arguments.getString("phase", "full");
+            requestedInstanceId = arguments.getString("instance_id", "");
+            benchSeconds = parseBoundedInt(arguments.getString("bench_seconds", ""), DEFAULT_BENCH_SECONDS, 5, 120);
+            skipStop = Boolean.parseBoolean(arguments.getString("skip_stop", "false"));
+
+            require(runToken.matches("[0-9a-f]{32}"), "run_token");
+            require(VALID_PHASES.contains(phase), "phase");
+            require(requestedInstanceId.isEmpty() || requestedInstanceId.matches("[A-Za-z0-9._-]{1,64}"), "instance_id");
+
+            payload.put("schema", SCHEMA)
+                    .put("run_token", runToken)
+                    .put("phase", phase)
+                    .put("bench_seconds", benchSeconds)
+                    .put("skip_stop", skipStop)
+                    .put("renderer_honesty", "2D 软件渲染 (Pixman)");
+
+            JSONObject phases = new JSONObject();
+            payload.put("phases", phases);
+            executePipeline(phases);
+            payload.put("instance_id", instanceId == null ? JSONObject.NULL : instanceId)
+                    .put("status", "ok")
+                    .put("phases", phases);
+            persistResult(payload);
+            result.putString("w04_desktop_result", payload.toString());
+            finish(Activity.RESULT_OK, result);
+        } catch (Exception failure) {
+            String errorLabel = failure instanceof ProbeFailure
+                    ? failure.getMessage()
+                    : failure.getClass().getSimpleName();
+            Log.w(TAG, "probe failed stage=" + stage + " error=" + errorLabel);
+            try {
+                payload.put("schema", SCHEMA)
+                        .put("run_token", runToken == null ? "" : runToken)
+                        .put("phase", phase == null ? "" : phase)
+                        .put("instance_id", instanceId == null ? JSONObject.NULL : instanceId)
+                        .put("status", "error")
+                        .put("failed_stage", stage)
+                        .put("error", errorLabel);
+                persistResult(payload);
+            } catch (Exception ignored) {
+                // Best-effort error artifact capture.
+            }
+            result.putString("w04_stage", stage);
+            result.putString("w04_error", errorLabel);
+            result.putString("w04_desktop_result", payload.toString());
+            finish(Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    private void executePipeline(JSONObject results) throws Exception {
+        device = UiDevice.getInstance(this);
+        Application application = (Application) target.getApplicationContext();
+        SettingsManager settings = new SettingsManager(target);
+        boolean previousKeepScreenOn = settings.isTerminalKeepScreenOn();
+        boolean previousClipboardSync = settings.isDesktopClipboardSyncEnabled();
+
+        application.registerActivityLifecycleCallbacks(activities);
+        try {
+            wakeAndUnlock();
+            settings.setTerminalKeepScreenOn(true);
+            settings.setDesktopClipboardSyncEnabled(true);
+
+            if ("stop".equals(phase)) {
+                results.put("stop", runStopOnlyPhase());
+                return;
+            }
+
+            boolean runAll = "full".equals(phase);
+            results.put("boot_and_desktop", ensureDesktopReady());
+
+            if (runAll || "boot_desktop".equals(phase)) {
+                results.put("first_frame", verifyFirstFrameGate());
+            } else {
+                ensureDesktopForegroundAndConnected();
+            }
+
+            if (runAll || "interactive".equals(phase)) {
+                results.put("interactive", runInteractiveAndClipboardChecks());
+            }
+            if (runAll || "resize".equals(phase)) {
+                results.put("resize", runHighLoadResizeChecks());
+            }
+            if (runAll || "dual_hop".equals(phase)) {
+                results.put("dual_hop", runDualHopAndBackgroundReconnect());
+            }
+            if (runAll || "audio".equals(phase)) {
+                results.put("audio", runAudioClosedLoop());
+            }
+            if (runAll || "bench".equals(phase)) {
+                results.put("bench", runPerformanceBenchmarks());
+            }
+
+            boolean shouldStop = !skipStop && (runAll || "stop".equals(phase));
+            results.put("stop", shouldStop ? stopInstanceCleanly() : new JSONObject().put("skipped", true));
+        } finally {
+            try {
+                device.unfreezeRotation();
+            } catch (Exception ignored) {
+                // Best-effort rotation restore.
+            }
+            application.unregisterActivityLifecycleCallbacks(activities);
+            settings.setTerminalKeepScreenOn(previousKeepScreenOn);
+            settings.setDesktopClipboardSyncEnabled(previousClipboardSync);
+            if (!skipStop && "full".equals(phase) && session != null
+                    && ExecutionSessionRegistry.get(instanceId) == session) {
+                try {
+                    stopInstanceCleanly();
+                } catch (Exception ignored) {
+                    // Best-effort cleanup after unexpected failure.
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 1. Wake & Unlock
+
+    private void wakeAndUnlock() throws Exception {
+        stage = "wake_unlock";
+        device.wakeUp();
+        KeyguardManager keyguard = target.getSystemService(KeyguardManager.class);
+        if (keyguard == null || !keyguard.isKeyguardLocked()) {
+            return;
+        }
+        require(!keyguard.isDeviceLocked(), "unlock_qa_device_before_running");
+        device.executeShellCommand("wm dismiss-keyguard");
+        await(() -> !keyguard.isKeyguardLocked(), UI_TIMEOUT_MS, "qa_keyguard");
+    }
+
+    // ------------------------------------------------------------------ 2-3. Boot & desktop-labwc
+
+    private JSONObject ensureDesktopReady() throws Exception {
+        stage = "ensure_instance";
+        long bootStartMs = SystemClock.elapsedRealtime();
+        Path filesDir = target.getFilesDir().toPath();
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(filesDir.resolve("instances"));
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        InstanceLifecycle.Instance instance = findOrCreateDebianDesktopInstance(store, controller, filesDir);
+        instanceId = instance.id();
+        bridgeToken = instance.bridgeToken();
+        require(bridgeToken != null && !bridgeToken.isBlank(), "missing_bridge_token");
+
+        // Enable isolated QA desktop entry & experimental ZRLE (production supportsDesktop() stays false).
+        DesktopEntryPolicy.setQaDesktopEntryEnabled(true);
+        DesktopEntryPolicy.setQaExperimentalZrleEnabled(true);
+
+        ExecutionSession existing = ExecutionSessionRegistry.get(instanceId);
+        boolean reusedRunningSession = existing != null;
+        if (existing == null) {
+            stage = "boot_uml";
+            Intent launch = new Intent(target, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra("qa_enable_desktop_entry", true)
+                    .putExtra("qa_enable_experimental_zrle", true)
+                    .putExtra("action_launch_instance_id", instanceId);
+            target.startActivity(launch);
+            await(() -> ExecutionSessionRegistry.get(instanceId) != null, BOOT_TIMEOUT_MS, "uml_boot");
+            existing = ExecutionSessionRegistry.get(instanceId);
+        } else {
+            Intent enableQa = new Intent(target, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra("qa_enable_desktop_entry", true)
+                    .putExtra("qa_enable_experimental_zrle", true);
+            target.startActivity(enableQa);
+        }
+
+        require(existing instanceof UmlInstanceLauncher.Session, "unexpected_runtime_session");
+        session = (UmlInstanceLauncher.Session) existing;
+
+        stage = "await_bridge_and_pty";
+        await(() -> {
+            BridgeClient bc = session.bridgeClient();
+            return bc != null && bc.isReady();
+        }, BOOT_TIMEOUT_MS, "bridge_ready");
+
+        await(() -> (holder = PersistentTerminalSessionPool.getInstance().getHolder(instanceId)) != null,
+                UI_TIMEOUT_MS, "terminal_holder");
+        await(() -> holder.getScreenModel().hasObservedShellPrompt(), BOOT_TIMEOUT_MS, "shell_prompt");
+        guestShell = new W04GuestShell(holder, runToken);
+
+        // Configure fast official GPG-signed Debian 13 mirror + IPv4-only APT transport
+        // (strictly single-line for W04GuestShell; keeps full GPG signature verification intact).
+        W04GuestShell.CommandResult mirrorRes = guestShell.run(
+                "printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\n' > /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
+                        + "&& printf 'deb http://mirrors.aliyun.com/debian trixie main contrib\\n"
+                        + "deb http://mirrors.aliyun.com/debian trixie-updates main contrib\\n"
+                        + "deb http://mirrors.aliyun.com/debian-security trixie-security main contrib\\n' > /etc/apt/sources.list "
+                        + "&& chmod 0644 /etc/apt/sources.list /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
+                        + "&& grep -q mirrors.aliyun.com /etc/apt/sources.list",
+                15_000L);
+        require(mirrorRes.completed() && mirrorRes.exitCode() == 0, "configure_signed_mirror_failed");
+
+        // Clear stale interrupted bootstrap state left by any prior killed VM boot if no bootstrap worker is alive.
+        guestShell.run(
+                "if [ -f /var/lib/orchestella/features/bootstrap-desktop-labwc.json ] && [ ! -f /var/lib/orchestella/features/desktop-labwc.json ]; then "
+                        + "pid=$(cat /var/lib/orchestella/features/python-bootstrap.lock/pid 2>/dev/null || echo 0); "
+                        + "if [ \"$pid\" -le 0 ] 2>/dev/null || ! kill -0 \"$pid\" 2>/dev/null; then "
+                        + "rm -rf /var/lib/orchestella/features/python-bootstrap.lock /var/lib/orchestella/features/bootstrap-desktop-labwc.json; "
+                        + "fi; fi",
+                10_000L);
+
+        // Ensure reused persistent ext4 disks carry the current APK's guest feature scripts
+        // (e.g. display-relay.py, audio-relay.py, bootstrap-python.sh) before starting desktop-labwc.
+        int syncedGuestScripts = syncPackagedGuestFeatureBundleIfStale();
+        Log.i(TAG, "guest_feature_bundle_sync updated_files=" + syncedGuestScripts);
+
+        // Step 3: desktop-labwc status / install / start via real BridgeClient.
+        stage = "desktop_feature_status";
+        BridgeClient bridge = session.bridgeClient();
+        require(bridge != null && bridge.isReady(), "bridge_unavailable");
+        JSONObject statusJson = queryDesktopStatus(bridge);
+        boolean wasAlreadyInstalled = statusJson.optBoolean("installed", false);
+        long installElapsedMs = 0L;
+
+        if (!wasAlreadyInstalled || "planned".equals(statusJson.optString("state"))
+                || "failed".equals(statusJson.optString("state"))
+                || "cancelled".equals(statusJson.optString("state"))) {
+            stage = "desktop_feature_install";
+            // Recover interrupted dpkg transactions (if a prior install timed out mid-unpack).
+            guestShell.run("DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true", 120_000L);
+            long installStart = SystemClock.elapsedRealtime();
+            if (!"installing".equals(statusJson.optString("state"))) {
+                BridgeClient.Result installRes = bridge.feature("INSTALL", "desktop-labwc");
+                require(installRes.accepted(), "desktop_install_rejected_" + installRes.responseKind());
+            }
+            long installDeadline = SystemClock.elapsedRealtime() + INSTALL_TIMEOUT_MS;
+            long lastLogMs = 0L;
+            while (SystemClock.elapsedRealtime() < installDeadline) {
+                statusJson = queryDesktopStatus(bridge);
+                String st = statusJson.optString("state");
+                long nowMs = SystemClock.elapsedRealtime();
+                if (nowMs - lastLogMs >= 30_000L) {
+                    lastLogMs = nowMs;
+                    Log.i(TAG, "install_poll state=" + st
+                            + " phase=" + statusJson.optString("phase")
+                            + " reason=" + statusJson.optString("reason")
+                            + " installed=" + statusJson.optBoolean("installed", false));
+                }
+                if ("failed".equals(st) || "cancelled".equals(st)) {
+                    String diag = "";
+                    try {
+                        W04GuestShell.CommandResult dRes = guestShell.run(
+                                "timeout 20 apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update 2>&1 | tail -n 15",
+                                30_000L);
+                        diag = dRes.output() == null ? "" : dRes.output().trim();
+                        Log.w(TAG, "desktop_install_diag:\n" + diag);
+                    } catch (Exception ignored) {
+                        // Best-effort diagnostics.
+                    }
+                    throw new ProbeFailure("desktop_install_" + st + "_" + statusJson.optString("reason", "unknown"));
+                }
+                if (statusJson.optBoolean("installed", false)
+                        && ("installed".equals(st) || "stopped".equals(st)
+                                || "awaiting-frame".equals(st) || "ready".equals(st))) {
+                    break;
+                }
+                SystemClock.sleep(3_000L);
+            }
+            require(statusJson.optBoolean("installed", false), "desktop_install_timeout");
+            installElapsedMs = SystemClock.elapsedRealtime() - installStart;
+        }
+
+        // Collect installed APT package versions & ensure wl-clipboard availability if possible.
+        stage = "collect_guest_packages";
+        JSONObject packages = queryGuestDesktopPackages();
+        boolean wlClipboardPresent = packages.has("wl-clipboard");
+        if (!wlClipboardPresent) {
+            W04GuestShell.CommandResult installClip = guestShell.run(
+                    "DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 "
+                            + "&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wl-clipboard >/dev/null 2>&1",
+                    120_000L);
+            if (installClip.completed() && installClip.exitCode() == 0) {
+                packages = queryGuestDesktopPackages();
+                wlClipboardPresent = packages.has("wl-clipboard");
+            }
+        }
+
+        // Start desktop-labwc if not already awaiting-frame / ready.
+        stage = "desktop_feature_start";
+        long startBegin = SystemClock.elapsedRealtime();
+        String currentState = statusJson.optString("state");
+        if (!"awaiting-frame".equals(currentState) && !"ready".equals(currentState)) {
+            BridgeClient.Result startRes = bridge.feature("START", "desktop-labwc");
+            require(startRes.accepted(), "desktop_start_rejected_" + startRes.responseKind());
+            long startDeadline = SystemClock.elapsedRealtime() + DESKTOP_START_TIMEOUT_MS;
+            while (SystemClock.elapsedRealtime() < startDeadline) {
+                statusJson = queryDesktopStatus(bridge);
+                currentState = statusJson.optString("state");
+                if ("failed".equals(currentState) || "cancelled".equals(currentState)) {
+                    throw new ProbeFailure("desktop_start_" + currentState + "_" + statusJson.optString("reason", "unknown"));
+                }
+                if ("awaiting-frame".equals(currentState) || "ready".equals(currentState)) {
+                    break;
+                }
+                SystemClock.sleep(1_000L);
+            }
+            require("awaiting-frame".equals(currentState) || "ready".equals(currentState), "desktop_start_timeout");
+        }
+        long desktopStartMs = SystemClock.elapsedRealtime() - startBegin;
+
+        // Only mark desktop feature ready after guest confirmed awaiting-frame / ready.
+        session.markDesktopFeatureReady(true);
+
+        // Query live guest compositor/wayvnc PIDs, verify non-root orchestella user and uml-loopback relay args.
+        long labwcPid = resolveGuestPid("labwc");
+        long wayvncPid = resolveGuestPid("wayvnc");
+        long effectiveLabwcPid = statusJson.optLong("labwc_pid", labwcPid);
+        long effectiveWayvncPid = statusJson.optLong("wayvnc_pid", wayvncPid);
+        String labwcUser = resolveGuestProcessUser(effectiveLabwcPid > 0 ? effectiveLabwcPid : labwcPid);
+        String wayvncUser = resolveGuestProcessUser(effectiveWayvncPid > 0 ? effectiveWayvncPid : wayvncPid);
+        boolean displayRelayUmlLoopback = verifyGuestDisplayRelayUmlLoopback();
+        require("orchestella".equals(labwcUser), "labwc_user_not_orchestella_" + labwcUser);
+        require("orchestella".equals(wayvncUser), "wayvnc_user_not_orchestella_" + wayvncUser);
+        require(displayRelayUmlLoopback, "display_relay_not_uml_loopback");
+
+        // Launch real DesktopActivity.
+        stage = "launch_desktop_activity";
+        launchDesktopActivity();
+
+        JSONObject summary = new JSONObject();
+        summary.put("instance_id", instanceId)
+                .put("reused_running_session", reusedRunningSession)
+                .put("guest_pid", session.guestPid())
+                .put("kernel_profile", session.kernelProfile())
+                .put("was_already_installed", wasAlreadyInstalled)
+                .put("install_elapsed_ms", installElapsedMs)
+                .put("desktop_start_ms", desktopStartMs)
+                .put("boot_and_ready_ms", SystemClock.elapsedRealtime() - bootStartMs)
+                .put("guest_state_before_activity", currentState)
+                .put("generation", statusJson.optString("generation"))
+                .put("capture_generation", statusJson.optString("capture_generation"))
+                .put("units", statusJson.opt("units") != null ? statusJson.opt("units") : JSONObject.NULL)
+                .put("labwc_pid", effectiveLabwcPid)
+                .put("wayvnc_pid", effectiveWayvncPid)
+                .put("labwc_user", labwcUser)
+                .put("wayvnc_user", wayvncUser)
+                .put("display_relay_transport_uml_loopback", displayRelayUmlLoopback)
+                .put("wl_clipboard_available", wlClipboardPresent)
+                .put("packages", packages);
+        return summary;
+    }
+
+    private InstanceLifecycle.Instance findOrCreateDebianDesktopInstance(
+            InstanceLifecycle.FileStore store,
+            InstanceLifecycle.Controller controller,
+            Path filesDir) throws IOException {
+        Path rootsDir = filesDir.resolve("w04-desktop-roots");
+        IsolatedQaExecutionEntry qa = new IsolatedQaExecutionEntry();
+        if (requestedInstanceId != null && !requestedInstanceId.isEmpty()) {
+            return qa.ensurePersistentDebianInstance(
+                    store, controller, rootsDir, requestedInstanceId,
+                    DEFAULT_DEBIAN_DESKTOP_RAM_MB, DEFAULT_DEBIAN_DESKTOP_DISK_BYTES,
+                    IsolatedQaExecutionEntry.DEFAULT_DEBIAN_QA_HOSTNAME, 2);
+        }
+        String expectedProfileId = UmlKernelPayloadContract
+                .descriptorFor(UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                .profileId();
+        for (InstanceLifecycle.Instance candidate : store.list()) {
+            if (candidate.executionIdentity().strategy().strategy()
+                            == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                    && expectedProfileId.equals(candidate.kernelProfile())
+                    && "debian".equals(candidate.distro().id())) {
+                if (candidate.state() == InstanceLifecycle.State.CREATED) {
+                    controller.beginProvisioning(candidate.id());
+                    return controller.completeProvisioning(candidate.id());
+                }
+                return candidate;
+            }
+        }
+        return qa.ensurePersistentDebianInstance(
+                store, controller, rootsDir, null,
+                DEFAULT_DEBIAN_DESKTOP_RAM_MB, DEFAULT_DEBIAN_DESKTOP_DISK_BYTES,
+                IsolatedQaExecutionEntry.DEFAULT_DEBIAN_QA_HOSTNAME, 2);
+    }
+
+    private int syncPackagedGuestFeatureBundleIfStale() throws Exception {
+        GuestFeatureBundleExtractor.Bundle bundle;
+        try (InputStream in = openPackagedGuestInit()) {
+            bundle = GuestFeatureBundleExtractor.extract(in);
+        }
+        W04GuestShell.CommandResult existingRes = guestShell.run(
+                "sha256sum /usr/local/lib/orchestella/* 2>/dev/null || true", 15_000L);
+        Map<String, String> existingHashes = new HashMap<>();
+        if (existingRes.completed() && existingRes.output() != null) {
+            for (String line : existingRes.output().split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.length() < 66) {
+                    continue;
+                }
+                String[] parts = trimmed.split("\\s+", 2);
+                if (parts.length == 2) {
+                    String hash = parts[0].trim();
+                    String fullPath = parts[1].trim();
+                    int slash = fullPath.lastIndexOf('/');
+                    String name = slash >= 0 ? fullPath.substring(slash + 1) : fullPath;
+                    existingHashes.put(name, hash);
+                }
+            }
+        }
+        int updated = 0;
+        for (GuestFeatureBundleExtractor.ExtractedFile file : bundle.files()) {
+            String currentHash = existingHashes.get(file.fileName());
+            if (file.sha256().equalsIgnoreCase(currentHash)) {
+                continue;
+            }
+            String b64 = Base64.encodeToString(file.content(), Base64.NO_WRAP);
+            W04GuestShell.CommandResult initTmp = guestShell.run(
+                    "mkdir -p /usr/local/lib/orchestella && rm -f /tmp/.w04_bundle.b64 && : > /tmp/.w04_bundle.b64",
+                    10_000L);
+            require(initTmp.completed() && initTmp.exitCode() == 0, "sync_bundle_init_failed_" + file.fileName());
+            final int chunkSize = 1500;
+            for (int off = 0; off < b64.length(); off += chunkSize) {
+                String chunk = b64.substring(off, Math.min(b64.length(), off + chunkSize));
+                W04GuestShell.CommandResult appendRes = guestShell.run(
+                        "printf '%s' '" + chunk + "' >> /tmp/.w04_bundle.b64", 10_000L);
+                require(appendRes.completed() && appendRes.exitCode() == 0,
+                        "sync_bundle_chunk_failed_" + file.fileName());
+            }
+            String modeStr = String.format(Locale.ROOT, "0%o", file.modeOctal());
+            String dest = "/usr/local/lib/orchestella/" + file.fileName();
+            String next = dest + ".next";
+            W04GuestShell.CommandResult installRes = guestShell.run(
+                    "base64 -d /tmp/.w04_bundle.b64 > " + next
+                            + " && chmod " + modeStr + " " + next
+                            + " && mv " + next + " " + dest
+                            + " && rm -f /tmp/.w04_bundle.b64"
+                            + " && sha256sum " + dest + " | awk '{print $1}'",
+                    15_000L);
+            require(installRes.completed() && installRes.exitCode() == 0,
+                    "sync_bundle_install_failed_" + file.fileName());
+            String actualHash = installRes.output() == null ? "" : installRes.output().trim();
+            require(file.sha256().equalsIgnoreCase(actualHash),
+                    "sync_bundle_hash_mismatch_" + file.fileName());
+            updated++;
+        }
+        return updated;
+    }
+
+    private InputStream openPackagedGuestInit() throws IOException {
+        try {
+            return PackagedAssetStreams.openResource(target, "guest_init");
+        } catch (IOException ignored) {
+            InputStream fallback = UmlInstanceLauncher.class.getResourceAsStream("/guest_init");
+            if (fallback != null) {
+                return fallback;
+            }
+            throw new IOException("guest_init_resource_unavailable");
+        }
+    }
+
+    private JSONObject queryGuestDesktopPackages() throws IOException {
+        W04GuestShell.CommandResult res = guestShell.run(
+                "dpkg-query -W -f='${Package}=${Version}\\n' "
+                        + "labwc wayvnc wlr-randr foot waybar pulseaudio pulseaudio-utils "
+                        + "xwayland grim wl-clipboard 2>/dev/null || true",
+                20_000L);
+        JSONObject packages = new JSONObject();
+        if (res.completed() && res.output() != null) {
+            for (String line : res.output().split("\n")) {
+                String trimmed = line.trim();
+                int eq = trimmed.indexOf('=');
+                if (eq > 0 && eq < trimmed.length() - 1) {
+                    try {
+                        packages.put(trimmed.substring(0, eq), trimmed.substring(eq + 1));
+                    } catch (JSONException ignored) {
+                        // Skip malformed line.
+                    }
+                }
+            }
+        }
+        return packages;
+    }
+
+    private String resolveGuestProcessUser(long pid) {
+        if (pid <= 0L) {
+            return "";
+        }
+        try {
+            W04GuestShell.CommandResult res = guestShell.run(
+                    "ps -o user:32= -p " + pid + " 2>/dev/null || true", 5_000L);
+            if (res.completed() && res.output() != null) {
+                return res.output().trim();
+            }
+        } catch (Exception ignored) {
+            // Optional diagnostic query.
+        }
+        return "";
+    }
+
+    private boolean verifyGuestDisplayRelayUmlLoopback() {
+        try {
+            W04GuestShell.CommandResult res = guestShell.run(
+                    "ps -eo args= | grep -F 'display-relay.py' | grep -F -- '--transport uml-loopback' | grep -v grep | head -n1 || true",
+                    5_000L);
+            return res.completed() && res.output() != null && res.output().contains("display-relay.py")
+                    && res.output().contains("--transport uml-loopback");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private long resolveGuestPid(String processName) {
+        try {
+            W04GuestShell.CommandResult res = guestShell.run(
+                    "pgrep -x " + W04GuestShell.shellQuote(processName) + " | head -n1 || true", 5_000L);
+            if (res.completed() && res.output() != null) {
+                String trimmed = res.output().trim();
+                if (!trimmed.isEmpty()) {
+                    return Long.parseLong(trimmed.split("\\s+")[0]);
+                }
+            }
+        } catch (Exception ignored) {
+            // Optional diagnostic PID.
+        }
+        return -1L;
+    }
+
+    private long resolveGuestPatternPid(String pattern) {
+        try {
+            W04GuestShell.CommandResult res = guestShell.run(
+                    "pgrep -f " + W04GuestShell.shellQuote(pattern) + " | head -n1 || true", 5_000L);
+            if (res.completed() && res.output() != null) {
+                String trimmed = res.output().trim();
+                if (!trimmed.isEmpty()) {
+                    return Long.parseLong(trimmed.split("\\s+")[0]);
+                }
+            }
+        } catch (Exception ignored) {
+            // Optional diagnostic PID.
+        }
+        return -1L;
+    }
+
+    private void launchDesktopActivity() throws ProbeFailure {
+        Intent desktopIntent = DesktopLaunchIntent.create(target, instanceId, bridgeToken, false)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        target.startActivity(desktopIntent);
+        await(() -> activities.desktop != null && !activities.desktopPaused
+                && !activities.desktop.isFinishing() && !activities.desktop.isDestroyed(),
+                UI_TIMEOUT_MS, "desktop_activity_resumed");
+    }
+
+    private void ensureDesktopForegroundAndConnected() throws Exception {
+        if (activities.desktop == null || activities.desktopPaused
+                || activities.desktop.isFinishing() || activities.desktop.isDestroyed()) {
+            launchDesktopActivity();
+        }
+        await(() -> {
+            DesktopActivity act = activities.desktop;
+            if (act == null || act.isFinishing() || act.isDestroyed()) return false;
+            DesktopSurfaceController surface = act.surfaceControllerForQa();
+            return surface != null && surface.view().getController().getRenderer().getRenderedFrameCount() > 0;
+        }, FIRST_FRAME_TIMEOUT_MS, "desktop_connected_frame");
+    }
+
+    // ------------------------------------------------------------------ 4. First-Frame Gate
+
+    private JSONObject verifyFirstFrameGate() throws Exception {
+        stage = "first_frame_gate";
+        long startMs = SystemClock.elapsedRealtime();
+        await(() -> {
+            DesktopActivity act = activities.desktop;
+            if (act == null || activities.desktopPaused || act.isFinishing() || act.isDestroyed()) return false;
+            DesktopSurfaceController sc = act.surfaceControllerForQa();
+            if (sc == null) return false;
+            return sc.view().getController().getRenderer().getRenderedFrameCount() > 0;
+        }, FIRST_FRAME_TIMEOUT_MS, "first_frame_rendered");
+
+        long firstFrameMs = SystemClock.elapsedRealtime() - startMs;
+
+        // Wait for guest STATUS desktop-labwc to confirm state="ready" via DesktopPresentationGate.
+        BridgeClient bridge = session.bridgeClient();
+        AtomicReference<JSONObject> readyStatusRef = new AtomicReference<>();
+        await(() -> {
+            try {
+                JSONObject st = queryDesktopStatus(bridge);
+                if ("ready".equals(st.optString("state"))) {
+                    readyStatusRef.set(st);
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Retry within timeout.
+            }
+            return false;
+        }, FIRST_FRAME_TIMEOUT_MS, "guest_status_ready");
+
+        JSONObject readyStatus = readyStatusRef.get();
+        String generation = readyStatus.optString("generation", "");
+        String captureGeneration = readyStatus.optString("capture_generation", "");
+        require(generation.matches("[0-9a-f]{32}"), "invalid_generation_hex");
+        if (!captureGeneration.isEmpty()) {
+            require(generation.equals(captureGeneration), "capture_generation_mismatch");
+        }
+
+        DesktopActivity desktop = requireDesktop();
+        String observedGen = desktop.sessionCoordinatorForQa().observedGenerationForTest();
+        require(generation.equals(observedGen), "presentation_gate_generation_mismatch");
+
+        DoubleBufferedRenderer renderer = rendererOf(desktop);
+        DisplayChannel.FrameData front = renderer.getFrontBuffer();
+        require(front != null && front.width() > 0 && front.height() > 0, "front_buffer_missing");
+        W04ProcSampler.FrameDiversity diversity = W04ProcSampler.inspectFrameDiversity(front);
+        require(diversity.uniqueColors() > 1, "uniform_solid_first_frame");
+
+        // Wait for HUD tick (500ms interval) to render runtime context copy.
+        AtomicReference<String> hudTextRef = new AtomicReference<>("");
+        await(() -> {
+            String text = onUi(() -> {
+                DesktopHudController hud = desktop.hudControllerForQa();
+                return hud != null && hud.hudTextView() != null
+                        ? String.valueOf(hud.hudTextView().getText()) : "";
+            });
+            hudTextRef.set(text);
+            return text.contains("UML") && text.contains("Wayland") && text.contains("2D");
+        }, 5_000L, "hud_runtime_copy");
+
+        String hudText = hudTextRef.get();
+        DisplayChannel channel = session.displayChannel();
+        boolean zrleEnabled = (channel instanceof RfbDisplaySession rfb) && rfb.isExperimentalZrleEnabled();
+        require(hudText.contains("UML") && hudText.contains("Wayland") && hudText.contains("2D"), "hud_missing_honest_tokens");
+        require(hudText.contains("ZRLE"), "hud_missing_zrle");
+        require(!hudText.contains("GPU 硬件加速") && !hudText.contains("· GPU ·"), "hud_forged_gpu_claim");
+
+        // Capture live DesktopActivity screenshot while ready + HUD visible for evidence archival.
+        boolean readyScreenshotSaved = false;
+        try {
+            File capFile = new File(target.getFilesDir(), READY_SCREENCAP_FILE_NAME);
+            readyScreenshotSaved = device.takeScreenshot(capFile) && capFile.isFile() && capFile.length() > 0L;
+        } catch (Exception ignored) {
+            // Best-effort evidence screenshot.
+        }
+
+        return new JSONObject()
+                .put("first_frame_ms", firstFrameMs)
+                .put("guest_state", readyStatus.optString("state"))
+                .put("generation", generation)
+                .put("capture_generation", captureGeneration)
+                .put("observed_generation", observedGen)
+                .put("frame_width", front.width())
+                .put("frame_height", front.height())
+                .put("rendered_frames", renderer.getRenderedFrameCount())
+                .put("unique_colors", diversity.uniqueColors())
+                .put("sampled_pixels", diversity.sampledPixels())
+                .put("frame_sample_hash", diversity.sampleHash())
+                .put("zrle_enabled", zrleEnabled)
+                .put("hud_text", hudText)
+                .put("ready_screenshot_saved", readyScreenshotSaved)
+                .put("gpu_accelerated_claimed", false);
+    }
+
+    // ------------------------------------------------------------------ 5. Input, IME & Clipboard
+
+    private JSONObject runInteractiveAndClipboardChecks() throws Exception {
+        stage = "interactive_input";
+        DesktopActivity desktop = requireDesktop();
+        WaylandSurfaceView surface = desktop.surfaceControllerForQa().view();
+        DoubleBufferedRenderer renderer = rendererOf(desktop);
+        DisplayChannel channel = session.displayChannel();
+        require(channel != null && channel.isConnected(), "display_channel_disconnected");
+
+        int viewW = onUi(surface::getWidth);
+        int viewH = onUi(surface::getHeight);
+        require(viewW > 0 && viewH > 0, "surface_size_zero");
+
+        // Close any leftover foot windows so root desktop right-click hits clean desktop area.
+        guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+        SystemClock.sleep(300L);
+
+        // 5a. Trackpad move + single tap + touchscreen direct tap + two-finger right-click + two-finger scroll.
+        TouchGestureMapper mapper = onUi(surface::getTouchGestureMapper);
+        require(mapper != null, "touch_gesture_mapper_null");
+
+        double cursorBeforeX = mapper.getCursorX();
+        double cursorBeforeY = mapper.getCursorY();
+        dispatchSingleFingerDrag(surface, viewW * 0.4f, viewH * 0.4f, viewW * 0.55f, viewH * 0.5f, 6);
+        double cursorAfterMoveX = mapper.getCursorX();
+        double cursorAfterMoveY = mapper.getCursorY();
+        boolean trackpadMoved = Math.abs(cursorAfterMoveX - cursorBeforeX) > 1.0
+                || Math.abs(cursorAfterMoveY - cursorBeforeY) > 1.0;
+
+        dispatchSingleTap(surface, viewW * 0.5f, viewH * 0.5f);
+
+        // Direct touchscreen mode check then restore TRACKPAD.
+        onUi(() -> mapper.setTouchMode(TouchGestureMapper.TouchMode.TOUCHSCREEN));
+        dispatchSingleTap(surface, viewW * 0.45f, viewH * 0.45f);
+        onUi(() -> mapper.setTouchMode(TouchGestureMapper.TouchMode.TRACKPAD));
+
+        // Two-finger tap -> right click on clean corner of root desktop (opens labwc root-menu).
+        int framesBeforeRightClick = renderer.getRenderedFrameCount();
+        String hashBeforeRightClick = W04ProcSampler.inspectFrameDiversity(renderer.getFrontBuffer()).sampleHash();
+        dispatchTwoFingerTap(surface, viewW * 0.80f, viewH * 0.82f, viewW * 0.88f, viewH * 0.82f);
+        boolean rightClickFrameChanged = until(() -> {
+            if (renderer.getRenderedFrameCount() <= framesBeforeRightClick) return false;
+            String nowHash = W04ProcSampler.inspectFrameDiversity(renderer.getFrontBuffer()).sampleHash();
+            return !nowHash.equals(hashBeforeRightClick);
+        }, 2_500L);
+        // Dismiss context menu with Escape key.
+        sendLinuxKeyTap(channel, LINUX_KEY_ESC, 0);
+        SystemClock.sleep(250L);
+
+        // Two-finger scroll gesture.
+        boolean twoFingerScrollDispatched = dispatchTwoFingerScroll(
+                surface, viewW * 0.45f, viewH * 0.45f, viewW * 0.55f, viewH * 0.45f, 120f);
+
+        // External peripheral KeyEvent + PointerEvent dispatch.
+        boolean externalKeyDispatched = onUi(() -> {
+            long now = SystemClock.uptimeMillis();
+            boolean down = desktop.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0));
+            boolean up = desktop.dispatchKeyEvent(new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0));
+            return down && up;
+        });
+        long nowNs = System.nanoTime();
+        boolean externalPointerDispatched = channel.sendInputEvent(
+                PointerEvent.motion(320.0, 240.0, 10.0, 10.0, nowNs));
+
+        // 5b. Chinese IME verification into real guest `foot` terminal window.
+        stage = "chinese_ime";
+        JSONObject imeResult = runChineseImeCheck(desktop, surface, channel, viewW, viewH);
+
+        // 5c. Bidirectional Android <-> Wayland clipboard verification (digest-only, zero plaintext logs).
+        stage = "clipboard_sync";
+        JSONObject clipboardResult = runBidirectionalClipboardCheck(desktop);
+
+        return new JSONObject()
+                .put("trackpad_moved", trackpadMoved)
+                .put("right_click_frame_changed", rightClickFrameChanged)
+                .put("two_finger_scroll_dispatched", twoFingerScrollDispatched)
+                .put("external_key_dispatched", externalKeyDispatched)
+                .put("external_pointer_dispatched", externalPointerDispatched)
+                .put("ime", imeResult)
+                .put("clipboard", clipboardResult);
+    }
+
+    private JSONObject runChineseImeCheck(
+            DesktopActivity desktop,
+            WaylandSurfaceView surface,
+            DisplayChannel channel,
+            int viewW,
+            int viewH) throws Exception {
+        guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true; rm -f /tmp/w04_ime_check.txt /tmp/w04_foot_ime.log", 5_000L);
+        String launchFoot = W04GuestShell.asDesktopUser(
+                "setsid -f foot --app-id w04-probe-foot -e sh -c 'cat > /tmp/w04_ime_check.txt' </dev/null >/tmp/w04_foot_ime.log 2>&1");
+        W04GuestShell.CommandResult launchRes = guestShell.run(launchFoot, 10_000L);
+        require(launchRes.completed() && launchRes.exitCode() == 0, "launch_foot_ime_failed");
+
+        if (!until(() -> resolveGuestPatternPid("w04-probe-foot") > 0, 8_000L)) {
+            W04GuestShell.CommandResult footLog = guestShell.run(
+                    "cat /tmp/w04_foot_ime.log 2>/dev/null; ls -la /run/user/1000 /run/user/1000/orchestella 2>/dev/null; ps -ef | grep -E 'labwc|foot|wayvnc' | grep -v grep",
+                    5_000L);
+            Log.w(TAG, "foot_ime_diag: " + (footLog.output() == null ? "" : footLog.output().trim()));
+            throw new ProbeFailure("foot_ime_process_started");
+        }
+        SystemClock.sleep(1_000L);
+
+        // Click center of the surface so foot holds Wayland keyboard focus.
+        DisplayChannel.FrameData front = rendererOf(desktop).getFrontBuffer();
+        double centerX = front != null ? front.width() / 2.0 : 640.0;
+        double centerY = front != null ? front.height() / 2.0 : 360.0;
+        long ts = System.nanoTime();
+        channel.sendInputEvent(PointerEvent.motion(centerX, centerY, 0.0, 0.0, ts));
+        channel.sendInputEvent(PointerEvent.buttonDown(centerX, centerY, PointerEvent.BUTTON_LEFT, ts + 1_000L));
+        channel.sendInputEvent(PointerEvent.buttonUp(centerX, centerY, PointerEvent.BUTTON_LEFT, ts + 2_000L));
+        SystemClock.sleep(300L);
+
+        ImeBridgeInputConnection ime = onUi(surface::getImeBridgeInputConnection);
+        require(ime != null, "ime_bridge_null");
+
+        boolean committed = onUi(() -> {
+            surface.requestFocus();
+            boolean okText = ime.commitText(IME_CHECK_TEXT, 1);
+            boolean okEnter = ime.performEditorAction(EditorInfo.IME_ACTION_NONE);
+            return okText && okEnter;
+        });
+        require(committed, "ime_commit_text_failed");
+        SystemClock.sleep(400L);
+        // Send Ctrl+D so `cat > /tmp/w04_ime_check.txt` flushes EOF and exits cleanly.
+        sendLinuxKeyTap(channel, LINUX_KEY_D, io.github.nyzeep.orchestella.runtime.contract.KeyEvent.MOD_CTRL);
+        SystemClock.sleep(600L);
+
+        // Read file as base64 in guest to guarantee exact UTF-8 byte fidelity across PTY.
+        W04GuestShell.CommandResult readRes = guestShell.run(
+                "python3 -c 'import base64,pathlib; p=pathlib.Path(\"/tmp/w04_ime_check.txt\"); "
+                        + "print(base64.b64encode(p.read_bytes()).decode() if p.exists() else \"\")'",
+                10_000L);
+        guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+
+        byte[] rawBytes = new byte[0];
+        if (readRes.completed() && readRes.output() != null && !readRes.output().trim().isEmpty()) {
+            rawBytes = Base64.decode(readRes.output().trim(), Base64.DEFAULT);
+        }
+        String decoded = new String(rawBytes, StandardCharsets.UTF_8);
+        while (decoded.endsWith("\n") || decoded.endsWith("\r")) {
+            decoded = decoded.substring(0, decoded.length() - 1);
+        }
+        byte[] expectedBytes = IME_CHECK_TEXT.getBytes(StandardCharsets.UTF_8);
+        byte[] actualBytes = decoded.getBytes(StandardCharsets.UTF_8);
+        boolean matched = IME_CHECK_TEXT.equals(decoded);
+        Log.i(TAG, "chinese_ime_diag matched=" + matched
+                + " expectedBytes=" + expectedBytes.length
+                + " actualBytes=" + actualBytes.length);
+        require(matched, "chinese_ime_utf8_mismatch");
+
+        return new JSONObject()
+                .put("matched", matched)
+                .put("expected_byte_len", expectedBytes.length)
+                .put("actual_byte_len", actualBytes.length)
+                .put("expected_sha256", W04ProcSampler.sha256Hex(expectedBytes))
+                .put("actual_sha256", W04ProcSampler.sha256Hex(actualBytes));
+    }
+
+    private JSONObject runBidirectionalClipboardCheck(DesktopActivity desktop) throws Exception {
+        W04GuestShell.CommandResult toolCheck = guestShell.run(
+                "command -v wl-copy >/dev/null 2>&1 && command -v wl-paste >/dev/null 2>&1 && echo OK || echo MISSING",
+                5_000L);
+        boolean hasWlClipboard = toolCheck.completed() && toolCheck.output().contains("OK");
+        if (!hasWlClipboard) {
+            return new JSONObject()
+                    .put("wl_clipboard_available", false)
+                    .put("android_to_wayland", new JSONObject().put("matched", false).put("reason", "wl-clipboard-missing"))
+                    .put("wayland_to_android", new JSONObject().put("matched", false).put("reason", "wl-clipboard-missing"));
+        }
+
+        DesktopPeripheralController peripheral = desktop.peripheralControllerForQa();
+        require(peripheral != null, "peripheral_controller_null");
+        onUi(() -> {
+            peripheral.setClipboardSyncEnabled(true);
+            ClipboardBridgeManager mgr = peripheral.clipboardManagerForQa();
+            if (mgr != null) {
+                mgr.onWindowFocusChanged(true);
+            }
+        });
+
+        ClipboardManager androidClipboard = target.getSystemService(ClipboardManager.class);
+        require(androidClipboard != null, "android_clipboard_manager_null");
+
+        // Direction 1: Android -> Wayland (plaintext never logged or stored in JSON).
+        String hostToGuest = "OrchestellaHost2Guest剪贴板-" + runToken.substring(0, 12);
+        byte[] hostToGuestBytes = hostToGuest.getBytes(StandardCharsets.UTF_8);
+        String expectedH2gSha = W04ProcSampler.sha256Hex(hostToGuestBytes);
+
+        onUi(() -> {
+            androidClipboard.setPrimaryClip(ClipData.newPlainText("w04", hostToGuest));
+            ClipboardBridgeManager mgr = peripheral.clipboardManagerForQa();
+            if (mgr != null) {
+                mgr.onSystemClipChanged();
+            }
+        });
+
+        String observedH2gSha = "";
+        int observedH2gLen = 0;
+        long h2gDeadline = SystemClock.elapsedRealtime() + 8_000L;
+        while (SystemClock.elapsedRealtime() < h2gDeadline) {
+            W04GuestShell.CommandResult pasteRes = guestShell.run(
+                    W04GuestShell.asDesktopUser(
+                            "wl-paste --no-newline 2>/dev/null | python3 -c "
+                                    + "'import sys,hashlib; d=sys.stdin.buffer.read(); "
+                                    + "print(len(d), hashlib.sha256(d).hexdigest())'"),
+                    6_000L);
+            if (pasteRes.completed() && pasteRes.output() != null) {
+                String[] parts = pasteRes.output().trim().split("\\s+");
+                if (parts.length >= 2) {
+                    try {
+                        observedH2gLen = Integer.parseInt(parts[0]);
+                        observedH2gSha = parts[1];
+                        if (expectedH2gSha.equals(observedH2gSha)) {
+                            break;
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // Keep polling.
+                    }
+                }
+            }
+            SystemClock.sleep(400L);
+        }
+        boolean h2gMatched = expectedH2gSha.equals(observedH2gSha) && observedH2gLen == hostToGuestBytes.length;
+
+        // Direction 2: Wayland -> Android (plaintext never logged or stored in JSON).
+        String guestToHost = "OrchestellaGuest2Host剪贴板-" + runToken.substring(12, 24);
+        byte[] guestToHostBytes = guestToHost.getBytes(StandardCharsets.UTF_8);
+        String expectedG2hSha = W04ProcSampler.sha256Hex(guestToHostBytes);
+        String g2hB64 = Base64.encodeToString(guestToHostBytes, Base64.NO_WRAP);
+
+        String copyCmd = W04GuestShell.asDesktopUser(
+                "python3 -c 'import base64,subprocess,sys; data=base64.b64decode(sys.argv[1]); "
+                        + "p=subprocess.Popen([\"wl-copy\"], stdin=subprocess.PIPE, "
+                        + "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                        + "p.stdin.write(data); p.stdin.close()' "
+                        + W04GuestShell.shellQuote(g2hB64));
+        W04GuestShell.CommandResult copyRes = guestShell.run(copyCmd, 8_000L);
+        require(copyRes.completed() && copyRes.exitCode() == 0, "guest_wl_copy_failed");
+
+        AtomicReference<String> observedG2hShaRef = new AtomicReference<>("");
+        AtomicReference<Integer> observedG2hLenRef = new AtomicReference<>(0);
+        boolean g2hMatched = until(() -> {
+            String clip = onUi(() -> {
+                ClipData data = androidClipboard.getPrimaryClip();
+                if (data == null || data.getItemCount() == 0) return "";
+                CharSequence cs = data.getItemAt(0).coerceToText(target);
+                return cs == null ? "" : cs.toString();
+            });
+            byte[] bytes = clip.getBytes(StandardCharsets.UTF_8);
+            String sha = W04ProcSampler.sha256Hex(bytes);
+            observedG2hShaRef.set(sha);
+            observedG2hLenRef.set(bytes.length);
+            return expectedG2hSha.equals(sha) && bytes.length == guestToHostBytes.length;
+        }, 8_000L);
+
+        Log.i(TAG, "clipboard_diag h2gMatched=" + h2gMatched + " h2gLen=" + observedH2gLen
+                + " g2hMatched=" + g2hMatched + " g2hLen=" + observedG2hLenRef.get());
+        require(h2gMatched, "clipboard_android_to_wayland_mismatch");
+        require(g2hMatched, "clipboard_wayland_to_android_mismatch");
+
+        return new JSONObject()
+                .put("wl_clipboard_available", true)
+                .put("android_to_wayland", new JSONObject()
+                        .put("matched", h2gMatched)
+                        .put("byte_len", observedH2gLen)
+                        .put("expected_sha256", expectedH2gSha)
+                        .put("actual_sha256", observedH2gSha))
+                .put("wayland_to_android", new JSONObject()
+                        .put("matched", g2hMatched)
+                        .put("byte_len", observedG2hLenRef.get())
+                        .put("expected_sha256", expectedG2hSha)
+                        .put("actual_sha256", observedG2hShaRef.get()));
+    }
+
+    // ------------------------------------------------------------------ 6. High-load 3-stage Resize
+
+    private JSONObject runHighLoadResizeChecks() throws Exception {
+        stage = "high_load_resize";
+        DesktopActivity desktop = requireDesktop();
+        int originalOrientation = onUi(desktop::getRequestedOrientation);
+
+        // Start a continuous high-output foot window in guest during orientation switches.
+        guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+        guestShell.run(W04GuestShell.asDesktopUser(
+                "setsid -f foot --app-id w04-probe-foot -e sh -c 'i=0; while [ \"$i\" -lt 3500 ]; do "
+                        + "printf \"W04_RESIZE_LOAD_%05d \\033[36mstream\\033[0m\\n\" \"$i\"; "
+                        + "i=$((i+1)); sleep 0.005; done' </dev/null >/dev/null 2>&1"), 8_000L);
+        SystemClock.sleep(600L);
+
+        JSONArray transitions = new JSONArray();
+        boolean allUnderBudget = true;
+        int maxStaleDropped = 0;
+
+        try {
+            // 3 orientation transitions: Portrait -> Landscape -> Portrait -> Landscape, then restore Portrait.
+            int[] targetOrientations = new int[] {
+                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            };
+            for (int step = 0; step < targetOrientations.length; step++) {
+                DesktopActivity current = requireDesktop();
+                DesktopSessionCoordinator coord = current.sessionCoordinatorForQa();
+                long prevGen = coord.latestResizeTelemetry().generation();
+                int targetOri = targetOrientations[step];
+
+                if (targetOri == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+                    device.setOrientationLeft();
+                } else {
+                    device.setOrientationNatural();
+                }
+                // Ensure orientation takes effect even if system auto-rotate ignores UiDevice.
+                SystemClock.sleep(300L);
+                onUi(() -> {
+                    DesktopActivity act = activities.desktop;
+                    if (act != null && !act.isDestroyed()) {
+                        act.setRequestedOrientation(targetOri);
+                    }
+                });
+
+                AtomicReference<DesktopSessionCoordinator.ResizeTelemetrySnapshot> snapRef = new AtomicReference<>();
+                boolean completed = until(() -> {
+                    DesktopActivity act = activities.desktop;
+                    if (act == null || act.isFinishing() || act.isDestroyed()) return false;
+                    DesktopSessionCoordinator c = act.sessionCoordinatorForQa();
+                    if (c == null) return false;
+                    DesktopSessionCoordinator.ResizeTelemetrySnapshot snap = c.latestResizeTelemetry();
+                    if (snap.generation() > prevGen && snap.isFirstFramePresented()) {
+                        snapRef.set(snap);
+                        return true;
+                    }
+                    return false;
+                }, RESIZE_TIMEOUT_MS);
+
+                require(completed && snapRef.get() != null, "resize_stage_timeout_step_" + (step + 1));
+                DesktopSessionCoordinator.ResizeTelemetrySnapshot snap = snapRef.get();
+                long enqueueToCompositorMs = snap.enqueueToAppliedNanos() / 1_000_000L;
+                long compositorToFirstFrameMs = snap.appliedToPresentedNanos() / 1_000_000L;
+                long totalMs = snap.totalNanos() / 1_000_000L;
+                int staleDropped = snap.staleConfirmationsDropped();
+
+                if (totalMs >= RESIZE_BUDGET_MS) {
+                    allUnderBudget = false;
+                }
+                maxStaleDropped = Math.max(maxStaleDropped, staleDropped);
+
+                transitions.put(new JSONObject()
+                        .put("step", step + 1)
+                        .put("orientation", targetOri == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ? "landscape" : "portrait")
+                        .put("generation", snap.generation())
+                        .put("width", snap.width())
+                        .put("height", snap.height())
+                        .put("t_resize_enqueued_ms", W04ProcSampler.round2(snap.tResizeEnqueuedNs() / 1_000_000.0))
+                        .put("t_compositor_applied_ms", W04ProcSampler.round2(snap.tCompositorAppliedNs() / 1_000_000.0))
+                        .put("t_generation_first_frame_presented_ms",
+                                W04ProcSampler.round2(snap.tGenerationFirstFramePresentedNs() / 1_000_000.0))
+                        .put("enqueue_to_compositor_ms", enqueueToCompositorMs)
+                        .put("compositor_to_first_frame_ms", compositorToFirstFrameMs)
+                        .put("total_ms", totalMs)
+                        .put("stale_confirmations_dropped", staleDropped));
+                SystemClock.sleep(400L);
+            }
+        } finally {
+            device.setOrientationNatural();
+            device.unfreezeRotation();
+            onUi(() -> {
+                DesktopActivity act = activities.desktop;
+                if (act != null && !act.isDestroyed()) {
+                    act.setRequestedOrientation(originalOrientation);
+                }
+            });
+            SystemClock.sleep(800L);
+            guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+        }
+
+        require(allUnderBudget, "resize_exceeded_3000ms_budget");
+        require(maxStaleDropped == 0, "resize_stale_confirmations_dropped_" + maxStaleDropped);
+
+        return new JSONObject()
+                .put("transitions", transitions)
+                .put("all_under_3000ms", allUnderBudget)
+                .put("max_stale_confirmations_dropped", maxStaleDropped);
+    }
+
+    // ------------------------------------------------------------------ 7. Dual-Hop & 15s Background
+
+    private JSONObject runDualHopAndBackgroundReconnect() throws Exception {
+        stage = "dual_hop";
+        long initialGuestPid = session.guestPid();
+        int initialSessionIdentity = System.identityHashCode(session);
+        JSONArray hops = new JSONArray();
+
+        for (int i = 1; i <= 3; i++) {
+            DesktopActivity desktop = requireDesktop();
+            int framesBeforeHop = rendererOf(desktop).getRenderedFrameCount();
+
+            // Click real "切换终端" button if visible, else trigger DualModeNavigation.navigateToTerminal.
+            String switchLabel = target.getString(R.string.desktop_open_terminal);
+            UiObject2 switchBtn = device.wait(Until.findObject(By.text(switchLabel)), 2_000L);
+            if (switchBtn != null) {
+                switchBtn.click();
+            } else {
+                onUi(() -> DualModeNavigation.navigateToTerminal(desktop, instanceId, bridgeToken));
+            }
+
+            await(() -> activities.terminal != null && !activities.terminalPaused, UI_TIMEOUT_MS,
+                    "dual_hop_terminal_resumed_" + i);
+            require(ExecutionSessionRegistry.get(instanceId) == session, "dual_hop_session_replaced_term_" + i);
+            require(session.guestPid() == initialGuestPid, "dual_hop_guest_pid_changed_term_" + i);
+
+            W04GuestShell.CommandResult ping = guestShell.run("echo w04_hop_" + i, 8_000L);
+            require(ping.completed() && ping.output().contains("w04_hop_" + i), "dual_hop_terminal_echo_" + i);
+
+            TerminalActivity terminal = activities.terminal;
+            onUi(() -> DualModeNavigation.navigateToDesktop(terminal, instanceId, bridgeToken));
+            await(() -> activities.desktop != null && !activities.desktopPaused, UI_TIMEOUT_MS,
+                    "dual_hop_desktop_resumed_" + i);
+
+            DesktopActivity resumedDesktop = requireDesktop();
+            // Trigger one benign pointer nudge so a static desktop produces a fresh presented frame.
+            nudgePointer(resumedDesktop);
+            await(() -> {
+                DisplayChannel ch = session.displayChannel();
+                return ch != null && ch.isConnected()
+                        && rendererOf(resumedDesktop).getRenderedFrameCount() > framesBeforeHop;
+            }, FIRST_FRAME_TIMEOUT_MS, "dual_hop_desktop_frame_" + i);
+
+            AtomicReference<JSONObject> stRef = new AtomicReference<>();
+            await(() -> {
+                try {
+                    JSONObject s = queryDesktopStatus(session.bridgeClient());
+                    stRef.set(s);
+                    return "ready".equals(s.optString("state"));
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }, 10_000L, "dual_hop_status_not_ready_" + i);
+            JSONObject st = stRef.get();
+            require(st != null && "ready".equals(st.optString("state")), "dual_hop_status_not_ready_" + i);
+            require(ExecutionSessionRegistry.get(instanceId) == session, "dual_hop_session_replaced_desk_" + i);
+            require(session.guestPid() == initialGuestPid, "dual_hop_guest_pid_changed_desk_" + i);
+
+            hops.put(new JSONObject()
+                    .put("hop", i)
+                    .put("guest_pid", session.guestPid())
+                    .put("session_identity_preserved", System.identityHashCode(ExecutionSessionRegistry.get(instanceId)) == initialSessionIdentity)
+                    .put("rendered_frames_after", rendererOf(resumedDesktop).getRenderedFrameCount())
+                    .put("guest_state", st.optString("state")));
+        }
+
+        // 15s background dwell and automatic reconnect check.
+        stage = "background_15s_reconnect";
+        DesktopActivity desktopBeforeBg = requireDesktop();
+        int framesBeforeBg = rendererOf(desktopBeforeBg).getRenderedFrameCount();
+        device.pressHome();
+        await(() -> activities.desktopPaused, UI_TIMEOUT_MS, "desktop_backgrounded");
+        SystemClock.sleep(BACKGROUND_DWELL_MS);
+
+        long resumeStartMs = SystemClock.elapsedRealtime();
+        launchDesktopActivity();
+        DesktopActivity desktopAfterBg = requireDesktop();
+        await(() -> {
+            DisplayChannel ch = session.displayChannel();
+            return ch != null && ch.isConnected();
+        }, FIRST_FRAME_TIMEOUT_MS, "bg_reconnect_channel_connected");
+        nudgePointer(desktopAfterBg);
+        await(() -> rendererOf(desktopAfterBg).getRenderedFrameCount() > framesBeforeBg,
+                FIRST_FRAME_TIMEOUT_MS, "bg_reconnect_frame_incremented");
+        long reconnectMs = SystemClock.elapsedRealtime() - resumeStartMs;
+
+        require(ExecutionSessionRegistry.get(instanceId) == session, "bg_reconnect_session_replaced");
+        require(session.guestPid() == initialGuestPid, "bg_reconnect_guest_pid_changed");
+
+        return new JSONObject()
+                .put("initial_guest_pid", initialGuestPid)
+                .put("hops", hops)
+                .put("background_dwell_ms", BACKGROUND_DWELL_MS)
+                .put("background_reconnect_ms", reconnectMs)
+                .put("frames_before_background", framesBeforeBg)
+                .put("frames_after_background", rendererOf(desktopAfterBg).getRenderedFrameCount())
+                .put("guest_pid_preserved", session.guestPid() == initialGuestPid);
+    }
+
+    // ------------------------------------------------------------------ 8. Audio Closed Loop
+
+    private JSONObject runAudioClosedLoop() throws Exception {
+        stage = "audio_closed_loop";
+        String audioSocket = session.audioConsumerSocketName();
+        require(audioSocket != null && audioSocket.matches(AUDIO_SOCKET_REGEX), "invalid_audio_socket_name");
+
+        // Generate 4s 48kHz s16le stereo 440 Hz sine wave WAV in guest as desktop user (strictly single-line).
+        W04GuestShell.CommandResult genRes = guestShell.run(
+                W04GuestShell.asDesktopUser(
+                        "python3 -c 'import math,struct,wave; sr=48000; dur=4; freq=440.0; "
+                                + "w=wave.open(\"/tmp/w04_tone_440hz.wav\",\"wb\"); "
+                                + "w.setnchannels(2); w.setsampwidth(2); w.setframerate(sr); "
+                                + "w.writeframes(b\"\".join(struct.pack(\"<hh\", int(16000*math.sin(2*math.pi*freq*i/sr)), int(16000*math.sin(2*math.pi*freq*i/sr))) for i in range(sr*dur))); "
+                                + "w.close()'"),
+                25_000L);
+        require(genRes.completed() && genRes.exitCode() == 0, "generate_tone_wav_failed");
+
+        DesktopActivity desktop = requireDesktop();
+        DesktopPeripheralController peripheral = desktop.peripheralControllerForQa();
+        LowLatencyAudioPlayer player = peripheral != null ? peripheral.audioPlayerForQa() : null;
+
+        // Pass 1: Direct abstract LocalSocket PCM capture (2s) while player is paused.
+        if (player != null) {
+            player.pause();
+            player.stop();
+            SystemClock.sleep(300L);
+        }
+
+        guestShell.run(W04GuestShell.asDesktopUser(
+                "setsid -f paplay /tmp/w04_tone_440hz.wav </dev/null >/dev/null 2>&1"), 8_000L);
+
+        long pcmBytes = 0L;
+        long nonzeroBytes = 0L;
+        double sumSquares = 0.0;
+        long sampleCount = 0L;
+        long firstByteLatencyMs = -1L;
+
+        try (LocalSocket probeSock = new LocalSocket()) {
+            long connectStartMs = SystemClock.elapsedRealtime();
+            probeSock.connect(new LocalSocketAddress(audioSocket, LocalSocketAddress.Namespace.ABSTRACT));
+            probeSock.setSoTimeout(3_000);
+            InputStream in = probeSock.getInputStream();
+            byte[] buf = new byte[4096];
+            long captureDeadline = SystemClock.elapsedRealtime() + 2_200L;
+            while (SystemClock.elapsedRealtime() < captureDeadline) {
+                int read;
+                try {
+                    read = in.read(buf);
+                } catch (IOException timeoutOrClosed) {
+                    break;
+                }
+                if (read < 0) break;
+                if (read == 0) continue;
+                if (firstByteLatencyMs < 0) {
+                    firstByteLatencyMs = SystemClock.elapsedRealtime() - connectStartMs;
+                }
+                pcmBytes += read;
+                for (int i = 0; i < read; i++) {
+                    if (buf[i] != 0) nonzeroBytes++;
+                }
+                int aligned = read & ~1;
+                for (int i = 0; i < aligned; i += 2) {
+                    short sample = (short) ((buf[i] & 0xFF) | (buf[i + 1] << 8));
+                    sumSquares += (double) sample * (double) sample;
+                    sampleCount++;
+                }
+            }
+        }
+        double rms = sampleCount > 0 ? Math.sqrt(sumSquares / sampleCount) : 0.0;
+        // Let Pass 1 paplay finish before starting Pass 2.
+        SystemClock.sleep(2_500L);
+
+        // Pass 2: Real LowLatencyAudioPlayer speaker playback path.
+        require(player != null, "low_latency_audio_player_null");
+        long writtenBefore = player.getTotalWrittenBytes();
+        long callsBefore = player.getTotalWriteCalls();
+        onUi(() -> {
+            player.start();
+            peripheral.onForeground();
+        });
+        SystemClock.sleep(300L);
+
+        W04GuestShell.CommandResult play2 = guestShell.run(
+                W04GuestShell.asDesktopUser("paplay /tmp/w04_tone_440hz.wav"), 12_000L);
+        require(play2.completed() && play2.exitCode() == 0, "speaker_paplay_failed");
+
+        long writtenDelta = Math.max(0L, player.getTotalWrittenBytes() - writtenBefore);
+        long callsDelta = Math.max(0L, player.getTotalWriteCalls() - callsBefore);
+        AudioStreamContract.State playerState = player.state();
+        boolean focusAllowed = player.getFocusHandler().isPlaybackAllowed();
+        int trackPlayState = player.getAudioTrack().getPlayState();
+        Log.i(TAG, "audio_diag pcmBytes=" + pcmBytes
+                + " nonzeroBytes=" + nonzeroBytes
+                + " rms=" + W04ProcSampler.round2(rms)
+                + " playerState=" + playerState
+                + " writtenDelta=" + writtenDelta
+                + " callsDelta=" + callsDelta
+                + " focusAllowed=" + focusAllowed
+                + " trackPlayState=" + trackPlayState);
+
+        require(pcmBytes > 0 && nonzeroBytes > 0 && rms > 50.0, "audio_pcm_silent_or_empty");
+        require(playerState == AudioStreamContract.State.RUNNING && writtenDelta > 0, "audio_player_not_pumping");
+
+        return new JSONObject()
+                .put("audio_socket", audioSocket)
+                .put("direct_socket_probe", new JSONObject()
+                        .put("pcm_bytes", pcmBytes)
+                        .put("nonzero_bytes", nonzeroBytes)
+                        .put("rms", W04ProcSampler.round2(rms))
+                        .put("first_byte_latency_ms", firstByteLatencyMs))
+                .put("speaker_player", new JSONObject()
+                        .put("state", playerState.name())
+                        .put("focus_allowed", focusAllowed)
+                        .put("track_play_state", trackPlayState)
+                        .put("written_bytes_delta", writtenDelta)
+                        .put("written_frames_delta", writtenDelta / 4L)
+                        .put("write_calls_delta", callsDelta)
+                        .put("watermark_ms", W04ProcSampler.round2(player.getCompensator().getWatermarkMs()))
+                        .put("underrun_count", player.getCompensator().getUnderrunCount())
+                        .put("dropped_frames_count", player.getCompensator().getDroppedFramesCount()));
+    }
+
+    // ------------------------------------------------------------------ 9. 2D ZRLE 3-Scenario Bench
+
+    private JSONObject runPerformanceBenchmarks() throws Exception {
+        stage = "perf_bench";
+        DesktopActivity desktop = requireDesktop();
+        DoubleBufferedRenderer renderer = rendererOf(desktop);
+        DisplayChannel channel = session.displayChannel();
+        require(channel != null && channel.isConnected(), "bench_channel_disconnected");
+
+        DisplayChannel.FrameData front = renderer.getFrontBuffer();
+        int frameW = front != null ? front.width() : renderer.getViewportWidth();
+        int frameH = front != null ? front.height() : renderer.getViewportHeight();
+        double refreshHz = onUi(() -> {
+            Display display = desktop.surfaceControllerForQa().view().getDisplay();
+            return display == null ? 60.0 : (double) display.getRefreshRate();
+        });
+        boolean zrleEnabled = (channel instanceof RfbDisplaySession rfb) && rfb.isExperimentalZrleEnabled();
+
+        JSONObject scenarios = new JSONObject();
+        scenarios.put("static", measureBenchScenario("static", desktop, channel, renderer, frameW, frameH));
+        scenarios.put("terminal", measureBenchScenario("terminal", desktop, channel, renderer, frameW, frameH));
+        scenarios.put("drag", measureBenchScenario("drag", desktop, channel, renderer, frameW, frameH));
+
+        return new JSONObject()
+                .put("bench_seconds", benchSeconds)
+                .put("frame_width", frameW)
+                .put("frame_height", frameH)
+                .put("viewport_width", renderer.getViewportWidth())
+                .put("viewport_height", renderer.getViewportHeight())
+                .put("display_refresh_hz", W04ProcSampler.round2(refreshHz))
+                .put("zrle_enabled", zrleEnabled)
+                .put("renderer_label", "2D 软件渲染 (Pixman)")
+                .put("scenarios", scenarios);
+    }
+
+    private JSONObject measureBenchScenario(
+            String scenario,
+            DesktopActivity desktop,
+            DisplayChannel channel,
+            DoubleBufferedRenderer renderer,
+            int frameW,
+            int frameH) throws Exception {
+        guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+        SystemClock.sleep(500L);
+
+        if ("terminal".equals(scenario)) {
+            int duration = benchSeconds + 4;
+            guestShell.run(W04GuestShell.asDesktopUser(
+                    "setsid -f foot --app-id w04-probe-foot -e sh -c 'end=$(($(date +%s)+" + duration + ")); i=0; "
+                            + "while [ \"$(date +%s)\" -lt \"$end\" ]; do "
+                            + "printf \"W04_BENCH_%06d \\033[32mOK\\033[0m %s\\n\" \"$i\" \"$(date +%s.%N)\"; "
+                            + "i=$((i+1)); done' </dev/null >/dev/null 2>&1"), 8_000L);
+            SystemClock.sleep(800L);
+        } else if ("drag".equals(scenario)) {
+            guestShell.run(W04GuestShell.asDesktopUser(
+                    "setsid -f foot --app-id w04-probe-foot -e sh -c 'echo W04_DRAG_WINDOW; sleep " + (benchSeconds + 5) + "' </dev/null >/dev/null 2>&1"),
+                    8_000L);
+            SystemClock.sleep(1_000L);
+        }
+
+        List<Long> frameArrivalNs = new ArrayList<>(512);
+        List<Double> presentSamplesMs = new ArrayList<>(512);
+        List<Double> dragInputToDisplayMs = new ArrayList<>(512);
+        java.util.concurrent.atomic.AtomicLong pendingInputSendNs = new java.util.concurrent.atomic.AtomicLong(0L);
+        DisplayChannel.FrameListener listener = frame -> {
+            long ts = System.nanoTime();
+            synchronized (frameArrivalNs) {
+                frameArrivalNs.add(ts);
+            }
+            long sentNs = pendingInputSendNs.getAndSet(0L);
+            if (sentNs > 0L && ts >= sentNs) {
+                synchronized (dragInputToDisplayMs) {
+                    dragInputToDisplayMs.add((ts - sentNs) / 1_000_000.0);
+                }
+            }
+            float pMs = renderer.getLastPresentTimeMs();
+            if (Float.isFinite(pMs) && pMs >= 0f) {
+                synchronized (presentSamplesMs) {
+                    presentSamplesMs.add((double) pMs);
+                }
+            }
+        };
+
+        long rxBefore = (channel instanceof RfbDisplaySession rfb) ? rfb.totalReceivedFrames() : 0L;
+        int renderedBefore = renderer.getRenderedFrameCount();
+        int droppedBefore = renderer.getDroppedFrameCount();
+        W04ProcSampler.CpuSnapshot cpuBefore = W04ProcSampler.sampleCpu();
+        long startNs = System.nanoTime();
+
+        channel.registerFrameListener(listener);
+        try {
+            long endMs = SystemClock.elapsedRealtime() + benchSeconds * 1_000L;
+            if ("drag".equals(scenario)) {
+                double baseX = frameW * 0.5;
+                double baseY = frameH * 0.5;
+                double ampX = Math.max(80.0, frameW * 0.18);
+                double ampY = Math.max(40.0, frameH * 0.12);
+                long ts = System.nanoTime();
+                // Use labwc default Alt+Left drag from window center so the foot window always moves.
+                channel.sendInputEvent(PointerEvent.motion(baseX, baseY, 0.0, 0.0, ts));
+                channel.sendInputEvent(io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(
+                        LINUX_KEY_LEFTALT, io.github.nyzeep.orchestella.runtime.contract.KeyEvent.MOD_ALT, ts + 500L));
+                channel.sendInputEvent(PointerEvent.buttonDown(baseX, baseY, PointerEvent.BUTTON_LEFT, ts + 1_000L));
+                double prevX = baseX;
+                double prevY = baseY;
+                int step = 0;
+                try {
+                    while (SystemClock.elapsedRealtime() < endMs) {
+                        double angle = step * 0.18;
+                        double nextX = Math.max(40.0, Math.min(frameW - 40.0, baseX + Math.sin(angle) * ampX));
+                        double nextY = Math.max(40.0, Math.min(frameH - 40.0, baseY + Math.cos(angle) * ampY));
+                        long motionSendNs = System.nanoTime();
+                        pendingInputSendNs.compareAndSet(0L, motionSendNs);
+                        channel.sendInputEvent(PointerEvent.motion(nextX, nextY, nextX - prevX, nextY - prevY, motionSendNs));
+                        prevX = nextX;
+                        prevY = nextY;
+                        step++;
+                        SystemClock.sleep(33L);
+                    }
+                } finally {
+                    long endTs = System.nanoTime();
+                    channel.sendInputEvent(PointerEvent.buttonUp(prevX, prevY, PointerEvent.BUTTON_LEFT, endTs));
+                    channel.sendInputEvent(io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(
+                            LINUX_KEY_LEFTALT, 0, endTs + 500L));
+                }
+            } else {
+                while (SystemClock.elapsedRealtime() < endMs) {
+                    SystemClock.sleep(200L);
+                }
+            }
+        } finally {
+            channel.unregisterFrameListener(listener);
+            guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+        }
+
+        long endNs = System.nanoTime();
+        W04ProcSampler.CpuSnapshot cpuAfter = W04ProcSampler.sampleCpu();
+        W04ProcSampler.CpuDelta cpuDelta = W04ProcSampler.diffCpu(cpuBefore, cpuAfter);
+        W04ProcSampler.MemorySnapshot mem = W04ProcSampler.sampleMemory();
+
+        long rxAfter = (channel instanceof RfbDisplaySession rfb) ? rfb.totalReceivedFrames() : 0L;
+        int renderedDelta = Math.max(0, renderer.getRenderedFrameCount() - renderedBefore);
+        int droppedDelta = Math.max(0, renderer.getDroppedFrameCount() - droppedBefore);
+        double elapsedSec = Math.max(0.001, (endNs - startNs) / 1_000_000_000.0);
+
+        long listenerFrames;
+        double firstFrameMs = 0.0;
+        double[] intervalsMs;
+        synchronized (frameArrivalNs) {
+            listenerFrames = frameArrivalNs.size();
+            if (!frameArrivalNs.isEmpty()) {
+                firstFrameMs = W04ProcSampler.round2(
+                        Math.max(0L, frameArrivalNs.get(0) - startNs) / 1_000_000.0);
+            }
+            if (frameArrivalNs.size() >= 2) {
+                intervalsMs = new double[frameArrivalNs.size() - 1];
+                for (int i = 1; i < frameArrivalNs.size(); i++) {
+                    intervalsMs[i - 1] = Math.max(0L, frameArrivalNs.get(i) - frameArrivalNs.get(i - 1)) / 1_000_000.0;
+                }
+            } else {
+                intervalsMs = new double[0];
+            }
+        }
+        long rxDelta = (channel instanceof RfbDisplaySession) ? Math.max(0L, rxAfter - rxBefore) : listenerFrames;
+
+        double presentMs;
+        synchronized (presentSamplesMs) {
+            if (!presentSamplesMs.isEmpty()) {
+                double[] arr = new double[presentSamplesMs.size()];
+                for (int i = 0; i < presentSamplesMs.size(); i++) arr[i] = presentSamplesMs.get(i);
+                presentMs = W04ProcSampler.percentile(arr, 0.50);
+            } else {
+                float latest = renderer.getLastPresentTimeMs();
+                presentMs = Float.isFinite(latest) ? W04ProcSampler.round2(latest) : 0.0;
+            }
+        }
+
+        double inputToDisplayP50Ms;
+        double inputToDisplayP95Ms;
+        if ("drag".equals(scenario)) {
+            double[] dragLatArr;
+            synchronized (dragInputToDisplayMs) {
+                dragLatArr = new double[dragInputToDisplayMs.size()];
+                for (int i = 0; i < dragInputToDisplayMs.size(); i++) dragLatArr[i] = dragInputToDisplayMs.get(i);
+            }
+            inputToDisplayP50Ms = W04ProcSampler.percentile(dragLatArr, 0.50);
+            inputToDisplayP95Ms = W04ProcSampler.percentile(dragLatArr, 0.95);
+        } else {
+            double[] probeLatArr = samplePostWindowInputToDisplayLatencyMs(channel, frameW, frameH);
+            inputToDisplayP50Ms = W04ProcSampler.percentile(probeLatArr, 0.50);
+            inputToDisplayP95Ms = W04ProcSampler.percentile(probeLatArr, 0.95);
+        }
+
+        return new JSONObject()
+                .put("duration_ms", (endNs - startNs) / 1_000_000L)
+                .put("rx_frames", rxDelta)
+                .put("rx_fps", W04ProcSampler.round2(rxDelta / elapsedSec))
+                .put("presented_frames", renderedDelta)
+                .put("presented_fps", W04ProcSampler.round2(renderedDelta / elapsedSec))
+                .put("dropped_frames", droppedDelta)
+                .put("first_frame_ms", firstFrameMs)
+                .put("frame_interval_p50_ms", W04ProcSampler.percentile(intervalsMs, 0.50))
+                .put("frame_interval_p95_ms", W04ProcSampler.percentile(intervalsMs, 0.95))
+                .put("input_to_display_ms", inputToDisplayP50Ms)
+                .put("input_to_display_p95_ms", inputToDisplayP95Ms)
+                .put("present_ms", presentMs)
+                .put("app_cpu_pct", cpuDelta.appCpuPct())
+                .put("uml_cpu_pct", cpuDelta.umlCpuPct())
+                .put("app_pss_mb", mem.appPssMb())
+                .put("uml_rss_mb", mem.umlRssMb())
+                .put("total_pss_mb", mem.totalPssMb())
+                .put("uml_proc_count", mem.umlProcCount());
+    }
+
+    /**
+     * Measures genuine input-to-display round-trip latency after a quiet 20s capture window
+     * by launching a transient foot prompt, sending 5 real ASCII key taps, and timing
+     * input dispatch -> next RFB frame arrival.
+     */
+    private double[] samplePostWindowInputToDisplayLatencyMs(DisplayChannel channel, int frameW, int frameH) {
+        List<Double> samples = new ArrayList<>(5);
+        try {
+            guestShell.run(W04GuestShell.asDesktopUser(
+                    "setsid -f foot --app-id w04-probe-foot -e sh -c 'cat >/dev/null' </dev/null >/dev/null 2>&1"),
+                    6_000L);
+            SystemClock.sleep(500L);
+            java.util.concurrent.atomic.AtomicLong waitSendNs = new java.util.concurrent.atomic.AtomicLong(0L);
+            java.util.concurrent.atomic.AtomicLong arrivedNs = new java.util.concurrent.atomic.AtomicLong(0L);
+            DisplayChannel.FrameListener latListener = f -> {
+                long now = System.nanoTime();
+                long s = waitSendNs.get();
+                if (s > 0L && now >= s) {
+                    arrivedNs.compareAndSet(0L, now);
+                }
+            };
+            channel.registerFrameListener(latListener);
+            try {
+                // Focus center of the foot window.
+                long focusTs = System.nanoTime();
+                channel.sendInputEvent(PointerEvent.motion(frameW * 0.5, frameH * 0.5, 0.0, 0.0, focusTs));
+                channel.sendInputEvent(PointerEvent.buttonDown(frameW * 0.5, frameH * 0.5, PointerEvent.BUTTON_LEFT, focusTs + 500L));
+                channel.sendInputEvent(PointerEvent.buttonUp(frameW * 0.5, frameH * 0.5, PointerEvent.BUTTON_LEFT, focusTs + 1_000L));
+                SystemClock.sleep(150L);
+                for (int i = 0; i < 5; i++) {
+                    arrivedNs.set(0L);
+                    long t0 = System.nanoTime();
+                    waitSendNs.set(t0);
+                    sendLinuxKeyTap(channel, LINUX_KEY_D, 0);
+                    long deadline = SystemClock.elapsedRealtime() + 800L;
+                    while (arrivedNs.get() == 0L && SystemClock.elapsedRealtime() < deadline) {
+                        SystemClock.sleep(5L);
+                    }
+                    long t1 = arrivedNs.get();
+                    waitSendNs.set(0L);
+                    if (t1 >= t0) {
+                        samples.add((t1 - t0) / 1_000_000.0);
+                    }
+                    SystemClock.sleep(80L);
+                }
+            } finally {
+                channel.unregisterFrameListener(latListener);
+                guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+            }
+        } catch (Exception ignored) {
+            // Fall back to empty array if latency probe cannot run.
+        }
+        double[] out = new double[samples.size()];
+        for (int i = 0; i < samples.size(); i++) out[i] = samples.get(i);
+        return out;
+    }
+
+    // ------------------------------------------------------------------ 10. Clean Stop
+
+    private JSONObject runStopOnlyPhase() throws Exception {
+        stage = "stop_only";
+        Path filesDir = target.getFilesDir().toPath();
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(filesDir.resolve("instances"));
+        if (requestedInstanceId != null && !requestedInstanceId.isEmpty()) {
+            instanceId = requestedInstanceId;
+        } else {
+            for (InstanceLifecycle.Instance inst : store.list()) {
+                if (ExecutionSessionRegistry.get(inst.id()) != null) {
+                    instanceId = inst.id();
+                    break;
+                }
+            }
+        }
+        ExecutionSession running = instanceId != null ? ExecutionSessionRegistry.get(instanceId) : null;
+        if (running instanceof UmlInstanceLauncher.Session uml) {
+            session = uml;
+            return stopInstanceCleanly();
+        }
+        return new JSONObject().put("stopped", true).put("already_stopped", true);
+    }
+
+    private JSONObject stopInstanceCleanly() throws Exception {
+        stage = "stop_instance";
+        long startMs = SystemClock.elapsedRealtime();
+        DesktopActivity desktop = activities.desktop;
+        if (desktop != null && !desktop.isFinishing() && !desktop.isDestroyed()) {
+            onUi(desktop::finish);
+            SystemClock.sleep(300L);
+        }
+        ExecutionSession live = instanceId != null ? ExecutionSessionRegistry.get(instanceId) : session;
+        boolean forced = false;
+        if (live != null) {
+            try {
+                TerminalActivity.requestInstancePower(instanceId, live, false);
+            } catch (IOException ignored) {
+                // Fall back to force stop below if graceful stop does not settle.
+            }
+            if (!until(() -> ExecutionSessionRegistry.get(instanceId) != live, 15_000L)) {
+                forced = true;
+                TerminalActivity.requestInstancePower(instanceId, live, true);
+                await(() -> ExecutionSessionRegistry.get(instanceId) != live, 15_000L, "runtime_stop");
+            }
+        }
+        return new JSONObject()
+                .put("stopped", true)
+                .put("forced", forced)
+                .put("stop_elapsed_ms", SystemClock.elapsedRealtime() - startMs);
+    }
+
+    // ------------------------------------------------------------------ Helpers
+
+    private JSONObject queryDesktopStatus(BridgeClient bridge) throws IOException, JSONException, ProbeFailure {
+        BridgeClient.Result res = bridge.feature("STATUS", "desktop-labwc");
+        require(res.accepted(), "desktop_status_rejected_" + res.responseKind());
+        return new JSONObject(res.payload());
+    }
+
+    private DesktopActivity requireDesktop() throws ProbeFailure {
+        DesktopActivity desktop = activities.desktop;
+        require(desktop != null && !desktop.isFinishing() && !desktop.isDestroyed(), "desktop_activity_missing");
+        return desktop;
+    }
+
+    private static DoubleBufferedRenderer rendererOf(DesktopActivity desktop) {
+        return desktop.surfaceControllerForQa().view().getController().getRenderer();
+    }
+
+    private void nudgePointer(DesktopActivity desktop) {
+        DisplayChannel ch = session.displayChannel();
+        if (ch == null || !ch.isConnected()) return;
+        long ts = System.nanoTime();
+        ch.sendInputEvent(PointerEvent.motion(200.0, 200.0, 5.0, 5.0, ts));
+        ch.sendInputEvent(PointerEvent.motion(210.0, 210.0, 10.0, 10.0, ts + 5_000_000L));
+    }
+
+    private static void sendLinuxKeyTap(DisplayChannel channel, int linuxKey, int modifiers) {
+        long ts = System.nanoTime();
+        channel.sendInputEvent(io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(linuxKey, modifiers, ts));
+        channel.sendInputEvent(io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(linuxKey, modifiers, ts + 2_000_000L));
+    }
+
+    private void dispatchSingleTap(WaylandSurfaceView surface, float x, float y) {
+        onUi(() -> {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+            MotionEvent up = MotionEvent.obtain(downTime, downTime + 40L, MotionEvent.ACTION_UP, x, y, 0);
+            try {
+                surface.onTouchEvent(down);
+                surface.onTouchEvent(up);
+            } finally {
+                down.recycle();
+                up.recycle();
+            }
+            return null;
+        });
+    }
+
+    private void dispatchSingleFingerDrag(
+            WaylandSurfaceView surface, float x0, float y0, float x1, float y1, int steps) {
+        onUi(() -> {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x0, y0, 0);
+            try {
+                surface.onTouchEvent(down);
+                for (int i = 1; i <= steps; i++) {
+                    float t = i / (float) steps;
+                    float x = x0 + (x1 - x0) * t;
+                    float y = y0 + (y1 - y0) * t;
+                    MotionEvent move = MotionEvent.obtain(
+                            downTime, downTime + i * 16L, MotionEvent.ACTION_MOVE, x, y, 0);
+                    try {
+                        surface.onTouchEvent(move);
+                    } finally {
+                        move.recycle();
+                    }
+                }
+                MotionEvent up = MotionEvent.obtain(
+                        downTime, downTime + (steps + 1) * 16L, MotionEvent.ACTION_UP, x1, y1, 0);
+                try {
+                    surface.onTouchEvent(up);
+                } finally {
+                    up.recycle();
+                }
+            } finally {
+                down.recycle();
+            }
+            return null;
+        });
+    }
+
+    private void dispatchTwoFingerTap(
+            WaylandSurfaceView surface, float x0, float y0, float x1, float y1) {
+        onUi(() -> {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent e0 = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x0, y0, 0);
+            MotionEvent e1 = obtainTwoFingerEvent(
+                    downTime, downTime + 10L, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    x0, y0, x1, y1);
+            MotionEvent e2 = obtainTwoFingerEvent(
+                    downTime, downTime + 55L, MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    x0, y0, x1, y1);
+            MotionEvent e3 = MotionEvent.obtain(downTime, downTime + 65L, MotionEvent.ACTION_UP, x0, y0, 0);
+            try {
+                surface.onTouchEvent(e0);
+                surface.onTouchEvent(e1);
+                surface.onTouchEvent(e2);
+                surface.onTouchEvent(e3);
+            } finally {
+                e0.recycle();
+                e1.recycle();
+                e2.recycle();
+                e3.recycle();
+            }
+            return null;
+        });
+    }
+
+    private boolean dispatchTwoFingerScroll(
+            WaylandSurfaceView surface, float x0, float y0, float x1, float y1, float dy) {
+        return onUi(() -> {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent e0 = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x0, y0, 0);
+            MotionEvent e1 = obtainTwoFingerEvent(
+                    downTime, downTime + 10L, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    x0, y0, x1, y1);
+            boolean handled = false;
+            try {
+                surface.onTouchEvent(e0);
+                surface.onTouchEvent(e1);
+                for (int i = 1; i <= 4; i++) {
+                    float offset = dy * (i / 4f);
+                    MotionEvent move = obtainTwoFingerEvent(
+                            downTime, downTime + 20L + i * 16L, MotionEvent.ACTION_MOVE,
+                            x0, y0 + offset, x1, y1 + offset);
+                    try {
+                        handled |= surface.onTouchEvent(move);
+                    } finally {
+                        move.recycle();
+                    }
+                }
+                MotionEvent up2 = obtainTwoFingerEvent(
+                        downTime, downTime + 110L, MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                        x0, y0 + dy, x1, y1 + dy);
+                MotionEvent up1 = MotionEvent.obtain(downTime, downTime + 120L, MotionEvent.ACTION_UP, x0, y0 + dy, 0);
+                try {
+                    surface.onTouchEvent(up2);
+                    surface.onTouchEvent(up1);
+                } finally {
+                    up2.recycle();
+                    up1.recycle();
+                }
+            } finally {
+                e0.recycle();
+                e1.recycle();
+            }
+            return handled;
+        });
+    }
+
+    private static MotionEvent obtainTwoFingerEvent(
+            long downTime, long eventTime, int action, float x0, float y0, float x1, float y1) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] {
+            new MotionEvent.PointerProperties(), new MotionEvent.PointerProperties()
+        };
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        props[1].id = 1;
+        props[1].toolType = MotionEvent.TOOL_TYPE_FINGER;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] {
+            new MotionEvent.PointerCoords(), new MotionEvent.PointerCoords()
+        };
+        coords[0].x = x0;
+        coords[0].y = y0;
+        coords[0].pressure = 1f;
+        coords[0].size = 1f;
+        coords[1].x = x1;
+        coords[1].y = y1;
+        coords[1].pressure = 1f;
+        coords[1].size = 1f;
+
+        return MotionEvent.obtain(downTime, eventTime, action, 2, props, coords,
+                0, 0, 1f, 1f, 0, 0, 0, 0);
+    }
+
+    private void persistResult(JSONObject payload) throws IOException, JSONException {
+        File dir = target.getFilesDir();
+        Path dst = dir.toPath().resolve(RESULT_FILE_NAME);
+        Path tmp = dir.toPath().resolve(RESULT_FILE_NAME + ".tmp");
+        Files.write(tmp, (payload.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
+        Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static int parseBoundedInt(String raw, int fallback, int min, int max) {
+        if (raw == null || raw.isBlank()) return fallback;
+        try {
+            int val = Integer.parseInt(raw.trim());
+            return Math.max(min, Math.min(max, val));
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private <T> T onUi(Supplier<T> operation) {
+        AtomicReference<T> result = new AtomicReference<>();
+        AtomicReference<RuntimeException> error = new AtomicReference<>();
+        runOnMainSync(() -> {
+            try {
+                result.set(operation.get());
+            } catch (RuntimeException failure) {
+                error.set(failure);
+            }
+        });
+        if (error.get() != null) throw error.get();
+        return result.get();
+    }
+
+    private void onUi(Runnable operation) {
+        onUi(() -> {
+            operation.run();
+            return null;
+        });
+    }
+
+    private static void await(BooleanSupplier condition, long timeoutMs, String label) throws ProbeFailure {
+        require(until(condition, timeoutMs), label);
+    }
+
+    private static boolean until(BooleanSupplier condition, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            if (condition.getAsBoolean()) return true;
+            SystemClock.sleep(50L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return condition.getAsBoolean();
+    }
+
+    private static void require(boolean condition, String label) throws ProbeFailure {
+        if (!condition) throw new ProbeFailure(label);
+    }
+
+    private static final class ProbeFailure extends Exception {
+        ProbeFailure(String label) {
+            super(label);
+        }
+    }
+
+    private static final class ActivityTracker implements Application.ActivityLifecycleCallbacks {
+        volatile DesktopActivity desktop;
+        volatile boolean desktopPaused;
+        volatile TerminalActivity terminal;
+        volatile boolean terminalPaused;
+
+        @Override
+        public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+            if (activity instanceof MainActivity || activity instanceof DesktopActivity) {
+                activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        }
+
+        @Override
+        public void onActivityResumed(Activity activity) {
+            if (activity instanceof DesktopActivity d) {
+                desktop = d;
+                desktopPaused = false;
+            } else if (activity instanceof TerminalActivity t) {
+                terminal = t;
+                terminalPaused = false;
+            }
+        }
+
+        @Override
+        public void onActivityPaused(Activity activity) {
+            if (activity == desktop) {
+                desktopPaused = true;
+            } else if (activity == terminal) {
+                terminalPaused = true;
+            }
+        }
+
+        @Override public void onActivityStarted(Activity activity) {}
+        @Override public void onActivityStopped(Activity activity) {}
+        @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+
+        @Override
+        public void onActivityDestroyed(Activity activity) {
+            if (activity == desktop) {
+                desktop = null;
+                desktopPaused = true;
+            } else if (activity == terminal) {
+                terminal = null;
+                terminalPaused = true;
+            }
+        }
+    }
+}

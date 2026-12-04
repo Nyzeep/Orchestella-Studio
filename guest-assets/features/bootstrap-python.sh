@@ -28,10 +28,51 @@ response() {
     printf '{"version":1,"profile":"%s","state":"%s","installed":false,"reason":"%s","phase":"%s","generation":"none","input":{"keyboard":false,"unicodeText":false,"pointer":false},"authenticationConfigured":false}\n' "$profile" "$1" "$2" "$3"
 }
 write_state() {
-    response "$1" "$2" "$3" > "$state.tmp" && mv -f "$state.tmp" "$state"
+    response "$1" "$2" "$3" > "$state.tmp.$$" && mv -f "$state.tmp.$$" "$state"
 }
 case "${1:-}" in
-    status) if [ -f "$state" ]; then cat "$state"; else response planned python3-unavailable none; fi; exit 0 ;;
+    status)
+        if [ -f "$state" ]; then
+            if grep -Fq '"state":"installing"' "$state" 2>/dev/null; then
+                stale=1
+                lock_live=0
+                if [ -d "$LOCK" ]; then
+                    owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
+                    case "$owner" in ''|*[!0-9]*) owner=0 ;; esac
+                    if [ "$owner" -gt 0 ] && kill -0 "$owner" 2>/dev/null; then
+                        lock_live=1
+                    else
+                        group="$(cat "$LOCK/pgrp" 2>/dev/null || true)"
+                        case "$group" in ''|*[!0-9]*) group=0 ;; esac
+                        if [ "$group" -gt 0 ] && ps -o stat= -g "$group" 2>/dev/null | grep -Eq '^[[:space:]]*[^Z[:space:]]'; then
+                            lock_live=1
+                        fi
+                    fi
+                    if [ "$lock_live" -eq 1 ]; then
+                        lock_profile="$(cat "$LOCK/profile" 2>/dev/null || true)"
+                        if [ -z "$lock_profile" ] || [ "$lock_profile" = "$profile" ]; then
+                            stale=0
+                        fi
+                    fi
+                fi
+                if [ "$stale" -eq 1 ] && grep -Fq '"state":"installing"' "$state" 2>/dev/null; then
+                    if [ "$lock_live" -eq 0 ] && [ -d "$LOCK" ]; then
+                        rm -f "$LOCK/pid" "$LOCK/profile" "$LOCK/cancel" "$LOCK/pgrp"
+                        rmdir "$LOCK" 2>/dev/null || true
+                    fi
+                    if write_state failed interrupted recovery-required 2>/dev/null; then
+                        cat "$state"
+                    else
+                        response failed interrupted recovery-required
+                    fi
+                    exit 0
+                fi
+            fi
+            cat "$state"
+        else
+            response planned python3-unavailable none
+        fi
+        exit 0 ;;
     cancel)
         if [ -d "$LOCK" ]; then
             [ "$(cat "$LOCK/profile" 2>/dev/null || true)" = "$profile" ] || { response failed busy bootstrap; exit 1; }
@@ -55,7 +96,8 @@ case "${1:-}" in
             rmdir "$LOCK" && mkdir "$LOCK" || { response failed busy bootstrap; exit 1; }
         fi
         printf '%s\n' "$profile" > "$LOCK/profile"
-        write_state installing none waiting-for-base || { rmdir "$LOCK" 2>/dev/null || true; response failed disk-full bootstrap; exit 1; }
+        printf '%s\n' "$$" > "$LOCK/pid"
+        write_state installing none waiting-for-base || { rm -f "$LOCK/pid" "$LOCK/profile"; rmdir "$LOCK" 2>/dev/null || true; response failed disk-full bootstrap; exit 1; }
         # Every inherited control descriptor is closed by these redirects.
         if [ -n "$ROOT" ]; then
             setsid /bin/sh "$PAYLOAD/bootstrap-python.sh" --test-root "$ROOT" --test-runner "$RUNNER" worker "$profile" </dev/null >/dev/null 2>&1 &
@@ -149,8 +191,6 @@ run_step apt-get -o Acquire::Retries=0 -o Acquire::AllowInsecureRepositories=fal
 run_step apt-get -o DPkg::Lock::Timeout=30 -o Acquire::Retries=0 -o APT::Get::AllowUnauthenticated=false --yes --no-install-recommends install python3
 check_cancel
 command -v python3 >/dev/null 2>&1 || failure python3-unavailable bootstrap
-cleanup
-trap - EXIT INT TERM HUP
 if [ -n "$ROOT" ]; then
     python3 -B "$PAYLOAD/profilectl.py" --test-root "$ROOT" --test-runner "$RUNNER" install "$profile" </dev/null >/dev/null 2>&1
 else
@@ -160,4 +200,6 @@ code="$?"
 if [ "$code" -ne 0 ] && [ ! -f "$DIR/$profile.json" ]; then
     write_state failed profilectl-handoff-failed bootstrap-python
 fi
+cleanup
+trap - EXIT INT TERM HUP
 exit "$code"

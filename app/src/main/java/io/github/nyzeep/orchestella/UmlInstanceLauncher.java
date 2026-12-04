@@ -839,7 +839,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                 audioSocketName,
                                 () -> openUmlAudioStream(sessionNetwork, session),
                                 parameters.bridgeToken,
-                                (event, detail) -> Log.d(TAG, "audio event=" + event));
+                                (event, detail) -> Log.i(TAG, formatAudioRelayEvent(event, detail)));
                         if (audioRelay.isListening()) {
                             audioRelay.start();
                             session.attachAudioRelay(audioRelay, audioSocketName);
@@ -1376,12 +1376,20 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         return resolved != null ? resolved : "alpine";
     }
 
+    private static final long UML_LOOPBACK_READY_TIMEOUT_MS = 5_000L;
+
+    static String formatAudioRelayEvent(String event, String detail) {
+        return "audio-relay " + event + (detail == null || detail.isEmpty() ? "" : " " + detail);
+    }
+
     static String audioConsumerSocketName(String instanceId, String launchGeneration) {
         return QemuInstanceLauncher.audioConsumerSocketName(instanceId, launchGeneration);
     }
 
-    private static RfbDisplayChannel.Streams openUmlDisplayStreams(UmlPasstNetwork network)
+    static RfbDisplayChannel.Streams openUmlDisplayStreams(UmlPasstNetwork network)
             throws IOException {
+        network.start();
+        network.awaitReady(UML_LOOPBACK_READY_TIMEOUT_MS);
         Socket socket = network.openAuthenticatedGuestLoopback(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT);
         try {
             return new RfbDisplayChannel.Streams(
@@ -1402,6 +1410,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             throw new IOException("UML session closed");
         }
         network.start();
+        network.awaitReady(UML_LOOPBACK_READY_TIMEOUT_MS);
         Socket socket = network.openAuthenticatedGuestLoopback(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT);
         return new SocketStreamConnection(socket);
     }

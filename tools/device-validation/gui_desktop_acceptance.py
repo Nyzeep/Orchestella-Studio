@@ -53,17 +53,27 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import suppress
+from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import PurePosixPath, Path
 import re
+import secrets
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import time
 
 sys.dont_write_bytecode = True
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import qa_package_guard as qa_guard
 
 PACKAGE = "io.github.nyzeep.orchestella"
 PROFILE = "desktop-labwc"
@@ -205,6 +215,8 @@ def serial_value(value):
 
 
 def adb_value(value):
+    if not isinstance(value, (str, Path)) or not str(value):
+        raise Rejected("ADB_REJECTED")
     path = Path(value)
     if not path.is_absolute() or path.name.lower() not in ("adb", "adb.exe") or not path.is_file():
         raise Rejected("ADB_REJECTED")
@@ -232,6 +244,8 @@ def package_value(value):
 
 
 def output_path(root_value, relative, *, extensions=(".json",)):
+    if not isinstance(root_value, (str, Path)) or not str(root_value):
+        raise Rejected("ROOT_REJECTED")
     root = Path(root_value)
     if not root.is_absolute():
         raise Rejected("ROOT_REJECTED")
@@ -745,25 +759,36 @@ WALKCHECK_ITEMS = (
      "pass_criteria": "Pointer capture engages, guest cursor tracks motion, release restores the Android pointer.",
      "automated_evidence": "compositor probe covers zwlr availability indirectly via the wayland socket; "
                            "the capture section reports input.pointer only."},
-    {"id": "ime", "surface": "DesktopActivity + IME",
-     "steps": ["Focus a guest text field (foot terminal).",
-               "Invoke the IME and commit CJK and ASCII text.",
-               "Verify committed text lands in the guest field exactly once."],
-     "pass_criteria": "Committed text arrives once, backspace/dead keys behave, the IME window tracks the caret.",
-     "automated_evidence": "capture section records input.keyboard/input.unicodeText negotiation only."},
+    {"id": "touch-right-click-scroll", "surface": "DesktopActivity touch / trackpad / mouse input",
+     "steps": ["Tap and drag a guest window on the labwc desktop via touch/trackpad or external mouse.",
+               "Perform right-click (secondary click / two-finger tap) on the desktop background to open the labwc context menu.",
+               "Perform a two-finger scroll gesture inside a scrollable guest application (e.g. foot terminal)."],
+     "pass_criteria": "Touch drag moves windows smoothly, right-click opens the labwc menu, and two-finger scroll scrolls the guest viewport.",
+     "automated_evidence": "W04.05 input_ime_clipboard records touch_ok, right_click_ok, scroll_ok, and keymouse_ok."},
+    {"id": "ime", "surface": "DesktopActivity + Chinese IME",
+     "steps": ["Focus a guest text field (foot terminal or desktop text editor).",
+               "Invoke the Android soft keyboard Chinese IME and commit Chinese (CJK) and ASCII text.",
+               "Verify committed Chinese text lands in the guest desktop application exactly once without duplication or garbling."],
+     "pass_criteria": "Committed Chinese and ASCII text arrives once verbatim, backspace/dead keys behave, and the IME window tracks the caret.",
+     "automated_evidence": "W04.05 input_ime_clipboard records ime_chinese_exact_match; QEMU capture records input.keyboard/input.unicodeText negotiation."},
+    {"id": "bidirectional-clipboard", "surface": "Android <-> Wayland bidirectional clipboard",
+     "steps": ["Copy a test string on Android and paste it into a guest Wayland desktop application.",
+               "Copy a different test string inside the guest Wayland desktop application and paste it into Android.",
+               "Verify both directions preserve exact UTF-8 content."],
+     "pass_criteria": "Both Android -> Wayland and Wayland -> Android clipboard sync succeed verbatim.",
+     "automated_evidence": "W04.05 input_ime_clipboard verifies android_to_linux_match and linux_to_android_match via SHA-256 digests."},
     {"id": "dual-mode-navigation", "surface": "DualModeNavigation terminal <-> desktop",
      "steps": ["From the terminal screen use the desktop entry; verify the desktop opens for the same instance.",
-               "From the desktop top bar use the terminal switch; verify the terminal reattaches without restarting QEMU.",
-               "Cycle both directions three times."],
-     "pass_criteria": "Both screens attach to the same live instance; no instance restart; no dead surface after switching.",
-     "automated_evidence": "none; manual-only item."},
-    {"id": "audio-listen", "surface": "DesktopActivity audio loop",
-     "steps": ["With the desktop open, play any audio inside the guest.",
-               "Listen on the host; record presence/absence only (never judge quality).",
-               "Cross-check with the audio section PCM evidence when --pcm-probe was used."],
-     "pass_criteria": "Sound audible on the host (presence); if absent, cross-check the "
-                      "pulseaudio-installed item below. Presence/absence only, never quality.",
-     "automated_evidence": "audio section records PCM byte counts and relay events; quality is out of scope."},
+               "From the desktop top bar use the terminal switch; verify the terminal reattaches without restarting the VM/UML guest.",
+               "Cycle both directions three times and background the app for 15 s then return to foreground."],
+     "pass_criteria": "Both screens attach to the same live instance (same guestPid); no instance restart; 15 s background reconnect restores live surface.",
+     "automated_evidence": "W04.05 dual_hop_and_reconnect records 3x hops and 15 s background reconnect with invariant guestPid."},
+    {"id": "audio-listen", "surface": "DesktopActivity audio loop + speaker audibility",
+     "steps": ["With the desktop open, play test audio inside the guest (speaker-test or synthesized sine-wave WAV).",
+               "Listen on the physical device speaker; record audible presence/absence (never judge subjective quality).",
+               "Cross-check with the per-instance @orchestella-audio-<id12>-<gen8> non-zero PCM evidence."],
+     "pass_criteria": "Sound is clearly audible on the host device speaker (presence) and non-zero PCM bytes are counted on @orchestella-audio-<id12>-<gen8>.",
+     "automated_evidence": "audio_loop / audio section records socket name, non-zero PCM byte counts, speaker playback state, and relay events."},
     {"id": "pulseaudio-installed", "surface": "desktop-labwc profile",
      "steps": ["Check the audio/compositor probe pulseaudio_status evidence.",
                "If pulseaudio is not installed: that is a probe failure, not a known gap; "
@@ -1105,6 +1130,8 @@ def run_guest_sections(args, adb, sections, control, terminal_name, deadline, fo
 
 
 def check(args):
+    if getattr(args, "strategy", "qemu") == "uml":
+        return check_uml(args)
     started = time.monotonic()
     deadline = started + float(args.deadline)
     alias(args.device_alias)
@@ -1273,25 +1300,1537 @@ def emit_walkcheck(args):
     return 0
 
 
-def main(argv=None):
+# ============================================================================
+# W04.05 --strategy uml 4 KB real-device acceptance harness
+# ============================================================================
+
+UML_PROBE_CLASS = "io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe"
+UML_PROBE_RESULT_KEY = "w04_desktop_result"
+UML_PROBE_RESULT_FALLBACK_PATH = "files/w04-probe-result.json"
+UML_DEBIAN_SEED_REL = "files/distro-inputs/debian-13-rootfs.tar.xz"
+UML_RESIDUAL_TOKENS = (
+    "libuml_kernel",
+    "libuml_stub",
+    "libuml_net",
+    "libuml_passt",
+    "labwc",
+    "wayvnc",
+    "display-relay",
+    "audio-relay",
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX_32_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEX_64_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
+_UML_AUDIO_SOCKET_RE = re.compile(r"^@?orchestella-audio-[a-z0-9]{1,12}-[a-z0-9]{8}$")
+
+
+def validate_uml_qa_package(package):
+    if not isinstance(package, str) or not package.strip():
+        raise Rejected("PACKAGE_REJECTED")
+    try:
+        target = qa_guard.resolve_qa_target(
+            package=package.strip(),
+            default_purpose="w04",
+            instrumentation_class=UML_PROBE_CLASS,
+        )
+    except qa_guard.QaGuardError as error:
+        raise Rejected(error.code) from None
+    if target.app_package != "io.github.nyzeep.orchestella.qa.w04":
+        raise Rejected("PACKAGE_NOT_W04_QA")
+    return target
+
+
+def validate_uml_page_size(raw_output):
+    text = (raw_output or "").strip()
+    first = text.splitlines()[0].strip() if text else ""
+    if not first.isdigit():
+        raise Rejected("HOST_PAGE_SIZE_INVALID")
+    page_size = int(first)
+    if page_size != 4096:
+        raise Rejected("HOST_PAGE_SIZE_NOT_4K")
+    return page_size
+
+
+def find_uml_residual_processes(ps_output):
+    found = []
+    for raw in (ps_output or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        for token in UML_RESIDUAL_TOKENS:
+            if token in line:
+                parts = line.split()
+                pid = None
+                for part in parts:
+                    if part.isdigit():
+                        pid = int(part)
+                        break
+                found.append({
+                    "pid": pid,
+                    "token": token,
+                    "summary": " ".join(parts[:4])[:120],
+                })
+                break
+    return found
+
+
+def _parse_sha256_stdout(stdout):
+    for raw in (stdout or "").splitlines():
+        parts = raw.strip().split()
+        if parts and _SHA256_HEX_RE.fullmatch(parts[0]):
+            return parts[0].lower()
+    return None
+
+
+def _parse_pm_path_first(stdout):
+    paths = []
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if line.startswith("package:"):
+            path = line[len("package:"):].strip()
+            if path:
+                paths.append(path)
+    if not paths:
+        return None
+    return next((p for p in paths if p.endswith("/base.apk")), paths[0])
+
+
+def find_uml_adb(explicit_adb=None):
+    if explicit_adb:
+        return adb_value(explicit_adb)
+    found = shutil.which("adb")
+    if found:
+        return adb_value(os.path.abspath(found))
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk_root = os.environ.get(env_key)
+        if not sdk_root:
+            continue
+        for name in ("adb.exe", "adb"):
+            candidate = Path(sdk_root) / "platform-tools" / name
+            if candidate.is_file():
+                return adb_value(str(candidate.resolve()))
+    raise Rejected("ADB_REJECTED")
+
+
+def run_uml_subprocess(argv, *, timeout=60, stdin_path=None, binary_stdout=False, max_bytes=16 * 1024 * 1024):
+    environment = os.environ.copy()
+    environment["MSYS_NO_PATHCONV"] = "1"
+    stdin_handle = None
+    try:
+        if stdin_path is not None:
+            stdin_handle = Path(stdin_path).open("rb")
+        result = subprocess.run(
+            argv,
+            stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=float(timeout),
+            shell=False,
+            env=environment,
+        )
+    except subprocess.TimeoutExpired:
+        raise Rejected("ADB_TIMEOUT") from None
+    except OSError:
+        raise Rejected("ADB_UNAVAILABLE") from None
+    finally:
+        if stdin_handle is not None:
+            with suppress(OSError):
+                stdin_handle.close()
+    if len(result.stdout) > max_bytes:
+        raise Rejected("ADB_OUTPUT_REJECTED")
+    stderr_text = result.stderr.decode("utf-8", errors="replace")
+    if binary_stdout:
+        return result.returncode, result.stdout, stderr_text
+    return result.returncode, result.stdout.decode("utf-8", errors="replace"), stderr_text
+
+
+def resolve_uml_device(adb_path, requested_serial=None, *, runner=run_uml_subprocess):
+    rc, stdout, _ = runner([adb_path, "devices", "-l"], timeout=30)
+    if rc != 0:
+        raise Rejected("ADB_QUERY_FAILED")
+    lines = stdout.splitlines()
+    if not lines or lines[0].strip() != "List of devices attached":
+        raise Rejected("DISCOVERY_FORMAT_REJECTED")
+    authorized = []
+    other_states = {}
+    hints_by_serial = {}
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        if state == "device":
+            authorized.append(serial)
+            hints = []
+            for token in parts[2:]:
+                for prefix in ("model:", "product:", "device:"):
+                    if token.startswith(prefix):
+                        val = token[len(prefix):].strip()
+                        if len(val) >= 4:
+                            hints.append(val)
+                            spaced = val.replace("_", " ")
+                            if spaced != val:
+                                hints.append(spaced)
+            hints_by_serial[serial] = sorted(set(hints))
+        else:
+            other_states[serial] = state
+    if requested_serial:
+        req = serial_value(requested_serial.strip())
+        if req in authorized:
+            return req, {"ready_devices": len(authorized), "redaction_hints": hints_by_serial.get(req, [])}
+        if req in other_states:
+            raise Rejected("DEVICE_NOT_READY")
+        raise Rejected("DEVICE_NOT_FOUND")
+    if not authorized:
+        raise Rejected("NO_DEVICE")
+    if len(authorized) > 1:
+        raise Rejected("DEVICE_COUNT_NOT_ONE")
+    chosen = serial_value(authorized[0])
+    return chosen, {"ready_devices": len(authorized), "redaction_hints": hints_by_serial.get(chosen, [])}
+
+
+class UmlAdb:
+    """Thin mockable ADB command wrapper for --strategy uml."""
+
+    def __init__(self, adb_path, serial, *, runner=run_uml_subprocess):
+        self.adb = adb_value(adb_path)
+        self.serial = serial_value(serial)
+        self.runner = runner
+        self.history = []
+
+    def run(self, argv, *, timeout=60, stdin_path=None):
+        full = [self.adb, "-s", self.serial, *argv]
+        rc, out, err = self.runner(full, timeout=timeout, stdin_path=stdin_path, binary_stdout=False)
+        self.history.append({"cmd": argv[:3], "exit_code": rc})
+        return rc, out, err
+
+    def run_bytes(self, argv, *, timeout=60):
+        full = [self.adb, "-s", self.serial, *argv]
+        rc, out, err = self.runner(full, timeout=timeout, stdin_path=None, binary_stdout=True)
+        self.history.append({"cmd": argv[:3], "exit_code": rc})
+        return rc, out, err
+
+
+def resolve_default_debian_seed():
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        repo_root.parent / "artifacts" / "distro-rootfs" / "debian-13-rootfs.tar.xz",
+        repo_root / "artifacts" / "distro-rootfs" / "debian-13-rootfs.tar.xz",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def install_uml_apks(adb, target, app_apk=None, test_apk=None, *, skip_install=False):
+    manifest = {
+        "package": target.app_package,
+        "test_package": target.test_package,
+        "skip_install": bool(skip_install),
+        "app_apk_sha256": None,
+        "test_apk_sha256": None,
+        "installed_app_path": None,
+        "installed_test_path": None,
+        "installed_app_sha256": None,
+        "installed_test_sha256": None,
+        "verified": False,
+    }
+    apk_specs = [
+        ("app", target.app_package, app_apk),
+        ("test", target.test_package, test_apk),
+    ]
+    local_hashes = {}
+    for role, _pkg, apk_raw in apk_specs:
+        if apk_raw is None:
+            continue
+        apk_path = Path(apk_raw)
+        if not apk_path.is_file():
+            raise Rejected(f"{role.upper()}_APK_MISSING")
+        digest = qa_guard.sha256_file(apk_path)
+        local_hashes[role] = digest
+        manifest[f"{role}_apk_sha256"] = digest
+        if not skip_install:
+            rc, out, _err = adb.run(["install", "-r", "-t", str(apk_path)], timeout=300)
+            if rc != 0 or "Success" not in (out or ""):
+                raise Rejected(f"{role.upper()}_APK_INSTALL_FAILED")
+
+    for role, pkg, apk_raw in apk_specs:
+        rc_p, out_p, _ = adb.run(["shell", "pm", "path", pkg], timeout=30)
+        base_path = _parse_pm_path_first(out_p) if rc_p == 0 else None
+        if base_path is None:
+            raise Rejected(f"{role.upper()}_NOT_INSTALLED")
+        manifest[f"installed_{role}_path"] = base_path
+        rc_s, out_s, _ = adb.run(["shell", "sha256sum", base_path], timeout=90)
+        installed_sha = _parse_sha256_stdout(out_s) if rc_s == 0 else None
+        manifest[f"installed_{role}_sha256"] = installed_sha
+        if role in local_hashes and installed_sha != local_hashes[role]:
+            raise Rejected(f"{role.upper()}_APK_SHA256_MISMATCH")
+        if apk_raw is None and installed_sha is not None:
+            manifest[f"{role}_apk_sha256"] = installed_sha
+
+    manifest["verified"] = True
+    return manifest
+
+
+def _app_file_sha256(adb, package, rel_path):
+    rc, out, _ = adb.run(["shell", "run-as", package, "sha256sum", rel_path], timeout=300)
+    if rc != 0:
+        return None
+    return _parse_sha256_stdout(out)
+
+
+def ensure_debian_rootfs_seed(adb, package, *, seed_path=None, reuse_from_package=None):
+    dest = UML_DEBIAN_SEED_REL
+    if seed_path is not None:
+        local = Path(seed_path)
+        if not local.is_file():
+            raise Rejected("ROOTFS_SEED_MISSING")
+        expected_sha = qa_guard.sha256_file(local)
+        existing_sha = _app_file_sha256(adb, package, dest)
+        if existing_sha == expected_sha:
+            return {
+                "status": "skipped_sha256_match",
+                "seed_sha256": expected_sha,
+                "destination": dest,
+            }
+        tok = secrets.token_hex(8)
+        tmp_dest = f"{dest}.tmp.{tok}"
+        rc_mk, _, _ = adb.run(["shell", "run-as", package, "mkdir", "-p", "files/distro-inputs"], timeout=60)
+        if rc_mk != 0:
+            raise Rejected("ROOTFS_SEED_MKDIR_FAILED")
+        mode = "staged_via_stream"
+        try:
+            copy_cmd = f"umask 077 && cat > {shlex.quote(tmp_dest)}"
+            stream_cmd = f"run-as {package} sh -c {shlex.quote(copy_cmd)}"
+            rc_st, out_st, err_st = adb.run(["shell", "-T", stream_cmd], timeout=1800, stdin_path=local)
+            staged_sha = _app_file_sha256(adb, package, tmp_dest) if rc_st == 0 else None
+            if rc_st != 0 or "chvt: can't find tty" in (out_st + err_st) or staged_sha != expected_sha:
+                mode = "staged_via_tmp_fallback"
+                remote_tmp = f"/data/local/tmp/w04-seed-{tok}.tar.xz"
+                try:
+                    rc_push, _, _ = adb.run(["push", str(local), remote_tmp], timeout=1800)
+                    if rc_push != 0:
+                        raise Rejected("ROOTFS_SEED_PUSH_FAILED")
+                    copy_tmp = f"umask 077 && cat {shlex.quote(remote_tmp)} > {shlex.quote(tmp_dest)}"
+                    rc_cp, _, _ = adb.run(
+                        ["shell", f"run-as {shlex.quote(package)} sh -c {shlex.quote(copy_tmp)}"],
+                        timeout=1800,
+                    )
+                    if rc_cp != 0:
+                        raise Rejected("ROOTFS_SEED_COPY_FAILED")
+                finally:
+                    with suppress(Exception):
+                        adb.run(["shell", "rm", "-f", remote_tmp], timeout=60)
+                staged_sha = _app_file_sha256(adb, package, tmp_dest)
+            if staged_sha != expected_sha:
+                raise Rejected("ROOTFS_SEED_SHA256_MISMATCH")
+            rc_mv, _, _ = adb.run(["shell", "run-as", package, "mv", "-f", tmp_dest, dest], timeout=60)
+            if rc_mv != 0:
+                raise Rejected("ROOTFS_SEED_MOVE_FAILED")
+            final_sha = _app_file_sha256(adb, package, dest)
+            if final_sha != expected_sha:
+                raise Rejected("ROOTFS_SEED_SHA256_MISMATCH")
+        finally:
+            with suppress(Exception):
+                adb.run(["shell", "run-as", package, "rm", "-f", tmp_dest], timeout=60)
+        return {
+            "status": mode,
+            "seed_sha256": expected_sha,
+            "destination": dest,
+        }
+
+    existing_sha = _app_file_sha256(adb, package, dest)
+    if existing_sha is not None:
+        return {
+            "status": "reused_existing",
+            "seed_sha256": existing_sha,
+            "destination": dest,
+        }
+
+    if reuse_from_package:
+        src_pkg = package_value(reuse_from_package)
+        src_sha = _app_file_sha256(adb, src_pkg, dest)
+        if src_sha is None:
+            raise Rejected("REUSE_SEED_MISSING")
+        tok = secrets.token_hex(8)
+        remote_tmp = f"/data/local/tmp/w04-reuse-{tok}.tar.xz"
+        tmp_dest = f"{dest}.tmp.{tok}"
+        rc_mk, _, _ = adb.run(["shell", "run-as", package, "mkdir", "-p", "files/distro-inputs"], timeout=60)
+        if rc_mk != 0:
+            raise Rejected("ROOTFS_SEED_MKDIR_FAILED")
+        try:
+            copy_inner = f"umask 077 && cat {shlex.quote(remote_tmp)} > {shlex.quote(tmp_dest)}"
+            shell_script = (
+                f"run-as {shlex.quote(src_pkg)} cat {shlex.quote(dest)} > {shlex.quote(remote_tmp)} "
+                f"&& chmod 0644 {shlex.quote(remote_tmp)} "
+                f"&& run-as {shlex.quote(package)} sh -c {shlex.quote(copy_inner)}"
+            )
+            rc_cp, _, _ = adb.run(["shell", shell_script], timeout=1800)
+            if rc_cp != 0:
+                raise Rejected("REUSE_SEED_COPY_FAILED")
+            staged_sha = _app_file_sha256(adb, package, tmp_dest)
+            if staged_sha != src_sha:
+                raise Rejected("ROOTFS_SEED_SHA256_MISMATCH")
+            rc_mv, _, _ = adb.run(["shell", "run-as", package, "mv", "-f", tmp_dest, dest], timeout=60)
+            if rc_mv != 0:
+                raise Rejected("ROOTFS_SEED_MOVE_FAILED")
+            final_sha = _app_file_sha256(adb, package, dest)
+            if final_sha != src_sha:
+                raise Rejected("ROOTFS_SEED_SHA256_MISMATCH")
+        finally:
+            with suppress(Exception):
+                adb.run(["shell", "rm", "-f", remote_tmp], timeout=60)
+            with suppress(Exception):
+                adb.run(["shell", "run-as", package, "rm", "-f", tmp_dest], timeout=60)
+        return {
+            "status": "reused_from_package",
+            "seed_sha256": src_sha,
+            "source_package": src_pkg,
+            "destination": dest,
+        }
+
+    raise Rejected("ROOTFS_SEED_MISSING")
+
+
+UML_ALLOWED_HEX64_KEYS = frozenset({
+    "apk_sha256",
+    "app_apk_sha256",
+    "test_apk_sha256",
+    "installed_app_sha256",
+    "installed_test_sha256",
+    "seed_sha256",
+    "clipboard_sha256",
+    "android_to_linux_sha256",
+    "linux_to_android_sha256",
+    "expected_sha256",
+    "actual_sha256",
+    "sha256",
+    "bridge_token_sha256",
+    "runner_sha256",
+})
+
+UML_SENSITIVE_KEY_NAMES = frozenset({
+    "serial",
+    "adb_serial",
+    "device_serial",
+    "model",
+    "device_model",
+    "build_model",
+    "product_model",
+    "bridge_token",
+    "auth_token",
+    "token",
+    "secret",
+})
+
+_MODEL_KV_RE = re.compile(r"\b(?:model|device|product):[^\s,;]+", re.IGNORECASE)
+_KV_PAIR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)")
+
+
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def sanitize_uml_text(text, *, forbidden_literals=()):
+    if not isinstance(text, str):
+        return text
+    cleaned = text
+    for literal in forbidden_literals:
+        if isinstance(literal, str) and len(literal) >= 4:
+            cleaned = cleaned.replace(literal, "[REDACTED]")
+    cleaned = _MODEL_KV_RE.sub("[REDACTED_DEVICE_PROP]", cleaned)
+    cleaned = _HEX_64_RE.sub("[REDACTED_TOKEN64]", cleaned)
+    return cleaned
+
+
+def sanitize_uml_value(value, *, key=None, forbidden_literals=()):
+    if isinstance(value, dict):
+        sanitized = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str.lower() in UML_SENSITIVE_KEY_NAMES:
+                continue
+            sanitized[k_str] = sanitize_uml_value(v, key=k_str, forbidden_literals=forbidden_literals)
+        return sanitized
+    if isinstance(value, list):
+        return [sanitize_uml_value(item, key=key, forbidden_literals=forbidden_literals) for item in value]
+    if isinstance(value, str):
+        key_lower = (key or "").lower()
+        if key_lower in UML_ALLOWED_HEX64_KEYS:
+            cleaned = value
+            for literal in forbidden_literals:
+                if isinstance(literal, str) and len(literal) >= 4:
+                    cleaned = cleaned.replace(literal, "[REDACTED]")
+            return cleaned
+        return sanitize_uml_text(value, forbidden_literals=forbidden_literals)
+    return value
+
+
+def build_uml_instrument_argv(target, *, run_token, phase="full", bench_seconds=20, instance_id=None):
+    argv = [
+        "shell", "am", "instrument", "-w", "-r",
+        "-e", "run_token", str(run_token),
+        "-e", "phase", str(phase),
+        "-e", "bench_seconds", str(int(bench_seconds)),
+    ]
+    if instance_id:
+        argv.extend(["-e", "instance_id", str(instance_id)])
+    argv.append(target.instrumentation_component)
+    return argv
+
+
+def _try_parse_json_dict(raw_text):
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    try:
+        parsed = json.loads(raw_text.strip())
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_w04_probe_result(stdout, *, fallback_json_text=None):
+    marker = UML_PROBE_RESULT_KEY + "="
+    for line in (stdout or "").splitlines():
+        if marker in line:
+            _, _, candidate = line.partition(marker)
+            parsed = _try_parse_json_dict(candidate)
+            if parsed is not None:
+                return parsed, "instrumentation_stdout"
+    if fallback_json_text is not None:
+        parsed = _try_parse_json_dict(fallback_json_text)
+        if parsed is not None:
+            return parsed, "fallback_file"
+    return None, "missing_or_invalid"
+
+
+def _parse_kv_fields(line):
+    parsed = {}
+    for key, raw_val in _KV_PAIR_RE.findall(line):
+        low = raw_val.lower()
+        if low == "true":
+            parsed[key] = True
+        elif low == "false":
+            parsed[key] = False
+        elif re.fullmatch(r"-?\d+", raw_val):
+            parsed[key] = int(raw_val)
+        elif re.fullmatch(r"-?\d+\.\d+", raw_val):
+            parsed[key] = float(raw_val)
+        else:
+            parsed[key] = raw_val
+    return parsed
+
+
+def parse_uml_logcat(raw_logcat, package):
+    pkg_re = re.compile(rf"{re.escape(package)}(?:\.test)?(?=$|[\s(/:,])")
+    anr_any_pkg_re = re.compile(r"\bANR in\s+([A-Za-z][A-Za-z0-9_.]*)")
+    proc_line_re = re.compile(r"Process:\s+([A-Za-z][A-Za-z0-9_.]*)")
+    fatal_sig_proc_re = re.compile(r"\(([A-Za-z][A-Za-z0-9_.:/-]*)\)")
+
+    uml_launcher_lines = []
+    audio_relay_events = []
+    audio_consumer_sockets = []
+    rfb_bench = []
+    render_bench = []
+    resize_bench = []
+    anr_lines = []
+    fatal_exception_lines = []
+    fatal_signal_lines = []
+    summary_lines = []
+
+    lines = (raw_logcat or "").splitlines()
+    for idx, line in enumerate(lines):
+        if "OrchestellaUmlLauncher" in line:
+            uml_launcher_lines.append(line)
+            summary_lines.append(line)
+            for event in parse_audio_events(line):
+                audio_relay_events.append(event)
+                if event.get("source") == "audio-relay" and event.get("event") == "consumer-listening":
+                    m_sock = re.search(r"\bsocket=([@A-Za-z0-9._-]{1,96})\b", event.get("detail", ""))
+                    if m_sock:
+                        audio_consumer_sockets.append(m_sock.group(1))
+            m_direct_sock = re.search(
+                r"audio-relay\s+consumer-listening\b.*\bsocket=([@A-Za-z0-9._-]{1,96})\b",
+                line,
+            )
+            if m_direct_sock and m_direct_sock.group(1) not in audio_consumer_sockets:
+                audio_consumer_sockets.append(m_direct_sock.group(1))
+        if "OrchestellaRfbBench" in line:
+            rfb_bench.append(_parse_kv_fields(line))
+            summary_lines.append(line)
+        if "OrchestellaRenderBench" in line:
+            render_bench.append(_parse_kv_fields(line))
+            summary_lines.append(line)
+        if "OrchestellaResizeBench" in line:
+            resize_bench.append(_parse_kv_fields(line))
+            summary_lines.append(line)
+
+        if "ANR in" in line:
+            m_anr = anr_any_pkg_re.search(line)
+            if not m_anr or pkg_re.search(line) or "orchestella" in m_anr.group(1).lower():
+                anr_lines.append(line)
+                summary_lines.append(line)
+        if "FATAL EXCEPTION" in line:
+            matched_pkg = bool(pkg_re.search(line))
+            saw_other_proc = False
+            for follow in lines[idx + 1: idx + 6]:
+                m_proc = proc_line_re.search(follow)
+                if m_proc:
+                    proc_name = m_proc.group(1)
+                    if pkg_re.search(proc_name) or "orchestella" in proc_name.lower():
+                        matched_pkg = True
+                    else:
+                        saw_other_proc = True
+                    break
+            if matched_pkg or not saw_other_proc:
+                fatal_exception_lines.append(line)
+                summary_lines.append(line)
+        if "Fatal signal" in line:
+            procs = fatal_sig_proc_re.findall(line)
+            relevant = (
+                bool(pkg_re.search(line))
+                or any(tok in line for tok in ("orchestella", "libuml_", "labwc", "wayvnc"))
+                or not any("." in p for p in procs)
+            )
+            if relevant:
+                fatal_signal_lines.append(line)
+                summary_lines.append(line)
+
+    return {
+        "uml_launcher_count": len(uml_launcher_lines),
+        "audio_relay_events": audio_relay_events[-40:],
+        "audio_consumer_sockets": audio_consumer_sockets[-10:],
+        "rfb_bench": rfb_bench[-40:],
+        "render_bench": render_bench[-40:],
+        "resize_bench": resize_bench[-40:],
+        "anr_count": len(anr_lines),
+        "fatal_exception_count": len(fatal_exception_lines),
+        "fatal_signal_count": len(fatal_signal_lines),
+        "summary_lines": summary_lines[-400:],
+    }
+
+
+def _query_uml_ps(adb):
+    rc, out, _ = adb.run(["shell", "ps", "-ef"], timeout=30)
+    if rc != 0:
+        rc2, out2, _ = adb.run(["shell", "ps", "-A"], timeout=30)
+        if rc2 != 0:
+            raise Rejected("PS_QUERY_FAILED")
+        return out2
+    return out
+
+
+def poll_uml_residual_after(
+    adb,
+    *,
+    initial_wait=2.0,
+    max_wait=10.0,
+    poll_interval=1.0,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+):
+    if initial_wait > 0:
+        sleep_fn(float(initial_wait))
+    deadline = clock_fn() + float(max_wait)
+    residuals = find_uml_residual_processes(_query_uml_ps(adb))
+    while residuals and clock_fn() < deadline:
+        sleep_fn(float(poll_interval))
+        residuals = find_uml_residual_processes(_query_uml_ps(adb))
+    return residuals
+
+
+def _eval_first_frame(payload):
+    sec = payload.get("desktop_first_frame_ready")
+    if not isinstance(sec, dict):
+        sec = payload.get("first_frame") if isinstance(payload.get("first_frame"), dict) else {}
+    state = sec.get("state")
+    non_solid = sec.get("non_solid_first_frame")
+    if non_solid is None:
+        non_solid = sec.get("non_solid_frame")
+    generation = sec.get("generation")
+    gen_ok = isinstance(generation, str) and bool(_HEX_32_RE.fullmatch(generation))
+    ok = (state == "ready") and (non_solid is True) and gen_ok
+    reasons = []
+    if state != "ready":
+        reasons.append("STATE_NOT_READY")
+    if non_solid is not True:
+        reasons.append("SOLID_OR_MISSING_FIRST_FRAME")
+    if not gen_ok:
+        reasons.append("GENERATION_NOT_32HEX")
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "FIRST_FRAME_READY" if ok else ",".join(reasons),
+        "state": state,
+        "non_solid_first_frame": bool(non_solid is True),
+        "generation": generation if gen_ok else None,
+        "renderer": sec.get("renderer", "2D software (Pixman)"),
+        "gpu_acceleration_claimed": False,
+        "width": sec.get("width"),
+        "height": sec.get("height"),
+    }
+
+
+def _eval_input_ime_clipboard(payload):
+    sec = payload.get("input_ime_clipboard")
+    if not isinstance(sec, dict):
+        sec = {}
+    inp = sec.get("input") if isinstance(sec.get("input"), dict) else {}
+    touch_ok = (sec.get("touch_ok") if "touch_ok" in sec else inp.get("touch")) is True
+    right_click_ok = (sec.get("right_click_ok") if "right_click_ok" in sec else inp.get("right_click")) is True
+    scroll_ok = (sec.get("scroll_ok") if "scroll_ok" in sec else inp.get("scroll")) is True
+    keymouse_ok = (sec.get("keymouse_ok") if "keymouse_ok" in sec else inp.get("keymouse")) is True
+
+    ime = sec.get("ime") if isinstance(sec.get("ime"), dict) else {}
+    ime_ok = (sec.get("ime_chinese_exact_match") if "ime_chinese_exact_match" in sec else ime.get("exact_match")) is True
+
+    clip = sec.get("clipboard") if isinstance(sec.get("clipboard"), dict) else {}
+    a2l_ok = (sec.get("android_to_linux_match") if "android_to_linux_match" in sec else clip.get("android_to_linux_match")) is True
+    l2a_ok = (sec.get("linux_to_android_match") if "linux_to_android_match" in sec else clip.get("linux_to_android_match")) is True
+    a2l_sha = sec.get("android_to_linux_sha256") or clip.get("android_to_linux_sha256")
+    l2a_sha = sec.get("linux_to_android_sha256") or clip.get("linux_to_android_sha256")
+    clip_sha = sec.get("clipboard_sha256") or clip.get("clipboard_sha256") or a2l_sha
+
+    sha_valid = True
+    for candidate in (a2l_sha, l2a_sha, clip_sha):
+        if candidate is not None and not (isinstance(candidate, str) and _SHA256_HEX_RE.fullmatch(candidate)):
+            sha_valid = False
+
+    reasons = []
+    if not (touch_ok and right_click_ok and scroll_ok and keymouse_ok):
+        reasons.append("INPUT_CHECK_FAILED")
+    if not ime_ok:
+        reasons.append("IME_CHINESE_MISMATCH")
+    if not (a2l_ok and l2a_ok and sha_valid):
+        reasons.append("CLIPBOARD_BIDIRECTIONAL_MISMATCH")
+    ok = not reasons
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "INPUT_IME_CLIPBOARD_OK" if ok else ",".join(reasons),
+        "touch_ok": touch_ok,
+        "right_click_ok": right_click_ok,
+        "scroll_ok": scroll_ok,
+        "keymouse_ok": keymouse_ok,
+        "ime_chinese_exact_match": ime_ok,
+        "android_to_linux_match": a2l_ok,
+        "linux_to_android_match": l2a_ok,
+        "android_to_linux_sha256": a2l_sha.lower() if isinstance(a2l_sha, str) and _SHA256_HEX_RE.fullmatch(a2l_sha) else None,
+        "linux_to_android_sha256": l2a_sha.lower() if isinstance(l2a_sha, str) and _SHA256_HEX_RE.fullmatch(l2a_sha) else None,
+        "clipboard_sha256": clip_sha.lower() if isinstance(clip_sha, str) and _SHA256_HEX_RE.fullmatch(clip_sha) else None,
+    }
+
+
+def _eval_resize_three_stage(payload):
+    sec = payload.get("resize_three_stage")
+    if not isinstance(sec, dict):
+        sec = {}
+    rotations = sec.get("rotations")
+    if not isinstance(rotations, list):
+        rotations = []
+    stale = sec.get("stale_confirmations_dropped")
+    timeout_count = sec.get("timeout_count", 0)
+    durations = []
+    stages_valid = True
+    any_over_budget = False
+    for rot in rotations:
+        if not isinstance(rot, dict):
+            stages_valid = False
+            continue
+        t_enq = rot.get("t_resize_enqueued_ms", rot.get("t_resize_enqueued"))
+        t_app = rot.get("t_compositor_applied_ms", rot.get("t_compositor_applied"))
+        t_pre = rot.get("t_generation_first_frame_presented_ms", rot.get("t_generation_first_frame_presented"))
+        if not (_is_finite_number(t_enq) and _is_finite_number(t_app) and _is_finite_number(t_pre)):
+            stages_valid = False
+        total = rot.get("total_ms")
+        if total is None and _is_finite_number(t_pre) and _is_finite_number(t_enq):
+            total = t_pre - t_enq if t_pre >= t_enq else t_pre
+        if not _is_finite_number(total) or total < 0:
+            stages_valid = False
+        else:
+            durations.append(float(total))
+            if total >= 3000.0 or rot.get("timed_out") is True:
+                any_over_budget = True
+
+    reasons = []
+    if len(rotations) < 3:
+        reasons.append("ROTATION_COUNT_LT_3")
+    if not stages_valid:
+        reasons.append("RESIZE_STAGES_INVALID")
+    if any_over_budget or (isinstance(timeout_count, int) and timeout_count > 0):
+        reasons.append("RESIZE_TIMEOUT_OR_OVER_3000MS")
+    if stale != 0 or isinstance(stale, bool):
+        reasons.append("STALE_CONFIRMATIONS_NONZERO")
+    ok = not reasons
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "RESIZE_THREE_STAGE_OK" if ok else ",".join(reasons),
+        "rotation_count": len(rotations),
+        "max_total_ms": max(durations) if durations else None,
+        "durations_ms": durations,
+        "stale_confirmations_dropped": stale,
+        "timeout_count": timeout_count,
+    }
+
+
+def _eval_dual_hop_and_reconnect(payload):
+    sec = payload.get("dual_hop_and_reconnect")
+    if not isinstance(sec, dict):
+        sec = {}
+    hop_count = sec.get("hop_count")
+    if hop_count is None and isinstance(sec.get("hops"), list):
+        hop_count = len(sec["hops"])
+    guest_pid = sec.get("guest_pid", sec.get("guestPid"))
+    reconnect_pid = sec.get("reconnect_guest_pid", sec.get("reconnectGuestPid", guest_pid))
+    same_pid = sec.get("same_guest_pid") is True
+    if not same_pid and isinstance(guest_pid, int) and guest_pid > 0 and reconnect_pid == guest_pid:
+        same_pid = True
+    dwell_ms = sec.get("background_dwell_ms")
+    if dwell_ms is None and _is_finite_number(sec.get("background_seconds")):
+        dwell_ms = float(sec["background_seconds"]) * 1000.0
+    reconnect_ok = sec.get("reconnect_ok") is True
+
+    reasons = []
+    if not isinstance(hop_count, int) or isinstance(hop_count, bool) or hop_count < 3:
+        reasons.append("DUAL_HOP_COUNT_LT_3")
+    if not same_pid or (isinstance(guest_pid, int) and isinstance(reconnect_pid, int) and guest_pid != reconnect_pid):
+        reasons.append("GUEST_PID_CHANGED")
+    if not _is_finite_number(dwell_ms) or float(dwell_ms) < 15000.0:
+        reasons.append("BACKGROUND_DWELL_LT_15S")
+    if not reconnect_ok:
+        reasons.append("BACKGROUND_RECONNECT_FAILED")
+    ok = not reasons
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "DUAL_HOP_AND_RECONNECT_OK" if ok else ",".join(reasons),
+        "hop_count": hop_count,
+        "guest_pid": guest_pid,
+        "reconnect_guest_pid": reconnect_pid,
+        "same_guest_pid": same_pid,
+        "background_dwell_ms": dwell_ms,
+        "reconnect_ok": reconnect_ok,
+    }
+
+
+def _eval_audio_loop(payload, logcat_info):
+    sec = payload.get("audio_loop")
+    if not isinstance(sec, dict):
+        sec = {}
+    sock = sec.get("socket") or sec.get("audio_socket")
+    if not sock and logcat_info.get("audio_consumer_sockets"):
+        sock = "@" + logcat_info["audio_consumer_sockets"][-1].lstrip("@")
+    sock_ok = isinstance(sock, str) and bool(_UML_AUDIO_SOCKET_RE.fullmatch(sock))
+    nonzero = sec.get("nonzero_bytes")
+    nonzero_ok = isinstance(nonzero, int) and not isinstance(nonzero, bool) and nonzero > 0
+    speaker_state = sec.get("speaker_playback_state")
+    speaker_ok = (
+        sec.get("speaker_playback_ok") is True
+        or (isinstance(speaker_state, str) and speaker_state.strip().lower() in ("running", "playing", "active", "started", "ok", "audible", "completed"))
+    )
+
+    reasons = []
+    if not sock_ok:
+        reasons.append("AUDIO_SOCKET_FORMAT_INVALID")
+    if not nonzero_ok:
+        reasons.append("AUDIO_NONZERO_BYTES_ZERO")
+    if not speaker_ok:
+        reasons.append("AUDIO_SPEAKER_PLAYBACK_NOT_READY")
+    ok = not reasons
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "AUDIO_LOOP_OK" if ok else ",".join(reasons),
+        "socket": sock,
+        "pcm_bytes": sec.get("pcm_bytes"),
+        "nonzero_bytes": nonzero,
+        "speaker_playback_state": speaker_state,
+        "logcat_consumer_sockets": logcat_info.get("audio_consumer_sockets", []),
+    }
+
+
+def _eval_zrle_2d_baseline(payload, *, bench_seconds=20):
+    sec = payload.get("zrle_2d_baseline")
+    if not isinstance(sec, dict):
+        sec = {}
+    scenarios_out = {}
+    reasons = []
+    for name in ("static", "terminal", "drag"):
+        sc = sec.get(name)
+        if not isinstance(sc, dict):
+            reasons.append(f"MISSING_SCENARIO_{name.upper()}")
+            continue
+        rx_fps = sc.get("rx_fps")
+        presented_fps = sc.get("presented_fps")
+        latency = sc.get("latency_ms", sc.get("latency", sc.get("frame_latency_ms", sc.get("p95_latency_ms"))))
+        app_cpu = sc.get("app_cpu_pct")
+        uml_cpu = sc.get("uml_cpu_pct")
+        total_pss = sc.get("total_pss_mb")
+        metrics = (rx_fps, presented_fps, latency, app_cpu, uml_cpu, total_pss)
+        if not all(_is_finite_number(m) and float(m) >= 0.0 for m in metrics):
+            reasons.append(f"INVALID_METRICS_{name.upper()}")
+        elif float(total_pss) <= 0.0:
+            reasons.append(f"INVALID_PSS_{name.upper()}")
+        elif name in ("terminal", "drag") and (float(rx_fps) <= 0.0 or float(presented_fps) <= 0.0):
+            reasons.append(f"ZERO_FPS_{name.upper()}")
+        scenarios_out[name] = {
+            "rx_fps": rx_fps,
+            "presented_fps": presented_fps,
+            "latency_ms": latency,
+            "input_to_display_ms": sc.get("input_to_display_ms"),
+            "present_ms": sc.get("present_ms"),
+            "app_cpu_pct": app_cpu,
+            "uml_cpu_pct": uml_cpu,
+            "total_pss_mb": total_pss,
+        }
+    window_sec = sec.get("window_seconds", bench_seconds)
+    if not _is_finite_number(window_sec) or float(window_sec) <= 0:
+        reasons.append("INVALID_BENCH_WINDOW")
+    ok = not reasons
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "ZRLE_2D_BASELINE_OK" if ok else ",".join(reasons),
+        "window_seconds": window_sec,
+        "scenarios": scenarios_out,
+    }
+
+
+def _eval_clean_shutdown(payload, logcat_info, residual_after):
+    sec = payload.get("clean_shutdown") if isinstance(payload.get("clean_shutdown"), dict) else {}
+    residual_count = len(residual_after)
+    anr_count = int(logcat_info.get("anr_count", 0))
+    fatal_exc_count = int(logcat_info.get("fatal_exception_count", 0))
+    fatal_sig_count = int(logcat_info.get("fatal_signal_count", 0))
+    shutdown_confirmed = sec.get("shutdown_confirmed", True) is not False
+
+    reasons = []
+    if residual_count > 0:
+        reasons.append("RESIDUAL_PROCESSES_AFTER_RUN")
+    if anr_count > 0:
+        reasons.append("ANR_DETECTED")
+    if fatal_exc_count > 0:
+        reasons.append("FATAL_EXCEPTION_DETECTED")
+    if fatal_sig_count > 0:
+        reasons.append("FATAL_SIGNAL_DETECTED")
+    if not shutdown_confirmed:
+        reasons.append("SHUTDOWN_NOT_CONFIRMED")
+    ok = not reasons
+    return {
+        "status": "pass" if ok else "fail",
+        "reason": "CLEAN_SHUTDOWN_OK" if ok else ",".join(reasons),
+        "residual_process_count": residual_count,
+        "residual_processes": residual_after,
+        "anr_count": anr_count,
+        "fatal_exception_count": fatal_exc_count,
+        "fatal_signal_count": fatal_sig_count,
+        "shutdown_confirmed": shutdown_confirmed,
+    }
+
+
+def _normalize_w04_probe_payload(probe_payload):
+    """Normalize W04DesktopAcceptanceProbe nested `phases` schema to flat evaluation keys."""
+    if not isinstance(probe_payload, dict):
+        return probe_payload
+    phases = probe_payload.get("phases")
+    if not isinstance(phases, dict):
+        return probe_payload
+
+    normalized = dict(probe_payload)
+
+    # 1. First-frame gate
+    if "desktop_first_frame_ready" not in normalized and isinstance(phases.get("first_frame"), dict):
+        ff = phases["first_frame"]
+        unique_colors = ff.get("unique_colors")
+        non_solid = ff.get("non_solid_first_frame")
+        if non_solid is None and isinstance(unique_colors, int) and not isinstance(unique_colors, bool):
+            non_solid = unique_colors > 1
+        normalized["desktop_first_frame_ready"] = {
+            "state": ff.get("state", ff.get("guest_state")),
+            "non_solid_first_frame": bool(non_solid),
+            "generation": ff.get("generation"),
+            "renderer": probe_payload.get("renderer_honesty", "2D software (Pixman)"),
+            "width": ff.get("frame_width", ff.get("width")),
+            "height": ff.get("frame_height", ff.get("height")),
+            "first_frame_ms": ff.get("first_frame_ms"),
+            "unique_colors": unique_colors,
+            "hud_text": ff.get("hud_text"),
+            "zrle_enabled": ff.get("zrle_enabled"),
+        }
+
+    # 2. Input, IME & bidirectional clipboard
+    if "input_ime_clipboard" not in normalized and isinstance(phases.get("interactive"), dict):
+        inter = phases["interactive"]
+        ime = inter.get("ime") if isinstance(inter.get("ime"), dict) else {}
+        clip = inter.get("clipboard") if isinstance(inter.get("clipboard"), dict) else {}
+        a2w = clip.get("android_to_wayland") if isinstance(clip.get("android_to_wayland"), dict) else {}
+        w2a = clip.get("wayland_to_android") if isinstance(clip.get("wayland_to_android"), dict) else {}
+        normalized["input_ime_clipboard"] = {
+            "touch_ok": inter.get("trackpad_moved") is True,
+            "right_click_ok": inter.get("right_click_frame_changed") is True,
+            "scroll_ok": inter.get("two_finger_scroll_dispatched") is True,
+            "keymouse_ok": (inter.get("external_key_dispatched") is True and inter.get("external_pointer_dispatched") is True),
+            "ime_chinese_exact_match": ime.get("matched") is True,
+            "android_to_linux_match": a2w.get("matched") is True,
+            "linux_to_android_match": w2a.get("matched") is True,
+            "android_to_linux_sha256": a2w.get("actual_sha256") or a2w.get("expected_sha256"),
+            "linux_to_android_sha256": w2a.get("actual_sha256") or w2a.get("expected_sha256"),
+        }
+
+    # 3. High-load three-stage resize
+    if "resize_three_stage" not in normalized and isinstance(phases.get("resize"), dict):
+        rz = phases["resize"]
+        raw_transitions = rz.get("transitions") if isinstance(rz.get("transitions"), list) else []
+        rotations = []
+        timeout_count = 0
+        for item in raw_transitions:
+            if not isinstance(item, dict):
+                continue
+            enq_to_comp = item.get("enqueue_to_compositor_ms")
+            comp_to_frame = item.get("compositor_to_first_frame_ms")
+            total = item.get("total_ms")
+            if _is_finite_number(total) and float(total) >= 3000.0:
+                timeout_count += 1
+            rotations.append({
+                "t_resize_enqueued_ms": (
+                    float(item["t_resize_enqueued_ms"])
+                    if _is_finite_number(item.get("t_resize_enqueued_ms"))
+                    else 0.0
+                ),
+                "t_compositor_applied_ms": (
+                    float(item["t_compositor_applied_ms"])
+                    if _is_finite_number(item.get("t_compositor_applied_ms"))
+                    else (float(enq_to_comp) if _is_finite_number(enq_to_comp) else None)
+                ),
+                "t_generation_first_frame_presented_ms": (
+                    float(item["t_generation_first_frame_presented_ms"])
+                    if _is_finite_number(item.get("t_generation_first_frame_presented_ms"))
+                    else (
+                        float(enq_to_comp) + float(comp_to_frame)
+                        if _is_finite_number(enq_to_comp) and _is_finite_number(comp_to_frame)
+                        else total
+                    )
+                ),
+                "total_ms": total,
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "orientation": item.get("orientation"),
+            })
+        normalized["resize_three_stage"] = {
+            "rotations": rotations,
+            "stale_confirmations_dropped": rz.get("max_stale_confirmations_dropped", rz.get("stale_confirmations_dropped")),
+            "timeout_count": timeout_count,
+        }
+
+    # 4. Dual-hop & 15s background reconnect
+    if "dual_hop_and_reconnect" not in normalized and isinstance(phases.get("dual_hop"), dict):
+        dh = phases["dual_hop"]
+        hops = dh.get("hops") if isinstance(dh.get("hops"), list) else []
+        frames_before = dh.get("frames_before_background")
+        frames_after = dh.get("frames_after_background")
+        reconnect_ok = (
+            dh.get("guest_pid_preserved") is True
+            and isinstance(frames_before, int)
+            and isinstance(frames_after, int)
+            and frames_after > frames_before
+        )
+        normalized["dual_hop_and_reconnect"] = {
+            "hop_count": len(hops),
+            "guest_pid": dh.get("initial_guest_pid"),
+            "reconnect_guest_pid": dh.get("initial_guest_pid") if dh.get("guest_pid_preserved") is True else -1,
+            "same_guest_pid": dh.get("guest_pid_preserved") is True,
+            "background_dwell_ms": dh.get("background_dwell_ms"),
+            "background_reconnect_ms": dh.get("background_reconnect_ms"),
+            "reconnect_ok": reconnect_ok,
+        }
+
+    # 5. Audio closed loop
+    if "audio_loop" not in normalized and isinstance(phases.get("audio"), dict):
+        au = phases["audio"]
+        direct = au.get("direct_socket_probe") if isinstance(au.get("direct_socket_probe"), dict) else {}
+        speaker = au.get("speaker_player") if isinstance(au.get("speaker_player"), dict) else {}
+        written_delta = speaker.get("written_bytes_delta")
+        normalized["audio_loop"] = {
+            "socket": au.get("audio_socket"),
+            "pcm_bytes": direct.get("pcm_bytes"),
+            "nonzero_bytes": direct.get("nonzero_bytes"),
+            "rms": direct.get("rms"),
+            "first_byte_latency_ms": direct.get("first_byte_latency_ms"),
+            "speaker_playback_state": speaker.get("state"),
+            "speaker_playback_ok": (
+                isinstance(speaker.get("state"), str)
+                and speaker.get("state").strip().lower() in ("running", "playing")
+                and isinstance(written_delta, int)
+                and written_delta > 0
+            ),
+        }
+
+    # 6. 2D ZRLE 3-scenario baseline
+    if "zrle_2d_baseline" not in normalized and isinstance(phases.get("bench"), dict):
+        bn = phases["bench"]
+        raw_sc = bn.get("scenarios") if isinstance(bn.get("scenarios"), dict) else {}
+        mapped = {
+            "window_seconds": bn.get("bench_seconds"),
+            "frame_width": bn.get("frame_width"),
+            "frame_height": bn.get("frame_height"),
+            "display_refresh_hz": bn.get("display_refresh_hz"),
+        }
+        for name in ("static", "terminal", "drag"):
+            sc = raw_sc.get(name)
+            if isinstance(sc, dict):
+                sc_copy = dict(sc)
+                if "latency_ms" not in sc_copy:
+                    i2d = sc.get("input_to_display_ms")
+                    if _is_finite_number(i2d) and float(i2d) > 0.0:
+                        sc_copy["latency_ms"] = i2d
+                    else:
+                        sc_copy["latency_ms"] = sc.get("present_ms", sc.get("frame_interval_p50_ms", sc.get("first_frame_ms")))
+                mapped[name] = sc_copy
+        normalized["zrle_2d_baseline"] = mapped
+
+    # 7. Clean shutdown
+    if "clean_shutdown" not in normalized and isinstance(phases.get("stop"), dict):
+        st = phases["stop"]
+        normalized["clean_shutdown"] = {
+            "shutdown_confirmed": (
+                st.get("stopped") is True
+                and st.get("forced") is not True
+                and st.get("skipped") is not True
+            ),
+        }
+
+    return normalized
+
+
+def evaluate_uml_acceptance(probe_payload, logcat_info, residual_after, *, expected_run_token=None, bench_seconds=20):
+    if not isinstance(probe_payload, dict):
+        return {
+            "passed": False,
+            "failure_reason": "PROBE_RESULT_MISSING",
+            "sections": {
+                "clean_shutdown": _eval_clean_shutdown({}, logcat_info, residual_after),
+            },
+        }
+    actual_token = probe_payload.get("run_token", probe_payload.get("runToken"))
+    if expected_run_token is not None and actual_token != expected_run_token:
+        return {
+            "passed": False,
+            "failure_reason": "RUN_TOKEN_MISMATCH",
+            "sections": {
+                "clean_shutdown": _eval_clean_shutdown(probe_payload, logcat_info, residual_after),
+            },
+        }
+    eval_payload = _normalize_w04_probe_payload(probe_payload)
+    sections = {
+        "desktop_first_frame_ready": _eval_first_frame(eval_payload),
+        "input_ime_clipboard": _eval_input_ime_clipboard(eval_payload),
+        "resize_three_stage": _eval_resize_three_stage(eval_payload),
+        "dual_hop_and_reconnect": _eval_dual_hop_and_reconnect(eval_payload),
+        "audio_loop": _eval_audio_loop(eval_payload, logcat_info),
+        "zrle_2d_baseline": _eval_zrle_2d_baseline(eval_payload, bench_seconds=bench_seconds),
+        "clean_shutdown": _eval_clean_shutdown(eval_payload, logcat_info, residual_after),
+    }
+    failed = [name for name, item in sections.items() if item.get("status") != "pass"]
+    return {
+        "passed": len(failed) == 0,
+        "failure_reason": None if not failed else ",".join(failed),
+        "sections": sections,
+    }
+
+
+def _write_uml_outputs(
+    args,
+    report,
+    *,
+    logcat_lines=(),
+    screencap_bytes=None,
+    manifest=None,
+    forbidden_literals=(),
+):
+    sanitized_report = sanitize_uml_value(report, forbidden_literals=forbidden_literals)
+    written_paths = {}
+
+    if getattr(args, "evidence_dir", None):
+        raw_ev_dir = Path(args.evidence_dir)
+        if raw_ev_dir.is_symlink():
+            raise Rejected("EVIDENCE_DIR_SYMLINK")
+        ev_dir = raw_ev_dir.resolve()
+        repo_root = Path(__file__).resolve().parents[2]
+        try:
+            ev_dir.relative_to(repo_root)
+        except ValueError:
+            pass
+        else:
+            raise Rejected("EVIDENCE_DIR_INSIDE_REPO")
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        report_file = ev_dir / "w04-05-acceptance.json"
+        report_file.write_text(
+            json.dumps(sanitized_report, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        written_paths["report"] = str(report_file)
+
+        sanitized_logcat = [
+            sanitize_uml_text(line, forbidden_literals=forbidden_literals)
+            for line in logcat_lines
+        ]
+        logcat_file = ev_dir / "logcat-summary.txt"
+        logcat_file.write_text("\n".join(sanitized_logcat) + ("\n" if sanitized_logcat else ""), encoding="utf-8")
+        written_paths["logcat_summary"] = str(logcat_file)
+
+        if isinstance(screencap_bytes, (bytes, bytearray)) and bytes(screencap_bytes).startswith(b"\x89PNG\r\n\x1a\n"):
+            cap_file = ev_dir / "desktop-screencap.png"
+            cap_file.write_bytes(bytes(screencap_bytes))
+            written_paths["screencap"] = str(cap_file)
+
+        if manifest is not None:
+            sanitized_manifest = sanitize_uml_value(manifest, forbidden_literals=forbidden_literals)
+            manifest_file = ev_dir / "candidate-manifest.json"
+            manifest_file.write_text(
+                json.dumps(sanitized_manifest, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            written_paths["candidate_manifest"] = str(manifest_file)
+
+    if getattr(args, "output_root", None) and getattr(args, "output", None):
+        out_file = output_path(args.output_root, args.output)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(
+            json.dumps(sanitized_report, ensure_ascii=True, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        written_paths["output"] = str(out_file)
+
+    if getattr(args, "walkcheck", None) and getattr(args, "output_root", None):
+        walk_file = output_path(args.output_root, args.walkcheck, extensions=(".yaml",))
+        walk_file.parent.mkdir(parents=True, exist_ok=True)
+        walk_file.write_text(
+            walkcheck_yaml(args.device_alias, sanitized_report.get("instance_alias", "instance-auto")),
+            encoding="utf-8",
+        )
+        written_paths["walkcheck"] = str(walk_file)
+
+    return sanitized_report, written_paths
+
+
+def check_uml(
+    args,
+    *,
+    adb_factory=None,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+    run_token_factory=None,
+    default_seed_resolver=resolve_default_debian_seed,
+):
+    started = clock_fn()
+    device_alias = alias(getattr(args, "device_alias", None) or "device-4k")
+    forbidden_literals = []
+    if getattr(args, "serial", None):
+        forbidden_literals.append(str(args.serial))
+
+    uml_missing = []
+
+    def note_uml_missing(item_id, reason, remediation):
+        entry = {"id": item_id, "reason": reason, "remediation": remediation}
+        if entry not in uml_missing:
+            uml_missing.append(entry)
+
+    preconditions = {
+        "qa_package_valid": False,
+        "device_ready": False,
+        "host_page_size": None,
+        "stayon_usb_applied": False,
+        "apks_verified": False,
+        "seed_ready": False,
+        "residual_before_count": None,
+        "logcat_cleared": False,
+    }
+    report = {
+        "schema_version": 2,
+        "kind": "gui_desktop_acceptance",
+        "strategy": "uml",
+        "device_alias": device_alias,
+        "instance_alias": "instance-" + str(args.instance_id)[:8] if getattr(args, "instance_id", None) else "instance-auto",
+        "package": getattr(args, "package", None),
+        "profile": PROFILE,
+        "phase": getattr(args, "phase", "full"),
+        "bench_seconds": int(getattr(args, "bench_seconds", 20)),
+        "renderer": "2D software (Pixman)",
+        "gpu_acceleration_claimed": False,
+        "serials_recorded": False,
+        "tokens_recorded": False,
+        "models_recorded": False,
+        "preconditions": preconditions,
+        "sections": {},
+        "missing": uml_missing,
+        "blocked_reason": None,
+        "failure_reason": None,
+        "probe_result_source": None,
+        "logcat_summary": {},
+        "passed": False,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    manifest = {
+        "device_alias": device_alias,
+        "package": getattr(args, "package", None),
+        "runner_sha256": qa_guard.sha256_file(Path(__file__)),
+        "timestamp_utc": report["timestamp_utc"],
+    }
+    logcat_summary_lines = []
+    screencap_bytes = None
+
+    def finish_uml(exit_code):
+        report["passed"] = exit_code == 0
+        report["seconds"] = round(max(0.0, clock_fn() - started), 3)
+        sanitized, paths = _write_uml_outputs(
+            args,
+            report,
+            logcat_lines=logcat_summary_lines,
+            screencap_bytes=screencap_bytes,
+            manifest=manifest,
+            forbidden_literals=tuple(forbidden_literals),
+        )
+        print(json.dumps({
+            "exit": exit_code,
+            "strategy": "uml",
+            "passed": sanitized["passed"],
+            "blocked_reason": sanitized.get("blocked_reason"),
+            "failure_reason": sanitized.get("failure_reason"),
+            "sections": {k: v.get("status") for k, v in sanitized.get("sections", {}).items()},
+            "outputs": paths,
+        }, sort_keys=True))
+        return exit_code
+
+    # 1. Validate isolated QA package
+    try:
+        target = validate_uml_qa_package(getattr(args, "package", None))
+        preconditions["qa_package_valid"] = True
+        report["package"] = target.app_package
+        manifest["package"] = target.app_package
+        manifest["test_package"] = target.test_package
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        note_uml_missing("qa-package", str(error), "Pass an isolated QA package like --package io.github.nyzeep.orchestella.qa.w04.")
+        return finish_uml(2)
+
+    # 2. Resolve ADB + device
+    try:
+        if adb_factory is not None:
+            adb, counts = adb_factory(args)
+        else:
+            adb_bin = find_uml_adb(getattr(args, "adb", None))
+            resolved_serial, counts = resolve_uml_device(adb_bin, getattr(args, "serial", None))
+            adb = UmlAdb(adb_bin, resolved_serial)
+        if getattr(adb, "serial", None):
+            forbidden_literals.append(str(adb.serial))
+        if isinstance(counts, dict):
+            for hint in counts.get("redaction_hints") or ():
+                if isinstance(hint, str) and len(hint) >= 4:
+                    forbidden_literals.append(hint)
+        preconditions["device_ready"] = True
+        report["device_counts"] = {"ready_devices": int(counts.get("ready_devices", 1)) if isinstance(counts, dict) else 1}
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        note_uml_missing("adb-device", str(error), "Connect a 4 KB authorized ADB device (pass --serial/--adb-serial if multiple devices).")
+        return finish_uml(2)
+
+    # 3. Verify host page size == 4096
+    try:
+        rc_pg, out_pg, _ = adb.run(["shell", "getconf", "PAGESIZE"], timeout=15)
+        if rc_pg != 0:
+            raise Rejected("HOST_PAGE_SIZE_QUERY_FAILED")
+        page_size = validate_uml_page_size(out_pg)
+        preconditions["host_page_size"] = page_size
+        manifest["host_page_size"] = page_size
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        note_uml_missing("host-page-size", str(error), "W04.05 requires a 4 KB (4096 byte) ARM64 Android device.")
+        return finish_uml(2)
+
+    # 4. Stay awake over USB
+    rc_stay, _, _ = adb.run(["shell", "svc", "power", "stayon", "usb"], timeout=15)
+    preconditions["stayon_usb_applied"] = rc_stay == 0
+
+    # 5. Optional incremental APK install & SHA-256 verification
+    try:
+        apk_manifest = install_uml_apks(
+            adb,
+            target,
+            app_apk=getattr(args, "app_apk", None),
+            test_apk=getattr(args, "test_apk", None),
+            skip_install=bool(getattr(args, "skip_install", False)),
+        )
+        preconditions["apks_verified"] = True
+        manifest.update(apk_manifest)
+        report["apk_sha256"] = apk_manifest.get("app_apk_sha256")
+        report["test_apk_sha256"] = apk_manifest.get("test_apk_sha256")
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        note_uml_missing("apk-candidate", str(error), "Provide matching qa.w04 app/test APKs or ensure qa.w04 is installed.")
+        return finish_uml(2)
+
+    # 6. Debian 13 rootfs seed staging / reuse
+    try:
+        explicit_seed = getattr(args, "seed", None)
+        reuse_pkg = getattr(args, "reuse_from_package", None)
+        effective_seed = explicit_seed
+        if effective_seed is None and reuse_pkg is None:
+            # Prefer existing target seed if present when no explicit --seed was given;
+            # fall back to default local seed if target lacks one.
+            if _app_file_sha256(adb, target.app_package, UML_DEBIAN_SEED_REL) is None:
+                effective_seed = default_seed_resolver()
+        seed_info = ensure_debian_rootfs_seed(
+            adb,
+            target.app_package,
+            seed_path=effective_seed,
+            reuse_from_package=reuse_pkg,
+        )
+        preconditions["seed_ready"] = True
+        preconditions["seed"] = seed_info
+        manifest["seed_sha256"] = seed_info.get("seed_sha256")
+        report["seed_sha256"] = seed_info.get("seed_sha256")
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        note_uml_missing("debian-seed", str(error), "Provide --seed <debian-13-rootfs.tar.xz> or --reuse-from-package io.github.nyzeep.orchestella.qa.w03.")
+        return finish_uml(2)
+
+    # 7. Pre-run zero residual process gate
+    try:
+        residuals_before = find_uml_residual_processes(_query_uml_ps(adb))
+        preconditions["residual_before_count"] = len(residuals_before)
+        preconditions["residual_before_processes"] = residuals_before
+        if residuals_before:
+            report["blocked_reason"] = "RESIDUAL_PROCESSES_BEFORE_RUN"
+            note_uml_missing("residual-before", "RESIDUAL_PROCESSES_BEFORE_RUN", "Stop lingering UML/Wayland/relay processes before starting acceptance.")
+            return finish_uml(2)
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        return finish_uml(2)
+
+    # 8. Clear logcat buffer
+    rc_lc, _, _ = adb.run(["logcat", "-c"], timeout=15)
+    preconditions["logcat_cleared"] = rc_lc == 0
+
+    # 9. Run W04DesktopAcceptanceProbe instrumentation
+    run_token = run_token_factory() if run_token_factory is not None else secrets.token_hex(16)
+    inst_argv = build_uml_instrument_argv(
+        target,
+        run_token=run_token,
+        phase=getattr(args, "phase", "full"),
+        bench_seconds=getattr(args, "bench_seconds", 20),
+        instance_id=getattr(args, "instance_id", None),
+    )
+    inst_timeout = max(300, int(getattr(args, "deadline", 1800)))
+    try:
+        rc_inst, out_inst, _err_inst = adb.run(inst_argv, timeout=inst_timeout)
+    except Rejected as error:
+        report["blocked_reason"] = str(error)
+        return finish_uml(2)
+
+    # Retrieve probe JSON (instrumentation stdout with fallback to app-private result file)
+    probe_payload, source = parse_w04_probe_result(out_inst)
+    if probe_payload is None:
+        rc_fb, out_fb, _ = adb.run(
+            ["shell", "run-as", target.app_package, "cat", UML_PROBE_RESULT_FALLBACK_PATH],
+            timeout=30,
+        )
+        if rc_fb == 0:
+            probe_payload, source = parse_w04_probe_result(out_inst, fallback_json_text=out_fb)
+    report["probe_result_source"] = source
+    report["instrumentation_exit_code"] = rc_inst
+
+    if isinstance(probe_payload, dict) and probe_payload.get("instance_id"):
+        report["instance_alias"] = "instance-" + str(probe_payload["instance_id"])[:8]
+
+    # Best-effort screencap for evidence directory: prefer live DesktopActivity ready capture
+    # written by W04DesktopAcceptanceProbe before clean shutdown (transferred as ASCII base64
+    # to avoid run-as PTY CRLF corruption), else fall back to device screencap.
+    if getattr(args, "evidence_dir", None):
+        with suppress(Exception):
+            rc_probe_cap, b64_probe_cap, _ = adb.run(
+                ["shell", "run-as", target.app_package, "base64", "files/w04-desktop-ready.png"],
+                timeout=30,
+            )
+            if rc_probe_cap == 0 and b64_probe_cap and b64_probe_cap.strip():
+                decoded_png = base64.b64decode("".join(b64_probe_cap.split()), validate=False)
+                if decoded_png.startswith(b"\x89PNG\r\n\x1a\n"):
+                    screencap_bytes = decoded_png
+        if screencap_bytes is None:
+            with suppress(Exception):
+                rc_cap, raw_cap, _ = adb.run_bytes(["exec-out", "screencap", "-p"], timeout=30)
+                if rc_cap == 0 and isinstance(raw_cap, (bytes, bytearray)):
+                    screencap_bytes = bytes(raw_cap)
+
+    # 10. Capture full logcat and parse structured lines + crash scan
+    rc_dump, raw_logcat, _ = adb.run(["logcat", "-d"], timeout=60)
+    logcat_info = parse_uml_logcat(raw_logcat if rc_dump == 0 else "", target.app_package)
+    logcat_summary_lines = list(logcat_info.pop("summary_lines", ()))
+    report["logcat_summary"] = logcat_info
+
+    # 11. Post-run residual process gate (initial wait + retry up to 10s)
+    residuals_after = poll_uml_residual_after(
+        adb,
+        initial_wait=2.0,
+        max_wait=10.0,
+        poll_interval=1.0,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+    )
+
+    # 12. Evaluate structured acceptance criteria
+    evaluation = evaluate_uml_acceptance(
+        probe_payload,
+        logcat_info,
+        residuals_after,
+        expected_run_token=run_token,
+        bench_seconds=int(getattr(args, "bench_seconds", 20)),
+    )
+    report["sections"] = evaluation["sections"]
+    report["failure_reason"] = evaluation["failure_reason"]
+    if isinstance(probe_payload, dict):
+        report["probe_payload"] = probe_payload
+    exit_code = 0 if evaluation["passed"] else 1
+    return finish_uml(exit_code)
+
+
+def normalize_argv(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] not in ("check", "emit-walkcheck", "-h", "--help") and raw[0].startswith("-"):
+        return ["check", *raw]
+    return raw
+
+
+def build_parser():
     parser = argparse.ArgumentParser(prog="gui_desktop_acceptance", description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
 
-    def common(command):
-        command.add_argument("--device-alias", required=True)
-        command.add_argument("--output-root", required=True,
-                             help="explicit absolute evidence output root (outside the repo)")
-        command.add_argument("--output", required=True, help="new relative evidence/*.json path")
-        command.add_argument("--walkcheck", help="optional relative *.yaml path for the manual checklist")
-
     check_command = sub.add_parser("check")
-    common(check_command)
-    check_command.add_argument("--adb", required=True)
-    check_command.add_argument("--serial", required=True)
-    check_command.add_argument("--instance-id", required=True)
-    check_command.add_argument("--bridge-token", required=True)
+    check_command.add_argument("--strategy", choices=("qemu", "uml"), default="qemu",
+                               help="acceptance strategy: qemu (legacy G-08) or uml (W04.05 4 KB device probe)")
+    check_command.add_argument("--device-alias", default="device-4k")
+    check_command.add_argument("--output-root", default=None,
+                               help="explicit absolute evidence output root (outside the repo)")
+    check_command.add_argument("--output", default=None, help="new relative evidence/*.json path")
+    check_command.add_argument("--walkcheck", default=None,
+                               help="optional relative *.yaml path for the manual checklist")
+    check_command.add_argument("--adb", default=None)
+    check_command.add_argument("--serial", "--adb-serial", dest="serial", default=None,
+                               help="target ADB device serial (auto-detected on single device under --strategy uml)")
+    check_command.add_argument("--instance-id", default=None,
+                               help="target instance UUID (required for qemu; optional for uml)")
+    check_command.add_argument("--bridge-token", default=None,
+                               help="64-hex bridge token (required for qemu; unused for uml)")
     check_command.add_argument("--package", default=PACKAGE,
                                help="target Android applicationId to inspect")
+    check_command.add_argument("--app-apk", default=None,
+                               help="optional app APK path for SHA-256 binding and incremental install (--strategy uml)")
+    check_command.add_argument("--test-apk", default=None,
+                               help="optional instrumentation test APK path (--strategy uml)")
+    check_command.add_argument("--seed", default=None,
+                               help="optional local Debian 13 rootfs seed path (--strategy uml)")
+    check_command.add_argument("--reuse-from-package", default=None,
+                               help="optional QA package to read-only copy Debian 13 rootfs seed from (--strategy uml)")
+    check_command.add_argument("--evidence-dir", default=None,
+                               help="optional evidence archive directory (--strategy uml)")
+    check_command.add_argument("--phase", default="full",
+                               help="probe phase passed to W04DesktopAcceptanceProbe (--strategy uml)")
+    check_command.add_argument("--bench-seconds", type=int, default=20,
+                               help="benchmark window seconds passed to W04DesktopAcceptanceProbe (--strategy uml)")
     check_command.add_argument("--sections", default="all",
                                help="comma list of profile,compositor,display,capture,audio,gpu")
     check_command.add_argument("--fail-fast", action="store_true")
@@ -1313,10 +2852,19 @@ def main(argv=None):
     check_command.add_argument("--hello-timeout", type=float, default=6.0)
 
     walk_command = sub.add_parser("emit-walkcheck")
-    common(walk_command)
+    walk_command.add_argument("--device-alias", default="device-4k")
+    walk_command.add_argument("--output-root", required=True,
+                              help="explicit absolute evidence output root (outside the repo)")
+    walk_command.add_argument("--output", required=True, help="new relative evidence/*.yaml path")
+    walk_command.add_argument("--walkcheck", default=None,
+                              help="optional relative *.yaml path for the manual checklist")
     walk_command.add_argument("--instance-id", default=None)
+    return parser
 
-    args = parser.parse_args(argv)
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(normalize_argv(argv))
     try:
         if args.operation == "check":
             return check(args)

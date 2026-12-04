@@ -3660,7 +3660,7 @@ ORCHESTELLA_FEATURE_0FE8E37C15A278A3
 ORCHESTELLA_FEATURE_251B22C0F3EC085C
     chmod 0644 "$1/usr/local/lib/orchestella/inputs.json.next" || return 1
     mv "$1/usr/local/lib/orchestella/inputs.json.next" "$1/usr/local/lib/orchestella/inputs.json" || return 1
-    cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_CFEC2F0E26607B05' || return 1
+    cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_2E6BF988E31EC413' || return 1
 #!/bin/sh
 # Bootstrap only Debian 13/Ubuntu 24.04 ARM64, after the mandatory baseline.
 # No init changes, host operations, service auto-enable, or unknown downloads.
@@ -3691,10 +3691,51 @@ response() {
     printf '{"version":1,"profile":"%s","state":"%s","installed":false,"reason":"%s","phase":"%s","generation":"none","input":{"keyboard":false,"unicodeText":false,"pointer":false},"authenticationConfigured":false}\n' "$profile" "$1" "$2" "$3"
 }
 write_state() {
-    response "$1" "$2" "$3" > "$state.tmp" && mv -f "$state.tmp" "$state"
+    response "$1" "$2" "$3" > "$state.tmp.$$" && mv -f "$state.tmp.$$" "$state"
 }
 case "${1:-}" in
-    status) if [ -f "$state" ]; then cat "$state"; else response planned python3-unavailable none; fi; exit 0 ;;
+    status)
+        if [ -f "$state" ]; then
+            if grep -Fq '"state":"installing"' "$state" 2>/dev/null; then
+                stale=1
+                lock_live=0
+                if [ -d "$LOCK" ]; then
+                    owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
+                    case "$owner" in ''|*[!0-9]*) owner=0 ;; esac
+                    if [ "$owner" -gt 0 ] && kill -0 "$owner" 2>/dev/null; then
+                        lock_live=1
+                    else
+                        group="$(cat "$LOCK/pgrp" 2>/dev/null || true)"
+                        case "$group" in ''|*[!0-9]*) group=0 ;; esac
+                        if [ "$group" -gt 0 ] && ps -o stat= -g "$group" 2>/dev/null | grep -Eq '^[[:space:]]*[^Z[:space:]]'; then
+                            lock_live=1
+                        fi
+                    fi
+                    if [ "$lock_live" -eq 1 ]; then
+                        lock_profile="$(cat "$LOCK/profile" 2>/dev/null || true)"
+                        if [ -z "$lock_profile" ] || [ "$lock_profile" = "$profile" ]; then
+                            stale=0
+                        fi
+                    fi
+                fi
+                if [ "$stale" -eq 1 ] && grep -Fq '"state":"installing"' "$state" 2>/dev/null; then
+                    if [ "$lock_live" -eq 0 ] && [ -d "$LOCK" ]; then
+                        rm -f "$LOCK/pid" "$LOCK/profile" "$LOCK/cancel" "$LOCK/pgrp"
+                        rmdir "$LOCK" 2>/dev/null || true
+                    fi
+                    if write_state failed interrupted recovery-required 2>/dev/null; then
+                        cat "$state"
+                    else
+                        response failed interrupted recovery-required
+                    fi
+                    exit 0
+                fi
+            fi
+            cat "$state"
+        else
+            response planned python3-unavailable none
+        fi
+        exit 0 ;;
     cancel)
         if [ -d "$LOCK" ]; then
             [ "$(cat "$LOCK/profile" 2>/dev/null || true)" = "$profile" ] || { response failed busy bootstrap; exit 1; }
@@ -3718,7 +3759,8 @@ case "${1:-}" in
             rmdir "$LOCK" && mkdir "$LOCK" || { response failed busy bootstrap; exit 1; }
         fi
         printf '%s\n' "$profile" > "$LOCK/profile"
-        write_state installing none waiting-for-base || { rmdir "$LOCK" 2>/dev/null || true; response failed disk-full bootstrap; exit 1; }
+        printf '%s\n' "$$" > "$LOCK/pid"
+        write_state installing none waiting-for-base || { rm -f "$LOCK/pid" "$LOCK/profile"; rmdir "$LOCK" 2>/dev/null || true; response failed disk-full bootstrap; exit 1; }
         # Every inherited control descriptor is closed by these redirects.
         if [ -n "$ROOT" ]; then
             setsid /bin/sh "$PAYLOAD/bootstrap-python.sh" --test-root "$ROOT" --test-runner "$RUNNER" worker "$profile" </dev/null >/dev/null 2>&1 &
@@ -3812,8 +3854,6 @@ run_step apt-get -o Acquire::Retries=0 -o Acquire::AllowInsecureRepositories=fal
 run_step apt-get -o DPkg::Lock::Timeout=30 -o Acquire::Retries=0 -o APT::Get::AllowUnauthenticated=false --yes --no-install-recommends install python3
 check_cancel
 command -v python3 >/dev/null 2>&1 || failure python3-unavailable bootstrap
-cleanup
-trap - EXIT INT TERM HUP
 if [ -n "$ROOT" ]; then
     python3 -B "$PAYLOAD/profilectl.py" --test-root "$ROOT" --test-runner "$RUNNER" install "$profile" </dev/null >/dev/null 2>&1
 else
@@ -3823,8 +3863,10 @@ code="$?"
 if [ "$code" -ne 0 ] && [ ! -f "$DIR/$profile.json" ]; then
     write_state failed profilectl-handoff-failed bootstrap-python
 fi
+cleanup
+trap - EXIT INT TERM HUP
 exit "$code"
-ORCHESTELLA_FEATURE_CFEC2F0E26607B05
+ORCHESTELLA_FEATURE_2E6BF988E31EC413
     chmod 0755 "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" "$1/usr/local/lib/orchestella/bootstrap-python.sh" || return 1
     cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_1D31A68781BAD5E5' || return 1
@@ -4184,7 +4226,7 @@ if __name__ == "__main__":
 ORCHESTELLA_FEATURE_3B766B91CAA9F153
     chmod 0755 "$1/usr/local/lib/orchestella/rootless-probe.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/rootless-probe.py.next" "$1/usr/local/lib/orchestella/rootless-probe.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/display-relay.py.next" <<'ORCHESTELLA_FEATURE_612DBA92D07A9F87' || return 1
+    cat > "$1/usr/local/lib/orchestella/display-relay.py.next" <<'ORCHESTELLA_FEATURE_571C4A616F114C93' || return 1
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Original authenticated private display relay (Python >= 3.9, Linux).
@@ -4202,6 +4244,7 @@ failed RFB session; malformed/auth-rejected preambles recover on the same displa
 import argparse
 from dataclasses import dataclass
 import hmac
+import json
 import os
 import pwd
 import re
@@ -4230,6 +4273,590 @@ AUTH_TIMEOUT = 10.0
 WRITE_TIMEOUT = 10.0
 READY = b"ORCHESTELLA/DISPLAY READY 1\n"
 PREAMBLE = b"ORCHESTELLA/DISPLAY 1 "
+MAX_KEYMAP_CODEPOINTS = 120
+
+
+def _is_valid_xkb_codepoint(cp):
+    return (
+        isinstance(cp, int)
+        and not isinstance(cp, bool)
+        and 0x20 <= cp <= 0x10FFFF
+        and not (0x7F <= cp <= 0x9F)
+        and not (0xD800 <= cp <= 0xDFFF)
+    )
+
+
+def build_xkb_keymap(codepoints):
+    """Build a NUL-terminated XKB keymap for up to 120 deduplicated Unicode scalar values."""
+    unique = []
+    seen = set()
+    for cp in codepoints:
+        if not _is_valid_xkb_codepoint(cp) or cp in seen:
+            continue
+        seen.add(cp)
+        unique.append(cp)
+        if len(unique) >= MAX_KEYMAP_CODEPOINTS:
+            break
+    if not unique:
+        return b""
+    maximum = 8 + len(unique)
+    keycodes = "\n".join(f"    <K{idx}> = {8 + idx};" for idx in range(1, len(unique) + 1))
+    symbols = "\n".join(f"    key <K{idx}> {{ [ U{cp:04X} ] }};" for idx, cp in enumerate(unique, 1))
+    text = (
+        "xkb_keymap {\n"
+        'xkb_keycodes "(unnamed)" {\n'
+        "    minimum = 8;\n"
+        f"    maximum = {maximum};\n"
+        f"{keycodes}\n"
+        "};\n"
+        'xkb_types "(unnamed)" { include "complete" };\n'
+        'xkb_compatibility "(unnamed)" { include "complete" };\n'
+        'xkb_symbols "(unnamed)" {\n'
+        f"{symbols}\n"
+        "};\n"
+        "};\n"
+    )
+    return text.encode("utf-8") + b"\x00"
+
+
+_RFB_VERSION = 0
+_RFB_SECURITY = 1
+_RFB_CLIENT_INIT = 2
+_RFB_ACTIVE = 3
+_RFB_PASSTHROUGH = 4
+_RFB_SUPPORTED_VERSIONS = (b"RFB 003.008\n", b"RFB 003.007\n")
+_RFB_MAX_ENCODINGS = 1024
+_RFB_MAX_CUT_TEXT = 4 * 1024 * 1024
+
+
+class RfbUnicodeKeyFilter:
+    """RFC 6143 C2S framing filter that intercepts non-Latin-1 Unicode KeyEvents."""
+
+    def __init__(self, inject_cb, on_forward=None):
+        self._inject_cb = inject_cb
+        self._on_forward = on_forward
+        self._state = _RFB_VERSION
+        self._buf = bytearray()
+        self._skip_passthrough = 0
+        self._pending_cps = []
+        self._pending_raw = bytearray()
+        self._pending_forward = bytearray()
+        self._suppressed = {}
+        self._batch_unmatched = {}
+        self._out = bytearray()
+
+    def _emit_forward(self, data):
+        if not data:
+            return
+        chunk = bytes(data)
+        if self._on_forward is not None:
+            self._on_forward(chunk)
+        self._out.extend(chunk)
+
+    def _flush_pending_forward(self):
+        if self._pending_forward:
+            self._emit_forward(self._pending_forward)
+            self._pending_forward.clear()
+
+    def _flush_unicode_batch(self):
+        if not self._pending_cps:
+            return
+        self._flush_pending_forward()
+        batch = list(self._pending_cps)
+        raw = bytes(self._pending_raw)
+        unmatched = dict(self._batch_unmatched)
+        self._pending_cps.clear()
+        self._pending_raw.clear()
+        self._batch_unmatched.clear()
+        ok = False
+        try:
+            ok = bool(self._inject_cb(batch))
+        except Rejected:
+            raise
+        except Exception:
+            ok = False
+        if not ok:
+            for keysym, count in unmatched.items():
+                remaining = self._suppressed.get(keysym, 0) - count
+                if remaining > 0:
+                    self._suppressed[keysym] = remaining
+                else:
+                    self._suppressed.pop(keysym, None)
+            self._pending_forward.extend(raw)
+
+    def _enter_passthrough(self, extra=b""):
+        self._flush_unicode_batch()
+        self._state = _RFB_PASSTHROUGH
+        if self._buf:
+            self._pending_forward.extend(self._buf)
+            self._buf.clear()
+        if extra:
+            self._pending_forward.extend(extra)
+
+    def feed(self, data):
+        self._out.clear()
+        if not data:
+            return b""
+        if self._state == _RFB_PASSTHROUGH:
+            self._emit_forward(data)
+            return bytes(self._out)
+
+        view = memoryview(data)
+        offset = 0
+        total = len(view)
+
+        while offset < total:
+            if self._state == _RFB_PASSTHROUGH:
+                self._pending_forward.extend(view[offset:])
+                offset = total
+                break
+
+            if self._state == _RFB_VERSION:
+                need = 12 - len(self._buf)
+                take = min(need, total - offset)
+                self._buf.extend(view[offset:offset + take])
+                offset += take
+                if not any(version.startswith(self._buf) for version in _RFB_SUPPORTED_VERSIONS):
+                    self._enter_passthrough(view[offset:])
+                    offset = total
+                    break
+                if len(self._buf) < 12:
+                    break
+                self._pending_forward.extend(self._buf)
+                self._buf.clear()
+                self._state = _RFB_SECURITY
+                continue
+
+            if self._state == _RFB_SECURITY:
+                sec_type = view[offset]
+                self._pending_forward.append(sec_type)
+                offset += 1
+                if sec_type == 1:
+                    self._state = _RFB_CLIENT_INIT
+                else:
+                    self._enter_passthrough(view[offset:])
+                    offset = total
+                    break
+                continue
+
+            if self._state == _RFB_CLIENT_INIT:
+                self._pending_forward.append(view[offset])
+                offset += 1
+                self._state = _RFB_ACTIVE
+                continue
+
+            # _RFB_ACTIVE
+            if self._skip_passthrough > 0:
+                take = min(self._skip_passthrough, total - offset)
+                self._pending_forward.extend(view[offset:offset + take])
+                offset += take
+                self._skip_passthrough -= take
+                continue
+
+            self._buf.extend(view[offset:])
+            offset = total
+            self._drain_active_buffer()
+
+        self._flush_pending_forward()
+        self._flush_unicode_batch()
+        self._flush_pending_forward()
+        return bytes(self._out)
+
+    def _drain_active_buffer(self):
+        while self._buf:
+            if self._skip_passthrough > 0:
+                take = min(self._skip_passthrough, len(self._buf))
+                self._pending_forward.extend(self._buf[:take])
+                del self._buf[:take]
+                self._skip_passthrough -= take
+                continue
+
+            msg_type = self._buf[0]
+            if msg_type == 0:  # SetPixelFormat (20B)
+                if len(self._buf) < 20:
+                    return
+                self._flush_unicode_batch()
+                self._pending_forward.extend(self._buf[:20])
+                del self._buf[:20]
+            elif msg_type == 2:  # SetEncodings (4 + 4*n)
+                if len(self._buf) < 4:
+                    return
+                _t, _pad, num_encodings = struct.unpack_from("!BBH", self._buf, 0)
+                if num_encodings > _RFB_MAX_ENCODINGS:
+                    self._enter_passthrough()
+                    return
+                self._flush_unicode_batch()
+                self._pending_forward.extend(self._buf[:4])
+                del self._buf[:4]
+                self._skip_passthrough = 4 * num_encodings
+            elif msg_type == 3:  # FramebufferUpdateRequest (10B)
+                if len(self._buf) < 10:
+                    return
+                self._flush_unicode_batch()
+                self._pending_forward.extend(self._buf[:10])
+                del self._buf[:10]
+            elif msg_type == 4:  # KeyEvent (8B)
+                if len(self._buf) < 8:
+                    return
+                packet = bytes(self._buf[:8])
+                del self._buf[:8]
+                _t, down, _pad, keysym = struct.unpack("!BBHI", packet)
+                cp = keysym & 0x001FFFFF
+                is_unicode = (
+                    0x01000100 <= keysym <= 0x0110FFFF
+                    and 0x100 <= cp <= 0x10FFFF
+                    and not (0xD800 <= cp <= 0xDFFF)
+                )
+                if is_unicode:
+                    if down != 0:
+                        self._flush_pending_forward()
+                        self._pending_cps.append(cp)
+                        self._pending_raw.extend(packet)
+                        self._suppressed[keysym] = self._suppressed.get(keysym, 0) + 1
+                        self._batch_unmatched[keysym] = self._batch_unmatched.get(keysym, 0) + 1
+                    elif self._suppressed.get(keysym, 0) > 0:
+                        remaining = self._suppressed[keysym] - 1
+                        if remaining > 0:
+                            self._suppressed[keysym] = remaining
+                        else:
+                            del self._suppressed[keysym]
+                        batch_rem = self._batch_unmatched.get(keysym, 0)
+                        if batch_rem > 1:
+                            self._batch_unmatched[keysym] = batch_rem - 1
+                        elif batch_rem == 1:
+                            del self._batch_unmatched[keysym]
+                        if self._pending_cps:
+                            self._pending_raw.extend(packet)
+                    else:
+                        self._flush_unicode_batch()
+                        self._pending_forward.extend(packet)
+                else:
+                    self._flush_unicode_batch()
+                    self._pending_forward.extend(packet)
+            elif msg_type == 5:  # PointerEvent (6B)
+                if len(self._buf) < 6:
+                    return
+                self._flush_unicode_batch()
+                self._pending_forward.extend(self._buf[:6])
+                del self._buf[:6]
+            elif msg_type == 6:  # ClientCutText (8B header + abs(signed_len))
+                if len(self._buf) < 8:
+                    return
+                signed_len = struct.unpack_from("!B3xi", self._buf, 0)[1]
+                body_len = abs(signed_len)
+                if body_len > _RFB_MAX_CUT_TEXT:
+                    self._enter_passthrough()
+                    return
+                self._flush_unicode_batch()
+                self._pending_forward.extend(self._buf[:8])
+                del self._buf[:8]
+                self._skip_passthrough = body_len
+            else:
+                self._enter_passthrough()
+                return
+
+
+_WL_DISPLAY_ID = 1
+_WL_REGISTRY_ID = 2
+_WL_INIT_SYNC_ID = 3
+_WL_SEAT_ID = 4
+_WL_VK_MANAGER_ID = 5
+_WL_VK_ID = 6
+_WL_FIRST_DYNAMIC_ID = 7
+
+_WL_DISPLAY_SYNC = 0
+_WL_DISPLAY_GET_REGISTRY = 1
+_WL_DISPLAY_EVENT_ERROR = 0
+_WL_DISPLAY_EVENT_DELETE_ID = 1
+_WL_REGISTRY_BIND = 0
+_WL_REGISTRY_EVENT_GLOBAL = 0
+_WL_CALLBACK_EVENT_DONE = 0
+_WL_VK_MGR_CREATE = 0
+_WL_VK_KEYMAP = 0
+_WL_VK_KEY = 1
+_WL_VK_MODIFIERS = 2
+_WL_VK_DESTROY = 3
+_WL_KEYMAP_FORMAT_XKB_V1 = 1
+_WAYLAND_DISPLAY_RE = re.compile(r"^wayland-[0-9]{1,4}$")
+
+
+def _wl_pack_string(text):
+    raw = text.encode("utf-8") + b"\x00"
+    pad = (-len(raw)) % 4
+    return struct.pack("=I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _wl_pack_message(obj_id, opcode, payload=b""):
+    size = 8 + len(payload)
+    return struct.pack("=II", obj_id, (size << 16) | opcode) + payload
+
+
+def _read_wayland_display_name(runtime_fd, uid):
+    orch_fd = None
+    json_fd = None
+    try:
+        orch_fd = _checked_directory("orchestella", uid, 0o700, runtime_fd)
+        json_fd = os.open("desktop-clients.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=orch_fd)
+        info = os.fstat(json_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > 4096:
+            return "wayland-0"
+        raw = os.read(json_fd, 4097)
+        if len(raw) > 4096:
+            return "wayland-0"
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, dict):
+            for key in ("wayland_display", "display"):
+                candidate = parsed.get(key)
+                if isinstance(candidate, str) and _WAYLAND_DISPLAY_RE.fullmatch(candidate):
+                    return candidate
+        return "wayland-0"
+    except (OSError, Rejected, ValueError, TypeError, UnicodeError):
+        return "wayland-0"
+    finally:
+        if json_fd is not None:
+            os.close(json_fd)
+        if orch_fd is not None:
+            os.close(orch_fd)
+
+
+def _connect_private_wayland(timeout=1.0):
+    uid = os.geteuid()
+    gid = os.getegid()
+    if uid < 1000 or gid == 0:
+        raise Rejected("worker-identity")
+    directories = []
+    sock = None
+    try:
+        directories.append(_checked_directory("/run", 0))
+        directories.append(_checked_directory("user", 0, dir_fd=directories[-1]))
+        directories.append(_checked_directory(str(uid), uid, 0o700, directories[-1]))
+        display_name = _read_wayland_display_name(directories[-1], uid)
+        info = os.stat(display_name, dir_fd=directories[-1], follow_symlinks=False)
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid
+                or stat.S_IMODE(info.st_mode) & 0o002 or info.st_nlink != 1):
+            raise Rejected("wayland-socket-permissions")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect("/proc/self/fd/" + str(directories[-1]) + "/" + display_name)
+        _pid, peer_uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if peer_uid != uid:
+            raise Rejected("wayland-socket-peer")
+        return sock
+    except BaseException:
+        if sock is not None:
+            sock.close()
+        raise
+    finally:
+        for fd in reversed(directories):
+            os.close(fd)
+
+
+class WaylandVirtualKeyboard:
+    """Pure-stdlib Wayland zwp_virtual_keyboard_v1 client for Unicode text injection."""
+
+    def __init__(self, socket_factory=None, sync_timeout=1.0, post_flush_settle=0.025):
+        self._socket_factory = socket_factory
+        self._sync_timeout = sync_timeout
+        self.post_flush_settle = post_flush_settle
+        self._sock = None
+        self._rx_buf = bytearray()
+        self._globals = {}
+        self._next_id = _WL_FIRST_DYNAMIC_ID
+        self._free_ids = []
+        self._keymap_map = {}
+
+    def _alloc_id(self):
+        if self._free_ids:
+            return self._free_ids.pop()
+        obj_id = self._next_id
+        self._next_id += 1
+        return obj_id
+
+    def _read_until_callback(self, target_cb_id):
+        deadline = time.monotonic() + self._sync_timeout
+        done = False
+        cmsg_space = socket.CMSG_SPACE(16 * struct.calcsize("=i"))
+        while True:
+            while len(self._rx_buf) >= 8:
+                obj_id, size_op = struct.unpack_from("=II", self._rx_buf, 0)
+                size = size_op >> 16
+                opcode = size_op & 0xFFFF
+                if size < 8 or size % 4 != 0:
+                    raise OSError("wayland-invalid-message")
+                if len(self._rx_buf) < size:
+                    break
+                payload = bytes(self._rx_buf[8:size])
+                del self._rx_buf[:size]
+                if obj_id == _WL_DISPLAY_ID:
+                    if opcode == _WL_DISPLAY_EVENT_ERROR:
+                        raise OSError("wayland-display-error")
+                    if opcode == _WL_DISPLAY_EVENT_DELETE_ID and len(payload) >= 4:
+                        deleted_id = struct.unpack_from("=I", payload, 0)[0]
+                        if deleted_id >= _WL_FIRST_DYNAMIC_ID:
+                            self._free_ids.append(deleted_id)
+                elif obj_id == _WL_REGISTRY_ID and opcode == _WL_REGISTRY_EVENT_GLOBAL and len(payload) >= 8:
+                    name, str_len = struct.unpack_from("=II", payload, 0)
+                    padded = (str_len + 3) & ~3
+                    if str_len >= 1 and 8 + padded + 4 <= len(payload):
+                        iface = payload[8:8 + str_len - 1].decode("utf-8", errors="ignore")
+                        version = struct.unpack_from("=I", payload, 8 + padded)[0]
+                        self._globals.setdefault(iface, (name, version))
+                elif obj_id == target_cb_id and opcode == _WL_CALLBACK_EVENT_DONE:
+                    done = True
+            if done:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("wayland-sync-timeout")
+            ready, _, _ = select.select([self._sock], [], [], remaining)
+            if not ready:
+                raise TimeoutError("wayland-sync-timeout")
+            chunk, ancdata, _, _ = self._sock.recvmsg(4096, cmsg_space)
+            for level, kind, raw_cmsg in ancdata:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    fd_size = struct.calcsize("=i")
+                    count = len(raw_cmsg) // fd_size
+                    for received_fd in struct.unpack(f"={count}i", raw_cmsg[:count * fd_size]):
+                        try:
+                            os.close(received_fd)
+                        except OSError:
+                            pass
+            if not chunk:
+                raise EOFError("wayland-eof")
+            self._rx_buf.extend(chunk)
+
+    def _ensure_connected(self):
+        if self._sock is not None:
+            return
+        sock = self._socket_factory() if self._socket_factory is not None else _connect_private_wayland(self._sync_timeout)
+        try:
+            sock.settimeout(self._sync_timeout)
+            self._sock = sock
+            self._rx_buf.clear()
+            self._globals.clear()
+            self._next_id = _WL_FIRST_DYNAMIC_ID
+            self._free_ids.clear()
+            self._keymap_map.clear()
+
+            init_wire = (
+                _wl_pack_message(_WL_DISPLAY_ID, _WL_DISPLAY_GET_REGISTRY, struct.pack("=I", _WL_REGISTRY_ID))
+                + _wl_pack_message(_WL_DISPLAY_ID, _WL_DISPLAY_SYNC, struct.pack("=I", _WL_INIT_SYNC_ID))
+            )
+            self._sock.sendall(init_wire)
+            self._read_until_callback(_WL_INIT_SYNC_ID)
+
+            if "wl_seat" not in self._globals or "zwp_virtual_keyboard_manager_v1" not in self._globals:
+                raise OSError("wayland-virtual-keyboard-unavailable")
+
+            seat_name, _seat_ver = self._globals["wl_seat"]
+            vk_mgr_name, _vk_ver = self._globals["zwp_virtual_keyboard_manager_v1"]
+            cb_id = self._alloc_id()
+            bind_wire = (
+                _wl_pack_message(
+                    _WL_REGISTRY_ID, _WL_REGISTRY_BIND,
+                    struct.pack("=I", seat_name) + _wl_pack_string("wl_seat") + struct.pack("=II", 1, _WL_SEAT_ID),
+                )
+                + _wl_pack_message(
+                    _WL_REGISTRY_ID, _WL_REGISTRY_BIND,
+                    struct.pack("=I", vk_mgr_name) + _wl_pack_string("zwp_virtual_keyboard_manager_v1")
+                    + struct.pack("=II", 1, _WL_VK_MANAGER_ID),
+                )
+                + _wl_pack_message(_WL_VK_MANAGER_ID, _WL_VK_MGR_CREATE, struct.pack("=II", _WL_SEAT_ID, _WL_VK_ID))
+                + _wl_pack_message(_WL_DISPLAY_ID, _WL_DISPLAY_SYNC, struct.pack("=I", cb_id))
+            )
+            self._sock.sendall(bind_wire)
+            self._read_until_callback(cb_id)
+        except BaseException:
+            self.close()
+            raise
+
+    def _send_keymap(self, unique_cps):
+        keymap_bytes = build_xkb_keymap(unique_cps)
+        if not keymap_bytes:
+            return
+        fd = os.memfd_create("orchestella-xkb", os.MFD_CLOEXEC)
+        try:
+            view = memoryview(keymap_bytes)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("memfd-write-failed")
+                view = view[written:]
+            os.lseek(fd, 0, os.SEEK_SET)
+            msg = _wl_pack_message(
+                _WL_VK_ID, _WL_VK_KEYMAP,
+                struct.pack("=II", _WL_KEYMAP_FORMAT_XKB_V1, len(keymap_bytes)),
+            )
+            sent = self._sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("=i", fd))])
+            if sent != len(msg):
+                raise OSError("wayland-keymap-short-send")
+        finally:
+            os.close(fd)
+        self._sock.sendall(_wl_pack_message(_WL_VK_ID, _WL_VK_MODIFIERS, struct.pack("=IIII", 0, 0, 0, 0)))
+        self._keymap_map = {cp: idx for idx, cp in enumerate(unique_cps, 1)}
+
+    def _inject_sub_batch(self, sub_batch):
+        self._ensure_connected()
+        if any(cp not in self._keymap_map for cp in sub_batch):
+            unique = list(dict.fromkeys(sub_batch))
+            self._send_keymap(unique)
+        ts = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        wire = bytearray()
+        for cp in sub_batch:
+            keycode = self._keymap_map[cp]
+            wire.extend(_wl_pack_message(_WL_VK_ID, _WL_VK_KEY, struct.pack("=III", ts, keycode, 1)))
+            wire.extend(_wl_pack_message(_WL_VK_ID, _WL_VK_KEY, struct.pack("=III", ts, keycode, 0)))
+        cb_id = self._alloc_id()
+        wire.extend(_wl_pack_message(_WL_DISPLAY_ID, _WL_DISPLAY_SYNC, struct.pack("=I", cb_id)))
+        self._sock.sendall(wire)
+        self._read_until_callback(cb_id)
+
+    def inject_codepoints(self, codepoints):
+        valid = [cp for cp in codepoints if _is_valid_xkb_codepoint(cp)]
+        if not valid:
+            return True
+        sub_batches = []
+        current = []
+        current_unique = set()
+        for cp in valid:
+            if cp not in current_unique and len(current_unique) >= MAX_KEYMAP_CODEPOINTS:
+                sub_batches.append(current)
+                current = []
+                current_unique = set()
+            current.append(cp)
+            current_unique.add(cp)
+        if current:
+            sub_batches.append(current)
+
+        for sub_batch in sub_batches:
+            injected = False
+            for _attempt in range(2):
+                try:
+                    self._inject_sub_batch(sub_batch)
+                    injected = True
+                    break
+                except (OSError, Rejected, TimeoutError, EOFError):
+                    self.close()
+            if not injected:
+                return False
+        return True
+
+    def close(self):
+        sock = self._sock
+        self._sock = None
+        self._rx_buf.clear()
+        self._globals.clear()
+        self._free_ids.clear()
+        self._keymap_map.clear()
+        if sock is not None:
+            try:
+                sock.sendall(_wl_pack_message(_WL_VK_ID, _WL_VK_DESTROY))
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 class Rejected(Exception):
@@ -4317,7 +4944,7 @@ class RelayStats:
     maximum_buffer_bytes: int
 
 
-def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOUT):
+def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOUT, unicode_injector=None):
     """One select loop, two <=64KiB buffers, partial writes, no retries after stream failure."""
     backend_fd = backend.fileno()
     for fd in set((host_read_fd, host_write_fd, backend_fd)):
@@ -4330,6 +4957,52 @@ def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOU
     progress = [time.monotonic(), time.monotonic()]
     maximum = 0
     ended = False
+    last_backend_write = 0.0
+    key_filter = None
+    if unicode_injector is not None:
+        inject_fn = (
+            unicode_injector.inject_codepoints
+            if hasattr(unicode_injector, "inject_codepoints")
+            else unicode_injector
+        )
+        post_flush_settle = float(getattr(unicode_injector, "post_flush_settle", 0.0))
+
+        def flush_backend_buffer():
+            nonlocal last_backend_write
+            while buffers[0]:
+                now_inner = time.monotonic()
+                remaining = stall_timeout - (now_inner - progress[0])
+                if remaining <= 0 or not select.select([], [backend_fd], [], remaining)[1]:
+                    raise Rejected("stream-stalled")
+                try:
+                    written = os.write(backend_fd, buffers[0])
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise Rejected("stream-ended")
+                del buffers[0][:written]
+                writes[0] += written
+                now_done = time.monotonic()
+                progress[0] = now_done
+                last_backend_write = now_done
+
+        def on_forward(part):
+            nonlocal maximum
+            if not buffers[0]:
+                progress[0] = time.monotonic()
+            buffers[0].extend(part)
+            maximum = max(maximum, len(buffers[0]))
+
+        def ordered_inject(codepoints):
+            flush_backend_buffer()
+            if post_flush_settle > 0.0 and last_backend_write > 0.0:
+                settle = post_flush_settle - (time.monotonic() - last_backend_write)
+                if settle > 0.0:
+                    time.sleep(settle)
+            return bool(inject_fn(codepoints))
+
+        key_filter = RfbUnicodeKeyFilter(ordered_inject, on_forward=on_forward)
+
     while True:
         if ended and not any(buffers):
             return RelayStats(reads[0], reads[1], writes[0], writes[1], maximum)
@@ -4352,6 +5025,8 @@ def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOU
                 del buffers[index][:count]
                 writes[index] += count
                 progress[index] = time.monotonic()
+                if index == 0:
+                    last_backend_write = progress[index]
             if not ended and sources[index] in readable:
                 try:
                     data = os.read(sources[index], min(CHUNK, MAX_BUFFER - len(buffers[index])))
@@ -4362,14 +5037,17 @@ def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOU
                         return RelayStats(reads[0], reads[1], writes[0], writes[1], maximum)
                     ended = True
                     continue
-                if not buffers[index]:
-                    progress[index] = time.monotonic()
-                buffers[index].extend(data)
                 reads[index] += len(data)
-                maximum = max(maximum, len(buffers[index]))
+                if index == 0 and key_filter is not None:
+                    key_filter.feed(data)
+                else:
+                    if not buffers[index]:
+                        progress[index] = time.monotonic()
+                    buffers[index].extend(data)
+                    maximum = max(maximum, len(buffers[index]))
 
 
-def serve_session(read_fd, write_fd, connect_backend):
+def serve_session(read_fd, write_fd, connect_backend, unicode_injector=None):
     """Authorized session seam. Return False only if connect failed before READY."""
     try:
         backend = connect_backend()
@@ -4378,7 +5056,7 @@ def serve_session(read_fd, write_fd, connect_backend):
         return False
     try:
         write_all(write_fd, READY)
-        relay_bytes(read_fd, write_fd, backend)
+        relay_bytes(read_fd, write_fd, backend, unicode_injector=unicode_injector)
         return True
     finally:
         backend.close()
@@ -4434,10 +5112,12 @@ def _read_checked_token(root_dir, sub_dir):
 def read_token_file(transport="virtio"):
     """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
     if transport == "uml-loopback":
-        try:
-            return _read_checked_token("/run", "orchestella")
-        except FileNotFoundError:
-            return _read_checked_token("/etc", "droidlayer")
+        for root_dir, sub_dir in (("/run", "orchestella"), ("/etc", "orchestella")):
+            try:
+                return _read_checked_token(root_dir, sub_dir)
+            except FileNotFoundError:
+                continue
+        return _read_checked_token("/etc", "droidlayer")
     return _read_checked_token("/etc", "droidlayer")
 
 
@@ -4556,6 +5236,20 @@ def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
         raise
 
 
+def _enable_tcp_keepalive(sock):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt_name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except OSError:
+                pass
+
+
 def serve_uml_loopback(listener, supervisor, max_connections=None):
     """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
     handled = 0
@@ -4569,6 +5263,7 @@ def serve_uml_loopback(listener, supervisor, max_connections=None):
                 host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            _enable_tcp_keepalive(host)
             host.setblocking(False)
             try:
                 supervisor(host.fileno(), host.fileno())
@@ -4634,7 +5329,14 @@ def main(argv=None):
         if read_fd < 3 or write_fd < 3:
             raise Rejected("worker-descriptors")
         user = normal_user(args.session[2])
-        return 0 if serve_session(read_fd, write_fd, lambda: connect_private_backend(user)) else 2
+        injector = WaylandVirtualKeyboard()
+        try:
+            return 0 if serve_session(
+                read_fd, write_fd, lambda: connect_private_backend(user),
+                unicode_injector=injector,
+            ) else 2
+        finally:
+            injector.close()
     if os.geteuid() != 0:
         raise Rejected("supervisor-identity")
     user = normal_user(args.user)
@@ -4686,10 +5388,10 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
-ORCHESTELLA_FEATURE_612DBA92D07A9F87
+ORCHESTELLA_FEATURE_571C4A616F114C93
     chmod 0755 "$1/usr/local/lib/orchestella/display-relay.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/display-relay.py.next" "$1/usr/local/lib/orchestella/display-relay.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/audio-relay.py.next" <<'ORCHESTELLA_FEATURE_037105678B1AFCA6' || return 1
+    cat > "$1/usr/local/lib/orchestella/audio-relay.py.next" <<'ORCHESTELLA_FEATURE_8D75225CCDACDDED' || return 1
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Original authenticated private audio relay (Python >= 3.9, Linux).
@@ -4951,10 +5653,12 @@ def _read_checked_token(root_dir, sub_dir):
 def read_token_file(transport="virtio"):
     """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
     if transport == "uml-loopback":
-        try:
-            return _read_checked_token("/run", "orchestella")
-        except FileNotFoundError:
-            return _read_checked_token("/etc", "droidlayer")
+        for root_dir, sub_dir in (("/run", "orchestella"), ("/etc", "orchestella")):
+            try:
+                return _read_checked_token(root_dir, sub_dir)
+            except FileNotFoundError:
+                continue
+        return _read_checked_token("/etc", "droidlayer")
     return _read_checked_token("/etc", "droidlayer")
 
 
@@ -5042,6 +5746,20 @@ def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
         raise
 
 
+def _enable_tcp_keepalive(sock):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt_name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except OSError:
+                pass
+
+
 def serve_uml_loopback(listener, supervisor, max_connections=None):
     """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
     handled = 0
@@ -5055,6 +5773,7 @@ def serve_uml_loopback(listener, supervisor, max_connections=None):
                 host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            _enable_tcp_keepalive(host)
             host.setblocking(False)
             try:
                 supervisor(host.fileno(), host.fileno())
@@ -5141,7 +5860,7 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
-ORCHESTELLA_FEATURE_037105678B1AFCA6
+ORCHESTELLA_FEATURE_8D75225CCDACDDED
     chmod 0755 "$1/usr/local/lib/orchestella/audio-relay.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/audio-relay.py.next" "$1/usr/local/lib/orchestella/audio-relay.py" || return 1
     cat > "$1/usr/local/lib/orchestella/desktop-labwc-rc.xml.next" <<'ORCHESTELLA_FEATURE_6F144F7FAECB3A67' || return 1

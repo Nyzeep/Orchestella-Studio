@@ -349,7 +349,8 @@ android {
     // earlier probe source set: W02·03 and W02·04 drive the W01·05
     // full-validation probe instrumentation under their own applicationId.
     val qaPurposeAndroidTestDir: String? = when (buildPurpose) {
-        "w03", "w04" -> "w03Qa"
+        "w03" -> "w03Qa"
+        "w04" -> "w04Qa"
         "w303" -> "w303Qa"
         "w304" -> "w304Qa"
         "w305" -> "w305Qa"

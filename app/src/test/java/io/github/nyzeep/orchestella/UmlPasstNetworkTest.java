@@ -126,6 +126,114 @@ public final class UmlPasstNetworkTest {
     }
 
     @Test(timeout = 15000)
+    public void awaitReadyWaitsAcrossColdStartRaceAndReturnsFalseOnTimeoutOrClose() throws Exception {
+        Path runtimeDir = tmp.newFolder("runtime-await-ready").toPath();
+        Path netRoot = tmp.newFolder("network-await-ready").toPath();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            FakeRouteMonitor routes = new FakeRouteMonitor("wifi-net", "8.8.8.8");
+            AtomicInteger spawns = new AtomicInteger();
+            UmlPasstNetwork.PasstLauncher delayedLauncher = (argv, pidFile) -> {
+                int pid = 7500 + spawns.incrementAndGet();
+                int relayPort = extractRelayPort(argv);
+                relay.acceptForPort(relayPort);
+                Thread writer = new Thread(() -> {
+                    try {
+                        Thread.sleep(250L);
+                        Files.write(pidFile, (pid + "\n").getBytes(StandardCharsets.US_ASCII));
+                    } catch (Exception ignored) {
+                    }
+                }, "delayed-pid-writer");
+                writer.setDaemon(true);
+                writer.start();
+                CountDownLatch stopped = new CountDownLatch(1);
+                return new UmlPasstNetwork.PasstProcess() {
+                    @Override public int pid() { return pid; }
+                    @Override public void pump(int guestFd) {
+                        try { stopped.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    @Override public void stopPump() { stopped.countDown(); }
+                    @Override public boolean reap(boolean force) { return true; }
+                    @Override public void close() { stopped.countDown(); }
+                };
+            };
+            UmlPasstNetwork network = new UmlPasstNetwork(
+                    runtimeDir, netRoot, "inst-await-ready", TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10, () -> {}, delayedLauncher, routes);
+            try {
+                // Before start(), awaitReady fails fast without waiting out the timeout.
+                long beforeStartNs = System.nanoTime();
+                assertFalse(network.awaitReady(5_000L));
+                assertTrue("unstarted awaitReady should fail fast",
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beforeStartNs) < 1_000L);
+
+                network.restoreBeforePublish();
+                network.start();
+                assertTrue("awaitReady must wait for delayed passt readiness", network.awaitReady(5_000L));
+                try (Socket socket = network.openAuthenticatedGuestLoopback(
+                        UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT)) {
+                    socket.getOutputStream().write("hello\n".getBytes(StandardCharsets.US_ASCII));
+                    socket.getOutputStream().flush();
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                    assertEquals("guest:" + UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT, reader.readLine());
+                }
+            } finally {
+                network.closeAfterGuestExit();
+            }
+            assertFalse("closed network must return false from awaitReady", network.awaitReady(5_000L));
+
+            // Verify UmlInstanceLauncher.openUmlDisplayStreams waits across cold start without racing.
+            UmlPasstNetwork coldNetwork = new UmlPasstNetwork(
+                    runtimeDir, netRoot, "inst-cold-display", TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10, () -> {}, delayedLauncher, routes);
+            try {
+                coldNetwork.restoreBeforePublish();
+                try (var streams = UmlInstanceLauncher.openUmlDisplayStreams(coldNetwork)) {
+                    streams.output().write("ping\n".getBytes(StandardCharsets.US_ASCII));
+                    streams.output().flush();
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(streams.input(), StandardCharsets.US_ASCII));
+                    assertEquals("guest:" + UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT, reader.readLine());
+                }
+            } finally {
+                coldNetwork.closeAfterGuestExit();
+            }
+        }
+
+        assertEquals(
+                "audio-relay consumer-listening socket=orchestella-audio-inst1-abc12345",
+                UmlInstanceLauncher.formatAudioRelayEvent(
+                        "consumer-listening", "socket=orchestella-audio-inst1-abc12345"));
+        assertEquals(
+                "audio-relay transport-ready",
+                UmlInstanceLauncher.formatAudioRelayEvent("transport-ready", ""));
+        assertEquals(
+                "audio-relay transport-ready",
+                UmlInstanceLauncher.formatAudioRelayEvent("transport-ready", null));
+
+        // Unready helper times out boundedly.
+        Path runtimeDir2 = tmp.newFolder("runtime-await-timeout").toPath();
+        Path netRoot2 = tmp.newFolder("network-await-timeout").toPath();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            UmlPasstNetwork neverReady = new UmlPasstNetwork(
+                    runtimeDir2, netRoot2, "inst-await-timeout", TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), true, () -> false),
+                    new FakeRouteMonitor("wifi-net", "8.8.8.8"));
+            try {
+                neverReady.restoreBeforePublish();
+                neverReady.start();
+                assertFalse("unready network must time out", neverReady.awaitReady(200L));
+            } finally {
+                neverReady.closeAfterGuestExit();
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
     public void offlineToOnlineTransitionForwardingHotSwapAndRestartRestoreWork() throws Exception {
         Path runtimeDir = tmp.newFolder("runtime").toPath();
         Path netRoot = tmp.newFolder("network").toPath();

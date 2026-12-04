@@ -103,7 +103,7 @@ class AuthenticatedWireTests(unittest.TestCase):
             frame = bytes.fromhex("000000010000000000010001000000000000ff00")
             peer.backend.sendall(b"RFB 003.008\n" + frame)
             self.assertEqual(b"RFB 003.008\n" + frame, read_exact(peer.process.stdout.fileno(), 12 + len(frame)))
-            input_packet = bytes.fromhex("0401000001004e2d0400000001004e2d050400000000")
+            input_packet = bytes.fromhex("04 01 00 00 01 00 4e 2d 04 00 00 00 01 00 4e 2d 05 04 00 00 00 00")
             peer.send(input_packet)
             self.assertEqual(input_packet, read_exact(peer.backend.fileno(), len(input_packet)))
             peer.backend.shutdown(socket.SHUT_WR)
@@ -135,7 +135,7 @@ class StreamBoundaryTests(unittest.TestCase):
     def test_auth_reads_no_rfb_bytes_and_incomplete_preamble_has_deadline(self):
         host, server = socket.socketpair()
         try:
-            packet = bytes.fromhex("0401000001004e2d")
+            packet = bytes.fromhex("04 01 00 00 01 00 4e 2d")
             host.sendall(relay.PREAMBLE + TOKEN + b"\n" + packet)
             self.assertTrue(relay.authorize(server.fileno(), server.fileno(), TOKEN))
             self.assertEqual(packet, os.read(server.fileno(), len(packet)))
@@ -624,10 +624,68 @@ class UmlLoopbackTransportTests(unittest.TestCase):
         self.assertEqual(TOKEN, token)
         self.assertEqual(["/run", "orchestella", "bridge.token"], paths)
 
-        # Missing /run/orchestella/bridge.token falls back to /etc/droidlayer/bridge.token.
-        token, paths = run_case(uml_exists=False)
+        # Missing /run/orchestella/bridge.token tries /etc/orchestella before /etc/droidlayer.
+        def run_chain_case(missing_pairs, fail_pair=None, fail_changes=None):
+            descriptors = []
+            token_fd = os.memfd_create("uml-display-token-chain-fixture", os.MFD_CLOEXEC)
+            os.write(token_fd, TOKEN + b"\n")
+            os.lseek(token_fd, 0, os.SEEK_SET)
+            paths = []
+            current_root = [None]
+            current_sub = [None]
+
+            def opened(path, flags, **kwargs):
+                paths.append(path)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                if path in ("/run", "/etc"):
+                    current_root[0] = path
+                    current_sub[0] = None
+                elif path in ("orchestella", "droidlayer"):
+                    current_sub[0] = path
+                    if (current_root[0], current_sub[0]) in missing_pairs:
+                        raise FileNotFoundError(path)
+                elif path == "bridge.token":
+                    descriptors.append(token_fd)
+                    return token_fd
+                fd = os.memfd_create("uml-display-dir-chain-fixture", os.MFD_CLOEXEC)
+                descriptors.append(fd)
+                return fd
+
+            def metadata(fd):
+                if fd != token_fd:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+                actual = original_fstat(fd)
+                changes = fail_changes if (current_root[0], current_sub[0]) == fail_pair and fail_changes else {}
+                return SimpleNamespace(
+                    st_mode=changes.get("mode", stat.S_IFREG | 0o600),
+                    st_uid=changes.get("owner", 0),
+                    st_nlink=changes.get("links", 1),
+                    st_size=changes.get("size", actual.st_size),
+                )
+
+            try:
+                with patch.object(relay.os, "open", side_effect=opened), \
+                     patch.object(relay.os, "fstat", side_effect=metadata):
+                    return relay.read_token_file("uml-loopback"), paths
+            finally:
+                for fd in set(descriptors + [token_fd]):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+        token, paths = run_chain_case(missing_pairs={("/run", "orchestella")})
         self.assertEqual(TOKEN, token)
-        self.assertEqual(["/run", "orchestella", "/etc", "droidlayer", "bridge.token"], paths)
+        self.assertEqual(["/run", "orchestella", "/etc", "orchestella", "bridge.token"], paths)
+
+        token, paths = run_chain_case(missing_pairs={("/run", "orchestella"), ("/etc", "orchestella")})
+        self.assertEqual(TOKEN, token)
+        self.assertEqual(["/run", "orchestella", "/etc", "orchestella", "/etc", "droidlayer", "bridge.token"], paths)
+
+        with self.assertRaises(relay.Rejected):
+            run_chain_case(
+                missing_pairs={("/run", "orchestella")},
+                fail_pair=("/etc", "orchestella"),
+                fail_changes={"mode": stat.S_IFREG | 0o644},
+            )
 
         # Bad mode/owner/links/format on /run/orchestella/bridge.token MUST fail closed, never fall back.
         for changes, content in (
@@ -638,6 +696,498 @@ class UmlLoopbackTransportTests(unittest.TestCase):
         ):
             with self.assertRaises(relay.Rejected):
                 run_case(uml_exists=True, uml_changes=changes, uml_content=content)
+
+    def test_uml_loopback_enables_tcp_keepalive_best_effort(self):
+        sockopts = []
+        fake_host = Mock()
+        fake_host.__enter__ = Mock(return_value=fake_host)
+        fake_host.__exit__ = Mock(return_value=False)
+        fake_host.fileno.return_value = 99
+        fake_host.setsockopt.side_effect = lambda level, opt, val: sockopts.append((level, opt, val))
+        fake_listener = Mock()
+        fake_listener.accept.return_value = (fake_host, ("127.0.0.1", 43210))
+        called = []
+        relay.serve_uml_loopback(fake_listener, lambda r, w: called.append((r, w)), max_connections=1)
+        self.assertEqual([(99, 99)], called)
+        self.assertIn((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), sockopts)
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), sockopts)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10), sockopts)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3), sockopts)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3), sockopts)
+
+        # OSError from setsockopt must be ignored best-effort without blocking supervisor.
+        fake_host2 = Mock()
+        fake_host2.__enter__ = Mock(return_value=fake_host2)
+        fake_host2.__exit__ = Mock(return_value=False)
+        fake_host2.fileno.return_value = 100
+        fake_host2.setsockopt.side_effect = OSError("unsupported")
+        fake_listener2 = Mock()
+        fake_listener2.accept.return_value = (fake_host2, ("127.0.0.1", 43211))
+        called2 = []
+        relay.serve_uml_loopback(fake_listener2, lambda r, w: called2.append((r, w)), max_connections=1)
+        self.assertEqual([(100, 100)], called2)
+
+
+class XkbKeymapBuilderTests(unittest.TestCase):
+    def test_build_xkb_keymap_formats_bmp_non_bmp_deduplicates_and_filters_invalid(self):
+        # Includes BMP CJK (U+4F60 '你', U+597D '好'), duplicate U+4F60, non-BMP Emoji (U+1F642 '🙂'),
+        # plus invalid control chars (0x00, 0x0A, 0x7F, 0x9F), surrogates (0xD800, 0xDFFF), and out-of-range.
+        keymap = relay.build_xkb_keymap([0x4F60, 0x000A, 0x597D, 0x4F60, 0xD800, 0x1F642, 0xDFFF, 0x7F, 0x9F, 0x110000])
+        self.assertIsInstance(keymap, bytes)
+        self.assertTrue(keymap.endswith(b"\x00"))
+        text = keymap[:-1].decode("utf-8")
+        self.assertIn("xkb_keymap {", text)
+        self.assertIn('xkb_keycodes "(unnamed)" {', text)
+        self.assertIn("minimum = 8;", text)
+        self.assertIn("maximum = 11;", text)
+        self.assertIn("<K1> = 9;", text)
+        self.assertIn("<K2> = 10;", text)
+        self.assertIn("<K3> = 11;", text)
+        self.assertNotIn("<K4>", text)
+        self.assertIn('xkb_types "(unnamed)" { include "complete" };', text)
+        self.assertIn('xkb_compatibility "(unnamed)" { include "complete" };', text)
+        self.assertIn("key <K1> { [ U4F60 ] };", text)
+        self.assertIn("key <K2> { [ U597D ] };", text)
+        self.assertIn("key <K3> { [ U1F642 ] };", text)
+
+    def test_build_xkb_keymap_caps_at_120_unique_codepoints_and_handles_empty(self):
+        self.assertEqual(b"", relay.build_xkb_keymap([]))
+        self.assertEqual(b"", relay.build_xkb_keymap([0x00, 0x1F, 0xD800, 0xDFFF]))
+        many = list(range(0x4E00, 0x4E00 + 150))
+        keymap = relay.build_xkb_keymap(many)
+        text = keymap[:-1].decode("utf-8")
+        self.assertIn("maximum = 128;", text)
+        self.assertIn("<K120> = 128;", text)
+        self.assertNotIn("<K121>", text)
+
+
+def _rfb_key_event(down, keysym):
+    return struct.pack("!BBHI", 4, 1 if down else 0, 0, keysym)
+
+
+def _rfb_text_events(text):
+    out = bytearray()
+    for ch in text:
+        cp = ord(ch)
+        sym = cp if 32 <= cp <= 126 else (0x01000000 | cp)
+        out.extend(_rfb_key_event(True, sym))
+        out.extend(_rfb_key_event(False, sym))
+    return bytes(out)
+
+
+class RfbUnicodeKeyFilterTests(unittest.TestCase):
+    def test_without_rfb_handshake_passes_through_raw_unicode_keys_immediately(self):
+        injected = []
+        filt = relay.RfbUnicodeKeyFilter(lambda cps: (injected.append(cps), True)[1])
+        # Even a short 8-byte raw KeyEvent packet must not stall waiting for 12 handshake bytes.
+        raw_short = bytes.fromhex("04 01 00 00 01 00 4e 2d")
+        self.assertEqual(raw_short, filt.feed(raw_short))
+        raw_more = bytes.fromhex("04 00 00 00 01 00 4e 2d 05 04 00 00 00 00")
+        self.assertEqual(raw_more, filt.feed(raw_more))
+        self.assertEqual([], injected)
+
+    def test_non_none_security_type_falls_back_to_passthrough(self):
+        injected = []
+        filt = relay.RfbUnicodeKeyFilter(lambda cps: (injected.append(cps), True)[1])
+        stream = b"RFB 003.008\n\x02\x01" + _rfb_text_events("你好")
+        self.assertEqual(stream, filt.feed(stream))
+        self.assertEqual([], injected)
+
+    def test_mixed_cjk_and_ascii_preserves_strict_interleaved_order(self):
+        events = []
+
+        def on_inject(cps):
+            events.append(("inject", "".join(chr(cp) for cp in cps)))
+            return True
+
+        def on_forward(data):
+            events.append(("forward", data))
+
+        filt = relay.RfbUnicodeKeyFilter(on_inject, on_forward=on_forward)
+        handshake = b"RFB 003.008\n\x01\x01"
+        set_pf = b"\x00" + b"\x00" * 19
+        set_enc = struct.pack("!BBHii", 2, 0, 2, 0, -239)
+        fbu_req = struct.pack("!BBHHHH", 3, 0, 0, 0, 1280, 720)
+        ascii_expected = _rfb_text_events("Orchestella")
+        payload = handshake + set_pf + set_enc + fbu_req + _rfb_text_events("你好世界Orchestella中文输入")
+
+        out = filt.feed(payload)
+        self.assertEqual(handshake + set_pf + set_enc + fbu_req + ascii_expected, out)
+
+        # Collapse adjacent forward events to inspect causal ordering against inject events.
+        collapsed = []
+        for kind, val in events:
+            if kind == "forward" and collapsed and collapsed[-1][0] == "forward":
+                collapsed[-1] = ("forward", collapsed[-1][1] + val)
+            else:
+                collapsed.append((kind, val))
+        self.assertEqual(
+            [
+                ("forward", handshake + set_pf + set_enc + fbu_req),
+                ("inject", "你好世界"),
+                ("forward", ascii_expected),
+                ("inject", "中文输入"),
+            ],
+            collapsed,
+        )
+
+    def test_single_byte_fragmentation_matches_whole_stream(self):
+        injected = []
+        filt = relay.RfbUnicodeKeyFilter(lambda cps: (injected.append("".join(chr(c) for c in cps)), True)[1])
+        handshake = b"RFB 003.007\n\x01\x01"
+        pointer = struct.pack("!BBHH", 5, 1, 100, 200)
+        stream = handshake + _rfb_text_events("你好世界Orchestella中文输入🙂") + pointer
+        out = bytearray()
+        for idx in range(len(stream)):
+            out.extend(filt.feed(stream[idx:idx + 1]))
+        self.assertEqual(handshake + _rfb_text_events("Orchestella") + pointer, bytes(out))
+        self.assertEqual("你好世界中文输入🙂", "".join(injected))
+
+    def test_client_cut_text_positive_and_negative_extended_clipboard_never_misintercept(self):
+        injected = []
+        filt = relay.RfbUnicodeKeyFilter(lambda cps: (injected.append("".join(chr(c) for c in cps)), True)[1])
+        handshake = b"RFB 003.008\n\x01\x01"
+        # Embed fake KeyEvent bytes inside clipboard bodies to verify framing skips them cleanly.
+        decoy = _rfb_text_events("假") * 4
+        cut_pos = struct.pack("!B3xi", 6, len(decoy)) + decoy
+        cut_ext = struct.pack("!B3xi", 6, -len(decoy)) + decoy
+        tail_cjk = _rfb_text_events("真")
+        stream = handshake + cut_pos + cut_ext + tail_cjk
+        # Feed in awkward 7-byte slices to test streaming skip across chunks.
+        out = bytearray()
+        for i in range(0, len(stream), 7):
+            out.extend(filt.feed(stream[i:i + 7]))
+        self.assertEqual(handshake + cut_pos + cut_ext, bytes(out))
+        self.assertEqual(["真"], injected)
+
+    def test_injector_failure_falls_back_losslessly_to_raw_key_events(self):
+        filt = relay.RfbUnicodeKeyFilter(lambda _cps: False)
+        handshake = b"RFB 003.008\n\x01\x01"
+        down_ni = _rfb_key_event(True, 0x01004F60)
+        up_ni = _rfb_key_event(False, 0x01004F60)
+        both_hao = _rfb_text_events("好")
+        # Split down and up across two chunks to verify suppressed-release rollback on failure.
+        out1 = filt.feed(handshake + down_ni)
+        out2 = filt.feed(up_ni + both_hao)
+        self.assertEqual(handshake + down_ni, out1)
+        self.assertEqual(up_ni + both_hao, out2)
+
+
+def _wl_test_str(text):
+    raw = text.encode("utf-8") + b"\x00"
+    pad = (-len(raw)) % 4
+    return struct.pack("=I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _wl_test_msg(obj_id, opcode, payload=b""):
+    size = 8 + len(payload)
+    return struct.pack("=II", obj_id, (size << 16) | opcode) + payload
+
+
+def _run_mock_wayland_server(server_sock, recorded, drop_first_sync=False):
+    """Minimal real-wire Wayland server for testing WaylandVirtualKeyboard."""
+    buf = bytearray()
+    fds = []
+    sync_count = 0
+    try:
+        server_sock.settimeout(3.0)
+        while True:
+            while len(buf) >= 8:
+                obj_id, size_op = struct.unpack_from("=II", buf, 0)
+                size = size_op >> 16
+                opcode = size_op & 0xFFFF
+                if len(buf) < size:
+                    break
+                payload = bytes(buf[8:size])
+                del buf[:size]
+                if obj_id == 1 and opcode == 1:  # get_registry
+                    reg_id = struct.unpack("=I", payload)[0]
+                    recorded.append(("get_registry", reg_id))
+                    server_sock.sendall(
+                        _wl_test_msg(reg_id, 0, struct.pack("=I", 11) + _wl_test_str("wl_seat") + struct.pack("=I", 7))
+                        + _wl_test_msg(reg_id, 0, struct.pack("=I", 22) + _wl_test_str("zwp_virtual_keyboard_manager_v1") + struct.pack("=I", 1))
+                    )
+                elif obj_id == 1 and opcode == 0:  # sync
+                    cb_id = struct.unpack("=I", payload)[0]
+                    sync_count += 1
+                    recorded.append(("sync", cb_id))
+                    if drop_first_sync and sync_count == 1:
+                        return
+                    server_sock.sendall(
+                        _wl_test_msg(cb_id, 0, struct.pack("=I", 0))
+                        + _wl_test_msg(1, 1, struct.pack("=I", cb_id))
+                    )
+                elif obj_id == 2 and opcode == 0:  # bind
+                    name, slen = struct.unpack_from("=II", payload, 0)
+                    padded = (slen + 3) & ~3
+                    iface = payload[8:8 + slen - 1].decode("utf-8")
+                    ver, new_id = struct.unpack_from("=II", payload, 8 + padded)
+                    recorded.append(("bind", name, iface, ver, new_id))
+                elif obj_id == 5 and opcode == 0:  # create_virtual_keyboard
+                    seat_id, vk_id = struct.unpack("=II", payload)
+                    recorded.append(("create_vk", seat_id, vk_id))
+                elif obj_id == 6 and opcode == 0:  # keymap
+                    fmt, km_size = struct.unpack("=II", payload)
+                    km_fd = fds.pop(0)
+                    try:
+                        os.lseek(km_fd, 0, os.SEEK_SET)
+                        km_bytes = os.read(km_fd, km_size + 64)
+                    finally:
+                        os.close(km_fd)
+                    recorded.append(("keymap", fmt, km_size, km_bytes))
+                elif obj_id == 6 and opcode == 1:  # key
+                    _ts, kc, state = struct.unpack("=III", payload)
+                    recorded.append(("key", kc, state))
+                elif obj_id == 6 and opcode == 2:  # modifiers
+                    mods = struct.unpack("=IIII", payload)
+                    recorded.append(("modifiers", mods))
+                elif obj_id == 6 and opcode == 3:  # destroy
+                    recorded.append(("destroy",))
+                    return
+            data, ancdata, _, _ = server_sock.recvmsg(4096, socket.CMSG_SPACE(16 * struct.calcsize("=i")))
+            for level, kind, raw_cmsg in ancdata:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    count = len(raw_cmsg) // struct.calcsize("=i")
+                    fds.extend(struct.unpack(f"={count}i", raw_cmsg[:count * struct.calcsize("=i")]))
+            if not data:
+                return
+            buf.extend(data)
+    except OSError:
+        return
+    finally:
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        server_sock.close()
+
+
+class WaylandVirtualKeyboardTests(unittest.TestCase):
+    def test_full_wire_protocol_keymap_scm_rights_keys_caching_and_destroy(self):
+        client_sock, server_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        recorded = []
+        server = threading.Thread(target=_run_mock_wayland_server, args=(server_sock, recorded), daemon=True)
+        server.start()
+        vk = relay.WaylandVirtualKeyboard(socket_factory=lambda: client_sock, sync_timeout=2.0)
+        try:
+            self.assertTrue(vk.inject_codepoints([ord("你"), ord("好"), ord("🙂")]))
+            # Second call is a subset of already-loaded keymap -> must NOT resend keymap.
+            self.assertTrue(vk.inject_codepoints([ord("好"), ord("你")]))
+        finally:
+            vk.close()
+            server.join(timeout=3.0)
+        self.assertFalse(server.is_alive())
+        self.assertIn(("get_registry", 2), recorded)
+        self.assertIn(("bind", 11, "wl_seat", 1, 4), recorded)
+        self.assertIn(("bind", 22, "zwp_virtual_keyboard_manager_v1", 1, 5), recorded)
+        self.assertIn(("create_vk", 4, 6), recorded)
+        keymaps = [item for item in recorded if item[0] == "keymap"]
+        self.assertEqual(1, len(keymaps))
+        _kind, fmt, km_size, km_bytes = keymaps[0]
+        self.assertEqual(1, fmt)
+        self.assertEqual(len(km_bytes), km_size)
+        km_text = km_bytes[:-1].decode("utf-8")
+        self.assertIn("<K1> = 9;", km_text)
+        self.assertIn("key <K1> { [ U4F60 ] };", km_text)
+        self.assertIn("key <K2> { [ U597D ] };", km_text)
+        self.assertIn("key <K3> { [ U1F642 ] };", km_text)
+        self.assertIn(("modifiers", (0, 0, 0, 0)), recorded)
+        keys = [(kc, st) for item in recorded if item[0] == "key" for kc, st in [(item[1], item[2])]]
+        self.assertEqual(
+            [(1, 1), (1, 0), (2, 1), (2, 0), (3, 1), (3, 0), (2, 1), (2, 0), (1, 1), (1, 0)],
+            keys,
+        )
+        self.assertEqual(("destroy",), recorded[-1])
+
+    def test_reconnects_once_on_dropped_connection_and_fails_safely_if_unavailable(self):
+        attempts = [0]
+        recorded = []
+        threads = []
+
+        def factory():
+            attempts[0] += 1
+            c, s = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            drop = attempts[0] == 1
+            t = threading.Thread(target=_run_mock_wayland_server, args=(s, recorded, drop), daemon=True)
+            t.start()
+            threads.append(t)
+            return c
+
+        vk = relay.WaylandVirtualKeyboard(socket_factory=factory, sync_timeout=2.0)
+        try:
+            self.assertTrue(vk.inject_codepoints([ord("中")]))
+            self.assertEqual(2, attempts[0])
+        finally:
+            vk.close()
+            for t in threads:
+                t.join(timeout=2.0)
+
+        def always_fail():
+            raise OSError("wayland compositor absent")
+
+        vk_fail = relay.WaylandVirtualKeyboard(socket_factory=always_fail, sync_timeout=0.5)
+        try:
+            self.assertFalse(vk_fail.inject_codepoints([ord("中")]))
+        finally:
+            vk_fail.close()
+
+    def test_private_wayland_connection_enforces_identity_display_validation_and_peercred(self):
+        with patch.object(relay.os, "geteuid", return_value=0), patch.object(relay.os, "getegid", return_value=0):
+            with self.assertRaisesRegex(relay.Rejected, "worker-identity"):
+                relay._connect_private_wayland()
+
+        cases = [
+            (json.dumps({"wayland_display": "wayland-3"}).encode(), "wayland-3", stat.S_IFSOCK | 0o755, 1234, 1234, True),
+            (json.dumps({"display": "wayland-2"}).encode(), "wayland-2", stat.S_IFSOCK | 0o700, 1234, 1234, True),
+            (json.dumps({"wayland_display": "../escape"}).encode(), "wayland-0", stat.S_IFSOCK | 0o755, 1234, 1234, True),
+            (b"not-json", "wayland-0", stat.S_IFSOCK | 0o755, 1234, 1234, True),
+            (json.dumps({"wayland_display": "wayland-0"}).encode(), "wayland-0", stat.S_IFLNK | 0o777, 1234, 1234, False),
+            (json.dumps({"wayland_display": "wayland-0"}).encode(), "wayland-0", stat.S_IFSOCK | 0o777, 1234, 1234, False),
+            (json.dumps({"wayland_display": "wayland-0"}).encode(), "wayland-0", stat.S_IFSOCK | 0o755, 4321, 1234, False),
+            (json.dumps({"wayland_display": "wayland-0"}).encode(), "wayland-0", stat.S_IFSOCK | 0o755, 1234, 4321, False),
+        ]
+        for json_bytes, expected_display, sock_mode, sock_owner, peer_uid, allowed in cases:
+            descriptors = []
+            json_fd = os.memfd_create("desktop-clients-fixture", os.MFD_CLOEXEC)
+            os.write(json_fd, json_bytes)
+            os.lseek(json_fd, 0, os.SEEK_SET)
+            runtime_fd_holder = []
+
+            def opened(path, flags, **kwargs):
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                if path == "desktop-clients.json":
+                    descriptors.append(json_fd)
+                    return json_fd
+                fd = os.memfd_create("wayland-dir-fixture", os.MFD_CLOEXEC)
+                descriptors.append(fd)
+                if path == "1234":
+                    runtime_fd_holder.append(fd)
+                return fd
+
+            def metadata(fd):
+                if fd == json_fd:
+                    return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1234, st_size=len(json_bytes))
+                idx = descriptors.index(fd)
+                return SimpleNamespace(
+                    st_uid=0 if idx < 2 else 1234,
+                    st_mode=stat.S_IFDIR | (0o755 if idx < 2 else 0o700),
+                )
+
+            fake_sock = Mock()
+            fake_sock.getsockopt.return_value = struct.pack("3i", 222, peer_uid, 1234)
+            try:
+                with patch.object(relay.os, "geteuid", return_value=1234), \
+                     patch.object(relay.os, "getegid", return_value=1234), \
+                     patch.object(relay.os, "open", side_effect=opened), \
+                     patch.object(relay.os, "fstat", side_effect=metadata), \
+                     patch.object(relay.os, "stat", return_value=SimpleNamespace(st_mode=sock_mode, st_uid=sock_owner, st_nlink=1)), \
+                     patch.object(relay.socket, "socket", return_value=fake_sock):
+                    if allowed:
+                        self.assertIs(fake_sock, relay._connect_private_wayland())
+                        fake_sock.connect.assert_called_once_with(f"/proc/self/fd/{runtime_fd_holder[0]}/{expected_display}")
+                    else:
+                        with self.assertRaises(relay.Rejected):
+                            relay._connect_private_wayland()
+            finally:
+                for fd in set(descriptors + [json_fd]):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+
+class RelayUnicodeBridgeIntegrationTests(unittest.TestCase):
+    def test_relay_bytes_flushes_pending_backend_bytes_before_unicode_injection(self):
+        host_read, host_input = os.pipe()
+        host_output, host_write = os.pipe()
+        backend, backend_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        handshake = b"RFB 003.008\n\x01\x01"
+        ascii_bytes = _rfb_text_events("Orchestella")
+        expected_before_second = handshake + ascii_bytes
+        observed = []
+
+        class RecordingInjector:
+            def inject_codepoints(self, cps):
+                text = "".join(chr(c) for c in cps)
+                # Verify backend_peer already has all preceding bytes readable when second batch fires.
+                if text == "中文输入":
+                    already = read_exact(backend_peer.fileno(), len(expected_before_second), timeout=2.0)
+                    observed.append(("backend_before_second", already))
+                observed.append(("inject", text))
+                return True
+
+        payload = handshake + _rfb_text_events("你好世界Orchestella中文输入")
+
+        def send_all():
+            os.write(host_input, payload)
+            os.close(host_input)
+
+        sender = threading.Thread(target=send_all, daemon=True)
+        try:
+            sender.start()
+            stats = relay.relay_bytes(
+                host_read, host_write, backend, stall_timeout=3.0, unicode_injector=RecordingInjector()
+            )
+            sender.join(timeout=3.0)
+            self.assertEqual(len(payload), stats.host_read_bytes)
+            self.assertEqual(len(expected_before_second), stats.backend_written_bytes)
+            self.assertEqual(
+                [
+                    ("inject", "你好世界"),
+                    ("backend_before_second", expected_before_second),
+                    ("inject", "中文输入"),
+                ],
+                observed,
+            )
+        finally:
+            backend.close()
+            backend_peer.close()
+            for fd in (host_read, host_output, host_write):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def test_serve_session_with_wayland_virtual_keyboard_end_to_end(self):
+        host_read, host_input = os.pipe()
+        host_output, host_write = os.pipe()
+        backend, backend_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        wl_client, wl_server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        recorded = []
+        wl_thread = threading.Thread(target=_run_mock_wayland_server, args=(wl_server, recorded), daemon=True)
+        wl_thread.start()
+        vk = relay.WaylandVirtualKeyboard(socket_factory=lambda: wl_client, sync_timeout=2.0)
+
+        handshake = b"RFB 003.008\n\x01\x01"
+        payload = handshake + _rfb_text_events("你好Orchestella")
+        expected_backend = handshake + _rfb_text_events("Orchestella")
+
+        def run_session():
+            return relay.serve_session(host_read, host_write, lambda: backend, unicode_injector=vk)
+
+        session_result = []
+        session_thread = threading.Thread(target=lambda: session_result.append(run_session()), daemon=True)
+        try:
+            session_thread.start()
+            self.assertEqual(relay.READY, read_line(host_output))
+            os.write(host_input, payload)
+            os.close(host_input)
+            self.assertEqual(expected_backend, read_exact(backend_peer.fileno(), len(expected_backend), timeout=3.0))
+            backend_peer.shutdown(socket.SHUT_WR)
+            session_thread.join(timeout=3.0)
+            self.assertEqual([True], session_result)
+        finally:
+            vk.close()
+            wl_thread.join(timeout=3.0)
+            backend_peer.close()
+            for fd in (host_read, host_output, host_write):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        keymaps = [item for item in recorded if item[0] == "keymap"]
+        self.assertEqual(1, len(keymaps))
+        km_text = keymaps[0][3][:-1].decode("utf-8")
+        self.assertIn("U4F60", km_text)
+        self.assertIn("U597D", km_text)
+        keys = [(item[1], item[2]) for item in recorded if item[0] == "key"]
+        self.assertEqual([(1, 1), (1, 0), (2, 1), (2, 0)], keys)
 
 
 if __name__ == "__main__" and "--wire-peer" in sys.argv:

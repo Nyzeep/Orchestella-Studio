@@ -266,4 +266,13 @@ public final class DesktopPeripheralController {
             clipboardManager = null;
         }
     }
+
+    // Package-private read-only accessors for same-package isolated QA probes (w04Qa).
+    LowLatencyAudioPlayer audioPlayerForQa() {
+        return audioPlayer;
+    }
+
+    ClipboardBridgeManager clipboardManagerForQa() {
+        return clipboardManager;
+    }
 }
