@@ -19,6 +19,9 @@ import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 
 import gui_desktop_acceptance as g08
 
@@ -1049,6 +1052,863 @@ class Glmark2ProbeTest(unittest.TestCase):
         self.assertEqual(214, result["score"])
         self.assertEqual("glmark2-es2-wayland", result["binary"])
         probe.close()
+
+
+class UmlCliRoutingTest(unittest.TestCase):
+    def test_top_level_flags_without_check_route_to_check_strategy_uml(self):
+        parser = g08.build_parser()
+        normalized = g08.normalize_argv([
+            "--strategy", "uml",
+            "--package", "io.github.nyzeep.orchestella.qa.w04",
+            "--adb-serial", "dev-4k-ser",
+            "--phase", "smoke",
+            "--bench-seconds", "15",
+            "--reuse-from-package", "io.github.nyzeep.orchestella.qa.w03",
+        ])
+        self.assertEqual("check", normalized[0])
+        args = parser.parse_args(normalized)
+        self.assertEqual("check", args.operation)
+        self.assertEqual("uml", args.strategy)
+        self.assertEqual("io.github.nyzeep.orchestella.qa.w04", args.package)
+        self.assertEqual("dev-4k-ser", args.serial)
+        self.assertEqual("device-4k", args.device_alias)
+        self.assertEqual("smoke", args.phase)
+        self.assertEqual(15, args.bench_seconds)
+        self.assertEqual("io.github.nyzeep.orchestella.qa.w03", args.reuse_from_package)
+        self.assertIsNone(args.instance_id)
+
+    def test_explicit_subcommands_not_rewritten(self):
+        self.assertEqual(["check", "--strategy", "qemu"],
+                         g08.normalize_argv(["check", "--strategy", "qemu"]))
+        self.assertEqual(["emit-walkcheck", "--device-alias", "bench-a"],
+                         g08.normalize_argv(["emit-walkcheck", "--device-alias", "bench-a"]))
+        self.assertEqual(["--help"], g08.normalize_argv(["--help"]))
+
+    def test_defaults_on_check_command(self):
+        parser = g08.build_parser()
+        args = parser.parse_args(g08.normalize_argv(["--strategy", "uml", "--package", "io.github.nyzeep.orchestella.qa.w04"]))
+        self.assertEqual("uml", args.strategy)
+        self.assertEqual("full", args.phase)
+        self.assertEqual(20, args.bench_seconds)
+        self.assertEqual("device-4k", args.device_alias)
+        self.assertIsNone(args.app_apk)
+        self.assertIsNone(args.test_apk)
+        self.assertIsNone(args.seed)
+        self.assertIsNone(args.evidence_dir)
+
+
+class FakeUmlAdb:
+    """Fake ADB runner for --strategy uml tests; records all invoked argv lists."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+        self.serial = SERIAL
+        self.adb = "/fake/adb"
+
+    def run(self, argv, *, timeout=60, stdin_path=None):
+        self.calls.append((list(argv), stdin_path))
+        return self.handler(list(argv), stdin_path)
+
+    def run_bytes(self, argv, *, timeout=60):
+        self.calls.append((list(argv), None))
+        return self.handler(list(argv), None)
+
+
+class UmlPreconditionsAndStagingTest(unittest.TestCase):
+    def test_qa_package_guard_accepts_qa_and_rejects_non_qa(self):
+        target = g08.validate_uml_qa_package("io.github.nyzeep.orchestella.qa.w04")
+        self.assertEqual("io.github.nyzeep.orchestella.qa.w04", target.app_package)
+        self.assertEqual("io.github.nyzeep.orchestella.qa.w04.test", target.test_package)
+        self.assertEqual(
+            "io.github.nyzeep.orchestella.qa.w04.test/io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe",
+            target.instrumentation_component,
+        )
+        for bad in (
+            "io.github.nyzeep.orchestella",
+            "io.github.nyzeep.orchestella.dev",
+            "io.github.nyzeep.orchestella.qa.w03",
+            "com.example.other",
+            "io.github.nyzeep.orchestella.qa.BAD-NAME",
+        ):
+            with self.assertRaises(g08.Rejected):
+                g08.validate_uml_qa_package(bad)
+
+    def test_page_size_validation(self):
+        self.assertEqual(4096, g08.validate_uml_page_size("4096\n"))
+        for bad in ("16384\n", "65536\n", "", "not-a-number"):
+            with self.assertRaises(g08.Rejected):
+                g08.validate_uml_page_size(bad)
+
+    def test_residual_process_detection_covers_all_required_tokens(self):
+        ps_out = (
+            "u0_a312 1001 1 0 00:00:00 /data/app/lib/arm64/libuml_kernel.so\n"
+            "u0_a312 1002 1 0 00:00:00 libuml_stub\n"
+            "u0_a312 1003 1 0 00:00:00 libuml_net\n"
+            "u0_a312 1004 1 0 00:00:00 libuml_passt\n"
+            "u0_a312 1005 1 0 00:00:00 labwc -s foot\n"
+            "u0_a312 1006 1 0 00:00:00 wayvnc 127.0.0.1 5900\n"
+            "u0_a312 1007 1 0 00:00:00 python3 display-relay.py\n"
+            "u0_a312 1008 1 0 00:00:00 python3 audio-relay.py\n"
+            "u0_a312 1009 1 0 00:00:00 com.android.systemui\n"
+        )
+        found = g08.find_uml_residual_processes(ps_out)
+        self.assertEqual(8, len(found))
+        self.assertEqual(
+            {
+                "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt",
+                "labwc", "wayvnc", "display-relay", "audio-relay",
+            },
+            {item["token"] for item in found},
+        )
+        self.assertEqual([], g08.find_uml_residual_processes("u0_a1 42 1 0 com.android.phone\n"))
+
+    def test_install_uml_apks_streaming_and_sha256_verify_without_uninstall(self):
+        import hashlib
+        target = g08.validate_uml_qa_package("io.github.nyzeep.orchestella.qa.w04")
+        with tempfile.TemporaryDirectory() as tmp:
+            app_apk = Path(tmp) / "app.apk"
+            test_apk = Path(tmp) / "test.apk"
+            app_apk.write_bytes(b"fake-app-apk-bytes")
+            test_apk.write_bytes(b"fake-test-apk-bytes")
+            app_sha = hashlib.sha256(b"fake-app-apk-bytes").hexdigest()
+            test_sha = hashlib.sha256(b"fake-test-apk-bytes").hexdigest()
+
+            def handler(argv, _stdin):
+                if argv[:3] == ["install", "-r", "-t"]:
+                    return 0, "Success\n", ""
+                if argv == ["shell", "pm", "path", target.app_package]:
+                    return 0, "package:/data/app/w04/base.apk\n", ""
+                if argv == ["shell", "pm", "path", target.test_package]:
+                    return 0, "package:/data/app/w04test/base.apk\n", ""
+                if argv == ["shell", "sha256sum", "/data/app/w04/base.apk"]:
+                    return 0, f"{app_sha}  /data/app/w04/base.apk\n", ""
+                if argv == ["shell", "sha256sum", "/data/app/w04test/base.apk"]:
+                    return 0, f"{test_sha}  /data/app/w04test/base.apk\n", ""
+                raise AssertionError(f"unexpected argv: {argv}")
+
+            adb = FakeUmlAdb(handler)
+            manifest = g08.install_uml_apks(adb, target, app_apk=str(app_apk), test_apk=str(test_apk))
+            self.assertEqual(app_sha, manifest["app_apk_sha256"])
+            self.assertEqual(test_sha, manifest["test_apk_sha256"])
+            self.assertTrue(manifest["verified"])
+            # Must never call uninstall
+            self.assertFalse(any("uninstall" in c[0] for c in adb.calls))
+
+    def test_seed_skips_when_sha256_matches_and_falls_back_with_cleanup_when_missing(self):
+        import hashlib
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = Path(tmp) / "debian-13-rootfs.tar.xz"
+            seed.write_bytes(b"debian-seed-content")
+            seed_sha = hashlib.sha256(b"debian-seed-content").hexdigest()
+
+            # Case 1: SHA-256 already matches -> skip push
+            def hit_handler(argv, _stdin):
+                if argv[:4] == ["shell", "run-as", pkg, "sha256sum"]:
+                    return 0, f"{seed_sha}  files/distro-inputs/debian-13-rootfs.tar.xz\n", ""
+                raise AssertionError(f"unexpected call on hit: {argv}")
+
+            adb_hit = FakeUmlAdb(hit_handler)
+            res_hit = g08.ensure_debian_rootfs_seed(adb_hit, pkg, seed_path=str(seed))
+            self.assertEqual("skipped_sha256_match", res_hit["status"])
+            self.assertEqual(seed_sha, res_hit["seed_sha256"])
+
+            # Case 2: Miss + shell -T fails with chvt -> fallback /data/local/tmp + rm -f in finally
+            staged_files = set()
+            removed_tmp = []
+
+            def fallback_handler(argv, stdin_path):
+                if argv[:4] == ["shell", "run-as", pkg, "sha256sum"]:
+                    target_file = argv[4]
+                    if target_file in staged_files:
+                        return 0, f"{seed_sha}  {target_file}\n", ""
+                    return 1, "", "No such file"
+                if argv[:4] == ["shell", "run-as", pkg, "mkdir"]:
+                    return 0, "", ""
+                if argv[:2] == ["shell", "-T"]:
+                    return 1, "", "chvt: can't find tty"
+                if argv[0] == "push":
+                    return 0, "1 file pushed\n", ""
+                if len(argv) == 2 and argv[0] == "shell" and f"run-as {pkg} sh -c" in argv[1] and "/data/local/tmp/" in argv[1]:
+                    # Record temp target created inside app
+                    dest = argv[1].split(">")[-1].strip().strip("'\"")
+                    staged_files.add(dest)
+                    return 0, "", ""
+                if argv[:4] == ["shell", "run-as", pkg, "mv"]:
+                    staged_files.add(argv[-1])
+                    return 0, "", ""
+                if argv[:3] == ["shell", "rm", "-f"]:
+                    removed_tmp.append(argv[3])
+                    return 0, "", ""
+                if argv[:4] == ["shell", "run-as", pkg, "rm"]:
+                    return 0, "", ""
+                raise AssertionError(f"unexpected fallback call: {argv}")
+
+            adb_fb = FakeUmlAdb(fallback_handler)
+            res_fb = g08.ensure_debian_rootfs_seed(adb_fb, pkg, seed_path=str(seed))
+            self.assertEqual("staged_via_tmp_fallback", res_fb["status"])
+            self.assertEqual(seed_sha, res_fb["seed_sha256"])
+            self.assertEqual(1, len(removed_tmp))
+            self.assertTrue(removed_tmp[0].startswith("/data/local/tmp/"))
+
+    def test_seed_reuse_from_package_readonly_without_uninstall(self):
+        import hashlib
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        src_pkg = "io.github.nyzeep.orchestella.qa.w03"
+        src_sha = hashlib.sha256(b"w03-debian-seed").hexdigest()
+        target_ready = {"done": False}
+        removed_tmp = []
+
+        def reuse_handler(argv, _stdin):
+            if argv[:4] == ["shell", "run-as", pkg, "sha256sum"]:
+                if target_ready["done"]:
+                    return 0, f"{src_sha}  {argv[4]}\n", ""
+                return 1, "", "No such file"
+            if argv[:4] == ["shell", "run-as", src_pkg, "sha256sum"]:
+                return 0, f"{src_sha}  {argv[4]}\n", ""
+            if argv[:4] == ["shell", "run-as", pkg, "mkdir"]:
+                return 0, "", ""
+            if len(argv) == 2 and argv[0] == "shell" and src_pkg in argv[1]:
+                target_ready["done"] = True
+                return 0, "", ""
+            if argv[:4] == ["shell", "run-as", pkg, "mv"]:
+                return 0, "", ""
+            if argv[:4] == ["shell", "run-as", pkg, "rm"]:
+                return 0, "", ""
+            if argv[:3] == ["shell", "rm", "-f"]:
+                removed_tmp.append(argv[3])
+                return 0, "", ""
+            raise AssertionError(f"unexpected reuse call: {argv}")
+
+        adb = FakeUmlAdb(reuse_handler)
+        res = g08.ensure_debian_rootfs_seed(adb, pkg, seed_path=None, reuse_from_package=src_pkg)
+        self.assertEqual("reused_from_package", res["status"])
+        self.assertEqual(src_sha, res["seed_sha256"])
+        self.assertEqual(src_pkg, res["source_package"])
+        self.assertFalse(any("uninstall" in c[0] for c in adb.calls))
+
+
+def make_green_w04_probe_payload(run_token):
+    return {
+        "schema_version": 1,
+        "run_token": run_token,
+        "instance_id": INSTANCE,
+        "desktop_first_frame_ready": {
+            "state": "ready",
+            "non_solid_first_frame": True,
+            "generation": "ab" * 16,
+            "renderer": "pixman",
+            "width": 1280,
+            "height": 720,
+        },
+        "input_ime_clipboard": {
+            "touch_ok": True,
+            "right_click_ok": True,
+            "scroll_ok": True,
+            "keymouse_ok": True,
+            "ime_chinese_exact_match": True,
+            "ime_sample": "你好世界",
+            "android_to_linux_match": True,
+            "linux_to_android_match": True,
+            "android_to_linux_sha256": "1" * 64,
+            "linux_to_android_sha256": "2" * 64,
+            "clipboard_sha256": "1" * 64,
+        },
+        "resize_three_stage": {
+            "stale_confirmations_dropped": 0,
+            "timeout_count": 0,
+            "rotations": [
+                {
+                    "orientation": "landscape",
+                    "t_resize_enqueued_ms": 100,
+                    "t_compositor_applied_ms": 420,
+                    "t_generation_first_frame_presented_ms": 880,
+                    "total_ms": 780,
+                    "timed_out": False,
+                },
+                {
+                    "orientation": "portrait",
+                    "t_resize_enqueued_ms": 1000,
+                    "t_compositor_applied_ms": 1350,
+                    "t_generation_first_frame_presented_ms": 1900,
+                    "total_ms": 900,
+                    "timed_out": False,
+                },
+                {
+                    "orientation": "landscape",
+                    "t_resize_enqueued_ms": 2000,
+                    "t_compositor_applied_ms": 2300,
+                    "t_generation_first_frame_presented_ms": 2750,
+                    "total_ms": 750,
+                    "timed_out": False,
+                },
+            ],
+        },
+        "dual_hop_and_reconnect": {
+            "hop_count": 3,
+            "guest_pid": 4321,
+            "same_guest_pid": True,
+            "background_dwell_ms": 15200,
+            "reconnect_ok": True,
+            "reconnect_guest_pid": 4321,
+        },
+        "audio_loop": {
+            "socket": "@orchestella-audio-0f1e2d3c4b5a-abcd1234",
+            "pcm_bytes": 65536,
+            "nonzero_bytes": 48120,
+            "speaker_playback_state": "playing",
+        },
+        "zrle_2d_baseline": {
+            "window_seconds": 20,
+            "static": {
+                "rx_fps": 1.5,
+                "presented_fps": 1.5,
+                "latency_ms": 12.4,
+                "app_cpu_pct": 2.1,
+                "uml_cpu_pct": 4.3,
+                "total_pss_mb": 215.0,
+            },
+            "terminal": {
+                "rx_fps": 38.2,
+                "presented_fps": 37.9,
+                "latency_ms": 18.7,
+                "app_cpu_pct": 11.4,
+                "uml_cpu_pct": 34.8,
+                "total_pss_mb": 248.5,
+            },
+            "drag": {
+                "rx_fps": 31.6,
+                "presented_fps": 31.2,
+                "latency_ms": 24.1,
+                "app_cpu_pct": 14.2,
+                "uml_cpu_pct": 42.6,
+                "total_pss_mb": 262.0,
+            },
+        },
+        "clean_shutdown": {
+            "shutdown_confirmed": True,
+        },
+    }
+
+
+class UmlStrategyEndToEndTest(unittest.TestCase):
+    def _build_fake_adb(
+        self,
+        *,
+        pkg="io.github.nyzeep.orchestella.qa.w04",
+        pagesize="4096\n",
+        ps_before="u0_a1 10 1 0 com.android.systemui\n",
+        ps_after="u0_a1 10 1 0 com.android.systemui\n",
+        probe_payload_fn=None,
+        truncate_stdout=False,
+        logcat_text=None,
+        seed_sha="e4d504e13e43a384227639b74391ef164a67d916aa8f8a9871ecd73dc577db91",
+        app_sha="3" * 64,
+        test_sha="4" * 64,
+    ):
+        state = {"inst_ran": False, "last_token": None}
+        default_logcat = (
+            "I OrchestellaUmlLauncher: audio-relay consumer-listening socket=orchestella-audio-0f1e2d3c4b5a-abcd1234\n"
+            "I OrchestellaUmlLauncher: audio-relay transport-ready attempt=1\n"
+            "I OrchestellaRfbBench: zrle=true frames=630 updates=630 rects=1240 receivedBytes=2048000 pixelBytes=12000000 decodeMs=810 fps=31.50\n"
+            "I OrchestellaRenderBench: scenario=drag presentedFps=31.20 swapMs=6.4\n"
+            "I OrchestellaResizeBench: stage=all enqueuedMs=100 appliedMs=420 presentedMs=880 totalMs=780\n"
+        )
+
+        def handler(argv, _stdin):
+            if argv == ["shell", "getconf", "PAGESIZE"]:
+                return 0, pagesize, ""
+            if argv == ["shell", "svc", "power", "stayon", "usb"]:
+                return 0, "", ""
+            if argv[:3] == ["install", "-r", "-t"]:
+                return 0, "Success\n", ""
+            if argv == ["shell", "pm", "path", pkg]:
+                return 0, "package:/data/app/w04/base.apk\n", ""
+            if argv == ["shell", "pm", "path", pkg + ".test"]:
+                return 0, "package:/data/app/w04test/base.apk\n", ""
+            if argv == ["shell", "sha256sum", "/data/app/w04/base.apk"]:
+                return 0, f"{app_sha}  /data/app/w04/base.apk\n", ""
+            if argv == ["shell", "sha256sum", "/data/app/w04test/base.apk"]:
+                return 0, f"{test_sha}  /data/app/w04test/base.apk\n", ""
+            if argv[:4] == ["shell", "run-as", pkg, "sha256sum"]:
+                return 0, f"{seed_sha}  {argv[4]}\n", ""
+            if argv == ["shell", "ps", "-ef"]:
+                return 0, (ps_after if state["inst_ran"] else ps_before), ""
+            if argv == ["logcat", "-c"]:
+                return 0, "", ""
+            if argv[:3] == ["shell", "am", "instrument"]:
+                state["inst_ran"] = True
+                idx = argv.index("run_token")
+                tok = argv[idx + 1]
+                state["last_token"] = tok
+                payload = probe_payload_fn(tok) if probe_payload_fn else make_green_w04_probe_payload(tok)
+                if truncate_stdout:
+                    return 0, "INSTRUMENTATION_RESULT: w04_desktop_result={\"truncated\":\nINSTRUMENTATION_CODE: -1\n", ""
+                return 0, f"INSTRUMENTATION_RESULT: w04_desktop_result={json.dumps(payload)}\nINSTRUMENTATION_CODE: -1\n", ""
+            if argv == ["shell", "run-as", pkg, "cat", "files/w04-probe-result.json"]:
+                tok = state["last_token"]
+                payload = probe_payload_fn(tok) if probe_payload_fn else make_green_w04_probe_payload(tok)
+                return 0, json.dumps(payload), ""
+            if argv == ["logcat", "-d"]:
+                return 0, (default_logcat if logcat_text is None else logcat_text), ""
+            if argv == ["exec-out", "screencap", "-p"]:
+                return 0, b"\x89PNG\r\n\x1a\nFAKEPNG", ""
+            raise AssertionError(f"unexpected uml adb argv: {argv}")
+
+        return FakeUmlAdb(handler)
+
+    def test_uml_full_green_path_and_evidence_archive(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(pkg=pkg)
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "w04-05"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml",
+                "--package", pkg,
+                "--evidence-dir", str(ev_dir),
+                "--phase", "full",
+                "--bench-seconds", "20",
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+                run_token_factory=lambda: "f" * 32,
+            )
+            self.assertEqual(0, code)
+            report_path = ev_dir / "w04-05-acceptance.json"
+            self.assertTrue(report_path.is_file())
+            self.assertTrue((ev_dir / "logcat-summary.txt").is_file())
+            self.assertTrue((ev_dir / "desktop-screencap.png").is_file())
+            self.assertTrue((ev_dir / "candidate-manifest.json").is_file())
+            doc = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(doc["passed"])
+            self.assertEqual("uml", doc["strategy"])
+            self.assertEqual("device-4k", doc["device_alias"])
+            self.assertEqual(4096, doc["preconditions"]["host_page_size"])
+            self.assertEqual(0, doc["preconditions"]["residual_before_count"])
+            self.assertEqual(0, doc["sections"]["clean_shutdown"]["residual_process_count"])
+            for section_name in (
+                "desktop_first_frame_ready",
+                "input_ime_clipboard",
+                "resize_three_stage",
+                "dual_hop_and_reconnect",
+                "audio_loop",
+                "zrle_2d_baseline",
+                "clean_shutdown",
+            ):
+                self.assertEqual("pass", doc["sections"][section_name]["status"], section_name)
+            self.assertEqual(1, len(doc["logcat_summary"]["rfb_bench"]))
+            self.assertEqual(1, len(doc["logcat_summary"]["render_bench"]))
+            self.assertEqual(1, len(doc["logcat_summary"]["resize_bench"]))
+
+    def test_uml_fallback_reads_probe_result_file_when_stdout_truncated(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(pkg=pkg, truncate_stdout=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(0, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("fallback_file", doc["probe_result_source"])
+
+    def test_uml_non_4k_page_size_blocks_with_exit_2(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(pkg=pkg, pagesize="16384\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(2, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertFalse(doc["passed"])
+            self.assertEqual("HOST_PAGE_SIZE_NOT_4K", doc["blocked_reason"])
+
+    def test_uml_residual_process_after_returns_exit_1(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(
+            pkg=pkg,
+            ps_after="u0_a312 9999 1 0 00:00:01 /data/app/lib/arm64/libuml_kernel.so\n",
+        )
+        ticks = iter([0.0, 2.0, 5.0, 11.0, 15.0])
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks, 20.0),
+            )
+            self.assertEqual(1, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("fail", doc["sections"]["clean_shutdown"]["status"])
+            self.assertEqual(1, doc["sections"]["clean_shutdown"]["residual_process_count"])
+
+    def test_uml_resize_over_3000ms_returns_exit_1(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+
+        def slow_resize(tok):
+            p = make_green_w04_probe_payload(tok)
+            p["resize_three_stage"]["rotations"][1]["total_ms"] = 3050
+            return p
+
+        adb = self._build_fake_adb(pkg=pkg, probe_payload_fn=slow_resize)
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(1, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("fail", doc["sections"]["resize_three_stage"]["status"])
+
+    def test_uml_audio_zero_nonzero_bytes_returns_exit_1(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+
+        def silent_audio(tok):
+            p = make_green_w04_probe_payload(tok)
+            p["audio_loop"]["nonzero_bytes"] = 0
+            return p
+
+        adb = self._build_fake_adb(pkg=pkg, probe_payload_fn=silent_audio)
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(1, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("fail", doc["sections"]["audio_loop"]["status"])
+
+    def test_uml_logcat_fatal_or_anr_returns_exit_1(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(
+            pkg=pkg,
+            logcat_text=(
+                f"E AndroidRuntime: FATAL EXCEPTION: main\n"
+                f"E AndroidRuntime: Process: {pkg}, PID: 5555\n"
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(1, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("fail", doc["sections"]["clean_shutdown"]["status"])
+            self.assertGreaterEqual(doc["sections"]["clean_shutdown"]["fatal_exception_count"], 1)
+
+    def test_uml_run_token_mismatch_returns_exit_1(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(
+            pkg=pkg,
+            probe_payload_fn=lambda _tok: make_green_w04_probe_payload("0" * 32),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+                run_token_factory=lambda: "f" * 32,
+            )
+            self.assertEqual(1, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("RUN_TOKEN_MISMATCH", doc["failure_reason"])
+
+    def test_uml_pre_run_residual_blocks_with_exit_2(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        adb = self._build_fake_adb(
+            pkg=pkg,
+            ps_before="u0_a312 8888 1 0 00:00:01 wayvnc 127.0.0.1 5900\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(2, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("RESIDUAL_PROCESSES_BEFORE_RUN", doc["blocked_reason"])
+
+
+class UmlSanitizationAndWalkcheckTest(unittest.TestCase):
+    def test_sanitization_strips_serial_model_and_bridge_tokens_but_keeps_allowlisted_digests(self):
+        real_serial = "R5CT99887766"
+        real_model = "SM_S9280"
+        leaked_token = "e" * 64
+        allowed_apk_sha = "1" * 64
+        allowed_seed_sha = "2" * 64
+        allowed_clip_sha = "3" * 64
+        allowed_gen = "ab" * 16
+
+        dirty = {
+            "device_alias": "device-4k",
+            "serial": real_serial,
+            "device_model": real_model,
+            "bridge_token": leaked_token,
+            "apk_sha256": allowed_apk_sha,
+            "seed_sha256": allowed_seed_sha,
+            "clipboard_sha256": allowed_clip_sha,
+            "generation": allowed_gen,
+            "notes": f"connected {real_serial} model:{real_model} auth={leaked_token} model_raw={real_model}",
+            "nested": [
+                {"token": leaked_token, "summary": f"device {real_serial} token {leaked_token}"}
+            ],
+        }
+        cleaned = g08.sanitize_uml_value(dirty, forbidden_literals=(real_serial, real_model))
+        serialized = json.dumps(cleaned, sort_keys=True)
+        self.assertNotIn(real_serial, serialized)
+        self.assertNotIn(real_model, serialized)
+        self.assertNotIn(leaked_token, serialized)
+        self.assertNotIn("bridge_token", cleaned)
+        self.assertNotIn("serial", cleaned)
+        self.assertNotIn("device_model", cleaned)
+        # Allowlisted digests and 32-hex generation MUST be preserved
+        self.assertEqual(allowed_apk_sha, cleaned["apk_sha256"])
+        self.assertEqual(allowed_seed_sha, cleaned["seed_sha256"])
+        self.assertEqual(allowed_clip_sha, cleaned["clipboard_sha256"])
+        self.assertEqual(allowed_gen, cleaned["generation"])
+
+    def test_resolve_uml_device_extracts_device_model_hints_for_redaction(self):
+        devices_raw = (
+            "List of devices attached\n"
+            "R5CT99887766\tdevice usb:1-1 product:dm3qxxx model:SM_S9280 device:dm3q transport_id:1\n"
+        )
+        serial, info = g08.resolve_uml_device(
+            "/fake/adb",
+            None,
+            runner=lambda _argv, **_kw: (0, devices_raw, ""),
+        )
+        self.assertEqual("R5CT99887766", serial)
+        self.assertEqual(1, info["ready_devices"])
+        self.assertIn("SM_S9280", info["redaction_hints"])
+
+    def test_uml_end_to_end_sanitizes_output_json_and_logcat_summary(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        secret_serial = "ZX99SERIAL8877"
+        secret_token = "c" * 64
+        secret_model = "Pixel_9_Pro"
+
+        def payload_with_leaks(tok):
+            p = make_green_w04_probe_payload(tok)
+            p["bridge_token"] = secret_token
+            p["device_model"] = secret_model
+            p["desktop_first_frame_ready"]["renderer"] = f"pixman on {secret_serial} token {secret_token}"
+            return p
+
+        test_case = UmlStrategyEndToEndTest()
+        adb = test_case._build_fake_adb(
+            pkg=pkg,
+            probe_payload_fn=payload_with_leaks,
+            logcat_text=(
+                f"I OrchestellaUmlLauncher: audio-relay consumer-listening socket=orchestella-audio-0f1e2d3c4b5a-abcd1234 serial={secret_serial} token={secret_token} model:{secret_model}\n"
+            ),
+        )
+        adb.serial = secret_serial
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1, "redaction_hints": [secret_model]}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(0, code)
+            raw_json = (ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8")
+            raw_log = (ev_dir / "logcat-summary.txt").read_text(encoding="utf-8")
+            for forbidden in (secret_serial, secret_token, secret_model):
+                self.assertNotIn(forbidden, raw_json)
+                self.assertNotIn(forbidden, raw_log)
+            doc = json.loads(raw_json)
+            self.assertEqual("1" * 64, doc["sections"]["input_ime_clipboard"]["clipboard_sha256"])
+
+    def test_main_top_level_omitting_check_routes_to_check_uml_and_rejects_release_pkg(self):
+        code = g08.main([
+            "--strategy", "uml",
+            "--package", "io.github.nyzeep.orchestella",
+        ])
+        self.assertEqual(2, code)
+
+    def test_stale_confirmations_and_fatal_signal_return_exit_1(self):
+        pkg = "io.github.nyzeep.orchestella.qa.w04"
+        test_case = UmlStrategyEndToEndTest()
+
+        def stale_payload(tok):
+            p = make_green_w04_probe_payload(tok)
+            p["resize_three_stage"]["stale_confirmations_dropped"] = 1
+            return p
+
+        adb = test_case._build_fake_adb(
+            pkg=pkg,
+            probe_payload_fn=stale_payload,
+            logcat_text=f"F libc    : Fatal signal 11 (SIGSEGV), code 1, pid 4321 ({pkg})\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp) / "ev"
+            args = g08.build_parser().parse_args(g08.normalize_argv([
+                "--strategy", "uml", "--package", pkg, "--evidence-dir", str(ev_dir),
+            ]))
+            code = g08.check_uml(
+                args,
+                adb_factory=lambda _args: (adb, {"ready_devices": 1}),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(1, code)
+            doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
+            self.assertEqual("fail", doc["sections"]["resize_three_stage"]["status"])
+            self.assertEqual("fail", doc["sections"]["clean_shutdown"]["status"])
+            self.assertEqual(1, doc["sections"]["clean_shutdown"]["fatal_signal_count"])
+
+    def test_nested_w04_probe_v1_schema_normalizes_and_passes(self):
+        tok = "a" * 32
+        sha_a = "1" * 64
+        sha_b = "2" * 64
+        nested = {
+            "schema": "orchestella-w04-desktop-probe-v1",
+            "run_token": tok,
+            "phase": "full",
+            "status": "ok",
+            "renderer_honesty": "2D software (Pixman)",
+            "phases": {
+                "first_frame": {
+                    "guest_state": "ready",
+                    "generation": "b" * 32,
+                    "unique_colors": 42,
+                    "frame_width": 1280,
+                    "frame_height": 720,
+                    "first_frame_ms": 180,
+                },
+                "interactive": {
+                    "trackpad_moved": True,
+                    "right_click_frame_changed": True,
+                    "two_finger_scroll_dispatched": True,
+                    "external_key_dispatched": True,
+                    "external_pointer_dispatched": True,
+                    "ime": {"matched": True},
+                    "clipboard": {
+                        "android_to_wayland": {"matched": True, "actual_sha256": sha_a},
+                        "wayland_to_android": {"matched": True, "actual_sha256": sha_b},
+                    },
+                },
+                "resize": {
+                    "transitions": [
+                        {"enqueue_to_compositor_ms": 40, "compositor_to_first_frame_ms": 120, "total_ms": 160},
+                        {"enqueue_to_compositor_ms": 35, "compositor_to_first_frame_ms": 110, "total_ms": 145},
+                        {"enqueue_to_compositor_ms": 50, "compositor_to_first_frame_ms": 130, "total_ms": 180},
+                    ],
+                    "max_stale_confirmations_dropped": 0,
+                },
+                "dual_hop": {
+                    "initial_guest_pid": 4242,
+                    "hops": [{"hop": 1}, {"hop": 2}, {"hop": 3}],
+                    "background_dwell_ms": 15000,
+                    "frames_before_background": 100,
+                    "frames_after_background": 115,
+                    "guest_pid_preserved": True,
+                },
+                "audio": {
+                    "audio_socket": "orchestella-audio-0f1e2d3c4b5a-1a2b3c4d",
+                    "direct_socket_probe": {"pcm_bytes": 384000, "nonzero_bytes": 350000, "rms": 11000.0},
+                    "speaker_player": {"state": "RUNNING", "written_bytes_delta": 384000},
+                },
+                "bench": {
+                    "bench_seconds": 20,
+                    "scenarios": {
+                        "static": {"rx_fps": 0.5, "presented_fps": 0.5, "present_ms": 2.1, "app_cpu_pct": 1.2, "uml_cpu_pct": 2.0, "total_pss_mb": 180.0},
+                        "terminal": {"rx_fps": 38.0, "presented_fps": 36.5, "present_ms": 3.4, "app_cpu_pct": 9.5, "uml_cpu_pct": 42.0, "total_pss_mb": 210.0},
+                        "drag": {"rx_fps": 32.0, "presented_fps": 30.8, "present_ms": 3.9, "app_cpu_pct": 11.2, "uml_cpu_pct": 48.0, "total_pss_mb": 215.0},
+                    },
+                },
+                "stop": {"stopped": True},
+            },
+        }
+        ev = g08.evaluate_uml_acceptance(
+            nested,
+            {"audio_consumer_sockets": ["orchestella-audio-0f1e2d3c4b5a-1a2b3c4d"], "anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token=tok,
+            bench_seconds=20,
+        )
+        self.assertTrue(ev["passed"], ev)
+        self.assertEqual("pass", ev["sections"]["audio_loop"]["status"])
+        self.assertEqual("pass", ev["sections"]["zrle_2d_baseline"]["status"])
+
+    def test_walkcheck_items_cover_w04_05_manual_checks(self):
+        text = g08.walkcheck_yaml("device-4k", "instance-0f1e2d3c")
+        item_ids = {item["id"] for item in g08.WALKCHECK_ITEMS}
+        self.assertIn("touch-right-click-scroll", item_ids)
+        self.assertIn("bidirectional-clipboard", item_ids)
+        self.assertIn("ime", item_ids)
+        self.assertIn("audio-listen", item_ids)
+        lowered = text.lower()
+        self.assertIn("right-click", lowered)
+        self.assertIn("two-finger scroll", lowered)
+        self.assertIn("chinese", lowered)
+        self.assertIn("clipboard", lowered)
+        self.assertIn("speaker", lowered)
+
+    def test_uml_evidence_dir_rejects_inside_repo_path(self):
+        repo_inside = Path(g08.__file__).resolve().parents[2] / "evidence-should-not-write"
+        args = g08.argparse.Namespace(evidence_dir=str(repo_inside), output_root=None, output=None, walkcheck=None, device_alias="device-4k")
+        with self.assertRaises(g08.Rejected) as ctx:
+            g08._write_uml_outputs(args, {"passed": True})
+        self.assertEqual("EVIDENCE_DIR_INSIDE_REPO", str(ctx.exception))
+
+    def test_skipped_or_forced_stop_fails_clean_shutdown(self):
+        tok = "a" * 32
+        for stop_obj in ({"skipped": True}, {"stopped": True, "forced": True}):
+            ev = g08.evaluate_uml_acceptance(
+                {"run_token": tok, "phases": {"stop": stop_obj}},
+                {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+                [],
+                expected_run_token=tok,
+            )
+            self.assertEqual("fail", ev["sections"]["clean_shutdown"]["status"])
+            self.assertIn("SHUTDOWN_NOT_CONFIRMED", ev["sections"]["clean_shutdown"]["reason"])
 
 
 if __name__ == "__main__":

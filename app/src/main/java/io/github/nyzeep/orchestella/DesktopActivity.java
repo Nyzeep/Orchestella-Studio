@@ -355,4 +355,21 @@ public class DesktopActivity extends ComponentActivity
         super.onPointerCaptureChanged(hasCapture);
         inputController.onHostPointerCaptureChanged(hasCapture);
     }
+
+    // Package-private read-only accessors for same-package isolated QA probes (w04Qa).
+    DesktopSessionCoordinator sessionCoordinatorForQa() {
+        return sessionCoordinator;
+    }
+
+    DesktopSurfaceController surfaceControllerForQa() {
+        return surfaceController;
+    }
+
+    DesktopPeripheralController peripheralControllerForQa() {
+        return peripheralController;
+    }
+
+    DesktopHudController hudControllerForQa() {
+        return hudController;
+    }
 }

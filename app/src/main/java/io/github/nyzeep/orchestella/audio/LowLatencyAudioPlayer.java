@@ -36,6 +36,8 @@ public final class LowLatencyAudioPlayer implements AudioStreamContract {
     private final AtomicBoolean isPaused = new AtomicBoolean(false);
     private volatile boolean released = false;
 
+    private final AtomicLong totalWrittenBytes = new AtomicLong(0);
+    private final AtomicLong totalWriteCalls = new AtomicLong(0);
     private Thread workerThread;
     private final AtomicLong workerGeneration = new AtomicLong(0);
     private final Object stateLock = new Object();
@@ -307,6 +309,18 @@ public final class LowLatencyAudioPlayer implements AudioStreamContract {
         return audioTrack;
     }
 
+    public long getTotalWrittenBytes() {
+        return totalWrittenBytes.get();
+    }
+
+    public long getTotalWrittenFrames() {
+        return totalWrittenBytes.get() / AudioDriftCompensator.BYTES_PER_FRAME;
+    }
+
+    public long getTotalWriteCalls() {
+        return totalWriteCalls.get();
+    }
+
     private void startWorkerThread(long generation) {
         workerThread = new Thread(() -> audioPumpLoop(generation), "Orchestella-AudioPlayerWorker");
         workerThread.setDaemon(true);
@@ -391,7 +405,11 @@ public final class LowLatencyAudioPlayer implements AudioStreamContract {
                     // Read compensated audio to write into AudioTrack
                     int compensatedBytes = compensator.read(outputBuffer, 0, outputBuffer.length);
                     if (compensatedBytes > 0 && isRunning.get() && !isPaused.get()) {
-                        audioTrack.write(outputBuffer, 0, compensatedBytes, AudioTrackSeam.WRITE_BLOCKING);
+                        int written = audioTrack.write(outputBuffer, 0, compensatedBytes, AudioTrackSeam.WRITE_BLOCKING);
+                        if (written > 0) {
+                            totalWrittenBytes.addAndGet(written);
+                            totalWriteCalls.incrementAndGet();
+                        }
                     }
 
                 } catch (IOException e) {

@@ -259,10 +259,12 @@ def _read_checked_token(root_dir, sub_dir):
 def read_token_file(transport="virtio"):
     """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
     if transport == "uml-loopback":
-        try:
-            return _read_checked_token("/run", "orchestella")
-        except FileNotFoundError:
-            return _read_checked_token("/etc", "droidlayer")
+        for root_dir, sub_dir in (("/run", "orchestella"), ("/etc", "orchestella")):
+            try:
+                return _read_checked_token(root_dir, sub_dir)
+            except FileNotFoundError:
+                continue
+        return _read_checked_token("/etc", "droidlayer")
     return _read_checked_token("/etc", "droidlayer")
 
 
@@ -350,6 +352,20 @@ def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
         raise
 
 
+def _enable_tcp_keepalive(sock):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt_name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except OSError:
+                pass
+
+
 def serve_uml_loopback(listener, supervisor, max_connections=None):
     """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
     handled = 0
@@ -363,6 +379,7 @@ def serve_uml_loopback(listener, supervisor, max_connections=None):
                 host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            _enable_tcp_keepalive(host)
             host.setblocking(False)
             try:
                 supervisor(host.fileno(), host.fileno())

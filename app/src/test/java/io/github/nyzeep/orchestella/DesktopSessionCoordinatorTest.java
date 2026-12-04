@@ -972,6 +972,23 @@ public final class DesktopSessionCoordinatorTest {
         assertTrue(session.reconnectCalls.get(1)[2]);
     }
 
+    @Test
+    public void formatResizeBenchLineMatchesStructuredTelemetryContract() {
+        DesktopSessionCoordinator.ResizeTelemetrySnapshot snapshot =
+                new DesktopSessionCoordinator.ResizeTelemetrySnapshot(
+                        3L,
+                        1920,
+                        1080,
+                        1.5,
+                        10_000_000L,
+                        45_000_000L,
+                        120_000_000L,
+                        1);
+        assertEquals(
+                "gen=3 size=1920x1080 enqueueToCompositorMs=35 compositorToFirstFrameMs=75 totalMs=110 staleDropped=1",
+                DesktopSessionCoordinator.formatResizeBenchLine(snapshot));
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private static DisplayChannel.FrameData frameOf(int width, int height) {

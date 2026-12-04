@@ -201,16 +201,19 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         synchronized (lock) {
             if (guestFd < 0) {
                 setStatus(Status.TRANSPORT_UNAVAILABLE);
+                lock.notifyAll();
                 return;
             }
             try {
                 executable = executableSupplier.resolve();
             } catch (IOException | RuntimeException unavailable) {
                 setStatus(Status.MISSING_HELPER);
+                lock.notifyAll();
                 return;
             }
             restoreRules();
             listenersStarted = true;
+            lock.notifyAll();
         }
     }
 
@@ -220,6 +223,42 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             worker = new Thread(this::run, "uml-passt-" + instanceId);
             worker.setDaemon(true);
             worker.start();
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Bounded wait for the active passt forwarding attempt to authenticate with the guest relay.
+     * Returns immediately when already ready, unstarted, closed, or parked in a terminal state.
+     */
+    boolean awaitReady(long timeoutMs) {
+        long boundedTimeoutMs = Math.max(0L, timeoutMs);
+        long deadline = monotonicMillis() + boundedTimeoutMs;
+        synchronized (lock) {
+            while (true) {
+                if (closed) return false;
+                if (attempt != null && attempt.ready && !attempt.cancelled) return true;
+                if (worker == null || executable == null
+                        || status == Status.MISSING_HELPER
+                        || status == Status.TRANSPORT_UNAVAILABLE
+                        || status == Status.STOPPED) {
+                    return false;
+                }
+                if (attempt == null && attemptCount >= START_ATTEMPTS
+                        && status != Status.STARTING && status != Status.WAITING_FOR_SHELL) {
+                    return false;
+                }
+                long remainingMs = deadline - monotonicMillis();
+                if (remainingMs <= 0L) {
+                    return false;
+                }
+                try {
+                    lock.wait(remainingMs);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
         }
     }
 
@@ -345,6 +384,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                             && status != Status.GUEST_SETUP_UNAVAILABLE) {
                         setStatus(Status.HELPER_EXITED);
                     }
+                    lock.notifyAll();
                 }
             }
             if (relayLease != null) {
@@ -419,6 +459,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                             if (candidate.cancelled) return;
                             candidate.ready = true;
                             setStatus(candidate.route.status());
+                            lock.notifyAll();
                         }
                         return;
                     }
@@ -432,6 +473,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             if (candidate.cancelled) return;
             setStatus(sawHelper ? Status.GUEST_SETUP_UNAVAILABLE : Status.HELPER_EXITED);
             cancelAttemptLocked(true);
+            lock.notifyAll();
         }
     }
 

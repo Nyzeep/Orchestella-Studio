@@ -411,10 +411,50 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         fpsFrameCount++;
         long elapsedNs = nowNs - fpsWindowStartNs;
         if (elapsedNs >= 1_000_000_000L) {
-            currentFps.set((int) Math.round((fpsFrameCount * 1_000_000_000.0) / elapsedNs));
+            int fps = (int) Math.round((fpsFrameCount * 1_000_000_000.0) / elapsedNs);
+            currentFps.set(fps);
             fpsFrameCount = 0;
             fpsWindowStartNs = nowNs;
+            logRenderBench(
+                    fps,
+                    renderedFramesCount.get(),
+                    droppedFramesCount.get(),
+                    viewportWidth.get(),
+                    viewportHeight.get());
         }
+    }
+
+    static String formatRenderBenchLine(
+            int fps, int rendered, int dropped, int viewportW, int viewportH) {
+        return String.format(
+                java.util.Locale.US,
+                "fps=%d rendered=%d dropped=%d viewport=%dx%d",
+                fps,
+                rendered,
+                dropped,
+                viewportW,
+                viewportH);
+    }
+
+    private static void logRenderBench(
+            int fps, int rendered, int dropped, int viewportW, int viewportH) {
+        if (!BuildConfig.IS_ISOLATED_QA_BUILD) {
+            return;
+        }
+        try {
+            android.util.Log.i(
+                    "OrchestellaRenderBench",
+                    formatRenderBenchLine(fps, rendered, dropped, viewportW, viewportH));
+        } catch (RuntimeException ignored) {
+            // Plain JVM unit tests use the unmocked android.jar stub.
+        }
+    }
+
+    public float getLastPresentTimeMs() {
+        if (presenter instanceof NativeGlesSurfacePresenter glesPresenter) {
+            return glesPresenter.getLastPresentTimeMs();
+        }
+        return Float.NaN;
     }
 
     public int getRenderedFrameCount() {

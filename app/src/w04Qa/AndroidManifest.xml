@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:versionName="${w03CandidateVersion}">
+    <instrumentation
+        android:name="io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe"
+        android:targetPackage="${applicationId}"
+        android:label="Orchestella Wave 04 UML GUI desktop acceptance probe" />
+</manifest>

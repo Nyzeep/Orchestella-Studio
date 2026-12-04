@@ -42,6 +42,7 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
                 thread.setDaemon(true);
                 return thread;
             });
+    private final java.util.concurrent.atomic.AtomicLong totalReceivedFrames = new java.util.concurrent.atomic.AtomicLong(0);
     private volatile RfbDisplayChannel stream;
     private volatile FrameData latestFrame;
     private volatile boolean closed;
@@ -136,6 +137,7 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
                 latestFrame = frame;
                 width = frame.width();
                 height = frame.height();
+                totalReceivedFrames.incrementAndGet();
                 if (BuildConfig.IS_ISOLATED_QA_BUILD) {
                     frameCount = next.statistics().frames();
                 }
@@ -170,6 +172,10 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
     public long totalDecodeNanos() {
         RfbDisplayChannel current = stream;
         return current == null ? 0L : current.totalDecodeNanos();
+    }
+
+    public long totalReceivedFrames() {
+        return totalReceivedFrames.get();
     }
 
     public boolean isExperimentalZrleEnabled() {
