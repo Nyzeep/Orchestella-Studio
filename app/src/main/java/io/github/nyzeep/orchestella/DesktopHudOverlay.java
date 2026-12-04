@@ -14,6 +14,7 @@ public class DesktopHudOverlay {
 
     private final View containerView;
     private final FullLinuxContract.CapabilityMatrix capabilityMatrix;
+    private DesktopHudFormatter.RuntimeContext runtimeContext;
     private boolean collapsed = false;
 
     public DesktopHudOverlay(
@@ -21,10 +22,42 @@ public class DesktopHudOverlay {
             FullLinuxContract.CapabilityMatrix capabilityMatrix) {
         this.containerView = containerView;
         this.capabilityMatrix = capabilityMatrix;
+        if (capabilityMatrix != null) {
+            this.runtimeContext = DesktopHudFormatter.resolveRuntimeContext(
+                    null, capabilityMatrix, "Raw", capabilityMatrix.supportsGpuAcceleration());
+        }
 
         if (this.containerView != null) {
             this.containerView.setOnClickListener(v -> toggleCollapsed());
         }
+    }
+
+    /**
+     * Updates the unified runtime context; GPU flag is strictly gated by the capability matrix.
+     */
+    public DesktopHudFormatter.RuntimeContext setRuntimeContext(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            String encodingLabel,
+            boolean gpuAccelerated) {
+        this.runtimeContext = DesktopHudFormatter.resolveRuntimeContext(
+                identity, capabilityMatrix, encodingLabel, gpuAccelerated);
+        return this.runtimeContext;
+    }
+
+    /** Updates only the negotiated RFB encoding label (e.g. {@code ZRLE} / {@code Raw}). */
+    public DesktopHudFormatter.RuntimeContext setEncodingLabel(String encodingLabel) {
+        if (this.runtimeContext == null) {
+            this.runtimeContext = DesktopHudFormatter.resolveRuntimeContext(
+                    null, capabilityMatrix, encodingLabel,
+                    capabilityMatrix != null && capabilityMatrix.supportsGpuAcceleration());
+        } else {
+            this.runtimeContext = this.runtimeContext.withEncodingLabel(encodingLabel);
+        }
+        return this.runtimeContext;
+    }
+
+    public DesktopHudFormatter.RuntimeContext getRuntimeContext() {
+        return runtimeContext;
     }
 
     public boolean isCollapsed() {
@@ -46,6 +79,11 @@ public class DesktopHudOverlay {
      * diff-gated setText, so the overlay is a pure formatter plus collapse-state holder.
      */
     public String formatBadge(WaylandSurfaceController.HudBadgeInfo info) {
+        if (runtimeContext != null) {
+            return collapsed
+                    ? DesktopHudFormatter.formatUnifiedCollapsed(info, runtimeContext)
+                    : DesktopHudFormatter.formatUnifiedExpanded(info, runtimeContext);
+        }
         return collapsed
                 ? DesktopHudFormatter.formatCollapsed(info)
                 : DesktopHudFormatter.formatExpanded(info, capabilityMatrix);

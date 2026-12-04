@@ -30,10 +30,11 @@ public final class NativePresenterContractTest {
         boolean released;
         long handle = 73;
         int createCalls, initializeCalls, presentCalls, presentArgbCalls, presentRgbaCalls,
-                destroyCalls, releaseCalls, changeCalls, clearCalls;
+                presentRgbaDirtyCalls, destroyCalls, releaseCalls, changeCalls, clearCalls;
         int[] presentedPixels;
         byte[] presentedRgba;
         int presentedWidth, presentedHeight, presentedStride;
+        int presentedDirtyX, presentedDirtyY, presentedDirtyWidth, presentedDirtyHeight;
         ViewportAspectCalculator.ViewportMapping presentedMapping;
         final java.util.Set<Thread> nativeCallThreads = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
         RuntimeException initializationFailure, presentationFailure, timingFailure, releaseFailure;
@@ -106,6 +107,17 @@ public final class NativePresenterContractTest {
             presentedMapping = mapping;
             if (presentationFailure != null) throw presentationFailure;
             return presentationSucceeds;
+        }
+        @Override public boolean presentRgbaDirty(long actual, java.nio.ByteBuffer directRgba, int offsetBytes,
+                int width, int height, int strideBytes,
+                int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                ViewportAspectCalculator.ViewportMapping mapping) {
+            presentRgbaDirtyCalls++;
+            presentedDirtyX = dirtyX;
+            presentedDirtyY = dirtyY;
+            presentedDirtyWidth = dirtyWidth;
+            presentedDirtyHeight = dirtyHeight;
+            return presentRgba(actual, directRgba, offsetBytes, width, height, strideBytes, mapping);
         }
         @Override public void clear(long actual, int color) {
             nativeCallThreads.add(Thread.currentThread());
@@ -281,5 +293,80 @@ public final class NativePresenterContractTest {
         assertTrue(presenter.lastPresentationSucceeded());
         assertEquals(1, presenter.getPresentCallCount());
         assertTrue(Float.isNaN(presenter.getLastPresentTimeMs()));
+    }
+
+    @Test public void presentRgbaDirtyForwardsBoundsPreservesNonDirtyStagingPixelsAndRejectsInvalidRects() {
+        presenter.onSurfaceCreated(nativeAdapter.surface);
+        ViewportAspectCalculator.ViewportMapping mapping = ViewportAspectCalculator.calculate(4, 4, 4, 4);
+
+        // Frame 1: full 4x4 frame filled with sentinel color (10, 20, 30, 255)
+        byte[] frame1 = new byte[4 * 4 * 4];
+        for (int i = 0; i < 16; i++) {
+            frame1[i * 4] = 10;
+            frame1[i * 4 + 1] = 20;
+            frame1[i * 4 + 2] = 30;
+            frame1[i * 4 + 3] = (byte) 255;
+        }
+        presenter.presentRgba(java.nio.ByteBuffer.wrap(frame1).asReadOnlyBuffer(), 4, 4, 16, 0, 0, 4, 4, mapping);
+        assertTrue(presenter.lastPresentationSucceeded());
+        assertEquals(1, nativeAdapter.presentRgbaDirtyCalls);
+        assertEquals(0, nativeAdapter.presentedDirtyX);
+        assertEquals(0, nativeAdapter.presentedDirtyY);
+        assertEquals(4, nativeAdapter.presentedDirtyWidth);
+        assertEquals(4, nativeAdapter.presentedDirtyHeight);
+        assertArrayEquals(frame1, nativeAdapter.presentedRgba);
+
+        // Frame 2: heap buffer has non-dirty pixels overwritten with 0xEE, dirty rect (1,1,2,2) set to (99,88,77,255).
+        // Partial staging copy must ONLY copy (1,1,2,2) and preserve (10,20,30,255) outside the dirty rect!
+        byte[] frame2 = new byte[4 * 4 * 4];
+        java.util.Arrays.fill(frame2, (byte) 0xEE);
+        for (int y = 1; y < 3; y++) {
+            for (int x = 1; x < 3; x++) {
+                int off = (y * 4 + x) * 4;
+                frame2[off] = 99;
+                frame2[off + 1] = 88;
+                frame2[off + 2] = 77;
+                frame2[off + 3] = (byte) 255;
+            }
+        }
+        presenter.presentRgba(java.nio.ByteBuffer.wrap(frame2).asReadOnlyBuffer(), 4, 4, 16, 1, 1, 2, 2, mapping);
+        assertTrue(presenter.lastPresentationSucceeded());
+        assertEquals(2, nativeAdapter.presentRgbaDirtyCalls);
+        assertEquals(1, nativeAdapter.presentedDirtyX);
+        assertEquals(1, nativeAdapter.presentedDirtyY);
+        assertEquals(2, nativeAdapter.presentedDirtyWidth);
+        assertEquals(2, nativeAdapter.presentedDirtyHeight);
+
+        byte[] expectedStaging = frame1.clone();
+        for (int y = 1; y < 3; y++) {
+            for (int x = 1; x < 3; x++) {
+                int off = (y * 4 + x) * 4;
+                expectedStaging[off] = 99;
+                expectedStaging[off + 1] = 88;
+                expectedStaging[off + 2] = 77;
+                expectedStaging[off + 3] = (byte) 255;
+            }
+        }
+        assertArrayEquals(expectedStaging, nativeAdapter.presentedRgba);
+
+        // Invalid dirty rects (negative, zero, out-of-bounds, int overflow) must be rejected before native call
+        int callsBefore = nativeAdapter.presentRgbaDirtyCalls;
+        java.nio.ByteBuffer ro = java.nio.ByteBuffer.wrap(frame1).asReadOnlyBuffer();
+        int[][] badRects = {
+            {-1, 0, 2, 2},
+            {0, -1, 2, 2},
+            {0, 0, 0, 2},
+            {0, 0, 2, 0},
+            {3, 0, 2, 2},
+            {0, 3, 2, 2},
+            {Integer.MAX_VALUE, 0, 2, 2},
+            {0, Integer.MAX_VALUE, 2, 2}
+        };
+        for (int[] bad : badRects) {
+            presenter.presentRgba(ro.duplicate(), 4, 4, 16, bad[0], bad[1], bad[2], bad[3], mapping);
+            assertFalse("Expected rejection for dirty rect " + java.util.Arrays.toString(bad),
+                    presenter.lastPresentationSucceeded());
+        }
+        assertEquals(callsBefore, nativeAdapter.presentRgbaDirtyCalls);
     }
 }

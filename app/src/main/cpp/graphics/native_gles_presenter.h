@@ -10,6 +10,15 @@
 
 namespace orchestella {
 
+struct ViewportRect {
+    int32_t destX;
+    int32_t destY;
+    int32_t destWidth;
+    int32_t destHeight;
+    int32_t viewportWidth;
+    int32_t viewportHeight;
+};
+
 class NativeGlesPresenter {
 public:
     NativeGlesPresenter();
@@ -32,6 +41,10 @@ public:
                      int destX, int destY, int destWidth, int destHeight,
                      int viewportWidth, int viewportHeight);
 
+    bool presentRgbaDirty(const uint8_t* pixels, int32_t width, int32_t height, int32_t strideBytes,
+                          int32_t dirtyX, int32_t dirtyY, int32_t dirtyWidth, int32_t dirtyHeight,
+                          const ViewportRect& viewport);
+
     void clear(int32_t argbColor);
 
     bool isReady() const { return isReady_; }
@@ -46,7 +59,7 @@ private:
     bool presentInternal(const void* pixels, int width, int height, int strideBytes, bool isArgb,
                          int destX, int destY, int destWidth, int destHeight,
                          int viewportWidth, int viewportHeight);
-    bool uploadAndRenderPbo(int pboSlot, int width, int height,
+    bool uploadAndRenderPbo(int pboSlot, int uploadX, int uploadY, int uploadWidth, int uploadHeight,
                             int destX, int destY, int destWidth, int destHeight,
                             int viewportWidth, int viewportHeight);
 

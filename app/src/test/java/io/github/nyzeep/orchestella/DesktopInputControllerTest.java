@@ -1,8 +1,15 @@
 package io.github.nyzeep.orchestella;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
+import io.github.nyzeep.orchestella.ModifierKeyStateMachine.ModifierKey;
 import io.github.nyzeep.orchestella.ModifierKeyStateMachine.ModifierState;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.InputEvent;
+import io.github.nyzeep.orchestella.runtime.contract.KeyEvent;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.Test;
 
 /**
@@ -63,5 +70,70 @@ public final class DesktopInputControllerTest {
         assertEquals(0.6, factors[0], 1e-9);
         assertEquals(1.0, factors[2], 1e-9);
         assertEquals(1.6, factors[4], 1e-9);
+    }
+
+    @Test
+    public void dispatchKeyMergesPhysicalAndVirtualModifiersAndConsumesLatch() {
+        final List<InputEvent> events = new ArrayList<>();
+        DisplayChannel fakeChannel = new DisplayChannel() {
+            @Override public ConnectionState state() { return ConnectionState.CONNECTED; }
+            @Override public void addStateListener(StateListener l) {}
+            @Override public void removeStateListener(StateListener l) {}
+            @Override public void registerFrameListener(FrameListener l) {}
+            @Override public void unregisterFrameListener(FrameListener l) {}
+            @Override public boolean sendInputEvent(InputEvent e) { events.add(e); return true; }
+            @Override public void close() {}
+        };
+        DesktopInputController controller = new DesktopInputController(null, fakeChannel, () -> fakeChannel, null);
+        controller.virtualKeyBar().pressModifier(ModifierKey.CTRL, 100L);
+
+        // Android KEYCODE_C = 31 -> Linux KEY_C (46), combined with physical Shift
+        Boolean downResult = controller.dispatchKey(
+                31, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.META_SHIFT_ON);
+        Boolean upResult = controller.dispatchKey(
+                31, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.META_SHIFT_ON);
+
+        assertEquals(Boolean.TRUE, downResult);
+        assertEquals(Boolean.TRUE, upResult);
+        assertEquals(2, events.size());
+        KeyEvent press = (KeyEvent) events.get(0);
+        KeyEvent release = (KeyEvent) events.get(1);
+        assertEquals(KeyEvent.KEY_C, press.keyCode());
+        assertEquals(KeyEvent.MOD_CTRL | KeyEvent.MOD_SHIFT, press.modifiers());
+        assertEquals(KeyEvent.MOD_SHIFT, release.modifiers());
+        assertEquals(ModifierState.RELEASED,
+                controller.virtualKeyBar().getStateMachine().getState(ModifierKey.CTRL));
+    }
+
+    @Test
+    public void setChannelSynchronizesVirtualKeyBarChannel() {
+        DisplayChannel first = new DisplayChannel() {
+            @Override public ConnectionState state() { return ConnectionState.CONNECTED; }
+            @Override public void addStateListener(StateListener l) {}
+            @Override public void removeStateListener(StateListener l) {}
+            @Override public void registerFrameListener(FrameListener l) {}
+            @Override public void unregisterFrameListener(FrameListener l) {}
+            @Override public boolean sendInputEvent(InputEvent e) { return true; }
+            @Override public void close() {}
+        };
+        DisplayChannel second = new DisplayChannel() {
+            @Override public ConnectionState state() { return ConnectionState.CONNECTED; }
+            @Override public void addStateListener(StateListener l) {}
+            @Override public void removeStateListener(StateListener l) {}
+            @Override public void registerFrameListener(FrameListener l) {}
+            @Override public void unregisterFrameListener(FrameListener l) {}
+            @Override public boolean sendInputEvent(InputEvent e) { return true; }
+            @Override public void close() {}
+        };
+        DesktopInputController controller = new DesktopInputController(null, first, () -> second, null);
+        controller.setChannel(second);
+        assertEquals(second, controller.virtualKeyBar().getChannel());
+    }
+
+    @Test
+    public void touchModeLabelsMatchTrackpadAndDirectTouchCopy() {
+        assertEquals("触控板", DesktopInputController.touchModeLabel(TouchGestureMapper.TouchMode.TRACKPAD));
+        assertEquals("直触", DesktopInputController.touchModeLabel(TouchGestureMapper.TouchMode.TOUCHSCREEN));
+        assertNotNull(DesktopInputController.touchModeLabel(null));
     }
 }

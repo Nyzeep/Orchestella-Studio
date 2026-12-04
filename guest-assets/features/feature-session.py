@@ -180,6 +180,28 @@ def nic_relay(address, port):
     return 0
 
 
+def wayvnc_max_fps(config_path):
+    default_fps = 60
+    raw_env = os.environ.get("ORCHESTELLA_WAYVNC_MAX_FPS", "").strip()
+    if re.fullmatch(r"[0-9]{1,3}", raw_env):
+        value = int(raw_env)
+        if 1 <= value <= 120:
+            return value
+    try:
+        info = config_path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_size <= 4096:
+            for line in config_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.split("#", 1)[0].strip()
+                match = re.fullmatch(r"max_fps\s*=\s*([0-9]{1,3})", stripped)
+                if match:
+                    value = int(match.group(1))
+                    if 1 <= value <= 120:
+                        return value
+    except OSError:
+        pass
+    return default_fps
+
+
 def main():
     runtime = runtime_dir()
     if sys.argv[1:] == ["desktop-apps"]:
@@ -189,7 +211,20 @@ def main():
         socket_path = runtime / "orchestella/wayvnc.sock"
         if socket_path.is_symlink():
             return 1
-        os.execv("/usr/bin/wayvnc", ["wayvnc", "--config", ordinary_user().pw_dir + "/.config/orchestella/wayvnc.conf", "--max-fps", "15", "--unix-socket", str(socket_path)])
+        config_path = Path(ordinary_user().pw_dir) / ".config/orchestella/wayvnc.conf"
+        max_fps = wayvnc_max_fps(config_path)
+        os.execv(
+            "/usr/bin/wayvnc",
+            [
+                "wayvnc",
+                "--config",
+                str(config_path),
+                "--max-fps",
+                str(max_fps),
+                "--unix-socket",
+                str(socket_path),
+            ],
+        )
     if sys.argv[1:] == ["pulseaudio"]:
         return pulseaudio(runtime)
     if len(sys.argv) == 4 and sys.argv[1] == "nic-relay":

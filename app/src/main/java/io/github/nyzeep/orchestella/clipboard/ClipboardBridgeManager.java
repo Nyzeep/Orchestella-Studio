@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeControl;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -44,7 +45,10 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
 
     private SystemClipboardSeam systemClipboard;
     private final RemoteClipboardSender remoteSender;
+    private DisplayChannel displayChannel;
+    private final DisplayChannel.ClipboardListener displayChannelListener = this::onDisplayChannelClipboardText;
 
+    private volatile boolean enabled = true;
     private boolean isWindowFocused = false;
     private boolean isApplyingRemote = false;
     private boolean isListenerRegistered = false;
@@ -83,13 +87,49 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
     }
 
     /**
+     * Enables or disables bidirectional clipboard sync (both host->guest and guest->host).
+     */
+    public synchronized void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+    }
+
+    /** Returns true when bidirectional clipboard sync is enabled. */
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    /**
+     * Binds a strategy-neutral {@link DisplayChannel} (RFB ServerCutText/ClientCutText primary path)
+     * so remote clipboard updates flow through the same 256 KiB cap and SHA-256 anti-loop filter.
+     */
+    public synchronized void attachDisplayChannel(DisplayChannel channel) {
+        detachDisplayChannel();
+        if (channel != null) {
+            this.displayChannel = channel;
+            channel.registerClipboardListener(displayChannelListener);
+        }
+    }
+
+    /** Unregisters from any attached {@link DisplayChannel}. */
+    public synchronized void detachDisplayChannel() {
+        if (this.displayChannel != null) {
+            this.displayChannel.unregisterClipboardListener(displayChannelListener);
+            this.displayChannel = null;
+        }
+    }
+
+    private void onDisplayChannelClipboardText(String text) {
+        onClipboardPut(text);
+    }
+
+    /**
      * Attaches an Android context to this clipboard bridge manager.
      */
-    public void attach(Context context) {
+    public synchronized void attach(Context context) {
         if (context == null) {
             return;
         }
-        detach();
+        unregisterListenerInternal();
         this.systemClipboard = new AndroidSystemClipboard(context);
         if (isWindowFocused) {
             registerListenerInternal();
@@ -97,10 +137,11 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
     }
 
     /**
-     * Detaches this manager and releases clipboard listeners.
+     * Detaches this manager and releases clipboard and display-channel listeners.
      */
-    public void detach() {
+    public synchronized void detach() {
         unregisterListenerInternal();
+        detachDisplayChannel();
     }
 
     /**
@@ -109,14 +150,17 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
      * @param hasFocus true when foreground window acquires focus, false when lost or backgrounded
      */
     public void onWindowFocusChanged(boolean hasFocus) {
-        this.isWindowFocused = hasFocus;
-        if (hasFocus) {
-            registerListenerInternal();
-            // Probe local clipboard immediately on gaining focus
-            checkAndSyncLocalClip();
-        } else {
-            unregisterListenerInternal();
+        synchronized (this) {
+            this.isWindowFocused = hasFocus;
+            if (hasFocus) {
+                registerListenerInternal();
+            } else {
+                unregisterListenerInternal();
+                return;
+            }
         }
+        // Probe local clipboard immediately on gaining focus
+        checkAndSyncLocalClip();
     }
 
     private void registerListenerInternal() {
@@ -137,38 +181,73 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
      * Invoked when the local Android primary clip changes.
      */
     public void onSystemClipChanged() {
-        if (isApplyingRemote) {
-            // Echo suppression: local listener triggered by our own remote write
-            isApplyingRemote = false;
-            suppressionCount++;
-            return;
+        synchronized (this) {
+            if (!enabled) {
+                return;
+            }
+            if (isApplyingRemote) {
+                // Echo suppression: synchronous local listener triggered by our own remote write
+                suppressionCount++;
+                return;
+            }
         }
         checkAndSyncLocalClip();
     }
 
     private void checkAndSyncLocalClip() {
-        if (systemClipboard == null) {
-            return;
+        final String localText;
+        final String hash;
+        final String previousHostHash;
+        final String previousSyncedHash;
+        final DisplayChannel channelSnapshot;
+        synchronized (this) {
+            if (!enabled || systemClipboard == null) {
+                return;
+            }
+            localText = systemClipboard.getText();
+            if (localText == null || localText.isEmpty()) {
+                return;
+            }
+            byte[] utf8Bytes = localText.getBytes(StandardCharsets.UTF_8);
+            if (utf8Bytes.length > MAX_PAYLOAD_BYTES) {
+                droppedPayloadCount++;
+                return;
+            }
+            hash = computeSha256(localText);
+            if (hash.equals(lastSyncedHash)) {
+                // Echo suppression: duplicate local copy or asynchronous echo of remote write
+                suppressionCount++;
+                return;
+            }
+            previousHostHash = lastHostHash;
+            previousSyncedHash = lastSyncedHash;
+            // Optimistically commit before dispatch so synchronous server bounces are suppressed.
+            lastHostHash = hash;
+            lastSyncedHash = hash;
+            syncCount++;
+            channelSnapshot = this.displayChannel;
         }
-        String localText = systemClipboard.getText();
-        if (localText == null || localText.isEmpty()) {
-            return;
+        // Dispatch outbound outside the lock to prevent lock-inversion with remote echo callbacks.
+        boolean sent = false;
+        try {
+            if (channelSnapshot != null && channelSnapshot.isConnected()) {
+                sent = channelSnapshot.sendClipboardText(localText);
+            }
+            if (!sent && remoteSender != null) {
+                remoteSender.sendClipboardPut(localText);
+                sent = true;
+            }
+        } finally {
+            if (!sent) {
+                synchronized (this) {
+                    if (hash.equals(lastSyncedHash)) {
+                        lastHostHash = previousHostHash;
+                        lastSyncedHash = previousSyncedHash;
+                        syncCount = Math.max(0, syncCount - 1);
+                    }
+                }
+            }
         }
-        byte[] utf8Bytes = localText.getBytes(StandardCharsets.UTF_8);
-        if (utf8Bytes.length > MAX_PAYLOAD_BYTES) {
-            droppedPayloadCount++;
-            return;
-        }
-        String hash = computeSha256(localText);
-        if (hash.equals(lastSyncedHash)) {
-            // Echo suppression: duplicate local copy or already synced
-            suppressionCount++;
-            return;
-        }
-        lastHostHash = hash;
-        lastSyncedHash = hash;
-        syncCount++;
-        remoteSender.sendClipboardPut(localText);
     }
 
     /**
@@ -178,8 +257,8 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
      * @return true if accepted and applied, false otherwise
      */
     @Override
-    public boolean onClipboardPut(String text) {
-        if (text == null) {
+    public synchronized boolean onClipboardPut(String text) {
+        if (!enabled || text == null) {
             return false;
         }
         byte[] utf8Bytes = text.getBytes(StandardCharsets.UTF_8);
@@ -189,18 +268,24 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
         }
         String hash = computeSha256(text);
         if (hash.equals(lastSyncedHash)) {
-            // Already in sync with remote
+            // Already in sync with remote (blocks server bounce / ping-pong)
+            suppressionCount++;
             return true;
         }
 
-        // Set applying remote flag before writing to system clipboard
+        // Guard remote write in finally so isApplyingRemote can never stick true;
+        // asynchronous Android clip callbacks are independently suppressed by lastSyncedHash.
         isApplyingRemote = true;
         lastRemoteHash = hash;
         lastSyncedHash = hash;
         syncCount++;
 
-        if (systemClipboard != null) {
-            systemClipboard.setText(text);
+        try {
+            if (systemClipboard != null) {
+                systemClipboard.setText(text);
+            }
+        } finally {
+            isApplyingRemote = false;
         }
         return true;
     }
@@ -209,7 +294,10 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
      * BridgeControl.Clipboard implementation: retrieves current local clipboard text.
      */
     @Override
-    public String onClipboardGet() {
+    public synchronized String onClipboardGet() {
+        if (!enabled) {
+            return null;
+        }
         return systemClipboard != null ? systemClipboard.getText() : null;
     }
 
@@ -234,39 +322,39 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
         }
     }
 
-    public boolean isWindowFocused() {
+    public synchronized boolean isWindowFocused() {
         return isWindowFocused;
     }
 
-    public boolean isApplyingRemote() {
+    public synchronized boolean isApplyingRemote() {
         return isApplyingRemote;
     }
 
-    public boolean isListenerRegistered() {
+    public synchronized boolean isListenerRegistered() {
         return isListenerRegistered;
     }
 
-    public String getLastHostHash() {
+    public synchronized String getLastHostHash() {
         return lastHostHash;
     }
 
-    public String getLastRemoteHash() {
+    public synchronized String getLastRemoteHash() {
         return lastRemoteHash;
     }
 
-    public String getLastSyncedHash() {
+    public synchronized String getLastSyncedHash() {
         return lastSyncedHash;
     }
 
-    public int getSuppressionCount() {
+    public synchronized int getSuppressionCount() {
         return suppressionCount;
     }
 
-    public int getSyncCount() {
+    public synchronized int getSyncCount() {
         return syncCount;
     }
 
-    public int getDroppedPayloadCount() {
+    public synchronized int getDroppedPayloadCount() {
         return droppedPayloadCount;
     }
 

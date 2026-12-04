@@ -29,8 +29,12 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
     private final String token;
     private final Supplier<BridgeClient> control;
     private final long reconnectSettleMs;
+    private final boolean defaultZrleEnabled;
+    private final boolean defaultExtendedClipboardEnabled;
+    private final int defaultTargetFps;
     private final Set<StateListener> states = new CopyOnWriteArraySet<>();
     private final Set<FrameListener> frames = new CopyOnWriteArraySet<>();
+    private final Set<ClipboardListener> clipboards = new CopyOnWriteArraySet<>();
     private final Set<DisplayListener> displays = new CopyOnWriteArraySet<>();
     private final ThreadPoolExecutor requests = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(2), task -> {
@@ -47,15 +51,34 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
 
     public RfbDisplaySession(RfbDisplayChannel.StreamConnector connector, String token,
             Supplier<BridgeClient> control) {
-        this(connector, token, control, DEFAULT_RECONNECT_SETTLE_MS);
+        this(connector, token, control, DEFAULT_RECONNECT_SETTLE_MS, false, false, 15);
+    }
+
+    public RfbDisplaySession(RfbDisplayChannel.StreamConnector connector, String token,
+            Supplier<BridgeClient> control, boolean defaultZrleEnabled,
+            boolean defaultExtendedClipboardEnabled, int defaultTargetFps) {
+        this(connector, token, control, DEFAULT_RECONNECT_SETTLE_MS,
+                defaultZrleEnabled, defaultExtendedClipboardEnabled, defaultTargetFps);
     }
 
     RfbDisplaySession(RfbDisplayChannel.StreamConnector connector, String token,
             Supplier<BridgeClient> control, long reconnectSettleMs) {
+        this(connector, token, control, reconnectSettleMs, false, false, 15);
+    }
+
+    RfbDisplaySession(RfbDisplayChannel.StreamConnector connector, String token,
+            Supplier<BridgeClient> control, long reconnectSettleMs,
+            boolean defaultZrleEnabled, boolean defaultExtendedClipboardEnabled,
+            int defaultTargetFps) {
         this.connector = connector;
         this.token = token;
         this.control = control;
         this.reconnectSettleMs = Math.max(0L, reconnectSettleMs);
+        this.defaultZrleEnabled = defaultZrleEnabled;
+        this.defaultExtendedClipboardEnabled = defaultExtendedClipboardEnabled;
+        this.defaultTargetFps = defaultTargetFps >= DisplayMode.MIN_FPS && defaultTargetFps <= DisplayMode.MAX_FPS
+                ? defaultTargetFps
+                : 15;
     }
 
     public synchronized boolean connect(RfbDisplayChannel.InputCapabilities capabilities) {
@@ -63,10 +86,13 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     public synchronized boolean connect(RfbDisplayChannel.InputCapabilities capabilities, boolean force) {
-        RfbDisplayChannel.Options options =
-                BuildConfig.IS_ISOLATED_QA_BUILD && DesktopEntryPolicy.isQaExperimentalZrleEnabled()
-                        ? new RfbDisplayChannel.Options(64, 15_000, 30_000, true)
-                        : RfbDisplayChannel.Options.DEFAULT;
+        boolean forceRaw = BuildConfig.IS_ISOLATED_QA_BUILD && DesktopEntryPolicy.isQaForceRawFallbackEnabled();
+        boolean useZrle = !forceRaw
+                && (defaultZrleEnabled
+                        || (BuildConfig.IS_ISOLATED_QA_BUILD && DesktopEntryPolicy.isQaExperimentalZrleEnabled()));
+        RfbDisplayChannel.Options options = (useZrle || defaultExtendedClipboardEnabled)
+                ? new RfbDisplayChannel.Options(64, 15_000, 30_000, useZrle, defaultExtendedClipboardEnabled)
+                : RfbDisplayChannel.Options.DEFAULT;
         return connect(capabilities, force, options);
     }
 
@@ -122,6 +148,15 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
                 listener.onFrameAvailable(frame);
             }
         });
+        next.registerClipboardListener(text -> {
+            synchronized (this) {
+                if (stream != next || closed) return;
+            }
+            for (ClipboardListener listener : clipboards) {
+                if (stream != next || closed) break;
+                listener.onClipboardText(text);
+            }
+        });
         return next.connect();
     }
 
@@ -140,6 +175,11 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
     public boolean isExperimentalZrleEnabled() {
         RfbDisplayChannel current = stream;
         return current != null && current.isExperimentalZrleEnabled();
+    }
+
+    public boolean isExtendedClipboardEnabled() {
+        RfbDisplayChannel current = stream;
+        return current != null && current.isExtendedClipboardEnabled();
     }
 
     private static void logBenchmark(RfbDisplayChannel channel) {
@@ -184,11 +224,19 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
         }
     }
     @Override public void unregisterFrameListener(FrameListener listener) { frames.remove(listener); }
+    @Override public void registerClipboardListener(ClipboardListener listener) {
+        if (listener != null) clipboards.add(listener);
+    }
+    @Override public void unregisterClipboardListener(ClipboardListener listener) { clipboards.remove(listener); }
     @Override public boolean sendInputEvent(InputEvent event) {
         RfbDisplayChannel current = stream;
         return !closed && current != null && current.sendInputEvent(event);
     }
-    @Override public DisplayMode currentMode() { return new DisplayMode(width, height, scale, 160, 15); }
+    @Override public boolean sendClipboardText(String text) {
+        RfbDisplayChannel current = stream;
+        return !closed && current != null && current.sendClipboardText(text);
+    }
+    @Override public DisplayMode currentMode() { return new DisplayMode(width, height, scale, 160, defaultTargetFps); }
     @Override public boolean resizeDisplay(int width, int height) { return setMode(width, height, scale); }
     @Override public boolean setMode(int width, int height, double scale) {
         if (closed || !DisplayViewportBudget.isWithinBudget(width, height)
@@ -229,6 +277,6 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
         // An in-flight command uses the shared authenticated control client; do not interrupt it.
         requests.shutdown();
         latestFrame = null;
-        frames.clear(); states.clear(); displays.clear();
+        frames.clear(); states.clear(); clipboards.clear(); displays.clear();
     }
 }

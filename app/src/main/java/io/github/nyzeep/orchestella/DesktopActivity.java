@@ -53,6 +53,8 @@ public class DesktopActivity extends ComponentActivity
     private DesktopHudController hudController;
     private DesktopInputController inputController;
     private DesktopPeripheralController peripheralController;
+    private DisplayChannel observedDisplayChannel;
+    private DisplayChannel.StateListener encodingStateListener;
     private Button btnSwitchTerminal;
 
     @Override
@@ -70,19 +72,29 @@ public class DesktopActivity extends ComponentActivity
         int screenHeight = getResources().getDisplayMetrics().heightPixels;
         double targetScale = DisplayDpiCalculator.calculateScale(densityDpi, screenWidth, screenHeight);
 
+        FullLinuxContract.CapabilityMatrix matrix = resolveCapabilityMatrix();
         sessionCoordinator = new DesktopSessionCoordinator(session, instanceId, waylandChannel,
                 screenWidth, screenHeight, targetScale, this, this::showNegotiationFailure, displayEvidence);
         surfaceController = new DesktopSurfaceController(this, session, waylandChannel, targetScale,
                 sessionCoordinator);
         hudController = new DesktopHudController(this, this,
                 () -> session != null ? session.displayStatus() : "实例未运行",
-                DesktopHudController.onHandler(uiHandler), resolveCapabilityMatrix());
+                DesktopHudController.onHandler(uiHandler), matrix);
+        hudController.setRuntimeContext(
+                resolveRuntimeIdentity(matrix),
+                resolveEncodingLabel(),
+                matrix.supportsGpuAcceleration());
         hudController.setSurfaceView(surfaceController.view());
         peripheralController = new DesktopPeripheralController(this, session, bridgeClient, bridgeToken,
                 target -> DesktopControlClient.of(target.bridgeClient()));
+        if (waylandChannel != null) {
+            peripheralController.attachDisplayChannel(waylandChannel);
+        }
         inputController = new DesktopInputController(this, waylandChannel,
                 () -> session != null ? session.displayChannel() : null, uiHandler);
         inputController.attachSurface(surfaceController.view());
+        inputController.startMouseDetection();
+        observeDisplayEncoding(waylandChannel);
 
         setContentView(buildContentView());
         enableImmersiveMode();
@@ -202,6 +214,39 @@ public class DesktopActivity extends ComponentActivity
                 : FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline();
     }
 
+    private ExecutionStrategyPresentation.RuntimeIdentity resolveRuntimeIdentity(
+            FullLinuxContract.CapabilityMatrix matrix) {
+        return ExecutionStrategyPresentation.forStrategy(
+                matrix.executionStrategy(),
+                session != null ? session.kernelProfile() : null,
+                matrix);
+    }
+
+    private String resolveEncodingLabel() {
+        DisplayChannel channel = session != null ? session.displayChannel() : null;
+        if (channel instanceof RfbDisplaySession) {
+            return ((RfbDisplaySession) channel).isExperimentalZrleEnabled() ? "ZRLE" : "Raw";
+        }
+        return "Raw";
+    }
+
+    private void observeDisplayEncoding(DisplayChannel channel) {
+        if (observedDisplayChannel != null && encodingStateListener != null) {
+            observedDisplayChannel.removeStateListener(encodingStateListener);
+        }
+        observedDisplayChannel = channel;
+        if (channel == null) {
+            encodingStateListener = null;
+            return;
+        }
+        encodingStateListener = (state, detail) -> uiHandler.post(() -> {
+            if (!isFinishing() && !isDestroyed() && hudController != null) {
+                hudController.setEncodingLabel(resolveEncodingLabel());
+            }
+        });
+        channel.addStateListener(encodingStateListener);
+    }
+
     private void enableImmersiveMode() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -239,6 +284,21 @@ public class DesktopActivity extends ComponentActivity
         sessionCoordinator.runStartupNegotiation();
         enableImmersiveMode();
         surfaceController.onResume();
+        DisplayChannel activeChannel = session != null ? session.displayChannel() : null;
+        if (activeChannel != observedDisplayChannel) {
+            observeDisplayEncoding(activeChannel);
+            inputController.setChannel(activeChannel);
+            if (activeChannel != null) {
+                peripheralController.attachDisplayChannel(activeChannel);
+            } else {
+                peripheralController.detachDisplayChannel();
+            }
+        }
+        FullLinuxContract.CapabilityMatrix matrix = resolveCapabilityMatrix();
+        hudController.setRuntimeContext(
+                resolveRuntimeIdentity(matrix),
+                resolveEncodingLabel(),
+                matrix.supportsGpuAcceleration());
         hudController.start();
         peripheralController.onForeground();
     }
@@ -262,6 +322,7 @@ public class DesktopActivity extends ComponentActivity
     protected void onDestroy() {
         // Teardown order mirrors the pre-split activity: coordinator state, renderer
         // observer, HUD loop, peripherals, input, surface last.
+        observeDisplayEncoding(null);
         sessionCoordinator.onActivityDestroyed();
         surfaceController.clearPresentationObserver();
         hudController.stop();

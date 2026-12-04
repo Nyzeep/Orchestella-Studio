@@ -1,11 +1,13 @@
 package io.github.nyzeep.orchestella;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities;
 import org.junit.Test;
 
 /**
@@ -121,5 +123,61 @@ public final class DesktopHudFormatterTest {
 
         assertNotNull(DesktopHudFormatter.formatExpanded(null, null));
         assertNotNull(DesktopHudFormatter.formatCollapsed((WaylandSurfaceController.HudBadgeInfo) null));
+    }
+
+    @Test
+    public void testUnifiedRuntimeCapsuleCollapsedAndExpandedFormatting() {
+        WaylandSurfaceController.HudBadgeInfo info = new WaylandSurfaceController.HudBadgeInfo(
+                60, DisplayChannel.ConnectionState.CONNECTED, 1080, 2400, 1920, 1080, 100L, 0L, 1.0);
+        FullLinuxContract.CapabilityMatrix umlMatrix = FullLinuxContract.CapabilityMatrix.from(
+                SessionCapabilities.builder(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+                        .terminal(true)
+                        .bridge(true)
+                        .display(SessionCapabilities.DisplayTransport.RFB)
+                        .build());
+        ExecutionStrategyPresentation.RuntimeIdentity umlIdentity =
+                ExecutionStrategyPresentation.forStrategy(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, "full-smp-arm64", umlMatrix);
+
+        DesktopHudFormatter.RuntimeContext ctx = DesktopHudFormatter.resolveRuntimeContext(
+                umlIdentity, umlMatrix, "ZRLE", false);
+        assertEquals("UML · Wayland · ZRLE · 2D · 60 FPS",
+                DesktopHudFormatter.formatUnifiedCollapsed(info, ctx));
+        assertEquals("UML · Wayland · ZRLE · 2D · 60 FPS | 1920x1080 @ 1.0x | CONNECTED",
+                DesktopHudFormatter.formatUnifiedExpanded(info, ctx));
+    }
+
+    @Test
+    public void testUnifiedRuntimeContextNeverFakesGpuAcceleration() {
+        FullLinuxContract.CapabilityMatrix swMatrix =
+                FullLinuxContract.CapabilityMatrix.softwareVirtualizationWithGraphics();
+        assertFalse(swMatrix.supportsGpuAcceleration());
+
+        // Even if caller passes gpuAccelerated = true, CapabilityMatrix says false -> MUST stay 2D!
+        DesktopHudFormatter.RuntimeContext coerced = DesktopHudFormatter.resolveRuntimeContext(
+                ExecutionStrategyPresentation.forStrategy(
+                        FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, null, swMatrix),
+                swMatrix, "Raw", true);
+        assertFalse(coerced.gpuAccelerated());
+        assertEquals("2D", coerced.rendererLabel());
+        assertEquals("QEMU", coerced.engineLabel());
+
+        // Genuine GPU capability matrix reports GPU honestly
+        FullLinuxContract.CapabilityMatrix gpuMatrix = FullLinuxContract.CapabilityMatrix.from(
+                SessionCapabilities.builder(FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION)
+                        .hardwareAcceleration(true)
+                        .terminal(true)
+                        .bridge(true)
+                        .display(SessionCapabilities.DisplayTransport.RFB)
+                        .gpuAcceleration(true)
+                        .build());
+        assertTrue(gpuMatrix.supportsGpuAcceleration());
+        DesktopHudFormatter.RuntimeContext honestGpu = DesktopHudFormatter.resolveRuntimeContext(
+                ExecutionStrategyPresentation.forStrategy(
+                        FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION, null, gpuMatrix),
+                gpuMatrix, "ZRLE", true);
+        assertTrue(honestGpu.gpuAccelerated());
+        assertEquals("GPU", honestGpu.rendererLabel());
+        assertEquals("AVF", honestGpu.engineLabel());
     }
 }

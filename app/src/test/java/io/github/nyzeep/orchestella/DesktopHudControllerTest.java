@@ -5,8 +5,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy;
+import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.Test;
@@ -48,14 +50,47 @@ public final class DesktopHudControllerTest {
 
     @Test
     public void composeStatusSuffixKeepsControllerTextPlaneParity() {
+        String suffix = DesktopHudController.composeStatusSuffix("实例未运行");
         assertEquals(
-                "\nRFB CPU 拷贝呈现通路 · 实例未运行"
-                        + "\n触摸使用鼠标回退；Unicode 输入未验证。帧流连接不代表 GPU 加速或设备验收",
-                DesktopHudController.composeStatusSuffix("实例未运行"));
+                "\nRFB 显示通路 · 实例未运行\n2D 软件渲染 · 帧流连接不代表 GPU 加速",
+                suffix);
+        assertFalse(suffix.contains("Unicode 输入未验证"));
         assertEquals(
-                "\nRFB CPU 拷贝呈现通路 · 显示数据面不可用"
-                        + "\n触摸使用鼠标回退；Unicode 输入未验证。帧流连接不代表 GPU 加速或设备验收",
+                "\nRFB 显示通路 · 显示数据面不可用\n2D 软件渲染 · 帧流连接不代表 GPU 加速",
                 DesktopHudController.composeStatusSuffix("显示数据面不可用"));
+    }
+
+    @Test
+    public void runtimeContextUpdatesOverlayCapsuleAndEnforcesHonestGpuFlag() {
+        RecordingScheduler scheduler = new RecordingScheduler();
+        FixedHost host = new FixedHost();
+        CapabilityMatrix umlMatrix = CapabilityMatrix.from(
+                SessionCapabilities.builder(ExecutionStrategy.USER_MODE_KERNEL)
+                        .terminal(true)
+                        .bridge(true)
+                        .display(SessionCapabilities.DisplayTransport.RFB)
+                        .build());
+        DesktopHudOverlay overlay = new DesktopHudOverlay(null, umlMatrix);
+        overlay.setCollapsed(true);
+        DesktopHudController controller = new DesktopHudController(
+                host, () -> "已连接", scheduler, overlay, null, null);
+
+        ExecutionStrategyPresentation.RuntimeIdentity identity =
+                ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.USER_MODE_KERNEL, "full-smp-arm64", umlMatrix);
+        // Requesting gpuAccelerated=true on a 2D-only matrix must stay honestly 2D
+        controller.setRuntimeContext(identity, "ZRLE", true);
+
+        WaylandSurfaceController.HudBadgeInfo info = new WaylandSurfaceController.HudBadgeInfo(
+                60, DisplayChannel.ConnectionState.CONNECTED, 1080, 2400, 1920, 1080, 10L, 0L, 1.0);
+        assertEquals("UML · Wayland · ZRLE · 2D · 60 FPS", overlay.formatBadge(info));
+
+        overlay.setCollapsed(false);
+        assertEquals("UML · Wayland · ZRLE · 2D · 60 FPS | 1920x1080 @ 1.0x | CONNECTED",
+                overlay.formatBadge(info));
+
+        controller.setEncodingLabel("Raw");
+        overlay.setCollapsed(true);
+        assertEquals("UML · Wayland · Raw · 2D · 60 FPS", overlay.formatBadge(info));
     }
 
     @Test

@@ -4,6 +4,7 @@ import io.github.nyzeep.orchestella.runtime.contract.display.DisplayViewportBudg
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Transport-neutral abstraction for the guest graphics output channel presented on the host
@@ -74,6 +75,26 @@ public interface DisplayChannel extends AutoCloseable {
     boolean sendInputEvent(InputEvent event);
 
     /**
+     * Registers a callback for receiving remote clipboard updates (e.g. RFB ServerCutText /
+     * ExtendedClipboard UTF-8 text). Implementations without clipboard support may ignore.
+     */
+    default void registerClipboardListener(ClipboardListener listener) {}
+
+    /** Unregisters a previously registered clipboard callback. */
+    default void unregisterClipboardListener(ClipboardListener listener) {}
+
+    /**
+     * Sends clipboard text to the guest display server (e.g. RFB ClientCutText /
+     * ExtendedClipboard UTF-8). Payloads exceeding {@link BridgeControl#MAX_CLIPBOARD_PAYLOAD_BYTES}
+     * MUST be rejected without logging plaintext.
+     *
+     * @return true if accepted and queued/sent, false if disconnected, unsupported, or rejected
+     */
+    default boolean sendClipboardText(String text) {
+        return false;
+    }
+
+    /**
      * Closes this channel and releases associated buffers and transport handles.
      */
     @Override
@@ -89,6 +110,12 @@ public interface DisplayChannel extends AutoCloseable {
     @FunctionalInterface
     interface FrameListener {
         void onFrameAvailable(FrameData frame);
+    }
+
+    /** Callback for remote clipboard text delivered over the display channel. */
+    @FunctionalInterface
+    interface ClipboardListener {
+        void onClipboardText(String text);
     }
 
     /**
@@ -107,6 +134,11 @@ public interface DisplayChannel extends AutoCloseable {
         private final byte[] data;
         private final long frameId;
         private final long timestampNs;
+        private final int dirtyX;
+        private final int dirtyY;
+        private final int dirtyWidth;
+        private final int dirtyHeight;
+        private final AtomicInteger readPin;
 
         public FrameData(
                 int width,
@@ -116,7 +148,8 @@ public interface DisplayChannel extends AutoCloseable {
                 byte[] data,
                 long frameId,
                 long timestampNs) {
-            this(width, height, stride, format, data, frameId, timestampNs, true);
+            this(width, height, stride, format, data, frameId, timestampNs,
+                    0, 0, width, height, true, null);
         }
 
         private FrameData(
@@ -127,7 +160,12 @@ public interface DisplayChannel extends AutoCloseable {
                 byte[] data,
                 long frameId,
                 long timestampNs,
-                boolean cloneData) {
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                boolean cloneData,
+                AtomicInteger readPin) {
             if (width <= 0 || width > DisplayViewportBudget.MAX_EDGE
                     || height <= 0 || height > DisplayViewportBudget.MAX_EDGE
                     || (long) width * height > DisplayViewportBudget.MAX_PIXELS) {
@@ -140,6 +178,11 @@ public interface DisplayChannel extends AutoCloseable {
             if (format < FORMAT_RGBA_8888 || format > FORMAT_BGRX_8888) {
                 throw new IllegalArgumentException("unsupported frame format");
             }
+            if (dirtyX < 0 || dirtyY < 0 || dirtyWidth <= 0 || dirtyHeight <= 0
+                    || (long) dirtyX + dirtyWidth > width
+                    || (long) dirtyY + dirtyHeight > height) {
+                throw new IllegalArgumentException("dirty rectangle out of frame bounds");
+            }
             Objects.requireNonNull(data, "data");
             if (data.length != (long) stride * height) {
                 throw new IllegalArgumentException("frame payload does not match stride and height");
@@ -151,12 +194,17 @@ public interface DisplayChannel extends AutoCloseable {
             this.data = cloneData ? data.clone() : data;
             this.frameId = frameId;
             this.timestampNs = timestampNs;
+            this.dirtyX = dirtyX;
+            this.dirtyY = dirtyY;
+            this.dirtyWidth = dirtyWidth;
+            this.dirtyHeight = dirtyHeight;
+            this.readPin = readPin;
         }
 
         /**
          * Wraps an exclusively owned pixel buffer without defensive copying.
          *
-         * <p>Callers MUST NOT mutate {@code ownedData} after passing it to this factory.
+         * <p>Callers MUST NOT mutate {@code ownedData} while readers hold this frame.
          */
         public static FrameData fromOwned(
                 int width,
@@ -166,7 +214,48 @@ public interface DisplayChannel extends AutoCloseable {
                 byte[] ownedData,
                 long frameId,
                 long timestampNs) {
-            return new FrameData(width, height, stride, format, ownedData, frameId, timestampNs, false);
+            return new FrameData(
+                    width, height, stride, format, ownedData, frameId, timestampNs,
+                    0, 0, width, height, false, null);
+        }
+
+        /**
+         * Wraps an owned pixel buffer with explicit dirty-rectangle metadata and optional slot
+         * reader-pin counter for lock-free multi-slot reuse without full-frame cloning.
+         */
+        public static FrameData fromOwned(
+                int width,
+                int height,
+                int stride,
+                int format,
+                byte[] ownedData,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                AtomicInteger readPin) {
+            return new FrameData(
+                    width, height, stride, format, ownedData, frameId, timestampNs,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, false, readPin);
+        }
+
+        public static FrameData fromOwned(
+                int width,
+                int height,
+                int stride,
+                int format,
+                byte[] ownedData,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight) {
+            return fromOwned(
+                    width, height, stride, format, ownedData, frameId, timestampNs,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, null);
         }
 
         public int width() {
@@ -183,6 +272,43 @@ public interface DisplayChannel extends AutoCloseable {
 
         public int format() {
             return format;
+        }
+
+        public int dirtyX() {
+            return dirtyX;
+        }
+
+        public int dirtyY() {
+            return dirtyY;
+        }
+
+        public int dirtyWidth() {
+            return dirtyWidth;
+        }
+
+        public int dirtyHeight() {
+            return dirtyHeight;
+        }
+
+        public boolean isFullFrameDirty() {
+            return dirtyX == 0 && dirtyY == 0 && dirtyWidth == width && dirtyHeight == height;
+        }
+
+        /**
+         * Pins the backing buffer slot while a consumer thread reads from {@link #asReadOnlyBuffer()}
+         * or {@link #unpackArgbInto(int[])}. Must always be paired with {@link #releaseRead()}.
+         */
+        public void acquireRead() {
+            if (readPin != null) {
+                readPin.incrementAndGet();
+            }
+        }
+
+        /** Releases a read pin previously acquired via {@link #acquireRead()}. */
+        public void releaseRead() {
+            if (readPin != null) {
+                readPin.decrementAndGet();
+            }
         }
 
         public byte[] data() {

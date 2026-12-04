@@ -154,6 +154,7 @@ class SettingsSubActivity : AppCompatActivity() {
         if (currentSection == SECTION_ADVANCED) {
             setupTerminalSection()
             setupTerminalBellSection()
+            setupDesktopClipboardSection()
         }
     }
 
@@ -710,6 +711,16 @@ class SettingsSubActivity : AppCompatActivity() {
             isChecked = settingsManager.isTerminalBellFlashEnabled
             setOnCheckedChangeListener { _, checked ->
                 settingsManager.isTerminalBellFlashEnabled = checked
+            }
+        }
+    }
+
+    private fun setupDesktopClipboardSection() {
+        findViewById<MaterialSwitch>(R.id.switch_settings_desktop_clipboard_sync)?.apply {
+            setOnCheckedChangeListener(null)
+            isChecked = settingsManager.isDesktopClipboardSyncEnabled
+            setOnCheckedChangeListener { _, checked ->
+                settingsManager.isDesktopClipboardSyncEnabled = checked
             }
         }
     }

@@ -68,6 +68,23 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         }
 
         /**
+         * Presents a read-only RGBA_8888 buffer with explicit dirty-rectangle bounds so GPU
+         * presenters can upload only the changed sub-rectangle.
+         */
+        default void presentRgba(
+                ByteBuffer rgbaPixels,
+                int width,
+                int height,
+                int strideBytes,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                ViewportAspectCalculator.ViewportMapping mapping) {
+            presentRgba(rgbaPixels, width, height, strideBytes, mapping);
+        }
+
+        /**
          * Dispatches a frame presentation task on the presenter's owning execution context
          * (e.g., dedicated single-thread EGL worker). Synchronous presenters run inline.
          */
@@ -90,6 +107,62 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         default void cancel() {}
     }
 
+    private static final class PendingFrame {
+        final DisplayChannel.FrameData frame;
+        final int dirtyX;
+        final int dirtyY;
+        final int dirtyWidth;
+        final int dirtyHeight;
+        final boolean fullFrameDirty;
+
+        PendingFrame(
+                DisplayChannel.FrameData frame,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                boolean fullFrameDirty) {
+            this.frame = frame;
+            this.dirtyX = dirtyX;
+            this.dirtyY = dirtyY;
+            this.dirtyWidth = dirtyWidth;
+            this.dirtyHeight = dirtyHeight;
+            this.fullFrameDirty = fullFrameDirty;
+        }
+
+        static PendingFrame from(DisplayChannel.FrameData frame) {
+            return new PendingFrame(
+                    frame,
+                    frame.dirtyX(),
+                    frame.dirtyY(),
+                    frame.dirtyWidth(),
+                    frame.dirtyHeight(),
+                    frame.isFullFrameDirty());
+        }
+
+        static PendingFrame merge(PendingFrame dropped, DisplayChannel.FrameData next) {
+            if (dropped == null) {
+                return from(next);
+            }
+            int w = next.width();
+            int h = next.height();
+            if (dropped.fullFrameDirty
+                    || next.isFullFrameDirty()
+                    || dropped.frame.width() != w
+                    || dropped.frame.height() != h) {
+                return new PendingFrame(next, 0, 0, w, h, true);
+            }
+            int minX = Math.min(dropped.dirtyX, next.dirtyX());
+            int minY = Math.min(dropped.dirtyY, next.dirtyY());
+            int maxX = Math.max(dropped.dirtyX + dropped.dirtyWidth, next.dirtyX() + next.dirtyWidth());
+            int maxY = Math.max(dropped.dirtyY + dropped.dirtyHeight, next.dirtyY() + next.dirtyHeight());
+            int unionW = maxX - minX;
+            int unionH = maxY - minY;
+            boolean full = minX == 0 && minY == 0 && unionW == w && unionH == h;
+            return new PendingFrame(next, minX, minY, unionW, unionH, full);
+        }
+    }
+
     private final SurfacePresenter presenter;
     private final VsyncScheduler vsyncScheduler;
     private final Object consumerLock = new Object();
@@ -97,7 +170,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     private final AtomicInteger viewportWidth = new AtomicInteger(1920);
     private final AtomicInteger viewportHeight = new AtomicInteger(1080);
 
-    private final AtomicReference<DisplayChannel.FrameData> pendingFrame = new AtomicReference<>();
+    private final AtomicReference<PendingFrame> pendingFrame = new AtomicReference<>();
     private final AtomicReference<DisplayChannel.FrameData> frontBuffer = new AtomicReference<>();
 
     private final AtomicBoolean vsyncRequested = new AtomicBoolean(false);
@@ -105,9 +178,12 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     private final AtomicBoolean active = new AtomicBoolean(true);
     private final AtomicBoolean released = new AtomicBoolean(false);
 
-    // Consumer-only reusable int[] buffer for non-RGBA formats; guarded exclusively by consumerLock.
+    // Consumer-only state; guarded exclusively by consumerLock (forceFullFrameNext atomic for reset/submit races).
     private int[] pixelBuffer = null;
     private int pixelBufferCapacity = 0;
+    private int lastPresentedWidth = 0;
+    private int lastPresentedHeight = 0;
+    private final AtomicBoolean forceFullFrameNext = new AtomicBoolean(true);
 
     private final AtomicInteger renderedFramesCount = new AtomicInteger(0);
     private final AtomicInteger droppedFramesCount = new AtomicInteger(0);
@@ -162,13 +238,26 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             return;
         }
 
-        DisplayChannel.FrameData overwritten = pendingFrame.getAndSet(frame);
-        if (overwritten != null) {
+        // Pin the backing buffer slot BEFORE enqueueing so RfbProtocol's 3-slot ring cannot
+        // overwrite it while queued in pendingFrame or awaiting execution on the GLES thread.
+        frame.acquireRead();
+        PendingFrame overwrittenFrame;
+        while (true) {
+            PendingFrame current = pendingFrame.get();
+            PendingFrame merged = PendingFrame.merge(current, frame);
+            if (pendingFrame.compareAndSet(current, merged)) {
+                overwrittenFrame = current;
+                break;
+            }
+        }
+        if (overwrittenFrame != null) {
+            overwrittenFrame.frame.releaseRead();
             droppedFramesCount.incrementAndGet();
         }
 
         if (!active.get() || released.get()) {
-            pendingFrame.set(null);
+            clearPendingFrame();
+            forceFullFrameNext.set(true);
             return;
         }
 
@@ -185,7 +274,8 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         vsyncRequested.set(false);
 
         if (!active.get() || released.get()) {
-            pendingFrame.set(null);
+            clearPendingFrame();
+            forceFullFrameNext.set(true);
             return;
         }
 
@@ -193,8 +283,8 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             return;
         }
 
-        DisplayChannel.FrameData frame = pendingFrame.getAndSet(null);
-        if (frame == null) {
+        PendingFrame pending = pendingFrame.getAndSet(null);
+        if (pending == null) {
             presentInFlight.set(false);
             schedulePendingIfNeeded();
             return;
@@ -202,8 +292,9 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
 
         Runnable task = () -> {
             try {
-                presentConsumedFrame(frame);
+                presentConsumedFrame(pending);
             } finally {
+                pending.frame.releaseRead();
                 presentInFlight.set(false);
                 schedulePendingIfNeeded();
             }
@@ -214,8 +305,17 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             submitted = presenter.submitPresentation(task);
         } finally {
             if (!submitted) {
+                pending.frame.releaseRead();
+                forceFullFrameNext.set(true);
                 presentInFlight.set(false);
             }
+        }
+    }
+
+    private void clearPendingFrame() {
+        PendingFrame dropped = pendingFrame.getAndSet(null);
+        if (dropped != null) {
+            dropped.frame.releaseRead();
         }
     }
 
@@ -227,27 +327,49 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         }
     }
 
-    private void presentConsumedFrame(DisplayChannel.FrameData frame) {
+    private void presentConsumedFrame(PendingFrame pending) {
+        DisplayChannel.FrameData frame = pending.frame;
         synchronized (consumerLock) {
             if (!active.get() || released.get()) {
+                forceFullFrameNext.set(true);
                 return;
             }
 
             frontBuffer.set(frame);
 
             if (!presenter.isReady()) {
+                forceFullFrameNext.set(true);
                 return;
             }
 
             int width = frame.width();
             int height = frame.height();
+            boolean forcedFull = forceFullFrameNext.getAndSet(false);
+            boolean needFullFrame = forcedFull
+                    || pending.fullFrameDirty
+                    || width != lastPresentedWidth
+                    || height != lastPresentedHeight;
+            int dirtyX = needFullFrame ? 0 : pending.dirtyX;
+            int dirtyY = needFullFrame ? 0 : pending.dirtyY;
+            int dirtyW = needFullFrame ? width : pending.dirtyWidth;
+            int dirtyH = needFullFrame ? height : pending.dirtyHeight;
+
             int vw = viewportWidth.get();
             int vh = viewportHeight.get();
             ViewportAspectCalculator.ViewportMapping mapping =
                     ViewportAspectCalculator.calculate(width, height, vw, vh);
 
             if (frame.format() == DisplayChannel.FrameData.FORMAT_RGBA_8888) {
-                presenter.presentRgba(frame.asReadOnlyBuffer(), width, height, frame.stride(), mapping);
+                presenter.presentRgba(
+                        frame.asReadOnlyBuffer(),
+                        width,
+                        height,
+                        frame.stride(),
+                        dirtyX,
+                        dirtyY,
+                        dirtyW,
+                        dirtyH,
+                        mapping);
             } else {
                 int requiredSize = width * height;
                 if (pixelBuffer == null || pixelBufferCapacity < requiredSize) {
@@ -259,9 +381,13 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             }
 
             if (!presenter.lastPresentationSucceeded()) {
+                forceFullFrameNext.set(true);
                 droppedFramesCount.incrementAndGet();
                 return;
             }
+
+            lastPresentedWidth = width;
+            lastPresentedHeight = height;
 
             renderedFramesCount.incrementAndGet();
             long nowNs = System.nanoTime();
@@ -316,7 +442,8 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     }
 
     public DisplayChannel.FrameData getBackBuffer() {
-        return pendingFrame.get();
+        PendingFrame pending = pendingFrame.get();
+        return pending == null ? null : pending.frame;
     }
 
     /** Pausing rejects producer callbacks until the controller explicitly resumes presentation. */
@@ -333,8 +460,9 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     public void reset() {
         vsyncScheduler.cancel();
         vsyncRequested.set(false);
-        pendingFrame.set(null);
+        clearPendingFrame();
         frontBuffer.set(null);
+        forceFullFrameNext.set(true);
     }
 
     public void release() {

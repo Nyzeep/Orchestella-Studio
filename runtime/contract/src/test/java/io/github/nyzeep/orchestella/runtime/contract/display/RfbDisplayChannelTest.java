@@ -581,6 +581,152 @@ public final class RfbDisplayChannelTest {
         }
     }
 
+    @Test(timeout = 15000)
+    public void fiftyConsecutivePartialRawAndZrleUpdatesZeroCloneBoundedSlotsExactDirtyRectAndPixels() throws Exception {
+        // Part 1: 50 consecutive 64x64 Raw partial updates + multi-rect dirty union
+        verifyFiftyPartialUpdates(false);
+        // Part 2: 50 consecutive 64x64 ZRLE partial updates + multi-rect dirty union
+        verifyFiftyPartialUpdates(true);
+    }
+
+    private static void verifyFiftyPartialUpdates(boolean zrle) throws Exception {
+        final int fbW = 256;
+        final int fbH = 256;
+        byte[] reference = new byte[fbW * fbH * 4];
+        RfbDisplayChannel.Options opts = new RfbDisplayChannel.Options(8, 2000, 2000, zrle);
+        Deflater deflater = zrle ? new Deflater(Deflater.DEFAULT_COMPRESSION, false) : null;
+        try (Wire wire = new Wire(RfbDisplayChannel.InputCapabilities.NONE, opts)) {
+            wire.channel.connect();
+            if (zrle) {
+                wire.handshakeZrle(fbW, fbH);
+            } else {
+                wire.handshake(fbW, fbH);
+            }
+            wire.expectRequest(false, fbW, fbH);
+
+            // Initial full frame: solid background (R=10, G=20, B=30)
+            fillReferenceRect(reference, fbW, 0, 0, fbW, fbH, (byte) 10, (byte) 20, (byte) 30);
+            if (zrle) {
+                wire.zrle(0, 0, fbW, fbH, encodeSolidZrleRect(deflater, fbW, fbH, (byte) 10, (byte) 20, (byte) 30));
+            } else {
+                wire.raw(0, 0, fbW, fbH, makeRawSolid(fbW, fbH, (byte) 10, (byte) 20, (byte) 30));
+            }
+            DisplayChannel.FrameData first = wire.frame();
+            assertTrue("First complete frame must be full-frame dirty", first.isFullFrameDirty());
+            assertEquals(0, first.dirtyX());
+            assertEquals(0, first.dirtyY());
+            assertEquals(fbW, first.dirtyWidth());
+            assertEquals(fbH, first.dirtyHeight());
+            assertArrayEquals(reference, first.data());
+
+            // 50 consecutive 64x64 partial updates moving across the framebuffer
+            long warmupSyncBytes = 0;
+            for (int i = 0; i < 50; i++) {
+                wire.expectRequest(true, fbW, fbH);
+                int rx = ((i % 3) * 64);
+                int ry = (((i / 3) % 3) * 64);
+                byte r = (byte) ((i * 7 + 31) & 0xFF);
+                byte g = (byte) ((i * 13 + 67) & 0xFF);
+                byte b = (byte) ((i * 19 + 101) & 0xFF);
+                fillReferenceRect(reference, fbW, rx, ry, 64, 64, r, g, b);
+                if (zrle) {
+                    wire.zrle(rx, ry, 64, 64, encodeSolidZrleRect(deflater, 64, 64, r, g, b));
+                } else {
+                    wire.raw(rx, ry, 64, 64, makeRawSolid(64, 64, r, g, b));
+                }
+                DisplayChannel.FrameData frame = wire.frame();
+                assertFalse("Partial update must not be full-frame dirty", frame.isFullFrameDirty());
+                assertEquals(rx, frame.dirtyX());
+                assertEquals(ry, frame.dirtyY());
+                assertEquals(64, frame.dirtyWidth());
+                assertEquals(64, frame.dirtyHeight());
+                assertArrayEquals("Pixel mismatch at partial frame " + i, reference, frame.data());
+                if (i == 2) {
+                    warmupSyncBytes = wire.channel.activeProtocol().dirtySyncBytes();
+                }
+            }
+
+            // Multi-rectangle update in a single FramebufferUpdate must produce merged dirty bounding box
+            wire.expectRequest(true, fbW, fbH);
+            fillReferenceRect(reference, fbW, 10, 20, 16, 12, (byte) 200, (byte) 10, (byte) 5);
+            fillReferenceRect(reference, fbW, 180, 190, 20, 15, (byte) 5, (byte) 200, (byte) 10);
+            wire.out.write(new byte[] {0, 0, 0, 2});
+            if (zrle) {
+                byte[] c1 = encodeSolidZrleRect(deflater, 16, 12, (byte) 200, (byte) 10, (byte) 5);
+                wire.rectangle(10, 20, 16, 12, 16);
+                wire.out.writeInt(c1.length);
+                wire.out.write(c1);
+                byte[] c2 = encodeSolidZrleRect(deflater, 20, 15, (byte) 5, (byte) 200, (byte) 10);
+                wire.rectangle(180, 190, 20, 15, 16);
+                wire.out.writeInt(c2.length);
+                wire.out.write(c2);
+            } else {
+                wire.rectangle(10, 20, 16, 12, 0);
+                wire.out.write(makeRawSolid(16, 12, (byte) 200, (byte) 10, (byte) 5));
+                wire.rectangle(180, 190, 20, 15, 0);
+                wire.out.write(makeRawSolid(20, 15, (byte) 5, (byte) 200, (byte) 10));
+            }
+            wire.out.flush();
+            DisplayChannel.FrameData merged = wire.frame();
+            assertEquals(10, merged.dirtyX());
+            assertEquals(20, merged.dirtyY());
+            assertEquals(190, merged.dirtyWidth());  // (180 + 20) - 10
+            assertEquals(185, merged.dirtyHeight()); // (190 + 15) - 20
+            assertArrayEquals(reference, merged.data());
+
+            RfbProtocol protocol = wire.channel.activeProtocol();
+            assertEquals("Zero full-frame clones across 50 partial updates", 0L, protocol.fullFrameClones());
+            assertTrue("At most 3 slot allocations per resize, got " + protocol.slotAllocations(),
+                    protocol.slotAllocations() <= 3L);
+            long steadyStateSyncBytes = protocol.dirtySyncBytes() - warmupSyncBytes;
+            long naiveCloneBytes = 48L * fbW * fbH * 4L;
+            assertTrue("Steady-state dirty sync (" + steadyStateSyncBytes + ") should be well below naive clone (" + naiveCloneBytes + ")",
+                    steadyStateSyncBytes < naiveCloneBytes / 2);
+        } finally {
+            if (deflater != null) {
+                deflater.end();
+            }
+        }
+    }
+
+    private static void fillReferenceRect(byte[] rgba, int fbW, int x, int y, int rw, int rh, byte r, byte g, byte b) {
+        for (int dy = 0; dy < rh; dy++) {
+            int rowBase = ((y + dy) * fbW + x) * 4;
+            for (int dx = 0; dx < rw; dx++) {
+                int off = rowBase + dx * 4;
+                rgba[off] = r;
+                rgba[off + 1] = g;
+                rgba[off + 2] = b;
+                rgba[off + 3] = (byte) 255;
+            }
+        }
+    }
+
+    private static byte[] makeRawSolid(int w, int h, byte r, byte g, byte b) {
+        byte[] raw = new byte[w * h * 4];
+        for (int i = 0; i < w * h; i++) {
+            int off = i * 4;
+            raw[off] = b;
+            raw[off + 1] = g;
+            raw[off + 2] = r;
+            raw[off + 3] = 0;
+        }
+        return raw;
+    }
+
+    private static byte[] encodeSolidZrleRect(Deflater deflater, int w, int h, byte r, byte g, byte b) {
+        int tilesX = (w + 63) / 64;
+        int tilesY = (h + 63) / 64;
+        ByteArrayOutputStream tiles = new ByteArrayOutputStream(tilesX * tilesY * 4);
+        for (int i = 0; i < tilesX * tilesY; i++) {
+            tiles.write(1); // solid tile
+            tiles.write(b & 0xFF);
+            tiles.write(g & 0xFF);
+            tiles.write(r & 0xFF);
+        }
+        return deflateZrle(deflater, tiles.toByteArray());
+    }
+
     private static byte[] deflateZrle(Deflater deflater, byte[] uncompressed) {
         deflater.setInput(uncompressed);
         ByteArrayOutputStream out = new ByteArrayOutputStream();

@@ -1,12 +1,18 @@
 package io.github.nyzeep.orchestella;
 
 import android.content.Context;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.view.Gravity;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens;
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors;
+import io.github.nyzeep.orchestella.ui.theme.AppTheme;
+import io.github.nyzeep.orchestella.ui.theme.ThemeApplier;
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore;
 import java.util.function.Supplier;
 
 /**
@@ -23,6 +29,9 @@ public final class DesktopHudController {
 
     /** HUD refresh cadence; G-10 kept the beat and gated the per-tick work instead. */
     public static final long REFRESH_INTERVAL_MS = 500L;
+
+    /** Translucent alpha (~84%) for the floating OE3 HUD capsule fill. */
+    private static final int CAPSULE_FILL_ALPHA = 0xD6;
 
     /** Host liveness the refresh loop checks before re-scheduling itself. */
     public interface Host {
@@ -64,7 +73,7 @@ public final class DesktopHudController {
     private WaylandSurfaceView surfaceView;
     private boolean isHudUpdating;
 
-    /** Production constructor: builds the badge container and monospace HUD text. */
+    /** Production constructor: builds the OE3 pill capsule container and monospace HUD text. */
     public DesktopHudController(Context context, Host host, Supplier<String> displayStatusSupplier,
             UiScheduler scheduler, FullLinuxContract.CapabilityMatrix capabilityMatrix) {
         this.host = host;
@@ -74,6 +83,8 @@ public final class DesktopHudController {
         this.hudContainer = buildHudContainer(context);
         this.hudContainer.addView(this.hudTextView);
         this.hudOverlay = new DesktopHudOverlay(this.hudContainer, capabilityMatrix);
+        this.textPlane.setGpuAccelerated(
+                capabilityMatrix != null && capabilityMatrix.supportsGpuAcceleration());
     }
 
     /** Test constructor: null views are allowed; only the loop gating and copy are exercised. */
@@ -87,9 +98,14 @@ public final class DesktopHudController {
         this.hudContainer = hudContainer;
     }
 
-    /** The status suffix appended below the badge on every refresh tick (G-10: canonical segments live in the text plane). */
+    /** The status suffix appended below the badge on every refresh tick (honest 2D default). */
     public static String composeStatusSuffix(String displayStatus) {
         return DesktopHudTextPlane.composeStatusSuffix(displayStatus);
+    }
+
+    /** The status suffix appended below the badge with explicit honest 2D vs GPU disclosure. */
+    public static String composeStatusSuffix(String displayStatus, boolean gpuAccelerated) {
+        return DesktopHudTextPlane.composeStatusSuffix(displayStatus, gpuAccelerated);
     }
 
     /** Formats an already resolved runtime identity for the HUD without starting display. */
@@ -97,29 +113,78 @@ public final class DesktopHudController {
         return identity.getLabelWithGraphics();
     }
 
-    /** Badge container: semi-transparent collapsible pill inside the top bar. */
+    /**
+     * Feeds resolved runtime identity, negotiated RFB encoding (e.g. {@code ZRLE}/{@code Raw}),
+     * and GPU state into the unified OE3 HUD capsule. GPU is strictly gated by the capability matrix.
+     */
+    public void setRuntimeContext(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            String encodingLabel,
+            boolean gpuAccelerated) {
+        if (hudOverlay != null) {
+            DesktopHudFormatter.RuntimeContext resolved =
+                    hudOverlay.setRuntimeContext(identity, encodingLabel, gpuAccelerated);
+            textPlane.setGpuAccelerated(resolved.gpuAccelerated());
+        } else {
+            textPlane.setGpuAccelerated(false);
+        }
+        textPlane.invalidate();
+    }
+
+    /** Updates the negotiated RFB encoding label (e.g. {@code ZRLE} or {@code Raw}) on the live capsule. */
+    public void setEncodingLabel(String encodingLabel) {
+        if (hudOverlay != null) {
+            hudOverlay.setEncodingLabel(encodingLabel);
+        }
+        textPlane.invalidate();
+    }
+
+    /** Returns the currently active unified runtime capsule context, if configured. */
+    public DesktopHudFormatter.RuntimeContext runtimeContext() {
+        return hudOverlay != null ? hudOverlay.getRuntimeContext() : null;
+    }
+
+    /** Badge container: OE3 translucent pill capsule inside the top bar. */
     public static LinearLayout buildHudContainer(Context context) {
         LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.HORIZONTAL);
         container.setGravity(Gravity.CENTER_VERTICAL);
         container.setMinimumHeight(dp(context, 44));
-        container.setBackground(context.getDrawable(R.drawable.bg_status_badge));
+        ThemeApplier.setRole(container, ThemeApplier.Role.PRESERVE);
+
+        Oe3ColorTokens colors = resolveOe3Colors(context);
+        GradientDrawable capsule = new GradientDrawable();
+        capsule.setShape(GradientDrawable.RECTANGLE);
+        capsule.setCornerRadius(context.getResources().getDimension(R.dimen.oe_btn_pill_radius));
+        int translucentFill = (colors.getSurfaceFloating() & 0x00FFFFFF) | (CAPSULE_FILL_ALPHA << 24);
+        capsule.setColor(translucentFill);
+        capsule.setStroke(Math.max(1, dp(context, 1)), colors.getDivider());
+        container.setBackground(capsule);
+
         container.setClickable(true);
         container.setFocusable(true);
-        int side = context.getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
-        int vertical = context.getResources().getDimensionPixelSize(R.dimen.oe_icon_inline_gap);
+        int side = context.getResources().getDimensionPixelSize(R.dimen.oe_space_md);
+        int vertical = context.getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
         container.setPadding(side, vertical, side, vertical);
         return container;
     }
 
-    /** Monospace HUD text starting in the standby state; the tick loop owns later copy. */
+    /** Monospace HUD text styled with OE3 onSurface contrast; the tick loop owns later copy. */
     public static TextView buildHudTextView(Context context) {
         TextView text = new TextView(context);
-        text.setTextColor(0xFF00FF66);
+        ThemeApplier.setRole(text, ThemeApplier.Role.PRESERVE);
+        Oe3ColorTokens colors = resolveOe3Colors(context);
+        text.setTextColor(colors.getOnSurface());
         text.setTextSize(12f);
         text.setTypeface(OeLegacyViewStyle.monoTypeface(context));
         text.setText("等待显示");
         return text;
+    }
+
+    private static Oe3ColorTokens resolveOe3Colors(Context context) {
+        ThemeStore store = new ThemeStore(context);
+        AppTheme theme = store.resolve();
+        return Oe3Colors.INSTANCE.resolve(theme, theme.isDark() && store.uiPureBlack());
     }
 
     private static int dp(Context context, int dp) {

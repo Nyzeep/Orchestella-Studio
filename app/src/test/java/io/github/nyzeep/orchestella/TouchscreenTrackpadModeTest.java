@@ -231,4 +231,83 @@ public final class TouchscreenTrackpadModeTest {
         assertTrue(mapper.getCursorX() >= 0.0 && mapper.getCursorX() <= 1920.0);
         assertTrue(mapper.getCursorY() >= 0.0 && mapper.getCursorY() <= 1080.0);
     }
+
+    @Test
+    public void testDirectTouchOverRfbFallsBackToMousePressDragRelease() {
+        // RFB DisplayChannel rejects TouchEvent (returns false) and accepts PointerEvent (returns true)
+        final List<InputEvent> acceptedEvents = new ArrayList<>();
+        DisplayChannel rfbLikeChannel = new DisplayChannel() {
+            @Override public ConnectionState state() { return ConnectionState.CONNECTED; }
+            @Override public void addStateListener(StateListener l) {}
+            @Override public void removeStateListener(StateListener l) {}
+            @Override public void registerFrameListener(FrameListener l) {}
+            @Override public void unregisterFrameListener(FrameListener l) {}
+            @Override public boolean sendInputEvent(InputEvent event) {
+                if (event instanceof TouchEvent) {
+                    return false;
+                }
+                acceptedEvents.add(event);
+                return true;
+            }
+            @Override public void close() {}
+        };
+        TouchGestureMapper rfbMapper = new TouchGestureMapper(rfbLikeChannel, mapping);
+        rfbMapper.setTouchMode(TouchMode.TOUCHSCREEN);
+
+        long t0 = 1_000_000_000L;
+        rfbMapper.onDown(0, 400f, 300f, t0);
+        rfbMapper.onMove(0, 520f, 360f, t0 + 40_000_000L);
+        rfbMapper.onUp(0, 520f, 360f, t0 + 80_000_000L);
+
+        // Expect: MOVE(400,300) -> BUTTON_DOWN(LEFT) -> MOVE(520,360) -> BUTTON_UP(LEFT)
+        assertEquals(4, acceptedEvents.size());
+        PointerEvent moveDown = (PointerEvent) acceptedEvents.get(0);
+        PointerEvent btnDown = (PointerEvent) acceptedEvents.get(1);
+        PointerEvent moveDrag = (PointerEvent) acceptedEvents.get(2);
+        PointerEvent btnUp = (PointerEvent) acceptedEvents.get(3);
+
+        assertEquals(PointerEvent.Action.MOVE, moveDown.action());
+        assertEquals(400.0, moveDown.x(), 0.5);
+        assertEquals(300.0, moveDown.y(), 0.5);
+        assertEquals(PointerEvent.Action.BUTTON_DOWN, btnDown.action());
+        assertEquals(PointerEvent.BUTTON_LEFT, btnDown.button());
+        assertEquals(PointerEvent.Action.MOVE, moveDrag.action());
+        assertEquals(520.0, moveDrag.x(), 0.5);
+        assertEquals(360.0, moveDrag.y(), 0.5);
+        assertEquals(PointerEvent.Action.BUTTON_UP, btnUp.action());
+        assertEquals(PointerEvent.BUTTON_LEFT, btnUp.button());
+    }
+
+    @Test
+    public void testDirectTouchOverRfbTapDoesNotDoubleClick() {
+        final List<PointerEvent> pointerEvents = new ArrayList<>();
+        DisplayChannel rfbLikeChannel = new DisplayChannel() {
+            @Override public ConnectionState state() { return ConnectionState.CONNECTED; }
+            @Override public void addStateListener(StateListener l) {}
+            @Override public void removeStateListener(StateListener l) {}
+            @Override public void registerFrameListener(FrameListener l) {}
+            @Override public void unregisterFrameListener(FrameListener l) {}
+            @Override public boolean sendInputEvent(InputEvent event) {
+                if (event instanceof TouchEvent) return false;
+                if (event instanceof PointerEvent) pointerEvents.add((PointerEvent) event);
+                return true;
+            }
+            @Override public void close() {}
+        };
+        TouchGestureMapper rfbMapper = new TouchGestureMapper(rfbLikeChannel, mapping);
+        rfbMapper.setTouchMode(TouchMode.TOUCHSCREEN);
+
+        long t0 = 1_000_000_000L;
+        rfbMapper.onDown(0, 600f, 400f, t0);
+        rfbMapper.onUp(0, 601f, 400f, t0 + 60_000_000L);
+
+        int downCount = 0;
+        int upCount = 0;
+        for (PointerEvent pe : pointerEvents) {
+            if (pe.action() == PointerEvent.Action.BUTTON_DOWN && pe.button() == PointerEvent.BUTTON_LEFT) downCount++;
+            if (pe.action() == PointerEvent.Action.BUTTON_UP && pe.button() == PointerEvent.BUTTON_LEFT) upCount++;
+        }
+        assertEquals("Direct-touch RFB tap must press BTN_LEFT exactly once", 1, downCount);
+        assertEquals("Direct-touch RFB tap must release BTN_LEFT exactly once", 1, upCount);
+    }
 }

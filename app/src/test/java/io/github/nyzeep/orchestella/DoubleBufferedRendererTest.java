@@ -359,4 +359,87 @@ public final class DoubleBufferedRendererTest {
         assertEquals(1080, mapping.destHeight());
         assertTrue(mapping.isPillarbox());
     }
+
+    @Test
+    public void propagatesDirtyRectsUnionsDroppedFramesPinsDuringReadAndPromotesOnResizeOrFailure() {
+        final List<int[]> dirtyRects = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicInteger observedPinDuringPresent =
+                new java.util.concurrent.atomic.AtomicInteger(-1);
+        final java.util.concurrent.atomic.AtomicInteger slotPin =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        final boolean[] succeed = {true};
+
+        DoubleBufferedRenderer.SurfacePresenter dirtyPresenter = new DoubleBufferedRenderer.SurfacePresenter() {
+            @Override public boolean isReady() { return true; }
+            @Override public boolean lastPresentationSucceeded() { return succeed[0]; }
+            @Override public void present(int[] pixels, int width, int height, ViewportAspectCalculator.ViewportMapping mapping) {}
+            @Override public void presentRgba(
+                    java.nio.ByteBuffer rgbaPixels, int width, int height, int strideBytes,
+                    int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                    ViewportAspectCalculator.ViewportMapping mapping) {
+                observedPinDuringPresent.set(slotPin.get());
+                dirtyRects.add(new int[] {dirtyX, dirtyY, dirtyWidth, dirtyHeight});
+            }
+            @Override public void clear(int color) {}
+            @Override public void release() {}
+        };
+
+        TestVsyncScheduler scheduler = new TestVsyncScheduler();
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(dirtyPresenter, scheduler);
+        renderer.setViewportSize(200, 200);
+
+        byte[] buf100 = new byte[100 * 100 * 4];
+        // Frame 1: even if marked partial, first presentation promotes to full frame and pins slot during read
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                100, 100, 400, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf100, 1, 1,
+                10, 10, 20, 20, slotPin));
+        scheduler.triggerVsync();
+        assertEquals(1, observedPinDuringPresent.get());
+        assertEquals(0, slotPin.get());
+        assertEquals(1, dirtyRects.size());
+        org.junit.Assert.assertArrayEquals(new int[] {0, 0, 100, 100}, dirtyRects.get(0));
+
+        // Frame 2: single partial update propagates exact dirty rect
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                100, 100, 400, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf100, 2, 2,
+                12, 16, 24, 28, slotPin));
+        scheduler.triggerVsync();
+        org.junit.Assert.assertArrayEquals(new int[] {12, 16, 24, 28}, dirtyRects.get(1));
+
+        // Frames 3 + 4 before VSYNC: dropped intermediate frame's dirty rect must union with latest
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                100, 100, 400, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf100, 3, 3,
+                5, 10, 15, 20, slotPin));
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                100, 100, 400, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf100, 4, 4,
+                60, 70, 20, 15, slotPin));
+        scheduler.triggerVsync();
+        // Union: minX=5, minY=10, maxX=80 (w=75), maxY=85 (h=75)
+        org.junit.Assert.assertArrayEquals(new int[] {5, 10, 75, 75}, dirtyRects.get(2));
+        assertEquals(1, renderer.getDroppedFrameCount());
+
+        // Frame 5 fails presentation -> Frame 6 (partial) must promote to full frame!
+        succeed[0] = false;
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                100, 100, 400, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf100, 5, 5,
+                1, 1, 10, 10, slotPin));
+        scheduler.triggerVsync();
+        org.junit.Assert.assertArrayEquals(new int[] {1, 1, 10, 10}, dirtyRects.get(3));
+
+        succeed[0] = true;
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                100, 100, 400, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf100, 6, 6,
+                2, 2, 10, 10, slotPin));
+        scheduler.triggerVsync();
+        org.junit.Assert.assertArrayEquals(new int[] {0, 0, 100, 100}, dirtyRects.get(4));
+
+        // Frame 7: dimension change (100x100 -> 80x60) must promote partial rect to full frame
+        byte[] buf80 = new byte[80 * 60 * 4];
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                80, 60, 320, DisplayChannel.FrameData.FORMAT_RGBA_8888, buf80, 7, 7,
+                4, 4, 16, 16, slotPin));
+        scheduler.triggerVsync();
+        org.junit.Assert.assertArrayEquals(new int[] {0, 0, 80, 60}, dirtyRects.get(5));
+        assertEquals(0, slotPin.get());
+    }
 }

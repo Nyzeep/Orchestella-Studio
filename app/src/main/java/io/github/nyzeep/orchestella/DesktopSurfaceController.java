@@ -32,6 +32,7 @@ public final class DesktopSurfaceController {
         surfaceView.bind(session != null ? session.displayControl() : null, waylandChannel);
         if (coordinator != null) {
             surfaceView.getController().getRenderer().setPresentationObserver(coordinator::confirmFrame);
+            surfaceView.getController().setResizeHandler(coordinator::requestLiveResize);
         }
     }
 
@@ -82,6 +83,7 @@ public final class DesktopSurfaceController {
         }
         destroyed = true;
         clearPresentationObserver();
+        surfaceView.getController().setResizeHandler(null);
         surfaceView.onDestroy();
     }
 }

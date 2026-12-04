@@ -166,4 +166,32 @@ public final class ClipboardEchoSuppressionTest {
         manager.detach();
         assertFalse("Listener must be unregistered on detach", manager.isListenerRegistered());
     }
+
+    @Test
+    public void testApplyingRemoteNeverSticksWhenListenerDoesNotFire() {
+        manager.onWindowFocusChanged(false);
+        assertTrue(manager.onClipboardPut("remote while unfocused"));
+        assertFalse("isApplyingRemote must be cleared via finally even without synchronous callback",
+                manager.isApplyingRemote());
+
+        manager.onWindowFocusChanged(true);
+        // Same content on focus gain is suppressed by SHA-256 hash
+        assertEquals(0, remoteSender.sentTexts.size());
+
+        // Next user copy must dispatch normally (not swallowed by sticky flag)
+        systemClipboard.simulateUserCopy("fresh local text");
+        assertEquals(1, remoteSender.sentTexts.size());
+        assertEquals("fresh local text", remoteSender.sentTexts.get(0));
+    }
+
+    @Test
+    public void testDisabledBridgeIgnoresLocalAndRemoteSync() {
+        manager.setEnabled(false);
+        assertFalse(manager.isEnabled());
+
+        systemClipboard.simulateUserCopy("local ignored");
+        assertEquals(0, remoteSender.sentTexts.size());
+        assertFalse(manager.onClipboardPut("remote ignored"));
+        assertEquals("local ignored", systemClipboard.getText());
+    }
 }

@@ -1875,6 +1875,12 @@ class MainActivity : AppCompatActivity() {
                 )
                 intent.removeExtra("qa_enable_experimental_zrle")
             }
+            if (intent.hasExtra("qa_force_raw_fallback")) {
+                DesktopEntryPolicy.setQaForceRawFallbackEnabled(
+                    intent.getBooleanExtra("qa_force_raw_fallback", false),
+                )
+                intent.removeExtra("qa_force_raw_fallback")
+            }
             val targetDesktopId = intent.getStringExtra("qa_open_desktop_instance_id")
             if (targetDesktopId != null && ::instanceStore.isInitialized) {
                 intent.removeExtra("qa_open_desktop_instance_id")

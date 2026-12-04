@@ -17,6 +17,8 @@ import io.github.nyzeep.orchestella.audio.LowLatencyAudioPlayer;
 import io.github.nyzeep.orchestella.clipboard.ClipboardBridgeManager;
 import io.github.nyzeep.orchestella.runtime.contract.AudioStreamContract;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.InputEvent;
 import io.github.nyzeep.orchestella.runtime.engineqemu.QemuProcessLauncher;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -517,5 +519,57 @@ public final class DesktopPeripheralControllerTest {
                 0, session.markBridgeServingCalls);
         assertFalse(DesktopPeripheralController.shouldStartBridgeServe(null, "token"));
         assertFalse(DesktopPeripheralController.shouldStartBridgeServe(null, null));
+    }
+
+    // ---------------------------------------------------------------- clipboard DisplayChannel wiring
+
+    @Test
+    public void peripheralControllerWiresDisplayChannelAndClipboardSyncToggle() {
+        final String[] clipText = {null};
+        final Runnable[] clipListener = {null};
+        ClipboardBridgeManager.SystemClipboardSeam seam = new ClipboardBridgeManager.SystemClipboardSeam() {
+            @Override public void setText(String text) { clipText[0] = text; }
+            @Override public String getText() { return clipText[0]; }
+            @Override public void setListener(Runnable listener) { clipListener[0] = listener; }
+            @Override public void clearListener() { clipListener[0] = null; }
+        };
+        ClipboardBridgeManager bridge = new ClipboardBridgeManager(seam, text -> false);
+        DesktopPeripheralController controller = DesktopPeripheralController.forClipboardTesting(bridge);
+
+        final java.util.List<String> sentToChannel = new java.util.ArrayList<>();
+        final java.util.List<DisplayChannel.ClipboardListener> listeners = new java.util.ArrayList<>();
+        DisplayChannel fakeChannel = new DisplayChannel() {
+            @Override public ConnectionState state() { return ConnectionState.CONNECTED; }
+            @Override public void addStateListener(StateListener l) {}
+            @Override public void removeStateListener(StateListener l) {}
+            @Override public void registerFrameListener(FrameListener l) {}
+            @Override public void unregisterFrameListener(FrameListener l) {}
+            @Override public boolean sendInputEvent(InputEvent e) { return true; }
+            @Override public void registerClipboardListener(ClipboardListener l) { listeners.add(l); }
+            @Override public void unregisterClipboardListener(ClipboardListener l) { listeners.remove(l); }
+            @Override public boolean sendClipboardText(String text) { sentToChannel.add(text); return true; }
+            @Override public void close() {}
+        };
+
+        assertTrue(controller.isClipboardSyncEnabled());
+        controller.attachDisplayChannel(fakeChannel);
+        assertEquals(1, listeners.size());
+
+        controller.onWindowFocusChanged(true);
+        clipText[0] = "hello-wayland";
+        clipListener[0].run();
+        assertEquals(1, sentToChannel.size());
+        assertEquals("hello-wayland", sentToChannel.get(0));
+
+        controller.setClipboardSyncEnabled(false);
+        assertFalse(controller.isClipboardSyncEnabled());
+        clipText[0] = "blocked-while-off";
+        clipListener[0].run();
+        assertEquals(1, sentToChannel.size());
+
+        controller.detachDisplayChannel();
+        assertEquals(0, listeners.size());
+        controller.onActivityDestroyed();
+        assertFalse(controller.isClipboardSyncEnabled());
     }
 }

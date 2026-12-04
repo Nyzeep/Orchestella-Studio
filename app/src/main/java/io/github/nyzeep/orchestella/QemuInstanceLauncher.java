@@ -198,7 +198,7 @@ public final class QemuInstanceLauncher {
             this.controlLifecycle = new ControlChannelLifecycle(controlSocketName, this::connect,
                     this::hasLiveTerminal);
             this.displayChannel = displaySocketPath == null ? null : new RfbDisplaySession(() ->
-                    openDisplayStreams(displaySocketPath), token, this::bridgeClient);
+                    openDisplayStreams(displaySocketPath), token, this::bridgeClient, false, true, 15);
             startProxyGateway();
         }
 

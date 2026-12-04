@@ -1203,6 +1203,198 @@ class ProfileContracts(unittest.TestCase):
         self.assertNotEqual(gen3, resized2["generation"])
         self.assertEqual(2, sum(1 for cmd in command_list() if is_wlr_randr(cmd)))
 
+    def test_resize_enforces_even_alignment_min_edge_and_60hz_fallback(self):
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"})
+        self.ctl("start", "desktop-labwc")
+        self.wait("desktop-labwc", {"awaiting-frame"}, require_inactive=True)
+
+        for bad_w, bad_h, bad_s in (
+            ("1281", "720", "1"),
+            ("1280", "721", "1"),
+            ("98", "720", "1"),
+            ("1280", "98", "1"),
+            ("4096", "4096", "1"),
+            ("1280", "720", "0.05"),
+            ("1280", "720", "5.1"),
+        ):
+            rc, err = self.ctl("resize", "desktop-labwc", bad_w, bad_h, bad_s)
+            self.assertNotEqual(0, rc, (bad_w, bad_h, bad_s))
+            self.assertEqual("invalid-display-size", err["reason"], (bad_w, bad_h, bad_s))
+
+        # Primary attempt uses --custom-mode <W>x<H>@60Hz.
+        rc, resized = self.ctl("resize", "desktop-labwc", "1280", "720", "1")
+        self.assertEqual(0, rc, resized)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        wlr_calls = [cmd for cmd in commands if cmd[:1] == ["runuser"] and "wlr-randr" in cmd]
+        self.assertEqual(1, len(wlr_calls))
+        self.assertIn("1280x720@60Hz", wlr_calls[-1])
+
+        # When @60Hz fails, profilectl.py retries once without @60Hz and succeeds.
+        self.fixture(fail_on="@60Hz")
+        rc, fallback_resized = self.ctl("resize", "desktop-labwc", "1920", "1080", "1.25")
+        self.assertEqual(0, rc, fallback_resized)
+        self.assertEqual("awaiting-frame", fallback_resized["state"])
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        wlr_calls = [cmd for cmd in commands if cmd[:1] == ["runuser"] and "wlr-randr" in cmd]
+        self.assertEqual(3, len(wlr_calls))
+        self.assertIn("1920x1080@60Hz", wlr_calls[-2])
+        self.assertIn("1920x1080", wlr_calls[-1])
+
+    def test_profilectl_shell_fast_resize_validation_and_wlr_randr_path(self):
+        sh_bin = shutil.which("sh")
+        if not sh_bin:
+            git_bin = shutil.which("git")
+            if git_bin:
+                candidate = Path(git_bin).resolve().parent.parent / "bin" / "sh.exe"
+                if candidate.is_file():
+                    sh_bin = str(candidate)
+        if not sh_bin:
+            self.skipTest("POSIX sh unavailable on test host")
+
+        def posix_path(p):
+            text = p.resolve().as_posix()
+            if os.name == "nt" and len(text) >= 2 and text[1] == ":":
+                return "/" + text[0].lower() + text[2:]
+            return text
+
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"})
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc)
+        self.wait("desktop-labwc", {"awaiting-frame"}, require_inactive=True)
+        rc, ready = self.ctl("confirm-frame", "desktop-labwc", started["generation"])
+        self.assertEqual(0, rc)
+        self.assertEqual("ready", ready["state"])
+
+        state_path = self.root / "var/lib/orchestella/features/desktop-labwc.json"
+        before_state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        # Synthetic /usr/bin/setpriv, /usr/bin/wlr-randr, python3 shim, and uuid source.
+        usr_bin = self.root / "usr/bin"
+        usr_bin.mkdir(parents=True, exist_ok=True)
+        shim_bin = self.root / "test-shim-bin"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        wlr_log = self.root / "fast-wlr.log"
+        py_exec = posix_path(Path(sys.executable))
+
+        py_shim = shim_bin / "python3"
+        py_shim.write_text("#!/bin/sh\nexec '%s' \"$@\"\n" % py_exec, encoding="utf-8", newline="\n")
+        py_shim.chmod(0o755)
+
+        setpriv_stub = usr_bin / "setpriv"
+        setpriv_stub.write_text(
+            "#!/bin/sh\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --reuid=*|--regid=*|--clear-groups) shift ;;\n"
+            "    *) break ;;\n"
+            "  esac\n"
+            "done\n"
+            "exec \"$@\"\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        setpriv_stub.chmod(0o755)
+
+        wlr_stub = usr_bin / "wlr-randr"
+        wlr_stub.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> '" + posix_path(wlr_log) + "'\n"
+            "if [ -f '" + posix_path(self.root / "fail-60hz") + "' ]; then\n"
+            "  case \"$*\" in *@60Hz*) exit 1 ;; esac\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        wlr_stub.chmod(0o755)
+
+        uuid_dir = self.root / "proc/sys/kernel/random"
+        uuid_dir.mkdir(parents=True, exist_ok=True)
+        first_uuid = "12345678-90AB-CDEF-1234-567890ABCDEF"
+        expected_first_gen = first_uuid.replace("-", "").lower()
+        (uuid_dir / "uuid").write_text(first_uuid + "\n", encoding="utf-8", newline="\n")
+        (uuid_dir / "boot_id").write_text("synthetic-boot\n", encoding="utf-8", newline="\n")
+
+        def run_shell(*args, extra_env=None):
+            env = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PATH": str(shim_bin) + os.pathsep + os.environ.get("PATH", ""),
+                "ORCHESTELLA_PROFILECTL_TEST_ROOT": posix_path(self.root),
+                "ORCHESTELLA_PROFILECTL_TEST_RUNNER": posix_path(FEATURES / "tests/fake-runner.py"),
+            }
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                [sh_bin, posix_path(FEATURES / "profilectl"), *args],
+                capture_output=True, text=True, timeout=10, env=env,
+            )
+            self.assertEqual("", proc.stderr, proc.stderr)
+            raw = proc.stdout.rstrip("\r\n")
+            self.assertTrue(2 <= len(raw.encode("utf-8")) <= 4096, raw)
+            self.assertEqual(1, len(proc.stdout.splitlines()), proc.stdout)
+            self.assertTrue(all(ord(ch) >= 0x20 for ch in raw), raw)
+            return proc.returncode, json.loads(raw)
+
+        # 1. Invalid dimensions/scale rejected immediately without invoking wlr-randr or Python.
+        for bad in (
+            ("1281", "720", "1"),
+            ("1280", "721", "1"),
+            ("4096", "4096", "1"),
+            ("98", "720", "1"),
+            ("1280", "720", "0.05"),
+            ("1280", "720", "5.01"),
+            ("1280", "720", "abc"),
+        ):
+            rc, err = run_shell("resize", "desktop-labwc", *bad)
+            self.assertNotEqual(0, rc, bad)
+            self.assertEqual("invalid-display-size", err["reason"], bad)
+        self.assertFalse(wlr_log.exists())
+
+        # 2. Valid fast-path resize invokes wlr-randr with @60Hz and atomically updates state.
+        rc, fast = run_shell("resize", "desktop-labwc", "1280", "720", "1.25")
+        self.assertEqual(0, rc, fast)
+        self.assertEqual("awaiting-frame", fast["state"])
+        self.assertEqual(expected_first_gen, fast["generation"])
+        self.assertEqual(fast["generation"], fast["capture_generation"])
+        self.assertEqual(1280, fast["capture_width"])
+        self.assertEqual(720, fast["capture_height"])
+        self.assertIn("--output HEADLESS-1 --custom-mode 1280x720@60Hz --scale 1.25", wlr_log.read_text(encoding="utf-8"))
+        after_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual("awaiting-frame", after_state["state"])
+        self.assertEqual(expected_first_gen, after_state["generation"])
+        self.assertEqual(expected_first_gen, after_state["capture_generation"])
+        self.assertEqual(1280, after_state["capture_width"])
+        self.assertEqual(720, after_state["capture_height"])
+        self.assertEqual(before_state["user"], after_state["user"])
+        self.assertEqual(before_state["versions"], after_state["versions"])
+        self.assertEqual(before_state["verified_boot"], after_state["verified_boot"])
+
+        # 3. Retry without @60Hz when @60Hz fails.
+        (self.root / "fail-60hz").write_text("1", encoding="utf-8")
+        second_uuid = "abcdef01-2345-6789-abcd-ef0123456789"
+        expected_second_gen = second_uuid.replace("-", "").lower()
+        (uuid_dir / "uuid").write_text(second_uuid + "\n", encoding="utf-8", newline="\n")
+        rc, retried = run_shell("resize", "desktop-labwc", "1920", "1080", "1.5")
+        self.assertEqual(0, rc, retried)
+        self.assertEqual(expected_second_gen, retried["generation"])
+        lines = wlr_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--custom-mode 1920x1080@60Hz --scale 1.5", lines[-2])
+        self.assertIn("--custom-mode 1920x1080 --scale 1.5", lines[-1])
+
+        # 4. Disable env var bypasses fast path and falls through to profilectl.py.
+        (self.root / "fail-60hz").unlink()
+        wlr_count_before = len(wlr_log.read_text(encoding="utf-8").splitlines())
+        rc, bypassed = run_shell(
+            "resize", "desktop-labwc", "1080", "2400", "2.0",
+            extra_env={"ORCHESTELLA_PROFILECTL_DISABLE_FAST_RESIZE": "1"},
+        )
+        self.assertEqual(0, rc, bypassed)
+        self.assertEqual("awaiting-frame", bypassed["state"])
+        self.assertEqual(wlr_count_before, len(wlr_log.read_text(encoding="utf-8").splitlines()))
+
     def test_dw07_stale_command_lock_with_orphan_temp_and_corrupt_owner_recovers(self):
         features = self.root / "var/lib/orchestella/features"
         features.mkdir(parents=True, exist_ok=True)

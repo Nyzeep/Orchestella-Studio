@@ -13,33 +13,58 @@ import java.util.Objects;
  */
 public final class DesktopHudTextPlane {
 
-    /** Status suffix invariant head; W1-03 corrected the stale Wayland wording to the RFB data plane. */
-    static final String SUFFIX_HEAD = "\nRFB CPU 拷贝呈现通路 · ";
+    /** Status suffix invariant head for the RFB display data plane. */
+    static final String SUFFIX_HEAD = "\nRFB 显示通路 · ";
 
-    /** Status suffix invariant tail; byte-identical to the pre-G-10 copy. */
-    static final String SUFFIX_TAIL =
-            "\n触摸使用鼠标回退；Unicode 输入未验证。帧流连接不代表 GPU 加速或设备验收";
+    /** Honest 2D software-render disclosure (obsolete Unicode/touch disclaimers removed). */
+    static final String SUFFIX_TAIL_2D = "\n2D 软件渲染 · 帧流连接不代表 GPU 加速";
 
+    /** Honest GPU disclosure shown only when CapabilityMatrix genuinely supports GPU acceleration. */
+    static final String SUFFIX_TAIL_GPU = "\nGPU 硬件加速";
+
+    private boolean gpuAccelerated;
     private String cachedSuffixStatus;
+    private boolean cachedSuffixGpu;
     private String cachedSuffix;
     private String lastAppliedText;
 
-    /** The status suffix composed from the pre-assembled invariant segments. */
+    /** The status suffix composed for honest 2D rendering by default. */
     public static String composeStatusSuffix(String displayStatus) {
-        return SUFFIX_HEAD + displayStatus + SUFFIX_TAIL;
+        return composeStatusSuffix(displayStatus, false);
+    }
+
+    /** The status suffix composed with honest 2D vs GPU disclosure. */
+    public static String composeStatusSuffix(String displayStatus, boolean gpuAccelerated) {
+        return SUFFIX_HEAD + displayStatus + (gpuAccelerated ? SUFFIX_TAIL_GPU : SUFFIX_TAIL_2D);
+    }
+
+    /** Updates whether the current session genuinely uses GPU acceleration. */
+    public void setGpuAccelerated(boolean gpuAccelerated) {
+        if (this.gpuAccelerated != gpuAccelerated) {
+            this.gpuAccelerated = gpuAccelerated;
+            this.cachedSuffix = null;
+            this.lastAppliedText = null;
+        }
+    }
+
+    public boolean isGpuAccelerated() {
+        return gpuAccelerated;
     }
 
     /**
-     * The suffix for {@code displayStatus}. While the status is unchanged (the
-     * per-tick steady state) the cached composition instance is reused, so no
-     * string is rebuilt on the main thread.
+     * The suffix for {@code displayStatus}. While the status and render mode are unchanged
+     * (the per-tick steady state) the cached composition instance is reused, so no string is
+     * rebuilt on the main thread.
      */
     public String statusSuffixFor(String displayStatus) {
-        if (cachedSuffix != null && Objects.equals(cachedSuffixStatus, displayStatus)) {
+        if (cachedSuffix != null
+                && cachedSuffixGpu == gpuAccelerated
+                && Objects.equals(cachedSuffixStatus, displayStatus)) {
             return cachedSuffix;
         }
-        String composed = composeStatusSuffix(displayStatus);
+        String composed = composeStatusSuffix(displayStatus, gpuAccelerated);
         cachedSuffixStatus = displayStatus;
+        cachedSuffixGpu = gpuAccelerated;
         cachedSuffix = composed;
         return composed;
     }

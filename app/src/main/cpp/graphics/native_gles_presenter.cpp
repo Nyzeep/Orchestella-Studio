@@ -382,14 +382,16 @@ bool NativeGlesPresenter::ensurePboAndTexture(int width, int height, size_t requ
     return true;
 }
 
-bool NativeGlesPresenter::uploadAndRenderPbo(int pboSlot, int width, int height,
+bool NativeGlesPresenter::uploadAndRenderPbo(int pboSlot,
+                                             int uploadX, int uploadY, int uploadWidth, int uploadHeight,
                                              int destX, int destY, int destWidth, int destHeight,
                                              int viewportWidth, int viewportHeight) {
     // 2. Trigger GPU DMA unpack upload
     glBindTexture(GL_TEXTURE_2D, targetTexture_);
     // Idle guests may never send a successor frame to flush a previous PBO.
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pboIds_[pboSlot]);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, uploadX, uploadY, uploadWidth, uploadHeight,
+                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     firstFrame_ = false;
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
@@ -505,8 +507,117 @@ bool NativeGlesPresenter::presentInternal(const void* pixels, int width, int hei
     }
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-    if (!uploadAndRenderPbo(nextIndex, width, height, destX, destY, destWidth, destHeight,
+    if (!uploadAndRenderPbo(nextIndex, 0, 0, width, height, destX, destY, destWidth, destHeight,
                             viewportWidth, viewportHeight)) {
+        return false;
+    }
+
+    const auto endTime = std::chrono::steady_clock::now();
+    lastPresentTimeMs_ = std::chrono::duration<float, std::milli>(endTime - startTime).count();
+    return true;
+}
+
+bool NativeGlesPresenter::presentRgbaDirty(const uint8_t* pixels,
+                                           int32_t width, int32_t height, int32_t strideBytes,
+                                           int32_t dirtyX, int32_t dirtyY,
+                                           int32_t dirtyWidth, int32_t dirtyHeight,
+                                           const ViewportRect& viewport) {
+    lastPresentTimeMs_ = -1.0f;
+    if (!isReady_ || !pixels || width <= 0 || height <= 0 || width > 4096 || height > 4096
+        || static_cast<int64_t>(width) * height > 4194304
+        || viewport.destWidth <= 0 || viewport.destHeight <= 0) {
+        return false;
+    }
+    if (strideBytes < static_cast<int64_t>(width) * 4 || (strideBytes & 3) != 0
+        || static_cast<int64_t>(strideBytes) * height > 16777216) {
+        return false;
+    }
+    if (dirtyX < 0 || dirtyY < 0 || dirtyWidth <= 0 || dirtyHeight <= 0
+        || static_cast<int64_t>(dirtyX) + dirtyWidth > width
+        || static_cast<int64_t>(dirtyY) + dirtyHeight > height) {
+        return false;
+    }
+
+    const auto startTime = std::chrono::steady_clock::now();
+
+    if (eglDisplay_ == EGL_NO_DISPLAY || eglSurface_ == EGL_NO_SURFACE || eglContext_ == EGL_NO_CONTEXT
+        || !eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
+        isReady_ = false;
+        return false;
+    }
+
+    const size_t fullFrameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    ensurePboAndTexture(width, height, fullFrameBytes);
+
+    const bool fullUpload = firstFrame_
+            || (dirtyX == 0 && dirtyY == 0 && dirtyWidth == width && dirtyHeight == height);
+    const int nextIndex = pboIndex_;
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pboIds_[nextIndex]);
+
+    int uploadX = 0;
+    int uploadY = 0;
+    int uploadW = width;
+    int uploadH = height;
+
+    if (fullUpload) {
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(fullFrameBytes), nullptr, GL_STREAM_DRAW);
+        void* mappedPtr = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
+                                           static_cast<GLsizeiptr>(fullFrameBytes),
+                                           GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        if (mappedPtr != nullptr) {
+            copyRgbaRows(pixels, width, height, strideBytes, static_cast<uint8_t*>(mappedPtr));
+            if (!glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                isReady_ = false;
+                return false;
+            }
+        } else if (strideBytes == width * 4) {
+            glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(fullFrameBytes), pixels);
+        } else {
+            std::vector<uint8_t> staging(fullFrameBytes);
+            copyRgbaRows(pixels, width, height, strideBytes, staging.data());
+            glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(fullFrameBytes), staging.data());
+        }
+    } else {
+        uploadX = dirtyX;
+        uploadY = dirtyY;
+        uploadW = dirtyWidth;
+        uploadH = dirtyHeight;
+        const size_t dirtyRowBytes = static_cast<size_t>(dirtyWidth) * 4;
+        const size_t dirtyBytes = dirtyRowBytes * static_cast<size_t>(dirtyHeight);
+        // Preserve full PBO capacity; invalidate only the mapped sub-range.
+        void* mappedPtr = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
+                                           static_cast<GLsizeiptr>(dirtyBytes),
+                                           GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+        if (mappedPtr != nullptr) {
+            auto* dst = static_cast<uint8_t*>(mappedPtr);
+            for (int32_t row = 0; row < dirtyHeight; ++row) {
+                const uint8_t* srcRow = pixels
+                        + static_cast<size_t>(dirtyY + row) * static_cast<size_t>(strideBytes)
+                        + static_cast<size_t>(dirtyX) * 4;
+                std::memcpy(dst + static_cast<size_t>(row) * dirtyRowBytes, srcRow, dirtyRowBytes);
+            }
+            if (!glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                isReady_ = false;
+                return false;
+            }
+        } else {
+            std::vector<uint8_t> staging(dirtyBytes);
+            for (int32_t row = 0; row < dirtyHeight; ++row) {
+                const uint8_t* srcRow = pixels
+                        + static_cast<size_t>(dirtyY + row) * static_cast<size_t>(strideBytes)
+                        + static_cast<size_t>(dirtyX) * 4;
+                std::memcpy(staging.data() + static_cast<size_t>(row) * dirtyRowBytes, srcRow, dirtyRowBytes);
+            }
+            glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(dirtyBytes), staging.data());
+        }
+    }
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    if (!uploadAndRenderPbo(nextIndex, uploadX, uploadY, uploadW, uploadH,
+                            viewport.destX, viewport.destY, viewport.destWidth, viewport.destHeight,
+                            viewport.viewportWidth, viewport.viewportHeight)) {
         return false;
     }
 
@@ -525,8 +636,8 @@ bool NativeGlesPresenter::present(const int32_t* pixels, int width, int height,
 bool NativeGlesPresenter::presentRgba(const uint8_t* rgba, int width, int height, int strideBytes,
                                       int destX, int destY, int destWidth, int destHeight,
                                       int viewportWidth, int viewportHeight) {
-    return presentInternal(rgba, width, height, strideBytes, false,
-                           destX, destY, destWidth, destHeight, viewportWidth, viewportHeight);
+    const ViewportRect viewport{destX, destY, destWidth, destHeight, viewportWidth, viewportHeight};
+    return presentRgbaDirty(rgba, width, height, strideBytes, 0, 0, width, height, viewport);
 }
 
 void NativeGlesPresenter::clear(int32_t argbColor) {

@@ -1600,7 +1600,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             : DesktopEntryPolicy::isQaDesktopEntryEnabled;
             this.displayChannel =
                     (displayConnector != null && BridgeHandshake.isCanonicalToken(displayToken))
-                            ? new RfbDisplaySession(displayConnector, displayToken, this::bridgeClient)
+                            ? new RfbDisplaySession(displayConnector, displayToken, this::bridgeClient, true, true, 60)
                             : null;
             this.stageObserver = new GenerationAwareStageObserver(baseStageTrace);
             this.supervisor = new UmlRuntimeSupervisor(

@@ -45,6 +45,7 @@ public final class RfbDisplayChannel implements DisplayChannel {
     private final Options options;
     private final CopyOnWriteArrayList<StateListener> stateListeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<FrameListener> frameListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<ClipboardListener> clipboardListeners = new CopyOnWriteArrayList<>();
     private final ArrayDeque<StateChange> history = new ArrayDeque<>();
     private final AtomicLong frameIds = new AtomicLong();
     private volatile ConnectionState state = ConnectionState.DISCONNECTED;
@@ -114,11 +115,20 @@ public final class RfbDisplayChannel implements DisplayChannel {
             int inputQueueCapacity,
             long handshakeTimeoutMillis,
             long firstFrameTimeoutMillis,
-            boolean experimentalZrleEnabled) {
-        public static final Options DEFAULT = new Options(64, 15_000, 30_000, false);
+            boolean experimentalZrleEnabled,
+            boolean extendedClipboardEnabled) {
+        public static final Options DEFAULT = new Options(64, 15_000, 30_000, false, false);
 
         public Options(int inputQueueCapacity, long handshakeTimeoutMillis, long firstFrameTimeoutMillis) {
-            this(inputQueueCapacity, handshakeTimeoutMillis, firstFrameTimeoutMillis, false);
+            this(inputQueueCapacity, handshakeTimeoutMillis, firstFrameTimeoutMillis, false, false);
+        }
+
+        public Options(
+                int inputQueueCapacity,
+                long handshakeTimeoutMillis,
+                long firstFrameTimeoutMillis,
+                boolean experimentalZrleEnabled) {
+            this(inputQueueCapacity, handshakeTimeoutMillis, firstFrameTimeoutMillis, experimentalZrleEnabled, false);
         }
 
         public Options {
@@ -187,6 +197,7 @@ public final class RfbDisplayChannel implements DisplayChannel {
     public String message() { return message; }
     public InputCapabilities inputCapabilities() { return capabilities; }
     public boolean isExperimentalZrleEnabled() { return options.experimentalZrleEnabled(); }
+    public boolean isExtendedClipboardEnabled() { return options.extendedClipboardEnabled(); }
 
     public long totalDecodeNanos() {
         Session current = session;
@@ -213,11 +224,19 @@ public final class RfbDisplayChannel implements DisplayChannel {
     @Override public void removeStateListener(StateListener listener) { stateListeners.remove(listener); }
     @Override public void registerFrameListener(FrameListener listener) { frameListeners.addIfAbsent(Objects.requireNonNull(listener)); }
     @Override public void unregisterFrameListener(FrameListener listener) { frameListeners.remove(listener); }
+    @Override public void registerClipboardListener(ClipboardListener listener) { clipboardListeners.addIfAbsent(Objects.requireNonNull(listener)); }
+    @Override public void unregisterClipboardListener(ClipboardListener listener) { clipboardListeners.remove(listener); }
 
     @Override
     public boolean sendInputEvent(InputEvent event) {
         Session current = session;
         return current != null && current.accept(event);
+    }
+
+    @Override
+    public boolean sendClipboardText(String text) {
+        Session current = session;
+        return current != null && current.sendClipboard(text);
     }
 
     @Override
@@ -306,7 +325,7 @@ public final class RfbDisplayChannel implements DisplayChannel {
         final AtomicLong rejected = new AtomicLong();
         final AtomicLong inputEvents = new AtomicLong();
         final AtomicLong listenerFailures = new AtomicLong();
-        final ArrayBlockingQueue<Command> queue = new ArrayBlockingQueue<>(options.inputQueueCapacity() + 1);
+        final ArrayBlockingQueue<Command> queue = new ArrayBlockingQueue<>(options.inputQueueCapacity() + 8);
         final Object queueLock = new Object();
         final Object statsLock = new Object();
         final RfbInputEncoder encoder = new RfbInputEncoder();
@@ -360,7 +379,11 @@ public final class RfbDisplayChannel implements DisplayChannel {
                     }
                 });
                 protocol = RfbProtocol.negotiate(
-                        input, this::send, token, options.experimentalZrleEnabled());
+                        input,
+                        this::send,
+                        token,
+                        options.experimentalZrleEnabled(),
+                        options.extendedClipboardEnabled());
                 activeProtocol = protocol;
                 if (stopped.get()) {
                     closeProtocol();
@@ -377,7 +400,7 @@ public final class RfbDisplayChannel implements DisplayChannel {
                 while (current(this)) {
                     boolean publish;
                     try {
-                        publish = protocol.readMessage(this::beginUpdate);
+                        publish = protocol.readMessage(this::beginUpdate, this::deliverClipboard);
                     } finally {
                         ScheduledFuture<?> pending = updateDeadline;
                         if (pending != null) { pending.cancel(false); }
@@ -458,6 +481,41 @@ public final class RfbDisplayChannel implements DisplayChannel {
         long totalDecodeNanos() {
             synchronized (statsLock) {
                 return decodeNanos;
+            }
+        }
+
+        void deliverClipboard(String text) {
+            if (text == null || !current(this)) {
+                return;
+            }
+            for (ClipboardListener listener : clipboardListeners) {
+                if (!current(this)) {
+                    break;
+                }
+                try {
+                    listener.onClipboardText(text);
+                } catch (RuntimeException ignored) {
+                    listenerFailures.incrementAndGet();
+                }
+            }
+        }
+
+        boolean sendClipboard(String text) {
+            RfbProtocol protocol = activeProtocol;
+            if (text == null || protocol == null || !current(this) || state != ConnectionState.CONNECTED) {
+                return false;
+            }
+            byte[] packet = protocol.encodeClientCutText(text);
+            if (packet == null) {
+                return false;
+            }
+            synchronized (queueLock) {
+                if (!current(this)
+                        || state != ConnectionState.CONNECTED
+                        || queue.remainingCapacity() <= 2) {
+                    return false;
+                }
+                return queue.offer(new Command(packet, null));
             }
         }
 
