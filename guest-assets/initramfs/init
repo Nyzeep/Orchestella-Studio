@@ -5503,6 +5503,7 @@ __orchestella_prompt_dir() {
     if [ "${#_or_path}" -gt 24 ]; then
         _or_prefix=''
         _or_rest=''
+        # shellcheck disable=SC2088
         case "$_or_path" in
             '~/'*)
                 _or_prefix='~'
@@ -5607,6 +5608,7 @@ __orchestella_prompt_is_root() {
 # expands command substitutions or prompt backslash escapes inside user/host/dir/branch.
 # Evaluated dynamically so POSIX sh / BusyBox ash / dash never parse Bash substitutions.
 __orchestella_escape_ps1() {
+    __orchestella_escape_ps1_value=$1
     eval '
         _or_val=$1
         if shopt -q promptvars 2>/dev/null; then
@@ -5640,6 +5642,7 @@ __orchestella_build_prompt() {
     fi
     # BusyBox ash sets HOSTNAME; bash sets it too. Only a stricter POSIX shell
     # falls back to the hostname(1) call below.
+    # shellcheck disable=SC3028
     _or_host=${HOSTNAME:-}
     if [ -z "$_or_host" ] && command -v hostname >/dev/null 2>&1; then
         _or_host=$(hostname 2>/dev/null)
@@ -5658,6 +5661,7 @@ __orchestella_build_prompt() {
     if [ "$_or_mode" = bash ]; then
         # PS1 needs literal escape bytes inside \[ \] so bash can measure the
         # visible width. printf -v is a builtin, so this stays fork-free.
+        # shellcheck disable=SC3045
         printf -v _or_esc '\033'
         __orchestella_escape_ps1 "$_or_user"
         _or_ps1_user=$__orchestella_escape_ps1_value
