@@ -11,12 +11,15 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
+import androidx.core.graphics.ColorUtils;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import io.github.nyzeep.orchestella.ExecutionSession;
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry;
+import io.github.nyzeep.orchestella.R;
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogs;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
 import io.github.nyzeep.orchestella.ui.theme.AppTheme;
 import io.github.nyzeep.orchestella.ui.theme.SurfaceOpacity;
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors;
@@ -80,7 +83,6 @@ public final class TerminalDrawerPanel extends LinearLayout {
         this.callback = callback;
         theme = new ThemeStore(context).resolve();
         setOrientation(VERTICAL);
-        setBackgroundColor(effectiveSurface());
 
         int pad = dpToPx(12);
         setPadding(pad, pad, pad, pad);
@@ -101,13 +103,11 @@ public final class TerminalDrawerPanel extends LinearLayout {
         tvHeader.setTextColor(theme.getText());
         headerRow.addView(tvHeader, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f));
 
-        btnNewTerminal = new Button(context, null, android.R.attr.buttonStyleSmall);
+        btnNewTerminal = new Button(context);
+        OeLegacyViewStyle.action(btnNewTerminal, ButtonSize.COMPACT);
         btnNewTerminal.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_new));
         btnNewTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         btnNewTerminal.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
-        btnNewTerminal.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-        btnNewTerminal.setBackground(createPillBackground(theme.getPrimary(), theme.getPrimary(), 10f));
-        btnNewTerminal.setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6));
         btnNewTerminal.setOnClickListener(v -> {
             if (this.callback != null) {
                 this.callback.onNewSessionRequested();
@@ -139,16 +139,13 @@ public final class TerminalDrawerPanel extends LinearLayout {
         // G-04：桌面模式入口（Terminal→Desktop）。可见性/enabled/禁用原因全部走
         // DesktopEntryPolicy 单一来源（与 instances sheet、GuestFeatures 同源）；
         // 通道未就绪或实例未运行时呈现诚实禁用态 + 统一原因文案。
-        btnDesktopMode = new Button(context, null, android.R.attr.buttonStyleSmall);
+        btnDesktopMode = new Button(context);
+        OeLegacyViewStyle.action(btnDesktopMode, ButtonSize.COMPACT);
         btnDesktopMode.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_desktop));
         btnDesktopMode.setContentDescription(context.getString(
                 io.github.nyzeep.orchestella.R.string.terminal_drawer_desktop_content_desc));
         btnDesktopMode.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         btnDesktopMode.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
-        btnDesktopMode.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-        btnDesktopMode.setBackground(createPillBackground(
-                alphaDerive(theme.getPrimary(), 0x22000000), theme.getPrimary(), 10f));
-        btnDesktopMode.setPadding(dpToPx(10), dpToPx(6), dpToPx(10), dpToPx(6));
         btnDesktopMode.setOnClickListener(v -> {
             if (this.callback != null && btnDesktopMode.isEnabled()) {
                 this.callback.onDesktopModeRequested();
@@ -180,14 +177,11 @@ public final class TerminalDrawerPanel extends LinearLayout {
         LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f);
         bottomBar.addView(tvSessionCount, countLp);
 
-        btnCollapse = new Button(context, null, android.R.attr.buttonStyleSmall);
+        btnCollapse = new Button(context);
+        OeLegacyViewStyle.action(btnCollapse, ButtonSize.COMPACT);
         btnCollapse.setText("收起 ❯");
         btnCollapse.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         btnCollapse.setTypeface(OeLegacyViewStyle.monoTypeface(context));
-        btnCollapse.setTextColor(theme.getAccent());
-        btnCollapse.setBackground(createPillBackground(
-                alphaDerive(theme.getAccent(), 0x22000000), alphaDerive(theme.getAccent(), 0x44000000), 8f));
-        btnCollapse.setPadding(dpToPx(10), dpToPx(4), dpToPx(10), dpToPx(4));
         btnCollapse.setOnClickListener(v -> {
             if (this.callback != null) {
                 this.callback.onCloseDrawerRequested();
@@ -199,6 +193,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         addView(bottomBar, new LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
+        applyTheme(theme);
         refresh();
     }
 
@@ -215,8 +210,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
 
     /**
      * G-04：桌面模式入口条件渲染。判定本体在 {@link io.github.nyzeep.orchestella.DesktopEntryPolicy}
-     * （纯 JVM，可测）；这里只做视图映射——未绑定实例整块隐藏，禁用时展示统一原因文案，
-     * 置灰口径对齐 instances sheet（alpha 0.45 ≈ sheet 的 onSurfaceVariant 0.4）。
+     * （纯 JVM，可测）；未绑定实例时隐藏入口，禁用时展示原因并使用按钮的禁用态配色。
      */
     private void refreshDesktopEntry() {
         boolean hasBoundInstance = instanceId != null;
@@ -231,7 +225,6 @@ public final class TerminalDrawerPanel extends LinearLayout {
         int visibility = state.visible ? View.VISIBLE : View.GONE;
         btnDesktopMode.setVisibility(visibility);
         btnDesktopMode.setEnabled(state.enabled);
-        btnDesktopMode.setAlpha(state.enabled ? 1f : 0.45f);
         if (state.reasonRes != null) {
             tvDesktopReason.setText(getContext().getString(state.reasonRes));
             tvDesktopReason.setVisibility(visibility);
@@ -250,16 +243,18 @@ public final class TerminalDrawerPanel extends LinearLayout {
         setBackgroundColor(effectiveSurface());
         tvHeader.setTextColor(theme.getText());
         tvHeaderHint.setTextColor(theme.getTextDim());
-        btnNewTerminal.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-        btnNewTerminal.setBackground(createPillBackground(theme.getPrimary(), theme.getPrimary(), 10f));
-        btnDesktopMode.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-        btnDesktopMode.setBackground(createPillBackground(
-                alphaDerive(theme.getPrimary(), 0x22000000), theme.getPrimary(), 10f));
         tvDesktopReason.setTextColor(theme.getTextDim());
         tvSessionCount.setTextColor(theme.getTextDim());
-        btnCollapse.setTextColor(theme.getAccent());
-        btnCollapse.setBackground(createPillBackground(
-                alphaDerive(theme.getAccent(), 0x22000000), alphaDerive(theme.getAccent(), 0x44000000), 8f));
+        int surface = theme.getSurface();
+        int primary = theme.getPrimary();
+        int accent = theme.getAccent();
+        OeLegacyViewStyle.nativeButtonColors(btnNewTerminal, ButtonSize.COMPACT,
+                primary, ThemeColors.INSTANCE.onColor(primary));
+        OeLegacyViewStyle.nativeButtonColors(btnDesktopMode, ButtonSize.COMPACT,
+                ColorUtils.compositeColors(alphaDerive(primary, 0x22000000), surface), primary, primary);
+        OeLegacyViewStyle.nativeButtonColors(btnCollapse, ButtonSize.COMPACT,
+                ColorUtils.compositeColors(alphaDerive(accent, 0x22000000), surface), accent,
+                alphaDerive(accent, 0x44000000));
         adapter.notifyDataSetChanged();
     }
 
@@ -313,7 +308,8 @@ public final class TerminalDrawerPanel extends LinearLayout {
             LinearLayout row = (LinearLayout) itemView;
             row.setOrientation(HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dpToPx(10), dpToPx(4), dpToPx(10), dpToPx(4));
+            // The close target sets the row height and supplies its vertical space.
+            row.setPadding(dpToPx(10), 0, dpToPx(10), 0);
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
             rowLp.setMargins(0, dpToPx(2), 0, dpToPx(2));
@@ -347,17 +343,13 @@ public final class TerminalDrawerPanel extends LinearLayout {
             row.addView(tvActiveBadge, badgeLp);
 
             // Close button
-            btnClose = new Button(context, null, android.R.attr.buttonStyleSmall);
+            btnClose = new Button(context);
+            OeLegacyViewStyle.action(btnClose, ButtonSize.COMPACT);
             btnClose.setText("✕");
             btnClose.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             btnClose.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
-            btnClose.setTextColor(DANGER_RED);
-            btnClose.setBackground(createPillBackground(
-                    alphaDerive(DANGER_RED, 0x22000000), alphaDerive(DANGER_RED, 0x44000000), 6f));
-            btnClose.setPadding(dpToPx(8), dpToPx(2), dpToPx(8), dpToPx(2));
-            LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
-                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-            row.addView(btnClose, closeLp);
+            int touchTarget = context.getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+            row.addView(btnClose, new LinearLayout.LayoutParams(touchTarget, touchTarget));
         }
 
         public void bind(TerminalSessionInstance session) {
@@ -368,15 +360,17 @@ public final class TerminalDrawerPanel extends LinearLayout {
             tvStatusDot.setTextColor(connected ? theme.getAccent() : theme.getTextDim());
             tvStatusDot.setContentDescription(connected ? "Shell 已连接" : "Shell 已离线");
             itemView.setContentDescription("切换到会话 " + session.getTitle());
+            btnClose.setContentDescription(itemView.getContext().getString(R.string.terminal_drawer_close_title)
+                    + " " + session.getTitle());
 
+            int rowFill = theme.getSurface();
             if (isActive) {
                 tvActiveBadge.setVisibility(View.VISIBLE);
                 // Session 19 (T-B.2): drawer rows are surfaces too — the row fill
                 // goes through the same opacity token as the panel behind it.
+                rowFill = ThemeColors.INSTANCE.blend(rowFill, theme.getPrimary(), 0.20f);
                 itemView.setBackground(createPillBackground(
-                        SurfaceOpacity.INSTANCE.applyOpacity(
-                                ThemeColors.INSTANCE.blend(theme.getSurface(), theme.getPrimary(), 0.20f),
-                                new ThemeStore(getContext()).surfaceOpacityPercent()),
+                        SurfaceOpacity.INSTANCE.applyOpacity(rowFill, new ThemeStore(getContext()).surfaceOpacityPercent()),
                         theme.getPrimary(), 10f));
                 tvTitle.setTextColor(theme.getPrimary());
             } else {
@@ -385,6 +379,9 @@ public final class TerminalDrawerPanel extends LinearLayout {
                         effectiveSurface(), alphaDerive(theme.getGlow(), 0x33000000), 10f));
                 tvTitle.setTextColor(theme.getText());
             }
+            OeLegacyViewStyle.nativeButtonColors(btnClose, ButtonSize.COMPACT,
+                    ColorUtils.compositeColors(alphaDerive(DANGER_RED, 0x22000000), rowFill), DANGER_RED,
+                    alphaDerive(DANGER_RED, 0x44000000));
 
             itemView.setOnClickListener(v -> {
                 if (callback != null) {

@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -46,6 +45,7 @@ import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SectionHeader
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3EmptyState
@@ -431,15 +431,17 @@ fun PortForwardingContent(
                     }
                 },
                 confirmButton = {
-                    TextButton(
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_pf_save),
                         onClick = onAddRule,
                         modifier = Modifier.testTag("connections:pf:edit-save"),
-                    ) { Text(stringResource(R.string.connections_pf_save)) }
+                    )
                 },
                 dismissButton = {
-                    TextButton(onClick = onCancelEdit) {
-                        Text(stringResource(R.string.connections_cancel))
-                    }
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_cancel),
+                        onClick = onCancelEdit,
+                    )
                 },
             )
         }
@@ -467,18 +469,21 @@ fun PortForwardingContent(
                     )
                 },
                 confirmButton = {
-                    TextButton(
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_delete),
                         onClick = {
                             pendingDelete = null
                             onDeleteRule(rule.id)
                         },
                         modifier = Modifier.testTag("connections:pf:delete-confirm"),
-                    ) { Text(stringResource(R.string.connections_delete)) }
+                        destructive = true,
+                    )
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingDelete = null }) {
-                        Text(stringResource(R.string.connections_cancel))
-                    }
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_cancel),
+                        onClick = { pendingDelete = null },
+                    )
                 },
             )
         }

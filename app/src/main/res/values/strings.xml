@@ -214,6 +214,11 @@
 
     <!-- Ticket 04: 二级实例详情控制台与极简卡片 -->
     <string name="instance_detail_title">虚拟机详情控制台</string>
+    <string name="console_tab_overview">概览</string>
+    <string name="console_tab_hardware">硬件</string>
+    <string name="console_tab_storage">存储</string>
+    <string name="console_tab_network">网络</string>
+    <string name="console_tab_maintenance">维护</string>
     <string name="console_btn_terminal">打开终端</string>
     <string name="console_btn_desktop">进入桌面</string>
     <string name="console_btn_power">电源管理</string>
@@ -221,6 +226,10 @@
     <string name="console_btn_stop">正常关机 (Graceful)</string>
     <string name="console_btn_force_stop">强制断电 (Force Kill)</string>
     <string name="console_btn_restart">重启虚拟机</string>
+    <string name="console_btn_ssh_manage">SSH 管理器</string>
+    <string name="console_btn_clone">克隆</string>
+    <string name="console_btn_reset">复位</string>
+    <string name="console_btn_delete">删除</string>
     <string name="console_section_hardware">硬件规格调整 (Hardware Specification)</string>
     <string name="console_hw_running_hint">请先关机后再调整硬件参数</string>
     <string name="console_hw_save">保存并更新规格</string>

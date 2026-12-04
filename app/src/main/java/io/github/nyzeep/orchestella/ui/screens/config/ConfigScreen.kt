@@ -20,7 +20,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -41,6 +40,7 @@ import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageTopPadding
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ListRow
@@ -398,6 +398,7 @@ private fun <T> ChoiceDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = Oe3ThemeValues.colors
+    val containerColor = colors.surfaceHigh.oe3Color()
     // 对话框进场接 Oe3Motion.dialog（spec §2.5：250ms easeOutCubic，fade + scale
     // 0.96→1）。Material3 AlertDialog 本体不 fork：token 走内容层进出场，减少动态
     // 时首帧即终态（对照 CustomSlotEditorDialog 的接法）。
@@ -439,14 +440,13 @@ private fun <T> ChoiceDialog(
                 }
             },
             confirmButton = {
-                TextButton(onClick = onDismiss) {
-                    Text(
-                        text = stringResource(R.string.config_dialog_cancel),
-                        color = colors.primary.oe3Color(),
-                    )
-                }
+                Oe3DialogButton(
+                    text = stringResource(R.string.config_dialog_cancel),
+                    onClick = onDismiss,
+                    containerColor = containerColor,
+                )
             },
-            containerColor = colors.surfaceHigh.oe3Color(),
+            containerColor = containerColor,
         )
     }
 }

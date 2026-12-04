@@ -2,7 +2,6 @@ package io.github.nyzeep.orchestella;
 
 import android.content.Context;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.AttributeSet;
@@ -13,9 +12,11 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import androidx.core.graphics.ColorUtils;
 import io.github.nyzeep.orchestella.StickyModifierStateMachine.Modifier;
 import io.github.nyzeep.orchestella.StickyModifierStateMachine.State;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
 import io.github.nyzeep.orchestella.ui.theme.AppTheme;
 import io.github.nyzeep.orchestella.ui.theme.SurfaceOpacity;
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors;
@@ -37,6 +38,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     private ModernTerminalView terminalView;
     private Runnable commandEntryAction;
     private AppTheme theme;
+    private int keySurface;
     public void setCommandEntryAction(Runnable action) { commandEntryAction = action; }
     private final StickyModifierStateMachine.Listener modifierListener = (modifier, state) -> {
         if (Looper.myLooper() == Looper.getMainLooper()) updateModifierVisual(modifier, state);
@@ -105,9 +107,9 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         this.stateMachine = stateMachine;
         if (stateMachine != null) {
             stateMachine.addListener(modifierListener);
-            updateModifierVisual(Modifier.CTRL, stateMachine.getState(Modifier.CTRL));
-            updateModifierVisual(Modifier.ALT, stateMachine.getState(Modifier.ALT));
         }
+        updateModifierVisual(Modifier.CTRL, stateMachine == null ? State.OFF : stateMachine.getState(Modifier.CTRL));
+        updateModifierVisual(Modifier.ALT, stateMachine == null ? State.OFF : stateMachine.getState(Modifier.ALT));
     }
 
     public StickyModifierStateMachine getStateMachine() {
@@ -117,34 +119,59 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     private void init(Context context) {
         theme = new ThemeStore(context).resolve();
         setOrientation(VERTICAL);
-        setBackgroundColor(effectiveSurface());
-        // Only the secondary tools scroll horizontally. An outer HorizontalScrollView
-        // measures its child with unbounded width and defeats the primary-row weights.
+        int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
+        int touchTarget = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
         LinearLayout rows = new LinearLayout(context);
         rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(0, gap, 0, gap);
+
+        // Fill the width when possible. Narrow windows can scroll the row at its natural width.
+        HorizontalScrollView primaryScroll = new HorizontalScrollView(context);
+        primaryScroll.setFillViewport(true);
+        primaryScroll.setFocusable(false);
         LinearLayout primary = new LinearLayout(context);
-        primary.setPadding(dpToPx(context, 4), dpToPx(context, 4), dpToPx(context, 4), 0);
+        primary.setBaselineAligned(false);
+        primary.setPaddingRelative(gap, 0, gap, 0);
         addPrimaryKey(primary, "ESC", v -> pressEsc());
         addPrimaryKey(primary, "TAB", v -> pressTab());
         btnCtrl = addPrimaryKey(primary, "CTRL", v -> pressCtrl());
         btnAlt = addPrimaryKey(primary, "ALT", v -> pressAlt());
         Button clear = addPrimaryKey(primary, "CLEAR", v -> pressClr());
         clear.setContentDescription("清屏，保留 Shell 历史并请求当前程序重绘");
-        rows.addView(primary, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        primaryScroll.addView(primary, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
+        rows.addView(primaryScroll, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
+
         LinearLayout lower = new LinearLayout(context);
-        lower.setGravity(Gravity.CENTER_VERTICAL);
-        addNavigationKey(lower, "←", v -> pressLeft());
-        addNavigationKey(lower, "↓", v -> pressDown());
-        addNavigationKey(lower, "↑", v -> pressUp());
-        addNavigationKey(lower, "→", v -> pressRight());
+        lower.setBaselineAligned(false);
+        // Reserve one full tool target plus its spacing before allowing arrows to take the width.
+        HorizontalScrollView navigation = new HorizontalScrollView(context) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.AT_MOST) {
+                    int available = MeasureSpec.getSize(widthMeasureSpec);
+                    int reservedForTools = touchTarget + 3 * gap;
+                    int maxWidth = Math.max(touchTarget + gap, available - reservedForTools);
+                    widthMeasureSpec = MeasureSpec.makeMeasureSpec(Math.min(maxWidth, available), MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            }
+        };
+        navigation.setFocusable(false);
+        LinearLayout arrows = new LinearLayout(context);
+        arrows.setBaselineAligned(false);
+        addKeyButton(arrows, "←", v -> pressLeft()).setContentDescription("光标向左");
+        addKeyButton(arrows, "↓", v -> pressDown()).setContentDescription("光标向下");
+        addKeyButton(arrows, "↑", v -> pressUp()).setContentDescription("光标向上");
+        addKeyButton(arrows, "→", v -> pressRight()).setContentDescription("光标向右");
+        navigation.addView(arrows, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
+        lower.addView(navigation, new LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
+
         HorizontalScrollView secondary = new HorizontalScrollView(context);
+        secondary.setFocusable(false);
         secondary.setHorizontalScrollBarEnabled(true);
-        secondary.setHorizontalFadingEdgeEnabled(true);
-        secondary.setFadingEdgeLength(dpToPx(context, 24));
         LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dpToPx(context, 4), dpToPx(context, 4), dpToPx(context, 4), dpToPx(context, 4));
+        row.setBaselineAligned(false);
+        row.setPaddingRelative(gap, 0, gap, 0);
 
         addKeyButton(row, "命令", v -> { if (commandEntryAction != null) commandEntryAction.run(); });
         // ^C (Interrupt/Break)
@@ -188,9 +215,11 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
             final int key = android.view.KeyEvent.KEYCODE_F1 + index;
             addKeyButton(row, "F" + (index + 1), v -> sendKey(key));
         }
-        secondary.addView(row, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
-        lower.addView(secondary, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
-        rows.addView(lower, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        secondary.addView(row, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
+        lower.addView(secondary, new LayoutParams(0, touchTarget, 1f));
+        LayoutParams lowerParams = new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget);
+        lowerParams.topMargin = gap;
+        rows.addView(lower, lowerParams);
         addView(rows, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         applyTheme(theme);
     }
@@ -203,27 +232,26 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     public void applyTheme(AppTheme theme) {
         if (theme == null) return;
         this.theme = theme;
-        setBackgroundColor(effectiveSurface());
+        int surface = SurfaceOpacity.INSTANCE.applyOpacity(
+                theme.getSurface(), new ThemeStore(getContext()).surfaceOpacityPercent());
+        setBackgroundColor(surface);
+        // Paint opaque key faces matching two layers of the bar color over the terminal background.
+        keySurface = ColorUtils.compositeColors(surface,
+                ColorUtils.compositeColors(surface, theme.getTerminalBackground()));
         for (Button key : collectKeys()) {
             styleKeyCap(key);
-        }
-        if (stateMachine != null) {
-            updateModifierVisual(Modifier.CTRL, stateMachine.getState(Modifier.CTRL));
-            updateModifierVisual(Modifier.ALT, stateMachine.getState(Modifier.ALT));
         }
     }
 
     private void styleKeyCap(Button key) {
-        key.setTextColor(theme.getText());
-        // Session 19 (T-B.2): key caps follow the bar's surface opacity instead of
-        // staying fully opaque above a see-through bar.
-        key.setBackground(createKeyBackground(effectiveSurface(), theme.getGlow()));
-    }
-
-    /** Surface token composited to the user's chosen UI surface opacity (W-C.2). */
-    private int effectiveSurface() {
-        return SurfaceOpacity.INSTANCE.applyOpacity(
-                theme.getSurface(), new ThemeStore(getContext()).surfaceOpacityPercent());
+        if (key.isSelected()) {
+            int primary = theme.getPrimary();
+            OeLegacyViewStyle.nativeButtonColors(key, ButtonSize.COMPACT,
+                    primary, ThemeColors.INSTANCE.onColor(primary), primary);
+        } else {
+            OeLegacyViewStyle.nativeButtonColors(key, ButtonSize.COMPACT,
+                    keySurface, theme.getText(), theme.getGlow());
+        }
     }
 
     private List<Button> collectKeys() {
@@ -293,51 +321,30 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         else if (inputSink != null) new TerminalInputConnection(inputSink, stateMachine).commitText(symbol, 1);
     }
 
-    private void addNavigationKey(LinearLayout row, String label, OnClickListener listener) {
-        Button button = addKeyButton(row, label, listener);
-        button.setPadding(0, 0, 0, 0);
-        // Keep the same 3dp horizontal margin as addKeyButton so arrow keys
-        // align with the rest of the row instead of sticking together.
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                dpToPx(getContext(), 48), dpToPx(getContext(), 48));
-        int margin = dpToPx(getContext(), 3);
-        params.setMargins(margin, 0, margin, 0);
-        button.setLayoutParams(params);
-    }
-
     private Button addPrimaryKey(LinearLayout row, String label, OnClickListener listener) {
         Button button = addKeyButton(row, label, listener);
-        button.setMinWidth(0);
-        button.setMinimumWidth(0);
-        button.setPadding(0, 0, 0, 0);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dpToPx(getContext(), 48), 1f);
-        params.setMargins(dpToPx(getContext(), 1), 0, dpToPx(getContext(), 1), 0);
-        button.setLayoutParams(params);
+        ((LayoutParams) button.getLayoutParams()).weight = 1f;
         return button;
     }
 
     private Button addKeyButton(LinearLayout container, String label, OnClickListener listener) {
         Context context = getContext();
-        Button btn = new Button(context, null, android.R.attr.buttonStyleSmall);
+        Button btn = new Button(context);
+        OeLegacyViewStyle.action(btn, ButtonSize.COMPACT);
         btn.setText(label);
         btn.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        btn.setTextColor(theme.getText());
-        btn.setBackground(createKeyBackground(theme.getSurface(), theme.getGlow()));
-        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setGravity(Gravity.CENTER);
         btn.setFocusable(false);
         btn.setFocusableInTouchMode(false);
         btn.setContentDescription(label);
 
-        int minW = dpToPx(context, 48);
-        int h = dpToPx(context, 48);
-        btn.setMinimumWidth(minW);
-        btn.setMinWidth(minW);
-        btn.setHeight(h);
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, h);
-        int margin = dpToPx(context, 3);
+        int padding = getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
+        btn.setPaddingRelative(padding, btn.getPaddingTop(), padding, btn.getPaddingBottom());
+        int touchTarget = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+        LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget);
+        int margin = padding / 2;
         lp.setMargins(margin, 0, margin, 0);
 
         btn.setOnClickListener(listener);
@@ -354,58 +361,6 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         targetBtn.setSelected(state != State.OFF);
         targetBtn.setContentDescription(modifier.name() + (state == State.LATCHED ? "，下一键生效"
                 : state == State.LOCKED ? "，已锁定" : "，未启用"));
-        switch (state) {
-            case LATCHED:
-                // Highlighting active latched modifier: primary background with contrast ink
-                targetBtn.setBackground(createKeyBackground(theme.getPrimary(), theme.getPrimary()));
-                targetBtn.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-                break;
-            case LOCKED:
-                // Locked modifier: primary background with contrast ink
-                targetBtn.setBackground(createKeyBackground(theme.getPrimary(), theme.getPrimary()));
-                targetBtn.setTextColor(ThemeColors.INSTANCE.onColor(theme.getPrimary()));
-                break;
-            case OFF:
-            default:
-                // Normal released modifier
-                targetBtn.setBackground(createKeyBackground(theme.getSurface(), theme.getGlow()));
-                targetBtn.setTextColor(theme.getText());
-                break;
-        }
-    }
-
-    /**
-     * Press-feedback key background: pressed state lightens the fill toward the
-     * theme foreground while keeping the same stroke; default state keeps the
-     * original colors. Pure code StateListDrawable — no theme attribute ripple.
-     */
-    private android.graphics.drawable.StateListDrawable createKeyBackground(int fillColor, int strokeColor) {
-        android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
-        int pressedFill = theme != null
-                ? ThemeColors.INSTANCE.blend(fillColor, theme.getText(), 0.18f)
-                : fillColor;
-        states.addState(new int[]{android.R.attr.state_pressed}, keyShape(pressedFill, strokeColor));
-        states.addState(new int[]{}, keyShape(fillColor, strokeColor));
-        return states;
-    }
-
-    private GradientDrawable keyShape(int fillColor, int strokeColor) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setShape(GradientDrawable.RECTANGLE);
-        gd.setColor(fillColor);
-        gd.setCornerRadius(keyCornerPx());
-        gd.setStroke(2, strokeColor);
-        return gd;
-    }
-
-    /** Global corner-radius token (dp) scaled to pixels; zero keeps square keys. */
-    private float keyCornerPx() {
-        float dp = new ThemeStore(getContext()).cornerRadiusDp();
-        return dp * getResources().getDisplayMetrics().density;
-    }
-
-    private static int dpToPx(Context context, int dp) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, dp, context.getResources().getDisplayMetrics());
+        styleKeyCap(targetBtn);
     }
 }

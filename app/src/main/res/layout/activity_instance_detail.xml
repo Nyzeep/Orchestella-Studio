@@ -37,7 +37,7 @@
             android:paddingStart="@dimen/oe_space_xl"
             android:paddingEnd="@dimen/oe_space_xl"
             android:paddingTop="@dimen/oe_space_sm"
-            android:paddingBottom="36dp">
+            android:paddingBottom="@dimen/oe_space_xxl">
 
             <!-- ============================================== -->
             <!-- 分区 1：头部状态看板与核心操作栏 (Header & Actions) -->
@@ -173,84 +173,90 @@
                     </LinearLayout>
 
                     <!-- Core Action Buttons -->
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/oe_space_lg"
-                        android:orientation="horizontal"
-                        android:gravity="center">
+                    <HorizontalScrollView
+                        style="@style/Widget.Orchestella.ActionRow"
+                        android:layout_marginTop="@dimen/oe_space_lg">
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_detail_terminal"
-                            style="@style/Widget.Orchestella.Button.Tonal"
-                            android:layout_width="0dp"
+                        <LinearLayout
+                            android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="@dimen/oe_icon_inline_gap"
-                            android:paddingTop="@dimen/oe_space_sm"
-                            android:paddingBottom="@dimen/oe_space_sm"
-                            app:icon="@drawable/ic_sym_terminal"
-                            app:iconSize="20dp"
-                            app:iconGravity="textTop"
-                            android:text="@string/console_btn_terminal" />
+                            android:baselineAligned="false"
+                            android:orientation="horizontal">
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_detail_desktop"
-                            style="@style/Widget.Orchestella.Button.Tonal"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="@dimen/oe_icon_inline_gap"
-                            android:paddingTop="@dimen/oe_space_sm"
-                            android:paddingBottom="@dimen/oe_space_sm"
-                            app:icon="@drawable/ic_sym_desktop_windows"
-                            app:iconSize="20dp"
-                            app:iconGravity="textTop"
-                            android:text="@string/console_btn_desktop" />
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_detail_terminal"
+                                style="@style/Widget.Orchestella.Button.Tonal"
+                                android:layout_width="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
+                                android:layout_weight="1"
+                                android:layout_marginEnd="@dimen/oe_space_sm"
+                                android:paddingStart="@dimen/oe_space_sm"
+                                android:paddingEnd="@dimen/oe_space_sm"
+                                app:icon="@drawable/ic_sym_terminal"
+                                app:iconPadding="@dimen/oe_space_xs"
+                                app:iconSize="@dimen/oe_btn_icon_primary"
+                                android:text="@string/console_btn_terminal" />
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_detail_power"
-                            style="@style/Widget.Orchestella.Button.Primary"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:paddingTop="@dimen/oe_space_sm"
-                            android:paddingBottom="@dimen/oe_space_sm"
-                            app:icon="@drawable/ic_sym_power_settings_new"
-                            app:iconSize="20dp"
-                            app:iconGravity="textTop"
-                            android:text="@string/console_btn_power" />
-                    </LinearLayout>
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_detail_desktop"
+                                style="@style/Widget.Orchestella.Button.Tonal"
+                                android:layout_width="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
+                                android:layout_weight="1"
+                                android:layout_marginEnd="@dimen/oe_space_sm"
+                                android:paddingStart="@dimen/oe_space_sm"
+                                android:paddingEnd="@dimen/oe_space_sm"
+                                app:icon="@drawable/ic_sym_desktop_windows"
+                                app:iconPadding="@dimen/oe_space_xs"
+                                app:iconSize="@dimen/oe_btn_icon_primary"
+                                android:text="@string/console_btn_desktop" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_detail_power"
+                                style="@style/Widget.Orchestella.Button.Primary"
+                                android:layout_width="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
+                                android:layout_weight="1"
+                                android:paddingStart="@dimen/oe_space_sm"
+                                android:paddingEnd="@dimen/oe_space_sm"
+                                app:icon="@drawable/ic_sym_power_settings_new"
+                                app:iconPadding="@dimen/oe_space_xs"
+                                app:iconSize="@dimen/oe_btn_icon_primary"
+                                android:text="@string/console_btn_power" />
+                        </LinearLayout>
+                    </HorizontalScrollView>
 
                     <!-- Runtime log viewers: guest console + app logcat (field diagnosis) -->
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/oe_space_sm"
-                        android:orientation="horizontal"
-                        android:gravity="center">
+                    <HorizontalScrollView
+                        style="@style/Widget.Orchestella.ActionRow"
+                        android:layout_marginTop="@dimen/oe_space_sm">
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_detail_guest_log"
-                            style="@style/Widget.Orchestella.Button.Tonal"
-                            android:layout_width="0dp"
+                        <LinearLayout
+                            android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="@dimen/oe_icon_inline_gap"
-                            app:icon="@drawable/ic_sym_terminal"
-                            app:iconSize="18dp"
-                            android:text="@string/console_btn_guest_log" />
+                            android:baselineAligned="false"
+                            android:orientation="horizontal">
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btn_detail_app_log"
-                            style="@style/Widget.Orchestella.Button.Tonal"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            app:icon="@drawable/ic_sym_info"
-                            app:iconSize="18dp"
-                            android:text="@string/console_btn_app_log" />
-                    </LinearLayout>
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_detail_guest_log"
+                                style="@style/Widget.Orchestella.Button.Tonal"
+                                android:layout_width="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
+                                android:layout_weight="1"
+                                android:layout_marginEnd="@dimen/oe_space_sm"
+                                app:icon="@drawable/ic_sym_terminal"
+                                android:text="@string/console_btn_guest_log" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btn_detail_app_log"
+                                style="@style/Widget.Orchestella.Button.Tonal"
+                                android:layout_width="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
+                                android:layout_weight="1"
+                                app:icon="@drawable/ic_sym_info"
+                                android:text="@string/console_btn_app_log" />
+                        </LinearLayout>
+                    </HorizontalScrollView>
 
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
@@ -259,56 +265,64 @@
             <!-- 二级导航栏：模块化分段导航 (Segmented Navigation)   -->
             <!-- ============================================== -->
             <HorizontalScrollView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:id="@+id/detail_nav_scroll"
+                style="@style/Widget.Orchestella.ActionRow"
                 android:layout_marginTop="@dimen/oe_space_lg"
-                android:layout_marginBottom="@dimen/oe_space_md"
-                android:scrollbars="none"
-                android:overScrollMode="never">
+                android:layout_marginBottom="@dimen/oe_card_gap">
 
-                <com.google.android.material.button.MaterialButtonToggleGroup
+                <LinearLayout
                     android:id="@+id/detail_nav_toggle_group"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    app:singleSelection="true"
-                    app:selectionRequired="true">
+                    android:baselineAligned="false"
+                    android:importantForAccessibility="yes"
+                    android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/tab_detail_overview"
-                        style="@style/Widget.Orchestella.DetailTab"
+                        style="@style/Widget.Orchestella.Button.Segment"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
+                        android:layout_marginEnd="@dimen/oe_space_xs"
                         app:icon="@drawable/ic_sym_pin"
-                        android:text="概览"
-                        />
+                        android:text="@string/console_tab_overview" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/tab_detail_hardware"
-                        style="@style/Widget.Orchestella.DetailTab"
+                        style="@style/Widget.Orchestella.Button.Segment"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
+                        android:layout_marginEnd="@dimen/oe_space_xs"
                         app:icon="@drawable/ic_sym_bolt"
-                        android:text="硬件"
-                        />
+                        android:text="@string/console_tab_hardware" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/tab_detail_storage"
-                        style="@style/Widget.Orchestella.DetailTab"
+                        style="@style/Widget.Orchestella.Button.Segment"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
+                        android:layout_marginEnd="@dimen/oe_space_xs"
                         app:icon="@drawable/ic_sym_storage"
-                        android:text="存储"
-                        />
+                        android:text="@string/console_tab_storage" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/tab_detail_network"
-                        style="@style/Widget.Orchestella.DetailTab"
+                        style="@style/Widget.Orchestella.Button.Segment"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
+                        android:layout_marginEnd="@dimen/oe_space_xs"
                         app:icon="@drawable/ic_sym_globe"
-                        android:text="网络"
-                        />
+                        android:text="@string/console_tab_network" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/tab_detail_maintenance"
-                        style="@style/Widget.Orchestella.DetailTab"
+                        style="@style/Widget.Orchestella.Button.Segment"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/oe_btn_h_secondary"
                         app:icon="@drawable/ic_sym_warning"
-                        android:text="维护"
-                        />
+                        android:text="@string/console_tab_maintenance" />
 
-                </com.google.android.material.button.MaterialButtonToggleGroup>
+                </LinearLayout>
             </HorizontalScrollView>
 
             <!-- ============================================== -->
@@ -328,7 +342,7 @@
                     android:id="@+id/card_detail_ssh_connect"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="@dimen/oe_space_md"
+                    android:layout_marginBottom="@dimen/oe_card_gap"
                     app:cardCornerRadius="@dimen/oe_corner_card"
                     app:cardElevation="0dp"
                     app:strokeWidth="0dp"
@@ -338,7 +352,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="@dimen/oe_space_lg">
+                        android:padding="@dimen/oe_space_xl">
 
                         <LinearLayout
                             android:layout_width="match_parent"
@@ -392,33 +406,36 @@
                             android:textAppearance="@style/TextAppearance.Orchestella.Meta"
                             android:textColor="?attr/colorPrimary" />
 
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="@dimen/oe_space_md"
-                            android:orientation="horizontal">
+                        <HorizontalScrollView
+                            style="@style/Widget.Orchestella.ActionRow"
+                            android:layout_marginTop="@dimen/oe_space_md">
 
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btn_detail_ssh_copy"
-                                style="@style/Widget.Orchestella.Button.Tonal"
-                                android:layout_width="0dp"
-                                android:layout_height="@dimen/oe_btn_h_secondary"
-                                android:layout_weight="1"
-                                android:layout_marginEnd="@dimen/oe_icon_inline_gap"
-                                app:icon="@drawable/ic_sym_content_copy"
-                                app:iconSize="16dp"
-                                android:text="复制命令" />
+                            <LinearLayout
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:baselineAligned="false"
+                                android:orientation="horizontal">
 
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btn_detail_ssh_manage"
-                                style="@style/Widget.Orchestella.Button.Outlined"
-                                android:layout_width="0dp"
-                                android:layout_height="@dimen/oe_btn_h_secondary"
-                                android:layout_weight="1"
-                                app:icon="@drawable/ic_sym_settings"
-                                app:iconSize="16dp"
-                                android:text="SSH 管理器" />
-                        </LinearLayout>
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_detail_ssh_copy"
+                                    style="@style/Widget.Orchestella.Button.Tonal"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="@dimen/oe_btn_h_secondary"
+                                    android:layout_weight="1"
+                                    android:layout_marginEnd="@dimen/oe_space_sm"
+                                    app:icon="@drawable/ic_sym_content_copy"
+                                    android:text="@string/connections_ssh_copy" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_detail_ssh_manage"
+                                    style="@style/Widget.Orchestella.Button.Outlined"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="@dimen/oe_btn_h_secondary"
+                                    android:layout_weight="1"
+                                    app:icon="@drawable/ic_sym_settings"
+                                    android:text="@string/console_btn_ssh_manage" />
+                            </LinearLayout>
+                        </HorizontalScrollView>
 
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
@@ -438,7 +455,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="@dimen/oe_space_lg">
+                        android:padding="@dimen/oe_space_xl">
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -521,7 +538,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="@dimen/oe_space_lg">
+                        android:padding="@dimen/oe_space_xl">
 
                         <!-- Running Lock Warning Banner -->
                         <TextView
@@ -590,7 +607,7 @@
                             android:id="@+id/btn_save_hardware"
                             style="@style/Widget.Orchestella.Button.Primary"
                             android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
+                            android:layout_height="@dimen/oe_btn_h_secondary"
                             android:layout_marginTop="@dimen/oe_space_md"
                             android:layout_gravity="end"
                             android:text="@string/console_hw_save" />
@@ -633,7 +650,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="@dimen/oe_space_lg">
+                        android:padding="@dimen/oe_space_xl">
 
                         <LinearLayout style="@style/Widget.Orchestella.InlineIconRow">
 
@@ -669,31 +686,35 @@
                                 android:textColor="?attr/colorOutline" />
                         </LinearLayout>
 
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="@dimen/oe_space_md"
-                            android:orientation="horizontal">
+                        <HorizontalScrollView
+                            style="@style/Widget.Orchestella.ActionRow"
+                            android:layout_marginTop="@dimen/oe_space_md">
 
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btn_expand_disk"
-                                style="@style/Widget.Orchestella.Button.Outlined"
-                                android:layout_width="0dp"
+                            <LinearLayout
+                                android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:layout_marginEnd="@dimen/oe_space_sm"
-                                android:text="@string/console_storage_expand_disk" />
+                                android:baselineAligned="false"
+                                android:orientation="horizontal">
 
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btn_export_backup"
-                                style="@style/Widget.Orchestella.Button.Tonal"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                app:icon="@drawable/ic_sym_backup"
-                                app:iconSize="16dp"
-                                android:text="@string/console_storage_export_backup" />
-                        </LinearLayout>
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_expand_disk"
+                                    style="@style/Widget.Orchestella.Button.Outlined"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="@dimen/oe_btn_h_secondary"
+                                    android:layout_weight="1"
+                                    android:layout_marginEnd="@dimen/oe_space_sm"
+                                    android:text="@string/console_storage_expand_disk" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/btn_export_backup"
+                                    style="@style/Widget.Orchestella.Button.Tonal"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="@dimen/oe_btn_h_secondary"
+                                    android:layout_weight="1"
+                                    app:icon="@drawable/ic_sym_backup"
+                                    android:text="@string/console_storage_export_backup" />
+                            </LinearLayout>
+                        </HorizontalScrollView>
 
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
@@ -733,7 +754,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="@dimen/oe_space_lg">
+                        android:padding="@dimen/oe_space_xl">
 
                         <LinearLayout style="@style/Widget.Orchestella.InlineIconRow">
 
@@ -772,7 +793,7 @@
                             android:id="@+id/btn_manage_port_forwarding"
                             style="@style/Widget.Orchestella.Button.Tonal"
                             android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
+                            android:layout_height="@dimen/oe_btn_h_secondary"
                             android:layout_marginTop="@dimen/oe_space_md"
                             android:text="@string/console_network_port_forwarding" />
 
@@ -816,7 +837,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="@dimen/oe_space_lg">
+                        android:padding="@dimen/oe_space_xl">
 
                         <!-- Clone Action -->
                         <LinearLayout
@@ -851,10 +872,9 @@
                                 android:id="@+id/btn_danger_clone"
                                 style="@style/Widget.Orchestella.Button.Outlined"
                                 android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
                                 app:icon="@drawable/ic_sym_content_copy"
-                                app:iconSize="16dp"
-                                android:text="克隆" />
+                                android:text="@string/console_btn_clone" />
                         </LinearLayout>
 
                         <View
@@ -897,10 +917,9 @@
                                 android:id="@+id/btn_danger_reset"
                                 style="@style/Widget.Orchestella.Button.Outlined"
                                 android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
                                 app:icon="@drawable/ic_sym_restart_alt"
-                                app:iconSize="16dp"
-                                android:text="复位" />
+                                android:text="@string/console_btn_reset" />
                         </LinearLayout>
 
                         <View
@@ -943,11 +962,10 @@
                                 android:id="@+id/btn_danger_delete"
                                 style="@style/Widget.Orchestella.Button.Primary"
                                 android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
+                                android:layout_height="@dimen/oe_btn_h_secondary"
                                 app:backgroundTint="@color/status_crashed"
                                 app:icon="@drawable/ic_sym_delete"
-                                app:iconSize="16dp"
-                                android:text="删除" />
+                                android:text="@string/console_btn_delete" />
                         </LinearLayout>
 
                         <!-- 2026-11-08 走查：删除按钮禁用时不再静默浅粉，给出原因
@@ -956,7 +974,7 @@
                             android:id="@+id/tv_danger_delete_guard_hint"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="@dimen/oe_space_sm"
                             android:textAppearance="@style/TextAppearance.Orchestella.Caption"
                             android:textColor="@color/status_crashed"
                             android:visibility="gone" />

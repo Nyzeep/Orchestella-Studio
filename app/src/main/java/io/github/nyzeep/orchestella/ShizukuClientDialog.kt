@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -25,6 +26,8 @@ import com.google.android.material.shape.MaterialShapeDrawable
 import com.google.android.material.shape.ShapeAppearanceModel
 import io.github.nyzeep.orchestella.runtime.capability.AvfAuthorizationWizardModel
 import io.github.nyzeep.orchestella.runtime.capability.ShizukuClientController
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors
@@ -50,6 +53,8 @@ class ShizukuClientDialog : DialogFragment() {
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val context = requireContext()
         val theme = ThemeStore(context).resolve()
+        val tonalFill = ThemeColors.surfaceHigh(theme)
+        val tonalInk = ThemeColors.readable(theme.primary, tonalFill)
         val density = resources.displayMetrics.density
         fun dp(value: Int) = (value * density).toInt()
 
@@ -86,15 +91,26 @@ class ShizukuClientDialog : DialogFragment() {
             setPadding(0, dp(12), 0, dp(12))
         })
 
-        fun action(label: Int, click: () -> Unit): MaterialButton =
+        fun dialogButton(label: Int, size: ButtonSize = ButtonSize.STANDARD): MaterialButton =
             MaterialButton(context).apply {
+                val labelTypeface = typeface
+                val spacing = lineSpacingExtra
+                val multiplier = lineSpacingMultiplier
+                OeLegacyViewStyle.action(this, size)
                 text = getString(label)
+                typeface = labelTypeface
                 textSize = 14f
-                cornerRadius = (OeShape.sm.value * density).toInt()
-                backgroundTintList = ColorStateList.valueOf(ThemeColors.surfaceHigh(theme.surface, theme.text))
-                setTextColor(theme.primary)
+                setLineSpacing(spacing, multiplier)
+            }
+
+        fun action(label: Int, click: () -> Unit): MaterialButton =
+            dialogButton(label).apply {
+                backgroundTintList = ColorStateList.valueOf(tonalFill)
+                setTextColor(tonalInk)
                 setOnClickListener { click() }
-                content.addView(this)
+                content.addView(this, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ))
             }
 
         action(R.string.shizuku_refresh) { client.refresh() }
@@ -109,22 +125,17 @@ class ShizukuClientDialog : DialogFragment() {
 
         val footer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
             setPadding(0, dp(12), 0, 0)
         }
-        requestButton = MaterialButton(context).apply {
-            text = getString(R.string.shizuku_request_client)
-            textSize = 14f
-            cornerRadius = (OeShape.sm.value * density).toInt()
+        requestButton = dialogButton(R.string.shizuku_request_client).apply {
             backgroundTintList = ColorStateList.valueOf(theme.primary)
             setTextColor(ThemeColors.onColor(theme.primary))
             setOnClickListener { client.requestPermission() }
         }
-        managerButton = MaterialButton(context).apply {
-            text = getString(R.string.shizuku_open_manager)
-            textSize = 14f
-            cornerRadius = (OeShape.sm.value * density).toInt()
-            backgroundTintList = ColorStateList.valueOf(ThemeColors.surfaceHigh(theme.surface, theme.text))
-            setTextColor(theme.primary)
+        managerButton = dialogButton(R.string.shizuku_open_manager).apply {
+            backgroundTintList = ColorStateList.valueOf(tonalFill)
+            setTextColor(tonalInk)
             setOnClickListener {
                 if (client.snapshot().status() == ShizukuClientController.Status.NOT_INSTALLED) {
                     openUrl(AndroidShizukuTransport.DOWNLOAD_URL)
@@ -133,23 +144,23 @@ class ShizukuClientDialog : DialogFragment() {
                 }
             }
         }
-        val close = MaterialButton(context).apply {
-            text = getString(R.string.credentials_close)
-            textSize = 14f
-            cornerRadius = (OeShape.sm.value * density).toInt()
+        val close = dialogButton(R.string.credentials_close, ButtonSize.COMPACT).apply {
             backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
             setTextColor(ThemeColors.readable(theme.textDim, theme.surface))
             setOnClickListener { dismiss() }
         }
-        footer.addView(requestButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        footer.addView(managerButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        content.addView(footer)
-        content.addView(close)
+        footer.addView(requestButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        footer.addView(managerButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+            marginStart = resources.getDimensionPixelSize(R.dimen.oe_space_xs)
+        })
+        val wrapActionRow = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        content.addView(footer, wrapActionRow)
+        content.addView(close, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         client = ShizukuClientController(AndroidShizukuTransport(context)) { state -> render(state) }
 
         return Dialog(context).apply {
-            setContentView(content)
+            setContentView(ScrollView(context).apply { addView(content) })
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         }
     }
@@ -210,8 +221,11 @@ class ShizukuClientDialog : DialogFragment() {
         if (context is AppCompatActivity) {
             // 夜间模式/强调色变化时按钮配色跟随（与 ThemeApplier 同一真源）。
             val theme = ThemeStore(context).resolve()
+            val tonalFill = ThemeColors.surfaceHigh(theme)
             requestButton.backgroundTintList = ColorStateList.valueOf(theme.primary)
-            managerButton.backgroundTintList = ColorStateList.valueOf(ThemeColors.surfaceHigh(theme.surface, theme.text))
+            requestButton.setTextColor(ThemeColors.onColor(theme.primary))
+            managerButton.backgroundTintList = ColorStateList.valueOf(tonalFill)
+            managerButton.setTextColor(ThemeColors.readable(theme.primary, tonalFill))
         }
         val requestCode = state.requestCode()
         if (requestCode != deadlineRequestCode) {

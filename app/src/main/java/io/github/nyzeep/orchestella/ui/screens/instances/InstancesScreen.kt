@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonSize
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
@@ -82,10 +83,7 @@ import io.github.nyzeep.orchestella.ui.shell.oeScrollOffsetPx
 
 /** 页面级几何常量；语义与命中区断言直接读这里。 */
 object InstancesSpec {
-    /**
-     * 票面写 44dp pill，但 Oe3Button 的可点底限是 48dp（spec §2.3 / WCAG
-     * 2.5.5）；两个创建/导入入口保持一致，不另造 44dp 变体。
-     */
+    /** 创建与导入的两个 Standard 按钮共用 48dp 命中区。 */
     val headerActionHeight = Oe3Sizes.button
 
     /** 卡片主操作与按钮的 48dp 命中区。 */
@@ -478,6 +476,7 @@ private fun InstanceCard(
                 text = moreLabel,
                 onClick = onMore,
                 style = Oe3ButtonStyle.Text,
+                size = Oe3ButtonSize.Standard,
                 modifier = Modifier
                     .semantics { contentDescription = moreDescription }
                     .testTag("instances-more-${item.id}"),

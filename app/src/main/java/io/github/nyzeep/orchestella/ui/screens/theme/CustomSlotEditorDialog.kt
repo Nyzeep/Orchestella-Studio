@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -32,13 +31,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.annotation.StringRes
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SwitchRow
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3DialogEnterMotion
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
@@ -140,13 +139,12 @@ fun CustomSlotEditorDialog(
                             )
                         }
                         Spacer(Modifier.height(4.dp))
-                        TextButton(
+                        Oe3DialogButton(
+                            text = stringResource(R.string.ui3_theme_slot_reset),
                             onClick = {
                                 slot = initial.copy(name = name, isDark = isDark)
                             },
-                        ) {
-                            Text(stringResource(R.string.ui3_theme_slot_reset))
-                        }
+                        )
                     }
                 } else {
                     val role = slotRoles[editingRole]
@@ -188,31 +186,36 @@ fun CustomSlotEditorDialog(
                         horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xxs),
                         verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xxs),
                     ) {
-                        TextButton(onClick = onDismiss) {
-                            Text(stringResource(R.string.ui3_theme_cancel))
-                        }
-                        TextButton(
+                        Oe3DialogButton(
+                            text = stringResource(R.string.ui3_theme_cancel),
+                            onClick = onDismiss,
+                        )
+                        Oe3DialogButton(
+                            text = stringResource(R.string.ui3_theme_slot_save),
                             onClick = {
                                 onSave(slot.copy(name = name.ifBlank { fallbackName }, isDark = isDark), false)
                             },
-                        ) {
-                            Text(stringResource(R.string.ui3_theme_slot_save))
-                        }
-                        TextButton(
+                        )
+                        Oe3DialogButton(
+                            text = stringResource(R.string.ui3_theme_slot_save_apply),
                             onClick = {
                                 onSave(slot.copy(name = name.ifBlank { fallbackName }, isDark = isDark), true)
                             },
-                        ) {
-                            Text(stringResource(R.string.ui3_theme_slot_save_apply), fontWeight = FontWeight.SemiBold)
-                        }
+                        )
                     }
                 } else {
-                    TextButton(onClick = { editingRole = -1 }) { Text(stringResource(R.string.ui3_theme_back)) }
+                    Oe3DialogButton(
+                        text = stringResource(R.string.ui3_theme_back),
+                        onClick = { editingRole = -1 },
+                    )
                 }
             },
             dismissButton = if (editingRole < 0) {
                 {
-                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.ui3_theme_close)) }
+                    Oe3DialogButton(
+                        text = stringResource(R.string.ui3_theme_close),
+                        onClick = onDismiss,
+                    )
                 }
             } else {
                 null

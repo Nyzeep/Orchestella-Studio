@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -40,7 +39,9 @@ import io.github.nyzeep.orchestella.ssh.SshProfile
 import io.github.nyzeep.orchestella.ssh.SshProfileStore
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonSize
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Card
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3EmptyState
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
@@ -301,15 +302,18 @@ fun SshManagerPage(
                     Text(stringResource(R.string.connections_ssh_delete_message, profile.label))
                 },
                 confirmButton = {
-                    TextButton(
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_delete),
                         onClick = { state.delete(profile) },
                         modifier = Modifier.testTag("connections:ssh:delete-confirm"),
-                    ) { Text(stringResource(R.string.connections_delete)) }
+                        destructive = true,
+                    )
                 },
                 dismissButton = {
-                    TextButton(onClick = state::dismissDelete) {
-                        Text(stringResource(R.string.connections_cancel))
-                    }
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_cancel),
+                        onClick = state::dismissDelete,
+                    )
                 },
             )
         }
@@ -415,6 +419,7 @@ private fun SshProfileCard(
                 text = stringResource(R.string.connections_ssh_copy),
                 onClick = onCopy,
                 style = Oe3ButtonStyle.Text,
+                size = Oe3ButtonSize.Standard,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -501,16 +506,18 @@ private fun SshProfileEditorDialog(
                 }
             },
             confirmButton = {
-                TextButton(
+                Oe3DialogButton(
+                    text = stringResource(R.string.connections_ssh_save),
                     onClick = { onSave(draft) },
                     enabled = !draft.portError,
                     modifier = Modifier.testTag("connections:ssh:save"),
-                ) { Text(stringResource(R.string.connections_ssh_save)) }
+                )
             },
             dismissButton = {
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.connections_cancel))
-                }
+                Oe3DialogButton(
+                    text = stringResource(R.string.connections_cancel),
+                    onClick = onDismiss,
+                )
             },
         )
     }

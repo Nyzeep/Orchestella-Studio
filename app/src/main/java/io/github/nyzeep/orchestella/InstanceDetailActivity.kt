@@ -10,18 +10,21 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.RadioButton
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
@@ -63,6 +66,7 @@ class InstanceDetailActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_INSTANCE_ID = "extra_instance_id"
         private const val PENDING_EXPORT_ID = "pending_export_instance_id"
+        private const val SELECTED_DETAIL_TAB_ID = "selected_detail_tab_id"
         private const val EXIT_TIMEOUT_MS = 60_000L
     }
 
@@ -117,7 +121,9 @@ class InstanceDetailActivity : AppCompatActivity() {
     private lateinit var tvDeleteGuardHint: TextView
 
     // Secondary Navigation Tabs & Containers
-    private lateinit var navToggleGroup: MaterialButtonToggleGroup
+    private lateinit var navToggleGroup: LinearLayout
+    private lateinit var detailTabs: List<MaterialButton>
+    private var selectedDetailTabId = R.id.tab_detail_overview
     private lateinit var containerOverview: View
     private lateinit var containerHardware: View
     private lateinit var containerStorage: View
@@ -273,7 +279,8 @@ class InstanceDetailActivity : AppCompatActivity() {
             }
         }
 
-        setupActionListeners()
+        setupActionListeners(savedInstanceState?.getInt(SELECTED_DETAIL_TAB_ID, R.id.tab_detail_overview)
+            ?: R.id.tab_detail_overview)
 
         val instanceId = intent.getStringExtra(EXTRA_INSTANCE_ID)
         if (instanceId == null) {
@@ -313,6 +320,7 @@ class InstanceDetailActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(PENDING_EXPORT_ID, pendingExportInstanceId)
+        outState.putInt(SELECTED_DETAIL_TAB_ID, selectedDetailTabId)
         super.onSaveInstanceState(outState)
     }
 
@@ -368,12 +376,14 @@ class InstanceDetailActivity : AppCompatActivity() {
 
         // Secondary Navigation & Containers
         navToggleGroup = findViewById(R.id.detail_nav_toggle_group)
+        detailTabs = (0 until navToggleGroup.childCount).map { navToggleGroup.getChildAt(it) as MaterialButton }
+        detailTabs.forEach { ThemeApplier.setRole(it, ThemeApplier.Role.SECONDARY_ACTION) }
         containerOverview = findViewById(R.id.container_detail_overview)
         containerHardware = findViewById(R.id.container_detail_hardware)
         containerStorage = findViewById(R.id.container_detail_storage)
         containerNetwork = findViewById(R.id.container_detail_network)
         containerMaintenance = findViewById(R.id.container_detail_maintenance)
-        // Preset so the initial check() below early-returns: the opening screen
+        // Preset so the initial selection below early-returns: the opening screen
         // already has Lane B's stagger animation, no second enter on top of it.
         activeDetailContainer = containerOverview
 
@@ -646,36 +656,36 @@ class InstanceDetailActivity : AppCompatActivity() {
         return instance
     }
 
-    private fun setupActionListeners() {
+    private fun setupActionListeners(initialDetailTabId: Int) {
         // Modular Secondary Navigation Tabs. Lane B motion consumption: the
         // leaving container fades out (OrchestellaMotion.stateChangeExit) before
         // it is GONE-ed and the arriving one rises in (stateChangeEnter) — the
         // hook points named in that KDoc. The generation counter stops a stale
         // exit timer from GONE-ing a container that was switched back to while
         // its fade-out was still running.
-        navToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            val arriving = detailContainerFor(checkedId) ?: return@addOnButtonCheckedListener
-            val leaving = activeDetailContainer
-            if (arriving === leaving) return@addOnButtonCheckedListener
-            activeDetailContainer = arriving
-            detailTabGeneration++
-            val generation = detailTabGeneration
-            arriving.visibility = View.VISIBLE
-            detailTabContainers.filter { it !== arriving && it !== leaving }.forEach {
-                it.visibility = View.GONE
+        ViewCompat.setAccessibilityDelegate(navToggleGroup, object : AccessibilityDelegateCompat() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.setCollectionInfo(AccessibilityNodeInfoCompat.CollectionInfoCompat.obtain(
+                    1, detailTabs.size, false, AccessibilityNodeInfoCompat.CollectionInfoCompat.SELECTION_MODE_SINGLE,
+                ))
             }
-            if (leaving != null) {
-                OrchestellaMotion.stateChangeExit(leaving)
-                leaving.postDelayed({
-                    if (generation == detailTabGeneration && leaving !== activeDetailContainer) {
-                        leaving.visibility = View.GONE
-                    }
-                }, OrchestellaMotion.DURATION_EXIT_MS + 16L)
-            }
-            OrchestellaMotion.stateChangeEnter(arriving)
+        })
+        detailTabs.forEachIndexed { index, tab ->
+            ViewCompat.setAccessibilityDelegate(tab, object : AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = RadioButton::class.java.name
+                    info.isCheckable = true
+                    info.isChecked = host.isSelected
+                    info.setCollectionItemInfo(AccessibilityNodeInfoCompat.CollectionItemInfoCompat.obtain(
+                        0, 1, index, 1, false, host.isSelected,
+                    ))
+                }
+            })
+            tab.setOnClickListener { if (it.isEnabled) selectDetailTab(it.id) }
         }
-        navToggleGroup.check(R.id.tab_detail_overview)
+        selectDetailTab(initialDetailTabId)
 
         // Section 1 Buttons
         btnTerminal.setOnClickListener {
@@ -829,7 +839,7 @@ class InstanceDetailActivity : AppCompatActivity() {
                     }
                 }
                 .setNegativeButton(R.string.action_delete_cancel_btn, null)
-                .show().also { ThemeApplier.apply(it) }
+                .show().also { ThemeApplier.apply(it, destructiveConfirmation = true) }
         }
 
         btnDangerDelete.setOnClickListener {
@@ -869,8 +879,35 @@ class InstanceDetailActivity : AppCompatActivity() {
                     }
                 }
                 .setNegativeButton(R.string.action_delete_cancel_btn, null)
-                .show().also { ThemeApplier.apply(it) }
+                .show().also { ThemeApplier.apply(it, destructiveConfirmation = true) }
         }
+    }
+
+    private fun selectDetailTab(tabId: Int) {
+        val arriving = detailContainerFor(tabId) ?: return
+        selectedDetailTabId = tabId
+        val selectedTab = detailTabs.first { it.id == tabId }
+        detailTabs.forEach { it.isSelected = it === selectedTab }
+        selectedTab.requestRectangleOnScreen(android.graphics.Rect(0, 0, selectedTab.width, selectedTab.height))
+
+        val leaving = activeDetailContainer
+        if (arriving === leaving) return
+        activeDetailContainer = arriving
+        detailTabGeneration++
+        val generation = detailTabGeneration
+        arriving.visibility = View.VISIBLE
+        detailTabContainers.filter { it !== arriving && it !== leaving }.forEach {
+            it.visibility = View.GONE
+        }
+        if (leaving != null) {
+            OrchestellaMotion.stateChangeExit(leaving)
+            leaving.postDelayed({
+                if (generation == detailTabGeneration && leaving !== activeDetailContainer) {
+                    leaving.visibility = View.GONE
+                }
+            }, OrchestellaMotion.DURATION_EXIT_MS + 16L)
+        }
+        OrchestellaMotion.stateChangeEnter(arriving)
     }
 
     private val detailTabContainers: List<View>
@@ -917,7 +954,7 @@ class InstanceDetailActivity : AppCompatActivity() {
                 requestPowerChange(state.instanceId, force = true, restart = false)
             }
             .setNegativeButton("取消", null)
-            .show().also { ThemeApplier.apply(it) }
+            .show().also { ThemeApplier.apply(it, destructiveConfirmation = true) }
     }
 
     private fun restartInstance(state: InstanceDetailUiState) {

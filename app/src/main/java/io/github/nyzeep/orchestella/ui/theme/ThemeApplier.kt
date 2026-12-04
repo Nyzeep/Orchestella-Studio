@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.app.Dialog
 import android.content.Context
+import android.content.DialogInterface
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.database.DataSetObserver
@@ -18,6 +19,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -40,7 +42,9 @@ import android.widget.Spinner
 import android.widget.SpinnerAdapter
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.WindowCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
@@ -64,7 +68,7 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeColors.SurfaceTier as CardTier
  * Terminal renderers consume ThemeStore separately; guest surfaces and brand artwork are excluded.
  */
 object ThemeApplier {
-    enum class Role { AUTO, PRIMARY_ACTION, SECONDARY_ACTION, DANGER_ACTION, NAVIGATION, PRESERVE }
+    enum class Role { AUTO, PRIMARY_ACTION, SECONDARY_ACTION, DANGER_ACTION, DIALOG_TEXT_ACTION, NAVIGATION, PRESERVE }
 
     private val main = Handler(Looper.getMainLooper())
     private val bindings = WeakHashMap<View, ViewBinding>()
@@ -119,8 +123,20 @@ object ThemeApplier {
 
     /** Call after show(); Dialog windows are separate from the Activity content tree. */
     @JvmStatic
-    fun apply(dialog: Dialog) {
+    @JvmOverloads
+    fun apply(dialog: Dialog, destructiveConfirmation: Boolean = false) {
         val theme = ThemeStore(dialog.context).resolve(dialog.context)
+        if (dialog is AlertDialog) {
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE)?.let { confirmation ->
+                if (destructiveConfirmation) {
+                    setRole(confirmation, Role.DANGER_ACTION)
+                } else if (roles[confirmation] == null) {
+                    setRole(confirmation, Role.DIALOG_TEXT_ACTION)
+                }
+            }
+            dialog.getButton(DialogInterface.BUTTON_NEGATIVE)?.let { setRole(it, Role.DIALOG_TEXT_ACTION) }
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL)?.let { setRole(it, Role.DIALOG_TEXT_ACTION) }
+        }
         dialog.window?.let { window ->
             window.setBackgroundDrawable(ColorDrawable(theme.surface))
             val root = window.decorView as? ViewGroup ?: return@let
@@ -390,7 +406,7 @@ object ThemeApplier {
         val hairline = ThemeColors.hairline(theme)
         val muted = ThemeColors.color(theme, ColorRole.MUTED)
         val disabled = ThemeColors.disabledInk(theme)
-        val actionColor = if (binding.buttonRole == Role.DANGER_ACTION) 0xFFEF4444.toInt() else theme.primary
+        val actionColor = if (binding.buttonRole == Role.DANGER_ACTION) Oe3Colors.resolve(theme).error else theme.primary
         val primaryInk = ThemeColors.onColor(actionColor)
         val effectiveSurface = SurfaceOpacity.resolveSurfaceColor(
             theme.surface, theme.background, theme.text, surfacePct, hasBackdrop)
@@ -423,23 +439,41 @@ object ThemeApplier {
             }
             is MaterialButton -> {
                 val secondary = binding.buttonRole == Role.SECONDARY_ACTION
-                val fill = if (secondary) effectiveSurface else actionColor
-                val ink = if (secondary) normalInk else primaryInk
-                // Disabled is a ghost of the enabled style: a whisper of the same fill
-                // (never a flat grey slab) plus dimmed-but-legible content ink.
-                // Pressed washes ~10% of the on-color over the fill (M3 state layer),
-                // so rest and pressed no longer look identical on hardcoded tints.
-                val disabledFill = ThemeColors.disabledFill(theme, fill)
-                view.backgroundTintList = pressableStates(
-                    disabledFill, ThemeColors.pressedFill(fill, ink), actionColor, fill)
-                view.setTextColor(states(disabled, primaryInk, ink))
-                view.iconTint = states(disabled, primaryInk, ink)
+                val dialogText = binding.buttonRole == Role.DIALOG_TEXT_ACTION
+                val face = when {
+                    dialogText -> theme.surface
+                    secondary && hasBackdrop -> theme.surface
+                    secondary -> ColorUtils.compositeColors(effectiveSurface, theme.background)
+                    else -> actionColor
+                }
+                val ink = when {
+                    dialogText -> ThemeColors.readable(theme.primary, face)
+                    secondary -> ThemeColors.readable(theme.text, face)
+                    else -> primaryInk
+                }
+                val fill = if (dialogText) Color.TRANSPARENT else face
+                val activeFill = if (dialogText) Color.TRANSPARENT else actionColor
+                val activeInk = if (dialogText) ink else primaryInk
+                val disabledFill = if (dialogText) Color.TRANSPARENT else ThemeColors.disabledFill(theme, face)
+                // A single state layer gives focus/press feedback and keeps the paired ink readable.
+                val emphasizedFill = ThemeColors.pressedFill(face, ink)
+                val activeEmphasizedFill = ThemeColors.pressedFill(if (dialogText) face else actionColor, activeInk)
+                val textTint = materialButtonStates(
+                    disabled, activeInk, ink,
+                    ThemeColors.readable(activeInk, activeEmphasizedFill), ThemeColors.readable(ink, emphasizedFill),
+                )
+                view.backgroundTintList = materialButtonStates(
+                    disabledFill, activeFill, fill, activeEmphasizedFill, emphasizedFill,
+                )
+                view.setTextColor(textTint)
+                view.iconTint = textTint
                 view.strokeColor = states(hairline, actionColor,
                     if (secondary) ThemeColors.actionEdge(theme) else fill)
-                view.rippleColor = ColorStateList.valueOf((theme.text and 0x00FFFFFF) or 0x24000000)
-                val radiusPx = cornerRadiusPx(view)
-                val target = ThemeColors.clampCornerRadius(view.cornerRadius.toFloat(), radiusPx)
-                if (radiusPx > 0f && target > view.cornerRadius) view.cornerRadius = target.toInt()
+                val transparent = ColorStateList.valueOf(Color.TRANSPARENT)
+                view.rippleColor = transparent
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (view.background as? RippleDrawable)?.effectColor = transparent
+                }
             }
             is MaterialToolbar -> {
                 val ink = if (backgroundColor(view) == Color.TRANSPARENT) {
@@ -673,6 +707,25 @@ object ThemeApplier {
             intArrayOf(android.R.attr.state_selected), intArrayOf()),
         intArrayOf(disabled, active, active, normal),
     )
+
+    private val materialButtonStateSpecs = arrayOf(
+        intArrayOf(-android.R.attr.state_enabled),
+        intArrayOf(android.R.attr.state_checked, android.R.attr.state_pressed),
+        intArrayOf(android.R.attr.state_selected, android.R.attr.state_pressed),
+        intArrayOf(android.R.attr.state_checked, android.R.attr.state_focused),
+        intArrayOf(android.R.attr.state_selected, android.R.attr.state_focused),
+        intArrayOf(android.R.attr.state_checked),
+        intArrayOf(android.R.attr.state_selected),
+        intArrayOf(android.R.attr.state_pressed),
+        intArrayOf(android.R.attr.state_focused),
+        intArrayOf(),
+    )
+
+    private fun materialButtonStates(disabled: Int, active: Int, normal: Int, activeEmphasized: Int, emphasized: Int) =
+        ColorStateList(materialButtonStateSpecs, intArrayOf(
+            disabled, activeEmphasized, activeEmphasized, activeEmphasized, activeEmphasized,
+            active, active, emphasized, emphasized, normal,
+        ))
 
     /**
      * Control states with an explicit pressed layer for non-selected controls.

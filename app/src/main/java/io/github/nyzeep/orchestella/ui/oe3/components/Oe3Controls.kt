@@ -9,14 +9,15 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -29,20 +30,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
-import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Typography
 import io.github.nyzeep.orchestella.ui.oe3.tokens.OeSpring
+import io.github.nyzeep.orchestella.ui.shell.LocalOeSurfaceAlpha
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 
 @Composable
 private fun rememberPressScale(
@@ -129,11 +133,16 @@ fun Oe3Chip(
 
 enum class Oe3ButtonStyle { Pill, Tonal, Text }
 
+enum class Oe3ButtonSize(val visualHeight: Dp, val horizontalPadding: Dp) {
+    Standard(Oe3Sizes.interactiveVisual, Oe3Spacing.lg),
+    Compact(Oe3Sizes.sectionActionVisual, Oe3Spacing.sm),
+}
+
 /**
- * The three action weights. Pill is the single primary action on a page,
- * Tonal is a secondary action, Text is a low-emphasis inline action. All
- * three reserve a 48dp hit area. The capsules paint a 44dp surface and the
- * inline action reserves 36dp for its text and feedback.
+ * Pill, Tonal and Text set the action emphasis. Use the same [size] for all
+ * buttons in a row. Both sizes reserve a 48dp square minimum touch target.
+ * For Text actions outside the standard card surface, pass [textContainerColor]
+ * to resolve the label's contrast against its container.
  */
 @Composable
 fun Oe3Button(
@@ -142,16 +151,77 @@ fun Oe3Button(
     modifier: Modifier = Modifier,
     style: Oe3ButtonStyle = Oe3ButtonStyle.Pill,
     enabled: Boolean = true,
+    size: Oe3ButtonSize = if (style == Oe3ButtonStyle.Text) Oe3ButtonSize.Compact else Oe3ButtonSize.Standard,
+    textContainerColor: Color = Color.Unspecified,
     leading: (@Composable () -> Unit)? = null,
 ) {
-    val paint = buttonPaint(style, Oe3ThemeValues.colors)
-    val visualHeight = if (style == Oe3ButtonStyle.Text) Oe3Sizes.sectionActionVisual else Oe3Sizes.interactiveVisual
+    val colors = Oe3ThemeValues.colors
+    val paint = when (style) {
+        Oe3ButtonStyle.Pill -> ButtonPaint(
+            fill = colors.primary.oe3Color(),
+            ink = colors.onPrimary.oe3Color(),
+            shape = Oe3Shapes.pill,
+        )
+        Oe3ButtonStyle.Tonal -> ButtonPaint(
+            fill = colors.surfaceHigh.oe3Color(),
+            ink = ThemeColors.readable(colors.primary, colors.surfaceHigh).oe3Color(),
+            shape = Oe3Shapes.pill,
+        )
+        Oe3ButtonStyle.Text -> {
+            val background = if (textContainerColor.isSpecified) textContainerColor else colors.surface.oe3Color()
+            // Translucent cards may reveal arbitrary wallpaper pixels under the label.
+            val backed = !textContainerColor.isSpecified && LocalOeSurfaceAlpha.current < 1f
+            textButtonPaint(size, colors.primary, background, backed)
+        }
+    }
+    Oe3ButtonContent(text, onClick, modifier, enabled, size, paint, maxLines = 1, leading = leading)
+}
+
+/** Text action for either dialog host. Long labels can wrap inside the action. */
+@Composable
+internal fun Oe3DialogButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    containerColor: Color = AlertDialogDefaults.containerColor,
+) {
+    val colors = Oe3ThemeValues.colors
+    val size = Oe3ButtonSize.Compact
+    val paint = if (destructive) {
+        ButtonPaint(colors.error.oe3Color(), ThemeColors.onColor(colors.error).oe3Color(), Oe3Shapes.pill)
+    } else {
+        textButtonPaint(size, colors.primary, containerColor)
+    }
+    Oe3ButtonContent(
+        text = text,
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        size = size,
+        paint = paint,
+        maxLines = Int.MAX_VALUE,
+    )
+}
+
+@Composable
+private fun Oe3ButtonContent(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier,
+    enabled: Boolean,
+    size: Oe3ButtonSize,
+    paint: ButtonPaint,
+    maxLines: Int,
+    leading: (@Composable () -> Unit)? = null,
+) {
     val interaction = remember { MutableInteractionSource() }
     val pressScale = rememberPressScale(interaction, enabled = enabled)
 
     Row(
         modifier = modifier
-            .widthIn(min = Oe3Sizes.minTouchTarget)
+            .sizeIn(minWidth = Oe3Sizes.minTouchTarget, minHeight = Oe3Sizes.minTouchTarget)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -159,7 +229,7 @@ fun Oe3Button(
                 role = Role.Button,
                 onClick = onClick,
             )
-            .padding(vertical = (Oe3Sizes.button - visualHeight) / 2)
+            .wrapContentHeight()
             .graphicsLayer {
                 val scale = pressScale.value
                 scaleX = scale
@@ -170,8 +240,8 @@ fun Oe3Button(
                 paint.fill.copy(alpha = if (enabled) paint.fill.alpha else paint.fill.alpha * 0.4f),
             )
             .indication(interaction, LocalIndication.current)
-            .heightIn(min = visualHeight)
-            .padding(paint.padding),
+            .heightIn(min = size.visualHeight)
+            .padding(horizontal = size.horizontalPadding),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -183,7 +253,7 @@ fun Oe3Button(
             text = text,
             style = Oe3Typography.style(Oe3TextRole.BodyStrong),
             color = paint.ink.copy(alpha = if (enabled) 1f else 0.5f),
-            maxLines = 1,
+            maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -193,26 +263,11 @@ private data class ButtonPaint(
     val fill: Color,
     val ink: Color,
     val shape: Shape,
-    val padding: PaddingValues,
 )
 
-private fun buttonPaint(style: Oe3ButtonStyle, colors: Oe3ColorTokens): ButtonPaint = when (style) {
-    Oe3ButtonStyle.Pill -> ButtonPaint(
-        fill = colors.primary.oe3Color(),
-        ink = colors.onPrimary.oe3Color(),
-        shape = Oe3Shapes.pill,
-        padding = PaddingValues(horizontal = Oe3Spacing.lg, vertical = 0.dp),
+private fun textButtonPaint(size: Oe3ButtonSize, ink: Int, container: Color, backed: Boolean = false): ButtonPaint =
+    ButtonPaint(
+        fill = if (backed) container else Color.Transparent,
+        ink = ThemeColors.readable(ink, container.toArgb()).oe3Color(),
+        shape = if (size == Oe3ButtonSize.Standard) Oe3Shapes.pill else RoundedCornerShape(Oe3Shapes.sm),
     )
-    Oe3ButtonStyle.Tonal -> ButtonPaint(
-        fill = colors.surfaceHigh.oe3Color(),
-        ink = colors.primary.oe3Color(),
-        shape = Oe3Shapes.pill,
-        padding = PaddingValues(horizontal = Oe3Spacing.lg, vertical = 0.dp),
-    )
-    Oe3ButtonStyle.Text -> ButtonPaint(
-        fill = Color.Transparent,
-        ink = colors.primary.oe3Color(),
-        shape = RoundedCornerShape(Oe3Shapes.sm),
-        padding = PaddingValues(horizontal = Oe3Spacing.sm, vertical = 0.dp),
-    )
-}

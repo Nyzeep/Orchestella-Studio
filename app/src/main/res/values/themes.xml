@@ -17,14 +17,14 @@
 
 
     <!-- ==================================================== -->
-    <!-- UI-07 floating layers: AppCompat/Material alert dialogs. The overlay
-         keeps every Material default (alertDialogStyle, button bar styles,
-         scrim opacity); only android:windowAnimationStyle is replaced, so the
-         tokens reach res/anim without touching call sites. -->
+    <!-- AppCompat/Material alert dialogs share the window motion and Compact action geometry. -->
     <!-- ==================================================== -->
 
     <style name="ThemeOverlay.Orchestella.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
         <item name="android:windowAnimationStyle">@style/Animation.Orchestella.Dialog</item>
+        <item name="buttonBarPositiveButtonStyle">@style/Widget.Orchestella.Button.Dialog</item>
+        <item name="buttonBarNegativeButtonStyle">@style/Widget.Orchestella.Button.Dialog</item>
+        <item name="buttonBarNeutralButtonStyle">@style/Widget.Orchestella.Button.Dialog</item>
     </style>
 
     <style name="Animation.Orchestella.Dialog" parent="@android:style/Animation.Dialog">

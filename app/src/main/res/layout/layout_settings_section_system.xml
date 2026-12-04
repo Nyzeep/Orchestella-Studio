@@ -95,7 +95,7 @@
                 android:id="@+id/btn_settings_shizuku"
                 style="@style/Widget.Orchestella.Button.Tonal"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="@dimen/oe_btn_h_secondary"
                 android:layout_marginTop="@dimen/oe_space_sm"
                 android:text="@string/shizuku_client_entry" />
 

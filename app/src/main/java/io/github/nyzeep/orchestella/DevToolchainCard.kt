@@ -11,6 +11,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.google.android.material.button.MaterialButton
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle
+import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize
 import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
 
 /**
@@ -67,10 +68,22 @@ object DevToolchainCard {
             setPadding(0, 4, 0, 8)
             setTextIsSelectable(true)
         })
-        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val fillIn = MaterialButton(activity).apply {
-            text = "在终端填入命令"
+        val actionHeight = activity.resources.getDimensionPixelSize(R.dimen.oe_btn_h_secondary)
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
+        }
+        fun toolchainButton() = MaterialButton(activity).apply {
+            val labelTypeface = typeface
+            val spacing = lineSpacingExtra
+            val multiplier = lineSpacingMultiplier
+            OeLegacyViewStyle.action(this, ButtonSize.COMPACT)
+            typeface = labelTypeface
             textSize = 11f
+            setLineSpacing(spacing, multiplier)
+        }
+        val fillIn = toolchainButton().apply {
+            text = "在终端填入命令"
             setOnClickListener {
                 if (ExecutionSessionRegistry.get(instanceId) == null) {
                     Toast.makeText(activity, "实例未运行：先开机，再把命令粘贴到终端", Toast.LENGTH_LONG).show()
@@ -83,9 +96,8 @@ object DevToolchainCard {
             }
         }
         ThemeApplier.setRole(fillIn, ThemeApplier.Role.SECONDARY_ACTION)
-        val copy = MaterialButton(activity).apply {
+        val copy = toolchainButton().apply {
             text = "复制命令"
-            textSize = 11f
             setOnClickListener {
                 val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Orchestella 开发工具链", command))
@@ -93,8 +105,10 @@ object DevToolchainCard {
             }
         }
         ThemeApplier.setRole(copy, ThemeApplier.Role.SECONDARY_ACTION)
-        row.addView(fillIn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(copy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(fillIn, LinearLayout.LayoutParams(0, actionHeight, 1f))
+        row.addView(copy, LinearLayout.LayoutParams(0, actionHeight, 1f).apply {
+            marginStart = activity.resources.getDimensionPixelSize(R.dimen.oe_space_xs)
+        })
         root.addView(row)
         if (atTop) container.addView(root, 0) else container.addView(root)
         return root
