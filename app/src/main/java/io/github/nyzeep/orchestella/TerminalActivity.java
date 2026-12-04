@@ -377,7 +377,7 @@ public class TerminalActivity extends ComponentActivity {
             drawerLayout.closeDrawer(GravityCompat.END, false);
             startActivity(SettingsSubActivity.Companion.intent(this, SettingsSubActivity.SECTION_ADVANCED));
         });
-        drawerPanel.addView(advancedSettings, new LinearLayout.LayoutParams(
+        drawerPanel.addView(advancedSettings, 0, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         drawerPowerButton = new Button(this, null, android.R.attr.buttonStyleSmall);
@@ -386,12 +386,14 @@ public class TerminalActivity extends ComponentActivity {
         drawerPowerButton.setOnClickListener(v -> showInstancePowerMenu());
         drawerPanel.addView(drawerPowerButton, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        int drawerTopPadding = drawerPanel.getPaddingTop();
         int drawerBottomPadding = drawerPanel.getPaddingBottom();
         int drawerRightPadding = drawerPanel.getPaddingRight();
         ViewCompat.setOnApplyWindowInsetsListener(drawerPanel, (view, insets) -> {
             Insets safeArea = insets.getInsets(WindowInsetsCompat.Type.navigationBars()
-                    | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
-            view.setPadding(view.getPaddingLeft(), view.getPaddingTop(),
+                    | WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.displayCutout()
+                    | WindowInsetsCompat.Type.ime());
+            view.setPadding(view.getPaddingLeft(), drawerTopPadding + safeArea.top,
                     drawerRightPadding + safeArea.right, drawerBottomPadding + safeArea.bottom);
             return insets;
         });

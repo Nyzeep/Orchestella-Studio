@@ -624,6 +624,39 @@ class ModernTerminalViewCanvasTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun liftingTheOldDragAfterASwitchCannotStartASecondFling() {
+        val (view, _) = newSessionView()
+        view.transcriptView.setLineSpacing(10f, 1f)
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 300)
+        view.appendSessionOutput((0..219).joinToString("\r\n") { "History row $it" })
+        layoutView(view, 400, 300)
+
+        val renderer = view.canvasRenderer
+        val initialY = renderer.originYPx() + 100 * renderer.rowHeightPx()
+        view.scrollTo(0, initialY)
+        touch(view, MotionEvent.ACTION_DOWN, 100, 100, 120f, 240f)
+        touch(view, MotionEvent.ACTION_MOVE, 100, 120, 120f, 180f)
+        touch(view, MotionEvent.ACTION_MOVE, 100, 140, 120f, 100f)
+        assertTrue("the parent must have started dragging", view.scrollY > initialY)
+
+        view.setCanvasRenderingEnabled(false)
+        layoutView(view, 400, 300)
+        val restoredY = view.scrollY
+        touch(view, MotionEvent.ACTION_UP, 100, 150, 120f, 30f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80))
+        view.computeScroll()
+        assertEquals("lifting the outgoing drag must leave the restored viewport in place", restoredY, view.scrollY)
+
+        touch(view, MotionEvent.ACTION_DOWN, 300, 300, 120f, 240f)
+        touch(view, MotionEvent.ACTION_MOVE, 300, 420, 120f, 175f)
+        touch(view, MotionEvent.ACTION_MOVE, 300, 540, 120f, 100f)
+        touch(view, MotionEvent.ACTION_CANCEL, 300, 550, 120f, 100f)
+        assertTrue("the incoming renderer can still start a new drag", view.scrollY > restoredY)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun tallerFallbackKeepsTheAlternateScreensFirstRowVisibleAndItsFooterReachable() {
         val (view, model) = newSessionView()
         view.transcriptView.setLineSpacing(10f, 1f)
