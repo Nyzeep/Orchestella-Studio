@@ -27,6 +27,8 @@ def write_fixture(root: Path, **overrides: str) -> None:
         "launcher_control": '"droidlayer-control-" + parameters.instanceId',
         "launcher_terminal": '"droidlayer-terminal-" + parameters.instanceId',
         "launcher_audio": '"orchestella-audio-" + shortAudioInstanceId(instanceId)',
+        "uml_launcher_audio": "QemuInstanceLauncher.audioConsumerSocketName(instanceId, launchGeneration)",
+        "uml_launcher_extra": "",
         "launcher_extra": "",
         "terminal_control_prefix": "droidlayer-control-",
         "terminal_terminal_prefix": "droidlayer-terminal-",
@@ -54,6 +56,15 @@ class QemuInstanceLauncher {{
     String term() {{ String terminalSocket = {values['launcher_terminal']}; return terminalSocket; }}
     String audio(String instanceId) {{ return {values['launcher_audio']}; }}
     {values['launcher_extra']}
+}}
+""",
+        encoding="utf-8",
+    )
+    (app_java / "UmlInstanceLauncher.java").write_text(
+        f"""package io.github.nyzeep.orchestella;
+class UmlInstanceLauncher {{
+    static String audioConsumerSocketName(String instanceId, String launchGeneration) {{ return {values['uml_launcher_audio']}; }}
+    {values['uml_launcher_extra']}
 }}
 """,
         encoding="utf-8",
@@ -164,6 +175,14 @@ class CheckSocketNamingTest(unittest.TestCase):
             result = run(root)
             self.assertEqual(1, result.returncode, result.stdout + result.stderr)
             self.assertIn("shared @droidlayer-audio fallback", result.stdout)
+
+    def test_uml_audio_delegation_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fixture(root, uml_launcher_audio='"custom-uml-audio-" + instanceId')
+            result = run(root)
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+            self.assertIn("FAIL  UmlInstanceLauncher.java audio socket delegation", result.stdout)
 
     def test_current_repository_is_green(self) -> None:
         result = run(REPOSITORY)

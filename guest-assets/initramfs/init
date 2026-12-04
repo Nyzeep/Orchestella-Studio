@@ -1046,7 +1046,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_6974CB089AF4C897
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_DA7144A54C41FF6A' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_F7AE5867F5C14744' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -1124,12 +1124,15 @@ load-module module-native-protocol-unix
 
 .nofail
 """
+DEFAULT_LABWC_RC_XML = '<?xml version="1.0"?><labwc_config><core><decoration>server</decoration></core><theme><name>Clearlooks</name></theme><keyboard><keybind key="W-Return"><action name="Execute" command="foot"/></keybind></keyboard></labwc_config>\n'
+DEFAULT_LABWC_MENU_XML = '<?xml version="1.0" encoding="UTF-8"?>\n<openbox_menu><menu id="root-menu" label="Orchestella Desktop"><item label="Terminal (foot)"><action name="Execute" command="foot"/></item></menu></openbox_menu>\n'
 STATES = ("planned", "installing", "installed", "starting", "awaiting-frame", "ready", "failed", "cancelled")
 STATE_DIR = "/var/lib/orchestella/features"
 PAYLOAD = "/usr/local/lib/orchestella"
 IDENTITY_FILE = "/etc/orchestella/instance-user"
 MAX_LINE = 4096
 MAX_OUTPUT = 65536
+UML_DISPLAY_RELAY_PORT = 65354
 
 
 class Failure(Exception):
@@ -1328,6 +1331,19 @@ class Controller:
             (lock / "owner.json").unlink(missing_ok=True)
             lock.rmdir()
 
+    def provision_state(self):
+        path = self.path("/var/lib/orchestella/provision/state")
+        values = {}
+        if path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key] = value
+        return values
+
+    def is_uml_runtime(self):
+        return self.provision_state().get("runtime") == "uml"
+
     def distro(self):
         try:
             lines = self.path("/etc/os-release").read_text(encoding="utf-8").splitlines()
@@ -1345,7 +1361,12 @@ class Controller:
         if arch not in ("aarch64", "arm64"):
             raise Failure("unsupported-architecture")
         distro = (values.get("ID"), values.get("VERSION_ID"))
-        supported = (("debian", "13"),) if self.profile in ("desktop-labwc", "docker-cli", "docker-engine") else (("debian", "13"), ("ubuntu", "24.04"))
+        if self.profile == "desktop-labwc" and self.is_uml_runtime():
+            supported = (("debian", "13"), ("ubuntu", "24.04"))
+        elif self.profile in ("desktop-labwc", "docker-cli", "docker-engine"):
+            supported = (("debian", "13"),)
+        else:
+            supported = (("debian", "13"), ("ubuntu", "24.04"))
         if distro not in supported:
             raise Failure("unsupported-distro")
         return {"distro": distro[0], "distro_version": distro[1], "architecture": "arm64"}
@@ -1512,14 +1533,53 @@ class Controller:
     def home(self):
         return "/home/" + self.username
 
+    def _provision_uml_account(self, name):
+        self.run(["useradd", "-m", "-s", "/bin/bash", name], reason="ordinary-user-provision-failed")
+        if self.testing:
+            passwd = self.path("/etc/passwd")
+            entries = passwd.read_text(encoding="utf-8").splitlines() if passwd.exists() else []
+            if not any(entry.startswith(name + ":") for entry in entries):
+                home_dir = "/home/" + name
+                entries.append(":".join((name, "x", "1000", "1000", "", home_dir, "/bin/bash")))
+                passwd.write_text("\n".join(entries) + "\n", encoding="utf-8", newline="\n")
+                self.path(home_dir).mkdir(parents=True, exist_ok=True)
+
     def user(self, create=False):
-        # Account creation belongs to baseline provisioning. A profile never guesses another user.
+        # Account creation belongs to baseline provisioning on QEMU/AVF; on UML
+        # configure() idempotently provisions the default ordinary account if absent.
         if not self.testing and hasattr(self, "_user_ids"):
             return self._user_ids
+        if create and self.is_uml_runtime():
+            marker = self.path(IDENTITY_FILE)
+            if not marker.exists() and not marker.is_symlink():
+                default_name = "orchestella"
+                exists = False
+                if self.testing:
+                    entries = self.path("/etc/passwd").read_text().splitlines() if self.path("/etc/passwd").exists() else []
+                    exists = any(entry.startswith(default_name + ":") for entry in entries)
+                else:
+                    import pwd
+                    try:
+                        pwd.getpwnam(default_name)
+                        exists = True
+                    except KeyError:
+                        exists = False
+                if not exists:
+                    self._provision_uml_account(default_name)
+                marker.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                if not self.testing:
+                    os.chmod(marker.parent, 0o755)
+                atomic_bytes(marker, (default_name + "\n").encode("ascii"), 0o600)
+                if hasattr(self, "_username"):
+                    delattr(self, "_username")
         name = self.username
         if self.testing:
             entries = self.path("/etc/passwd").read_text().splitlines() if self.path("/etc/passwd").exists() else []
             entry = next((entry.split(":") for entry in entries if entry.startswith(name + ":")), None)
+            if entry is None and create and self.is_uml_runtime():
+                self._provision_uml_account(name)
+                entries = self.path("/etc/passwd").read_text().splitlines() if self.path("/etc/passwd").exists() else []
+                entry = next((entry.split(":") for entry in entries if entry.startswith(name + ":")), None)
             if entry is None:
                 raise Failure("ordinary-user-missing")
             if len(entry) != 7:
@@ -1530,7 +1590,14 @@ class Controller:
             try:
                 entry = pwd.getpwnam(name)
             except KeyError:
-                raise Failure("ordinary-user-missing") from None
+                if create and self.is_uml_runtime():
+                    self._provision_uml_account(name)
+                    try:
+                        entry = pwd.getpwnam(name)
+                    except KeyError:
+                        raise Failure("ordinary-user-missing") from None
+                else:
+                    raise Failure("ordinary-user-missing") from None
             uid, gid, home, shell = entry.pw_uid, entry.pw_gid, entry.pw_dir, entry.pw_shell
         groups = self.fixture.get("groups", [gid]) if self.testing else os.getgrouplist(name, gid)
         if uid < 1000 or uid == 65534 or gid <= 0 or gid == 65534 or 0 in groups or home != self.home or shell not in ("/bin/bash", "/bin/sh", "/usr/bin/bash"):
@@ -1622,7 +1689,13 @@ class Controller:
             for package, minimum in self.inputs()["docker_engine"]["minimum_versions"].items():
                 self.run(["dpkg", "--compare-versions", versions[package], "ge", minimum], reason="package-version-unsupported")
         if self.profile == "desktop-labwc":
-            for package, minimum in self.inputs()["desktop"]["minimum_versions"].items():
+            desktop = self.inputs()["desktop"]
+            distro_info = self.distro()
+            distro_key = f"{distro_info['distro']}-{distro_info['distro_version']}"
+            minimums = desktop.get("minimum_versions_by_distro", {}).get(
+                distro_key, desktop["minimum_versions"]
+            )
+            for package, minimum in minimums.items():
                 self.run(["dpkg", "--compare-versions", versions[package], "ge", minimum], reason="package-version-unsupported")
         return versions
 
@@ -1641,13 +1714,7 @@ class Controller:
         deadline = time.monotonic() + (self.fixture.get("base_wait_seconds", 2) if self.testing else 600)
         while time.monotonic() < deadline:
             self.check_cancel()
-            path = self.path("/var/lib/orchestella/provision/state")
-            values = {}
-            if path.is_file() and not path.is_symlink() and path.stat().st_size <= 4096:
-                for line in path.read_text().splitlines():
-                    if "=" in line:
-                        key, value = line.split("=", 1)
-                        values[key] = value
+            values = self.provision_state()
             if values.get("status") == "failed":
                 raise Failure("base-provision-failed")
             comm = self.path("/proc/1/comm")
@@ -1806,18 +1873,36 @@ class Controller:
             restart=True,
         )
 
+    def payload_text(self, name, default):
+        path = self.path(PAYLOAD + "/" + name)
+        if path.is_file() and not path.is_symlink():
+            if not self.testing and (path.stat().st_uid != 0 or path.stat().st_mode & 0o022):
+                raise Failure("unsafe-payload-asset")
+            if path.stat().st_size <= MAX_OUTPUT:
+                return path.read_text(encoding="utf-8")
+        return default
+
     def configure(self):
         uid, gid = self.user(create=True)
         self.private_dir(self.home + "/.config", uid, gid)
+        if self.is_uml_runtime():
+            run_user_parent = self.path("/run/user")
+            if not run_user_parent.exists():
+                run_user_parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                if not self.testing:
+                    os.chmod(run_user_parent, 0o755)
+            self.private_dir("/run/user/%d" % uid, uid, gid)
+            self.private_dir("/run/user/%d/orchestella" % uid, uid, gid)
         if self.profile == "desktop-labwc":
             self.retire_desktop_system_units()
-            self.config(self.home + "/.config/labwc/rc.xml", '<?xml version="1.0"?><labwc_config><core><decoration>server</decoration></core><theme><name>Clearlooks</name></theme><keyboard><keybind key="W-Return"><action name="Execute" command="foot"/></keybind></keyboard></labwc_config>\n')
+            self.config(self.home + "/.config/labwc/rc.xml", self.payload_text("desktop-labwc-rc.xml", DEFAULT_LABWC_RC_XML))
+            self.config(self.home + "/.config/labwc/menu.xml", self.payload_text("desktop-labwc-menu.xml", DEFAULT_LABWC_MENU_XML))
             self.config(self.home + "/.config/foot/foot.ini", "[main]\nfont=monospace:size=12\n")
             self.config(self.home + "/.config/waybar/config", '{"layer":"top","modules-left":["wlr/taskbar"],"modules-right":["clock"],"clock":{"format":"{:%H:%M}"}}\n')
             self.config(self.home + "/.config/orchestella/wayvnc.conf", "enable_auth=false\n")
             # DW-04: the fixed 9104 endpoint for audio-relay is session configuration
             # of the installed pulseaudio package; user edits of default.pa survive.
-            self.config(self.home + "/.config/pulse/default.pa", PULSE_DEFAULT_PA)
+            self.config(self.home + "/.config/pulse/default.pa", self.payload_text("desktop-pulse-default.pa", PULSE_DEFAULT_PA))
             self.config(self.home + "/.config/pulse/client.conf", "autospawn = no\n")
             extra = "Environment=WLR_BACKENDS=headless\nEnvironment=WLR_RENDERER=pixman\nEnvironment=WLR_HEADLESS_OUTPUTS=1\n"
             self.user_unit(UNITS[self.profile][0], self.user_service_body("/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'", extra))
@@ -1832,7 +1917,10 @@ class Controller:
             # G-05: audio data plane. Same root supervisor + privilege drop as the display
             # relay; the worker exits with "unavailable" until the guest PulseAudio endpoint
             # (127.0.0.1:9104) exists, and systemd restarts it. Not a readiness gate.
-            self.unit(UNITS[self.profile][3], self.service_body("/usr/bin/python3 -B /usr/local/lib/orchestella/audio-relay.py --user " + self.username, user=False, dependency="StartLimitIntervalSec=0\n", restart=True))
+            audio_exec = "/usr/bin/python3 -B /usr/local/lib/orchestella/audio-relay.py --user " + self.username
+            if self.audio_transport() == "uml-loopback":
+                audio_exec += " --transport uml-loopback"
+            self.unit(UNITS[self.profile][3], self.service_body(audio_exec, user=False, dependency="StartLimitIntervalSec=0\n", restart=True))
             self.enable_linger()
             self.user_reload()
         elif self.profile == "podman":
@@ -2231,6 +2319,8 @@ class Controller:
         raise Failure("display-socket-timeout")
 
     def display_transport(self):
+        if self.is_uml_runtime():
+            return "uml-loopback"
         file = self.path("/proc/cmdline")
         words = file.read_text().split() if file.is_file() and file.stat().st_size < 4096 else []
         markers = [word for word in words if word.startswith("droidlayer.vsock_control_port=")]
@@ -2240,10 +2330,30 @@ class Controller:
             return "vsock"
         raise Failure("display-transport-unsupported")
 
+    def audio_transport(self):
+        return "uml-loopback" if self.is_uml_runtime() else "virtio"
+
     def prepare_display_transport(self):
         transport = self.display_transport()
         if transport == "virtio":
             self.prepare_display_device()
+        elif transport == "uml-loopback":
+            if self.testing:
+                if self.fixture.get("uml_loopback_unsupported"):
+                    raise Failure("display-transport-unsupported")
+            else:
+                if not Path(PAYLOAD + "/display-relay.py").is_file():
+                    raise Failure("display-relay-unavailable")
+                rc, _ = self.unit_ctl(["is-active", "--quiet", UNITS[self.profile][2]], required=False)
+                if rc:
+                    import socket
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            probe.bind(("127.0.0.1", UML_DISPLAY_RELAY_PORT))
+                            probe.listen(1)
+                    except OSError:
+                        raise Failure("display-transport-unsupported") from None
         else:
             if self.testing:
                 if not self.fixture.get("vsock_supported"):
@@ -2415,6 +2525,10 @@ class Controller:
             self.start_docker_engine()
 
     def prepare_audio_device(self):
+        if self.audio_transport() == "uml-loopback":
+            if not self.testing and not Path(PAYLOAD + "/audio-relay.py").is_file():
+                raise Failure("audio-relay-unavailable")
+            return
         if self.testing:
             return
         link = Path("/dev/virtio-ports/orchestella.audio")
@@ -2438,7 +2552,7 @@ class Controller:
     def ensure_desktop_audio_unit(self):
         uid, gid = self.user()
         self.private_dir(self.home + "/.config", uid, gid)
-        self.config(self.home + "/.config/pulse/default.pa", PULSE_DEFAULT_PA)
+        self.config(self.home + "/.config/pulse/default.pa", self.payload_text("desktop-pulse-default.pa", PULSE_DEFAULT_PA))
         self.config(self.home + "/.config/pulse/client.conf", "autospawn = no\n")
         unit_path = self.path(self.home + "/.config/systemd/user/" + DESKTOP_AUDIO_USER_UNIT)
         if not unit_path.exists():
@@ -2886,7 +3000,16 @@ class Controller:
     def command(self):
         action = self.options.action
         if action not in ("stop", "cancel", "unexpose"):
-            self.user()
+            if self.is_uml_runtime() and action in ("install", "probe", "status", "recover"):
+                marker = self.path(IDENTITY_FILE)
+                if marker.exists() or marker.is_symlink():
+                    try:
+                        self.user()
+                    except Failure as error:
+                        if error.reason != "ordinary-user-missing":
+                            raise
+            else:
+                self.user()
         if self.options.worker:
             return self.worker()
         if action == "status":
@@ -2965,8 +3088,13 @@ class Controller:
             return self.launch(action)
         if action in ("install", "start", "stop"):
             current = self.state()
-            if action == "install" and current["state"] in ("installed", "ready", "awaiting-frame") and current["installed"] and current.get("user") == self.username and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
-                return self.public(), 0
+            if action == "install" and current["state"] in ("installed", "ready", "awaiting-frame") and current["installed"]:
+                try:
+                    current_user = self.username
+                except Failure:
+                    current_user = None
+                if current_user is not None and current.get("user") == current_user and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
+                    return self.public(), 0
             if action == "start" and current["state"] in ("ready", "awaiting-frame") and current.get("user") == self.username and current.get("verified_boot") == self.boot_id():
                 running = all(self.units_active(self.profile, timeout=0.6))
                 if self.profile == "code-server":
@@ -3148,10 +3276,10 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_DA7144A54C41FF6A
+ORCHESTELLA_FEATURE_F7AE5867F5C14744
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_E89D6C5C7C5B3D0B' || return 1
+    cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_251B22C0F3EC085C' || return 1
 {
   "schema": 1,
   "units_version": 3,
@@ -3160,6 +3288,9 @@ ORCHESTELLA_FEATURE_DA7144A54C41FF6A
     "version": "13",
     "architecture": "arm64",
     "minimum_versions": {"labwc": "0.8.3", "wayvnc": "0.9.1", "wlr-randr": "0.4.1"},
+    "minimum_versions_by_distro": {
+      "ubuntu-24.04": {"labwc": "0.7.1", "wayvnc": "0.7.2", "wlr-randr": "0.3.0"}
+    },
     "evidence": "2026-10-13-phase5-desktop-matrix.md: signed Debian 13 ARM64 metadata; guest execution unverified"
   },
   "code_server": {
@@ -3197,7 +3328,7 @@ ORCHESTELLA_FEATURE_DA7144A54C41FF6A
     "evidence": "Debian 13 trixie arm64 signed package baseline and pinned linux/arm64 OCI digest"
   }
 }
-ORCHESTELLA_FEATURE_E89D6C5C7C5B3D0B
+ORCHESTELLA_FEATURE_251B22C0F3EC085C
     chmod 0644 "$1/usr/local/lib/orchestella/inputs.json.next" || return 1
     mv "$1/usr/local/lib/orchestella/inputs.json.next" "$1/usr/local/lib/orchestella/inputs.json" || return 1
     cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_CFEC2F0E26607B05' || return 1
@@ -3689,13 +3820,13 @@ if __name__ == "__main__":
 ORCHESTELLA_FEATURE_3B766B91CAA9F153
     chmod 0755 "$1/usr/local/lib/orchestella/rootless-probe.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/rootless-probe.py.next" "$1/usr/local/lib/orchestella/rootless-probe.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/display-relay.py.next" <<'ORCHESTELLA_FEATURE_74FCA0494B4BE659' || return 1
+    cat > "$1/usr/local/lib/orchestella/display-relay.py.next" <<'ORCHESTELLA_FEATURE_612DBA92D07A9F87' || return 1
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Original authenticated private display relay (Python >= 3.9, Linux).
 
-Public CLI: --user orchestella --transport virtio|vsock. No path overrides, TCP listeners,
-shell commands, wtype, control protocol, framebuffer synthesis or GPU claims.
+Public CLI: --user orchestella --transport virtio|vsock|uml-loopback. No path overrides,
+wildcard TCP listeners, shell commands, wtype, control protocol, framebuffer synthesis or GPU claims.
 
 The root supervisor reads the fixed 0600 token and authenticates the dedicated host stream.
 It launches a NEW Python interpreter as the normal user with empty supplementary groups.
@@ -3719,11 +3850,16 @@ import sys
 import time
 
 TOKEN_FILE = "/etc/droidlayer/bridge.token"
+UML_TOKEN_FILE = "/run/orchestella/bridge.token"
 DISPLAY_DEVICE = "/dev/virtio-ports/orchestella.display"
 VSOCK_PORT = 9103
+UML_LOOPBACK_HOST = "127.0.0.1"
+UML_LOOPBACK_PORT = 65354
 MAX_LINE = 128
 MAX_DRAIN = 4096
 MAX_AUTH_ATTEMPTS = 64
+UML_LOOPBACK_MAX_AUTH_ATTEMPTS = 4
+UML_LOOPBACK_AUTH_TIMEOUT = 5.0
 MAX_BUFFER = 65536
 CHUNK = 16384
 AUTH_TIMEOUT = 10.0
@@ -3782,10 +3918,10 @@ def read_auth_line(fd, timeout=AUTH_TIMEOUT):
     raise Rejected("auth-framing")
 
 
-def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT):
+def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
     if not re.fullmatch(b"[0-9a-f]{64}", token):
         raise Rejected("token-format")
-    for _ in range(MAX_AUTH_ATTEMPTS):
+    for _ in range(max_attempts):
         try:
             line = read_auth_line(read_fd, timeout)
         except Rejected:
@@ -3884,9 +4020,10 @@ def serve_session(read_fd, write_fd, connect_backend):
         backend.close()
 
 
-def serve_host(read_fd, write_fd, token, start_session):
+def serve_host(read_fd, write_fd, token, start_session,
+               auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
     """Root preamble loop. Callback performs isolated privilege drop/exec or a local test peer."""
-    while authorize(read_fd, write_fd, token):
+    while authorize(read_fd, write_fd, token, timeout=auth_timeout, max_attempts=max_attempts):
         if start_session():
             return True
     return False
@@ -3905,13 +4042,12 @@ def _checked_directory(path, owner, mode=None, dir_fd=None):
         raise
 
 
-def read_token_file():
-    """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
-    etc = _checked_directory("/etc", 0)
+def _read_checked_token(root_dir, sub_dir):
+    root_fd = _checked_directory(root_dir, 0)
     config = None
     token_fd = None
     try:
-        config = _checked_directory("droidlayer", 0, dir_fd=etc)
+        config = _checked_directory(sub_dir, 0, dir_fd=root_fd)
         token_fd = os.open("bridge.token", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=config)
         info = os.fstat(token_fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
@@ -3928,7 +4064,17 @@ def read_token_file():
             os.close(token_fd)
         if config is not None:
             os.close(config)
-        os.close(etc)
+        os.close(root_fd)
+
+
+def read_token_file(transport="virtio"):
+    """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
+    if transport == "uml-loopback":
+        try:
+            return _read_checked_token("/run", "orchestella")
+        except FileNotFoundError:
+            return _read_checked_token("/etc", "droidlayer")
+    return _read_checked_token("/etc", "droidlayer")
 
 
 def normal_user(name):
@@ -4033,6 +4179,39 @@ def create_vsock_listener():
         raise
 
 
+def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
+    """Bind strictly to 127.0.0.1 for UML loopback transport; never bind a wildcard address."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((UML_LOOPBACK_HOST, port))
+        listener.listen(1)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def serve_uml_loopback(listener, supervisor, max_connections=None):
+    """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
+    handled = 0
+    while max_connections is None or handled < max_connections:
+        host, address = listener.accept()
+        handled += 1
+        with host:
+            if not address or address[0] != UML_LOOPBACK_HOST:
+                continue
+            try:
+                host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            host.setblocking(False)
+            try:
+                supervisor(host.fileno(), host.fileno())
+            except (OSError, Rejected):
+                pass
+
+
 def launch_worker(user, read_fd, write_fd):
     """Exec clears root token memory. No shell, user text, environment credentials or control FDs."""
     script = os.path.realpath(__file__)
@@ -4083,7 +4262,7 @@ def wait_virtio_host_ready(fd, poll_interval=0.05):
 def main(argv=None):
     parser = _Arguments(description="Private authenticated display relay; CPU-copy bytes, capture unverified.")
     parser.add_argument("--user", default="orchestella")
-    parser.add_argument("--transport", choices=("virtio", "vsock"), default="virtio")
+    parser.add_argument("--transport", choices=("virtio", "vsock", "uml-loopback"), default="virtio")
     parser.add_argument("--session", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.session is not None:
@@ -4095,7 +4274,7 @@ def main(argv=None):
     if os.geteuid() != 0:
         raise Rejected("supervisor-identity")
     user = normal_user(args.user)
-    token = read_token_file()
+    token = read_token_file(args.transport)
 
     def supervisor(read_fd, write_fd):
         result = [0]
@@ -4106,7 +4285,9 @@ def main(argv=None):
                 write_error(write_fd, "unavailable")
                 return False
             return result[0] != 2
-        serve_host(read_fd, write_fd, token, start)
+        auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if args.transport == "uml-loopback" else AUTH_TIMEOUT
+        max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if args.transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
+        serve_host(read_fd, write_fd, token, start, auth_timeout=auth_timeout, max_attempts=max_attempts)
         return result[0]
 
     if args.transport == "virtio":
@@ -4119,6 +4300,10 @@ def main(argv=None):
                     time.sleep(0.2)
         finally:
             os.close(fd)
+    if args.transport == "uml-loopback":
+        with create_uml_loopback_listener() as listener:
+            serve_uml_loopback(listener, supervisor)
+        return 0
     with create_vsock_listener() as listener:
         while True:
             host, address = listener.accept()
@@ -4137,16 +4322,16 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
-ORCHESTELLA_FEATURE_74FCA0494B4BE659
+ORCHESTELLA_FEATURE_612DBA92D07A9F87
     chmod 0755 "$1/usr/local/lib/orchestella/display-relay.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/display-relay.py.next" "$1/usr/local/lib/orchestella/display-relay.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/audio-relay.py.next" <<'ORCHESTELLA_FEATURE_075ECF3760520CEB' || return 1
+    cat > "$1/usr/local/lib/orchestella/audio-relay.py.next" <<'ORCHESTELLA_FEATURE_037105678B1AFCA6' || return 1
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Original authenticated private audio relay (Python >= 3.9, Linux).
 
-Public CLI: --user orchestella. No path overrides, TCP listeners, shell commands,
-volume/control protocol or playback synthesis.
+Public CLI: --user orchestella [--transport virtio|uml-loopback]. No path overrides,
+wildcard TCP listeners, shell commands, volume/control protocol or playback synthesis.
 
 The root supervisor reads the fixed 0600 token and authenticates the dedicated
 host stream on the fixed virtio audio port. It launches a NEW Python interpreter
@@ -4174,8 +4359,11 @@ import sys
 import time
 
 TOKEN_FILE = "/etc/droidlayer/bridge.token"
+UML_TOKEN_FILE = "/run/orchestella/bridge.token"
 AUDIO_DEVICE = "/dev/virtio-ports/orchestella.audio"
 AUDIO_DEVICE_NAME = b"orchestella.audio\n"
+UML_LOOPBACK_HOST = "127.0.0.1"
+UML_LOOPBACK_PORT = 65355
 # Fixed in-guest PulseAudio simple-protocol endpoint (ADR-0018). Loopback only;
 # there is no authentication on this protocol, so it must never be rebindable.
 AUDIO_BACKEND_HOST = "127.0.0.1"
@@ -4183,6 +4371,8 @@ AUDIO_BACKEND_PORT = 9104
 MAX_LINE = 128
 MAX_DRAIN = 4096
 MAX_AUTH_ATTEMPTS = 64
+UML_LOOPBACK_MAX_AUTH_ATTEMPTS = 4
+UML_LOOPBACK_AUTH_TIMEOUT = 5.0
 MAX_BUFFER = 65536
 CHUNK = 16384
 AUTH_TIMEOUT = 10.0
@@ -4241,10 +4431,10 @@ def read_auth_line(fd, timeout=AUTH_TIMEOUT):
     raise Rejected("auth-framing")
 
 
-def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT):
+def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
     if not re.fullmatch(b"[0-9a-f]{64}", token):
         raise Rejected("token-format")
-    for _ in range(MAX_AUTH_ATTEMPTS):
+    for _ in range(max_attempts):
         try:
             line = read_auth_line(read_fd, timeout)
         except Rejected:
@@ -4321,6 +4511,8 @@ def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOU
                 except BlockingIOError:
                     continue
                 if not data:
+                    if index == 0 and host_read_fd == host_write_fd:
+                        return RelayStats(reads[0], reads[1], writes[0], writes[1], maximum)
                     ended = True
                     continue
                 if not buffers[index]:
@@ -4345,9 +4537,10 @@ def serve_session(read_fd, write_fd, connect_backend):
         backend.close()
 
 
-def serve_host(read_fd, write_fd, token, start_session):
+def serve_host(read_fd, write_fd, token, start_session,
+               auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
     """Root preamble loop. Callback performs isolated privilege drop/exec or a local test peer."""
-    while authorize(read_fd, write_fd, token):
+    while authorize(read_fd, write_fd, token, timeout=auth_timeout, max_attempts=max_attempts):
         if start_session():
             return True
     return False
@@ -4366,13 +4559,12 @@ def _checked_directory(path, owner, mode=None, dir_fd=None):
         raise
 
 
-def read_token_file():
-    """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
-    etc = _checked_directory("/etc", 0)
+def _read_checked_token(root_dir, sub_dir):
+    root_fd = _checked_directory(root_dir, 0)
     config = None
     token_fd = None
     try:
-        config = _checked_directory("droidlayer", 0, dir_fd=etc)
+        config = _checked_directory(sub_dir, 0, dir_fd=root_fd)
         token_fd = os.open("bridge.token", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=config)
         info = os.fstat(token_fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
@@ -4389,7 +4581,17 @@ def read_token_file():
             os.close(token_fd)
         if config is not None:
             os.close(config)
-        os.close(etc)
+        os.close(root_fd)
+
+
+def read_token_file(transport="virtio"):
+    """Only the verified existing guest-agent token path is read; never logged or passed to exec."""
+    if transport == "uml-loopback":
+        try:
+            return _read_checked_token("/run", "orchestella")
+        except FileNotFoundError:
+            return _read_checked_token("/etc", "droidlayer")
+    return _read_checked_token("/etc", "droidlayer")
 
 
 def normal_user(name):
@@ -4463,6 +4665,39 @@ def open_audio_device():
         os.close(dev)
 
 
+def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
+    """Bind strictly to 127.0.0.1 for UML loopback audio transport; never bind a wildcard address."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((UML_LOOPBACK_HOST, port))
+        listener.listen(1)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def serve_uml_loopback(listener, supervisor, max_connections=None):
+    """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
+    handled = 0
+    while max_connections is None or handled < max_connections:
+        host, address = listener.accept()
+        handled += 1
+        with host:
+            if not address or address[0] != UML_LOOPBACK_HOST:
+                continue
+            try:
+                host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            host.setblocking(False)
+            try:
+                supervisor(host.fileno(), host.fileno())
+            except (OSError, Rejected):
+                pass
+
+
 def launch_worker(user, read_fd, write_fd):
     """Exec clears root token memory. No shell, user text, environment credentials or control FDs."""
     script = os.path.realpath(__file__)
@@ -4494,6 +4729,7 @@ class _Arguments(argparse.ArgumentParser):
 def main(argv=None):
     parser = _Arguments(description="Private authenticated audio relay; CPU-copy PCM, playback unverified.")
     parser.add_argument("--user", default="orchestella")
+    parser.add_argument("--transport", choices=("virtio", "uml-loopback"), default="virtio")
     parser.add_argument("--session", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.session is not None:
@@ -4505,7 +4741,7 @@ def main(argv=None):
     if os.geteuid() != 0:
         raise Rejected("supervisor-identity")
     user = normal_user(args.user)
-    token = read_token_file()
+    token = read_token_file(args.transport)
 
     def supervisor(read_fd, write_fd):
         result = [0]
@@ -4516,8 +4752,15 @@ def main(argv=None):
                 write_error(write_fd, "unavailable")
                 return False
             return result[0] != 2
-        serve_host(read_fd, write_fd, token, start)
+        auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if args.transport == "uml-loopback" else AUTH_TIMEOUT
+        max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if args.transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
+        serve_host(read_fd, write_fd, token, start, auth_timeout=auth_timeout, max_attempts=max_attempts)
         return result[0]
+
+    if args.transport == "uml-loopback":
+        with create_uml_loopback_listener() as listener:
+            serve_uml_loopback(listener, supervisor)
+        return 0
 
     fd = open_audio_device()
     try:
@@ -4534,9 +4777,283 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
-ORCHESTELLA_FEATURE_075ECF3760520CEB
+ORCHESTELLA_FEATURE_037105678B1AFCA6
     chmod 0755 "$1/usr/local/lib/orchestella/audio-relay.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/audio-relay.py.next" "$1/usr/local/lib/orchestella/audio-relay.py" || return 1
+    cat > "$1/usr/local/lib/orchestella/desktop-labwc-rc.xml.next" <<'ORCHESTELLA_FEATURE_6F144F7FAECB3A67' || return 1
+<?xml version="1.0" encoding="UTF-8"?>
+<labwc_config>
+  <theme>
+    <name>Adwaita</name>
+    <cornerRadius>8</cornerRadius>
+    <font place="ActiveTitle">Noto Sans:size=11:weight=bold</font>
+    <font place="InactiveTitle">Noto Sans:size=11</font>
+    <font place="Menu">Noto Sans:size=10</font>
+    <font place="MenuItem">Noto Sans:size=10</font>
+  </theme>
+
+  <windowRules>
+    <windowRule identifier="*" serverDecoration="yes" />
+  </windowRules>
+
+  <snapping>
+    <range>20</range>
+    <top>yes</top>
+    <bottom>yes</bottom>
+    <left>yes</left>
+    <right>yes</right>
+  </snapping>
+
+  <keyboard>
+    <default />
+    <!-- Window cycling -->
+    <keybind key="A-Tab">
+      <action name="NextWindow" />
+    </keybind>
+    <keybind key="A-S-Tab">
+      <action name="PreviousWindow" />
+    </keybind>
+
+    <!-- Window management -->
+    <keybind key="A-F4">
+      <action name="Close" />
+    </keybind>
+    <keybind key="W-q">
+      <action name="Close" />
+    </keybind>
+    <keybind key="W-m">
+      <action name="ToggleMaximize" />
+    </keybind>
+    <keybind key="W-Down">
+      <action name="Iconify" />
+    </keybind>
+    <keybind key="W-Up">
+      <action name="Maximize" />
+    </keybind>
+
+    <!-- Application launchers and menu -->
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="W-space">
+      <action name="ShowMenu" menu="root-menu" />
+    </keybind>
+    <keybind key="Super_L">
+      <action name="ShowMenu" menu="root-menu" />
+    </keybind>
+  </keyboard>
+
+  <mouse>
+    <default />
+    <!-- Titlebar touch & mouse window controls -->
+    <context name="Title">
+      <mousebind button="Left" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+      <mousebind button="Left" action="Drag">
+        <action name="Move" />
+      </mousebind>
+      <mousebind button="Left" action="DoubleClick">
+        <action name="ToggleMaximize" />
+      </mousebind>
+      <mousebind button="Right" action="Click">
+        <action name="ShowMenu" menu="client-menu" />
+      </mousebind>
+    </context>
+
+    <!-- Titlebar window control buttons for touch tapping -->
+    <context name="Close">
+      <mousebind button="Left" action="Click">
+        <action name="Close" />
+      </mousebind>
+    </context>
+
+    <context name="Maximize">
+      <mousebind button="Left" action="Click">
+        <action name="ToggleMaximize" />
+      </mousebind>
+    </context>
+
+    <context name="Iconify">
+      <mousebind button="Left" action="Click">
+        <action name="Iconify" />
+      </mousebind>
+    </context>
+
+    <!-- Window borders for resize gestures -->
+    <context name="Border">
+      <mousebind button="Left" action="Drag">
+        <action name="Resize" />
+      </mousebind>
+    </context>
+
+    <!-- Root desktop click context -->
+    <context name="Root">
+      <mousebind button="Right" action="Click">
+        <action name="ShowMenu" menu="root-menu" />
+      </mousebind>
+    </context>
+  </mouse>
+</labwc_config>
+ORCHESTELLA_FEATURE_6F144F7FAECB3A67
+    chmod 0644 "$1/usr/local/lib/orchestella/desktop-labwc-rc.xml.next" || return 1
+    mv "$1/usr/local/lib/orchestella/desktop-labwc-rc.xml.next" "$1/usr/local/lib/orchestella/desktop-labwc-rc.xml" || return 1
+    cat > "$1/usr/local/lib/orchestella/desktop-labwc-menu.xml.next" <<'ORCHESTELLA_FEATURE_AA1DEEF8F3A668CB' || return 1
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="DroidLayer Desktop">
+    <item label="Terminal (foot)">
+      <action name="Execute" command="foot" />
+    </item>
+    <item label="File Manager">
+      <action name="Execute" command="pcmanfm" />
+    </item>
+    <item label="Text Editor">
+      <action name="Execute" command="gedit" />
+    </item>
+    <item label="Web Browser">
+      <action name="Execute" command="firefox" />
+    </item>
+    <separator />
+    <item label="Toggle Fullscreen">
+      <action name="ToggleFullscreen" />
+    </item>
+    <item label="Reconfigure labwc">
+      <action name="Reconfigure" />
+    </item>
+    <separator />
+    <item label="Exit Desktop">
+      <action name="Exit" />
+    </item>
+  </menu>
+</openbox_menu>
+ORCHESTELLA_FEATURE_AA1DEEF8F3A668CB
+    chmod 0644 "$1/usr/local/lib/orchestella/desktop-labwc-menu.xml.next" || return 1
+    mv "$1/usr/local/lib/orchestella/desktop-labwc-menu.xml.next" "$1/usr/local/lib/orchestella/desktop-labwc-menu.xml" || return 1
+    cat > "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" <<'ORCHESTELLA_FEATURE_30564877BE9430A7' || return 1
+#!/usr/bin/pulseaudio -nF
+#
+# DroidLayer Minimal Headless Audio Sink Configuration (PulseAudio)
+# Milestone: Phase 3 (M3) - ADR-0013 & ADR-0018
+#
+# Performance & Footprint Guarantees:
+# - Resident memory footprint <= 15MB
+# - Cold startup time <= 500ms
+# - Zero D-Bus / udev / systemd / native-TCP overhead
+# - Fixed uncompressed PCM stream: 48000Hz, 16-bit signed LE, stereo, on 127.0.0.1:9104
+#
+
+.fail
+
+# 1. High-efficiency headless null sink (acts as master virtual audio sink)
+load-module module-null-sink sink_name=droidlayer_sink sink_properties=device.description="DroidLayer-Audio"
+set-default-sink droidlayer_sink
+
+# 2. Maintain a sink at all times so client applications never stall
+load-module module-always-sink
+
+# 3. Stream monitor output over simple-protocol-tcp (fixed 48kHz s16le stereo)
+# Monitored source: droidlayer_sink.monitor
+# Single second throughput: 48000 * 2 * 2 = 192,000 bytes/sec (~187.5 KB/s)
+load-module module-simple-protocol-tcp rate=48000 format=s16le channels=2 source=droidlayer_sink.monitor record=true port=9104 listen=127.0.0.1
+
+# 4. Standard local UNIX domain socket for guest desktop applications (Firefox, media players, foot)
+load-module module-native-protocol-unix
+
+.nofail
+ORCHESTELLA_FEATURE_30564877BE9430A7
+    chmod 0644 "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" || return 1
+    mv "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" "$1/usr/local/lib/orchestella/desktop-pulse-default.pa" || return 1
+    cat > "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" <<'ORCHESTELLA_FEATURE_D2C59B389702345D' || return 1
+#!/usr/bin/env bash
+# Orchestella One-Click Desktop Launch Script
+set -euo pipefail
+
+# 1. Initialize XDG Runtime Directory
+if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
+    CURRENT_UID="$(id -u)"
+    if [[ "$CURRENT_UID" -eq 0 && -d "/run/user/1000" ]]; then
+        export XDG_RUNTIME_DIR="/run/user/1000"
+    else
+        export XDG_RUNTIME_DIR="/run/user/$CURRENT_UID"
+    fi
+fi
+
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+# 2. Export Standard Wayland & Desktop Variables
+export WAYLAND_DISPLAY="wayland-0"
+export XDG_CURRENT_DESKTOP="labwc:wlroots"
+export XDG_SESSION_TYPE="wayland"
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland"
+export GDK_BACKEND="wayland"
+export SDL_VIDEODRIVER="wayland"
+export _JAVA_AWT_WM_NONREPARENTING=1
+
+# High-DPI Desktop Scaling (2.0x default for high density mobile displays)
+export GDK_SCALE="${GDK_SCALE:-2}"
+export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-32}"
+export QT_AUTO_SCREEN_SCALE_FACTOR=1
+
+# Source Mesa graphics acceleration configuration if available
+if [[ -f "/etc/profile.d/10-orchestella-graphics.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "/etc/profile.d/10-orchestella-graphics.sh"
+fi
+
+# 3. Launch droidlayer-display-agent in background if available
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+DISPLAY_AGENT_BIN="${SCRIPT_DIR}/../agent/display-agent"
+if [[ -x "$DISPLAY_AGENT_BIN" ]] && ! pgrep -f "display-agent" >/dev/null 2>&1; then
+    "$DISPLAY_AGENT_BIN" &
+fi
+
+# 4. Check if compositor is already running
+if pgrep -x labwc >/dev/null 2>&1; then
+    printf 'labwc compositor is already running.\n'
+    exit 0
+fi
+
+# 5. Background watcher to link orchestella-wayland socket
+(
+    for _ in $(seq 1 50); do
+        if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
+            ln -sf "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/orchestella-wayland" 2>/dev/null || true
+            break
+        fi
+        sleep 0.1
+    done
+) &
+
+# 6. Launch labwc Compositor
+# Check DRM/DRI availability; fallback to headless/pixman if no GPU DRM device
+if [[ ! -d "/dev/dri" ]] || [[ ! -e "/dev/dri/card0" ]]; then
+    export WLR_BACKENDS="${WLR_BACKENDS:-headless}"
+    export WLR_RENDERER="${WLR_RENDERER:-pixman}"
+fi
+
+# Ensure headless backend initializes at least one virtual output (Bug 1 fix)
+# Without this, wlroots headless backend creates 0 outputs, preventing window mapping
+if [[ "${WLR_BACKENDS:-}" =~ headless ]]; then
+    export WLR_HEADLESS_OUTPUTS="${WLR_HEADLESS_OUTPUTS:-1}"
+fi
+
+unset WAYLAND_DISPLAY
+if command -v labwc >/dev/null 2>&1; then
+    exec labwc "$@"
+elif command -v weston >/dev/null 2>&1; then
+    exec weston "$@"
+else
+    printf 'Error: neither labwc nor weston is installed. Run orchestella-desktop-setup.sh first.\n' >&2
+    exit 127
+fi
+ORCHESTELLA_FEATURE_D2C59B389702345D
+    chmod 0755 "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" || return 1
+    mv "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh" || return 1
 }
 
 install_guest_runtime_provisioner() {

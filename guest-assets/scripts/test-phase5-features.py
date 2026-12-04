@@ -1454,6 +1454,193 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("failed", bad["state"], bad)
         self.assertEqual("package-version-unsupported", bad["reason"])
 
+    def _configure_uml_baseline(self, distro_id="debian", version_id="13"):
+        (self.root / "etc/os-release").write_text(
+            f'ID={distro_id}\nVERSION_ID="{version_id}"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / "var/lib/orchestella/provision/state").write_text(
+            "version=2\nstatus=ready\nruntime=uml\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        self.fixture(services={"dbus.service": True, "orchestella-guest-agent.service": True})
+
+    def test_uml_desktop_labwc_supports_debian13_and_ubuntu2404_full_lifecycle(self):
+        for distro_id, version_id in (("debian", "13"), ("ubuntu", "24.04")):
+            with self.subTest(distro=distro_id, version=version_id):
+                self.setUp()
+                self._configure_uml_baseline(distro_id, version_id)
+                payload_dir = self.root / "usr/local/lib/orchestella"
+                payload_dir.mkdir(parents=True, exist_ok=True)
+                (payload_dir / "desktop-labwc-rc.xml").write_text(
+                    '<?xml version="1.0"?><labwc_config><!-- payload-rc --></labwc_config>\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                (payload_dir / "desktop-labwc-menu.xml").write_text(
+                    '<?xml version="1.0"?><openbox_menu><!-- payload-menu --></openbox_menu>\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                (payload_dir / "desktop-pulse-default.pa").write_text(
+                    "#!/usr/bin/pulseaudio -nF\n# payload-pulse\nload-module module-simple-protocol-tcp port=9104 listen=127.0.0.1\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+                rc, probed = self.ctl("probe", "desktop-labwc")
+                self.assertEqual(0, rc, probed)
+                self.assertTrue(probed["selectable"])
+                self.assertEqual(distro_id, probed["distro"])
+                self.assertEqual(version_id, probed["distro_version"])
+
+                rc, accepted = self.ctl("install", "desktop-labwc")
+                self.assertEqual(0, rc, accepted)
+                installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+                self.assertEqual("installed", installed["state"], installed)
+
+                display_unit = (self.root / "etc/systemd/system/orchestella-display-relay.service").read_text(encoding="utf-8")
+                audio_unit = (self.root / "etc/systemd/system/orchestella-audio-relay.service").read_text(encoding="utf-8")
+                self.assertIn("--transport uml-loopback", display_unit)
+                self.assertIn("audio-relay.py --user orchestella --transport uml-loopback", audio_unit)
+
+                user_home = self.root / "home" / "orchestella"
+                self.assertIn("payload-rc", (user_home / ".config/labwc/rc.xml").read_text(encoding="utf-8"))
+                self.assertIn("payload-menu", (user_home / ".config/labwc/menu.xml").read_text(encoding="utf-8"))
+                self.assertIn("payload-pulse", (user_home / ".config/pulse/default.pa").read_text(encoding="utf-8"))
+
+                rc, started = self.ctl("start", "desktop-labwc")
+                self.assertEqual(0, rc, started)
+                generation = started["generation"]
+                awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+                self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+                self.assertEqual("uml-loopback", awaiting["display_transport"])
+                self.assertEqual("verified", awaiting["capture"])
+                self.assertEqual("verified", awaiting["protocols"])
+                self.assertEqual("verified", awaiting["audio_relay"])
+                self.assertEqual("none", awaiting["audio_relay_reason"])
+
+                rc, ready = self.ctl("confirm-frame", "desktop-labwc", generation)
+                self.assertEqual(0, rc, ready)
+                self.assertEqual("ready", ready["state"])
+
+                rc, status = self.ctl("status", "desktop-labwc")
+                self.assertEqual(0, rc, status)
+                self.assertEqual("ready", status["state"])
+
+                rc, _ = self.ctl("stop", "desktop-labwc")
+                self.assertEqual(0, rc)
+                stopped = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+                self.assertEqual("installed", stopped["state"], stopped)
+
+                state_file = self.root / "var/lib/orchestella/features/desktop-labwc.json"
+                broken = json.loads(state_file.read_text(encoding="utf-8"))
+                broken.update(state="failed", phase="recovery-required", reason="interrupted")
+                state_file.write_text(json.dumps(broken), encoding="utf-8")
+                rc, recovered = self.ctl("recover", "desktop-labwc")
+                self.assertEqual(0, rc, recovered)
+                self.assertEqual("installed", recovered["state"])
+                self.assertEqual("recovered", recovered["phase"])
+
+    def test_uml_desktop_preserves_dw08_decoupled_audio_failure(self):
+        self._configure_uml_baseline("ubuntu", "24.04")
+        rc, accepted = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, accepted)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        self.fixture(fail_on="orchestella-desktop-pulseaudio.service", no_audio_endpoint=True)
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        self.assertEqual("unverified", awaiting["audio_relay"])
+        self.assertEqual("pulseaudio-start-failed", awaiting["audio_relay_reason"])
+        rc, ready = self.ctl("confirm-frame", "desktop-labwc", started["generation"])
+        self.assertEqual(0, rc, ready)
+        self.assertEqual("ready", ready["state"])
+
+    def test_uml_provisions_orchestella_user_idempotently_and_respects_existing_identity(self):
+        self._configure_uml_baseline("ubuntu", "24.04")
+        marker = self.root / "etc/orchestella/instance-user"
+        marker.unlink(missing_ok=True)
+        (self.root / "etc/passwd").write_text("root:x:0:0::/root:/bin/bash\n", encoding="utf-8", newline="\n")
+
+        rc, probed = self.ctl("probe", "desktop-labwc")
+        self.assertEqual(0, rc, probed)
+        self.assertEqual("planned", probed["state"])
+
+        rc, accepted = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, accepted)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        self.assertEqual("orchestella", installed["user"])
+        self.assertTrue(marker.is_file())
+        self.assertEqual("orchestella\n", marker.read_text(encoding="ascii"))
+        if os.name == "posix":
+            self.assertEqual(0o600, marker.stat().st_mode & 0o777)
+        passwd_text = (self.root / "etc/passwd").read_text(encoding="utf-8")
+        self.assertIn("orchestella:x:1000:1000:", passwd_text)
+        runtime_dir = self.root / "run/user/1000/orchestella"
+        self.assertTrue(runtime_dir.is_dir())
+        if os.name == "posix":
+            self.assertEqual(0o700, runtime_dir.stat().st_mode & 0o777)
+        commands = (self.root / "commands.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"useradd"', commands)
+
+        # Idempotent re-install preserves identity and succeeds.
+        rc, repeated = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, repeated)
+        self.assertEqual("installed", repeated["state"])
+        self.assertEqual("orchestella\n", marker.read_text(encoding="ascii"))
+
+        # Existing custom identity on UML is respected idempotently without calling useradd.
+        self.setUp()
+        self._configure_uml_baseline("ubuntu", "24.04")
+        self.identity("developer", uid=1001, gid=1001)
+        rc, accepted = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, accepted)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        self.assertEqual("developer", installed["user"])
+        self.assertEqual("developer\n", (self.root / "etc/orchestella/instance-user").read_text(encoding="ascii"))
+        self.assertNotIn('"useradd"', (self.root / "commands.jsonl").read_text(encoding="utf-8"))
+        self.assertTrue((self.root / "run/user/1001/orchestella").is_dir())
+
+        # Unsafe instance-user still fails closed even on UML.
+        self.setUp()
+        self._configure_uml_baseline("ubuntu", "24.04")
+        (self.root / "etc/orchestella/instance-user").write_text("root\n", encoding="ascii", newline="\n")
+        rc, refused = self.ctl("install", "desktop-labwc")
+        self.assertNotEqual(0, rc)
+        self.assertEqual("ordinary-user-action-required", refused["reason"])
+
+    def test_qemu_non_uml_keeps_strict_distro_and_missing_identity_gates(self):
+        (self.root / "etc/os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8", newline="\n")
+        rc, value = self.ctl("probe", "desktop-labwc")
+        self.assertNotEqual(0, rc)
+        self.assertEqual("unsupported-distro", value["reason"])
+
+        (self.root / "etc/os-release").write_text('ID=debian\nVERSION_ID="13"\n', encoding="utf-8", newline="\n")
+        (self.root / "etc/orchestella/instance-user").unlink()
+        rc, value = self.ctl("install", "desktop-labwc")
+        self.assertNotEqual(0, rc)
+        self.assertEqual("ordinary-user-action-required", value["reason"])
+        self.assertFalse((self.root / "commands.jsonl").exists())
+
+    def test_uml_ubuntu_uses_noble_minimum_package_versions(self):
+        self._configure_uml_baseline("ubuntu", "24.04")
+        rc, accepted = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, accepted)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        commands = (self.root / "commands.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"0.7.1"', commands)
+        self.assertIn('"0.7.2"', commands)
+        self.assertIn('"0.3.0"', commands)
+        self.assertNotIn('"0.8.3"', commands)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

@@ -67,8 +67,11 @@ final class AudioRelayScriptTest {
                 "backend host must be pinned to loopback");
         assertTrue(content.contains("AUDIO_BACKEND_PORT = 9104"),
                 "backend port must stay the fixed 9104 simple-protocol endpoint");
+        assertTrue(content.contains("UML_LOOPBACK_HOST = \"127.0.0.1\""),
+                "UML loopback listener host must be pinned to 127.0.0.1");
+        assertTrue(content.contains("UML_LOOPBACK_PORT = 65355"),
+                "UML loopback listener port must stay the fixed 65355 endpoint");
         assertFalse(content.contains("0.0.0.0"), "audio relay must never reference a wildcard address");
-        assertFalse(content.contains("socket.bind("), "audio relay must not create any listener");
         assertFalse(content.contains("module-simple-protocol-tcp"),
                 "audio relay must not touch pulseaudio configuration semantics");
     }
@@ -76,7 +79,8 @@ final class AudioRelayScriptTest {
     @Test
     void audioRelayKeepsTokenAuthAndPrivilegeDropSkeleton() throws IOException {
         String content = audioRelayScript();
-        assertTrue(content.contains("/etc/droidlayer/bridge.token"), "token path must stay fixed");
+        assertTrue(content.contains("/etc/droidlayer/bridge.token"), "QEMU/AVF token path must stay fixed");
+        assertTrue(content.contains("/run/orchestella/bridge.token"), "UML token path must stay fixed");
         assertTrue(content.contains("hmac.compare_digest"), "token comparison must be constant time");
         assertTrue(content.contains("def launch_worker"), "root supervisor must exec a dropped-privilege worker");
         assertTrue(content.contains("extra_groups=()"), "worker exec must clear supplementary groups");
@@ -86,11 +90,12 @@ final class AudioRelayScriptTest {
     }
 
     @Test
-    void audioRelayHasNoVsockTransportThisTicket() throws IOException {
-        // AVF vsock audio is explicitly out of G-05 (recorded for the device window, G-08).
+    void audioRelaySupportsVirtioAndUmlLoopbackWithoutVsock() throws IOException {
+        // AVF vsock audio remains out of scope; W04.03 adds fixed 127.0.0.1:65355 uml-loopback transport.
         String content = audioRelayScript();
-        assertFalse(content.contains("AF_VSOCK"), "audio relay must not open a vsock transport in G-05");
-        assertFalse(content.contains("--transport"), "audio relay must not expose a transport override");
+        assertFalse(content.contains("AF_VSOCK"), "audio relay must not open a vsock transport");
+        assertTrue(content.contains("choices=(\"virtio\", \"uml-loopback\")"),
+                "audio relay --transport must only allow virtio and uml-loopback");
     }
 
     @Test

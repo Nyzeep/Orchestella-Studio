@@ -203,4 +203,58 @@ class DesktopEntryPolicyTest {
             DesktopEntryPolicy.setQaExperimentalZrleEnabled(false)
         }
     }
+
+    @Test
+    fun umlRfbCapabilityMatrixGatesQaDesktopEntryWhilePublicEntryStaysFalse() {
+        assertFalse(DesktopEntryPolicy.supportsDesktop())
+        val umlWithoutRfb = io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix.from(
+            io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.builder(
+                io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            ).terminal(true).bridge(true).build(),
+            io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix.USER_MODE_KERNEL_ALLOWED_CAPABILITIES,
+        )
+        val umlWithRfb = io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix.from(
+            io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.builder(
+                io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            ).terminal(true).bridge(true)
+                .display(io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.DisplayTransport.RFB)
+                .build(),
+            io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix.USER_MODE_KERNEL_ALLOWED_CAPABILITIES,
+        )
+
+        assertFalse(umlWithoutRfb.supportsRfbDisplay())
+        assertTrue(umlWithRfb.supportsRfbDisplay())
+        assertFalse(
+            DesktopEntryPolicy.canLaunchDesktopInQa(
+                instanceRunning = true,
+                isolatedQaBuild = true,
+                qaSwitchEnabled = true,
+                supportsRfbDisplay = umlWithoutRfb.supportsRfbDisplay(),
+            ),
+        )
+        assertFalse(
+            DesktopEntryPolicy.canLaunchDesktopInQa(
+                instanceRunning = true,
+                isolatedQaBuild = false,
+                qaSwitchEnabled = true,
+                supportsRfbDisplay = umlWithRfb.supportsRfbDisplay(),
+            ),
+        )
+        assertFalse(
+            DesktopEntryPolicy.canLaunchDesktopInQa(
+                instanceRunning = true,
+                isolatedQaBuild = true,
+                qaSwitchEnabled = false,
+                supportsRfbDisplay = umlWithRfb.supportsRfbDisplay(),
+            ),
+        )
+        assertTrue(
+            DesktopEntryPolicy.canLaunchDesktopInQa(
+                instanceRunning = true,
+                isolatedQaBuild = true,
+                qaSwitchEnabled = true,
+                supportsRfbDisplay = umlWithRfb.supportsRfbDisplay(),
+            ),
+        )
+    }
 }

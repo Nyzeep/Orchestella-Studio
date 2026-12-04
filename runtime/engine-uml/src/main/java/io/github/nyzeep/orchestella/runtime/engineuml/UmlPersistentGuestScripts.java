@@ -154,11 +154,20 @@ final class UmlPersistentGuestScripts {
                 expected=$(printf 'F1:%s:%s:%s' "$nonce" "$port" "$token" | @BUSYBOX@ sha256sum)
                 [ "$proof" = "${expected%% *}" ] || exit 1
                 printf 'OK\\n'
-                @BUSYBOX@ nc -w 60 127.0.0.1 "$port"
+                case "$port" in
+                    @DISPLAY_RELAY_PORT@|@AUDIO_RELAY_PORT@)
+                        @BUSYBOX@ nc 127.0.0.1 "$port"
+                        ;;
+                    *)
+                        @BUSYBOX@ nc -w 60 127.0.0.1 "$port"
+                        ;;
+                esac
                 """
                 .replace("@SHELL@", shellShebang)
                 .replace("@BUSYBOX@", busyboxBin)
-                .replace("@RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_RELAY_PORT));
+                .replace("@RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_RELAY_PORT))
+                .replace("@DISPLAY_RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT))
+                .replace("@AUDIO_RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT));
     }
 
     private static String loginShellScript(

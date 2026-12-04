@@ -451,6 +451,23 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     private Socket connectGuest(PortForwardingRule rule) throws IOException {
+        return connectAuthenticatedGuest(rule.guestPort(), false);
+    }
+
+    /**
+     * Opens an authenticated guest loopback TCP stream for internal engine channels (such as
+     * display or audio relays), clearing the handshake read timeout and enabling TCP_NODELAY for
+     * long-lived streaming.
+     */
+    Socket openAuthenticatedGuestLoopback(int guestPort) throws IOException {
+        if (guestPort <= 0 || guestPort > 65535 || guestPort == UmlNetworkProfile.GUEST_RELAY_PORT) {
+            throw new IllegalArgumentException("invalid UML guest loopback port: " + guestPort);
+        }
+        return connectAuthenticatedGuest(guestPort, true);
+    }
+
+    private Socket connectAuthenticatedGuest(int guestPort, boolean lowLatencyStream)
+            throws IOException {
         final Attempt active;
         synchronized (lock) {
             if (closed || attempt == null || !attempt.ready || attempt.cancelled) {
@@ -458,12 +475,25 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             }
             active = attempt;
         }
-        Socket connection = authenticate(active.relayPort, rule.guestPort());
-        synchronized (lock) {
-            if (attempt == active && !active.cancelled && !closed) return connection;
+        Socket connection = authenticate(active.relayPort, guestPort);
+        boolean handedOff = false;
+        try {
+            if (lowLatencyStream) {
+                connection.setSoTimeout(0);
+                connection.setTcpNoDelay(true);
+            }
+            synchronized (lock) {
+                if (attempt == active && !active.cancelled && !closed) {
+                    handedOff = true;
+                    return connection;
+                }
+            }
+            throw new IOException("UML loopback forwarding relay replaced");
+        } finally {
+            if (!handedOff) {
+                closeQuietly(connection);
+            }
         }
-        closeQuietly(connection);
-        throw new IOException("UML loopback forwarding relay replaced");
     }
 
     private Socket authenticate(int port, Integer guestPort) throws IOException {
@@ -584,7 +614,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     public boolean supportsRule(PortForwardingRule rule) {
         return rule.protocol() == Protocol.TCP && LOOPBACK.equals(rule.bindAddress())
                 && !PortForwardingRule.isReservedHostPort(rule.hostPort())
-                && rule.guestPort() != UmlNetworkProfile.GUEST_RELAY_PORT;
+                && !UmlNetworkProfile.isInternalRelayPort(rule.guestPort());
     }
 
     @Override

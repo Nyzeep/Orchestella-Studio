@@ -34,6 +34,11 @@ public class GuestFeatureBundleExtractorTest {
         String profilectlPyText = new String(profilectlPy.content(), StandardCharsets.UTF_8);
         assertTrue(profilectlPyText.contains("orchestella-guest-agent.service"));
         assertTrue(profilectlPyText.contains("self.installed_packages()"));
+
+        assertEquals(0644, bundle.byName().get("desktop-labwc-rc.xml").modeOctal());
+        assertEquals(0644, bundle.byName().get("desktop-labwc-menu.xml").modeOctal());
+        assertEquals(0644, bundle.byName().get("desktop-pulse-default.pa").modeOctal());
+        assertEquals(0755, bundle.byName().get("orchestella-desktop-launch.sh").modeOctal());
     }
 
     @Test

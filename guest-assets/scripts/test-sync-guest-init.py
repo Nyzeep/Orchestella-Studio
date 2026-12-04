@@ -24,6 +24,8 @@ inputs = [
     "features/profilectl", "features/profilectl.py", "features/inputs.json",
     "features/bootstrap-python.sh", "features/feature-session.py", "features/rootless-probe.py",
     "display/display-relay.py", "audio/audio-relay.py",
+    "scripts/desktop/labwc/rc.xml", "scripts/desktop/labwc/menu.xml",
+    "scripts/desktop/pulseaudio/default.pa", "scripts/orchestella-desktop-launch.sh",
 ]
 
 

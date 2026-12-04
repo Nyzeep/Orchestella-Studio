@@ -17,7 +17,9 @@ object GuestFeatureSessionPolicy {
         "docker-engine",
     )
     private val UBUNTU_QEMU_PROFILES = listOf("podman", "code-server")
-    private val UML_QA_DEBIAN_PROFILES = listOf("docker-engine")
+    private val UML_QA_DEBIAN_PROFILES = listOf("desktop-labwc", "docker-engine")
+    private val UML_QA_UBUNTU_PROFILES = listOf("desktop-labwc")
+    private val DESKTOP_READY_STATES = setOf("installed", "starting", "awaiting-frame", "ready")
 
     /**
      * Returns the ordered list of guest feature profile IDs permitted on [GuestFeaturesActivity]
@@ -33,13 +35,13 @@ object GuestFeatureSessionPolicy {
         val normalizedDistro = distroId?.trim()?.lowercase().orEmpty()
         if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
             val normalizedKernel = kernelProfile?.trim()?.lowercase().orEmpty()
-            return if (isolatedQaFullProfileEnabled &&
-                normalizedDistro == "debian" &&
-                normalizedKernel == "full-smp-arm64"
-            ) {
-                UML_QA_DEBIAN_PROFILES
-            } else {
-                emptyList()
+            if (!isolatedQaFullProfileEnabled || normalizedKernel != "full-smp-arm64") {
+                return emptyList()
+            }
+            return when (normalizedDistro) {
+                "debian" -> UML_QA_DEBIAN_PROFILES
+                "ubuntu" -> UML_QA_UBUNTU_PROFILES
+                else -> emptyList()
             }
         }
         return when (normalizedDistro) {
@@ -48,6 +50,10 @@ object GuestFeatureSessionPolicy {
             else -> emptyList()
         }
     }
+
+    /** Returns true when guest desktop feature state allows host RFB display attachment. */
+    @JvmStatic
+    fun isDesktopFeatureReadyState(state: String?): Boolean = state in DESKTOP_READY_STATES
 
     /** Formats a guest control-bridge rejection with actionable host-network context. */
     @JvmStatic

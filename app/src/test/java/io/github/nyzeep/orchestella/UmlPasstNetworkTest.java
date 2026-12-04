@@ -78,6 +78,51 @@ public final class UmlPasstNetworkTest {
         assertFalse(network.supportsRule(rule("compile-s", Protocol.TCP, 3633, 3633, false)));
         assertFalse(network.supportsRule(rule(
                 "relay", Protocol.TCP, 18080, UmlNetworkProfile.GUEST_RELAY_PORT, false)));
+        assertFalse(network.supportsRule(rule(
+                "display-relay", Protocol.TCP, 18081, UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT, false)));
+        assertFalse(network.supportsRule(rule(
+                "audio-relay", Protocol.TCP, 18082, UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT, false)));
+    }
+
+    @Test(timeout = 15000)
+    public void openAuthenticatedGuestLoopbackAuthenticatesAndClearsSocketTimeoutForStreaming()
+            throws Exception {
+        Path runtimeDir = tmp.newFolder("runtime-internal-loopback").toPath();
+        Path netRoot = tmp.newFolder("network-internal-loopback").toPath();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            FakeRouteMonitor routes = new FakeRouteMonitor("wifi-net", "8.8.8.8");
+            UmlPasstNetwork network = new UmlPasstNetwork(
+                    runtimeDir, netRoot, "inst-loopback", TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
+                    routes);
+            try {
+                assertThrows(IOException.class, () ->
+                        network.openAuthenticatedGuestLoopback(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT));
+                assertThrows(IllegalArgumentException.class, () ->
+                        network.openAuthenticatedGuestLoopback(UmlNetworkProfile.GUEST_RELAY_PORT));
+                assertThrows(IllegalArgumentException.class, () ->
+                        network.openAuthenticatedGuestLoopback(0));
+
+                network.restoreBeforePublish();
+                network.start();
+                awaitStatus(network, UmlPasstNetwork.Status.READY, 5_000L);
+
+                try (Socket displaySocket = network.openAuthenticatedGuestLoopback(
+                        UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT)) {
+                    assertEquals("streaming socket must clear auth timeout", 0, displaySocket.getSoTimeout());
+                    assertTrue("streaming socket must enable TCP_NODELAY", displaySocket.getTcpNoDelay());
+                    displaySocket.getOutputStream().write("ping\n".getBytes(StandardCharsets.US_ASCII));
+                    displaySocket.getOutputStream().flush();
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(displaySocket.getInputStream(), StandardCharsets.US_ASCII));
+                    assertEquals("guest:" + UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT, reader.readLine());
+                }
+            } finally {
+                network.closeAfterGuestExit();
+            }
+        }
     }
 
     @Test(timeout = 15000)

@@ -7,6 +7,14 @@ public final class UmlNetworkProfile {
     public static final String GUEST_GATEWAY = "10.0.2.2";
     public static final String GUEST_DNS = "10.0.2.3";
     public static final int GUEST_RELAY_PORT = 65353;
+    public static final int GUEST_DISPLAY_RELAY_PORT = 65354;
+    public static final int GUEST_AUDIO_RELAY_PORT = 65355;
+
+    public static boolean isInternalRelayPort(int port) {
+        return port == GUEST_RELAY_PORT
+                || port == GUEST_DISPLAY_RELAY_PORT
+                || port == GUEST_AUDIO_RELAY_PORT;
+    }
 
     private UmlNetworkProfile() {}
 }

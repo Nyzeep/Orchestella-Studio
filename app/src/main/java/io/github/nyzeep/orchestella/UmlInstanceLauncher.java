@@ -3,16 +3,21 @@ package io.github.nyzeep.orchestella;
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.util.Log;
+import io.github.nyzeep.orchestella.audio.StreamConnection;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeControl;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeHandshake;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayControl;
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine;
 import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
+import io.github.nyzeep.orchestella.runtime.contract.display.RfbDisplayChannel;
 import io.github.nyzeep.orchestella.runtime.engineuml.CpioNewcToolExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlBootPlan;
@@ -24,6 +29,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceBudget;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlNetworkProfile;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessFactory;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessHandle;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlReadinessTracker;
@@ -40,6 +46,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -76,6 +83,7 @@ import java.util.stream.Collectors;
  * strictly as read-only input.
  */
 public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserModeKernelLaunch {
+    private static final String TAG = "OrchestellaUmlLauncher";
     static final String ALPINE_MINIROOTFS_RESOURCE = UmlKernelAssets.FastProfile.ROOTFS_TAR;
     static final String KERNEL_LIBRARY_NAME = "libuml_kernel.so";
     static final String STUB_LIBRARY_NAME = "libuml_stub.so";
@@ -788,6 +796,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             baseStageTrace.onGate(ProductionStageRecorder.Stage.RUN_RETURNED);
 
             Path sessionTempDir = persistentVolumeMode ? bootCredsDir : ephemeralRootDir;
+            final UmlPasstNetwork sessionNetwork = network;
+            RfbDisplayChannel.StreamConnector displayConnector =
+                    (sessionNetwork != null && parameters.bridgeToken != null)
+                            ? () -> openUmlDisplayStreams(sessionNetwork)
+                            : null;
             Session session = new Session(
                     parameters.instanceId,
                     generation,
@@ -806,11 +819,46 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     channelsCloseTimeoutMs,
                     DEFAULT_TERMINATE_GRACE_MS,
                     DEFAULT_CLOSE_GRACE_MS,
-                    kernelProfileId);
+                    kernelProfileId,
+                    displayConnector,
+                    parameters.bridgeToken,
+                    DesktopEntryPolicy::isQaDesktopEntryEnabled);
             registeredSession = session;
 
             try {
                 if (network != null) network.restoreBeforePublish();
+                if (network != null && parameters.bridgeToken != null) {
+                    AudioHostRelay audioRelay = null;
+                    boolean attached = false;
+                    try {
+                        String audioGeneration = (generation != null && !generation.isBlank())
+                                ? generation
+                                : UUID.randomUUID().toString();
+                        String audioSocketName = audioConsumerSocketName(parameters.instanceId, audioGeneration);
+                        audioRelay = AudioHostRelay.forConsumerSocket(
+                                audioSocketName,
+                                () -> openUmlAudioStream(sessionNetwork, session),
+                                parameters.bridgeToken,
+                                (event, detail) -> Log.d(TAG, "audio event=" + event));
+                        if (audioRelay.isListening()) {
+                            audioRelay.start();
+                            session.attachAudioRelay(audioRelay, audioSocketName);
+                            attached = true;
+                        } else {
+                            Log.w(TAG, "audio-relay-unavailable listener-not-bound");
+                        }
+                    } catch (RuntimeException | Error unavailable) {
+                        Log.w(TAG, "audio-relay-unavailable " + unavailable.getClass().getSimpleName());
+                    } finally {
+                        if (!attached && audioRelay != null) {
+                            try {
+                                audioRelay.close();
+                            } catch (RuntimeException ignored) {
+                                // Best-effort cleanup of unattached UML audio listener.
+                            }
+                        }
+                    }
+                }
                 ExecutionSessionRegistry.register(parameters.instanceId, session);
                 timeline.mark(LaunchTimeline.Stage.SESSION_REGISTERED);
                 return session;
@@ -1328,6 +1376,69 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         return resolved != null ? resolved : "alpine";
     }
 
+    static String audioConsumerSocketName(String instanceId, String launchGeneration) {
+        return QemuInstanceLauncher.audioConsumerSocketName(instanceId, launchGeneration);
+    }
+
+    private static RfbDisplayChannel.Streams openUmlDisplayStreams(UmlPasstNetwork network)
+            throws IOException {
+        Socket socket = network.openAuthenticatedGuestLoopback(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT);
+        try {
+            return new RfbDisplayChannel.Streams(
+                    socket.getInputStream(), socket.getOutputStream(), socket);
+        } catch (IOException | RuntimeException failure) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // Best-effort cleanup of opened loopback socket.
+            }
+            throw failure;
+        }
+    }
+
+    private static StreamConnection openUmlAudioStream(UmlPasstNetwork network, Session session)
+            throws IOException {
+        if (session.closed.get()) {
+            throw new IOException("UML session closed");
+        }
+        network.start();
+        Socket socket = network.openAuthenticatedGuestLoopback(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT);
+        return new SocketStreamConnection(socket);
+    }
+
+    private static final class SocketStreamConnection implements StreamConnection {
+        private final Socket socket;
+
+        SocketStreamConnection(Socket socket) {
+            this.socket = Objects.requireNonNull(socket, "socket");
+        }
+
+        @Override
+        public InputStream inputStream() throws IOException {
+            return socket.getInputStream();
+        }
+
+        @Override
+        public OutputStream outputStream() throws IOException {
+            return socket.getOutputStream();
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                socket.shutdownInput();
+            } catch (IOException | RuntimeException ignored) {
+                // Best-effort half-close to wake blocked stream reads.
+            }
+            try {
+                socket.shutdownOutput();
+            } catch (IOException | RuntimeException ignored) {
+                // Best-effort half-close before closing the socket.
+            }
+            socket.close();
+        }
+    }
+
     static RuntimeProcessSupervisor.StopResult mapStopResult(UmlRuntimeSupervisor.StopResult result) {
         return switch (result) {
             case CONFIRMED -> RuntimeProcessSupervisor.StopResult.CONFIRMED;
@@ -1352,6 +1463,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private final long terminateGraceMs;
         private final long closeGraceMs;
         private final UmlRuntimeSupervisor supervisor;
+        private final RfbDisplaySession displayChannel;
+        private final BooleanSupplier qaDesktopSwitchProvider;
 
         private final Object bridgeLock = new Object();
         private final AtomicBoolean bridgeServing = new AtomicBoolean(false);
@@ -1363,6 +1476,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private volatile boolean kernelPowerDownObserved;
         private BridgeClient bridgeClient;
         private volatile BridgeControl.Clipboard clipboardBridge;
+        private volatile AudioHostRelay audioRelay;
+        private volatile String audioConsumerSocketName;
+        private volatile boolean desktopFeatureReady;
 
         Session(
                 String instanceId,
@@ -1420,6 +1536,52 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 long terminateGraceMs,
                 long closeGraceMs,
                 String kernelProfile) {
+            this(
+                    instanceId,
+                    generation,
+                    handle,
+                    network,
+                    ephemeralRootDir,
+                    reservationRegistry,
+                    reservation,
+                    instanceBudget,
+                    memoryLease,
+                    readinessTracker,
+                    timeline,
+                    baseStageTrace,
+                    monotonicNanos,
+                    forceWaitMs,
+                    channelsCloseTimeoutMs,
+                    terminateGraceMs,
+                    closeGraceMs,
+                    kernelProfile,
+                    null,
+                    null,
+                    DesktopEntryPolicy::isQaDesktopEntryEnabled);
+        }
+
+        Session(
+                String instanceId,
+                String generation,
+                UmlProcessHandle handle,
+                UmlPasstNetwork network,
+                Path ephemeralRootDir,
+                UmlRootReservationRegistry reservationRegistry,
+                UmlRootReservationRegistry.Reservation reservation,
+                UmlInstanceBudget instanceBudget,
+                UmlInstanceBudget.MemoryLease memoryLease,
+                UmlReadinessTracker readinessTracker,
+                LaunchTimeline timeline,
+                LaunchStageObserver baseStageTrace,
+                LongSupplier monotonicNanos,
+                long forceWaitMs,
+                long channelsCloseTimeoutMs,
+                long terminateGraceMs,
+                long closeGraceMs,
+                String kernelProfile,
+                RfbDisplayChannel.StreamConnector displayConnector,
+                String displayToken,
+                BooleanSupplier qaDesktopSwitchProvider) {
             this.instanceId = instanceId;
             this.generation = generation;
             this.kernelProfile = kernelProfile;
@@ -1432,10 +1594,18 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             this.channelsCloseTimeoutMs = channelsCloseTimeoutMs;
             this.terminateGraceMs = terminateGraceMs;
             this.closeGraceMs = closeGraceMs;
+            this.qaDesktopSwitchProvider =
+                    qaDesktopSwitchProvider != null
+                            ? qaDesktopSwitchProvider
+                            : DesktopEntryPolicy::isQaDesktopEntryEnabled;
+            this.displayChannel =
+                    (displayConnector != null && BridgeHandshake.isCanonicalToken(displayToken))
+                            ? new RfbDisplaySession(displayConnector, displayToken, this::bridgeClient)
+                            : null;
             this.stageObserver = new GenerationAwareStageObserver(baseStageTrace);
             this.supervisor = new UmlRuntimeSupervisor(
                     handle,
-                    this::closeBridgeQuietly,
+                    this::closeChannelsQuietly,
                     () -> {
                         if (network != null) network.closeAfterGuestExit();
                         try {
@@ -1468,7 +1638,26 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             }
         }
 
-        private void closeBridgeQuietly() {
+        private void closeChannelsQuietly() {
+            closed.set(true);
+            desktopFeatureReady = false;
+            AudioHostRelay relay = audioRelay;
+            audioRelay = null;
+            audioConsumerSocketName = null;
+            if (relay != null) {
+                try {
+                    relay.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort teardown of UML audio relay before network shutdown.
+                }
+            }
+            if (displayChannel != null) {
+                try {
+                    displayChannel.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort teardown of UML RFB display channel before network shutdown.
+                }
+            }
             BridgeClient client;
             synchronized (bridgeLock) {
                 client = this.bridgeClient;
@@ -1491,6 +1680,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+
+        void attachAudioRelay(AudioHostRelay relay, String consumerSocketName) {
+            this.audioRelay = relay;
+            this.audioConsumerSocketName = consumerSocketName;
         }
 
         UmlReadinessTracker readinessTracker() {
@@ -1528,12 +1722,65 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         }
 
         @Override
+        public DisplayControl displayControl() {
+            return displayChannel;
+        }
+
+        @Override
+        public DisplayChannel displayChannel() {
+            return displayChannel;
+        }
+
+        @Override
+        public String audioConsumerSocketName() {
+            return audioConsumerSocketName;
+        }
+
+        @Override
+        public boolean connectDisplay(boolean keyboard, boolean unicodeText, boolean pointer) {
+            return connectDisplayInternal(keyboard, unicodeText, pointer, false);
+        }
+
+        @Override
+        public boolean reconnectDisplay(boolean keyboard, boolean unicodeText, boolean pointer) {
+            return connectDisplayInternal(keyboard, unicodeText, pointer, true);
+        }
+
+        private boolean connectDisplayInternal(
+                boolean keyboard, boolean unicodeText, boolean pointer, boolean force) {
+            if (displayChannel == null || closed.get()) {
+                return false;
+            }
+            if (network != null) {
+                network.start();
+            }
+            return displayChannel.connect(
+                    new RfbDisplayChannel.InputCapabilities(keyboard, unicodeText, pointer), force);
+        }
+
+        @Override
+        public String displayStatus() {
+            return displayChannel == null ? "显示数据面不可用" : displayChannel.message();
+        }
+
+        @Override
+        public void markDesktopFeatureReady(boolean ready) {
+            this.desktopFeatureReady = ready;
+        }
+
+        @Override
         public FullLinuxContract.CapabilityMatrix capabilityMatrix() {
+            boolean rfbReady = displayChannel != null
+                    && qaDesktopSwitchProvider.getAsBoolean()
+                    && desktopFeatureReady;
             SessionCapabilities declaration =
                     SessionCapabilities.builder(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
                             .ownership(SessionCapabilities.Ownership.RUNTIME_OWNED)
                             .terminal(true)
                             .bridge(true)
+                            .display(rfbReady
+                                    ? SessionCapabilities.DisplayTransport.RFB
+                                    : SessionCapabilities.DisplayTransport.NONE)
                             .portForwarding(portForwardingEngine() != null)
                             .build();
             return FullLinuxContract.CapabilityMatrix.from(
@@ -1778,7 +2025,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         monotonicNanos.getAsLong());
                 return;
             }
-            if (network != null) network.start();
+            if (network != null && !closed.get()) {
+                network.start();
+            }
+            AudioHostRelay relay = this.audioRelay;
+            if (relay != null && !closed.get()) {
+                relay.reconnectTransport();
+            }
             long nowNanos = monotonicNanos.getAsLong();
             boolean firstPrompt = !readinessTracker.snapshot().shellPromptObserved();
             boolean promoted = readinessTracker.markShellReady(generation, nowNanos);

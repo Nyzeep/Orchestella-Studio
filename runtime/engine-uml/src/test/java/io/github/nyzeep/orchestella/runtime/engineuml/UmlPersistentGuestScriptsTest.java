@@ -65,4 +65,19 @@ public final class UmlPersistentGuestScriptsTest {
         assertTrue(unit.contains("/var/lib/orchestella/provision/state"));
         assertTrue(unit.contains("runtime=uml"));
     }
+
+    @Test
+    public void forwardConnectionScriptDisablesIdleTimeoutOnlyForInternalDisplayAndAudioRelays() {
+        for (String script : new String[] {
+                UmlPersistentGuestScripts.forwardConnectionScript(),
+                UmlPersistentGuestScripts.debianForwardConnectionScript()
+        }) {
+            assertTrue("script must special-case display and audio relay ports",
+                    script.contains("65354|65355"));
+            assertTrue("long-lived internal display/audio stream must omit -w 60",
+                    script.contains("nc 127.0.0.1 \"$port\""));
+            assertTrue("ordinary user port forwards must retain -w 60 idle timeout",
+                    script.contains("nc -w 60 127.0.0.1 \"$port\""));
+        }
+    }
 }

@@ -74,12 +74,27 @@ public final class FullLinuxContractTest {
                         EnumSet.of(FullLinuxContract.Capability.HARDWARE_ACCELERATION)),
                 "UML cannot claim hardware acceleration");
 
+        FullLinuxContract.CapabilityMatrix umlWithRfb = new FullLinuxContract.CapabilityMatrix(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                EnumSet.of(FullLinuxContract.Capability.GRAPHICS_RFB));
+        assertTrue(umlWithRfb.supportsRfbDisplay(), "UML structurally allows verified RFB display");
+        assertFalse(umlWithRfb.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND),
+                "UML RFB never claims Wayland");
+        assertEquals("RFB 显示（UML 私有回环）", umlWithRfb.graphicsBadge(), "UML RFB graphics badge");
+
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new FullLinuxContract.CapabilityMatrix(
                         FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
-                        EnumSet.of(FullLinuxContract.Capability.GRAPHICS_RFB)),
-                "UML cannot claim unsupported graphics capability");
+                        EnumSet.of(FullLinuxContract.Capability.GRAPHICS_WAYLAND)),
+                "UML cannot claim unsupported Wayland graphics capability");
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new FullLinuxContract.CapabilityMatrix(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        EnumSet.of(FullLinuxContract.Capability.AUDIO_OUTPUT)),
+                "UML cannot claim unsupported audio capability");
     }
 
     private static void assertTrue(boolean condition, String description) {

@@ -221,9 +221,15 @@ class PolicyBoundaryTests(unittest.TestCase):
     """Synthetic OS metadata tests: policy proof only, not real guest directory ownership."""
     def test_fixed_cli_rejects_path_overrides_transport_and_privileged_or_unknown_users(self):
         for args in (("--token-file", "/tmp/sentinel"), ("--device", "/tmp/sentinel"),
-                     ("--transport", "vsock"), ("--transport", "tcp"), ("--backend-port", "9999")):
+                     ("--transport", "vsock"), ("--transport", "tcp"), ("--backend-port", "9999"),
+                     ("--port", "65355")):
             with self.assertRaises(relay.Rejected):
                 relay.main(args)
+        with patch.object(relay.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(relay.Rejected, "supervisor-identity"):
+                relay.main(["--transport", "uml-loopback"])
+            with self.assertRaisesRegex(relay.Rejected, "supervisor-identity"):
+                relay.main(["--transport", "virtio"])
         for name in ("root", "nobody", "unknown-audio-sentinel", "../root"):
             with self.assertRaises(relay.Rejected):
                 relay.normal_user(name)
@@ -387,6 +393,169 @@ class NativePrivilegeTests(unittest.TestCase):
             for fd in (read_fd, write_fd, control_read, control_write):
                 with contextlib.suppress(OSError):
                     os.close(fd)
+
+    def test_bidirectional_host_eof_returns_immediately_without_stalling_pending_backend_buffer(self):
+        host_fd, host_peer = socket.socketpair()
+        backend, backend_peer = socket.socketpair()
+        host_peer.close()
+        try:
+            backend_peer.sendall(b"queued-pcm-frame")
+            raw_host_fd = host_fd.fileno()
+            stats = relay.relay_bytes(raw_host_fd, raw_host_fd, backend, stall_timeout=2.0)
+            self.assertEqual(0, stats.host_read_bytes)
+        finally:
+            host_fd.close()
+            backend_peer.close()
+            backend.close()
+
+
+class UmlLoopbackTransportTests(unittest.TestCase):
+    def test_uml_loopback_listener_binds_strictly_to_loopback_never_wildcard_or_vsock(self):
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("AF_VSOCK", source)
+        self.assertNotIn("0.0.0.0", source)
+        self.assertEqual("127.0.0.1", relay.UML_LOOPBACK_HOST)
+        self.assertEqual(65355, relay.UML_LOOPBACK_PORT)
+        self.assertEqual("/run/orchestella/bridge.token", relay.UML_TOKEN_FILE)
+        with relay.create_uml_loopback_listener(port=0) as listener:
+            self.assertEqual(socket.AF_INET, listener.family)
+            host, port = listener.getsockname()
+            self.assertEqual("127.0.0.1", host)
+            self.assertGreater(port, 0)
+
+        bound = []
+        fake_sock = Mock()
+        fake_sock.bind.side_effect = lambda addr: bound.append(addr)
+        with patch.object(relay.socket, "socket", return_value=fake_sock):
+            result = relay.create_uml_loopback_listener()
+        self.assertIs(fake_sock, result)
+        self.assertEqual([("127.0.0.1", 65355)], bound)
+
+    def test_uml_loopback_end_to_end_auth_errors_pcm_relay_and_reconnect(self):
+        listener = relay.create_uml_loopback_listener(port=0)
+        port = listener.getsockname()[1]
+        backends = []
+        session_count = [0]
+
+        def supervisor(read_fd, write_fd):
+            def start_session():
+                backend, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                backends.append(peer)
+                session_count[0] += 1
+                return relay.serve_session(read_fd, write_fd, lambda: backend)
+            relay.serve_host(read_fd, write_fd, TOKEN, start_session)
+
+        server_thread = threading.Thread(
+            target=relay.serve_uml_loopback,
+            args=(listener, supervisor),
+            kwargs={"max_connections": 2},
+            daemon=True,
+        )
+        server_thread.start()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                client.sendall(b"ORCHESTELLA/AUDIO 1 " + b"f" * 64 + b"\n")
+                self.assertEqual(b"ORCHESTELLA/AUDIO ERROR auth\n", read_line(client.fileno()))
+
+                client.sendall(b"x" * 1024 + b"\n")
+                self.assertEqual(b"ORCHESTELLA/AUDIO ERROR protocol\n", read_line(client.fileno()))
+
+                client.sendall(b"ORCHESTELLA/AUDIO 2 " + TOKEN + b"\n")
+                self.assertEqual(b"ORCHESTELLA/AUDIO ERROR protocol\n", read_line(client.fileno()))
+
+                client.sendall(b"ORCHESTELLA/AUDIO 1 " + TOKEN + b"\n")
+                self.assertEqual(b"ORCHESTELLA/AUDIO READY 1\n", read_line(client.fileno()))
+
+                backends[0].sendall(b"RIFF" + PCM)
+                self.assertEqual(b"RIFF" + PCM, read_exact(client.fileno(), 4 + len(PCM)))
+                # Disconnect client; listener stays up for reconnect.
+
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client2:
+                client2.sendall(b"ORCHESTELLA/AUDIO 1 " + TOKEN + b"\n")
+                self.assertEqual(b"ORCHESTELLA/AUDIO READY 1\n", read_line(client2.fileno()))
+                backends[1].sendall(PCM)
+                self.assertEqual(PCM, read_exact(client2.fileno(), len(PCM)))
+                backends[1].shutdown(socket.SHUT_WR)
+
+            server_thread.join(timeout=3)
+            self.assertFalse(server_thread.is_alive())
+            self.assertEqual(2, session_count[0])
+        finally:
+            listener.close()
+            for peer in backends:
+                peer.close()
+            server_thread.join(timeout=2)
+
+    def test_uml_loopback_rejects_non_loopback_peer_address(self):
+        foreign_host = Mock()
+        foreign_host.__enter__ = Mock(return_value=foreign_host)
+        foreign_host.__exit__ = Mock(return_value=False)
+        fake_listener = Mock()
+        fake_listener.accept.return_value = (foreign_host, ("10.0.0.5", 43210))
+        called = []
+        relay.serve_uml_loopback(fake_listener, lambda r, w: called.append((r, w)), max_connections=1)
+        self.assertEqual([], called)
+        foreign_host.__exit__.assert_called_once()
+
+    def test_read_token_file_uml_loopback_prefers_run_path_and_falls_back_only_on_missing(self):
+        original_fstat = os.fstat
+
+        def run_case(uml_exists=True, uml_changes=None, uml_content=TOKEN + b"\n"):
+            descriptors = []
+            token_fd = os.memfd_create("uml-audio-token-fixture", os.MFD_CLOEXEC)
+            os.write(token_fd, uml_content)
+            os.lseek(token_fd, 0, os.SEEK_SET)
+            paths = []
+
+            def opened(path, flags, **kwargs):
+                paths.append(path)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                if not uml_exists and path in ("orchestella", "bridge.token") and "/run" in paths and "/etc" not in paths:
+                    raise FileNotFoundError(path)
+                if path == "bridge.token":
+                    descriptors.append(token_fd)
+                    return token_fd
+                fd = os.memfd_create("uml-audio-dir-fixture", os.MFD_CLOEXEC)
+                descriptors.append(fd)
+                return fd
+
+            def metadata(fd):
+                if fd != token_fd:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+                actual = original_fstat(fd)
+                changes = uml_changes or {}
+                return SimpleNamespace(
+                    st_mode=changes.get("mode", stat.S_IFREG | 0o600),
+                    st_uid=changes.get("owner", 0),
+                    st_nlink=changes.get("links", 1),
+                    st_size=changes.get("size", actual.st_size),
+                )
+
+            try:
+                with patch.object(relay.os, "open", side_effect=opened), \
+                     patch.object(relay.os, "fstat", side_effect=metadata):
+                    return relay.read_token_file("uml-loopback"), paths
+            finally:
+                for fd in set(descriptors + [token_fd]):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+        token, paths = run_case(uml_exists=True)
+        self.assertEqual(TOKEN, token)
+        self.assertEqual(["/run", "orchestella", "bridge.token"], paths)
+
+        token, paths = run_case(uml_exists=False)
+        self.assertEqual(TOKEN, token)
+        self.assertEqual(["/run", "orchestella", "/etc", "droidlayer", "bridge.token"], paths)
+
+        for changes, content in (
+            ({"mode": stat.S_IFREG | 0o644}, TOKEN),
+            ({"owner": 1000}, TOKEN),
+            ({"links": 2}, TOKEN),
+            ({}, TOKEN.upper()),
+        ):
+            with self.assertRaises(relay.Rejected):
+                run_case(uml_exists=True, uml_changes=changes, uml_content=content)
 
 
 if __name__ == "__main__" and "--wire-peer" in sys.argv:

@@ -43,7 +43,11 @@ public final class GuestFeatureBundleExtractor {
             "feature-session.py",
             "rootless-probe.py",
             "display-relay.py",
-            "audio-relay.py");
+            "audio-relay.py",
+            "desktop-labwc-rc.xml",
+            "desktop-labwc-menu.xml",
+            "desktop-pulse-default.pa",
+            "orchestella-desktop-launch.sh");
 
     private GuestFeatureBundleExtractor() {}
 

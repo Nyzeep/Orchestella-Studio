@@ -2,15 +2,16 @@ package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuestFeatureSessionPolicyTest {
 
     @Test
-    fun umlExposesDockerEngineOnlyForDebianFullProfileInIsolatedQaBuild() {
+    fun umlExposesDesktopAndDockerOnlyForVerifiedFullProfileDistrosInIsolatedQaBuild() {
         assertEquals(
-            listOf("docker-engine"),
+            listOf("desktop-labwc", "docker-engine"),
             GuestFeatureSessionPolicy.supportedProfilesFor(
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
                 "debian",
@@ -18,8 +19,17 @@ class GuestFeatureSessionPolicyTest {
                 isolatedQaFullProfileEnabled = true,
             ),
         )
+        assertEquals(
+            listOf("desktop-labwc"),
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "ubuntu",
+                "full-smp-arm64",
+                isolatedQaFullProfileEnabled = true,
+            ),
+        )
 
-        // Standard/release build stays fail-closed even for debian + full-smp-arm64.
+        // Standard/release build stays fail-closed even for debian/ubuntu + full-smp-arm64.
         assertTrue(
             GuestFeatureSessionPolicy.supportedProfilesFor(
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
@@ -28,8 +38,16 @@ class GuestFeatureSessionPolicyTest {
                 isolatedQaFullProfileEnabled = false,
             ).isEmpty(),
         )
+        assertTrue(
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "ubuntu",
+                "full-smp-arm64",
+                isolatedQaFullProfileEnabled = false,
+            ).isEmpty(),
+        )
 
-        // Fast-profile or Alpine UML never exposes Docker/desktop/podman/code-server.
+        // Fast-profile, Alpine, and unverified distros stay fail-closed.
         assertTrue(
             GuestFeatureSessionPolicy.supportedProfilesFor(
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
@@ -46,15 +64,32 @@ class GuestFeatureSessionPolicyTest {
                 isolatedQaFullProfileEnabled = true,
             ).isEmpty(),
         )
-        // Ubuntu UML stays honest until Ubuntu guest container profiles are verified.
         assertTrue(
             GuestFeatureSessionPolicy.supportedProfilesFor(
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
                 "ubuntu",
+                "fast-up-arm64",
+                isolatedQaFullProfileEnabled = true,
+            ).isEmpty(),
+        )
+        assertTrue(
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "fedora",
                 "full-smp-arm64",
                 isolatedQaFullProfileEnabled = true,
             ).isEmpty(),
         )
+    }
+
+    @Test
+    fun desktopFeatureReadyStateAcceptsOnlyInstalledOrActiveStates() {
+        for (readyState in listOf("installed", "starting", "awaiting-frame", "ready")) {
+            assertTrue(readyState, GuestFeatureSessionPolicy.isDesktopFeatureReadyState(readyState))
+        }
+        for (notReadyState in listOf(null, "", "not-installed", "installing", "stopped", "failed", "cancelled")) {
+            assertFalse(notReadyState.toString(), GuestFeatureSessionPolicy.isDesktopFeatureReadyState(notReadyState))
+        }
     }
 
     @Test
