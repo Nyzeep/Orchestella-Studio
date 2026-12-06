@@ -1327,6 +1327,105 @@ class GpuBackendPayloadGateTest(unittest.TestCase):
                 bad_lib,
             )
 
+    def _valid_guest_icd_json(self) -> bytes:
+        return json.dumps({
+            "file_format_version": "1.0.0",
+            "ICD": {
+                "library_path": "/usr/local/lib/orchestella/libvulkan_orchestella.so",
+                "api_version": "1.2.0",
+            },
+        }).encode("utf-8")
+
+    def test_standard_modes_forbid_leaked_gpu_guest_icd_assets(self) -> None:
+        guest_so = _build_synthetic_aarch64_elf(pt_load_align=4096)
+        guest_json = self._valid_guest_icd_json()
+        for label, entries in (
+            ("stray_guest_so", {"assets/uml-gpu-guest/libvulkan_orchestella.so": guest_so}),
+            ("stray_guest_json", {"assets/uml-gpu-guest/orchestella_icd.json": guest_json}),
+        ):
+            apk = self._apk(f"std_{label}.apk", entries)
+            out = self.root / f"std_{label}.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = gate.main(["--apk", str(apk), "--json", str(out)])
+            self.assertEqual(1, code, label)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertIn("GPU_BACKEND_FORBIDDEN", payload["failure_codes"], label)
+
+        base = FullpkgSmokeTest()
+        base.setUp()
+        try:
+            fullpkg_entries = base._fullpkg_entries()
+        finally:
+            base.tearDown()
+        fullpkg_entries["assets/uml-gpu-guest/libvulkan_orchestella.so"] = guest_so
+        fullpkg_entries["assets/uml-gpu-guest/orchestella_icd.json"] = guest_json
+        out_fp = self.root / "leaked_guest_icd_fullpkg.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main([
+                "--apk", str(self._apk("leaked_guest_icd_fullpkg.apk", fullpkg_entries)),
+                "--fullpkg", "--json", str(out_fp),
+            ])
+        self.assertEqual(1, code)
+        self.assertIn("GPU_BACKEND_FORBIDDEN", json.loads(out_fp.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_accepts_valid_optional_guest_icd_pair(self) -> None:
+        guest_so = _build_synthetic_aarch64_elf(pt_load_align=4096)
+        entries = self._qa_gpu_entries()
+        entries["assets/uml-gpu-guest/libvulkan_orchestella.so"] = guest_so
+        entries["assets/uml-gpu-guest/orchestella_icd.json"] = self._valid_guest_icd_json()
+        apk = self._apk("qa_gpu_with_guest_icd.apk", entries)
+        out = self.root / "qa_gpu_with_guest_icd.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(0, code, buf.getvalue())
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual("ok", payload["status"])
+        verified_entries = {item["entry"] for item in payload["verified"]}
+        self.assertIn("assets/uml-gpu-guest/libvulkan_orchestella.so", verified_entries)
+        self.assertIn("assets/uml-gpu-guest/orchestella_icd.json", verified_entries)
+
+    def test_qa_gpu_backend_rejects_incomplete_empty_or_non_aarch64_guest_icd(self) -> None:
+        guest_so = _build_synthetic_aarch64_elf(pt_load_align=4096)
+        bad_arch_so = _build_synthetic_aarch64_elf(e_machine=62)  # EM_X86_64
+
+        cases = (
+            ("missing_json", {"assets/uml-gpu-guest/libvulkan_orchestella.so": guest_so}),
+            ("missing_so", {"assets/uml-gpu-guest/orchestella_icd.json": self._valid_guest_icd_json()}),
+            ("empty_so", {
+                "assets/uml-gpu-guest/libvulkan_orchestella.so": b"",
+                "assets/uml-gpu-guest/orchestella_icd.json": self._valid_guest_icd_json(),
+            }),
+            ("empty_json", {
+                "assets/uml-gpu-guest/libvulkan_orchestella.so": guest_so,
+                "assets/uml-gpu-guest/orchestella_icd.json": b"",
+            }),
+            ("non_elf_so", {
+                "assets/uml-gpu-guest/libvulkan_orchestella.so": b"not-an-elf-binary",
+                "assets/uml-gpu-guest/orchestella_icd.json": self._valid_guest_icd_json(),
+            }),
+            ("wrong_arch_so", {
+                "assets/uml-gpu-guest/libvulkan_orchestella.so": bad_arch_so,
+                "assets/uml-gpu-guest/orchestella_icd.json": self._valid_guest_icd_json(),
+            }),
+            ("unexpected_extra", {
+                "assets/uml-gpu-guest/libvulkan_orchestella.so": guest_so,
+                "assets/uml-gpu-guest/orchestella_icd.json": self._valid_guest_icd_json(),
+                "assets/uml-gpu-guest/extra.bin": b"stray",
+            }),
+        )
+        for label, extra in cases:
+            entries = self._qa_gpu_entries()
+            entries.update(extra)
+            apk = self._apk(f"qa_gpu_bad_guest_{label}.apk", entries)
+            out = self.root / f"qa_gpu_bad_guest_{label}.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+            self.assertEqual(1, code, label)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual("fail", payload["status"], label)
+            self.assertTrue(payload["problems"], label)
+
 
 if __name__ == "__main__":
     unittest.main()

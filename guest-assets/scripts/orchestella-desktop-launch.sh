@@ -80,16 +80,33 @@ case "${ORCHESTELLA_GRAPHICS_BACKEND:-llvmpipe}" in
             export WLR_RENDERER="pixman"
             export GALLIUM_DRIVER="llvmpipe"
             unset VK_ICD_FILENAMES
+            unset ORCHESTELLA_VK_HOST
+            unset ORCHESTELLA_VK_PORT
+            unset ORCHESTELLA_VK_TOKEN_FILE
+            unset ORCHESTELLA_VK_HOSTFS_DIR
         fi
         ;;
     *)
         export WLR_RENDERER="pixman"
         export GALLIUM_DRIVER="llvmpipe"
         unset VK_ICD_FILENAMES
+        unset ORCHESTELLA_VK_HOST
+        unset ORCHESTELLA_VK_PORT
+        unset ORCHESTELLA_VK_TOKEN_FILE
+        unset ORCHESTELLA_VK_HOSTFS_DIR
         ;;
 esac
 unset MESA_GL_VERSION_OVERRIDE
 unset MESA_GLES_VERSION_OVERRIDE
+
+if [[ "${ORCHESTELLA_SKIP_SYSTEMCTL_IMPORT:-0}" != "1" ]] \
+    && [[ -S "${XDG_RUNTIME_DIR}/bus" ]] \
+    && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user import-environment \
+        GALLIUM_DRIVER VK_ICD_FILENAMES \
+        ORCHESTELLA_VK_HOST ORCHESTELLA_VK_PORT \
+        ORCHESTELLA_VK_TOKEN_FILE ORCHESTELLA_VK_HOSTFS_DIR 2>/dev/null || true
+fi
 
 # Ensure headless backend initializes at least one virtual output (Bug 1 fix)
 # Without this, wlroots headless backend creates 0 outputs, preventing window mapping
@@ -124,8 +141,19 @@ if command -v labwc >/dev/null 2>&1; then
         export ORCHESTELLA_BLENDER_GL43_SUPPORTED="0"
         export ORCHESTELLA_BLENDER_VK12_SUPPORTED="0"
         unset VK_ICD_FILENAMES
+        unset ORCHESTELLA_VK_HOST
+        unset ORCHESTELLA_VK_PORT
+        unset ORCHESTELLA_VK_TOKEN_FILE
+        unset ORCHESTELLA_VK_HOSTFS_DIR
         unset MESA_GL_VERSION_OVERRIDE
         unset MESA_GLES_VERSION_OVERRIDE
+        if [[ "${ORCHESTELLA_SKIP_SYSTEMCTL_IMPORT:-0}" != "1" ]] \
+            && [[ -S "${XDG_RUNTIME_DIR}/bus" ]] \
+            && command -v systemctl >/dev/null 2>&1; then
+            systemctl --user unset-environment \
+                VK_ICD_FILENAMES ORCHESTELLA_VK_HOST ORCHESTELLA_VK_PORT \
+                ORCHESTELLA_VK_TOKEN_FILE ORCHESTELLA_VK_HOSTFS_DIR 2>/dev/null || true
+        fi
     fi
     exec labwc "$@"
 elif command -v weston >/dev/null 2>&1; then

@@ -80,4 +80,33 @@ public final class UmlPersistentGuestScriptsTest {
                     script.contains("nc -w 60 127.0.0.1 \"$port\""));
         }
     }
+
+    @Test
+    public void credsScriptsInstallGpuCredentialsGuestIcdAndMountGpuHostfs() {
+        for (String script : new String[] {
+                UmlPersistentGuestScripts.persistentUmCommandScript(),
+                UmlPersistentGuestScripts.debianCredsSetupScript()
+        }) {
+            assertTrue("must keep /run/orchestella traversable for non-root desktop user",
+                    script.contains("chmod 0755 /run/orchestella"));
+            assertTrue("must keep bridge.token owner-only 0600",
+                    script.contains("chmod 0600 /run/orchestella/bridge.token"));
+            assertTrue("must parse um.gpuhfs= from /proc/cmdline",
+                    script.contains("um.gpuhfs=*)"));
+            assertTrue("must copy gpu.token when present",
+                    script.contains("/run/orchestella-creds/gpu.token"));
+            assertTrue("must grant orchestella user 0600 ownership of gpu.token when user exists",
+                    script.contains("chown orchestella:orchestella /run/orchestella/gpu.token"));
+            assertTrue("must copy gpu.port and gpu.probe.json",
+                    script.contains("/run/orchestella/gpu.port")
+                            && script.contains("/run/orchestella/gpu.probe.json"));
+            assertTrue("must clean stale gpu files when gpu.token is absent",
+                    script.contains("rm -f /run/orchestella/gpu.token /run/orchestella/gpu.port /run/orchestella/gpu.probe.json"));
+            assertTrue("must atomically install guest Vulkan ICD shared library and JSON",
+                    script.contains("/usr/local/lib/orchestella/libvulkan_orchestella.so")
+                            && script.contains("/etc/orchestella/vulkan/orchestella_icd.json"));
+            assertTrue("must mount hostfs on /run/orchestella/gpu-hostfs",
+                    script.contains("mount -t hostfs -o \"$gpuhfs_dir\" none /run/orchestella/gpu-hostfs"));
+        }
+    }
 }

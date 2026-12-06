@@ -276,6 +276,7 @@ PROJECT_SPDX_FILES = (
 
 GPU_BACKEND_LOCK_REL = "tools/uml-vk-host/uml-vk-host.lock.json"
 GPU_BACKEND_SRC_DIR_REL = "tools/uml-vk-host/src"
+GPU_GUEST_ICD_SRC_DIR_REL = "tools/uml-vk-guest-icd/src"
 GPU_BACKEND_SRC_SUFFIXES = (".c", ".h", ".inc")
 GPU_BACKEND_VK_XML_SHA256 = "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82"
 GPU_BACKEND_ATTRIBUTION_DOCS = (
@@ -369,32 +370,36 @@ def check_project_spdx(checker: Checker) -> None:
             "expected GPL-3.0-or-later SPDX and no Apache-2.0 SPDX",
         )
 
-    gpu_src_dir = checker.path(GPU_BACKEND_SRC_DIR_REL)
-    if checker.check(
-        f"GPU backend source dir exists: {GPU_BACKEND_SRC_DIR_REL}",
-        gpu_src_dir.is_dir(),
+    for label, src_dir_rel in (
+        ("GPU backend", GPU_BACKEND_SRC_DIR_REL),
+        ("GPU guest ICD", GPU_GUEST_ICD_SRC_DIR_REL),
     ):
-        gpu_src_files = sorted(
-            p for p in gpu_src_dir.iterdir()
-            if p.is_file() and p.suffix in GPU_BACKEND_SRC_SUFFIXES
-        )
-        checker.check(
-            f"GPU backend source dir contains C/header/inc sources: {GPU_BACKEND_SRC_DIR_REL}",
-            bool(gpu_src_files),
-            f"no *{GPU_BACKEND_SRC_SUFFIXES} files found",
-        )
-        for path in gpu_src_files:
-            rel = path.relative_to(checker.root).as_posix()
-            if rel in checked:
-                continue
-            checked.add(rel)
-            text = checker.read(rel)
-            checker.check(
-                f"project source carries GPL-3.0-or-later SPDX: {rel}",
-                "SPDX-License-Identifier: GPL-3.0-or-later" in text
-                and "SPDX-License-Identifier: Apache-2.0" not in text,
-                "expected GPL-3.0-or-later SPDX and no Apache-2.0 SPDX",
+        gpu_src_dir = checker.path(src_dir_rel)
+        if checker.check(
+            f"{label} source dir exists: {src_dir_rel}",
+            gpu_src_dir.is_dir(),
+        ):
+            gpu_src_files = sorted(
+                p for p in gpu_src_dir.iterdir()
+                if p.is_file() and p.suffix in GPU_BACKEND_SRC_SUFFIXES
             )
+            checker.check(
+                f"{label} source dir contains C/header/inc sources: {src_dir_rel}",
+                bool(gpu_src_files),
+                f"no *{GPU_BACKEND_SRC_SUFFIXES} files found",
+            )
+            for path in gpu_src_files:
+                rel = path.relative_to(checker.root).as_posix()
+                if rel in checked:
+                    continue
+                checked.add(rel)
+                text = checker.read(rel)
+                checker.check(
+                    f"project source carries GPL-3.0-or-later SPDX: {rel}",
+                    "SPDX-License-Identifier: GPL-3.0-or-later" in text
+                    and "SPDX-License-Identifier: Apache-2.0" not in text,
+                    "expected GPL-3.0-or-later SPDX and no Apache-2.0 SPDX",
+                )
 
 
 def extract_references(text: str) -> set[str]:

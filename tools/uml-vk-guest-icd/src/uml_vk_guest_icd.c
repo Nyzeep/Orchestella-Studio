@@ -1,0 +1,4411 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Orchestella Production Guest Linux ARM64 Vulkan ICD (libvulkan_orchestella.so).
+ * Standard Khronos Vulkan Loader ICD v5, Protocol v2 over passt TCP + optional hostfs
+ * bulk transfer, with Guest-Side Wayland WSI (lazy dlopen libwayland-client.so.0). */
+#define _GNU_SOURCE
+#define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_WAYLAND_KHR
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vulkan/vk_icd.h>
+#include <vulkan/vulkan.h>
+
+#include "generated/vk_remoting_ext_allowlist_gen.h"
+#include "generated/vk_remoting_pnext_gen.h"
+#include "src/vk_remoting_proto.h"
+#include "uml_vk_config.h"
+
+#define ICD_EXPORT __attribute__((visibility("default")))
+
+static bool        g_icd_debug = false;
+static atomic_uint g_icd_hostfs_seq = 0u;
+
+static uint32_t icd_next_hostfs_seq(void) {
+    uint32_t cur = atomic_fetch_add(&g_icd_hostfs_seq, 1u);
+    uint32_t pid_prefix = ((uint32_t)getpid() & 0xFFFFu) << 16;
+    return pid_prefix | ((cur + 1u) & 0xFFFFu);
+}
+
+typedef struct IcdInstance IcdInstance;
+typedef struct IcdPhysDev  IcdPhysDev;
+typedef struct IcdDevice   IcdDevice;
+typedef struct IcdQueue    IcdQueue;
+typedef struct IcdCmdBuf   IcdCmdBuf;
+
+typedef struct IcdMem {
+    uint64_t       remote_id;
+    uint64_t       size;
+    uint32_t       mem_type;
+    bool           is_host_visible;
+    bool           is_host_coherent;
+    bool           mapped;
+    uint64_t       mapped_offset;
+    uint64_t       mapped_size;
+    bool           gpu_dirty;
+    bool           can_gpu_write;
+    uint8_t       *shadow;
+    uint8_t       *last_synced;
+    struct IcdMem *next;
+} IcdMem;
+
+typedef struct IcdBufMeta {
+    uint64_t           remote_id;
+    VkBufferUsageFlags usage;
+    struct IcdBufMeta *next;
+} IcdBufMeta;
+
+typedef struct IcdDescTemplate {
+    uint64_t                         handle_id;
+    uint64_t                         remote_id;
+    size_t                           data_size;
+    VkDescriptorUpdateTemplateType   templateType;
+    VkPipelineBindPoint              pipelineBindPoint;
+    VkPipelineLayout                 pipelineLayout;
+    uint32_t                         set;
+    uint32_t                         entryCount;
+    VkDescriptorUpdateTemplateEntry *entries;
+    struct IcdDescTemplate          *next;
+} IcdDescTemplate;
+
+struct IcdInstance {
+    VK_LOADER_DATA  loader_data;
+    uint64_t        remote_id;
+    int             fd;
+    bool            lost;
+    bool            host_supports_hostfs;
+    atomic_bool     hostfs_read_ok;
+    uint32_t        negotiated_version;
+    char            hostfs_dir[512];
+    pthread_mutex_t lock;
+    pthread_mutex_t phys_lock;
+    IcdPhysDev     *phys_devs;
+    uint32_t        phys_dev_count;
+};
+
+struct IcdPhysDev {
+    VK_LOADER_DATA                   loader_data;
+    uint64_t                         remote_id;
+    IcdInstance                     *inst;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    bool                             has_mem_props;
+};
+
+struct IcdDevice {
+    VK_LOADER_DATA   loader_data;
+    uint64_t         remote_id;
+    IcdInstance     *inst;
+    IcdPhysDev      *phys;
+    uint32_t         primary_qf;
+    pthread_mutex_t  mem_lock;
+    IcdMem          *mems;
+    IcdBufMeta      *bufs;
+    IcdDescTemplate *templates;
+    uint64_t         next_local_tpl_id;
+    IcdQueue        *queues;
+    IcdCmdBuf       *cmd_bufs;
+};
+
+struct IcdQueue {
+    VK_LOADER_DATA   loader_data;
+    uint64_t         remote_id;
+    IcdDevice       *dev;
+    uint32_t         flags;
+    uint32_t         qf;
+    uint32_t         qi;
+    struct IcdQueue *next;
+};
+
+struct IcdCmdBuf {
+    VK_LOADER_DATA                 loader_data;
+    uint64_t                       remote_id;
+    IcdDevice                     *dev;
+    VkCommandPool                  pool;
+    RemBuf                         stream;
+    VkCommandBufferUsageFlags      begin_flags;
+    bool                           has_inh;
+    VkCommandBufferInheritanceInfo inh;
+    bool                           recording;
+    struct IcdCmdBuf              *next;
+};
+
+/* -------------------------------------------------------------------------
+ * Connection & Protocol v2 RPC transport
+ * ------------------------------------------------------------------------- */
+static bool icd_connect(IcdInstance *inst) {
+    UmlVkGuestConfig cfg;
+    if (!uml_vk_resolve_config(&cfg)) return false;
+    if (cfg.debug) g_icd_debug = true;
+    if (cfg.hostfs_dir[0] != '\0') {
+        snprintf(inst->hostfs_dir, sizeof(inst->hostfs_dir), "%s", cfg.hostfs_dir);
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int bsz = 1 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bsz, sizeof(bsz));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bsz, sizeof(bsz));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)cfg.port);
+    if (inet_pton(AF_INET, cfg.host, &addr.sin_addr) != 1) {
+        close(fd);
+        return false;
+    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    VkRemAuthReq areq;
+    memset(&areq, 0, sizeof(areq));
+    areq.magic = VKREM_MAGIC;
+    areq.version = VKREM_PROTO_VERSION;
+    memcpy(areq.token, cfg.token, VKREM_TOKEN_HEX_LEN);
+    if (!sock_send_all(fd, &areq, sizeof(areq))) {
+        close(fd);
+        return false;
+    }
+
+    VkRemAuthResp aresp;
+    memset(&aresp, 0, sizeof(aresp));
+    if (!sock_recv_all(fd, &aresp, sizeof(aresp)) ||
+        aresp.magic != VKREM_MAGIC || aresp.status != VKREM_AUTH_OK) {
+        close(fd);
+        return false;
+    }
+    inst->fd = fd;
+    inst->host_supports_hostfs = (aresp.flags & VKREM_FLAG_HOSTFS) != 0u;
+    bool hfs_read_ok = false;
+    if (inst->host_supports_hostfs && inst->hostfs_dir[0] != '\0') {
+        struct stat hst;
+        if (stat(inst->hostfs_dir, &hst) == 0 && S_ISDIR(hst.st_mode)) {
+            /* UML hostfs reflects Android host UID/mode verbatim. Because host
+             * libuml_vk_host.so writes xfer_r_*.bin with 0600 owned by the host
+             * app UID, a non-root guest process (e.g. uid=1000) gets EACCES.
+             * Only enable hostfs OP_MEM_READ when running as uid 0 or matching
+             * the directory owner UID; otherwise read over inline TCP directly. */
+            hfs_read_ok = (geteuid() == 0 || hst.st_uid == geteuid());
+        }
+    }
+    atomic_store(&inst->hostfs_read_ok, hfs_read_ok);
+    inst->negotiated_version = aresp.reserved ? aresp.reserved : VKREM_PROTO_VERSION;
+    if (g_icd_debug) {
+        fprintf(stderr, "[orchestella-vk-icd] connected hostfs=%d hostfs_read_ok=%d dir='%s'\n",
+                (int)inst->host_supports_hostfs, (int)hfs_read_ok, inst->hostfs_dir);
+    }
+    return true;
+}
+
+static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
+                        const RemBuf *req, RemBuf *resp, uint32_t *out_flags) {
+    if (!inst) return VK_ERROR_DEVICE_LOST;
+    if (req && req->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    pthread_mutex_lock(&inst->lock);
+    if (inst->lost || inst->fd < 0) {
+        pthread_mutex_unlock(&inst->lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    VkRemReqHdr hdr = {
+        .opcode = opcode,
+        .flags = flags,
+        .payload_len = req ? (uint32_t)req->len : 0u,
+        .reserved = 0u,
+    };
+    bool ok = sock_send_all(inst->fd, &hdr, sizeof(hdr));
+    if (ok && req && req->len > 0u) ok = sock_send_all(inst->fd, req->data, req->len);
+
+    VkRemRespHdr rhdr;
+    memset(&rhdr, 0, sizeof(rhdr));
+    if (ok) ok = sock_recv_all(inst->fd, &rhdr, sizeof(rhdr));
+    if (ok && rhdr.payload_len > VKREM_MAX_PAYLOAD_BYTES) ok = false;
+    if (ok && rhdr.payload_len > 0u) {
+        if (!resp) {
+            ok = false;
+        } else {
+            rb_reset(resp);
+            if (!rb_reserve(resp, rhdr.payload_len)) {
+                ok = false;
+            } else {
+                ok = sock_recv_all(inst->fd, resp->data, rhdr.payload_len);
+                if (ok) resp->len = rhdr.payload_len;
+            }
+        }
+    } else if (ok && resp) {
+        rb_reset(resp);
+    }
+
+    if (!ok) {
+        inst->lost = true;
+        if (inst->fd >= 0) {
+            close(inst->fd);
+            inst->fd = -1;
+        }
+        pthread_mutex_unlock(&inst->lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (out_flags) *out_flags = rhdr.flags;
+    pthread_mutex_unlock(&inst->lock);
+    return (VkResult)rhdr.vk_result;
+}
+
+/* -------------------------------------------------------------------------
+ * Memory sync helpers (shadow buffer / WSI dst <-> Host via TCP or hostfs)
+ * ------------------------------------------------------------------------- */
+static IcdMem *dev_find_mem_locked(IcdDevice *dev, uint64_t mem_id) {
+    for (IcdMem *m = dev->mems; m; m = m->next) {
+        if (m->remote_id == mem_id) return m;
+    }
+    return NULL;
+}
+
+static VkResult mem_read_inline_chunked(IcdDevice *dev, uint64_t mem_remote_id,
+                                        uint64_t off, uint64_t sz, void *dst) {
+    uint8_t *out = (uint8_t *)dst;
+    uint64_t pos = 0u;
+    const uint64_t max_chunk = (uint64_t)VKREM_MAX_PAYLOAD_BYTES;
+    while (pos < sz) {
+        uint64_t chunk = (sz - pos > max_chunk) ? max_chunk : (sz - pos);
+        RemBuf req;
+        rb_init(&req, 64u);
+        rb_u64(&req, dev->remote_id);
+        rb_u64(&req, mem_remote_id);
+        rb_u64(&req, off + pos);
+        rb_u64(&req, chunk);
+        RemBuf resp;
+        rb_init(&resp, (size_t)chunk + 64u);
+        VkResult vr = icd_rpc(dev->inst, OP_MEM_READ, 0u, &req, &resp, NULL);
+        if (vr == VK_SUCCESS) {
+            if (resp.len != chunk) {
+                vr = VK_ERROR_MEMORY_MAP_FAILED;
+            } else {
+                memcpy(out + pos, resp.data, (size_t)chunk);
+            }
+        }
+        rb_free(&req);
+        rb_free(&resp);
+        if (vr != VK_SUCCESS) return vr;
+        pos += chunk;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult mem_read_into_dst(IcdDevice *dev, uint64_t mem_remote_id,
+                                  uint64_t off, uint64_t sz, void *dst) {
+    if (sz == 0u) return VK_SUCCESS;
+    if (!dev || !dst) return VK_ERROR_MEMORY_MAP_FAILED;
+    bool use_hostfs = dev->inst->host_supports_hostfs &&
+                      atomic_load(&dev->inst->hostfs_read_ok) &&
+                      dev->inst->hostfs_dir[0] != '\0' && sz >= 16384u;
+    if (!use_hostfs) {
+        return mem_read_inline_chunked(dev, mem_remote_id, off, sz, dst);
+    }
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, mem_remote_id);
+    rb_u64(&req, off);
+    rb_u64(&req, sz);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    uint32_t rflags = 0u;
+    VkResult vr = icd_rpc(dev->inst, OP_MEM_READ, VKREM_FLAG_HOSTFS, &req, &resp, &rflags);
+    bool need_tcp_fallback = false;
+    if (vr == VK_SUCCESS) {
+        if (rflags & VKREM_FLAG_HOSTFS) {
+            RemReader rr;
+            rr_init(&rr, resp.data, resp.len);
+            uint32_t seq = rr_u32(&rr);
+            uint64_t rsz = rr_u64(&rr);
+            char fname[64];
+            snprintf(fname, sizeof(fname), "xfer_r_%u.bin", seq);
+            if (rr.err || rsz != sz ||
+                !uml_vk_hostfs_read_strict(dev->inst->hostfs_dir, fname, dst, (size_t)sz)) {
+                if (g_icd_debug) {
+                    fprintf(stderr, "[orchestella-vk-icd] hostfs OP_MEM_READ failed (%s); falling back to inline TCP\n", fname);
+                }
+                atomic_store(&dev->inst->hostfs_read_ok, false);
+                need_tcp_fallback = true;
+            }
+        } else {
+            if (resp.len != sz) {
+                vr = VK_ERROR_MEMORY_MAP_FAILED;
+            } else {
+                memcpy(dst, resp.data, (size_t)sz);
+            }
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    if (need_tcp_fallback) {
+        return mem_read_inline_chunked(dev, mem_remote_id, off, sz, dst);
+    }
+    return vr;
+}
+
+static VkResult mem_pull_range(IcdDevice *dev, IcdMem *m, uint64_t off, uint64_t sz) {
+    if (sz == 0u) return VK_SUCCESS;
+    if (!m->shadow) return VK_ERROR_MEMORY_MAP_FAILED;
+    VkResult vr = mem_read_into_dst(dev, m->remote_id, off, sz, m->shadow + off);
+    if (vr == VK_SUCCESS && m->last_synced) {
+        memcpy(m->last_synced + off, m->shadow + off, (size_t)sz);
+    }
+    return vr;
+}
+
+static VkResult mem_push_range(IcdDevice *dev, IcdMem *m, uint64_t off, uint64_t sz) {
+    if (sz == 0u) return VK_SUCCESS;
+    if (!m->shadow) return VK_ERROR_MEMORY_MAP_FAILED;
+    bool use_hostfs = dev->inst->host_supports_hostfs &&
+                      dev->inst->hostfs_dir[0] != '\0' && sz >= 16384u;
+    if (use_hostfs) {
+        uint32_t seq = icd_next_hostfs_seq();
+        char fname[64];
+        snprintf(fname, sizeof(fname), "xfer_w_%u.bin", seq);
+        if (uml_vk_hostfs_write_atomic(dev->inst->hostfs_dir, fname, m->shadow + off, (size_t)sz)) {
+            RemBuf req;
+            rb_init(&req, 64u);
+            rb_u64(&req, dev->remote_id);
+            rb_u64(&req, m->remote_id);
+            rb_u64(&req, off);
+            rb_u64(&req, sz);
+            rb_u32(&req, seq);
+            RemBuf resp;
+            rb_init(&resp, 32u);
+            VkResult vr = icd_rpc(dev->inst, OP_MEM_WRITE, VKREM_FLAG_HOSTFS, &req, &resp, NULL);
+            if (vr == VK_SUCCESS && m->last_synced) {
+                memcpy(m->last_synced + off, m->shadow + off, (size_t)sz);
+            }
+            rb_free(&req);
+            rb_free(&resp);
+            return vr;
+        }
+    }
+    const uint64_t max_chunk = (uint64_t)VKREM_MAX_PAYLOAD_BYTES - 64u;
+    uint64_t pos = 0u;
+    while (pos < sz) {
+        uint64_t chunk = (sz - pos > max_chunk) ? max_chunk : (sz - pos);
+        RemBuf req;
+        rb_init(&req, (size_t)chunk + 64u);
+        rb_u64(&req, dev->remote_id);
+        rb_u64(&req, m->remote_id);
+        rb_u64(&req, off + pos);
+        rb_u64(&req, chunk);
+        rb_write(&req, m->shadow + off + pos, (size_t)chunk);
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        VkResult vr = icd_rpc(dev->inst, OP_MEM_WRITE, 0u, &req, &resp, NULL);
+        rb_free(&req);
+        rb_free(&resp);
+        if (vr != VK_SUCCESS) return vr;
+        if (m->last_synced) {
+            memcpy(m->last_synced + off + pos, m->shadow + off + pos, (size_t)chunk);
+        }
+        pos += chunk;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult mem_push_dirty_chunks(IcdDevice *dev, IcdMem *m, uint64_t base, uint64_t len) {
+    if (!m->shadow || !m->last_synced || len == 0u) return VK_SUCCESS;
+    const uint64_t CHUNK = 4096u;
+    uint64_t pos = base;
+    uint64_t end = base + len;
+    while (pos < end) {
+        uint64_t step = (end - pos < CHUNK) ? (end - pos) : CHUNK;
+        if (memcmp(m->shadow + pos, m->last_synced + pos, (size_t)step) != 0) {
+            uint64_t span_start = pos;
+            pos += step;
+            while (pos < end) {
+                uint64_t s2 = (end - pos < CHUNK) ? (end - pos) : CHUNK;
+                if (memcmp(m->shadow + pos, m->last_synced + pos, (size_t)s2) == 0) break;
+                pos += s2;
+            }
+            VkResult vr = mem_push_range(dev, m, span_start, pos - span_start);
+            if (vr != VK_SUCCESS) return vr;
+        } else {
+            pos += step;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult dev_push_coherent_before_submit(IcdDevice *dev) {
+    VkResult vr = VK_SUCCESS;
+    pthread_mutex_lock(&dev->mem_lock);
+    for (IcdMem *m = dev->mems; m; m = m->next) {
+        if (m->mapped && m->is_host_coherent && m->shadow && m->last_synced) {
+            vr = mem_push_dirty_chunks(dev, m, m->mapped_offset, m->mapped_size);
+            if (vr != VK_SUCCESS) break;
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    return vr;
+}
+
+static void dev_mark_gpu_dirty(IcdDevice *dev) {
+    pthread_mutex_lock(&dev->mem_lock);
+    for (IcdMem *m = dev->mems; m; m = m->next) {
+        if (m->is_host_visible && m->can_gpu_write) m->gpu_dirty = true;
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+}
+
+static void dev_pull_mapped_coherent_after_wait(IcdDevice *dev) {
+    pthread_mutex_lock(&dev->mem_lock);
+    for (IcdMem *m = dev->mems; m; m = m->next) {
+        if (m->mapped && m->is_host_coherent && m->gpu_dirty && m->can_gpu_write) {
+            if (mem_pull_range(dev, m, m->mapped_offset, m->mapped_size) == VK_SUCCESS) {
+                m->gpu_dirty = false;
+            }
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+}
+
+#include "uml_vk_icd_cmd.inc"
+
+/* -------------------------------------------------------------------------
+ * Instance & PhysicalDevice functions
+ * ------------------------------------------------------------------------- */
+static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateInstanceVersion(uint32_t *pApiVersion) {
+    if (pApiVersion) *pApiVersion = VK_API_VERSION_1_3;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateInstanceLayerProperties(
+        uint32_t *pPropertyCount, VkLayerProperties *pProperties) {
+    (void)pProperties;
+    if (pPropertyCount) *pPropertyCount = 0u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateInstanceExtensionProperties(
+        const char *pLayerName, uint32_t *pPropertyCount, VkExtensionProperties *pProperties) {
+    if (pLayerName && pLayerName[0] != '\0') {
+        if (pPropertyCount) *pPropertyCount = 0u;
+        return VK_SUCCESS;
+    }
+    static const VkExtensionProperties exts[] = {
+        { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_SPEC_VERSION },
+        { VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_SPEC_VERSION },
+        { VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_SPEC_VERSION },
+        { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, 2u },
+        { VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, 1u },
+        { VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME, 1u },
+        { VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME, 1u },
+        { VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME, 1u },
+    };
+    const uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
+    if (!pPropertyCount) return VK_ERROR_UNKNOWN;
+    if (!pProperties) {
+        *pPropertyCount = n;
+        return VK_SUCCESS;
+    }
+    uint32_t copy = (*pPropertyCount < n) ? *pPropertyCount : n;
+    memcpy(pProperties, exts, (size_t)copy * sizeof(VkExtensionProperties));
+    *pPropertyCount = copy;
+    return (copy < n) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static bool is_guest_wsi_instance_ext(const char *name) {
+    if (!name) return false;
+    return strcmp(name, VK_KHR_SURFACE_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME) == 0 ||
+           strcmp(name, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0;
+}
+
+static bool is_guest_wsi_device_ext(const char *name) {
+    if (!name) return false;
+    return strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateInstance(
+        const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkInstance *pInstance) {
+    (void)pAllocator;
+    if (!pInstance) return VK_ERROR_INITIALIZATION_FAILED;
+    signal(SIGPIPE, SIG_IGN);
+    IcdInstance *inst = (IcdInstance *)calloc(1u, sizeof(IcdInstance));
+    if (!inst) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    set_loader_magic_value(inst);
+    inst->fd = -1;
+    pthread_mutex_init(&inst->lock, NULL);
+    pthread_mutex_init(&inst->phys_lock, NULL);
+    if (!icd_connect(inst)) {
+        pthread_mutex_destroy(&inst->phys_lock);
+        pthread_mutex_destroy(&inst->lock);
+        free(inst);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    /* Filter out Guest-side WSI extensions; forward ONLY host-allowlisted instance extensions */
+    const char *fwd_exts[VKREM_MAX_EXTENSIONS];
+    uint32_t fwd_cnt = 0u;
+    uint32_t ecnt = pCreateInfo ? pCreateInfo->enabledExtensionCount : 0u;
+    for (uint32_t i = 0u; i < ecnt && fwd_cnt < VKREM_MAX_EXTENSIONS; ++i) {
+        const char *en = pCreateInfo->ppEnabledExtensionNames[i];
+        if (en && !is_guest_wsi_instance_ext(en) && vkrem_is_instance_ext_allowed(en)) {
+            fwd_exts[fwd_cnt++] = en;
+        }
+    }
+
+    RemBuf req;
+    rb_init(&req, 256u);
+    uint32_t api_ver = (pCreateInfo && pCreateInfo->pApplicationInfo)
+                           ? pCreateInfo->pApplicationInfo->apiVersion : VK_API_VERSION_1_1;
+    rb_u32(&req, api_ver);
+    rb_u32(&req, fwd_cnt);
+    for (uint32_t i = 0u; i < fwd_cnt; ++i) rb_str(&req, fwd_exts[i]);
+
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    VkResult vr = icd_rpc(inst, OP_CREATE_INSTANCE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        inst->remote_id = rr_u64(&rr);
+        if (rr.err) {
+            vr = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            *pInstance = (VkInstance)inst;
+        }
+    }
+    if (vr != VK_SUCCESS) {
+        if (inst->fd >= 0) close(inst->fd);
+        pthread_mutex_destroy(&inst->phys_lock);
+        pthread_mutex_destroy(&inst->lock);
+        free(inst);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyInstance(
+        VkInstance instance, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    IcdInstance *inst = (IcdInstance *)instance;
+    if (!inst) return;
+    if (!inst->lost && inst->fd >= 0) {
+        RemBuf req;
+        rb_init(&req, 32u);
+        rb_u64(&req, inst->remote_id);
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        (void)icd_rpc(inst, OP_DESTROY_INSTANCE, 0u, &req, &resp, NULL);
+        rb_free(&req);
+        rb_free(&resp);
+    }
+    if (inst->fd >= 0) close(inst->fd);
+    pthread_mutex_destroy(&inst->phys_lock);
+    pthread_mutex_destroy(&inst->lock);
+    free(inst->phys_devs);
+    free(inst);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumeratePhysicalDevices(
+        VkInstance instance, uint32_t *pPhysicalDeviceCount, VkPhysicalDevice *pPhysicalDevices) {
+    IcdInstance *inst = (IcdInstance *)instance;
+    if (!inst || !pPhysicalDeviceCount) return VK_ERROR_INITIALIZATION_FAILED;
+    pthread_mutex_lock(&inst->phys_lock);
+    if (!inst->phys_devs) {
+        RemBuf req;
+        rb_init(&req, 32u);
+        rb_u64(&req, inst->remote_id);
+        RemBuf resp;
+        rb_init(&resp, 128u);
+        VkResult vr = icd_rpc(inst, OP_ENUMERATE_PHYSICAL_DEVICES, 0u, &req, &resp, NULL);
+        if (vr == VK_SUCCESS) {
+            RemReader rr;
+            rr_init(&rr, resp.data, resp.len);
+            uint32_t cnt = rr_u32(&rr);
+            if (cnt > 16u) cnt = 16u;
+            inst->phys_devs = (IcdPhysDev *)calloc(cnt ? cnt : 1u, sizeof(IcdPhysDev));
+            if (!inst->phys_devs) {
+                vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else {
+                inst->phys_dev_count = cnt;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    set_loader_magic_value(&inst->phys_devs[i]);
+                    inst->phys_devs[i].remote_id = rr_u64(&rr);
+                    inst->phys_devs[i].inst = inst;
+                }
+            }
+        }
+        rb_free(&req);
+        rb_free(&resp);
+        if (vr != VK_SUCCESS) {
+            pthread_mutex_unlock(&inst->phys_lock);
+            return vr;
+        }
+    }
+    uint32_t total = inst->phys_dev_count;
+    if (!pPhysicalDevices) {
+        *pPhysicalDeviceCount = total;
+        pthread_mutex_unlock(&inst->phys_lock);
+        return VK_SUCCESS;
+    }
+    uint32_t c = (*pPhysicalDeviceCount < total) ? *pPhysicalDeviceCount : total;
+    for (uint32_t i = 0u; i < c; ++i) pPhysicalDevices[i] = (VkPhysicalDevice)&inst->phys_devs[i];
+    *pPhysicalDeviceCount = c;
+    pthread_mutex_unlock(&inst->phys_lock);
+    return (c < total) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumeratePhysicalDeviceGroups(
+        VkInstance instance, uint32_t *pPhysicalDeviceGroupCount,
+        VkPhysicalDeviceGroupProperties *pPhysicalDeviceGroupProperties) {
+    uint32_t cnt = 0u;
+    VkResult vr = icd_EnumeratePhysicalDevices(instance, &cnt, NULL);
+    if (vr != VK_SUCCESS) return vr;
+    if (!pPhysicalDeviceGroupProperties) {
+        *pPhysicalDeviceGroupCount = cnt;
+        return VK_SUCCESS;
+    }
+    IcdInstance *inst = (IcdInstance *)instance;
+    uint32_t c = (*pPhysicalDeviceGroupCount < cnt) ? *pPhysicalDeviceGroupCount : cnt;
+    for (uint32_t i = 0u; i < c; ++i) {
+        pPhysicalDeviceGroupProperties[i].physicalDeviceCount = 1u;
+        pPhysicalDeviceGroupProperties[i].physicalDevices[0] = (VkPhysicalDevice)&inst->phys_devs[i];
+        pPhysicalDeviceGroupProperties[i].subsetAllocation = VK_FALSE;
+    }
+    *pPhysicalDeviceGroupCount = c;
+    return (c < cnt) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceProperties(
+        VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    RemBuf resp;
+    rb_init(&resp, sizeof(*pProperties) + 64u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_PROPERTIES, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pProperties)) {
+        memcpy(pProperties, resp.data, sizeof(*pProperties));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceProperties2(
+        VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    VkStructureType types[VKREM_MAX_PNEXT_NODES];
+    VkBaseOutStructure *ptrs[VKREM_MAX_PNEXT_NODES];
+    uint32_t cnt = 0u;
+    for (VkBaseOutStructure *p = (VkBaseOutStructure *)pProperties->pNext;
+         p && cnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
+        if (vkrem_property_struct_size(p->sType) > 0u) {
+            types[cnt] = p->sType;
+            ptrs[cnt] = p;
+            cnt++;
+        }
+    }
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, cnt);
+    for (uint32_t i = 0u; i < cnt; ++i) rb_u32(&req, (uint32_t)types[i]);
+    RemBuf resp;
+    rb_init(&resp, 4096u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_PROPERTIES2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pProperties->properties, sizeof(pProperties->properties));
+        uint32_t rcnt = rr_u32(&rr);
+        for (uint32_t i = 0u; i < rcnt && !rr.err; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&rr);
+            uint32_t sz = rr_u32(&rr);
+            const uint8_t *raw = rr_view(&rr, sz);
+            if (!raw) break;
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                if (ptrs[j]->sType == st && vkrem_property_struct_size(st) == sz) {
+                    VkBaseOutStructure *saved_next = ptrs[j]->pNext;
+                    memcpy(ptrs[j], raw, sz);
+                    ptrs[j]->sType = st;
+                    ptrs[j]->pNext = saved_next;
+                }
+            }
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFeatures(
+        VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures *pFeatures) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    RemBuf resp;
+    rb_init(&resp, sizeof(*pFeatures) + 64u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_FEATURES, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pFeatures)) {
+        memcpy(pFeatures, resp.data, sizeof(*pFeatures));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFeatures2(
+        VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 *pFeatures) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    VkStructureType types[VKREM_MAX_PNEXT_NODES];
+    VkBaseOutStructure *ptrs[VKREM_MAX_PNEXT_NODES];
+    uint32_t cnt = 0u;
+    for (VkBaseOutStructure *p = (VkBaseOutStructure *)pFeatures->pNext;
+         p && cnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
+        if (vkrem_feature_struct_size(p->sType) > 0u) {
+            types[cnt] = p->sType;
+            ptrs[cnt] = p;
+            cnt++;
+        }
+    }
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, cnt);
+    for (uint32_t i = 0u; i < cnt; ++i) rb_u32(&req, (uint32_t)types[i]);
+    RemBuf resp;
+    rb_init(&resp, 4096u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_FEATURES2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pFeatures->features, sizeof(pFeatures->features));
+        uint32_t rcnt = rr_u32(&rr);
+        for (uint32_t i = 0u; i < rcnt && !rr.err; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&rr);
+            uint32_t sz = rr_u32(&rr);
+            const uint8_t *raw = rr_view(&rr, sz);
+            if (!raw) break;
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                if (ptrs[j]->sType == st && vkrem_feature_struct_size(st) == sz) {
+                    VkBaseOutStructure *saved_next = ptrs[j]->pNext;
+                    memcpy(ptrs[j], raw, sz);
+                    ptrs[j]->sType = st;
+                    ptrs[j]->pNext = saved_next;
+                }
+            }
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceQueueFamilyProperties(
+        VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
+        VkQueueFamilyProperties *pQueueFamilyProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    RemBuf resp;
+    rb_init(&resp, 512u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_QUEUE_FAMILY_PROPERTIES, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint32_t cnt = rr_u32(&rr);
+        if (!pQueueFamilyProperties) {
+            *pQueueFamilyPropertyCount = cnt;
+        } else {
+            uint32_t c = (*pQueueFamilyPropertyCount < cnt) ? *pQueueFamilyPropertyCount : cnt;
+            rr_read(&rr, pQueueFamilyProperties, (size_t)c * sizeof(VkQueueFamilyProperties));
+            *pQueueFamilyPropertyCount = c;
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceQueueFamilyProperties2(
+        VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
+        VkQueueFamilyProperties2 *pQueueFamilyProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    RemBuf resp;
+    rb_init(&resp, 512u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_QUEUE_FAMILY_PROPERTIES2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint32_t cnt = rr_u32(&rr);
+        if (!pQueueFamilyProperties) {
+            *pQueueFamilyPropertyCount = cnt;
+        } else {
+            uint32_t c = (*pQueueFamilyPropertyCount < cnt) ? *pQueueFamilyPropertyCount : cnt;
+            for (uint32_t i = 0u; i < c; ++i) {
+                rr_read(&rr, &pQueueFamilyProperties[i].queueFamilyProperties,
+                        sizeof(VkQueueFamilyProperties));
+            }
+            *pQueueFamilyPropertyCount = c;
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceMemoryProperties(
+        VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties *pMemoryProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    if (!pd->has_mem_props) {
+        RemBuf req;
+        rb_init(&req, 32u);
+        rb_u64(&req, pd->remote_id);
+        RemBuf resp;
+        rb_init(&resp, sizeof(*pMemoryProperties) + 64u);
+        if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_MEMORY_PROPERTIES, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+            resp.len >= sizeof(*pMemoryProperties)) {
+            memcpy(&pd->mem_props, resp.data, sizeof(pd->mem_props));
+            pd->has_mem_props = true;
+        }
+        rb_free(&req);
+        rb_free(&resp);
+    }
+    *pMemoryProperties = pd->mem_props;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceMemoryProperties2(
+        VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2 *pMemoryProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    VkStructureType types[VKREM_MAX_PNEXT_NODES];
+    VkBaseOutStructure *ptrs[VKREM_MAX_PNEXT_NODES];
+    uint32_t cnt = 0u;
+    for (VkBaseOutStructure *p = (VkBaseOutStructure *)pMemoryProperties->pNext;
+         p && cnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
+        if (vkrem_memory_prop_struct_size(p->sType) > 0u) {
+            types[cnt] = p->sType;
+            ptrs[cnt] = p;
+            cnt++;
+        }
+    }
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, cnt);
+    for (uint32_t i = 0u; i < cnt; ++i) rb_u32(&req, (uint32_t)types[i]);
+    RemBuf resp;
+    rb_init(&resp, 2048u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_MEMORY_PROPERTIES2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pMemoryProperties->memoryProperties, sizeof(VkPhysicalDeviceMemoryProperties));
+        if (!rr.err) {
+            pd->mem_props = pMemoryProperties->memoryProperties;
+            pd->has_mem_props = true;
+        }
+        uint32_t rcnt = rr_u32(&rr);
+        for (uint32_t i = 0u; i < rcnt && !rr.err; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&rr);
+            uint32_t sz = rr_u32(&rr);
+            const uint8_t *raw = rr_view(&rr, sz);
+            if (!raw) break;
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                if (ptrs[j]->sType == st && vkrem_memory_prop_struct_size(st) == sz) {
+                    VkBaseOutStructure *saved_next = ptrs[j]->pNext;
+                    memcpy(ptrs[j], raw, sz);
+                    ptrs[j]->sType = st;
+                    ptrs[j]->pNext = saved_next;
+                }
+            }
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateDeviceExtensionProperties(
+        VkPhysicalDevice physicalDevice, const char *pLayerName,
+        uint32_t *pPropertyCount, VkExtensionProperties *pProperties) {
+    if (pLayerName && pLayerName[0] != '\0') {
+        if (pPropertyCount) *pPropertyCount = 0u;
+        return VK_SUCCESS;
+    }
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    RemBuf resp;
+    rb_init(&resp, 32768u);
+    VkResult vr = icd_rpc(pd->inst, OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS || vr == VK_INCOMPLETE) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint32_t host_cnt = rr_u32(&rr);
+        if (host_cnt > 2048u) host_cnt = 2048u;
+        VkExtensionProperties *all =
+            (VkExtensionProperties *)calloc((size_t)host_cnt + 1u, sizeof(VkExtensionProperties));
+        if (!all) {
+            rb_free(&req);
+            rb_free(&resp);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if (host_cnt > 0u) {
+            rr_read(&rr, all, (size_t)host_cnt * sizeof(VkExtensionProperties));
+        }
+        bool has_swapchain = false;
+        for (uint32_t i = 0u; i < host_cnt; ++i) {
+            if (strcmp(all[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                has_swapchain = true;
+                break;
+            }
+        }
+        uint32_t total = host_cnt;
+        if (!has_swapchain) {
+            snprintf(all[total].extensionName, sizeof(all[total].extensionName),
+                     "%s", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            all[total].specVersion = VK_KHR_SWAPCHAIN_SPEC_VERSION;
+            total++;
+        }
+        if (!pProperties) {
+            *pPropertyCount = total;
+            vr = VK_SUCCESS;
+        } else {
+            uint32_t c = (*pPropertyCount < total) ? *pPropertyCount : total;
+            memcpy(pProperties, all, (size_t)c * sizeof(VkExtensionProperties));
+            *pPropertyCount = c;
+            vr = (c < total) ? VK_INCOMPLETE : VK_SUCCESS;
+        }
+        free(all);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFormatProperties(
+        VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties *pFormatProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, (uint32_t)format);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(pFormatProperties, 0, sizeof(*pFormatProperties));
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_FORMAT_PROPERTIES, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pFormatProperties)) {
+        memcpy(pFormatProperties, resp.data, sizeof(*pFormatProperties));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFormatProperties2(
+        VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2 *pFormatProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, (uint32_t)format);
+    RemBuf resp;
+    rb_init(&resp, 128u);
+    memset(&pFormatProperties->formatProperties, 0, sizeof(VkFormatProperties));
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_FORMAT_PROPERTIES2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pFormatProperties->formatProperties, sizeof(VkFormatProperties));
+        uint64_t lin2 = rr_u64(&rr);
+        uint64_t opt2 = rr_u64(&rr);
+        uint64_t buf2 = rr_u64(&rr);
+        if (!rr.err) {
+            for (VkBaseOutStructure *p = (VkBaseOutStructure *)pFormatProperties->pNext; p; p = p->pNext) {
+                if (p->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+                    VkFormatProperties3 *fp3 = (VkFormatProperties3 *)p;
+                    fp3->linearTilingFeatures = lin2;
+                    fp3->optimalTilingFeatures = opt2;
+                    fp3->bufferFeatures = buf2;
+                }
+            }
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetPhysicalDeviceImageFormatProperties(
+        VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling,
+        VkImageUsageFlags usage, VkImageCreateFlags flags,
+        VkImageFormatProperties *pImageFormatProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, (uint32_t)format);
+    rb_u32(&req, (uint32_t)type);
+    rb_u32(&req, (uint32_t)tiling);
+    rb_u32(&req, usage);
+    rb_u32(&req, flags);
+    RemBuf resp;
+    rb_init(&resp, 128u);
+    VkResult vr = icd_rpc(pd->inst, OP_GET_PHYS_DEV_IMAGE_FORMAT_PROPERTIES, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS && resp.len >= sizeof(*pImageFormatProperties)) {
+        memcpy(pImageFormatProperties, resp.data, sizeof(*pImageFormatProperties));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetPhysicalDeviceImageFormatProperties2(
+        VkPhysicalDevice physicalDevice, const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
+        VkImageFormatProperties2 *pImageFormatProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, (uint32_t)pImageFormatInfo->format);
+    rb_u32(&req, (uint32_t)pImageFormatInfo->type);
+    rb_u32(&req, (uint32_t)pImageFormatInfo->tiling);
+    rb_u32(&req, pImageFormatInfo->usage);
+    rb_u32(&req, pImageFormatInfo->flags);
+    RemBuf resp;
+    rb_init(&resp, 128u);
+    VkResult vr = icd_rpc(pd->inst, OP_GET_PHYS_DEV_IMAGE_FORMAT_PROPERTIES2, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS && resp.len >= sizeof(VkImageFormatProperties)) {
+        memcpy(&pImageFormatProperties->imageFormatProperties, resp.data, sizeof(VkImageFormatProperties));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    for (VkBaseOutStructure *p = (VkBaseOutStructure *)pImageFormatProperties->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+            VkExternalImageFormatProperties *e = (VkExternalImageFormatProperties *)p;
+            memset(&e->externalMemoryProperties, 0, sizeof(e->externalMemoryProperties));
+        }
+    }
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceSparseImageFormatProperties(
+        VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
+        VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling,
+        uint32_t *pPropertyCount, VkSparseImageFormatProperties *pProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, (uint32_t)format);
+    rb_u32(&req, (uint32_t)type);
+    rb_u32(&req, (uint32_t)samples);
+    rb_u32(&req, usage);
+    rb_u32(&req, (uint32_t)tiling);
+    RemBuf resp;
+    rb_init(&resp, 1024u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_SPARSE_IMAGE_FORMAT_PROPERTIES, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint32_t cnt = rr_u32(&rr);
+        if (!pProperties) {
+            *pPropertyCount = cnt;
+        } else {
+            uint32_t c = (*pPropertyCount < cnt) ? *pPropertyCount : cnt;
+            rr_read(&rr, pProperties, (size_t)c * sizeof(VkSparseImageFormatProperties));
+            *pPropertyCount = c;
+        }
+    } else {
+        *pPropertyCount = 0u;
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceSparseImageFormatProperties2(
+        VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
+        uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties) {
+    if (!pProperties) {
+        icd_GetPhysicalDeviceSparseImageFormatProperties(
+            physicalDevice, pFormatInfo->format, pFormatInfo->type, pFormatInfo->samples,
+            pFormatInfo->usage, pFormatInfo->tiling, pPropertyCount, NULL);
+        return;
+    }
+    uint32_t cnt = *pPropertyCount;
+    if (cnt > 32u) cnt = 32u;
+    VkSparseImageFormatProperties tmp[32];
+    icd_GetPhysicalDeviceSparseImageFormatProperties(
+        physicalDevice, pFormatInfo->format, pFormatInfo->type, pFormatInfo->samples,
+        pFormatInfo->usage, pFormatInfo->tiling, &cnt, tmp);
+    for (uint32_t i = 0u; i < cnt; ++i) pProperties[i].properties = tmp[i];
+    *pPropertyCount = cnt;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceExternalBufferProperties(
+        VkPhysicalDevice pd, const VkPhysicalDeviceExternalBufferInfo *pInfo,
+        VkExternalBufferProperties *pProps) {
+    (void)pd;
+    (void)pInfo;
+    memset(&pProps->externalMemoryProperties, 0, sizeof(pProps->externalMemoryProperties));
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceExternalFenceProperties(
+        VkPhysicalDevice pd, const VkPhysicalDeviceExternalFenceInfo *pInfo,
+        VkExternalFenceProperties *pProps) {
+    (void)pd;
+    (void)pInfo;
+    pProps->exportFromImportedHandleTypes = 0u;
+    pProps->compatibleHandleTypes = 0u;
+    pProps->externalFenceFeatures = 0u;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceExternalSemaphoreProperties(
+        VkPhysicalDevice pd, const VkPhysicalDeviceExternalSemaphoreInfo *pInfo,
+        VkExternalSemaphoreProperties *pProps) {
+    (void)pd;
+    (void)pInfo;
+    pProps->exportFromImportedHandleTypes = 0u;
+    pProps->compatibleHandleTypes = 0u;
+    pProps->externalSemaphoreFeatures = 0u;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceMultisamplePropertiesEXT(
+        VkPhysicalDevice physicalDevice, VkSampleCountFlagBits samples,
+        VkMultisamplePropertiesEXT *pMultisampleProperties) {
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    pMultisampleProperties->maxSampleLocationGridSize.width = 0u;
+    pMultisampleProperties->maxSampleLocationGridSize.height = 0u;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, (uint32_t)samples);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_MULTISAMPLE_PROPERTIES, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(VkExtent2D)) {
+        memcpy(&pMultisampleProperties->maxSampleLocationGridSize, resp.data, sizeof(VkExtent2D));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetPhysicalDeviceToolProperties(
+        VkPhysicalDevice pd, uint32_t *pToolCount, VkPhysicalDeviceToolProperties *pToolProperties) {
+    (void)pd;
+    (void)pToolProperties;
+    if (pToolCount) *pToolCount = 0u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetPhysicalDeviceFragmentShadingRatesKHR(
+        VkPhysicalDevice pd, uint32_t *pCount, VkPhysicalDeviceFragmentShadingRateKHR *pRates) {
+    (void)pd;
+    (void)pRates;
+    if (pCount) *pCount = 0u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_TrimCommandPool(
+        VkDevice d, VkCommandPool cp, VkCommandPoolTrimFlags f) {
+    (void)d;
+    (void)cp;
+    (void)f;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceGroupPeerMemoryFeatures(
+        VkDevice d, uint32_t heapIndex, uint32_t localIdx, uint32_t remoteIdx,
+        VkPeerMemoryFeatureFlags *pFlags) {
+    (void)d;
+    (void)heapIndex;
+    (void)localIdx;
+    (void)remoteIdx;
+    if (pFlags) *pFlags = 0u;
+}
+
+/* -------------------------------------------------------------------------
+ * Device, Queue, Memory
+ * ------------------------------------------------------------------------- */
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
+        VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkDevice *pDevice) {
+    (void)pAllocator;
+    IcdPhysDev *pd = (IcdPhysDev *)physicalDevice;
+    if (!pd || !pCreateInfo || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pd->has_mem_props) {
+        VkPhysicalDeviceMemoryProperties mp;
+        icd_GetPhysicalDeviceMemoryProperties(physicalDevice, &mp);
+    }
+
+    /* Filter out VK_KHR_swapchain (and non-allowlisted device extensions) before forwarding to host */
+    const char *fwd_exts[VKREM_MAX_EXTENSIONS];
+    uint32_t fwd_cnt = 0u;
+    for (uint32_t i = 0u; i < pCreateInfo->enabledExtensionCount && fwd_cnt < VKREM_MAX_EXTENSIONS; ++i) {
+        const char *en = pCreateInfo->ppEnabledExtensionNames[i];
+        if (en && !is_guest_wsi_device_ext(en) && vkrem_is_device_ext_allowed(en)) {
+            fwd_exts[fwd_cnt++] = en;
+        }
+    }
+
+    RemBuf req;
+    rb_init(&req, 2048u);
+    rb_u64(&req, pd->remote_id);
+    rb_u32(&req, pCreateInfo->queueCreateInfoCount);
+    uint32_t primary_qf = 0u;
+    for (uint32_t i = 0u; i < pCreateInfo->queueCreateInfoCount; ++i) {
+        const VkDeviceQueueCreateInfo *q = &pCreateInfo->pQueueCreateInfos[i];
+        if (i == 0u) primary_qf = q->queueFamilyIndex;
+        rb_u32(&req, q->flags);
+        rb_u32(&req, q->queueFamilyIndex);
+        rb_u32(&req, q->queueCount);
+        if (q->queueCount > 0u) {
+            rb_write(&req, q->pQueuePriorities, (size_t)q->queueCount * sizeof(float));
+        }
+    }
+    rb_u32(&req, fwd_cnt);
+    for (uint32_t i = 0u; i < fwd_cnt; ++i) rb_str(&req, fwd_exts[i]);
+    rb_u32(&req, pCreateInfo->pEnabledFeatures ? 1u : 0u);
+    if (pCreateInfo->pEnabledFeatures) {
+        rb_write(&req, pCreateInfo->pEnabledFeatures, sizeof(VkPhysicalDeviceFeatures));
+    }
+
+    const VkBaseInStructure *nodes[VKREM_MAX_PNEXT_NODES];
+    size_t sizes[VKREM_MAX_PNEXT_NODES];
+    uint32_t pcnt = 0u;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext;
+         p && pcnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
+        size_t sz = (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                        ? sizeof(VkPhysicalDeviceFeatures2)
+                        : vkrem_feature_struct_size(p->sType);
+        if (sz > 0u) {
+            nodes[pcnt] = p;
+            sizes[pcnt] = sz;
+            pcnt++;
+        }
+    }
+    rb_u32(&req, pcnt);
+    for (uint32_t i = 0u; i < pcnt; ++i) {
+        rb_u32(&req, (uint32_t)nodes[i]->sType);
+        rb_u32(&req, (uint32_t)sizes[i]);
+        rb_write(&req, nodes[i], sizes[i]);
+    }
+
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    VkResult vr = icd_rpc(pd->inst, OP_CREATE_DEVICE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint64_t dev_id = rr_u64(&rr);
+        IcdDevice *dev = (IcdDevice *)calloc(1u, sizeof(IcdDevice));
+        if (!dev || rr.err) {
+            free(dev);
+            if (!rr.err && dev_id != 0u) {
+                RemBuf dreq, dresp;
+                rb_init(&dreq, 32u);
+                rb_u64(&dreq, dev_id);
+                rb_init(&dresp, 32u);
+                (void)icd_rpc(pd->inst, OP_DESTROY_DEVICE, 0u, &dreq, &dresp, NULL);
+                rb_free(&dreq);
+                rb_free(&dresp);
+            }
+            vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            set_loader_magic_value(dev);
+            dev->remote_id = dev_id;
+            dev->inst = pd->inst;
+            dev->phys = pd;
+            dev->primary_qf = primary_qf;
+            dev->next_local_tpl_id = 1u;
+            pthread_mutex_init(&dev->mem_lock, NULL);
+            *pDevice = (VkDevice)dev;
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyDevice(
+        VkDevice device, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return;
+    if (dev->inst && !dev->inst->lost && dev->inst->fd >= 0) {
+        RemBuf req;
+        rb_init(&req, 32u);
+        rb_u64(&req, dev->remote_id);
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        (void)icd_rpc(dev->inst, OP_DESTROY_DEVICE, 0u, &req, &resp, NULL);
+        rb_free(&req);
+        rb_free(&resp);
+    }
+    while (dev->cmd_bufs) {
+        IcdCmdBuf *cb = dev->cmd_bufs;
+        dev->cmd_bufs = cb->next;
+        rb_free(&cb->stream);
+        free(cb);
+    }
+    while (dev->mems) {
+        IcdMem *m = dev->mems;
+        dev->mems = m->next;
+        free(m->shadow);
+        free(m->last_synced);
+        free(m);
+    }
+    while (dev->bufs) {
+        IcdBufMeta *b = dev->bufs;
+        dev->bufs = b->next;
+        free(b);
+    }
+    while (dev->templates) {
+        IcdDescTemplate *t = dev->templates;
+        dev->templates = t->next;
+        free(t->entries);
+        free(t);
+    }
+    while (dev->queues) {
+        IcdQueue *q = dev->queues;
+        dev->queues = q->next;
+        free(q);
+    }
+    pthread_mutex_destroy(&dev->mem_lock);
+    free(dev);
+}
+
+static void icd_get_device_queue_common(VkDevice device, uint32_t opcode, uint32_t flags,
+                                        uint32_t queueFamilyIndex, uint32_t queueIndex,
+                                        VkQueue *pQueue) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !pQueue) return;
+    pthread_mutex_lock(&dev->mem_lock);
+    for (IcdQueue *q = dev->queues; q; q = q->next) {
+        if (q->flags == flags && q->qf == queueFamilyIndex && q->qi == queueIndex) {
+            *pQueue = (VkQueue)q;
+            pthread_mutex_unlock(&dev->mem_lock);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    if (opcode == OP_GET_DEVICE_QUEUE2) rb_u32(&req, flags);
+    rb_u32(&req, queueFamilyIndex);
+    rb_u32(&req, queueIndex);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    if (icd_rpc(dev->inst, opcode, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint64_t qid = rr_u64(&rr);
+        IcdQueue *q = (IcdQueue *)calloc(1u, sizeof(IcdQueue));
+        if (q && !rr.err) {
+            set_loader_magic_value(q);
+            q->remote_id = qid;
+            q->dev = dev;
+            q->flags = flags;
+            q->qf = queueFamilyIndex;
+            q->qi = queueIndex;
+            pthread_mutex_lock(&dev->mem_lock);
+            q->next = dev->queues;
+            dev->queues = q;
+            pthread_mutex_unlock(&dev->mem_lock);
+            *pQueue = (VkQueue)q;
+        } else {
+            free(q);
+            *pQueue = VK_NULL_HANDLE;
+        }
+    } else {
+        *pQueue = VK_NULL_HANDLE;
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceQueue(
+        VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue *pQueue) {
+    icd_get_device_queue_common(device, OP_GET_DEVICE_QUEUE, 0u, queueFamilyIndex, queueIndex, pQueue);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceQueue2(
+        VkDevice device, const VkDeviceQueueInfo2 *pQueueInfo, VkQueue *pQueue) {
+    if (!pQueueInfo) return;
+    icd_get_device_queue_common(device, OP_GET_DEVICE_QUEUE2, pQueueInfo->flags,
+                                pQueueInfo->queueFamilyIndex, pQueueInfo->queueIndex, pQueue);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_DeviceWaitIdle(VkDevice device) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_DEVICE_WAIT_IDLE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueWaitIdle(VkQueue queue) {
+    IcdQueue *q = (IcdQueue *)queue;
+    if (!q || !q->dev) return VK_ERROR_DEVICE_LOST;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, q->dev->remote_id);
+    rb_u64(&req, q->remote_id);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(q->dev->inst, OP_QUEUE_WAIT_IDLE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(q->dev);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateMemory(
+        VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+        const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !pAllocateInfo || !pMemory) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const VkMemoryDedicatedAllocateInfo *ded = NULL;
+    const VkMemoryAllocateFlagsInfo *afi = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pAllocateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+            ded = (const VkMemoryDedicatedAllocateInfo *)p;
+        if (p->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+            afi = (const VkMemoryAllocateFlagsInfo *)p;
+    }
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, pAllocateInfo->allocationSize);
+    rb_u32(&req, pAllocateInfo->memoryTypeIndex);
+    rb_u32(&req, ded ? 1u : 0u);
+    rb_u64(&req, ded ? (uint64_t)ded->image : 0ULL);
+    rb_u64(&req, ded ? (uint64_t)ded->buffer : 0ULL);
+    rb_u32(&req, afi ? 1u : 0u);
+    rb_u32(&req, afi ? afi->flags : 0u);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_ALLOCATE_MEMORY, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint64_t id = rr_u64(&rr);
+        IcdMem *m = (IcdMem *)calloc(1u, sizeof(IcdMem));
+        if (!m || rr.err) {
+            free(m);
+            if (!rr.err && id != 0u) {
+                RemBuf freq, fresp;
+                rb_init(&freq, 32u);
+                rb_u64(&freq, dev->remote_id);
+                rb_u64(&freq, id);
+                rb_init(&fresp, 32u);
+                (void)icd_rpc(dev->inst, OP_FREE_MEMORY, 0u, &freq, &fresp, NULL);
+                rb_free(&freq);
+                rb_free(&fresp);
+            }
+            vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        } else {
+            m->remote_id = id;
+            m->size = pAllocateInfo->allocationSize;
+            m->mem_type = pAllocateInfo->memoryTypeIndex;
+            if (m->mem_type < dev->phys->mem_props.memoryTypeCount) {
+                VkMemoryPropertyFlags pf = dev->phys->mem_props.memoryTypes[m->mem_type].propertyFlags;
+                m->is_host_visible = (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+                m->is_host_coherent = (pf & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+            }
+            pthread_mutex_lock(&dev->mem_lock);
+            m->next = dev->mems;
+            dev->mems = m;
+            pthread_mutex_unlock(&dev->mem_lock);
+            *pMemory = (VkDeviceMemory)id;
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_FreeMemory(
+        VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (memory == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return;
+    uint64_t id = (uint64_t)memory;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdMem **pp = &dev->mems;
+    while (*pp && (*pp)->remote_id != id) pp = &(*pp)->next;
+    if (*pp) {
+        IcdMem *m = *pp;
+        *pp = m->next;
+        free(m->shadow);
+        free(m->last_synced);
+        free(m);
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, id);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_FREE_MEMORY, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_MapMemory(
+        VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+        VkMemoryMapFlags flags, void **ppData) {
+    (void)flags;
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !ppData) return VK_ERROR_MEMORY_MAP_FAILED;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdMem *m = dev_find_mem_locked(dev, (uint64_t)memory);
+    if (!m || offset > m->size) {
+        pthread_mutex_unlock(&dev->mem_lock);
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    uint64_t actual = (size == VK_WHOLE_SIZE) ? (m->size - offset) : size;
+    if (actual > m->size - offset) actual = m->size - offset;
+    if (!m->shadow) {
+        size_t alloc_sz = (size_t)(m->size ? m->size : 64u);
+        if (posix_memalign((void **)&m->shadow, 64u, alloc_sz) != 0 ||
+            posix_memalign((void **)&m->last_synced, 64u, alloc_sz) != 0) {
+            free(m->shadow);
+            m->shadow = NULL;
+            free(m->last_synced);
+            m->last_synced = NULL;
+            pthread_mutex_unlock(&dev->mem_lock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        memset(m->shadow, 0, alloc_sz);
+        memset(m->last_synced, 0, alloc_sz);
+    }
+    VkResult vr = VK_SUCCESS;
+    if (m->gpu_dirty) {
+        vr = mem_pull_range(dev, m, offset, actual);
+        if (vr == VK_SUCCESS) m->gpu_dirty = false;
+    }
+    if (vr == VK_SUCCESS) {
+        m->mapped = true;
+        m->mapped_offset = offset;
+        m->mapped_size = actual;
+        *ppData = m->shadow + offset;
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_UnmapMemory(VkDevice device, VkDeviceMemory memory) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdMem *m = dev_find_mem_locked(dev, (uint64_t)memory);
+    if (m && m->mapped) {
+        (void)mem_push_dirty_chunks(dev, m, m->mapped_offset, m->mapped_size);
+        m->mapped = false;
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_FlushMappedMemoryRanges(
+        VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange *pMemoryRanges) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    if (memoryRangeCount == 0u || !pMemoryRanges) return VK_SUCCESS;
+    VkResult vr = VK_SUCCESS;
+
+    RemBuf req;
+    rb_init(&req, 64u + (size_t)memoryRangeCount * 24u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, memoryRangeCount);
+
+    pthread_mutex_lock(&dev->mem_lock);
+    for (uint32_t i = 0u; i < memoryRangeCount; ++i) {
+        rb_u64(&req, (uint64_t)pMemoryRanges[i].memory);
+        rb_u64(&req, pMemoryRanges[i].offset);
+        rb_u64(&req, pMemoryRanges[i].size);
+        IcdMem *m = dev_find_mem_locked(dev, (uint64_t)pMemoryRanges[i].memory);
+        if (!m || !m->shadow) continue;
+        uint64_t off = pMemoryRanges[i].offset;
+        if (off > m->size) continue;
+        uint64_t sz = (pMemoryRanges[i].size == VK_WHOLE_SIZE) ? (m->size - off) : pMemoryRanges[i].size;
+        if (sz > m->size - off) sz = m->size - off;
+        vr = mem_push_dirty_chunks(dev, m, off, sz);
+        if (vr != VK_SUCCESS) break;
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+
+    if (vr == VK_SUCCESS) {
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        vr = icd_rpc(dev->inst, OP_FLUSH_MAPPED_MEMORY_RANGES, 0u, &req, &resp, NULL);
+        rb_free(&resp);
+    }
+    rb_free(&req);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_InvalidateMappedMemoryRanges(
+        VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange *pMemoryRanges) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    if (memoryRangeCount == 0u || !pMemoryRanges) return VK_SUCCESS;
+
+    RemBuf req;
+    rb_init(&req, 64u + (size_t)memoryRangeCount * 24u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, memoryRangeCount);
+    for (uint32_t i = 0u; i < memoryRangeCount; ++i) {
+        rb_u64(&req, (uint64_t)pMemoryRanges[i].memory);
+        rb_u64(&req, pMemoryRanges[i].offset);
+        rb_u64(&req, pMemoryRanges[i].size);
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_INVALIDATE_MAPPED_MEMORY_RANGES, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr != VK_SUCCESS) return vr;
+
+    pthread_mutex_lock(&dev->mem_lock);
+    for (uint32_t i = 0u; i < memoryRangeCount; ++i) {
+        IcdMem *m = dev_find_mem_locked(dev, (uint64_t)pMemoryRanges[i].memory);
+        if (!m || !m->shadow) continue;
+        uint64_t off = pMemoryRanges[i].offset;
+        if (off > m->size) continue;
+        uint64_t sz = (pMemoryRanges[i].size == VK_WHOLE_SIZE) ? (m->size - off) : pMemoryRanges[i].size;
+        if (sz > m->size - off) sz = m->size - off;
+        vr = mem_pull_range(dev, m, off, sz);
+        if (vr != VK_SUCCESS) break;
+        m->gpu_dirty = false;
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceMemoryCommitment(
+        VkDevice device, VkDeviceMemory memory, VkDeviceSize *pCommittedMemoryInBytes) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)memory);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    *pCommittedMemoryInBytes = 0u;
+    if (icd_rpc(dev->inst, OP_GET_DEVICE_MEMORY_COMMITMENT, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= 8u) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pCommittedMemoryInBytes = rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+/* -------------------------------------------------------------------------
+ * Buffers, Images, Views, Samplers, Shaders (v1 + v2)
+ * ------------------------------------------------------------------------- */
+static void fill_mem_req2_pnext(VkMemoryRequirements2 *pMemoryRequirements,
+                                uint32_t prefers_ded, uint32_t requires_ded) {
+    for (VkBaseOutStructure *p = (VkBaseOutStructure *)pMemoryRequirements->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            VkMemoryDedicatedRequirements *dr = (VkMemoryDedicatedRequirements *)p;
+            dr->prefersDedicatedAllocation = prefers_ded;
+            dr->requiresDedicatedAllocation = requires_ded;
+        }
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateBuffer(
+        VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u64(&req, pCreateInfo->size);
+    rb_u32(&req, pCreateInfo->usage);
+    rb_u32(&req, (uint32_t)pCreateInfo->sharingMode);
+    rb_u32(&req, pCreateInfo->queueFamilyIndexCount);
+    if (pCreateInfo->queueFamilyIndexCount > 0u) {
+        rb_write(&req, pCreateInfo->pQueueFamilyIndices,
+                 (size_t)pCreateInfo->queueFamilyIndexCount * sizeof(uint32_t));
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_BUFFER, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint64_t id = rr_u64(&rr);
+        *pBuffer = (VkBuffer)id;
+        IcdBufMeta *bm = (IcdBufMeta *)calloc(1u, sizeof(IcdBufMeta));
+        if (bm) {
+            bm->remote_id = id;
+            bm->usage = pCreateInfo->usage;
+            pthread_mutex_lock(&dev->mem_lock);
+            bm->next = dev->bufs;
+            dev->bufs = bm;
+            pthread_mutex_unlock(&dev->mem_lock);
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyBuffer(
+        VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (buffer == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    uint64_t id = (uint64_t)buffer;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdBufMeta **pp = &dev->bufs;
+    while (*pp && (*pp)->remote_id != id) pp = &(*pp)->next;
+    if (*pp) {
+        IcdBufMeta *b = *pp;
+        *pp = b->next;
+        free(b);
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, id);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_BUFFER, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetBufferMemoryRequirements(
+        VkDevice device, VkBuffer buffer, VkMemoryRequirements *pMemoryRequirements) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)buffer);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
+    if (icd_rpc(dev->inst, OP_GET_BUFFER_MEM_REQ, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pMemoryRequirements)) {
+        memcpy(pMemoryRequirements, resp.data, sizeof(*pMemoryRequirements));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetBufferMemoryRequirements2(
+        VkDevice device, const VkBufferMemoryRequirementsInfo2 *pInfo,
+        VkMemoryRequirements2 *pMemoryRequirements) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pInfo->buffer);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
+    if (icd_rpc(dev->inst, OP_GET_BUFFER_MEMORY_REQUIREMENTS2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
+        uint32_t pref = rr_u32(&rr);
+        uint32_t reqd = rr_u32(&rr);
+        if (!rr.err) fill_mem_req2_pnext(pMemoryRequirements, pref, reqd);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceBufferMemoryRequirements(
+        VkDevice device, const VkDeviceBufferMemoryRequirements *pInfo,
+        VkMemoryRequirements2 *pMemoryRequirements) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !pInfo || !pInfo->pCreateInfo || !pMemoryRequirements) return;
+    const VkBufferCreateInfo *bci = pInfo->pCreateInfo;
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, bci->flags);
+    rb_u64(&req, bci->size);
+    rb_u32(&req, bci->usage);
+    rb_u32(&req, (uint32_t)bci->sharingMode);
+    rb_u32(&req, bci->queueFamilyIndexCount);
+    if (bci->queueFamilyIndexCount > 0u) {
+        rb_write(&req, bci->pQueueFamilyIndices, (size_t)bci->queueFamilyIndexCount * sizeof(uint32_t));
+    }
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
+    if (icd_rpc(dev->inst, OP_GET_DEVICE_BUFFER_MEMORY_REQUIREMENTS, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
+        uint32_t pref = rr_u32(&rr);
+        uint32_t reqd = rr_u32(&rr);
+        if (!rr.err) fill_mem_req2_pnext(pMemoryRequirements, pref, reqd);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static void mark_buf_mem_gpu_writable_locked(IcdDevice *dev, VkBuffer buffer, VkDeviceMemory memory) {
+    IcdMem *m = dev_find_mem_locked(dev, (uint64_t)memory);
+    if (!m) return;
+    for (IcdBufMeta *b = dev->bufs; b; b = b->next) {
+        if (b->remote_id == (uint64_t)buffer) {
+            if (b->usage & (VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+                            VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT)) {
+                m->can_gpu_write = true;
+            }
+            break;
+        }
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_BindBufferMemory(
+        VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
+    IcdDevice *dev = (IcdDevice *)device;
+    pthread_mutex_lock(&dev->mem_lock);
+    mark_buf_mem_gpu_writable_locked(dev, buffer, memory);
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)buffer);
+    rb_u64(&req, (uint64_t)memory);
+    rb_u64(&req, memoryOffset);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_BIND_BUFFER_MEM, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_BindBufferMemory2(
+        VkDevice device, uint32_t bindInfoCount, const VkBindBufferMemoryInfo *pBindInfos) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    if (bindInfoCount == 0u || !pBindInfos) return VK_SUCCESS;
+    RemBuf req;
+    rb_init(&req, 32u + (size_t)bindInfoCount * 24u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, bindInfoCount);
+    pthread_mutex_lock(&dev->mem_lock);
+    for (uint32_t i = 0u; i < bindInfoCount; ++i) {
+        mark_buf_mem_gpu_writable_locked(dev, pBindInfos[i].buffer, pBindInfos[i].memory);
+        rb_u64(&req, (uint64_t)pBindInfos[i].buffer);
+        rb_u64(&req, (uint64_t)pBindInfos[i].memory);
+        rb_u64(&req, pBindInfos[i].memoryOffset);
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_BIND_BUFFER_MEMORY2, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkDeviceAddress VKAPI_CALL icd_GetBufferDeviceAddress(
+        VkDevice device, const VkBufferDeviceAddressInfo *pInfo) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pInfo->buffer);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkDeviceAddress addr = 0u;
+    if (icd_rpc(dev->inst, OP_GET_BUFFER_DEVICE_ADDRESS, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= 8u) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        addr = rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return addr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateBufferView(
+        VkDevice device, const VkBufferViewCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkBufferView *pView) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u64(&req, (uint64_t)pCreateInfo->buffer);
+    rb_u32(&req, (uint32_t)pCreateInfo->format);
+    rb_u64(&req, pCreateInfo->offset);
+    rb_u64(&req, pCreateInfo->range);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_BUFFER_VIEW, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pView = (VkBufferView)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyBufferView(
+        VkDevice device, VkBufferView bufferView, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (bufferView == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)bufferView);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_BUFFER_VIEW, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateImage(
+        VkDevice device, const VkImageCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkImage *pImage) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, (uint32_t)pCreateInfo->imageType);
+    rb_u32(&req, (uint32_t)pCreateInfo->format);
+    rb_write(&req, &pCreateInfo->extent, sizeof(VkExtent3D));
+    rb_u32(&req, pCreateInfo->mipLevels);
+    rb_u32(&req, pCreateInfo->arrayLayers);
+    rb_u32(&req, (uint32_t)pCreateInfo->samples);
+    rb_u32(&req, (uint32_t)pCreateInfo->tiling);
+    rb_u32(&req, pCreateInfo->usage);
+    rb_u32(&req, (uint32_t)pCreateInfo->sharingMode);
+    rb_u32(&req, pCreateInfo->queueFamilyIndexCount);
+    if (pCreateInfo->queueFamilyIndexCount > 0u) {
+        rb_write(&req, pCreateInfo->pQueueFamilyIndices,
+                 (size_t)pCreateInfo->queueFamilyIndexCount * sizeof(uint32_t));
+    }
+    rb_u32(&req, (uint32_t)icd_sanitize_layout(pCreateInfo->initialLayout));
+    const VkImageFormatListCreateInfo *fl = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+            fl = (const VkImageFormatListCreateInfo *)p;
+    }
+    if (fl && fl->viewFormatCount > 0u) {
+        rb_u32(&req, fl->viewFormatCount);
+        rb_write(&req, fl->pViewFormats, (size_t)fl->viewFormatCount * sizeof(VkFormat));
+    } else {
+        rb_u32(&req, 0u);
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_IMAGE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pImage = (VkImage)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyImage(
+        VkDevice device, VkImage image, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (image == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)image);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_IMAGE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetImageMemoryRequirements(
+        VkDevice device, VkImage image, VkMemoryRequirements *pMemoryRequirements) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)image);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
+    if (icd_rpc(dev->inst, OP_GET_IMAGE_MEM_REQ, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pMemoryRequirements)) {
+        memcpy(pMemoryRequirements, resp.data, sizeof(*pMemoryRequirements));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetImageMemoryRequirements2(
+        VkDevice device, const VkImageMemoryRequirementsInfo2 *pInfo,
+        VkMemoryRequirements2 *pMemoryRequirements) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pInfo->image);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
+    if (icd_rpc(dev->inst, OP_GET_IMAGE_MEMORY_REQUIREMENTS2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
+        uint32_t pref = rr_u32(&rr);
+        uint32_t reqd = rr_u32(&rr);
+        if (!rr.err) fill_mem_req2_pnext(pMemoryRequirements, pref, reqd);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceImageMemoryRequirements(
+        VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+        VkMemoryRequirements2 *pMemoryRequirements) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !pInfo || !pInfo->pCreateInfo || !pMemoryRequirements) return;
+    const VkImageCreateInfo *ici = pInfo->pCreateInfo;
+    RemBuf req;
+    rb_init(&req, 160u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, ici->flags);
+    rb_u32(&req, (uint32_t)ici->imageType);
+    rb_u32(&req, (uint32_t)ici->format);
+    rb_write(&req, &ici->extent, sizeof(VkExtent3D));
+    rb_u32(&req, ici->mipLevels);
+    rb_u32(&req, ici->arrayLayers);
+    rb_u32(&req, (uint32_t)ici->samples);
+    rb_u32(&req, (uint32_t)ici->tiling);
+    rb_u32(&req, ici->usage);
+    rb_u32(&req, (uint32_t)ici->sharingMode);
+    rb_u32(&req, ici->queueFamilyIndexCount);
+    if (ici->queueFamilyIndexCount > 0u) {
+        rb_write(&req, ici->pQueueFamilyIndices, (size_t)ici->queueFamilyIndexCount * sizeof(uint32_t));
+    }
+    rb_u32(&req, (uint32_t)icd_sanitize_layout(ici->initialLayout));
+    rb_u32(&req, (uint32_t)pInfo->planeAspect);
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
+    if (icd_rpc(dev->inst, OP_GET_DEVICE_IMAGE_MEMORY_REQUIREMENTS, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
+        uint32_t pref = rr_u32(&rr);
+        uint32_t reqd = rr_u32(&rr);
+        if (!rr.err) fill_mem_req2_pnext(pMemoryRequirements, pref, reqd);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_BindImageMemory(
+        VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
+    IcdDevice *dev = (IcdDevice *)device;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdMem *m = dev_find_mem_locked(dev, (uint64_t)memory);
+    if (m) m->can_gpu_write = true;
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)image);
+    rb_u64(&req, (uint64_t)memory);
+    rb_u64(&req, memoryOffset);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_BIND_IMAGE_MEM, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_BindImageMemory2(
+        VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo *pBindInfos) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    if (bindInfoCount == 0u || !pBindInfos) return VK_SUCCESS;
+    RemBuf req;
+    rb_init(&req, 32u + (size_t)bindInfoCount * 24u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, bindInfoCount);
+    pthread_mutex_lock(&dev->mem_lock);
+    for (uint32_t i = 0u; i < bindInfoCount; ++i) {
+        IcdMem *m = dev_find_mem_locked(dev, (uint64_t)pBindInfos[i].memory);
+        if (m) m->can_gpu_write = true;
+        rb_u64(&req, (uint64_t)pBindInfos[i].image);
+        rb_u64(&req, (uint64_t)pBindInfos[i].memory);
+        rb_u64(&req, pBindInfos[i].memoryOffset);
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_BIND_IMAGE_MEMORY2, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetImageSubresourceLayout(
+        VkDevice device, VkImage image, const VkImageSubresource *pSubresource,
+        VkSubresourceLayout *pLayout) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)image);
+    rb_write(&req, pSubresource, sizeof(*pSubresource));
+    RemBuf resp;
+    rb_init(&resp, 64u);
+    memset(pLayout, 0, sizeof(*pLayout));
+    if (icd_rpc(dev->inst, OP_GET_IMAGE_SUBRESOURCE_LAYOUT, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pLayout)) {
+        memcpy(pLayout, resp.data, sizeof(*pLayout));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateImageView(
+        VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkImageView *pView) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u64(&req, (uint64_t)pCreateInfo->image);
+    rb_u32(&req, (uint32_t)pCreateInfo->viewType);
+    rb_u32(&req, (uint32_t)pCreateInfo->format);
+    rb_write(&req, &pCreateInfo->components, sizeof(VkComponentMapping));
+    rb_write(&req, &pCreateInfo->subresourceRange, sizeof(VkImageSubresourceRange));
+    const VkImageViewUsageCreateInfo *uci = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)
+            uci = (const VkImageViewUsageCreateInfo *)p;
+    }
+    rb_u32(&req, uci ? 1u : 0u);
+    if (uci) rb_u32(&req, uci->usage);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_IMAGE_VIEW, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pView = (VkImageView)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyImageView(
+        VkDevice device, VkImageView imageView, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (imageView == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)imageView);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_IMAGE_VIEW, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSampler(
+        VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkSampler *pSampler) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_write(&req, pCreateInfo, sizeof(*pCreateInfo));
+    const VkSamplerCustomBorderColorCreateInfoEXT *cbc = NULL;
+    const VkSamplerReductionModeCreateInfo *red = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT)
+            cbc = (const VkSamplerCustomBorderColorCreateInfoEXT *)p;
+        if (p->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO)
+            red = (const VkSamplerReductionModeCreateInfo *)p;
+    }
+    rb_u32(&req, cbc ? 1u : 0u);
+    if (cbc) rb_write(&req, cbc, sizeof(*cbc));
+    rb_u32(&req, red ? 1u : 0u);
+    if (red) rb_u32(&req, (uint32_t)red->reductionMode);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_SAMPLER, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pSampler = (VkSampler)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroySampler(
+        VkDevice device, VkSampler sampler, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (sampler == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)sampler);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_SAMPLER, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateShaderModule(
+        VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkShaderModule *pShaderModule) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, pCreateInfo->codeSize + 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, (uint32_t)pCreateInfo->codeSize);
+    rb_write(&req, pCreateInfo->pCode, pCreateInfo->codeSize);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_SHADER_MODULE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pShaderModule = (VkShaderModule)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyShaderModule(
+        VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (shaderModule == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)shaderModule);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_SHADER_MODULE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+/* -------------------------------------------------------------------------
+ * Descriptors, Templates (v2 host-accelerated + push fallback), RenderPass,
+ * Framebuffer, Pipelines
+ * ------------------------------------------------------------------------- */
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorSetLayout(
+        VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkDescriptorSetLayout *pSetLayout) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 512u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, pCreateInfo->bindingCount);
+    for (uint32_t i = 0u; i < pCreateInfo->bindingCount; ++i) {
+        const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+        rb_u32(&req, b->binding);
+        rb_u32(&req, (uint32_t)b->descriptorType);
+        rb_u32(&req, b->descriptorCount);
+        rb_u32(&req, b->stageFlags);
+        bool imm = (b->pImmutableSamplers != NULL && b->descriptorCount > 0u);
+        rb_u32(&req, imm ? 1u : 0u);
+        if (imm) {
+            for (uint32_t j = 0u; j < b->descriptorCount; ++j) {
+                rb_u64(&req, (uint64_t)b->pImmutableSamplers[j]);
+            }
+        }
+    }
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO)
+            bf = (const VkDescriptorSetLayoutBindingFlagsCreateInfo *)p;
+    }
+    rb_u32(&req, (bf && bf->bindingCount > 0u) ? 1u : 0u);
+    if (bf && bf->bindingCount > 0u) {
+        rb_u32(&req, bf->bindingCount);
+        rb_write(&req, bf->pBindingFlags, (size_t)bf->bindingCount * sizeof(VkDescriptorBindingFlags));
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_DESC_SET_LAYOUT, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pSetLayout = (VkDescriptorSetLayout)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyDescriptorSetLayout(
+        VkDevice device, VkDescriptorSetLayout descriptorSetLayout,
+        const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (descriptorSetLayout == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)descriptorSetLayout);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_DESC_SET_LAYOUT, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetDescriptorSetLayoutSupport(
+        VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+        VkDescriptorSetLayoutSupport *pSupport) {
+    (void)device;
+    (void)pCreateInfo;
+    if (pSupport) pSupport->supported = VK_TRUE;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreatePipelineLayout(
+        VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkPipelineLayout *pPipelineLayout) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, pCreateInfo->setLayoutCount);
+    rb_u32(&req, pCreateInfo->pushConstantRangeCount);
+    for (uint32_t i = 0u; i < pCreateInfo->setLayoutCount; ++i) {
+        rb_u64(&req, (uint64_t)pCreateInfo->pSetLayouts[i]);
+    }
+    if (pCreateInfo->pushConstantRangeCount > 0u) {
+        rb_write(&req, pCreateInfo->pPushConstantRanges,
+                 (size_t)pCreateInfo->pushConstantRangeCount * sizeof(VkPushConstantRange));
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_PIPELINE_LAYOUT, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pPipelineLayout = (VkPipelineLayout)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyPipelineLayout(
+        VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (pipelineLayout == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pipelineLayout);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_PIPELINE_LAYOUT, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorPool(
+        VkDevice device, const VkDescriptorPoolCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, pCreateInfo->maxSets);
+    rb_u32(&req, pCreateInfo->poolSizeCount);
+    if (pCreateInfo->poolSizeCount > 0u) {
+        rb_write(&req, pCreateInfo->pPoolSizes,
+                 (size_t)pCreateInfo->poolSizeCount * sizeof(VkDescriptorPoolSize));
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_DESC_POOL, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pDescriptorPool = (VkDescriptorPool)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyDescriptorPool(
+        VkDevice device, VkDescriptorPool descriptorPool, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (descriptorPool == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)descriptorPool);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_DESC_POOL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetDescriptorPool(
+        VkDevice device, VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)descriptorPool);
+    rb_u32(&req, flags);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_RESET_DESC_POOL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateDescriptorSets(
+        VkDevice device, const VkDescriptorSetAllocateInfo *pAllocateInfo,
+        VkDescriptorSet *pDescriptorSets) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pAllocateInfo->descriptorPool);
+    rb_u32(&req, pAllocateInfo->descriptorSetCount);
+    for (uint32_t i = 0u; i < pAllocateInfo->descriptorSetCount; ++i) {
+        rb_u64(&req, (uint64_t)pAllocateInfo->pSetLayouts[i]);
+    }
+    const VkDescriptorSetVariableDescriptorCountAllocateInfo *va = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pAllocateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO)
+            va = (const VkDescriptorSetVariableDescriptorCountAllocateInfo *)p;
+    }
+    rb_u32(&req, (va && va->descriptorSetCount > 0u) ? 1u : 0u);
+    if (va && va->descriptorSetCount > 0u) {
+        rb_u32(&req, va->descriptorSetCount);
+        rb_write(&req, va->pDescriptorCounts, (size_t)va->descriptorSetCount * sizeof(uint32_t));
+    }
+    RemBuf resp;
+    rb_init(&resp, 256u);
+    VkResult vr = icd_rpc(dev->inst, OP_ALLOC_DESC_SETS, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        for (uint32_t i = 0u; i < pAllocateInfo->descriptorSetCount; ++i) {
+            pDescriptorSets[i] = (VkDescriptorSet)rr_u64(&rr);
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_FreeDescriptorSets(
+        VkDevice device, VkDescriptorPool descriptorPool,
+        uint32_t descriptorSetCount, const VkDescriptorSet *pDescriptorSets) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)descriptorPool);
+    rb_u32(&req, descriptorSetCount);
+    for (uint32_t i = 0u; i < descriptorSetCount; ++i) rb_u64(&req, (uint64_t)pDescriptorSets[i]);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_FREE_DESC_SETS, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_UpdateDescriptorSets(
+        VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites,
+        uint32_t descriptorCopyCount, const VkCopyDescriptorSet *pDescriptorCopies) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 1024u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, descriptorWriteCount);
+    rb_u32(&req, descriptorCopyCount);
+    for (uint32_t i = 0u; i < descriptorWriteCount; ++i) serialize_desc_write(&req, &pDescriptorWrites[i], true);
+    for (uint32_t i = 0u; i < descriptorCopyCount; ++i) {
+        rb_u64(&req, (uint64_t)pDescriptorCopies[i].srcSet);
+        rb_u32(&req, pDescriptorCopies[i].srcBinding);
+        rb_u32(&req, pDescriptorCopies[i].srcArrayElement);
+        rb_u64(&req, (uint64_t)pDescriptorCopies[i].dstSet);
+        rb_u32(&req, pDescriptorCopies[i].dstBinding);
+        rb_u32(&req, pDescriptorCopies[i].dstArrayElement);
+        rb_u32(&req, pDescriptorCopies[i].descriptorCount);
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_UPDATE_DESC_SETS, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorUpdateTemplate(
+        VkDevice device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator,
+        VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !pCreateInfo || !pDescriptorUpdateTemplate) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+    uint32_t ecnt = pCreateInfo->descriptorUpdateEntryCount;
+    IcdDescTemplate *t = (IcdDescTemplate *)calloc(1u, sizeof(*t));
+    if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    t->templateType = pCreateInfo->templateType;
+    t->pipelineBindPoint = pCreateInfo->pipelineBindPoint;
+    t->pipelineLayout = pCreateInfo->pipelineLayout;
+    t->set = pCreateInfo->set;
+    t->entryCount = ecnt;
+    if (ecnt > 0u) {
+        t->entries = (VkDescriptorUpdateTemplateEntry *)malloc((size_t)ecnt * sizeof(*t->entries));
+        if (!t->entries) {
+            free(t);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        memcpy(t->entries, pCreateInfo->pDescriptorUpdateEntries, (size_t)ecnt * sizeof(*t->entries));
+    }
+
+    size_t item_sz = sizeof(VkDescriptorImageInfo) > sizeof(VkDescriptorBufferInfo)
+                         ? sizeof(VkDescriptorImageInfo) : sizeof(VkDescriptorBufferInfo);
+    size_t max_end = 0u;
+    for (uint32_t i = 0u; i < ecnt; ++i) {
+        const VkDescriptorUpdateTemplateEntry *e = &t->entries[i];
+        size_t end = e->offset + (size_t)e->descriptorCount * (e->stride ? e->stride : item_sz);
+        if (end > max_end) max_end = end;
+    }
+    t->data_size = max_end;
+
+    /* Forward to Protocol v2 Host OP_CREATE_DESC_UPDATE_TEMPLATE */
+    if (ecnt > 0u) {
+        RemBuf req;
+        rb_init(&req, 128u + (size_t)ecnt * 32u);
+        rb_u64(&req, dev->remote_id);
+        rb_u32(&req, pCreateInfo->flags);
+        rb_u32(&req, (uint32_t)pCreateInfo->templateType);
+        rb_u64(&req, (uint64_t)pCreateInfo->descriptorSetLayout);
+        rb_u64(&req, (uint64_t)pCreateInfo->pipelineLayout);
+        rb_u32(&req, (uint32_t)pCreateInfo->pipelineBindPoint);
+        rb_u32(&req, pCreateInfo->set);
+        rb_u32(&req, ecnt);
+        for (uint32_t i = 0u; i < ecnt; ++i) {
+            const VkDescriptorUpdateTemplateEntry *e = &t->entries[i];
+            rb_u32(&req, e->dstBinding);
+            rb_u32(&req, e->dstArrayElement);
+            rb_u32(&req, e->descriptorCount);
+            rb_u32(&req, (uint32_t)e->descriptorType);
+            rb_u64(&req, (uint64_t)e->offset);
+            rb_u64(&req, (uint64_t)e->stride);
+        }
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        VkResult vr = icd_rpc(dev->inst, OP_CREATE_DESC_UPDATE_TEMPLATE, 0u, &req, &resp, NULL);
+        if (vr == VK_SUCCESS) {
+            RemReader rr;
+            rr_init(&rr, resp.data, resp.len);
+            t->remote_id = rr_u64(&rr);
+        } else if (vr != VK_ERROR_EXTENSION_NOT_PRESENT && vr != VK_ERROR_FEATURE_NOT_PRESENT) {
+            rb_free(&req);
+            rb_free(&resp);
+            free(t->entries);
+            free(t);
+            return vr;
+        }
+        rb_free(&req);
+        rb_free(&resp);
+    }
+
+    pthread_mutex_lock(&dev->mem_lock);
+    t->handle_id = t->remote_id ? t->remote_id : ((1ULL << 63) | dev->next_local_tpl_id++);
+    t->next = dev->templates;
+    dev->templates = t;
+    pthread_mutex_unlock(&dev->mem_lock);
+    *pDescriptorUpdateTemplate = (VkDescriptorUpdateTemplate)t->handle_id;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyDescriptorUpdateTemplate(
+        VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+        const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (descriptorUpdateTemplate == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    uint64_t id = (uint64_t)descriptorUpdateTemplate;
+    uint64_t remote_id = 0u;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdDescTemplate **pp = &dev->templates;
+    while (*pp && (*pp)->handle_id != id) pp = &(*pp)->next;
+    if (*pp) {
+        IcdDescTemplate *t = *pp;
+        *pp = t->next;
+        remote_id = t->remote_id;
+        free(t->entries);
+        free(t);
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    if (remote_id != 0u) {
+        RemBuf req;
+        rb_init(&req, 32u);
+        rb_u64(&req, dev->remote_id);
+        rb_u64(&req, remote_id);
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        (void)icd_rpc(dev->inst, OP_DESTROY_DESC_UPDATE_TEMPLATE, 0u, &req, &resp, NULL);
+        rb_free(&req);
+        rb_free(&resp);
+    }
+}
+
+static uint32_t unpack_template_writes(const IcdDescTemplate *t, VkDescriptorSet dstSet, const void *pData,
+                                       VkWriteDescriptorSet *writes, VkDescriptorImageInfo *imgs,
+                                       VkDescriptorBufferInfo *bufs, VkBufferView *texs) {
+    uint32_t iu = 0u, bu = 0u, tu = 0u;
+    uint32_t out_writes = 0u;
+    const uint8_t *base = (const uint8_t *)pData;
+    for (uint32_t i = 0u; i < t->entryCount; ++i) {
+        const VkDescriptorUpdateTemplateEntry *e = &t->entries[i];
+        uint32_t kind = desc_write_kind(e->descriptorType);
+        uint32_t cnt = e->descriptorCount;
+        if (kind == 1u) {
+            if (cnt > VKREM_MAX_DESC_INFOS - iu) cnt = VKREM_MAX_DESC_INFOS - iu;
+            if (cnt == 0u) continue;
+            size_t step = e->stride ? e->stride : sizeof(VkDescriptorImageInfo);
+            VkWriteDescriptorSet *w = &writes[out_writes++];
+            memset(w, 0, sizeof(*w));
+            w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w->dstSet = dstSet;
+            w->dstBinding = e->dstBinding;
+            w->dstArrayElement = e->dstArrayElement;
+            w->descriptorCount = cnt;
+            w->descriptorType = e->descriptorType;
+            w->pImageInfo = &imgs[iu];
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                memcpy(&imgs[iu++], base + e->offset + (size_t)j * step, sizeof(VkDescriptorImageInfo));
+            }
+        } else if (kind == 2u) {
+            if (cnt > VKREM_MAX_DESC_INFOS - bu) cnt = VKREM_MAX_DESC_INFOS - bu;
+            if (cnt == 0u) continue;
+            size_t step = e->stride ? e->stride : sizeof(VkDescriptorBufferInfo);
+            VkWriteDescriptorSet *w = &writes[out_writes++];
+            memset(w, 0, sizeof(*w));
+            w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w->dstSet = dstSet;
+            w->dstBinding = e->dstBinding;
+            w->dstArrayElement = e->dstArrayElement;
+            w->descriptorCount = cnt;
+            w->descriptorType = e->descriptorType;
+            w->pBufferInfo = &bufs[bu];
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                memcpy(&bufs[bu++], base + e->offset + (size_t)j * step, sizeof(VkDescriptorBufferInfo));
+            }
+        } else {
+            if (cnt > VKREM_MAX_DESC_INFOS - tu) cnt = VKREM_MAX_DESC_INFOS - tu;
+            if (cnt == 0u) continue;
+            size_t step = e->stride ? e->stride : sizeof(VkBufferView);
+            VkWriteDescriptorSet *w = &writes[out_writes++];
+            memset(w, 0, sizeof(*w));
+            w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w->dstSet = dstSet;
+            w->dstBinding = e->dstBinding;
+            w->dstArrayElement = e->dstArrayElement;
+            w->descriptorCount = cnt;
+            w->descriptorType = e->descriptorType;
+            w->pTexelBufferView = &texs[tu];
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                memcpy(&texs[tu++], base + e->offset + (size_t)j * step, sizeof(VkBufferView));
+            }
+        }
+    }
+    return out_writes;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_UpdateDescriptorSetWithTemplate(
+        VkDevice device, VkDescriptorSet descriptorSet,
+        VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void *pData) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev || !pData) return;
+
+    uint64_t remote_id = 0u;
+    size_t data_size = 0u;
+    uint32_t out_writes = 0u;
+    VkWriteDescriptorSet *writes = NULL;
+    VkDescriptorImageInfo *imgs = NULL;
+    VkDescriptorBufferInfo *bufs = NULL;
+    VkBufferView *texs = NULL;
+
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdDescTemplate *t = NULL;
+    for (IcdDescTemplate *it = dev->templates; it; it = it->next) {
+        if (it->handle_id == (uint64_t)descriptorUpdateTemplate) {
+            t = it;
+            break;
+        }
+    }
+    if (t && t->entryCount > 0u) {
+        remote_id = t->remote_id;
+        data_size = t->data_size;
+        if (remote_id == 0u || data_size == 0u) {
+            writes = (VkWriteDescriptorSet *)calloc(t->entryCount, sizeof(*writes));
+            imgs = (VkDescriptorImageInfo *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*imgs));
+            bufs = (VkDescriptorBufferInfo *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*bufs));
+            texs = (VkBufferView *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*texs));
+            if (writes && imgs && bufs && texs) {
+                out_writes = unpack_template_writes(t, descriptorSet, pData, writes, imgs, bufs, texs);
+            }
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+
+    if (remote_id != 0u && data_size > 0u) {
+        RemBuf req;
+        rb_init(&req, 64u + data_size);
+        rb_u64(&req, dev->remote_id);
+        rb_u64(&req, (uint64_t)descriptorSet);
+        rb_u64(&req, remote_id);
+        rb_u32(&req, (uint32_t)data_size);
+        rb_write(&req, pData, data_size);
+        RemBuf resp;
+        rb_init(&resp, 32u);
+        (void)icd_rpc(dev->inst, OP_UPDATE_DESC_SET_WITH_TEMPLATE, 0u, &req, &resp, NULL);
+        rb_free(&req);
+        rb_free(&resp);
+        return;
+    }
+
+    if (out_writes > 0u && writes) {
+        icd_UpdateDescriptorSets(device, out_writes, writes, 0u, NULL);
+    }
+    free(writes);
+    free(imgs);
+    free(bufs);
+    free(texs);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_CmdPushDescriptorSetWithTemplateKHR(
+        VkCommandBuffer commandBuffer, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+        VkPipelineLayout layout, uint32_t set, const void *pData) {
+    IcdCmdBuf *cb = (IcdCmdBuf *)commandBuffer;
+    if (!cb || !cb->dev || !pData) return;
+    IcdDevice *dev = cb->dev;
+
+    VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    uint32_t out_writes = 0u;
+    VkWriteDescriptorSet *writes = NULL;
+    VkDescriptorImageInfo *imgs = NULL;
+    VkDescriptorBufferInfo *bufs = NULL;
+    VkBufferView *texs = NULL;
+
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdDescTemplate *t = NULL;
+    for (IcdDescTemplate *it = dev->templates; it; it = it->next) {
+        if (it->handle_id == (uint64_t)descriptorUpdateTemplate) {
+            t = it;
+            break;
+        }
+    }
+    if (t && t->entryCount > 0u) {
+        bind_point = t->pipelineBindPoint;
+        writes = (VkWriteDescriptorSet *)calloc(t->entryCount, sizeof(*writes));
+        imgs = (VkDescriptorImageInfo *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*imgs));
+        bufs = (VkDescriptorBufferInfo *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*bufs));
+        texs = (VkBufferView *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*texs));
+        if (writes && imgs && bufs && texs) {
+            out_writes = unpack_template_writes(t, VK_NULL_HANDLE, pData, writes, imgs, bufs, texs);
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+
+    if (out_writes > 0u && writes) {
+        icd_CmdPushDescriptorSetKHR(commandBuffer, bind_point, layout, set, out_writes, writes);
+    }
+    free(writes);
+    free(imgs);
+    free(bufs);
+    free(texs);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateRenderPass(
+        VkDevice device, const VkRenderPassCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 1024u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, pCreateInfo->attachmentCount);
+    rb_u32(&req, pCreateInfo->subpassCount);
+    rb_u32(&req, pCreateInfo->dependencyCount);
+    for (uint32_t i = 0u; i < pCreateInfo->attachmentCount; ++i) {
+        VkAttachmentDescription ad = pCreateInfo->pAttachments[i];
+        ad.initialLayout = icd_sanitize_layout(ad.initialLayout);
+        ad.finalLayout = icd_sanitize_layout(ad.finalLayout);
+        rb_write(&req, &ad, sizeof(ad));
+    }
+    for (uint32_t i = 0u; i < pCreateInfo->subpassCount; ++i) {
+        const VkSubpassDescription *sd = &pCreateInfo->pSubpasses[i];
+        rb_u32(&req, sd->flags);
+        rb_u32(&req, (uint32_t)sd->pipelineBindPoint);
+        rb_u32(&req, sd->inputAttachmentCount);
+        rb_u32(&req, sd->colorAttachmentCount);
+        rb_u32(&req, sd->pResolveAttachments ? 1u : 0u);
+        rb_u32(&req, sd->pDepthStencilAttachment ? 1u : 0u);
+        rb_u32(&req, sd->preserveAttachmentCount);
+        for (uint32_t j = 0u; j < sd->inputAttachmentCount; ++j) {
+            VkAttachmentReference ar = sd->pInputAttachments[j];
+            ar.layout = icd_sanitize_layout(ar.layout);
+            rb_write(&req, &ar, sizeof(ar));
+        }
+        for (uint32_t j = 0u; j < sd->colorAttachmentCount; ++j) {
+            VkAttachmentReference ar = sd->pColorAttachments[j];
+            ar.layout = icd_sanitize_layout(ar.layout);
+            rb_write(&req, &ar, sizeof(ar));
+        }
+        if (sd->pResolveAttachments && sd->colorAttachmentCount > 0u) {
+            for (uint32_t j = 0u; j < sd->colorAttachmentCount; ++j) {
+                VkAttachmentReference ar = sd->pResolveAttachments[j];
+                ar.layout = icd_sanitize_layout(ar.layout);
+                rb_write(&req, &ar, sizeof(ar));
+            }
+        }
+        if (sd->pDepthStencilAttachment) {
+            VkAttachmentReference ar = *sd->pDepthStencilAttachment;
+            ar.layout = icd_sanitize_layout(ar.layout);
+            rb_write(&req, &ar, sizeof(ar));
+        }
+        if (sd->preserveAttachmentCount > 0u) {
+            rb_write(&req, sd->pPreserveAttachments,
+                     (size_t)sd->preserveAttachmentCount * sizeof(uint32_t));
+        }
+    }
+    if (pCreateInfo->dependencyCount > 0u) {
+        rb_write(&req, pCreateInfo->pDependencies,
+                 (size_t)pCreateInfo->dependencyCount * sizeof(VkSubpassDependency));
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_RENDER_PASS, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pRenderPass = (VkRenderPass)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateRenderPass2(
+        VkDevice device, const VkRenderPassCreateInfo2 *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 1024u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, pCreateInfo->attachmentCount);
+    rb_u32(&req, pCreateInfo->subpassCount);
+    rb_u32(&req, pCreateInfo->dependencyCount);
+    rb_u32(&req, pCreateInfo->correlatedViewMaskCount);
+    for (uint32_t i = 0u; i < pCreateInfo->attachmentCount; ++i) {
+        VkAttachmentDescription2 ad = pCreateInfo->pAttachments[i];
+        ad.initialLayout = icd_sanitize_layout(ad.initialLayout);
+        ad.finalLayout = icd_sanitize_layout(ad.finalLayout);
+        rb_write(&req, &ad, sizeof(ad));
+    }
+    for (uint32_t i = 0u; i < pCreateInfo->subpassCount; ++i) {
+        const VkSubpassDescription2 *sd = &pCreateInfo->pSubpasses[i];
+        rb_u32(&req, sd->flags);
+        rb_u32(&req, (uint32_t)sd->pipelineBindPoint);
+        rb_u32(&req, sd->viewMask);
+        rb_u32(&req, sd->inputAttachmentCount);
+        rb_u32(&req, sd->colorAttachmentCount);
+        rb_u32(&req, sd->pResolveAttachments ? 1u : 0u);
+        rb_u32(&req, sd->pDepthStencilAttachment ? 1u : 0u);
+        rb_u32(&req, sd->preserveAttachmentCount);
+        for (uint32_t j = 0u; j < sd->inputAttachmentCount; ++j) {
+            VkAttachmentReference2 ar = sd->pInputAttachments[j];
+            ar.layout = icd_sanitize_layout(ar.layout);
+            rb_write(&req, &ar, sizeof(ar));
+        }
+        for (uint32_t j = 0u; j < sd->colorAttachmentCount; ++j) {
+            VkAttachmentReference2 ar = sd->pColorAttachments[j];
+            ar.layout = icd_sanitize_layout(ar.layout);
+            rb_write(&req, &ar, sizeof(ar));
+        }
+        if (sd->pResolveAttachments && sd->colorAttachmentCount > 0u) {
+            for (uint32_t j = 0u; j < sd->colorAttachmentCount; ++j) {
+                VkAttachmentReference2 ar = sd->pResolveAttachments[j];
+                ar.layout = icd_sanitize_layout(ar.layout);
+                rb_write(&req, &ar, sizeof(ar));
+            }
+        }
+        if (sd->pDepthStencilAttachment) {
+            VkAttachmentReference2 ar = *sd->pDepthStencilAttachment;
+            ar.layout = icd_sanitize_layout(ar.layout);
+            rb_write(&req, &ar, sizeof(ar));
+        }
+        if (sd->preserveAttachmentCount > 0u) {
+            rb_write(&req, sd->pPreserveAttachments,
+                     (size_t)sd->preserveAttachmentCount * sizeof(uint32_t));
+        }
+    }
+    if (pCreateInfo->dependencyCount > 0u) {
+        rb_write(&req, pCreateInfo->pDependencies,
+                 (size_t)pCreateInfo->dependencyCount * sizeof(VkSubpassDependency2));
+    }
+    if (pCreateInfo->correlatedViewMaskCount > 0u) {
+        rb_write(&req, pCreateInfo->pCorrelatedViewMasks,
+                 (size_t)pCreateInfo->correlatedViewMaskCount * sizeof(uint32_t));
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_RENDER_PASS2, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pRenderPass = (VkRenderPass)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyRenderPass(
+        VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (renderPass == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)renderPass);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_RENDER_PASS, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetRenderAreaGranularity(
+        VkDevice device, VkRenderPass renderPass, VkExtent2D *pGranularity) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)renderPass);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    pGranularity->width = 1u;
+    pGranularity->height = 1u;
+    if (icd_rpc(dev->inst, OP_GET_RENDER_AREA_GRANULARITY, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+        resp.len >= sizeof(*pGranularity)) {
+        memcpy(pGranularity, resp.data, sizeof(*pGranularity));
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateFramebuffer(
+        VkDevice device, const VkFramebufferCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkFramebuffer *pFramebuffer) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    const VkFramebufferAttachmentsCreateInfo *faci = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO)
+            faci = (const VkFramebufferAttachmentsCreateInfo *)p;
+    }
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u64(&req, (uint64_t)pCreateInfo->renderPass);
+    rb_u32(&req, pCreateInfo->attachmentCount);
+    rb_u32(&req, pCreateInfo->width);
+    rb_u32(&req, pCreateInfo->height);
+    rb_u32(&req, pCreateInfo->layers);
+    for (uint32_t i = 0u; i < pCreateInfo->attachmentCount; ++i) {
+        rb_u64(&req, pCreateInfo->pAttachments ? (uint64_t)pCreateInfo->pAttachments[i] : 0ULL);
+    }
+    rb_u32(&req, faci ? faci->attachmentImageInfoCount : 0u);
+    if (faci) {
+        for (uint32_t i = 0u; i < faci->attachmentImageInfoCount; ++i) {
+            const VkFramebufferAttachmentImageInfo *ai = &faci->pAttachmentImageInfos[i];
+            rb_u32(&req, ai->flags);
+            rb_u32(&req, ai->usage);
+            rb_u32(&req, ai->width);
+            rb_u32(&req, ai->height);
+            rb_u32(&req, ai->layerCount);
+            rb_u32(&req, ai->viewFormatCount);
+            if (ai->viewFormatCount > 0u) {
+                rb_write(&req, ai->pViewFormats, (size_t)ai->viewFormatCount * sizeof(VkFormat));
+            }
+        }
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_FRAMEBUFFER, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pFramebuffer = (VkFramebuffer)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyFramebuffer(
+        VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (framebuffer == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)framebuffer);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_FRAMEBUFFER, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreatePipelineCache(
+        VkDevice device, const VkPipelineCacheCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkPipelineCache *pPipelineCache) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, pCreateInfo->initialDataSize + 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, (uint32_t)pCreateInfo->initialDataSize);
+    if (pCreateInfo->initialDataSize > 0u) {
+        rb_write(&req, pCreateInfo->pInitialData, pCreateInfo->initialDataSize);
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_PIPELINE_CACHE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pPipelineCache = (VkPipelineCache)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyPipelineCache(
+        VkDevice device, VkPipelineCache pipelineCache, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (pipelineCache == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pipelineCache);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_PIPELINE_CACHE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetPipelineCacheData(
+        VkDevice device, VkPipelineCache pipelineCache, size_t *pDataSize, void *pData) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pipelineCache);
+    RemBuf resp;
+    rb_init(&resp, 4096u);
+    VkResult vr = icd_rpc(dev->inst, OP_GET_PIPELINE_CACHE_DATA, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint32_t sz = rr_u32(&rr);
+        if (!pData) {
+            *pDataSize = sz;
+        } else {
+            size_t c = (*pDataSize < sz) ? *pDataSize : sz;
+            rr_read(&rr, pData, c);
+            *pDataSize = c;
+            if (c < sz) vr = VK_INCOMPLETE;
+        }
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_MergePipelineCaches(
+        VkDevice device, VkPipelineCache dstCache,
+        uint32_t srcCacheCount, const VkPipelineCache *pSrcCaches) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)dstCache);
+    rb_u32(&req, srcCacheCount);
+    for (uint32_t i = 0u; i < srcCacheCount; ++i) rb_u64(&req, (uint64_t)pSrcCaches[i]);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_MERGE_PIPELINE_CACHES, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
+        VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+        const VkGraphicsPipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
+        VkPipeline *pPipelines) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 4096u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pipelineCache);
+    rb_u32(&req, createInfoCount);
+    for (uint32_t i = 0u; i < createInfoCount; ++i) {
+        const VkGraphicsPipelineCreateInfo *g = &pCreateInfos[i];
+        rb_u32(&req, g->flags);
+        rb_u32(&req, g->stageCount);
+        for (uint32_t j = 0u; j < g->stageCount; ++j) {
+            const VkPipelineShaderStageCreateInfo *st = &g->pStages[j];
+            rb_u32(&req, st->flags);
+            rb_u32(&req, (uint32_t)st->stage);
+            rb_u64(&req, (uint64_t)st->module);
+            rb_str(&req, st->pName);
+            rb_u32(&req, st->pSpecializationInfo ? 1u : 0u);
+            if (st->pSpecializationInfo) {
+                rb_u32(&req, st->pSpecializationInfo->mapEntryCount);
+                rb_u32(&req, (uint32_t)st->pSpecializationInfo->dataSize);
+                if (st->pSpecializationInfo->mapEntryCount > 0u) {
+                    rb_write(&req, st->pSpecializationInfo->pMapEntries,
+                             (size_t)st->pSpecializationInfo->mapEntryCount * sizeof(VkSpecializationMapEntry));
+                }
+                if (st->pSpecializationInfo->dataSize > 0u) {
+                    rb_write(&req, st->pSpecializationInfo->pData, st->pSpecializationInfo->dataSize);
+                }
+            }
+        }
+        rb_u32(&req, g->pVertexInputState ? 1u : 0u);
+        if (g->pVertexInputState) {
+            const VkPipelineVertexInputStateCreateInfo *vi = g->pVertexInputState;
+            rb_u32(&req, vi->flags);
+            rb_u32(&req, vi->vertexBindingDescriptionCount);
+            rb_u32(&req, vi->vertexAttributeDescriptionCount);
+            if (vi->vertexBindingDescriptionCount > 0u) {
+                rb_write(&req, vi->pVertexBindingDescriptions,
+                         (size_t)vi->vertexBindingDescriptionCount * sizeof(VkVertexInputBindingDescription));
+            }
+            if (vi->vertexAttributeDescriptionCount > 0u) {
+                rb_write(&req, vi->pVertexAttributeDescriptions,
+                         (size_t)vi->vertexAttributeDescriptionCount * sizeof(VkVertexInputAttributeDescription));
+            }
+            const VkPipelineVertexInputDivisorStateCreateInfoEXT *dv = NULL;
+            for (const VkBaseInStructure *p = (const VkBaseInStructure *)vi->pNext; p; p = p->pNext) {
+                if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT)
+                    dv = (const VkPipelineVertexInputDivisorStateCreateInfoEXT *)p;
+            }
+            rb_u32(&req, (dv && dv->vertexBindingDivisorCount > 0u) ? 1u : 0u);
+            if (dv && dv->vertexBindingDivisorCount > 0u) {
+                rb_u32(&req, dv->vertexBindingDivisorCount);
+                rb_write(&req, dv->pVertexBindingDivisors,
+                         (size_t)dv->vertexBindingDivisorCount * sizeof(VkVertexInputBindingDivisorDescriptionEXT));
+            }
+        }
+        rb_u32(&req, g->pInputAssemblyState ? 1u : 0u);
+        if (g->pInputAssemblyState) rb_write(&req, g->pInputAssemblyState, sizeof(*g->pInputAssemblyState));
+        rb_u32(&req, g->pTessellationState ? 1u : 0u);
+        if (g->pTessellationState) rb_write(&req, g->pTessellationState, sizeof(*g->pTessellationState));
+        rb_u32(&req, g->pViewportState ? 1u : 0u);
+        if (g->pViewportState) {
+            const VkPipelineViewportStateCreateInfo *vp = g->pViewportState;
+            rb_u32(&req, vp->flags);
+            rb_u32(&req, vp->viewportCount);
+            rb_u32(&req, vp->pViewports ? 1u : 0u);
+            if (vp->pViewports && vp->viewportCount > 0u) {
+                rb_write(&req, vp->pViewports, (size_t)vp->viewportCount * sizeof(VkViewport));
+            }
+            rb_u32(&req, vp->scissorCount);
+            rb_u32(&req, vp->pScissors ? 1u : 0u);
+            if (vp->pScissors && vp->scissorCount > 0u) {
+                rb_write(&req, vp->pScissors, (size_t)vp->scissorCount * sizeof(VkRect2D));
+            }
+        }
+        rb_u32(&req, g->pRasterizationState ? 1u : 0u);
+        if (g->pRasterizationState) {
+            rb_write(&req, g->pRasterizationState, sizeof(*g->pRasterizationState));
+            const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *pv = NULL;
+            const VkPipelineRasterizationLineStateCreateInfoEXT *lr = NULL;
+            for (const VkBaseInStructure *p = (const VkBaseInStructure *)g->pRasterizationState->pNext; p; p = p->pNext) {
+                if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT)
+                    pv = (const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *)p;
+                if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT)
+                    lr = (const VkPipelineRasterizationLineStateCreateInfoEXT *)p;
+            }
+            rb_u32(&req, pv ? 1u : 0u);
+            if (pv) rb_u32(&req, (uint32_t)pv->provokingVertexMode);
+            rb_u32(&req, lr ? 1u : 0u);
+            if (lr) rb_write(&req, lr, sizeof(*lr));
+        }
+        rb_u32(&req, g->pMultisampleState ? 1u : 0u);
+        if (g->pMultisampleState) {
+            rb_write(&req, g->pMultisampleState, sizeof(*g->pMultisampleState));
+            rb_u32(&req, g->pMultisampleState->pSampleMask ? 1u : 0u);
+            if (g->pMultisampleState->pSampleMask) {
+                rb_write(&req, g->pMultisampleState->pSampleMask, 2u * sizeof(VkSampleMask));
+            }
+        }
+        rb_u32(&req, g->pDepthStencilState ? 1u : 0u);
+        if (g->pDepthStencilState) rb_write(&req, g->pDepthStencilState, sizeof(*g->pDepthStencilState));
+        rb_u32(&req, g->pColorBlendState ? 1u : 0u);
+        if (g->pColorBlendState) {
+            rb_write(&req, g->pColorBlendState, sizeof(*g->pColorBlendState));
+            if (g->pColorBlendState->attachmentCount > 0u) {
+                rb_write(&req, g->pColorBlendState->pAttachments,
+                         (size_t)g->pColorBlendState->attachmentCount * sizeof(VkPipelineColorBlendAttachmentState));
+            }
+        }
+        rb_u32(&req, g->pDynamicState ? 1u : 0u);
+        if (g->pDynamicState) {
+            rb_u32(&req, g->pDynamicState->flags);
+            rb_u32(&req, g->pDynamicState->dynamicStateCount);
+            if (g->pDynamicState->dynamicStateCount > 0u) {
+                rb_write(&req, g->pDynamicState->pDynamicStates,
+                         (size_t)g->pDynamicState->dynamicStateCount * sizeof(VkDynamicState));
+            }
+        }
+        rb_u64(&req, (uint64_t)g->layout);
+        rb_u64(&req, (uint64_t)g->renderPass);
+        rb_u32(&req, g->subpass);
+        rb_u64(&req, (uint64_t)g->basePipelineHandle);
+        rb_i32(&req, g->basePipelineIndex);
+    }
+    RemBuf resp;
+    rb_init(&resp, 128u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_GRAPHICS_PIPELINES, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        for (uint32_t i = 0u; i < createInfoCount; ++i) pPipelines[i] = (VkPipeline)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateComputePipelines(
+        VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+        const VkComputePipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
+        VkPipeline *pPipelines) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 512u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pipelineCache);
+    rb_u32(&req, createInfoCount);
+    for (uint32_t i = 0u; i < createInfoCount; ++i) {
+        const VkComputePipelineCreateInfo *c = &pCreateInfos[i];
+        rb_u32(&req, c->flags);
+        rb_u32(&req, c->stage.flags);
+        rb_u32(&req, (uint32_t)c->stage.stage);
+        rb_u64(&req, (uint64_t)c->stage.module);
+        rb_str(&req, c->stage.pName);
+        rb_u32(&req, c->stage.pSpecializationInfo ? 1u : 0u);
+        if (c->stage.pSpecializationInfo) {
+            rb_u32(&req, c->stage.pSpecializationInfo->mapEntryCount);
+            rb_u32(&req, (uint32_t)c->stage.pSpecializationInfo->dataSize);
+            if (c->stage.pSpecializationInfo->mapEntryCount > 0u) {
+                rb_write(&req, c->stage.pSpecializationInfo->pMapEntries,
+                         (size_t)c->stage.pSpecializationInfo->mapEntryCount * sizeof(VkSpecializationMapEntry));
+            }
+            if (c->stage.pSpecializationInfo->dataSize > 0u) {
+                rb_write(&req, c->stage.pSpecializationInfo->pData, c->stage.pSpecializationInfo->dataSize);
+            }
+        }
+        rb_u64(&req, (uint64_t)c->layout);
+        rb_u64(&req, (uint64_t)c->basePipelineHandle);
+        rb_i32(&req, c->basePipelineIndex);
+    }
+    RemBuf resp;
+    rb_init(&resp, 128u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_COMPUTE_PIPELINES, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        for (uint32_t i = 0u; i < createInfoCount; ++i) pPipelines[i] = (VkPipeline)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyPipeline(
+        VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (pipeline == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pipeline);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_PIPELINE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+/* -------------------------------------------------------------------------
+ * Command Pools, Buffers, Fences, Semaphores, Events, Queries, Submit
+ * ------------------------------------------------------------------------- */
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateCommandPool(
+        VkDevice device, const VkCommandPoolCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkCommandPool *pCommandPool) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, pCreateInfo->queueFamilyIndex);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_COMMAND_POOL, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pCommandPool = (VkCommandPool)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyCommandPool(
+        VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (commandPool == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdCmdBuf **pp = &dev->cmd_bufs;
+    while (*pp) {
+        if ((*pp)->pool == commandPool) {
+            IcdCmdBuf *cb = *pp;
+            *pp = cb->next;
+            rb_free(&cb->stream);
+            free(cb);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)commandPool);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_COMMAND_POOL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetCommandPool(
+        VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)commandPool);
+    rb_u32(&req, flags);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_RESET_COMMAND_POOL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateCommandBuffers(
+        VkDevice device, const VkCommandBufferAllocateInfo *pAllocateInfo,
+        VkCommandBuffer *pCommandBuffers) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pAllocateInfo->commandPool);
+    rb_u32(&req, (uint32_t)pAllocateInfo->level);
+    rb_u32(&req, pAllocateInfo->commandBufferCount);
+    RemBuf resp;
+    rb_init(&resp, 256u);
+    VkResult vr = icd_rpc(dev->inst, OP_ALLOC_COMMAND_BUFFERS, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        pthread_mutex_lock(&dev->mem_lock);
+        for (uint32_t i = 0u; i < pAllocateInfo->commandBufferCount; ++i) {
+            IcdCmdBuf *cb = (IcdCmdBuf *)calloc(1u, sizeof(IcdCmdBuf));
+            if (!cb) {
+                vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
+            set_loader_magic_value(cb);
+            cb->remote_id = rr_u64(&rr);
+            cb->dev = dev;
+            cb->pool = pAllocateInfo->commandPool;
+            rb_init(&cb->stream, 4096u);
+            cb->next = dev->cmd_bufs;
+            dev->cmd_bufs = cb;
+            pCommandBuffers[i] = (VkCommandBuffer)cb;
+        }
+        pthread_mutex_unlock(&dev->mem_lock);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_FreeCommandBuffers(
+        VkDevice device, VkCommandPool commandPool,
+        uint32_t commandBufferCount, const VkCommandBuffer *pCommandBuffers) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)commandPool);
+    rb_u32(&req, commandBufferCount);
+    pthread_mutex_lock(&dev->mem_lock);
+    for (uint32_t i = 0u; i < commandBufferCount; ++i) {
+        IcdCmdBuf *cb = (IcdCmdBuf *)pCommandBuffers[i];
+        rb_u64(&req, cb ? cb->remote_id : 0ULL);
+        if (cb) {
+            IcdCmdBuf **pp = &dev->cmd_bufs;
+            while (*pp && *pp != cb) pp = &(*pp)->next;
+            if (*pp == cb) *pp = cb->next;
+            rb_free(&cb->stream);
+            free(cb);
+        }
+    }
+    pthread_mutex_unlock(&dev->mem_lock);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_FREE_COMMAND_BUFFERS, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateFence(
+        VkDevice device, const VkFenceCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkFence *pFence) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_FENCE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pFence = (VkFence)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyFence(
+        VkDevice device, VkFence fence, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (fence == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)fence);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_FENCE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
+        VkDevice device, uint32_t fenceCount, const VkFence *pFences,
+        VkBool32 waitAll, uint64_t timeout) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, fenceCount);
+    rb_u32(&req, waitAll);
+    rb_u64(&req, timeout);
+    for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_WAIT_FOR_FENCES, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetFences(
+        VkDevice device, uint32_t fenceCount, const VkFence *pFences) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 128u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, fenceCount);
+    for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_RESET_FENCES, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetFenceStatus(VkDevice device, VkFence fence) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)fence);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_GET_FENCE_STATUS, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSemaphore(
+        VkDevice device, const VkSemaphoreCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkSemaphore *pSemaphore) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    const VkSemaphoreTypeCreateInfo *st = NULL;
+    for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext; p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+            st = (const VkSemaphoreTypeCreateInfo *)p;
+    }
+    bool is_tl = (st && st->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE);
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, is_tl ? 1u : 0u);
+    rb_u64(&req, is_tl ? st->initialValue : 0ULL);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_SEMAPHORE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pSemaphore = (VkSemaphore)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroySemaphore(
+        VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (semaphore == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)semaphore);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_SEMAPHORE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetSemaphoreCounterValue(
+        VkDevice device, VkSemaphore semaphore, uint64_t *pValue) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)semaphore);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_GET_SEMAPHORE_COUNTER_VALUE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS && resp.len >= 8u) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pValue = rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitSemaphores(
+        VkDevice device, const VkSemaphoreWaitInfo *pWaitInfo, uint64_t timeout) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 256u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pWaitInfo->flags);
+    rb_u32(&req, pWaitInfo->semaphoreCount);
+    rb_u64(&req, timeout);
+    for (uint32_t i = 0u; i < pWaitInfo->semaphoreCount; ++i) {
+        rb_u64(&req, (uint64_t)pWaitInfo->pSemaphores[i]);
+        rb_u64(&req, pWaitInfo->pValues[i]);
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_WAIT_SEMAPHORES, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_SignalSemaphore(
+        VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)pSignalInfo->semaphore);
+    rb_u64(&req, pSignalInfo->value);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_SIGNAL_SEMAPHORE, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateEvent(
+        VkDevice device, const VkEventCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkEvent *pEvent) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_EVENT, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pEvent = (VkEvent)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyEvent(
+        VkDevice device, VkEvent event, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (event == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)event);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_EVENT, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetEventStatus(VkDevice device, VkEvent event) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)event);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_GET_EVENT_STATUS, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_SetEvent(VkDevice device, VkEvent event) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)event);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_SET_EVENT, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetEvent(VkDevice device, VkEvent event) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)event);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_RESET_EVENT, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateQueryPool(
+        VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
+        const VkAllocationCallbacks *pAllocator, VkQueryPool *pQueryPool) {
+    (void)pAllocator;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u32(&req, pCreateInfo->flags);
+    rb_u32(&req, (uint32_t)pCreateInfo->queryType);
+    rb_u32(&req, pCreateInfo->queryCount);
+    rb_u32(&req, pCreateInfo->pipelineStatistics);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_QUERY_POOL, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS) {
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        *pQueryPool = (VkQueryPool)rr_u64(&rr);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyQueryPool(
+        VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks *pAllocator) {
+    (void)pAllocator;
+    if (queryPool == VK_NULL_HANDLE) return;
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)queryPool);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_DESTROY_QUERY_POOL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_GetQueryPoolResults(
+        VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+        size_t dataSize, void *pData, VkDeviceSize stride, VkQueryResultFlags flags) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 64u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)queryPool);
+    rb_u32(&req, firstQuery);
+    rb_u32(&req, queryCount);
+    rb_u64(&req, dataSize);
+    rb_u64(&req, stride);
+    rb_u32(&req, flags);
+    RemBuf resp;
+    rb_init(&resp, dataSize + 32u);
+    VkResult vr = icd_rpc(dev->inst, OP_GET_QUERY_POOL_RESULTS, 0u, &req, &resp, NULL);
+    if ((vr == VK_SUCCESS || vr == VK_NOT_READY) && pData && resp.len >= dataSize) {
+        memcpy(pData, resp.data, dataSize);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
+        VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount) {
+    IcdDevice *dev = (IcdDevice *)device;
+    RemBuf req;
+    rb_init(&req, 32u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)queryPool);
+    rb_u32(&req, firstQuery);
+    rb_u32(&req, queryCount);
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    (void)icd_rpc(dev->inst, OP_RESET_QUERY_POOL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
+    IcdQueue *q = (IcdQueue *)queue;
+    if (!q || !q->dev) return VK_ERROR_DEVICE_LOST;
+    VkResult pvr = dev_push_coherent_before_submit(q->dev);
+    if (pvr != VK_SUCCESS) return pvr;
+    RemBuf req;
+    rb_init(&req, 512u);
+    rb_u64(&req, q->dev->remote_id);
+    rb_u64(&req, q->remote_id);
+    rb_u32(&req, submitCount);
+    rb_u64(&req, (uint64_t)fence);
+    for (uint32_t i = 0u; i < submitCount; ++i) {
+        const VkSubmitInfo *si = &pSubmits[i];
+        const VkTimelineSemaphoreSubmitInfo *tsi = NULL;
+        for (const VkBaseInStructure *p = (const VkBaseInStructure *)si->pNext; p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                tsi = (const VkTimelineSemaphoreSubmitInfo *)p;
+        }
+        rb_u32(&req, si->waitSemaphoreCount);
+        rb_u32(&req, si->commandBufferCount);
+        rb_u32(&req, si->signalSemaphoreCount);
+        rb_u32(&req, tsi ? 1u : 0u);
+        for (uint32_t j = 0u; j < si->waitSemaphoreCount; ++j) {
+            rb_u64(&req, (uint64_t)si->pWaitSemaphores[j]);
+            rb_u32(&req, si->pWaitDstStageMask ? si->pWaitDstStageMask[j] : 0u);
+        }
+        for (uint32_t j = 0u; j < si->commandBufferCount; ++j) {
+            rb_u64(&req, ((IcdCmdBuf *)si->pCommandBuffers[j])->remote_id);
+        }
+        for (uint32_t j = 0u; j < si->signalSemaphoreCount; ++j) {
+            rb_u64(&req, (uint64_t)si->pSignalSemaphores[j]);
+        }
+        if (tsi) {
+            rb_u32(&req, tsi->waitSemaphoreValueCount);
+            rb_u32(&req, tsi->signalSemaphoreValueCount);
+            for (uint32_t j = 0u; j < tsi->waitSemaphoreValueCount; ++j) rb_u64(&req, tsi->pWaitSemaphoreValues[j]);
+            for (uint32_t j = 0u; j < tsi->signalSemaphoreValueCount; ++j) rb_u64(&req, tsi->pSignalSemaphoreValues[j]);
+        }
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(q->dev->inst, OP_QUEUE_SUBMIT, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence) {
+    IcdQueue *q = (IcdQueue *)queue;
+    if (!q || !q->dev) return VK_ERROR_DEVICE_LOST;
+    VkResult pvr = dev_push_coherent_before_submit(q->dev);
+    if (pvr != VK_SUCCESS) return pvr;
+    RemBuf req;
+    rb_init(&req, 512u);
+    rb_u64(&req, q->dev->remote_id);
+    rb_u64(&req, q->remote_id);
+    rb_u32(&req, submitCount);
+    rb_u64(&req, (uint64_t)fence);
+    for (uint32_t i = 0u; i < submitCount; ++i) {
+        const VkSubmitInfo2 *si = &pSubmits[i];
+        rb_u32(&req, si->flags);
+        rb_u32(&req, si->waitSemaphoreInfoCount);
+        rb_u32(&req, si->commandBufferInfoCount);
+        rb_u32(&req, si->signalSemaphoreInfoCount);
+        for (uint32_t j = 0u; j < si->waitSemaphoreInfoCount; ++j) {
+            rb_u64(&req, (uint64_t)si->pWaitSemaphoreInfos[j].semaphore);
+            rb_u64(&req, si->pWaitSemaphoreInfos[j].value);
+            rb_u64(&req, si->pWaitSemaphoreInfos[j].stageMask);
+            rb_u32(&req, si->pWaitSemaphoreInfos[j].deviceIndex);
+        }
+        for (uint32_t j = 0u; j < si->commandBufferInfoCount; ++j) {
+            rb_u64(&req, ((IcdCmdBuf *)si->pCommandBufferInfos[j].commandBuffer)->remote_id);
+            rb_u32(&req, si->pCommandBufferInfos[j].deviceMask);
+        }
+        for (uint32_t j = 0u; j < si->signalSemaphoreInfoCount; ++j) {
+            rb_u64(&req, (uint64_t)si->pSignalSemaphoreInfos[j].semaphore);
+            rb_u64(&req, si->pSignalSemaphoreInfos[j].value);
+            rb_u64(&req, si->pSignalSemaphoreInfos[j].stageMask);
+            rb_u32(&req, si->pSignalSemaphoreInfos[j].deviceIndex);
+        }
+    }
+    RemBuf resp;
+    rb_init(&resp, 32u);
+    VkResult vr = icd_rpc(q->dev->inst, OP_QUEUE_SUBMIT2, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
+    return vr;
+}
+
+/* Local private data slot stubs (VK_EXT_private_data / Vulkan 1.3) */
+static VKAPI_ATTR VkResult VKAPI_CALL icd_CreatePrivateDataSlot(
+        VkDevice d, const VkPrivateDataSlotCreateInfo *ci,
+        const VkAllocationCallbacks *a, VkPrivateDataSlot *slot) {
+    (void)d; (void)ci; (void)a;
+    if (slot) *slot = (VkPrivateDataSlot)1u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_DestroyPrivateDataSlot(
+        VkDevice d, VkPrivateDataSlot s, const VkAllocationCallbacks *a) {
+    (void)d; (void)s; (void)a;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_SetPrivateData(
+        VkDevice d, VkObjectType t, uint64_t h, VkPrivateDataSlot s, uint64_t v) {
+    (void)d; (void)t; (void)h; (void)s; (void)v;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL icd_GetPrivateData(
+        VkDevice d, VkObjectType t, uint64_t h, VkPrivateDataSlot s, uint64_t *v) {
+    (void)d; (void)t; (void)h; (void)s;
+    if (v) *v = 0u;
+}
+
+#include "uml_vk_wsi_wayland.inc"
+
+/* -------------------------------------------------------------------------
+ * Dispatch tables & Khronos Loader ICD v5 exports
+ * ------------------------------------------------------------------------- */
+static PFN_vkVoidFunction lookup_device_fn(const char *pName) {
+#define FN(n, impl) if (strcmp(pName, #n) == 0) return (PFN_vkVoidFunction)impl
+    FN(vkDestroyDevice, icd_DestroyDevice);
+    FN(vkGetDeviceQueue, icd_GetDeviceQueue);
+    FN(vkGetDeviceQueue2, icd_GetDeviceQueue2);
+    FN(vkDeviceWaitIdle, icd_DeviceWaitIdle);
+    FN(vkQueueWaitIdle, icd_QueueWaitIdle);
+    FN(vkAllocateMemory, icd_AllocateMemory);
+    FN(vkFreeMemory, icd_FreeMemory);
+    FN(vkMapMemory, icd_MapMemory);
+    FN(vkUnmapMemory, icd_UnmapMemory);
+    FN(vkFlushMappedMemoryRanges, icd_FlushMappedMemoryRanges);
+    FN(vkInvalidateMappedMemoryRanges, icd_InvalidateMappedMemoryRanges);
+    FN(vkGetDeviceMemoryCommitment, icd_GetDeviceMemoryCommitment);
+    FN(vkCreateBuffer, icd_CreateBuffer);
+    FN(vkDestroyBuffer, icd_DestroyBuffer);
+    FN(vkGetBufferMemoryRequirements, icd_GetBufferMemoryRequirements);
+    FN(vkGetBufferMemoryRequirements2, icd_GetBufferMemoryRequirements2);
+    FN(vkGetBufferMemoryRequirements2KHR, icd_GetBufferMemoryRequirements2);
+    FN(vkGetDeviceBufferMemoryRequirements, icd_GetDeviceBufferMemoryRequirements);
+    FN(vkGetDeviceBufferMemoryRequirementsKHR, icd_GetDeviceBufferMemoryRequirements);
+    FN(vkBindBufferMemory, icd_BindBufferMemory);
+    FN(vkBindBufferMemory2, icd_BindBufferMemory2);
+    FN(vkBindBufferMemory2KHR, icd_BindBufferMemory2);
+    FN(vkGetBufferDeviceAddress, icd_GetBufferDeviceAddress);
+    FN(vkGetBufferDeviceAddressKHR, icd_GetBufferDeviceAddress);
+    FN(vkCreateBufferView, icd_CreateBufferView);
+    FN(vkDestroyBufferView, icd_DestroyBufferView);
+    FN(vkCreateImage, icd_CreateImage);
+    FN(vkDestroyImage, icd_DestroyImage);
+    FN(vkGetImageMemoryRequirements, icd_GetImageMemoryRequirements);
+    FN(vkGetImageMemoryRequirements2, icd_GetImageMemoryRequirements2);
+    FN(vkGetImageMemoryRequirements2KHR, icd_GetImageMemoryRequirements2);
+    FN(vkGetDeviceImageMemoryRequirements, icd_GetDeviceImageMemoryRequirements);
+    FN(vkGetDeviceImageMemoryRequirementsKHR, icd_GetDeviceImageMemoryRequirements);
+    FN(vkBindImageMemory, icd_BindImageMemory);
+    FN(vkBindImageMemory2, icd_BindImageMemory2);
+    FN(vkBindImageMemory2KHR, icd_BindImageMemory2);
+    FN(vkGetImageSubresourceLayout, icd_GetImageSubresourceLayout);
+    FN(vkCreateImageView, icd_CreateImageView);
+    FN(vkDestroyImageView, icd_DestroyImageView);
+    FN(vkCreateSampler, icd_CreateSampler);
+    FN(vkDestroySampler, icd_DestroySampler);
+    FN(vkCreateShaderModule, icd_CreateShaderModule);
+    FN(vkDestroyShaderModule, icd_DestroyShaderModule);
+    FN(vkCreateDescriptorSetLayout, icd_CreateDescriptorSetLayout);
+    FN(vkDestroyDescriptorSetLayout, icd_DestroyDescriptorSetLayout);
+    FN(vkGetDescriptorSetLayoutSupport, icd_GetDescriptorSetLayoutSupport);
+    FN(vkGetDescriptorSetLayoutSupportKHR, icd_GetDescriptorSetLayoutSupport);
+    FN(vkCreatePipelineLayout, icd_CreatePipelineLayout);
+    FN(vkDestroyPipelineLayout, icd_DestroyPipelineLayout);
+    FN(vkCreateDescriptorPool, icd_CreateDescriptorPool);
+    FN(vkDestroyDescriptorPool, icd_DestroyDescriptorPool);
+    FN(vkResetDescriptorPool, icd_ResetDescriptorPool);
+    FN(vkAllocateDescriptorSets, icd_AllocateDescriptorSets);
+    FN(vkFreeDescriptorSets, icd_FreeDescriptorSets);
+    FN(vkUpdateDescriptorSets, icd_UpdateDescriptorSets);
+    FN(vkCreateDescriptorUpdateTemplate, icd_CreateDescriptorUpdateTemplate);
+    FN(vkCreateDescriptorUpdateTemplateKHR, icd_CreateDescriptorUpdateTemplate);
+    FN(vkDestroyDescriptorUpdateTemplate, icd_DestroyDescriptorUpdateTemplate);
+    FN(vkDestroyDescriptorUpdateTemplateKHR, icd_DestroyDescriptorUpdateTemplate);
+    FN(vkUpdateDescriptorSetWithTemplate, icd_UpdateDescriptorSetWithTemplate);
+    FN(vkUpdateDescriptorSetWithTemplateKHR, icd_UpdateDescriptorSetWithTemplate);
+    FN(vkCmdPushDescriptorSetKHR, icd_CmdPushDescriptorSetKHR);
+    FN(vkCmdPushDescriptorSetWithTemplateKHR, icd_CmdPushDescriptorSetWithTemplateKHR);
+    FN(vkCreateRenderPass, icd_CreateRenderPass);
+    FN(vkCreateRenderPass2, icd_CreateRenderPass2);
+    FN(vkCreateRenderPass2KHR, icd_CreateRenderPass2);
+    FN(vkDestroyRenderPass, icd_DestroyRenderPass);
+    FN(vkGetRenderAreaGranularity, icd_GetRenderAreaGranularity);
+    FN(vkCreateFramebuffer, icd_CreateFramebuffer);
+    FN(vkDestroyFramebuffer, icd_DestroyFramebuffer);
+    FN(vkCreatePipelineCache, icd_CreatePipelineCache);
+    FN(vkDestroyPipelineCache, icd_DestroyPipelineCache);
+    FN(vkGetPipelineCacheData, icd_GetPipelineCacheData);
+    FN(vkMergePipelineCaches, icd_MergePipelineCaches);
+    FN(vkCreateGraphicsPipelines, icd_CreateGraphicsPipelines);
+    FN(vkCreateComputePipelines, icd_CreateComputePipelines);
+    FN(vkDestroyPipeline, icd_DestroyPipeline);
+    FN(vkCreateCommandPool, icd_CreateCommandPool);
+    FN(vkDestroyCommandPool, icd_DestroyCommandPool);
+    FN(vkResetCommandPool, icd_ResetCommandPool);
+    FN(vkTrimCommandPool, icd_TrimCommandPool);
+    FN(vkTrimCommandPoolKHR, icd_TrimCommandPool);
+    FN(vkGetDeviceGroupPeerMemoryFeatures, icd_GetDeviceGroupPeerMemoryFeatures);
+    FN(vkGetDeviceGroupPeerMemoryFeaturesKHR, icd_GetDeviceGroupPeerMemoryFeatures);
+    FN(vkAllocateCommandBuffers, icd_AllocateCommandBuffers);
+    FN(vkFreeCommandBuffers, icd_FreeCommandBuffers);
+    FN(vkBeginCommandBuffer, icd_BeginCommandBuffer);
+    FN(vkEndCommandBuffer, icd_EndCommandBuffer);
+    FN(vkResetCommandBuffer, icd_ResetCommandBuffer);
+    FN(vkCreateFence, icd_CreateFence);
+    FN(vkDestroyFence, icd_DestroyFence);
+    FN(vkWaitForFences, icd_WaitForFences);
+    FN(vkResetFences, icd_ResetFences);
+    FN(vkGetFenceStatus, icd_GetFenceStatus);
+    FN(vkCreateSemaphore, icd_CreateSemaphore);
+    FN(vkDestroySemaphore, icd_DestroySemaphore);
+    FN(vkGetSemaphoreCounterValue, icd_GetSemaphoreCounterValue);
+    FN(vkGetSemaphoreCounterValueKHR, icd_GetSemaphoreCounterValue);
+    FN(vkWaitSemaphores, icd_WaitSemaphores);
+    FN(vkWaitSemaphoresKHR, icd_WaitSemaphores);
+    FN(vkSignalSemaphore, icd_SignalSemaphore);
+    FN(vkSignalSemaphoreKHR, icd_SignalSemaphore);
+    FN(vkCreateEvent, icd_CreateEvent);
+    FN(vkDestroyEvent, icd_DestroyEvent);
+    FN(vkGetEventStatus, icd_GetEventStatus);
+    FN(vkSetEvent, icd_SetEvent);
+    FN(vkResetEvent, icd_ResetEvent);
+    FN(vkCreateQueryPool, icd_CreateQueryPool);
+    FN(vkDestroyQueryPool, icd_DestroyQueryPool);
+    FN(vkGetQueryPoolResults, icd_GetQueryPoolResults);
+    FN(vkResetQueryPool, icd_ResetQueryPool);
+    FN(vkResetQueryPoolEXT, icd_ResetQueryPool);
+    FN(vkQueueSubmit, icd_QueueSubmit);
+    FN(vkQueueSubmit2, icd_QueueSubmit2);
+    FN(vkQueueSubmit2KHR, icd_QueueSubmit2);
+    FN(vkCreatePrivateDataSlot, icd_CreatePrivateDataSlot);
+    FN(vkCreatePrivateDataSlotEXT, icd_CreatePrivateDataSlot);
+    FN(vkDestroyPrivateDataSlot, icd_DestroyPrivateDataSlot);
+    FN(vkDestroyPrivateDataSlotEXT, icd_DestroyPrivateDataSlot);
+    FN(vkSetPrivateData, icd_SetPrivateData);
+    FN(vkSetPrivateDataEXT, icd_SetPrivateData);
+    FN(vkGetPrivateData, icd_GetPrivateData);
+    FN(vkGetPrivateDataEXT, icd_GetPrivateData);
+    /* Guest-side WSI swapchain entrypoints */
+    FN(vkCreateSwapchainKHR, icd_CreateSwapchainKHR);
+    FN(vkDestroySwapchainKHR, icd_DestroySwapchainKHR);
+    FN(vkGetSwapchainImagesKHR, icd_GetSwapchainImagesKHR);
+    FN(vkAcquireNextImageKHR, icd_AcquireNextImageKHR);
+    FN(vkAcquireNextImage2KHR, icd_AcquireNextImage2KHR);
+    FN(vkQueuePresentKHR, icd_QueuePresentKHR);
+    FN(vkGetDeviceGroupPresentCapabilitiesKHR, icd_GetDeviceGroupPresentCapabilitiesKHR);
+    FN(vkGetDeviceGroupSurfacePresentModesKHR, icd_GetDeviceGroupSurfacePresentModesKHR);
+    /* Command buffer recording (v1 + v2) */
+    FN(vkCmdBeginRenderPass, icd_CmdBeginRenderPass);
+    FN(vkCmdBeginRenderPass2, icd_CmdBeginRenderPass2);
+    FN(vkCmdBeginRenderPass2KHR, icd_CmdBeginRenderPass2);
+    FN(vkCmdNextSubpass, icd_CmdNextSubpass);
+    FN(vkCmdNextSubpass2, icd_CmdNextSubpass2);
+    FN(vkCmdNextSubpass2KHR, icd_CmdNextSubpass2);
+    FN(vkCmdEndRenderPass, icd_CmdEndRenderPass);
+    FN(vkCmdEndRenderPass2, icd_CmdEndRenderPass2);
+    FN(vkCmdEndRenderPass2KHR, icd_CmdEndRenderPass2);
+    FN(vkCmdBeginRendering, icd_CmdBeginRendering);
+    FN(vkCmdBeginRenderingKHR, icd_CmdBeginRendering);
+    FN(vkCmdEndRendering, icd_CmdEndRendering);
+    FN(vkCmdEndRenderingKHR, icd_CmdEndRendering);
+    FN(vkCmdBindPipeline, icd_CmdBindPipeline);
+    FN(vkCmdBindVertexBuffers, icd_CmdBindVertexBuffers);
+    FN(vkCmdBindVertexBuffers2, icd_CmdBindVertexBuffers2);
+    FN(vkCmdBindVertexBuffers2EXT, icd_CmdBindVertexBuffers2);
+    FN(vkCmdBindIndexBuffer, icd_CmdBindIndexBuffer);
+    FN(vkCmdBindDescriptorSets, icd_CmdBindDescriptorSets);
+    FN(vkCmdPushConstants, icd_CmdPushConstants);
+    FN(vkCmdSetViewport, icd_CmdSetViewport);
+    FN(vkCmdSetScissor, icd_CmdSetScissor);
+    FN(vkCmdSetLineWidth, icd_CmdSetLineWidth);
+    FN(vkCmdSetDepthBias, icd_CmdSetDepthBias);
+    FN(vkCmdSetBlendConstants, icd_CmdSetBlendConstants);
+    FN(vkCmdSetDepthBounds, icd_CmdSetDepthBounds);
+    FN(vkCmdSetStencilCompareMask, icd_CmdSetStencilCompareMask);
+    FN(vkCmdSetStencilWriteMask, icd_CmdSetStencilWriteMask);
+    FN(vkCmdSetStencilReference, icd_CmdSetStencilReference);
+    FN(vkCmdSetCullMode, icd_CmdSetCullMode);
+    FN(vkCmdSetCullModeEXT, icd_CmdSetCullMode);
+    FN(vkCmdSetFrontFace, icd_CmdSetFrontFace);
+    FN(vkCmdSetFrontFaceEXT, icd_CmdSetFrontFace);
+    FN(vkCmdSetPrimitiveTopology, icd_CmdSetPrimitiveTopology);
+    FN(vkCmdSetPrimitiveTopologyEXT, icd_CmdSetPrimitiveTopology);
+    FN(vkCmdSetViewportWithCount, icd_CmdSetViewportWithCount);
+    FN(vkCmdSetViewportWithCountEXT, icd_CmdSetViewportWithCount);
+    FN(vkCmdSetScissorWithCount, icd_CmdSetScissorWithCount);
+    FN(vkCmdSetScissorWithCountEXT, icd_CmdSetScissorWithCount);
+    FN(vkCmdSetDepthTestEnable, icd_CmdSetDepthTestEnable);
+    FN(vkCmdSetDepthTestEnableEXT, icd_CmdSetDepthTestEnable);
+    FN(vkCmdSetDepthWriteEnable, icd_CmdSetDepthWriteEnable);
+    FN(vkCmdSetDepthWriteEnableEXT, icd_CmdSetDepthWriteEnable);
+    FN(vkCmdSetDepthCompareOp, icd_CmdSetDepthCompareOp);
+    FN(vkCmdSetDepthCompareOpEXT, icd_CmdSetDepthCompareOp);
+    FN(vkCmdSetDepthBoundsTestEnable, icd_CmdSetDepthBoundsTestEnable);
+    FN(vkCmdSetDepthBoundsTestEnableEXT, icd_CmdSetDepthBoundsTestEnable);
+    FN(vkCmdSetStencilTestEnable, icd_CmdSetStencilTestEnable);
+    FN(vkCmdSetStencilTestEnableEXT, icd_CmdSetStencilTestEnable);
+    FN(vkCmdSetStencilOp, icd_CmdSetStencilOp);
+    FN(vkCmdSetStencilOpEXT, icd_CmdSetStencilOp);
+    FN(vkCmdSetLineStippleEXT, icd_CmdSetLineStipple);
+    FN(vkCmdSetSampleLocationsEXT, icd_CmdSetSampleLocationsEXT);
+    FN(vkCmdSetDeviceMask, icd_CmdSetDeviceMask);
+    FN(vkCmdSetDeviceMaskKHR, icd_CmdSetDeviceMask);
+    FN(vkCmdSetFragmentShadingRateKHR, icd_CmdSetFragmentShadingRateKHR);
+    FN(vkCmdDraw, icd_CmdDraw);
+    FN(vkCmdDrawIndexed, icd_CmdDrawIndexed);
+    FN(vkCmdDrawIndirect, icd_CmdDrawIndirect);
+    FN(vkCmdDrawIndexedIndirect, icd_CmdDrawIndexedIndirect);
+    FN(vkCmdDrawIndirectCount, icd_CmdDrawIndirectCount);
+    FN(vkCmdDrawIndirectCountKHR, icd_CmdDrawIndirectCount);
+    FN(vkCmdDrawIndexedIndirectCount, icd_CmdDrawIndexedIndirectCount);
+    FN(vkCmdDrawIndexedIndirectCountKHR, icd_CmdDrawIndexedIndirectCount);
+    FN(vkCmdDispatch, icd_CmdDispatch);
+    FN(vkCmdDispatchBase, icd_CmdDispatchBase);
+    FN(vkCmdDispatchBaseKHR, icd_CmdDispatchBase);
+    FN(vkCmdDispatchIndirect, icd_CmdDispatchIndirect);
+    FN(vkCmdCopyBuffer, icd_CmdCopyBuffer);
+    FN(vkCmdCopyBuffer2, icd_CmdCopyBuffer2);
+    FN(vkCmdCopyBuffer2KHR, icd_CmdCopyBuffer2);
+    FN(vkCmdCopyImage, icd_CmdCopyImage);
+    FN(vkCmdCopyImage2, icd_CmdCopyImage2);
+    FN(vkCmdCopyImage2KHR, icd_CmdCopyImage2);
+    FN(vkCmdBlitImage, icd_CmdBlitImage);
+    FN(vkCmdBlitImage2, icd_CmdBlitImage2);
+    FN(vkCmdBlitImage2KHR, icd_CmdBlitImage2);
+    FN(vkCmdCopyBufferToImage, icd_CmdCopyBufferToImage);
+    FN(vkCmdCopyBufferToImage2, icd_CmdCopyBufferToImage2);
+    FN(vkCmdCopyBufferToImage2KHR, icd_CmdCopyBufferToImage2);
+    FN(vkCmdCopyImageToBuffer, icd_CmdCopyImageToBuffer);
+    FN(vkCmdCopyImageToBuffer2, icd_CmdCopyImageToBuffer2);
+    FN(vkCmdCopyImageToBuffer2KHR, icd_CmdCopyImageToBuffer2);
+    FN(vkCmdResolveImage, icd_CmdResolveImage);
+    FN(vkCmdResolveImage2, icd_CmdResolveImage2);
+    FN(vkCmdResolveImage2KHR, icd_CmdResolveImage2);
+    FN(vkCmdClearColorImage, icd_CmdClearColorImage);
+    FN(vkCmdClearDepthStencilImage, icd_CmdClearDepthStencilImage);
+    FN(vkCmdClearAttachments, icd_CmdClearAttachments);
+    FN(vkCmdFillBuffer, icd_CmdFillBuffer);
+    FN(vkCmdUpdateBuffer, icd_CmdUpdateBuffer);
+    FN(vkCmdPipelineBarrier, icd_CmdPipelineBarrier);
+    FN(vkCmdPipelineBarrier2, icd_CmdPipelineBarrier2);
+    FN(vkCmdPipelineBarrier2KHR, icd_CmdPipelineBarrier2);
+    FN(vkCmdSetEvent, icd_CmdSetEvent);
+    FN(vkCmdSetEvent2, icd_CmdSetEvent2);
+    FN(vkCmdSetEvent2KHR, icd_CmdSetEvent2);
+    FN(vkCmdResetEvent, icd_CmdResetEvent);
+    FN(vkCmdResetEvent2, icd_CmdResetEvent2);
+    FN(vkCmdResetEvent2KHR, icd_CmdResetEvent2);
+    FN(vkCmdWaitEvents, icd_CmdWaitEvents);
+    FN(vkCmdWaitEvents2, icd_CmdWaitEvents2);
+    FN(vkCmdWaitEvents2KHR, icd_CmdWaitEvents2);
+    FN(vkCmdBeginQuery, icd_CmdBeginQuery);
+    FN(vkCmdEndQuery, icd_CmdEndQuery);
+    FN(vkCmdResetQueryPool, icd_CmdResetQueryPool);
+    FN(vkCmdWriteTimestamp, icd_CmdWriteTimestamp);
+    FN(vkCmdWriteTimestamp2, icd_CmdWriteTimestamp2);
+    FN(vkCmdWriteTimestamp2KHR, icd_CmdWriteTimestamp2);
+    FN(vkCmdCopyQueryPoolResults, icd_CmdCopyQueryPoolResults);
+    FN(vkCmdExecuteCommands, icd_CmdExecuteCommands);
+    FN(vkCmdBindTransformFeedbackBuffersEXT, icd_CmdBindTransformFeedbackBuffersEXT);
+    FN(vkCmdBeginTransformFeedbackEXT, icd_CmdBeginTransformFeedbackEXT);
+    FN(vkCmdEndTransformFeedbackEXT, icd_CmdEndTransformFeedbackEXT);
+    FN(vkCmdBeginQueryIndexedEXT, icd_CmdBeginQueryIndexedEXT);
+    FN(vkCmdEndQueryIndexedEXT, icd_CmdEndQueryIndexedEXT);
+    FN(vkCmdDrawIndirectByteCountEXT, icd_CmdDrawIndirectByteCountEXT);
+#undef FN
+    return NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL icd_GetDeviceProcAddr(
+        VkDevice device, const char *pName) {
+    (void)device;
+    if (!pName) return NULL;
+    if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)icd_GetDeviceProcAddr;
+    PFN_vkVoidFunction fn = lookup_device_fn(pName);
+    if (!fn && g_icd_debug) fprintf(stderr, "[orchestella-vk-icd] unimplemented device proc: %s\n", pName);
+    return fn;
+}
+
+ICD_EXPORT VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(
+        uint32_t *pSupportedVersion) {
+    if (!pSupportedVersion) return VK_ERROR_INCOMPATIBLE_DRIVER;
+    if (*pSupportedVersion > 5u) *pSupportedVersion = 5u;
+    return VK_SUCCESS;
+}
+
+ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(
+        VkInstance instance, const char *pName) {
+    (void)instance;
+    if (!pName) return NULL;
+#define FN(n, impl) if (strcmp(pName, #n) == 0) return (PFN_vkVoidFunction)impl
+    FN(vkGetPhysicalDeviceProperties, icd_GetPhysicalDeviceProperties);
+    FN(vkGetPhysicalDeviceProperties2, icd_GetPhysicalDeviceProperties2);
+    FN(vkGetPhysicalDeviceProperties2KHR, icd_GetPhysicalDeviceProperties2);
+    FN(vkGetPhysicalDeviceFeatures, icd_GetPhysicalDeviceFeatures);
+    FN(vkGetPhysicalDeviceFeatures2, icd_GetPhysicalDeviceFeatures2);
+    FN(vkGetPhysicalDeviceFeatures2KHR, icd_GetPhysicalDeviceFeatures2);
+    FN(vkGetPhysicalDeviceQueueFamilyProperties, icd_GetPhysicalDeviceQueueFamilyProperties);
+    FN(vkGetPhysicalDeviceQueueFamilyProperties2, icd_GetPhysicalDeviceQueueFamilyProperties2);
+    FN(vkGetPhysicalDeviceQueueFamilyProperties2KHR, icd_GetPhysicalDeviceQueueFamilyProperties2);
+    FN(vkGetPhysicalDeviceMemoryProperties, icd_GetPhysicalDeviceMemoryProperties);
+    FN(vkGetPhysicalDeviceMemoryProperties2, icd_GetPhysicalDeviceMemoryProperties2);
+    FN(vkGetPhysicalDeviceMemoryProperties2KHR, icd_GetPhysicalDeviceMemoryProperties2);
+    FN(vkEnumerateDeviceExtensionProperties, icd_EnumerateDeviceExtensionProperties);
+    FN(vkGetPhysicalDeviceFormatProperties, icd_GetPhysicalDeviceFormatProperties);
+    FN(vkGetPhysicalDeviceFormatProperties2, icd_GetPhysicalDeviceFormatProperties2);
+    FN(vkGetPhysicalDeviceFormatProperties2KHR, icd_GetPhysicalDeviceFormatProperties2);
+    FN(vkGetPhysicalDeviceImageFormatProperties, icd_GetPhysicalDeviceImageFormatProperties);
+    FN(vkGetPhysicalDeviceImageFormatProperties2, icd_GetPhysicalDeviceImageFormatProperties2);
+    FN(vkGetPhysicalDeviceImageFormatProperties2KHR, icd_GetPhysicalDeviceImageFormatProperties2);
+    FN(vkGetPhysicalDeviceSparseImageFormatProperties, icd_GetPhysicalDeviceSparseImageFormatProperties);
+    FN(vkGetPhysicalDeviceSparseImageFormatProperties2, icd_GetPhysicalDeviceSparseImageFormatProperties2);
+    FN(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, icd_GetPhysicalDeviceSparseImageFormatProperties2);
+    FN(vkGetPhysicalDeviceExternalBufferProperties, icd_GetPhysicalDeviceExternalBufferProperties);
+    FN(vkGetPhysicalDeviceExternalBufferPropertiesKHR, icd_GetPhysicalDeviceExternalBufferProperties);
+    FN(vkGetPhysicalDeviceExternalFenceProperties, icd_GetPhysicalDeviceExternalFenceProperties);
+    FN(vkGetPhysicalDeviceExternalFencePropertiesKHR, icd_GetPhysicalDeviceExternalFenceProperties);
+    FN(vkGetPhysicalDeviceExternalSemaphoreProperties, icd_GetPhysicalDeviceExternalSemaphoreProperties);
+    FN(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR, icd_GetPhysicalDeviceExternalSemaphoreProperties);
+    FN(vkGetPhysicalDeviceMultisamplePropertiesEXT, icd_GetPhysicalDeviceMultisamplePropertiesEXT);
+    FN(vkGetPhysicalDeviceToolProperties, icd_GetPhysicalDeviceToolProperties);
+    FN(vkGetPhysicalDeviceToolPropertiesEXT, icd_GetPhysicalDeviceToolProperties);
+    FN(vkGetPhysicalDeviceFragmentShadingRatesKHR, icd_GetPhysicalDeviceFragmentShadingRatesKHR);
+    /* Wayland WSI physical device entrypoints */
+    FN(vkGetPhysicalDeviceWaylandPresentationSupportKHR, icd_GetPhysicalDeviceWaylandPresentationSupportKHR);
+    FN(vkGetPhysicalDeviceSurfaceSupportKHR, icd_GetPhysicalDeviceSurfaceSupportKHR);
+    FN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, icd_GetPhysicalDeviceSurfaceCapabilitiesKHR);
+    FN(vkGetPhysicalDeviceSurfaceCapabilities2KHR, icd_GetPhysicalDeviceSurfaceCapabilities2KHR);
+    FN(vkGetPhysicalDeviceSurfaceFormatsKHR, icd_GetPhysicalDeviceSurfaceFormatsKHR);
+    FN(vkGetPhysicalDeviceSurfaceFormats2KHR, icd_GetPhysicalDeviceSurfaceFormats2KHR);
+    FN(vkGetPhysicalDeviceSurfacePresentModesKHR, icd_GetPhysicalDeviceSurfacePresentModesKHR);
+    FN(vkCreateDevice, icd_CreateDevice);
+#undef FN
+    if (g_icd_debug) fprintf(stderr, "[orchestella-vk-icd] unimplemented physdev proc: %s\n", pName);
+    return NULL;
+}
+
+ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(
+        VkInstance instance, const char *pName) {
+    if (!pName) return NULL;
+#define FN(n, impl) if (strcmp(pName, #n) == 0) return (PFN_vkVoidFunction)impl
+    FN(vkGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
+    FN(vk_icdGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
+    FN(vk_icdNegotiateLoaderICDInterfaceVersion, vk_icdNegotiateLoaderICDInterfaceVersion);
+    FN(vk_icdGetPhysicalDeviceProcAddr, vk_icdGetPhysicalDeviceProcAddr);
+    FN(vkEnumerateInstanceVersion, icd_EnumerateInstanceVersion);
+    FN(vkEnumerateInstanceLayerProperties, icd_EnumerateInstanceLayerProperties);
+    FN(vkEnumerateInstanceExtensionProperties, icd_EnumerateInstanceExtensionProperties);
+    FN(vkCreateInstance, icd_CreateInstance);
+    if (!instance) return NULL;
+    FN(vkDestroyInstance, icd_DestroyInstance);
+    FN(vkEnumeratePhysicalDevices, icd_EnumeratePhysicalDevices);
+    FN(vkEnumeratePhysicalDeviceGroups, icd_EnumeratePhysicalDeviceGroups);
+    FN(vkEnumeratePhysicalDeviceGroupsKHR, icd_EnumeratePhysicalDeviceGroups);
+    FN(vkCreateWaylandSurfaceKHR, icd_CreateWaylandSurfaceKHR);
+    FN(vkDestroySurfaceKHR, icd_DestroySurfaceKHR);
+    FN(vkGetDeviceProcAddr, icd_GetDeviceProcAddr);
+#undef FN
+    PFN_vkVoidFunction pd_fn = vk_icdGetPhysicalDeviceProcAddr(instance, pName);
+    if (pd_fn) return pd_fn;
+    PFN_vkVoidFunction dev_fn = lookup_device_fn(pName);
+    if (dev_fn) return dev_fn;
+    if (g_icd_debug) fprintf(stderr, "[orchestella-vk-icd] unimplemented instance proc: %s\n", pName);
+    return NULL;
+}

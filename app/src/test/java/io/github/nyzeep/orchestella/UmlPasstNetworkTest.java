@@ -59,6 +59,67 @@ public final class UmlPasstNetworkTest {
     }
 
     @Test
+    public void argvMapsHostLoopbackToGatewayOnlyWhenGpuRoutingEnabled() {
+        Path pidFile = tmp.getRoot().toPath().resolve("passt-gpu.pid");
+        List<String> gpuDisabled = Arrays.asList(
+                UmlPasstNetwork.argv("/lib/libuml_passt.so", pidFile, 41234, "8.8.8.8", false));
+        assertTrue(gpuDisabled.contains("--no-map-gw"));
+        assertFalse(gpuDisabled.contains("--map-host-loopback"));
+
+        List<String> gpuEnabled = Arrays.asList(
+                UmlPasstNetwork.argv("/lib/libuml_passt.so", pidFile, 41234, "8.8.8.8", true));
+        assertFalse(gpuEnabled.contains("--no-map-gw"));
+        int flagIdx = gpuEnabled.indexOf("--map-host-loopback");
+        assertTrue("GPU-enabled passt argv must include --map-host-loopback", flagIdx >= 0);
+        assertEquals(UmlNetworkProfile.GUEST_GATEWAY, gpuEnabled.get(flagIdx + 1));
+        assertTrue(gpuEnabled.contains("--no-icmp"));
+        assertTrue(gpuEnabled.contains("--no-dhcp"));
+        assertTrue(gpuEnabled.contains("127.0.0.1/41234:65353"));
+        assertTrue(gpuEnabled.contains("none"));
+    }
+
+    @Test(timeout = 15000)
+    public void spawnedPasstUsesGpuHostLoopbackFlagWhenConfigured() throws Exception {
+        Path runtimeDir = tmp.newFolder("runtime-gpu-passt").toPath();
+        Path netRoot = tmp.newFolder("network-gpu-passt").toPath();
+        AtomicReference<List<String>> capturedArgv = new AtomicReference<>();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            UmlPasstNetwork.PasstLauncher baseLauncher =
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false);
+            UmlPasstNetwork.PasstLauncher recordingLauncher = (argv, pidFile) -> {
+                capturedArgv.compareAndSet(null, Arrays.asList(argv));
+                return baseLauncher.spawn(argv, pidFile);
+            };
+            UmlPasstNetwork network = new UmlPasstNetwork(
+                    runtimeDir,
+                    netRoot,
+                    "inst-gpu-passt",
+                    "gen-gpu",
+                    TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10,
+                    () -> {},
+                    recordingLauncher,
+                    new FakeRouteMonitor("wifi-net", "8.8.8.8"),
+                    new io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry(),
+                    true);
+            try {
+                network.restoreBeforePublish();
+                network.start();
+                awaitStatus(network, UmlPasstNetwork.Status.READY, 5_000L);
+            } finally {
+                network.closeAfterGuestExit();
+            }
+        }
+        List<String> argv = capturedArgv.get();
+        assertTrue("expected passt spawn argv", argv != null && !argv.isEmpty());
+        assertFalse(argv.contains("--no-map-gw"));
+        int flagIdx = argv.indexOf("--map-host-loopback");
+        assertTrue(flagIdx >= 0);
+        assertEquals(UmlNetworkProfile.GUEST_GATEWAY, argv.get(flagIdx + 1));
+    }
+
+    @Test
     public void supportsRuleAllowsLoopbackTcpAndRejectsReservedOrNonLoopback() {
         UmlPasstNetwork network = new UmlPasstNetwork(
                 tmp.getRoot().toPath(),

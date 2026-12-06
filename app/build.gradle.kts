@@ -1872,6 +1872,27 @@ abstract class StageUmlGpuBackendTask : DefaultTask() {
                 "# vk_xml_tag=$vkXmlTag\n" +
                 "$expectedPin  libuml_vk_host.so\n"
         )
+
+        val guestIcdSo = File(backendRoot, "libvulkan_orchestella.so")
+        val guestIcdJson = File(backendRoot, "orchestella_icd.json")
+        val hasGuestSo = guestIcdSo.exists() || Files.isSymbolicLink(guestIcdSo.toPath())
+        val hasGuestJson = guestIcdJson.exists() || Files.isSymbolicLink(guestIcdJson.toPath())
+        if (hasGuestSo || hasGuestJson) {
+            if (!guestIcdSo.isFile || Files.isSymbolicLink(guestIcdSo.toPath()) ||
+                !guestIcdJson.isFile || Files.isSymbolicLink(guestIcdJson.toPath())) {
+                throw GradleException(
+                    "stageUmlGpuBackend: optional guest Vulkan ICD requires both regular non-symlink " +
+                        "files libvulkan_orchestella.so and orchestella_icd.json in orchestella.uml.gpuBackendDir."
+                )
+            }
+            val guestOutDir = File(assetsOut, "uml-gpu-guest")
+            guestOutDir.mkdirs()
+            guestIcdSo.copyTo(File(guestOutDir, "libvulkan_orchestella.so"), overwrite = true)
+            guestIcdJson.copyTo(File(guestOutDir, "orchestella_icd.json"), overwrite = true)
+            logger.lifecycle(
+                "stageUmlGpuBackend: staged optional guest Vulkan ICD assets into uml-gpu-guest/."
+            )
+        }
         logger.lifecycle(
             "stageUmlGpuBackend: staged uml-vk-host-arm64 into variant generated directory " +
                 "(purpose=${qaBuildPurpose.get()})."

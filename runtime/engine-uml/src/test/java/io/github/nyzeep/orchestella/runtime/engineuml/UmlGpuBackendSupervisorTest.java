@@ -890,6 +890,18 @@ public final class UmlGpuBackendSupervisorTest {
         assertEquals(0, evidence.residualProcessCount());
     }
 
+    @Test
+    public void osNullFileMatchesCurrentPlatformWithoutJava9RedirectDiscard() {
+        java.io.File nullSink = UmlGpuProcessFactory.osNullFile();
+        assertNotNull(nullSink);
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        if (os.contains("win")) {
+            assertEquals("NUL", nullSink.getPath());
+        } else {
+            assertEquals("/dev/null", nullSink.getPath());
+        }
+    }
+
     private Path createFakeBinary(String name) throws IOException {
         Path file = tempFolder.newFile(name).toPath();
         Files.writeString(file, "#!/bin/sh\n", StandardCharsets.UTF_8);

@@ -4,7 +4,7 @@ package io.github.nyzeep.orchestella.runtime.engineuml;
  * Single source of truth for UML standalone guest runtime scripts shared by
  * ephemeral HOSTFS fixtures and persistent ext4 {@code ubd0} root volumes.
  */
-final class UmlPersistentGuestScripts {
+public final class UmlPersistentGuestScripts {
     private UmlPersistentGuestScripts() {}
 
     static String persistentUmCommandScript() {
@@ -23,15 +23,19 @@ final class UmlPersistentGuestScripts {
                     mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null || :
                 fi
 
-                mkdir -p /run/orchestella 2>/dev/null || :
-                chmod 0700 /run/orchestella 2>/dev/null || :
+                mkdir -p /run/orchestella /run/orchestella/forward-slots 2>/dev/null || :
+                chmod 0755 /run/orchestella 2>/dev/null || :
+                chmod 0700 /run/orchestella/forward-slots 2>/dev/null || :
 
                 creds_dir=""
+                gpuhfs_dir=""
                 for word in $(cat /proc/cmdline 2>/dev/null); do
                     case "$word" in
-                        um.creds=*) creds_dir=${word#*=}; break ;;
+                        um.creds=*) creds_dir=${word#*=} ;;
+                        um.gpuhfs=*) gpuhfs_dir=${word#*=} ;;
                     esac
                 done
+                gpu_creds_installed=0
                 if [ -n "$creds_dir" ]; then
                     mkdir -p /run/orchestella-creds 2>/dev/null || :
                     if mount -t hostfs -o "$creds_dir" none /run/orchestella-creds 2>/dev/null; then
@@ -43,7 +47,43 @@ final class UmlPersistentGuestScripts {
                             cp /run/orchestella-creds/hostname /run/orchestella/hostname 2>/dev/null || :
                             chmod 0644 /run/orchestella/hostname 2>/dev/null || :
                         fi
+                        if [ -r /run/orchestella-creds/gpu.token ]; then
+                            cp /run/orchestella-creds/gpu.token /run/orchestella/gpu.token 2>/dev/null || :
+                            if id orchestella >/dev/null 2>&1; then
+                                chown orchestella:orchestella /run/orchestella/gpu.token 2>/dev/null || :
+                            fi
+                            chmod 0600 /run/orchestella/gpu.token 2>/dev/null || :
+                            if [ -r /run/orchestella-creds/gpu.port ]; then
+                                cp /run/orchestella-creds/gpu.port /run/orchestella/gpu.port 2>/dev/null || :
+                                chmod 0644 /run/orchestella/gpu.port 2>/dev/null || :
+                            fi
+                            if [ -r /run/orchestella-creds/gpu.probe.json ]; then
+                                cp /run/orchestella-creds/gpu.probe.json /run/orchestella/gpu.probe.json 2>/dev/null || :
+                                chmod 0644 /run/orchestella/gpu.probe.json 2>/dev/null || :
+                            fi
+                            gpu_creds_installed=1
+                        fi
+                        if [ -r /run/orchestella-creds/libvulkan_orchestella.so ] && [ -r /run/orchestella-creds/orchestella_icd.json ]; then
+                            mkdir -p /usr/local/lib/orchestella /etc/orchestella/vulkan 2>/dev/null || :
+                            if cp /run/orchestella-creds/libvulkan_orchestella.so /usr/local/lib/orchestella/libvulkan_orchestella.so.next 2>/dev/null; then
+                                chmod 0755 /usr/local/lib/orchestella/libvulkan_orchestella.so.next 2>/dev/null || :
+                                mv -f /usr/local/lib/orchestella/libvulkan_orchestella.so.next /usr/local/lib/orchestella/libvulkan_orchestella.so 2>/dev/null || :
+                            fi
+                            if cp /run/orchestella-creds/orchestella_icd.json /etc/orchestella/vulkan/orchestella_icd.json.next 2>/dev/null; then
+                                chmod 0644 /etc/orchestella/vulkan/orchestella_icd.json.next 2>/dev/null || :
+                                mv -f /etc/orchestella/vulkan/orchestella_icd.json.next /etc/orchestella/vulkan/orchestella_icd.json 2>/dev/null || :
+                            fi
+                        fi
                         umount /run/orchestella-creds 2>/dev/null || :
+                    fi
+                fi
+                if [ "$gpu_creds_installed" -eq 0 ]; then
+                    rm -f /run/orchestella/gpu.token /run/orchestella/gpu.port /run/orchestella/gpu.probe.json 2>/dev/null || :
+                fi
+                if [ -n "$gpuhfs_dir" ]; then
+                    mkdir -p /run/orchestella/gpu-hostfs 2>/dev/null || :
+                    if mount -t hostfs -o "$gpuhfs_dir" none /run/orchestella/gpu-hostfs 2>/dev/null; then
+                        chmod 0777 /run/orchestella/gpu-hostfs 2>/dev/null || :
                     fi
                 fi
 
@@ -63,6 +103,7 @@ final class UmlPersistentGuestScripts {
                 shell_rc=$?
 
                 kill "$agent_pid" "$net_pid" 2>/dev/null || :
+                umount /run/orchestella/gpu-hostfs 2>/dev/null || :
                 umount /etc/resolv.conf 2>/dev/null || :
                 sync 2>/dev/null || :
                 mount -o remount,ro / 2>/dev/null || :
@@ -333,7 +374,7 @@ final class UmlPersistentGuestScripts {
         return UmlGuestShellAssets.alpineRc();
     }
 
-    static String debianCredsSetupScript() {
+    public static String debianCredsSetupScript() {
         return """
                 #!/bin/sh
                 set -u
@@ -342,14 +383,18 @@ final class UmlPersistentGuestScripts {
                 export PATH
 
                 "$BB" mkdir -p /run/orchestella /run/orchestella/forward-slots 2>/dev/null || :
-                "$BB" chmod 0700 /run/orchestella 2>/dev/null || :
+                "$BB" chmod 0755 /run/orchestella 2>/dev/null || :
+                "$BB" chmod 0700 /run/orchestella/forward-slots 2>/dev/null || :
 
                 creds_dir=""
+                gpuhfs_dir=""
                 for word in $(cat /proc/cmdline 2>/dev/null); do
                     case "$word" in
-                        um.creds=*) creds_dir=${word#*=}; break ;;
+                        um.creds=*) creds_dir=${word#*=} ;;
+                        um.gpuhfs=*) gpuhfs_dir=${word#*=} ;;
                     esac
                 done
+                gpu_creds_installed=0
                 if [ -n "$creds_dir" ]; then
                     "$BB" mkdir -p /run/orchestella-creds 2>/dev/null || :
                     if "$BB" mount -t hostfs -o "$creds_dir" none /run/orchestella-creds 2>/dev/null; then
@@ -361,7 +406,43 @@ final class UmlPersistentGuestScripts {
                             "$BB" cp /run/orchestella-creds/hostname /run/orchestella/hostname 2>/dev/null || :
                             "$BB" chmod 0644 /run/orchestella/hostname 2>/dev/null || :
                         fi
+                        if [ -r /run/orchestella-creds/gpu.token ]; then
+                            "$BB" cp /run/orchestella-creds/gpu.token /run/orchestella/gpu.token 2>/dev/null || :
+                            if "$BB" id orchestella >/dev/null 2>&1 || id orchestella >/dev/null 2>&1; then
+                                "$BB" chown orchestella:orchestella /run/orchestella/gpu.token 2>/dev/null || chown orchestella:orchestella /run/orchestella/gpu.token 2>/dev/null || :
+                            fi
+                            "$BB" chmod 0600 /run/orchestella/gpu.token 2>/dev/null || :
+                            if [ -r /run/orchestella-creds/gpu.port ]; then
+                                "$BB" cp /run/orchestella-creds/gpu.port /run/orchestella/gpu.port 2>/dev/null || :
+                                "$BB" chmod 0644 /run/orchestella/gpu.port 2>/dev/null || :
+                            fi
+                            if [ -r /run/orchestella-creds/gpu.probe.json ]; then
+                                "$BB" cp /run/orchestella-creds/gpu.probe.json /run/orchestella/gpu.probe.json 2>/dev/null || :
+                                "$BB" chmod 0644 /run/orchestella/gpu.probe.json 2>/dev/null || :
+                            fi
+                            gpu_creds_installed=1
+                        fi
+                        if [ -r /run/orchestella-creds/libvulkan_orchestella.so ] && [ -r /run/orchestella-creds/orchestella_icd.json ]; then
+                            "$BB" mkdir -p /usr/local/lib/orchestella /etc/orchestella/vulkan 2>/dev/null || :
+                            if "$BB" cp /run/orchestella-creds/libvulkan_orchestella.so /usr/local/lib/orchestella/libvulkan_orchestella.so.next 2>/dev/null; then
+                                "$BB" chmod 0755 /usr/local/lib/orchestella/libvulkan_orchestella.so.next 2>/dev/null || :
+                                "$BB" mv -f /usr/local/lib/orchestella/libvulkan_orchestella.so.next /usr/local/lib/orchestella/libvulkan_orchestella.so 2>/dev/null || :
+                            fi
+                            if "$BB" cp /run/orchestella-creds/orchestella_icd.json /etc/orchestella/vulkan/orchestella_icd.json.next 2>/dev/null; then
+                                "$BB" chmod 0644 /etc/orchestella/vulkan/orchestella_icd.json.next 2>/dev/null || :
+                                "$BB" mv -f /etc/orchestella/vulkan/orchestella_icd.json.next /etc/orchestella/vulkan/orchestella_icd.json 2>/dev/null || :
+                            fi
+                        fi
                         "$BB" umount /run/orchestella-creds 2>/dev/null || :
+                    fi
+                fi
+                if [ "$gpu_creds_installed" -eq 0 ]; then
+                    "$BB" rm -f /run/orchestella/gpu.token /run/orchestella/gpu.port /run/orchestella/gpu.probe.json 2>/dev/null || :
+                fi
+                if [ -n "$gpuhfs_dir" ]; then
+                    "$BB" mkdir -p /run/orchestella/gpu-hostfs 2>/dev/null || :
+                    if "$BB" mount -t hostfs -o "$gpuhfs_dir" none /run/orchestella/gpu-hostfs 2>/dev/null; then
+                        "$BB" chmod 0777 /run/orchestella/gpu-hostfs 2>/dev/null || :
                     fi
                 fi
                 if [ -r /run/orchestella/hostname ]; then

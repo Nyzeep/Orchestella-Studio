@@ -307,7 +307,10 @@ public final class UmlGpuBackendSupervisor {
                         "GPU preflight probe did not produce output file", elapsedMs);
             }
 
-            String json = Files.readString(probePaths.probeOutFile(), StandardCharsets.UTF_8);
+            String json =
+                    new String(
+                            Files.readAllBytes(probePaths.probeOutFile()),
+                            StandardCharsets.UTF_8);
             UmlGpuPreflightResult parsed = UmlGpuPreflightResult.fromProbeJson(json);
             if (parsed.probeLatencyMs() == 0L && elapsedMs > 0L) {
                 parsed =
@@ -903,7 +906,8 @@ public final class UmlGpuBackendSupervisor {
             return -1L;
         }
         try {
-            String content = Files.readString(readyFile, StandardCharsets.UTF_8).trim();
+            String content =
+                    new String(Files.readAllBytes(readyFile), StandardCharsets.UTF_8).trim();
             if (!content.startsWith("READY ")) {
                 return -1L;
             }

@@ -3,6 +3,10 @@
     android:versionName="${w03CandidateVersion}">
     <instrumentation
         android:name="io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe"
-        android:targetPackage="${applicationId}"
+        android:targetPackage="io.github.nyzeep.orchestella.qa.w04"
         android:label="Orchestella Wave 04 UML GUI desktop acceptance probe" />
+    <instrumentation
+        android:name="io.github.nyzeep.orchestella.W04GpuBlenderAcceptanceProbe"
+        android:targetPackage="io.github.nyzeep.orchestella.qa.w04"
+        android:label="Orchestella Wave 04.09 UML GPU and Blender acceptance probe" />
 </manifest>

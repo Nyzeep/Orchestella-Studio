@@ -58,6 +58,7 @@ public final class UmlLaunchSpec {
     private final Path ephemeralRootDir;
     private final Path ubd0Path;
     private final Path credsHostfsDir;
+    private final Path gpuHostfsDir;
     private final String umInitPath;
     private final Path runtimeDir;
     private final int controlInFd;
@@ -98,6 +99,7 @@ public final class UmlLaunchSpec {
         this.ephemeralRootDir = builder.ephemeralRootDir;
         this.ubd0Path = builder.ubd0Path;
         this.credsHostfsDir = builder.credsHostfsDir;
+        this.gpuHostfsDir = builder.gpuHostfsDir;
         if (builder.umInitPath != null) {
             String trimmedInit = builder.umInitPath.trim();
             if (!trimmedInit.startsWith("/")
@@ -175,6 +177,11 @@ public final class UmlLaunchSpec {
 
     public Path credsHostfsDir() {
         return credsHostfsDir;
+    }
+
+    /** Optional hostfs directory shared with the isolated host Vulkan backend for bulk transfers. */
+    public Path gpuHostfsDir() {
+        return gpuHostfsDir;
     }
 
     public String umInitPath() {
@@ -265,6 +272,9 @@ public final class UmlLaunchSpec {
         if (credsHostfsDir != null) {
             args.add("um.creds=" + credsHostfsDir.toAbsolutePath());
         }
+        if (gpuHostfsDir != null) {
+            args.add("um.gpuhfs=" + gpuHostfsDir.toAbsolutePath());
+        }
         if (umInitPath != null) {
             args.add("uminit=" + umInitPath);
         }
@@ -307,6 +317,7 @@ public final class UmlLaunchSpec {
         private Path ephemeralRootDir;
         private Path ubd0Path;
         private Path credsHostfsDir;
+        private Path gpuHostfsDir;
         private String umInitPath;
         private Path runtimeDir;
         private int controlInFd = DEFAULT_CONTROL_IN_FD;
@@ -360,6 +371,12 @@ public final class UmlLaunchSpec {
 
         public Builder credsHostfsDir(Path credsHostfsDir) {
             this.credsHostfsDir = credsHostfsDir;
+            return this;
+        }
+
+        /** Optional hostfs bulk-transfer directory emitted as {@code um.gpuhfs=<absPath>}. */
+        public Builder gpuHostfsDir(Path gpuHostfsDir) {
+            this.gpuHostfsDir = gpuHostfsDir;
             return this;
         }
 

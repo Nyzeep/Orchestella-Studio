@@ -232,6 +232,7 @@ class Controller:
                 "vk_api_version": "",
                 "hardware_accelerated": False,
                 "fallback_reason": "",
+                "compositor_fallback_reason": "",
                 "blender_gl43_supported": False,
                 "blender_vk12_supported": False,
                 "transport": "cpu-copy-rfb" if self.profile == "desktop-labwc" else "none",
@@ -867,9 +868,64 @@ class Controller:
             "vk_api_version": graphics["vk_api_version"],
             "hardware_accelerated": bool(graphics["hardware_accelerated"]),
             "fallback_reason": graphics["fallback_reason"],
+            "compositor_fallback_reason": graphics.get("compositor_fallback_reason", ""),
             "blender_gl43_supported": bool(graphics["blender_gl43_supported"]),
             "blender_vk12_supported": bool(graphics["blender_vk12_supported"]),
         }
+
+    def _read_gpu_port(self):
+        port_file = self.path("/run/orchestella/gpu.port")
+        if port_file.is_file() and not port_file.is_symlink():
+            try:
+                raw = port_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if re.fullmatch(r"[1-9][0-9]{0,4}", raw):
+                    port = int(raw)
+                    if 1 <= port <= 65535:
+                        return str(port)
+            except OSError:
+                pass
+        return "65356"
+
+    def _ensure_gpu_token_ownership(self, uid, gid):
+        if self.testing:
+            return
+        token_path = self.path("/run/orchestella/gpu.token")
+        if token_path.is_file() and not token_path.is_symlink():
+            try:
+                os.chown(token_path, uid, gid)
+                os.chmod(token_path, 0o600)
+            except OSError:
+                pass
+
+    def _sync_user_gpu_environment(self, graphics):
+        if self.testing:
+            return
+        if graphics.get("hardware_accelerated") and graphics.get("vk_icd_filenames") and graphics.get("vk_host"):
+            entries = [
+                "GALLIUM_DRIVER=" + graphics["gallium_driver"],
+                "VK_ICD_FILENAMES=" + graphics["vk_icd_filenames"],
+                "ORCHESTELLA_VK_HOST=" + graphics["vk_host"],
+                "ORCHESTELLA_VK_PORT=" + graphics["vk_port"],
+                "ORCHESTELLA_VK_TOKEN_FILE=" + graphics["vk_token_file"],
+            ]
+            if graphics.get("vk_hostfs_dir"):
+                entries.append("ORCHESTELLA_VK_HOSTFS_DIR=" + graphics["vk_hostfs_dir"])
+            self.user_systemctl(["set-environment", *entries], timeout=5, required=False)
+            if not graphics.get("vk_hostfs_dir"):
+                self.user_systemctl(["unset-environment", "ORCHESTELLA_VK_HOSTFS_DIR"], timeout=5, required=False)
+        else:
+            self.user_systemctl(
+                [
+                    "unset-environment",
+                    "VK_ICD_FILENAMES",
+                    "ORCHESTELLA_VK_HOST",
+                    "ORCHESTELLA_VK_PORT",
+                    "ORCHESTELLA_VK_TOKEN_FILE",
+                    "ORCHESTELLA_VK_HOSTFS_DIR",
+                ],
+                timeout=5,
+                required=False,
+            )
 
     def _software_desktop_graphics(self, fallback_reason, gl_version="", vk_api_version=""):
         return {
@@ -877,13 +933,89 @@ class Controller:
             "compositor_renderer": "pixman",
             "gallium_driver": "llvmpipe",
             "vk_icd_filenames": "",
+            "vk_host": "",
+            "vk_port": "",
+            "vk_token_file": "",
+            "vk_hostfs_dir": "",
             "gl_version": gl_version,
             "vk_api_version": vk_api_version,
             "hardware_accelerated": False,
             "fallback_reason": fallback_reason,
+            "compositor_fallback_reason": "",
             "blender_gl43_supported": False,
             "blender_vk12_supported": False,
         }
+
+    def _can_preserve_client_vulkan_remoting(self, uid, gid, graphics):
+        vk_icd = str(graphics.get("vk_icd_filenames") or "").strip()
+        if not vk_icd or not PurePosixPath(vk_icd).name.startswith("orchestella"):
+            return False
+        if self.path("/dev/dri/renderD128").exists() or self.path("/sys/class/drm/renderD128").is_dir():
+            return False
+        token_guest = str(graphics.get("vk_token_file") or "/run/orchestella/gpu.token").strip()
+        if not token_guest:
+            return False
+        token_path = self.path(token_guest)
+        try:
+            if not token_path.is_file() or token_path.is_symlink() or token_path.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+
+        vkinfo_bin = None
+        for cand in ("/usr/bin/vulkaninfo", "/usr/local/bin/vulkaninfo"):
+            if self.path(cand).is_file():
+                vkinfo_bin = cand
+                break
+        if vkinfo_bin:
+            vk_env = {
+                "HOME": self.home,
+                "XDG_RUNTIME_DIR": "/run/user/%d" % uid,
+                "VK_ICD_FILENAMES": vk_icd,
+                "GALLIUM_DRIVER": graphics.get("gallium_driver") or "zink",
+                "ORCHESTELLA_VK_TOKEN_FILE": token_guest,
+            }
+            if graphics.get("vk_host"):
+                vk_env["ORCHESTELLA_VK_HOST"] = graphics["vk_host"]
+            if graphics.get("vk_port"):
+                vk_env["ORCHESTELLA_VK_PORT"] = graphics["vk_port"]
+            if graphics.get("vk_hostfs_dir"):
+                vk_env["ORCHESTELLA_VK_HOSTFS_DIR"] = graphics["vk_hostfs_dir"]
+            rc, out = self.run(
+                [vkinfo_bin, "--summary"],
+                timeout=10,
+                required=False,
+                user=uid,
+                group=gid,
+                extra_env=vk_env,
+            )
+            if rc != 0:
+                return False
+            dev_name_match = re.search(r"deviceName\s*=\s*([^\n]+)", out)
+            dev_type_match = re.search(r"deviceType\s*=\s*([^\s\n]+)", out)
+            dev_name = dev_name_match.group(1).strip() if dev_name_match else ""
+            dev_type = dev_type_match.group(1).strip() if dev_type_match else ""
+            if not dev_name or _is_cpu_renderer_token(dev_name) or _is_cpu_renderer_token(dev_type):
+                return False
+            return True
+
+        probe_path = self.path("/run/orchestella/gpu.probe.json")
+        if not probe_path.is_file() or probe_path.is_symlink():
+            return False
+        try:
+            probe = read_json(probe_path)
+        except Failure:
+            return False
+        if not isinstance(probe, dict):
+            return False
+        if probe.get("available") is False or probe.get("hardware_accelerated") is not True:
+            return False
+        tier = str(probe.get("tier") or probe.get("gpu_tier") or "").strip().lower()
+        dev_type = str(probe.get("deviceType") or probe.get("device_type") or "")
+        dev_name = str(probe.get("deviceName") or probe.get("device_name") or "")
+        if _is_cpu_renderer_token(dev_type) or _is_cpu_renderer_token(dev_name) or tier in ("llvmpipe", "unavailable"):
+            return False
+        return True
 
     def _check_vulkan_icd_candidate(self, guest_path):
         icd_file = self.path(guest_path)
@@ -1024,15 +1156,29 @@ class Controller:
             if self.testing and not requested_wlr:
                 requested_wlr = str(self.fixture.get("wlr_renderer", "")).strip().lower()
             compositor_renderer = "vulkan" if requested_wlr == "vulkan" else "gles2"
+            is_orchestella_icd = PurePosixPath(selected_icd).name.startswith("orchestella")
+            vk_host = "10.0.2.2" if is_orchestella_icd else ""
+            vk_port = self._read_gpu_port() if is_orchestella_icd else ""
+            vk_token_file = "/run/orchestella/gpu.token" if is_orchestella_icd else ""
+            vk_hostfs_dir = (
+                "/run/orchestella/gpu-hostfs"
+                if (is_orchestella_icd and self.path("/run/orchestella/gpu-hostfs").is_dir())
+                else ""
+            )
             return {
                 "renderer": renderer,
                 "compositor_renderer": compositor_renderer,
                 "gallium_driver": "zink",
                 "vk_icd_filenames": selected_icd,
+                "vk_host": vk_host,
+                "vk_port": vk_port,
+                "vk_token_file": vk_token_file,
+                "vk_hostfs_dir": vk_hostfs_dir,
                 "gl_version": gl_version,
                 "vk_api_version": vk_api_version,
                 "hardware_accelerated": True,
                 "fallback_reason": "",
+                "compositor_fallback_reason": "",
                 "blender_gl43_supported": b_gl43,
                 "blender_vk12_supported": b_vk12,
             }
@@ -1047,10 +1193,15 @@ class Controller:
                 "compositor_renderer": "gles2",
                 "gallium_driver": "virgl",
                 "vk_icd_filenames": "",
+                "vk_host": "",
+                "vk_port": "",
+                "vk_token_file": "",
+                "vk_hostfs_dir": "",
                 "gl_version": "",
                 "vk_api_version": "",
                 "hardware_accelerated": True,
                 "fallback_reason": "",
+                "compositor_fallback_reason": "",
                 "blender_gl43_supported": False,
                 "blender_vk12_supported": False,
             }
@@ -1067,6 +1218,12 @@ class Controller:
         ]
         if graphics.get("hardware_accelerated") and graphics.get("vk_icd_filenames"):
             lines.append("Environment=VK_ICD_FILENAMES=%s\n" % graphics["vk_icd_filenames"])
+            if graphics.get("vk_host"):
+                lines.append("Environment=ORCHESTELLA_VK_HOST=%s\n" % graphics["vk_host"])
+                lines.append("Environment=ORCHESTELLA_VK_PORT=%s\n" % graphics["vk_port"])
+                lines.append("Environment=ORCHESTELLA_VK_TOKEN_FILE=%s\n" % graphics["vk_token_file"])
+                if graphics.get("vk_hostfs_dir"):
+                    lines.append("Environment=ORCHESTELLA_VK_HOSTFS_DIR=%s\n" % graphics["vk_hostfs_dir"])
         return self.user_service_body(
             "/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home
             + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
@@ -1107,6 +1264,7 @@ class Controller:
             self.private_dir("/run/user/%d" % uid, uid, gid)
             self.private_dir("/run/user/%d/orchestella" % uid, uid, gid)
         if self.profile == "desktop-labwc":
+            self._ensure_gpu_token_ownership(uid, gid)
             self.retire_desktop_system_units()
             self.config(self.home + "/.config/labwc/rc.xml", self.payload_text("desktop-labwc-rc.xml", DEFAULT_LABWC_RC_XML))
             self.config(self.home + "/.config/labwc/menu.xml", self.payload_text("desktop-labwc-menu.xml", DEFAULT_LABWC_MENU_XML))
@@ -1695,7 +1853,8 @@ class Controller:
 
     def start_profile(self):
         if self.profile == "desktop-labwc":
-            uid, _ = self.user()
+            uid, gid = self.user()
+            self._ensure_gpu_token_ownership(uid, gid)
             if not self.testing and not Path(PAYLOAD + "/display-relay.py").is_file():
                 raise Failure("display-relay-unavailable")
             graphics = self.probe_desktop_graphics()
@@ -1705,6 +1864,7 @@ class Controller:
             # only closes the enable-linger race right after install or first boot.
             self.run(["systemctl", "start", "user@%d.service" % uid], reason="user-service-unavailable")
             self.ensure_desktop_compositor_unit(graphics, reload_if_changed=True)
+            self._sync_user_gpu_environment(graphics)
             try:
                 self._start_desktop_compositor(uid)
             except Cancelled:
@@ -1715,12 +1875,21 @@ class Controller:
                 # Single-shot automatic fallback to pixman so desktop never black-screens.
                 self.unit_ctl(["stop", UNITS[self.profile][0]], timeout=10, required=False, cancellable=False)
                 self.path("/run/user/%d/orchestella/desktop-clients.json" % uid).unlink(missing_ok=True)
-                graphics = self._software_desktop_graphics(
-                    "compositor-init-failed",
-                    gl_version=graphics.get("gl_version", ""),
-                    vk_api_version=graphics.get("vk_api_version", ""),
-                )
+                if self._can_preserve_client_vulkan_remoting(uid, gid, graphics):
+                    graphics = {
+                        **graphics,
+                        "compositor_renderer": "pixman",
+                        "fallback_reason": "",
+                        "compositor_fallback_reason": "headless-compositor-pixman",
+                    }
+                else:
+                    graphics = self._software_desktop_graphics(
+                        "compositor-init-failed",
+                        gl_version=graphics.get("gl_version", ""),
+                        vk_api_version=graphics.get("vk_api_version", ""),
+                    )
                 self.ensure_desktop_compositor_unit(graphics, reload_if_changed=True)
+                self._sync_user_gpu_environment(graphics)
                 self.save(**self._desktop_graphics_state_fields(graphics))
                 self._start_desktop_compositor(uid)
             self.save(phase="wayland-protocols")
@@ -2027,6 +2196,7 @@ class Controller:
             "vk_api_version": "",
             "hardware_accelerated": False,
             "fallback_reason": "",
+            "compositor_fallback_reason": "",
             "blender_gl43_supported": False,
             "blender_vk12_supported": False,
         }

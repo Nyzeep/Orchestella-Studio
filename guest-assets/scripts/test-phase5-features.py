@@ -2040,6 +2040,135 @@ class ProfileContracts(unittest.TestCase):
         self.assertIs(False, ready["hardware_accelerated"])
         self.assertEqual("compositor-init-failed", ready["fallback_reason"])
 
+    def test_desktop_headless_pixman_compositor_preserves_client_vulkan_remoting(self):
+        # Tier 2 basic-3d UML (no /dev/dri/renderD128) with live Orchestella Vulkan remoting
+        # token + probe: labwc headless gles2 fails -> retries once with WLR_RENDERER=pixman
+        # while preserving hardware Vulkan/Zink client acceleration and honest status fields.
+        self._configure_uml_baseline("debian", "13")
+        icd_guest_path = self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "basic-3d",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.1.128",
+            "gl_version": "3.1",
+            "hardware_accelerated": True,
+            "blender_gl43_supported": False,
+            "blender_vk12_supported": False,
+        })
+        token_path = self.root / "run/orchestella/gpu.token"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text("a" * 64 + "\n", encoding="ascii", newline="\n")
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.fixture(fail_hw_compositor=True)
+
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        self.assertEqual("vulkan-gles3", awaiting["renderer"])
+        self.assertEqual("pixman", awaiting["compositor_renderer"])
+        self.assertIs(True, awaiting["hardware_accelerated"])
+        self.assertEqual("", awaiting["fallback_reason"])
+        self.assertEqual("headless-compositor-pixman", awaiting["compositor_fallback_reason"])
+        self.assertEqual("3.1", awaiting["gl_version"])
+        self.assertEqual("1.1.128", awaiting["vk_api_version"])
+        self.assertIs(False, awaiting["blender_gl43_supported"])
+        self.assertIs(False, awaiting["blender_vk12_supported"])
+
+        unit = (self.root / "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=WLR_RENDERER=pixman\n", unit)
+        self.assertIn("Environment=GALLIUM_DRIVER=zink\n", unit)
+        self.assertIn("Environment=VK_ICD_FILENAMES=" + icd_guest_path + "\n", unit)
+        self.assertIn("Environment=ORCHESTELLA_VK_HOST=10.0.2.2\n", unit)
+        self.assertIn("Environment=ORCHESTELLA_VK_TOKEN_FILE=/run/orchestella/gpu.token\n", unit)
+
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text(encoding="utf-8").splitlines()]
+        compositor_starts = [
+            call for call in commands
+            if call[:1] == ["runuser"] and call[-2:] == ["start", "orchestella-desktop-compositor.service"]
+        ]
+        self.assertEqual(2, len(compositor_starts), compositor_starts)
+
+        rc, ready = self.ctl("confirm-frame", "desktop-labwc", started["generation"])
+        self.assertEqual(0, rc, ready)
+        self.assertEqual("ready", ready["state"])
+        self.assertEqual("vulkan-gles3", ready["renderer"])
+        self.assertEqual("pixman", ready["compositor_renderer"])
+        self.assertIs(True, ready["hardware_accelerated"])
+        self.assertEqual("", ready["fallback_reason"])
+        self.assertEqual("headless-compositor-pixman", ready["compositor_fallback_reason"])
+
+        rc, _ = self.ctl("stop", "desktop-labwc")
+        self.assertEqual(0, rc)
+        stopped = self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.assertEqual("pixman", stopped["renderer"])
+        self.assertIs(False, stopped["hardware_accelerated"])
+        self.assertEqual("", stopped["compositor_fallback_reason"])
+
+        # Tier 1 vulkan-zink-gl43 without /dev/dri/renderD128 preserves Tier 1 client acceleration too.
+        self.setUp()
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "vulkan-zink-gl43",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.2.198",
+            "gl_version": "4.6",
+            "hardware_accelerated": True,
+            "blender_gl43_supported": True,
+            "blender_vk12_supported": True,
+        })
+        token_path = self.root / "run/orchestella/gpu.token"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text("b" * 64 + "\n", encoding="ascii", newline="\n")
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.fixture(fail_hw_compositor=True)
+        self.ctl("start", "desktop-labwc")
+        tier1 = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", tier1["state"], tier1)
+        self.assertEqual("vulkan-zink", tier1["renderer"])
+        self.assertEqual("pixman", tier1["compositor_renderer"])
+        self.assertIs(True, tier1["hardware_accelerated"])
+        self.assertEqual("", tier1["fallback_reason"])
+        self.assertEqual("headless-compositor-pixman", tier1["compositor_fallback_reason"])
+        self.assertIs(True, tier1["blender_gl43_supported"])
+        self.assertIs(True, tier1["blender_vk12_supported"])
+
+        # Guardrail: if /dev/dri/renderD128 exists and hw compositor still fails, fall back fully to llvmpipe.
+        self.setUp()
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "vulkan-zink-gl43",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.2.198",
+            "gl_version": "4.6",
+            "hardware_accelerated": True,
+        })
+        token_path = self.root / "run/orchestella/gpu.token"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text("c" * 64 + "\n", encoding="ascii", newline="\n")
+        dri_node = self.root / "dev/dri/renderD128"
+        dri_node.parent.mkdir(parents=True, exist_ok=True)
+        dri_node.write_text("", encoding="ascii")
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.fixture(fail_hw_compositor=True)
+        self.ctl("start", "desktop-labwc")
+        drm_fallback = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", drm_fallback["state"], drm_fallback)
+        self.assertEqual("pixman", drm_fallback["renderer"])
+        self.assertIs(False, drm_fallback["hardware_accelerated"])
+        self.assertEqual("compositor-init-failed", drm_fallback["fallback_reason"])
+
     def test_desktop_rejects_lavapipe_and_gpu_disabled_from_hardware_acceleration(self):
         # 1. CPU Vulkan / lavapipe must never launch hardware renderer or claim hardware_accelerated=True
         self._configure_uml_baseline("debian", "13")

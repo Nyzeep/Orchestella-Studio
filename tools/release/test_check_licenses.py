@@ -175,6 +175,18 @@ class LicenseCheckTests(unittest.TestCase):
                 f"tools/uml-vk-host/src/{src_name}",
                 "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
             )
+        for icd_src_name in (
+            "uml_vk_config.c",
+            "uml_vk_config.h",
+            "uml_vk_guest_icd.c",
+            "uml_vk_icd_cmd.inc",
+            "uml_vk_wsi_wayland.inc",
+        ):
+            write(
+                self.root,
+                f"tools/uml-vk-guest-icd/src/{icd_src_name}",
+                "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
+            )
         write(
             self.root,
             "tools/release/release_bundle_manifest.json",
@@ -326,6 +338,14 @@ class LicenseCheckTests(unittest.TestCase):
                 )
             finally:
                 write(self.root, rel, "/* SPDX-License-Identifier: GPL-3.0-or-later */\n")
+
+    def test_gpu_guest_icd_source_missing_spdx_fails(self) -> None:
+        rel = "tools/uml-vk-guest-icd/src/uml_vk_guest_icd.c"
+        write(self.root, rel, "/* missing spdx */\n")
+        self.assert_failure(
+            self.run_check(),
+            f"FAIL  project source carries GPL-3.0-or-later SPDX: {rel}",
+        )
 
     def test_gpu_backend_missing_notice_attribution_fails(self) -> None:
         write(
