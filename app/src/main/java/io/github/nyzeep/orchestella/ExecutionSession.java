@@ -205,5 +205,19 @@ public interface ExecutionSession {
     default io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus gpuAccelerationStatus() {
         return io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus.disabled();
     }
+
+    /**
+     * W04-08: live/session UML GPU hardware acceleration verdict (honest three-tier projection),
+     * or {@code null} for non-UML strategies or before a UML verdict is available.
+     */
+    default io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.RuntimeVerdict
+            umlGpuRuntimeVerdict() {
+        return null;
+    }
+
+    /** Updates the live UML GPU runtime receipt parsed from Guest desktop status, when applicable. */
+    default void updateUmlGpuRuntimeReceipt(
+            io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt receipt) {
+    }
 }
 

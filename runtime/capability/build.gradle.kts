@@ -42,6 +42,11 @@ tasks.register<JavaExec>("gpuCapabilityEvaluatorTest") {
     mainClass.set("io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluatorTest")
 }
 
+tasks.register<JavaExec>("umlGpuCapabilityEvaluatorTest") {
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluatorTest")
+}
+
 tasks.register<JavaExec>("executionStrategyAdmissionEvaluatorTest") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluatorTest")
@@ -55,6 +60,7 @@ tasks.named("check") {
         "shizukuClientControllerTest",
         "networkCapabilityDeclarationTest",
         "gpuCapabilityEvaluatorTest",
+        "umlGpuCapabilityEvaluatorTest",
         "executionStrategyAdmissionEvaluatorTest",
     )
 }

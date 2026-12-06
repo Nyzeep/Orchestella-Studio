@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import android.view.View;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 
 /**
@@ -39,8 +40,19 @@ public class DesktopHudOverlay {
             ExecutionStrategyPresentation.RuntimeIdentity identity,
             String encodingLabel,
             boolean gpuAccelerated) {
+        return setRuntimeContext(identity, encodingLabel, gpuAccelerated, null);
+    }
+
+    /**
+     * Updates the unified runtime context with an optional W04-08 UML GPU runtime verdict.
+     */
+    public DesktopHudFormatter.RuntimeContext setRuntimeContext(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            String encodingLabel,
+            boolean gpuAccelerated,
+            UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
         this.runtimeContext = DesktopHudFormatter.resolveRuntimeContext(
-                identity, capabilityMatrix, encodingLabel, gpuAccelerated);
+                identity, capabilityMatrix, encodingLabel, gpuAccelerated, umlGpuVerdict);
         return this.runtimeContext;
     }
 

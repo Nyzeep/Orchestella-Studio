@@ -1,6 +1,9 @@
 package io.github.nyzeep.orchestella.ui.screens.connections
 
 import io.github.nyzeep.orchestella.HostHardwareProfile
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuFallbackReason
@@ -236,5 +239,127 @@ class VmHardwarePageStateTest {
     fun legacyTwoArgumentResolveKeepsThePreDw02Contract() {
         assertEquals(GpuToggleStatus.NATIVE_AVAILABLE, GpuToggleStatus.resolve(true, null))
         assertEquals(GpuToggleStatus.NATIVE_UNAVAILABLE, GpuToggleStatus.resolve(false, null))
+    }
+
+    // ---- W04-08: UML GPU decoupling & three-tier honest fallback ----
+
+    @Test
+    fun umlStrategyDecouplesFromQemuAndEnablesVulkanZinkToggle() {
+        val assessment = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true,
+            true,
+            true,
+            "vulkan-zink",
+            true,
+            "Adreno Vulkan 1.3",
+        )
+        val state = VmHardwarePageState(
+            current = current,
+            host = profile,
+            gpuNativeAvailable = false,
+            gpuDeviceModelSupported = false,
+            gpuSessionStatus = null,
+            executionStrategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            umlGpuAssessment = assessment,
+            umlGpuRuntimeVerdict = null,
+        )
+
+        assertTrue(state.isUmlStrategy)
+        assertEquals(UmlGpuCapabilityEvaluator.TOGGLE_LABEL, state.gpuToggleTitle)
+        assertTrue(state.gpuToggleEnabled)
+        assertTrue(state.gpuAccelerationEnabled)
+        assertEquals("GPU 硬件加速 (Vulkan/Zink)", state.umlGpuSubtitle)
+
+        state.setGpuAcceleration(false)
+        assertFalse(state.selection().gpuAccelerationEnabled)
+        state.setGpuAcceleration(true)
+        assertTrue(state.selection().gpuAccelerationEnabled)
+    }
+
+    @Test
+    fun umlStrategyShowsBasic3dAndHonestLlvmpipeFallback() {
+        val assessment = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true,
+            true,
+            true,
+            "vulkan-zink",
+            true,
+            "Host Vulkan",
+        )
+        val basic3dVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+            assessment,
+            true,
+            UmlGpuRuntimeReceipt(
+                "basic-3d", "3.2", "1.1.0", true,
+                UmlGpuCapabilityEvaluator.FALLBACK_REASON_NONE, false, false,
+            ),
+        )
+        val basic3dState = VmHardwarePageState(
+            current = current,
+            host = profile,
+            gpuNativeAvailable = false,
+            gpuDeviceModelSupported = false,
+            executionStrategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            umlGpuAssessment = assessment,
+            umlGpuRuntimeVerdict = basic3dVerdict,
+        )
+        assertEquals("GPU 硬件加速 (Vulkan/Zink 基础 3D)", basic3dState.umlGpuSubtitle)
+
+        val lavapipeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+            assessment,
+            true,
+            UmlGpuRuntimeReceipt(
+                "lavapipe", "4.5", "1.3.0", true,
+                UmlGpuCapabilityEvaluator.FALLBACK_REASON_NONE, true, true,
+            ),
+        )
+        val fallbackState = VmHardwarePageState(
+            current = current,
+            host = profile,
+            gpuNativeAvailable = false,
+            gpuDeviceModelSupported = false,
+            executionStrategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            umlGpuAssessment = assessment,
+            umlGpuRuntimeVerdict = lavapipeVerdict,
+        )
+        assertTrue(fallbackState.umlGpuSubtitle!!.contains("2D 回退 (llvmpipe)"))
+        assertFalse(fallbackState.umlGpuSubtitle!!.contains("GPU 硬件加速"))
+
+        val unavailableAssessment = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true, true, true, "unavailable", false, "No Vulkan ICD",
+        )
+        val unavailableState = VmHardwarePageState(
+            current = current,
+            host = profile,
+            gpuNativeAvailable = false,
+            gpuDeviceModelSupported = false,
+            executionStrategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            umlGpuAssessment = unavailableAssessment,
+            umlGpuRuntimeVerdict = null,
+        )
+        assertFalse(unavailableState.gpuToggleEnabled)
+        assertFalse(unavailableState.gpuAccelerationEnabled)
+        assertTrue(unavailableState.umlGpuSubtitle!!.contains("2D 回退 (llvmpipe)"))
+    }
+
+    @Test
+    fun qemuStrategyStaysHonestDisabledZeroRegression() {
+        val umlAvailable = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true, true, true, "vulkan-zink", true, "Adreno",
+        )
+        val qemuState = VmHardwarePageState(
+            current = current,
+            host = profile,
+            gpuNativeAvailable = true,
+            gpuDeviceModelSupported = false,
+            executionStrategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            umlGpuAssessment = umlAvailable,
+        )
+        assertFalse(qemuState.isUmlStrategy)
+        assertNull(qemuState.gpuToggleTitle)
+        assertNull(qemuState.umlGpuSubtitle)
+        assertFalse(qemuState.gpuToggleEnabled)
+        assertFalse(qemuState.gpuAccelerationEnabled)
+        assertEquals(GpuToggleStatus.DEVICE_MODEL_UNSUPPORTED, qemuState.gpuToggleStatus)
     }
 }

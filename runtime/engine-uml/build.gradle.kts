@@ -3,6 +3,7 @@ plugins {
 }
 
 dependencies {
+    api(project(":runtime:capability"))
     api(project(":runtime:contract"))
     api(project(":runtime:distro"))
     testImplementation(libs.junit)
@@ -27,6 +28,7 @@ val guestShellGeneratedDir = layout.buildDirectory.dir("generated/sources/guestS
 val guestShellScripts = mapOf(
     "PROMPT" to "orchestella-prompt.sh",
     "ENV" to "00-orchestella-env.sh",
+    "GRAPHICS" to "10-orchestella-graphics.sh",
     "TERMINAL" to "20-orchestella-terminal-integration.sh",
     "ALIASES" to "aliases.sh",
 )

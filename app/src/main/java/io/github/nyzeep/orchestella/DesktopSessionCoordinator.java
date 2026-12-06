@@ -1,11 +1,16 @@
 package io.github.nyzeep.orchestella;
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.display.DisplayViewportBudget;
 import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -96,6 +101,7 @@ public final class DesktopSessionCoordinator {
     private final LongSupplier monotonicClockNs;
     private final DesktopPresentationGate presentationGate = new DesktopPresentationGate();
     private final Object resizeTelemetryLock = new Object();
+    private volatile Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuVerdictListener;
     private volatile boolean displayForeground;
     private volatile long displayGeneration;
     private long resizeGenerationSeq;
@@ -484,6 +490,48 @@ public final class DesktopSessionCoordinator {
                 && !host.isFinishing() && !host.isDestroyed();
     }
 
+    /** Registers an optional listener notified whenever desktop evidence updates the UML GPU receipt. */
+    public void setUmlGpuVerdictListener(Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> listener) {
+        this.umlGpuVerdictListener = listener;
+    }
+
+    /**
+     * Parses W04-08 UML GPU graphics fields from a {@code FEATURE STATUS desktop-labwc} JSON payload,
+     * or returns {@code null} when the payload carries no graphics evidence keys.
+     */
+    static UmlGpuRuntimeReceipt parseUmlGpuRuntimeReceipt(org.json.JSONObject guest) {
+        if (guest == null) {
+            return null;
+        }
+        String[] keys = {
+            "renderer",
+            "graphics_backend",
+            "graphicsBackend",
+            "gl_version",
+            "glVersion",
+            "vk_api_version",
+            "vkApiVersion",
+            "hardware_accelerated",
+            "hardwareAccelerated",
+            "fallback_reason",
+            "fallbackReason",
+            "blender_gl43_supported",
+            "blenderGl43Supported",
+            "blender_vk12_supported",
+            "blenderVk12Supported"
+        };
+        Map<String, Object> fields = null;
+        for (String key : keys) {
+            if (guest.has(key) && !guest.isNull(key)) {
+                if (fields == null) {
+                    fields = new LinkedHashMap<>();
+                }
+                fields.put(key, guest.opt(key));
+            }
+        }
+        return fields == null ? null : UmlGpuRuntimeReceipt.fromMap(fields);
+    }
+
     /**
      * Applies one STATUS evidence round: only fresh, verified guest capture generations
      * drive a display reconnect; anything else invalidates the presentation gate.
@@ -491,6 +539,14 @@ public final class DesktopSessionCoordinator {
     synchronized boolean applyDesktopEvidence(org.json.JSONObject guest, ExecutionSession target,
             DesktopControlClient client, long lifecycle) {
         if (!isCurrentDisplay(target, client, lifecycle)) return false;
+        UmlGpuRuntimeReceipt gpuReceipt = parseUmlGpuRuntimeReceipt(guest);
+        if (gpuReceipt != null) {
+            target.updateUmlGpuRuntimeReceipt(gpuReceipt);
+            Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> listener = umlGpuVerdictListener;
+            if (listener != null) {
+                listener.accept(target.umlGpuRuntimeVerdict());
+            }
+        }
         String state = guest.optString("state");
         if (!"awaiting-frame".equals(state) && !"ready".equals(state)) {
             target.markDesktopFeatureReady(GuestFeatureSessionPolicy.isDesktopFeatureReadyState(state));

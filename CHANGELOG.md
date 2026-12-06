@@ -8,6 +8,21 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+本版本汇总 Wave 01–04 完整 UML 独立内核 Linux 运行环境、Wayland 2D 桌面闭环、宿主 NDK-Vulkan 加速后端与 Guest Mesa Zink / Vulkan 三档诚实降级能力（遵循 SemVer 2.0.0，`MINOR` 递增至 `0.7.0` / `versionCode = 700`，`:accel-extension` 保持 D4 同码锁定）。
+
+### UML 图形桌面与 GPU 硬件加速（Wave 04 · W04·01–W04·08）
+
+- **Guest Vulkan + Mesa Zink 自动装配与三档诚实降级（W04·08，零设备全门禁通过）**：
+  - 升级 `10-orchestella-graphics.sh` 与四端同步管线：支持 `ORCHESTELLA_GPU_DISABLED=1` 与 `/proc/cmdline` `orchestella.gpu=0` 逃生阀；彻底移除 `MESA_GL_VERSION_OVERRIDE` 虚假版本欺骗；严格排除 `lavapipe`/`llvmpipe`/`softpipe`/`swrast`/`VK_PHYSICAL_DEVICE_TYPE_CPU` 假硬件加速；按能力三档诚实探测 `vulkan-zink`（`GALLIUM_DRIVER=zink` + `VK_ICD_FILENAMES`）→ `virgl` → `llvmpipe`。
+  - 升级 `profilectl.py` 与 `orchestella-desktop-launch.sh`：`desktop-labwc` 在 `vulkan-zink` 可用时自动启用硬件合成（`gles2`/`vulkan`），启动失败单次自动回落 `pixman` 保桌面必起，并结构化上报 `renderer`、`gl_version`、`vk_api_version`、`hardware_accelerated` 与 `fallback_reason`。
+  - 新增纯 JVM `UmlGpuCapabilityEvaluator` / `UmlGpuRuntimeReceipt` / `UmlGpuCapabilityAdapter`，解耦 UML 与 QEMU 能力评估（QEMU 严格维持 GL-less 诚实禁用态，`DesktopPresentationGate` 零改动），并将真实 GPU 档位透出至向导硬件页、`VmHardwarePage`、实例卡、详情页与桌面 HUD。
+- **宿主 NDK-Vulkan 独立子进程加速后端与安全资源配额隔离（W04·07，零设备验收通过）**：集成独立 GPU 后端子进程拉起、宿主 NDK Vulkan 预检与资源配额隔离。
+- **4 KB 真机 UML-Wayland 2D 桌面闭环（W04·01–W04·05，4 KB 隔离 QA 真机验收通过）**：打通 UML 独立内核鉴权显示/音频通道、ZRLE 60FPS 管线、三段 resize、键鼠/剪贴板/中文 IME 输入、音频焦点与运行时身份统一透出（公开桌面入口按实证门槛维持 `false`）。
+
+### 前序未发布阶段并入项
+
 - UML 研究线状态与 Arm64 设备窗报告已并入文档（详见 README「UML 研究线现状」）；产品装配链集成待 ACR 决策。
 
 ### 桌面模式（2026-11-19 立项轮 · 全部零设备完成，真机验收待设备窗）

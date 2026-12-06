@@ -43,6 +43,7 @@ interface WizardScreenModel {
     fun onCpuCoresChange(cores: Int)
     fun onRamMbChange(mb: Int)
     fun selectExecutionStrategy(strategy: FullLinuxContract.ExecutionStrategy?) = Unit
+    fun onUmlGpuAccelerationChange(enabled: Boolean) = Unit
     fun toggleAvfDetails()
     fun openAvfAuthorization()
 

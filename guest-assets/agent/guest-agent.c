@@ -868,6 +868,15 @@ static int serve_control_requests(int read_fd, int write_fd, const char *termina
             if (strcmp(display_cmd, "LAUNCH") == 0) {
                 response = run_feature_helper("start", "desktop-labwc", NULL, NULL, NULL, result)
                     ? "ORCHESTELLA/OK display\n" : "ORCHESTELLA/ERROR display-launch-unavailable\n";
+            } else if (strcmp(display_cmd, "STATUS") == 0 || strcmp(display_cmd, "status") == 0) {
+                if (run_feature_helper("status", "desktop-labwc", NULL, NULL, NULL, result)
+                    && result[0] != '\0') {
+                    char status_line[MAX_FEATURE_RESULT + 32U];
+                    snprintf(status_line, sizeof(status_line), "ORCHESTELLA/OK display %s\n", result);
+                    if (!write_control_line_fd(write_fd, status_line)) { free(request); return 70; }
+                    continue;
+                }
+                response = "ORCHESTELLA/ERROR display-status-unavailable\n";
             } else {
                 int width = 0, height = 0;
                 double scale = 1.0;

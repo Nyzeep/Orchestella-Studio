@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
@@ -299,5 +301,67 @@ public final class InstanceCardUiModelTest {
         InstanceCardUiModel model = InstanceCardUiModel.Companion.from(instance);
         assertFalse(model.getGpuEnabled());
         assertEquals("2 vCPU · 2048 MB · 8 GB", model.getHardwareSpecsText());
+    }
+
+    @Test
+    public void runningUmlCardProjectsVulkanZinkBasic3dAndHonestLlvmpipeFallback() throws Exception {
+        Path rootVol = Files.createFile(tempDir.resolve("debian-uml-gpu.raw"));
+        InstanceLifecycle.Instance created = controller.create(
+                new InstanceLifecycle.DistroReference("debian", "13"),
+                rootVol,
+                VmHardwareConfig.defaultConfig(true),
+                InstanceUserConfig.defaultRoot(),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE),
+                "full-smp-arm64");
+        controller.beginProvisioning(created.id());
+        controller.completeProvisioning(created.id());
+        InstanceLifecycle.Instance running = controller.start(created.id());
+
+        var preLaunch = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3");
+        var umlMatrix = FullLinuxContract.CapabilityMatrix.userModeKernelBaseline();
+
+        var tier1Receipt = new UmlGpuRuntimeReceipt(
+                "vulkan-zink", "4.5", "1.3.275", true,
+                UmlGpuCapabilityEvaluator.FALLBACK_REASON_NONE, true, true);
+        var tier1Verdict = UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, true, tier1Receipt);
+        InstanceCardUiModel tier1Card = InstanceCardUiModel.Companion.from(
+                running, true, null, umlMatrix, null, null, null, tier1Verdict);
+        assertTrue(tier1Card.getGpuEnabled());
+        assertTrue(tier1Card.getHardwareSpecsText().endsWith(" · GPU 硬件加速 (Vulkan/Zink)"));
+        assertEquals("GPU 硬件加速 (Vulkan/Zink)", tier1Card.getRuntimeIdentity().getGraphicsLabel());
+
+        var tier2Receipt = new UmlGpuRuntimeReceipt(
+                "basic-3d", "3.2", "1.1.0", true,
+                UmlGpuCapabilityEvaluator.FALLBACK_REASON_NONE, false, false);
+        var tier2Verdict = UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, true, tier2Receipt);
+        InstanceCardUiModel tier2Card = InstanceCardUiModel.Companion.from(
+                running, true, null, umlMatrix, null, null, null, tier2Verdict);
+        assertTrue(tier2Card.getGpuEnabled());
+        assertTrue(tier2Card.getHardwareSpecsText().endsWith(" · GPU 硬件加速 (Vulkan/Zink 基础 3D)"));
+
+        var forgedLavapipe = new UmlGpuRuntimeReceipt(
+                "lavapipe", "4.5", "1.3.0", true,
+                UmlGpuCapabilityEvaluator.FALLBACK_REASON_NONE, true, true);
+        var lavapipeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, true, forgedLavapipe);
+        InstanceCardUiModel fallbackCard = InstanceCardUiModel.Companion.from(
+                running, true, null, umlMatrix, null, null,
+                new PresentationSession(umlMatrix, "full-smp-arm64", lavapipeVerdict));
+        assertFalse(fallbackCard.getGpuEnabled());
+        assertTrue(fallbackCard.getHardwareSpecsText().endsWith(" · 2D 回退 (llvmpipe)"));
+        assertFalse(fallbackCard.getHardwareSpecsText().contains("GPU 硬件加速"));
+        assertEquals("2D 回退 (llvmpipe)", fallbackCard.getRuntimeIdentity().getGraphicsLabel());
+
+        var disabledVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, false, tier1Receipt);
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.DISABLED, disabledVerdict.state());
+        InstanceCardUiModel disabledCard = InstanceCardUiModel.Companion.from(
+                running, true, null, umlMatrix, null, null,
+                new PresentationSession(umlMatrix, "full-smp-arm64", disabledVerdict));
+        assertFalse(disabledCard.getGpuEnabled());
+        assertTrue(disabledCard.getHardwareSpecsText().endsWith(" · 2D 回退 (llvmpipe)"));
+        assertFalse(disabledCard.getHardwareSpecsText().contains("GPU 硬件加速"));
+        assertEquals("2D 回退 (llvmpipe)", disabledCard.getRuntimeIdentity().getGraphicsLabel());
     }
 }

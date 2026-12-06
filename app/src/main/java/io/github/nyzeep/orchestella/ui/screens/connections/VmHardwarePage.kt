@@ -31,6 +31,8 @@ import io.github.nyzeep.orchestella.GpuDeviceModelProbeOwner
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuFallbackReason
@@ -141,6 +143,12 @@ class VmHardwarePageState(
     gpuDeviceModelSupported: Boolean = true,
     /** G-07 会话运行中的实时 GPU 决策快照；null = 无会话，副文案落回静态两态。 */
     val gpuSessionStatus: GpuAccelerationStatus? = null,
+    /** W04-08：实例执行策略；仅 USER_MODE_KERNEL 走 UmlGpuCapabilityEvaluator 解耦路径。 */
+    executionStrategy: FullLinuxContract.ExecutionStrategy? = null,
+    /** W04-08：UML 预检能力评估；null 表示未就绪（fail-closed）。 */
+    val umlGpuAssessment: UmlGpuCapabilityEvaluator.Assessment? = null,
+    /** W04-08：UML 运行会话实测回执结论；null 表示无活会话或尚未收到回执。 */
+    val umlGpuRuntimeVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
 ) {
 
     companion object {
@@ -148,7 +156,24 @@ class VmHardwarePageState(
         const val RAM_STEP_MB = 256
         const val MAX_DISK_GB = 64
         private const val GIB = 1024L * 1024L * 1024L
+
+        internal fun umlFallbackReasonCopy(reason: String?): String = when (reason?.trim()) {
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_QA_CHANNEL_REQUIRED -> "需 4 KB QA 隔离通道"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_FULL_PROFILE_REQUIRED -> "需使用 UML 完整档"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_BACKEND_NOT_BUNDLED -> "宿主 Vulkan 加速组件未打包"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_CPU_SOFTWARE_RENDERER_REJECTED ->
+                "检测到 CPU 软件渲染，已诚实回退"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_USER_DISABLED -> "已手动关闭"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_PENDING_GUEST_PROBE -> "等待 Guest 图形探测回执"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_RUNTIME_FALLBACK -> "运行时已自动回退"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_HOST_VULKAN_UNAVAILABLE, "", null ->
+                "宿主 Vulkan 预检未就绪"
+            else -> "运行时已自动回退"
+        }
     }
+
+    val isUmlStrategy: Boolean =
+        executionStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
 
     val maxCpuCores: Int = minOf(VmHardwareConfig.MAX_CPU_CORES, host.totalCores())
     val minRamMegabytes: Int = VmHardwareConfig.MIN_RAM_MEGABYTES
@@ -183,12 +208,51 @@ class VmHardwarePageState(
     val gpuFallbackReason: GpuFallbackReason? =
         if (gpuToggleStatus == GpuToggleStatus.SESSION_FALLBACK) gpuSessionStatus?.reason() else null
 
-    val gpuToggleEnabled: Boolean = gpuAssessment.available() &&
-        gpuFallbackReason != GpuFallbackReason.NATIVE_UNAVAILABLE &&
-        gpuFallbackReason != GpuFallbackReason.QEMU_DEVICE_MODEL_UNSUPPORTED
+    /** W04-08：UML 策略专用开关标题；QEMU / AVF 保持 null 使用既有资源文案。 */
+    val gpuToggleTitle: String? =
+        if (isUmlStrategy) UmlGpuCapabilityEvaluator.TOGGLE_LABEL else null
+
+    val gpuToggleEnabled: Boolean = if (isUmlStrategy) {
+        umlGpuAssessment?.available() == true &&
+            umlGpuRuntimeVerdict?.fallbackReason() !=
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_BACKEND_NOT_BUNDLED
+    } else {
+        gpuAssessment.available() &&
+            gpuFallbackReason != GpuFallbackReason.NATIVE_UNAVAILABLE &&
+            gpuFallbackReason != GpuFallbackReason.QEMU_DEVICE_MODEL_UNSUPPORTED
+    }
 
     var gpuAccelerationEnabled by mutableStateOf(gpuToggleEnabled && current.gpuAccelerationEnabled())
         private set
+
+    /** W04-08：UML 策略专用诚实三档副文案；QEMU / AVF 为 null，继续走既有资源文案。 */
+    val umlGpuSubtitle: String?
+        get() {
+            if (!isUmlStrategy) return null
+            val verdict = umlGpuRuntimeVerdict
+            if (verdict != null) {
+                return when {
+                    verdict.hardwareAccelerated() &&
+                        !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(verdict.renderer()) ->
+                        verdict.statusBadgeText()
+                    verdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK ->
+                        "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（${umlFallbackReasonCopy(verdict.fallbackReason())}）"
+                    verdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED ->
+                        "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（已手动关闭）"
+                    else ->
+                        "${umlGpuAssessment?.statusBadgeText() ?: UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（等待 Guest 图形探测回执）"
+                }
+            }
+            val preLaunch = umlGpuAssessment
+            return when {
+                preLaunch != null && preLaunch.available() && gpuAccelerationEnabled ->
+                    preLaunch.statusBadgeText()
+                preLaunch != null && preLaunch.available() && !gpuAccelerationEnabled ->
+                    "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（已手动关闭）"
+                else ->
+                    "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（${umlFallbackReasonCopy(preLaunch?.fallbackReason())}）"
+            }
+        }
 
     val ramIntervals: Int =
         ((maxRamMegabytes - minRamMegabytes) / RAM_STEP_MB).coerceAtLeast(1)
@@ -252,6 +316,10 @@ fun VmHardwarePage(
     onSaved: (VmHardwareSelection) -> Unit,
     modifier: Modifier = Modifier,
     gpuAccelerationStatus: GpuAccelerationStatus? = null,
+    executionStrategy: FullLinuxContract.ExecutionStrategy? =
+        instance.executionIdentity().strategy().strategy(),
+    umlGpuAssessment: UmlGpuCapabilityEvaluator.Assessment? = null,
+    umlGpuRuntimeVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
 ) {
     val current = instance.hardwareConfig() ?: VmHardwareConfig.defaultConfig()
     val gpuNativeAvailable = androidx.compose.runtime.remember { VirglJniBridge.isAvailable() }
@@ -260,11 +328,24 @@ fun VmHardwarePage(
     // 未完成/失败保守按不支持处理。
     val gpuDeviceModelSupported = GpuDeviceModelProbeOwner.supportedOrConservativeFalse()
     val state = androidx.compose.runtime.remember(
-        current, hostProfile, gpuNativeAvailable, gpuDeviceModelSupported, gpuAccelerationStatus,
+        current,
+        hostProfile,
+        gpuNativeAvailable,
+        gpuDeviceModelSupported,
+        gpuAccelerationStatus,
+        executionStrategy,
+        umlGpuAssessment,
+        umlGpuRuntimeVerdict,
     ) {
         VmHardwarePageState(
-            current, hostProfile, gpuNativeAvailable, gpuDeviceModelSupported,
+            current,
+            hostProfile,
+            gpuNativeAvailable,
+            gpuDeviceModelSupported,
             gpuAccelerationStatus,
+            executionStrategy,
+            umlGpuAssessment,
+            umlGpuRuntimeVerdict,
         )
     }
     VmHardwareContent(
@@ -435,8 +516,8 @@ fun VmHardwareContent(
 
             Oe3Card {
                 Oe3SwitchRow(
-                    title = stringResource(R.string.connections_vm_gpu),
-                    subtitle = gpuToggleSubtitle(state),
+                    title = state.gpuToggleTitle ?: stringResource(R.string.connections_vm_gpu),
+                    subtitle = state.umlGpuSubtitle ?: gpuToggleSubtitle(state),
                     checked = state.gpuAccelerationEnabled,
                     onCheckedChange = onGpuChange,
                     enabled = state.gpuToggleEnabled,

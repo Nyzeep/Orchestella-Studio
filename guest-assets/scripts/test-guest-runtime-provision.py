@@ -789,6 +789,289 @@ if "--manual-recovery-only" in sys.argv:
     print(f"MANUAL_RECOVERY_TEST_OK checks={len(checks)}")
     raise SystemExit(0)
 
+
+def graphics_environment_checks():
+    # Execute the canonical POSIX shell script 10-orchestella-graphics.sh in a clean
+    # /bin/sh subshell against controlled synthetic ICD, probe, DRM, and cmdline seams.
+    gfx_script = assets / "shell/10-orchestella-graphics.sh"
+    gfx_fixture = fixture / "graphics-env"
+    gfx_fixture.mkdir(parents=True, exist_ok=True)
+    results = []
+
+    probe_vars = [
+        "GALLIUM_DRIVER",
+        "VK_ICD_FILENAMES",
+        "MESA_GL_VERSION_OVERRIDE",
+        "MESA_GLES_VERSION_OVERRIDE",
+        "ORCHESTELLA_GRAPHICS_BACKEND",
+        "DROIDLAYER_GRAPHICS_BACKEND",
+        "ORCHESTELLA_GPU_TIER",
+        "ORCHESTELLA_GPU_HARDWARE_ACCELERATED",
+        "ORCHESTELLA_GPU_FALLBACK_REASON",
+        "ORCHESTELLA_GPU_GL_VERSION",
+        "ORCHESTELLA_GPU_VK_API_VERSION",
+        "ORCHESTELLA_BLENDER_GL43_SUPPORTED",
+        "ORCHESTELLA_BLENDER_VK12_SUPPORTED",
+    ]
+
+    def run_gfx(env_overrides):
+        empty_dir = gfx_fixture / "empty"
+        empty_dir.mkdir(exist_ok=True)
+        empty_cmdline = gfx_fixture / "empty-cmdline"
+        if not empty_cmdline.exists():
+            empty_cmdline.write_text("console=ttyAMA0\n", encoding="utf-8", newline="\n")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "ORCHESTELLA_PROC_CMDLINE": unix(empty_cmdline),
+            "ORCHESTELLA_VK_ICD_DIRS": unix(empty_dir),
+            "ORCHESTELLA_DRI_DIR": unix(empty_dir),
+            "ORCHESTELLA_SYS_DRM_DIR": unix(empty_dir),
+            "ORCHESTELLA_SYS_VIRTIO_GPU_DIR": unix(empty_dir / "no-virtio"),
+            "ORCHESTELLA_PROC_MODULES": unix(empty_dir / "no-modules"),
+            "ORCHESTELLA_GPU_PROBE_FILE": unix(empty_dir / "no-probe.json"),
+            "ORCHESTELLA_VULKANINFO_BIN": unix(empty_dir / "no-vulkaninfo"),
+        }
+        env.update(env_overrides)
+        emit_lines = "; ".join(
+            f'printf "{name}=%s\\n" "${{{name}-__UNSET__}}"' for name in probe_vars
+        )
+        cmd = f'. {shlex.quote(unix(gfx_script))}; {emit_lines}'
+        outcome = subprocess.run(
+            ["sh", "-c", cmd], env=env, capture_output=True, text=True, timeout=10
+        )
+        assert outcome.returncode == 0, (env_overrides, outcome.stdout, outcome.stderr)
+        parsed = {}
+        for line in outcome.stdout.splitlines():
+            key, value = line.split("=", 1)
+            parsed[key] = None if value == "__UNSET__" else value
+        return parsed
+
+    # 1. Forced software fallback escape hatches via env vars
+    for flag in ("ORCHESTELLA_GPU_DISABLED", "DROIDLAYER_GPU_DISABLED", "VIRGL_FORCE_LLVMPIPE"):
+        res = run_gfx({
+            flag: "1",
+            "MESA_GL_VERSION_OVERRIDE": "4.6",
+            "MESA_GLES_VERSION_OVERRIDE": "3.2",
+        })
+        assert res["GALLIUM_DRIVER"] == "llvmpipe", (flag, res)
+        assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", (flag, res)
+        assert res["DROIDLAYER_GRAPHICS_BACKEND"] == "llvmpipe", (flag, res)
+        assert res["ORCHESTELLA_GPU_TIER"] == "llvmpipe", (flag, res)
+        assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", (flag, res)
+        assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "disabled", (flag, res)
+        assert res["MESA_GL_VERSION_OVERRIDE"] is None, (flag, res)
+        assert res["MESA_GLES_VERSION_OVERRIDE"] is None, (flag, res)
+        assert res["VK_ICD_FILENAMES"] is None, (flag, res)
+    results.append("graphics_env_escape_hatches_force_llvmpipe_without_overrides")
+
+    # 2. Forced software fallback via /proc/cmdline tokens
+    for token in ("orchestella.gpu=0", "droidlayer.gpu=0", "nomodeset"):
+        cmdline = gfx_fixture / f"cmdline-{token.replace('=', '_')}"
+        cmdline.write_text(f"console=ttyAMA0 {token} quiet\n", encoding="utf-8", newline="\n")
+        res = run_gfx({"ORCHESTELLA_PROC_CMDLINE": unix(cmdline)})
+        assert res["GALLIUM_DRIVER"] == "llvmpipe", (token, res)
+        assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", (token, res)
+        assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", (token, res)
+        assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "cmdline-disabled", (token, res)
+        assert res["MESA_GL_VERSION_OVERRIDE"] is None, (token, res)
+        assert res["MESA_GLES_VERSION_OVERRIDE"] is None, (token, res)
+    results.append("graphics_cmdline_escape_hatches_force_llvmpipe")
+
+    # Helper to create a synthetic non-CPU Orchestella Vulkan ICD + dummy .so
+    icd_dir = gfx_fixture / "vk-icd"
+    icd_dir.mkdir(exist_ok=True)
+    fake_so = icd_dir / "libvulkan_orchestella.so"
+    fake_so.write_bytes(b"\x7fELFsynthetic-icd\n")
+    icd_json = icd_dir / "orchestella_icd.json"
+    icd_json.write_text(
+        '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "'
+        + unix(fake_so)
+        + '",\n    "api_version": "1.2.0"\n  }\n}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # 3. Tier 1: Track 2 UML Vulkan Remoting ICD + Mesa Zink (vulkan-native-1.2 / vulkan-zink-gl43)
+    probe_tier1 = gfx_fixture / "probe-tier1.json"
+    probe_tier1.write_text(
+        '{"available":true,"tier":"vulkan-zink-gl43","deviceName":"Orchestella Virtual Vulkan GPU (Host NDK)",'
+        '"deviceType":"INTEGRATED_GPU","deviceApiVersion":"1.2.198","gl_version":"4.6",'
+        '"hardware_accelerated":true,"blender_gl43_supported":true,"blender_vk12_supported":true}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    res = run_gfx({
+        "ORCHESTELLA_VK_ICD_DIRS": unix(icd_dir),
+        "ORCHESTELLA_GPU_PROBE_FILE": unix(probe_tier1),
+        "MESA_GL_VERSION_OVERRIDE": "3.2",
+        "MESA_GLES_VERSION_OVERRIDE": "3.2",
+    })
+    assert res["VK_ICD_FILENAMES"] == unix(icd_json), res
+    assert res["GALLIUM_DRIVER"] == "zink", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "vulkan-zink", res
+    assert res["DROIDLAYER_GRAPHICS_BACKEND"] == "vulkan-zink", res
+    assert res["ORCHESTELLA_GPU_TIER"] == "vulkan-zink", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "1", res
+    assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "", res
+    assert res["ORCHESTELLA_GPU_GL_VERSION"] == "4.6", res
+    assert res["ORCHESTELLA_GPU_VK_API_VERSION"] == "1.2.198", res
+    assert res["ORCHESTELLA_BLENDER_GL43_SUPPORTED"] == "1", res
+    assert res["ORCHESTELLA_BLENDER_VK12_SUPPORTED"] == "1", res
+    assert res["MESA_GL_VERSION_OVERRIDE"] is None, res
+    assert res["MESA_GLES_VERSION_OVERRIDE"] is None, res
+    results.append("graphics_tier1_vulkan_zink_sets_icd_and_unsets_gl_overrides")
+
+    # 4. Tier 2: basic-3d / vulkan-gles3 (device-4k: Vulkan 1.1.128, Zink GLES 3.2, no GL 4.3)
+    probe_tier2 = gfx_fixture / "probe-tier2.json"
+    probe_tier2.write_text(
+        '{"available":true,"tier":"basic-3d","deviceName":"Orchestella Virtual Vulkan GPU (Host NDK)",'
+        '"deviceType":"INTEGRATED_GPU","deviceApiVersion":"1.1.128","gl_version":"3.1",'
+        '"hardware_accelerated":true,"blender_gl43_supported":false,"blender_vk12_supported":false}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    res = run_gfx({
+        "ORCHESTELLA_VK_ICD_DIRS": unix(icd_dir),
+        "ORCHESTELLA_GPU_PROBE_FILE": unix(probe_tier2),
+    })
+    assert res["VK_ICD_FILENAMES"] == unix(icd_json), res
+    assert res["GALLIUM_DRIVER"] == "zink", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "vulkan-gles3", res
+    assert res["ORCHESTELLA_GPU_TIER"] == "basic-3d", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "1", res
+    assert res["ORCHESTELLA_BLENDER_GL43_SUPPORTED"] == "0", res
+    assert res["ORCHESTELLA_BLENDER_VK12_SUPPORTED"] == "0", res
+    assert res["MESA_GL_VERSION_OVERRIDE"] is None, res
+    assert res["MESA_GLES_VERSION_OVERRIDE"] is None, res
+    results.append("graphics_tier2_basic_3d_reports_vulkan_gles3_honestly")
+
+    # 5. CRITICAL CPU / Software Renderer Rejection: lavapipe ICD, VK_PHYSICAL_DEVICE_TYPE_CPU, llvmpipe
+    lvp_dir = gfx_fixture / "lvp-icd"
+    lvp_dir.mkdir(exist_ok=True)
+    lvp_so = lvp_dir / "libvulkan_lvp.so"
+    lvp_so.write_bytes(b"\x7fELFsynthetic-lavapipe\n")
+    (lvp_dir / "lvp_icd.aarch64.json").write_text(
+        '{"file_format_version":"1.0.0","ICD":{"library_path":"' + unix(lvp_so) + '","api_version":"1.3.0"}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    res = run_gfx({"ORCHESTELLA_VK_ICD_DIRS": unix(lvp_dir)})
+    assert res["GALLIUM_DRIVER"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", res
+    assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "cpu-vulkan-rejected", res
+    assert res["VK_ICD_FILENAMES"] is None, res
+    results.append("graphics_rejects_lavapipe_icd_as_cpu_software_renderer")
+
+    probe_cpu = gfx_fixture / "probe-cpu.json"
+    probe_cpu.write_text(
+        '{"available":false,"tier":"llvmpipe","deviceName":"llvmpipe (LLVM 19.1.7)",'
+        '"deviceType":"VK_PHYSICAL_DEVICE_TYPE_CPU","deviceApiVersion":"1.3.289",'
+        '"hardware_accelerated":false}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    res = run_gfx({
+        "ORCHESTELLA_VK_ICD_DIRS": unix(icd_dir),
+        "ORCHESTELLA_GPU_PROBE_FILE": unix(probe_cpu),
+    })
+    assert res["GALLIUM_DRIVER"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", res
+    assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "cpu-vulkan-rejected", res
+    assert res["VK_ICD_FILENAMES"] is None, res
+    results.append("graphics_rejects_cpu_device_type_in_probe_json")
+
+    for sw_name in ("softpipe", "swrast"):
+        probe_sw = gfx_fixture / f"probe-{sw_name}.json"
+        probe_sw.write_text(
+            f'{{"available":true,"tier":"vulkan-zink-gl43","deviceName":"Mesa {sw_name}",'
+            '"deviceType":"INTEGRATED_GPU","deviceApiVersion":"1.3.289","hardware_accelerated":true}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = run_gfx({
+            "ORCHESTELLA_VK_ICD_DIRS": unix(icd_dir),
+            "ORCHESTELLA_GPU_PROBE_FILE": unix(probe_sw),
+        })
+        assert res["GALLIUM_DRIVER"] == "llvmpipe", (sw_name, res)
+        assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", (sw_name, res)
+        assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", (sw_name, res)
+        assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "cpu-vulkan-rejected", (sw_name, res)
+        assert res["VK_ICD_FILENAMES"] is None, (sw_name, res)
+    results.append("graphics_rejects_softpipe_and_swrast_in_probe_json")
+
+    # vulkaninfo stub reporting PHYSICAL_DEVICE_TYPE_CPU must also be rejected
+    vkinfo_cpu = gfx_fixture / "vulkaninfo-cpu"
+    write(
+        vkinfo_cpu,
+        "#!/bin/sh\n"
+        "printf 'GPU0:\\n\\tapiVersion = 1.3.289\\n\\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\\n"
+        "\\tdeviceName = llvmpipe (LLVM 19.1.7, 128 bits)\\n'\n",
+    )
+    res = run_gfx({
+        "ORCHESTELLA_VK_ICD_DIRS": unix(icd_dir),
+        "ORCHESTELLA_VULKANINFO_BIN": unix(vkinfo_cpu),
+    })
+    assert res["GALLIUM_DRIVER"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", res
+    assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "cpu-vulkan-rejected", res
+    assert res["VK_ICD_FILENAMES"] is None, res
+    results.append("graphics_rejects_cpu_device_type_from_vulkaninfo")
+
+    # 6. Legacy VirGL DRM renderD128 fallback WITHOUT MESA_GL_VERSION_OVERRIDE
+    sys_drm = gfx_fixture / "sys-drm"
+    (sys_drm / "renderD128").mkdir(parents=True, exist_ok=True)
+    res = run_gfx({
+        "ORCHESTELLA_SYS_DRM_DIR": unix(sys_drm),
+        "MESA_GL_VERSION_OVERRIDE": "3.2",
+        "MESA_GLES_VERSION_OVERRIDE": "3.2",
+    })
+    assert res["GALLIUM_DRIVER"] == "virgl", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "virgl", res
+    assert res["ORCHESTELLA_GPU_TIER"] == "virgl", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "1", res
+    assert res["MESA_GL_VERSION_OVERRIDE"] is None, res
+    assert res["MESA_GLES_VERSION_OVERRIDE"] is None, res
+    assert res["VK_ICD_FILENAMES"] is None, res
+    results.append("graphics_legacy_virgl_enabled_without_gl_version_override")
+
+    # 7. Missing GPU channel -> honest llvmpipe fallback with no-gpu-channel
+    res = run_gfx({})
+    assert res["GALLIUM_DRIVER"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GPU_TIER"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", res
+    assert res["ORCHESTELLA_GPU_FALLBACK_REASON"] == "no-gpu-channel", res
+    assert res["MESA_GL_VERSION_OVERRIDE"] is None, res
+    assert res["MESA_GLES_VERSION_OVERRIDE"] is None, res
+    results.append("graphics_missing_channel_falls_back_to_llvmpipe")
+
+    # 8. ICD referencing nonexistent library must fail closed to llvmpipe
+    broken_icd_dir = gfx_fixture / "broken-icd"
+    broken_icd_dir.mkdir(exist_ok=True)
+    (broken_icd_dir / "orchestella_icd.json").write_text(
+        '{"file_format_version":"1.0.0","ICD":{"library_path":"/nonexistent/libvulkan_orchestella.so"}}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    res = run_gfx({"ORCHESTELLA_VK_ICD_DIRS": unix(broken_icd_dir)})
+    assert res["GALLIUM_DRIVER"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GRAPHICS_BACKEND"] == "llvmpipe", res
+    assert res["ORCHESTELLA_GPU_HARDWARE_ACCELERATED"] == "0", res
+    assert res["VK_ICD_FILENAMES"] is None, res
+    results.append("graphics_missing_icd_library_fails_closed_to_llvmpipe")
+
+    return results
+
+
+if "--graphics-only" in sys.argv:
+    checks.extend(graphics_environment_checks())
+    shutil.rmtree(fixture)
+    print(f"GRAPHICS_ENV_TEST_OK checks={len(checks)}")
+    raise SystemExit(0)
+
 checks.extend(provision_path_checks())
 if "--provision-path-only" in sys.argv:
     evidence = work / "provision-path-results.txt"
@@ -1133,6 +1416,7 @@ for path in [init_path, script, assets / "initramfs/runtime-functions.sh", asset
     subprocess.run(["sh", "-n", unix(path)], check=True)
 checks.append("embedded_modules_syntax_and_template_sync")
 checks.extend(pacman_lock_checks())
+checks.extend(graphics_environment_checks())
 # Keep only compact, synthetic verification evidence; remove the fixture tree after completion.
 evidence = work / "guest-runtime-provision-results.txt"
 evidence.write_text("\n".join(checks + skips) + f"\nPASS count={len(checks)} skipped_native_symlink_execution={len(skips)}\n", encoding="utf-8")

@@ -482,6 +482,83 @@ class WizardUiStateContractTest {
         assertNull(qaWithPodman.hardware.executionStrategy!!.resolvedUmlKernelProfile)
     }
 
+    // ---------- W04-08 UML GPU 硬件加速开关与诚实三档回退 ----------
+
+    @Test
+    fun umlGpuToggleEnablesAndDefaultsOnForVerifiedQaFullProfileAndRespectsUserToggle() {
+        val debianManifest = DistroCatalogRegistry.getInstance().get("debian")!!
+        val debian = InstanceCreationWizardModel(
+            distroId = "debian",
+            distroVersion = debianManifest.version(),
+            hardwareProfile = profile,
+        ).apply {
+            nextStep()
+            nextStep()
+        }
+        val floor = io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.evaluate(
+            io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.DeviceProfile(
+                io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.MINIMUM_SDK,
+                listOf("arm64-v8a"),
+                8L * GB,
+                false,
+            ),
+        )
+        val readyPreflight = io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            4096,
+            25L,
+            "full-profile ready",
+        )
+        val vulkanReady = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true,
+            true,
+            true,
+            "vulkan-zink",
+            true,
+            "Adreno Vulkan 1.3",
+        )
+        val qaFacts = WizardFacts(
+            availableBytes = 64L * GB,
+            deviceFloor = floor,
+            umlPreflight = readyPreflight,
+            isolatedQaFullProfileEnabled = true,
+            umlGpuCapability = vulkanReady,
+        )
+
+        val defaultState = WizardUiState.of(debian, qaFacts)
+        val umlGpu = defaultState.hardware.umlGpu!!
+        assertTrue(umlGpu.enabled)
+        assertTrue(umlGpu.checked)
+        assertEquals("UML GPU 硬件加速（Vulkan + Zink）", umlGpu.label)
+        assertTrue(umlGpu.subtitle.contains("GPU 硬件加速 (Vulkan/Zink)"))
+
+        // 用户手动关闭：开关仍可切换，但状态为关且副文案诚实显示 2D 回退 (llvmpipe)。
+        debian.setUmlGpuAccelerationEnabled(false)
+        val userDisabled = WizardUiState.of(debian, qaFacts).hardware.umlGpu!!
+        assertTrue(userDisabled.enabled)
+        assertFalse(userDisabled.checked)
+        assertTrue(userDisabled.subtitle.contains("2D 回退 (llvmpipe)"))
+
+        // CPU 软渲染（lavapipe）或预检不可用：开关禁用且诚实显示 2D 回退，严禁宣称 GPU 硬件加速。
+        val rejectedLavapipe = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true,
+            true,
+            true,
+            "lavapipe",
+            true,
+            "CPU software Vulkan",
+        )
+        val fallbackGpu = WizardUiState.of(debian, qaFacts.copy(umlGpuCapability = rejectedLavapipe)).hardware.umlGpu!!
+        assertFalse(fallbackGpu.enabled)
+        assertFalse(fallbackGpu.checked)
+        assertTrue(fallbackGpu.subtitle.contains("2D 回退 (llvmpipe)"))
+        assertFalse(fallbackGpu.subtitle.contains("GPU 硬件加速"))
+
+        // 切回 QEMU（SOFTWARE_VIRTUALIZATION）保持 W4-04 诚实禁用，不投影 UML GPU 开关。
+        debian.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+        assertNull(WizardUiState.of(debian, qaFacts).hardware.umlGpu)
+    }
+
     companion object {
         private const val GB = 1024L * 1024L * 1024L
         private const val MB = 1024L * 1024L

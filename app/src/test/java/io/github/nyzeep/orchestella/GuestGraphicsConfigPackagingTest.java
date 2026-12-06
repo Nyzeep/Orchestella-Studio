@@ -67,29 +67,47 @@ public final class GuestGraphicsConfigPackagingTest {
     }
 
     @Test
-    public void packagedGraphicsScriptConfiguresVirgl3DAcceleration() throws IOException {
+    public void packagedGraphicsScriptConfiguresHonestVulkanZinkAndNeverSpoofsGlVersion() throws IOException {
         Path graphicsAsset = getAssetsShellDir().resolve("10-orchestella-graphics.sh");
         byte[] bytes = Files.readAllBytes(graphicsAsset);
         String content = new String(bytes, StandardCharsets.UTF_8);
 
-        assertTrue("Must export GALLIUM_DRIVER=virgl", content.contains("export GALLIUM_DRIVER=virgl"));
-        assertTrue("Must export MESA_GL_VERSION_OVERRIDE=3.2", content.contains("export MESA_GL_VERSION_OVERRIDE=3.2"));
-        assertTrue("Must export MESA_GLES_VERSION_OVERRIDE=3.2", content.contains("export MESA_GLES_VERSION_OVERRIDE=3.2"));
-        assertTrue("Must export ORCHESTELLA_GRAPHICS_BACKEND=virgl", content.contains("export ORCHESTELLA_GRAPHICS_BACKEND=virgl"));
+        assertTrue("Must configure Mesa Zink via GALLIUM_DRIVER=zink", content.contains("export GALLIUM_DRIVER=zink"));
+        assertTrue("Must wire verified Vulkan ICD via VK_ICD_FILENAMES", content.contains("export VK_ICD_FILENAMES="));
+        assertTrue("Must export ORCHESTELLA_GRAPHICS_BACKEND=vulkan-zink", content.contains("export ORCHESTELLA_GRAPHICS_BACKEND=vulkan-zink"));
+        assertTrue("Must support Tier 2 basic-3d vulkan-gles3", content.contains("export ORCHESTELLA_GRAPHICS_BACKEND=vulkan-gles3"));
+        assertTrue("Must keep legacy VirGL fallback without version spoofing", content.contains("export GALLIUM_DRIVER=virgl"));
+
+        // W04-08 honesty invariants: NEVER spoof OpenGL / GLES versions via Mesa overrides.
+        assertFalse("Must NEVER export MESA_GL_VERSION_OVERRIDE=", content.contains("MESA_GL_VERSION_OVERRIDE="));
+        assertFalse("Must NEVER export MESA_GLES_VERSION_OVERRIDE=", content.contains("MESA_GLES_VERSION_OVERRIDE="));
+        assertTrue("Must explicitly unset MESA_GL_VERSION_OVERRIDE", content.contains("unset MESA_GL_VERSION_OVERRIDE"));
+        assertTrue("Must explicitly unset MESA_GLES_VERSION_OVERRIDE", content.contains("unset MESA_GLES_VERSION_OVERRIDE"));
     }
 
     @Test
-    public void packagedGraphicsScriptImplementsLlvmpipeFallbackGuard() throws IOException {
+    public void packagedGraphicsScriptImplementsLlvmpipeFallbackAndCpuRendererRejection() throws IOException {
         Path graphicsAsset = getAssetsShellDir().resolve("10-orchestella-graphics.sh");
         byte[] bytes = Files.readAllBytes(graphicsAsset);
         String content = new String(bytes, StandardCharsets.UTF_8);
 
         assertTrue("Must export GALLIUM_DRIVER=llvmpipe on fallback", content.contains("export GALLIUM_DRIVER=llvmpipe"));
         assertTrue("Must export ORCHESTELLA_GRAPHICS_BACKEND=llvmpipe on fallback", content.contains("export ORCHESTELLA_GRAPHICS_BACKEND=llvmpipe"));
-        assertTrue("Must unset MESA_GL_VERSION_OVERRIDE on fallback", content.contains("unset MESA_GL_VERSION_OVERRIDE"));
+        assertTrue("Must export ORCHESTELLA_GPU_HARDWARE_ACCELERATED=0 on fallback", content.contains("export ORCHESTELLA_GPU_HARDWARE_ACCELERATED=0"));
+        assertTrue("Must unset VK_ICD_FILENAMES on fallback", content.contains("unset VK_ICD_FILENAMES"));
 
+        // Escape hatches: env var and /proc/cmdline
         assertTrue("Must support ORCHESTELLA_GPU_DISABLED override", content.contains("ORCHESTELLA_GPU_DISABLED"));
-        assertTrue("Must probe DRM render node /dev/dri/renderD128", content.contains("/dev/dri/renderD128"));
+        assertTrue("Must support /proc/cmdline orchestella.gpu=0 disable token", content.contains("orchestella\\.gpu=0"));
+
+        // Explicit CPU / software renderer denylist
+        assertTrue("Must reject lavapipe CPU Vulkan ICD", content.contains("lavapipe"));
+        assertTrue("Must reject llvmpipe software renderer", content.contains("llvmpipe"));
+        assertTrue("Must reject softpipe software renderer", content.contains("softpipe"));
+        assertTrue("Must reject swrast software renderer", content.contains("swrast"));
+        assertTrue("Must reject swiftshader software renderer", content.contains("swiftshader"));
+        assertTrue("Must reject VK_PHYSICAL_DEVICE_TYPE_CPU", content.contains("physical_device_type_cpu"));
+        assertTrue("Must report cpu-vulkan-rejected fallback reason", content.contains("cpu-vulkan-rejected"));
     }
 
     @Test
@@ -98,14 +116,24 @@ public final class GuestGraphicsConfigPackagingTest {
         Path targetDir = getAssetsShellDir();
 
         if (Files.isDirectory(sourceDir)) {
-            Path src = sourceDir.resolve("10-orchestella-graphics.sh");
-            Path tgt = targetDir.resolve("10-orchestella-graphics.sh");
-            assertTrue("Source graphics script must exist: " + src, Files.exists(src));
-            assertTrue("Packaged graphics asset must exist: " + tgt, Files.exists(tgt));
-            assertArrayEquals(
-                    "Packaged graphics asset byte content must match source verbatim",
-                    Files.readAllBytes(src),
-                    Files.readAllBytes(tgt));
+            Path canonicalSrc = sourceDir.resolve("10-orchestella-graphics.sh");
+            assertTrue("Source graphics script must exist: " + canonicalSrc, Files.exists(canonicalSrc));
+            byte[] canonicalBytes = Files.readAllBytes(canonicalSrc);
+
+            for (String fileName : new String[] {"10-orchestella-graphics.sh", "10-droidlayer-graphics.sh"}) {
+                Path src = sourceDir.resolve(fileName);
+                Path tgt = targetDir.resolve(fileName);
+                assertTrue("Source graphics script must exist: " + src, Files.exists(src));
+                assertTrue("Packaged graphics asset must exist: " + tgt, Files.exists(tgt));
+                assertArrayEquals(
+                        "Source " + fileName + " must match canonical 10-orchestella-graphics.sh",
+                        canonicalBytes,
+                        Files.readAllBytes(src));
+                assertArrayEquals(
+                        "Packaged " + fileName + " must match canonical source verbatim",
+                        canonicalBytes,
+                        Files.readAllBytes(tgt));
+            }
         }
     }
 

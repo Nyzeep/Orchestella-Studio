@@ -13,12 +13,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
@@ -176,8 +184,29 @@ class ConnectionPagesActivity : AppCompatActivity() {
         }
         // G-07：实例运行中时带实时 GPU 决策（G-06 状态源，进程内注册表直读，
         // 无磁盘 IO）；无会话为 null，副文案按能力声明单源给静态文案。
-        val gpuAccelerationStatus = if (page == PAGE_VM_HARDWARE) {
-            instanceId?.let { ExecutionSessionRegistry.get(it) }?.gpuAccelerationStatus()
+        val activeSession = if (page == PAGE_VM_HARDWARE) {
+            instanceId?.let { ExecutionSessionRegistry.get(it) }
+        } else {
+            null
+        }
+        val gpuAccelerationStatus = activeSession?.gpuAccelerationStatus()
+        val umlGpuRuntimeVerdict = activeSession?.umlGpuRuntimeVerdict()
+        val effectiveExecutionStrategy = activeSession?.capabilityMatrix()?.executionStrategy()
+            ?: hardwareInstance?.executionIdentity()?.strategy()?.strategy()
+        val resolvedUmlKernelProfile = if (page == PAGE_VM_HARDWARE &&
+            effectiveExecutionStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        ) {
+            val rawProfile = activeSession?.kernelProfile()?.takeUnless { it.isBlank() }
+                ?: hardwareInstance?.kernelProfile()?.takeUnless { it.isBlank() }
+            if (rawProfile != null) {
+                try {
+                    UmlKernelPayloadContract.fromProfileId(rawProfile)
+                } catch (_: IllegalArgumentException) {
+                    UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64
+                }
+            } else {
+                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64
+            }
         } else {
             null
         }
@@ -240,26 +269,50 @@ class ConnectionPagesActivity : AppCompatActivity() {
                                     onBack = back,
                                 )
 
-                                PAGE_VM_HARDWARE -> VmHardwarePage(
-                                    instance = requireNotNull(hardwareInstance),
-                                    hostProfile = requireNotNull(hardwareProfile),
-                                    onBack = back,
-                                    gpuAccelerationStatus = gpuAccelerationStatus,
-                                    onSaved = { selection ->
-                                        setResult(
-                                            RESULT_OK,
-                                            Intent().apply {
-                                                putExtra(RESULT_CPU_CORES, selection.cpuCores)
-                                                putExtra(RESULT_RAM_MEGABYTES, selection.ramMegabytes)
-                                                selection.expandedDiskBytes?.let {
-                                                    putExtra(RESULT_DISK_BYTES, it)
-                                                }
-                                                putExtra(RESULT_GPU_ENABLED, selection.gpuAccelerationEnabled)
+                                PAGE_VM_HARDWARE -> {
+                                    val umlGpuAssessmentState = remember(resolvedUmlKernelProfile) {
+                                        mutableStateOf<UmlGpuCapabilityEvaluator.Assessment?>(
+                                            resolvedUmlKernelProfile?.let { profile ->
+                                                UmlInstanceLauncher.cachedHostUmlGpuPreLaunchOrQuickReject(
+                                                    applicationContext,
+                                                    profile,
+                                                )
                                             },
                                         )
-                                        finish()
-                                    },
-                                )
+                                    }
+                                    LaunchedEffect(resolvedUmlKernelProfile) {
+                                        val profile = resolvedUmlKernelProfile ?: return@LaunchedEffect
+                                        umlGpuAssessmentState.value = withContext(Dispatchers.IO) {
+                                            UmlInstanceLauncher.evaluateHostUmlGpuPreLaunch(
+                                                applicationContext,
+                                                profile,
+                                            )
+                                        }
+                                    }
+                                    VmHardwarePage(
+                                        instance = requireNotNull(hardwareInstance),
+                                        hostProfile = requireNotNull(hardwareProfile),
+                                        onBack = back,
+                                        gpuAccelerationStatus = gpuAccelerationStatus,
+                                        executionStrategy = effectiveExecutionStrategy,
+                                        umlGpuAssessment = umlGpuAssessmentState.value,
+                                        umlGpuRuntimeVerdict = umlGpuRuntimeVerdict,
+                                        onSaved = { selection ->
+                                            setResult(
+                                                RESULT_OK,
+                                                Intent().apply {
+                                                    putExtra(RESULT_CPU_CORES, selection.cpuCores)
+                                                    putExtra(RESULT_RAM_MEGABYTES, selection.ramMegabytes)
+                                                    selection.expandedDiskBytes?.let {
+                                                        putExtra(RESULT_DISK_BYTES, it)
+                                                    }
+                                                    putExtra(RESULT_GPU_ENABLED, selection.gpuAccelerationEnabled)
+                                                },
+                                            )
+                                            finish()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

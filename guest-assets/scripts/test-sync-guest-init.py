@@ -20,7 +20,9 @@ if work.is_relative_to(assets.parent):
 inputs = [
     "scripts/sync-guest-init.py", "initramfs/init", "initramfs/runtime-functions.sh",
     "initramfs/runtime-entry.sh", "shell/20-orchestella-terminal-integration.sh",
-    "shell/orchestella-prompt.sh", "shell/aliases.sh", "scripts/orchestella-guest-provision.sh",
+    "shell/orchestella-prompt.sh", "shell/aliases.sh", "shell/10-orchestella-graphics.sh",
+    "shell/10-droidlayer-graphics.sh",
+    "scripts/orchestella-guest-provision.sh",
     "features/profilectl", "features/profilectl.py", "features/inputs.json",
     "features/bootstrap-python.sh", "features/feature-session.py", "features/rootless-probe.py",
     "display/display-relay.py", "audio/audio-relay.py",
@@ -178,6 +180,37 @@ class GuestInitCliTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("GUEST_RUNTIME_TEST_ROOT", result.stderr)
                 self.assertFalse(absent.exists())
+
+    def test_graphics_script_is_embedded_in_init_and_checked_against_app_shell_asset(self):
+        self.resource.parent.mkdir(parents=True)
+        canonical_gfx = self.assets / "shell/10-orchestella-graphics.sh"
+        droidlayer_gfx = self.assets / "shell/10-droidlayer-graphics.sh"
+        app_gfx = self.root / "app/src/main/assets/shell/10-orchestella-graphics.sh"
+        app_droidlayer_gfx = self.root / "app/src/main/assets/shell/10-droidlayer-graphics.sh"
+        app_gfx.parent.mkdir(parents=True, exist_ok=True)
+        # First update canonical init + resource + app shell assets via maintenance mode
+        updated = self.cli()
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        anchor = '    cat > "$target_root/etc/profile.d/10-orchestella-graphics.sh" <<\'EOF\'\n'
+        init_text = self.canonical.read_text(encoding="utf-8")
+        self.assertIn(anchor, init_text)
+        embedded = init_text.split(anchor, 1)[1].split("\nEOF\n", 1)[0] + "\n"
+        self.assertEqual(embedded, canonical_gfx.read_text(encoding="utf-8"))
+        self.assertNotIn("MESA_GL_VERSION_OVERRIDE=3.2", init_text)
+        self.assertEqual(droidlayer_gfx.read_bytes(), canonical_gfx.read_bytes())
+        self.assertEqual(app_gfx.read_bytes(), canonical_gfx.read_bytes())
+        self.assertEqual(app_droidlayer_gfx.read_bytes(), canonical_gfx.read_bytes())
+        self.assertEqual(self.cli("--check").returncode, 0)
+        # Drift in app/src/main/assets/shell/10-orchestella-graphics.sh must fail --prepare-resource and --check without writes
+        for drifted_target in (app_gfx, app_droidlayer_gfx, droidlayer_gfx):
+            original_bytes = drifted_target.read_bytes()
+            drifted_target.write_bytes(b"#!/bin/sh\n# drifted asset\n")
+            before = self.snapshot_tree()
+            for mode in ("--prepare-resource", "--check"):
+                drifted = self.cli(mode)
+                self.assertNotEqual(drifted.returncode, 0, (drifted_target.name, mode, drifted.stdout))
+                self.assertEqual(self.snapshot_tree(), before)
+            drifted_target.write_bytes(original_bytes)
 
 
 if __name__ == "__main__":

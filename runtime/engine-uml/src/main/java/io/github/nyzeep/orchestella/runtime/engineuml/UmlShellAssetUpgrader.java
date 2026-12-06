@@ -336,6 +336,9 @@ public final class UmlShellAssetUpgrader {
             entries.add(new Entry(
                     "etc/profile.d/00-orchestella-env.sh", UmlGuestShellAssets.profileEnvLoader(), ""));
             entries.add(new Entry(
+                    "etc/profile.d/10-orchestella-graphics.sh",
+                    UmlGuestShellAssets.profileGraphicsLoader(), ""));
+            entries.add(new Entry(
                     "etc/profile.d/20-orchestella-terminal-integration.sh",
                     UmlGuestShellAssets.profileLoader(), LEGACY_TERMINAL_STUB_SHA256));
         } else {

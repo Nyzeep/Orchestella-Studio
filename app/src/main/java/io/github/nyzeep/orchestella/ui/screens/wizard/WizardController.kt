@@ -33,6 +33,7 @@ import io.github.nyzeep.orchestella.MirrorSpeedTester
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
+import io.github.nyzeep.orchestella.UmlInstanceLauncher
 import io.github.nyzeep.orchestella.UmlKernelAssets
 import io.github.nyzeep.orchestella.UmlReleaseEvidenceCatalog
 import io.github.nyzeep.orchestella.WizardAvfDiagnostics
@@ -42,6 +43,7 @@ import io.github.nyzeep.orchestella.runtime.capability.AvfAuthorizationWizardMod
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
@@ -136,6 +138,11 @@ class WizardController(
     private var avfFacts by mutableStateOf<WizardAvfFacts?>(null)
     private var umlPreflightFacts: ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight? = null
     private var creationPreflight: ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight? = null
+    private var umlGpuCapabilityFacts: UmlGpuCapabilityEvaluator.Assessment? =
+        UmlInstanceLauncher.cachedHostUmlGpuPreLaunchOrQuickReject(
+            context,
+            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
     private var cpuCoresEdited = false
     private var ramMegabytesEdited = false
     private var draftNotice by mutableStateOf<String?>(null)
@@ -217,6 +224,7 @@ class WizardController(
         isolatedQaFullProfileEnabled = isolatedQaFullProfileEnabled,
         distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(model.distroId),
         cpuCoresEdited = cpuCoresEdited,
+        umlGpuCapability = umlGpuCapabilityFacts,
     )
 
     // ------------------------------------------------------------------
@@ -385,6 +393,13 @@ class WizardController(
         if (strategy != null && strategy !in selectable) return
         model.selectExecutionStrategy(strategy)
         render(suggestRam = true)
+    }
+
+    override fun onUmlGpuAccelerationChange(enabled: Boolean) {
+        if (model.isCreating) return
+        if (state.value.hardware.umlGpu?.enabled != true) return
+        model.setUmlGpuAccelerationEnabled(enabled)
+        render()
     }
 
     override fun toggleAvfDetails() {
@@ -741,7 +756,7 @@ class WizardController(
                 .cpuCores(creationHardware.cpuCores())
                 .ramMegabytes(creationHardware.ramMegabytes())
                 .diskCapacityBytes(creationHardware.diskCapacityBytes())
-                .gpuAccelerationEnabled(false)
+                .gpuAccelerationEnabled(state.value.hardware.umlGpu?.checked == true)
                 .extraKernelArguments(creationHardware.extraKernelArguments())
                 .build()
         } else {
@@ -915,9 +930,17 @@ class WizardController(
         umlPreflightFacts = null
         val target = fullProfileProbeDistro(model.distroId)
         umlPreflightJob = scope.launch {
-            umlPreflightFacts = withContext(Dispatchers.IO) {
-                probeStandaloneUml(context, target)
+            val (preflight, gpuAssessment) = withContext(Dispatchers.IO) {
+                Pair(
+                    probeStandaloneUml(context, target),
+                    UmlInstanceLauncher.evaluateHostUmlGpuPreLaunch(
+                        context,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                    ),
+                )
             }
+            umlPreflightFacts = preflight
+            umlGpuCapabilityFacts = gpuAssessment
             render(suggestRam = true)
         }
     }
@@ -1212,11 +1235,16 @@ class WizardController(
             if (distroIds.isEmpty()) return@withContext emptyMap()
             val host = HostHardwareDetector.detect(context)
             val avfStatus = AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(context)).status()
+            val umlGpuAssessment = UmlInstanceLauncher.evaluateHostUmlGpuPreLaunch(
+                context,
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            )
             val hostFacts = WizardFacts(
                 deviceFloor = assessDeviceFloor(context, host),
                 avf = WizardAvfFacts(avfStatus, "", "", ""),
                 promotionEvidence = UmlReleaseEvidenceCatalog.current(),
                 isolatedQaFullProfileEnabled = isolatedQaFullProfileEnabled,
+                umlGpuCapability = umlGpuAssessment,
             )
             val preflights = mutableMapOf<String?, ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight>()
             distroIds.distinct().associateWith { id ->

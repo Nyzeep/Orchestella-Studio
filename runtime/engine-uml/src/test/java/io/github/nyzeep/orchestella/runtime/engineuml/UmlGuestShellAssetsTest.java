@@ -153,10 +153,37 @@ public final class UmlGuestShellAssetsTest {
     }
 
     @Test
+    public void graphicsAssetIsBundledByteIdenticallyAndHonorsW0408Contract() throws IOException {
+        Path source = resolveGuestShellDir().resolve("10-orchestella-graphics.sh");
+        assertTrue("authoritative 10-orchestella-graphics.sh missing: " + source, Files.isRegularFile(source));
+        String expected = Files.readString(source, StandardCharsets.UTF_8);
+
+        assertEquals(expected, UmlGuestShellAssets.graphics());
+        assertTrue(
+                "bundle() must contain 10-orchestella-graphics.sh",
+                UmlGuestShellAssets.bundle().stream()
+                        .anyMatch(asset -> "10-orchestella-graphics.sh".equals(asset.fileName())
+                                && expected.equals(asset.content())));
+
+        String gfx = UmlGuestShellAssets.graphics();
+        assertTrue(gfx.contains("export GALLIUM_DRIVER=zink"));
+        assertTrue(gfx.contains("export VK_ICD_FILENAMES="));
+        assertTrue(gfx.contains("ORCHESTELLA_GPU_DISABLED"));
+        assertTrue(gfx.contains("orchestella\\.gpu=0"));
+        assertTrue(gfx.contains("lavapipe"));
+        assertTrue(gfx.contains("llvmpipe"));
+        assertTrue(gfx.contains("softpipe"));
+        assertTrue(gfx.contains("swrast"));
+        assertFalse("must never export MESA_GL_VERSION_OVERRIDE=", gfx.contains("MESA_GL_VERSION_OVERRIDE="));
+        assertFalse("must never export MESA_GLES_VERSION_OVERRIDE=", gfx.contains("MESA_GLES_VERSION_OVERRIDE="));
+    }
+
+    @Test
     public void profileLoadersAreThinAndPointAtTheManagedDirectory() {
         String envLoader = UmlGuestShellAssets.profileEnvLoader();
+        String graphicsLoader = UmlGuestShellAssets.profileGraphicsLoader();
         String terminalLoader = UmlGuestShellAssets.profileLoader();
-        for (String loader : new String[] {envLoader, terminalLoader}) {
+        for (String loader : new String[] {envLoader, graphicsLoader, terminalLoader}) {
             assertTrue(loader.startsWith("#!/bin/sh"));
             assertTrue(loader.contains(UmlGuestShellAssets.GUEST_DIRECTORY));
             assertTrue(loader.contains("Orchestella-managed loader"));
@@ -164,6 +191,7 @@ public final class UmlGuestShellAssetsTest {
             assertFalse(loader.contains("133;A"));
             assertFalse(loader.contains("❯"));
         }
+        assertTrue(graphicsLoader.contains("/etc/orchestella/shell/10-orchestella-graphics.sh"));
     }
 
     @Test

@@ -165,6 +165,33 @@ def process_identity(pid):
         return None
 
 
+def _version_ge(version_str, req_major, req_minor):
+    if not isinstance(version_str, str) or not version_str.strip():
+        return False
+    parts = version_str.strip().split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        return False
+    return (major, minor) >= (req_major, req_minor)
+
+
+def _is_cpu_renderer_token(value):
+    if not isinstance(value, str) or not value:
+        return False
+    lowered = value.strip().lower()
+    if lowered == "cpu":
+        return True
+    return any(
+        token in lowered
+        for token in (
+            "lavapipe", "llvmpipe", "softpipe", "swrast", "swiftshader",
+            "lvp_icd", "libvulkan_lvp", "software", "physical_device_type_cpu",
+        )
+    )
+
+
 class Controller:
     def __init__(self, options):
         self.root = Path(options.test_root).resolve() if options.test_root else Path("/")
@@ -200,6 +227,13 @@ class Controller:
                 # desktop never inherits an audio failure as its own reason.
                 "audio_relay": "unverified", "audio_relay_reason": "none",
                 "renderer": "pixman" if self.profile == "desktop-labwc" else "none",
+                "compositor_renderer": "pixman" if self.profile == "desktop-labwc" else "none",
+                "gl_version": "",
+                "vk_api_version": "",
+                "hardware_accelerated": False,
+                "fallback_reason": "",
+                "blender_gl43_supported": False,
+                "blender_vk12_supported": False,
                 "transport": "cpu-copy-rfb" if self.profile == "desktop-labwc" else "none",
                 "units_version": 0, "updated_at": 0}
 
@@ -824,6 +858,234 @@ class Controller:
             restart=True,
         )
 
+    @staticmethod
+    def _desktop_graphics_state_fields(graphics):
+        return {
+            "renderer": graphics["renderer"],
+            "compositor_renderer": graphics["compositor_renderer"],
+            "gl_version": graphics["gl_version"],
+            "vk_api_version": graphics["vk_api_version"],
+            "hardware_accelerated": bool(graphics["hardware_accelerated"]),
+            "fallback_reason": graphics["fallback_reason"],
+            "blender_gl43_supported": bool(graphics["blender_gl43_supported"]),
+            "blender_vk12_supported": bool(graphics["blender_vk12_supported"]),
+        }
+
+    def _software_desktop_graphics(self, fallback_reason, gl_version="", vk_api_version=""):
+        return {
+            "renderer": "pixman",
+            "compositor_renderer": "pixman",
+            "gallium_driver": "llvmpipe",
+            "vk_icd_filenames": "",
+            "gl_version": gl_version,
+            "vk_api_version": vk_api_version,
+            "hardware_accelerated": False,
+            "fallback_reason": fallback_reason,
+            "blender_gl43_supported": False,
+            "blender_vk12_supported": False,
+        }
+
+    def _check_vulkan_icd_candidate(self, guest_path):
+        icd_file = self.path(guest_path)
+        if not icd_file.is_file() or icd_file.is_symlink():
+            return None, False, False
+        if _is_cpu_renderer_token(icd_file.name):
+            return None, True, False
+        try:
+            payload = read_json(icd_file)
+        except Failure:
+            return None, False, True
+        if not isinstance(payload, dict) or not isinstance(payload.get("ICD"), dict):
+            return None, False, True
+        lib_path = payload["ICD"].get("library_path", "")
+        if not isinstance(lib_path, str) or not lib_path:
+            return None, False, True
+        if _is_cpu_renderer_token(lib_path):
+            return None, True, False
+        if lib_path.startswith("/"):
+            if self.path(lib_path).is_file():
+                return guest_path, False, False
+        else:
+            parent_guest = str(PurePosixPath(guest_path).parent)
+            for search_dir in (parent_guest, "/usr/local/lib/orchestella", "/usr/local/lib", "/usr/lib/aarch64-linux-gnu", "/usr/lib"):
+                if self.path(search_dir + "/" + lib_path).is_file():
+                    return guest_path, False, False
+        return None, False, True
+
+    def probe_desktop_graphics(self):
+        env = dict(os.environ)
+        if self.testing and isinstance(self.fixture.get("gpu_env"), dict):
+            env.update({str(k): str(v) for k, v in self.fixture["gpu_env"].items()})
+
+        if (env.get("ORCHESTELLA_GPU_DISABLED") == "1"
+                or env.get("DROIDLAYER_GPU_DISABLED") == "1"
+                or env.get("VIRGL_FORCE_LLVMPIPE") == "1"):
+            return self._software_desktop_graphics("disabled")
+
+        cmdline_path = self.path("/proc/cmdline")
+        if cmdline_path.is_file() and cmdline_path.stat().st_size < 4096:
+            words = set(cmdline_path.read_text(encoding="utf-8", errors="ignore").split())
+            if words.intersection(("orchestella.gpu=0", "droidlayer.gpu=0", "nomodeset")):
+                return self._software_desktop_graphics("cmdline-disabled")
+
+        probe = None
+        if self.testing and isinstance(self.fixture.get("gpu_probe"), dict):
+            probe = self.fixture["gpu_probe"]
+        else:
+            for candidate in ("/run/orchestella/gpu.probe.json", "/etc/orchestella/gpu.probe.json"):
+                probe_file = self.path(candidate)
+                if probe_file.is_file() and not probe_file.is_symlink():
+                    try:
+                        parsed = read_json(probe_file)
+                        if isinstance(parsed, dict):
+                            probe = parsed
+                            break
+                    except Failure:
+                        probe = {"available": False, "tier": "unavailable"}
+                        break
+
+        cpu_vk_seen = False
+        vk_broken = False
+        vk_rejected = False
+        tier = ""
+        vk_api_version = ""
+        gl_version = ""
+        blender_gl43 = None
+        blender_vk12 = None
+
+        if isinstance(probe, dict):
+            tier = str(probe.get("tier") or probe.get("gpu_tier") or "").strip().lower()
+            dev_type = str(probe.get("deviceType") or probe.get("device_type") or "")
+            dev_name = str(probe.get("deviceName") or probe.get("device_name") or "")
+            vk_api_version = str(probe.get("deviceApiVersion") or probe.get("device_api_version") or probe.get("vk_api_version") or "").strip()
+            gl_version = str(probe.get("gl_version") or probe.get("glVersion") or "").strip()
+            if isinstance(probe.get("blender_gl43_supported"), bool):
+                blender_gl43 = probe["blender_gl43_supported"]
+            if isinstance(probe.get("blender_vk12_supported"), bool):
+                blender_vk12 = probe["blender_vk12_supported"]
+            if _is_cpu_renderer_token(dev_type) or _is_cpu_renderer_token(dev_name) or tier == "llvmpipe":
+                cpu_vk_seen = True
+                vk_rejected = True
+            elif probe.get("available") is False or probe.get("hardware_accelerated") is False or tier == "unavailable":
+                vk_broken = True
+                vk_rejected = True
+
+        selected_icd = ""
+        if not vk_rejected:
+            explicit_icd = env.get("ORCHESTELLA_VK_ICD_PATH", "").strip()
+            candidates = []
+            if explicit_icd:
+                candidates.append(explicit_icd)
+            else:
+                for icd_dir in ("/etc/orchestella/vulkan", "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"):
+                    host_dir = self.path(icd_dir)
+                    if not host_dir.is_dir():
+                        continue
+                    names = sorted(p.name for p in host_dir.iterdir() if p.is_file() and p.name.endswith(".json"))
+                    preferred = [n for n in names if n == "orchestella_icd.json" or n.startswith("orchestella")]
+                    others = [n for n in names if n not in preferred]
+                    for name in (*preferred, *others):
+                        candidates.append(icd_dir + "/" + name)
+            for candidate in candidates:
+                matched, saw_cpu, saw_broken = self._check_vulkan_icd_candidate(candidate)
+                if saw_cpu:
+                    cpu_vk_seen = True
+                if saw_broken:
+                    vk_broken = True
+                if matched:
+                    selected_icd = matched
+                    break
+
+        if selected_icd:
+            is_tier2 = tier in ("basic-3d", "vulkan-gles3") or (
+                tier not in ("vulkan-native-1.2", "vulkan-zink-gl43", "vulkan-zink")
+                and (
+                    (bool(gl_version) and not _version_ge(gl_version, 4, 3))
+                    or (
+                        bool(vk_api_version)
+                        and not _version_ge(vk_api_version, 1, 2)
+                        and not _version_ge(gl_version, 4, 3)
+                    )
+                )
+            )
+            if is_tier2:
+                renderer = "vulkan-gles3"
+                b_gl43 = False
+                b_vk12 = False
+            else:
+                renderer = "vulkan-zink"
+                b_gl43 = blender_gl43 if isinstance(blender_gl43, bool) else (
+                    tier == "vulkan-zink-gl43" or _version_ge(gl_version, 4, 3)
+                )
+                b_vk12 = blender_vk12 if isinstance(blender_vk12, bool) else (
+                    tier == "vulkan-native-1.2" or _version_ge(vk_api_version, 1, 2)
+                )
+            requested_wlr = env.get("ORCHESTELLA_WLR_RENDERER", "").strip().lower()
+            if self.testing and not requested_wlr:
+                requested_wlr = str(self.fixture.get("wlr_renderer", "")).strip().lower()
+            compositor_renderer = "vulkan" if requested_wlr == "vulkan" else "gles2"
+            return {
+                "renderer": renderer,
+                "compositor_renderer": compositor_renderer,
+                "gallium_driver": "zink",
+                "vk_icd_filenames": selected_icd,
+                "gl_version": gl_version,
+                "vk_api_version": vk_api_version,
+                "hardware_accelerated": True,
+                "fallback_reason": "",
+                "blender_gl43_supported": b_gl43,
+                "blender_vk12_supported": b_vk12,
+            }
+
+        has_virgl = (
+            self.path("/dev/dri/renderD128").exists()
+            or self.path("/sys/class/drm/renderD128").is_dir()
+        )
+        if has_virgl:
+            return {
+                "renderer": "virgl",
+                "compositor_renderer": "gles2",
+                "gallium_driver": "virgl",
+                "vk_icd_filenames": "",
+                "gl_version": "",
+                "vk_api_version": "",
+                "hardware_accelerated": True,
+                "fallback_reason": "",
+                "blender_gl43_supported": False,
+                "blender_vk12_supported": False,
+            }
+
+        reason = "cpu-vulkan-rejected" if cpu_vk_seen else ("vulkan-probe-failed" if vk_broken else "no-gpu-channel")
+        return self._software_desktop_graphics(reason)
+
+    def desktop_compositor_unit_body(self, graphics):
+        lines = [
+            "Environment=WLR_BACKENDS=headless\n",
+            "Environment=WLR_RENDERER=%s\n" % graphics["compositor_renderer"],
+            "Environment=WLR_HEADLESS_OUTPUTS=1\n",
+            "Environment=GALLIUM_DRIVER=%s\n" % graphics["gallium_driver"],
+        ]
+        if graphics.get("hardware_accelerated") and graphics.get("vk_icd_filenames"):
+            lines.append("Environment=VK_ICD_FILENAMES=%s\n" % graphics["vk_icd_filenames"])
+        return self.user_service_body(
+            "/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home
+            + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
+            "".join(lines),
+        )
+
+    def ensure_desktop_compositor_unit(self, graphics, reload_if_changed=False):
+        expected = "# Orchestella owned unit schema=%s\n%s" % (
+            self.inputs()["units_version"],
+            self.desktop_compositor_unit_body(graphics),
+        )
+        unit_path = self.path(self.home + "/.config/systemd/user/" + UNITS["desktop-labwc"][0])
+        if unit_path.is_file() and not unit_path.is_symlink() and unit_path.read_text(encoding="utf-8") == expected:
+            return False
+        self.user_unit(UNITS["desktop-labwc"][0], self.desktop_compositor_unit_body(graphics))
+        if reload_if_changed:
+            self.user_reload()
+        return True
+
     def payload_text(self, name, default):
         path = self.path(PAYLOAD + "/" + name)
         if path.is_file() and not path.is_symlink():
@@ -855,8 +1117,8 @@ class Controller:
             # of the installed pulseaudio package; user edits of default.pa survive.
             self.config(self.home + "/.config/pulse/default.pa", self.payload_text("desktop-pulse-default.pa", PULSE_DEFAULT_PA))
             self.config(self.home + "/.config/pulse/client.conf", "autospawn = no\n")
-            extra = "Environment=WLR_BACKENDS=headless\nEnvironment=WLR_RENDERER=pixman\nEnvironment=WLR_HEADLESS_OUTPUTS=1\n"
-            self.user_unit(UNITS[self.profile][0], self.user_service_body("/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'", extra))
+            graphics = self.probe_desktop_graphics()
+            self.user_unit(UNITS[self.profile][0], self.desktop_compositor_unit_body(graphics))
             self.user_unit(UNITS[self.profile][1], self.user_service_body("/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py wayvnc", dependency="Requires=orchestella-desktop-compositor.service\nAfter=orchestella-desktop-compositor.service\nBindsTo=orchestella-desktop-compositor.service\n"))
             self.user_unit(DESKTOP_AUDIO_USER_UNIT, self.desktop_audio_unit_body())
             # The relays are root supervisors (root-only token/device FDs plus
@@ -1415,28 +1677,52 @@ class Controller:
             except OSError:
                 raise Failure("desktop-client-unavailable") from None
 
+    def _start_desktop_compositor(self, uid):
+        self.unit_ctl(["start", UNITS[self.profile][0]], timeout=20, reason="compositor-start-failed")
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                display = self.display_name()
+                break
+            except Failure:
+                self.check_cancel()
+                self.unit_ctl(["is-active", "--quiet", UNITS[self.profile][0]], reason="service-not-active")
+                if time.monotonic() >= deadline:
+                    raise Failure("desktop-session-timeout") from None
+                time.sleep(0.1)
+        self.wait_socket("/run/user/%d/%s" % (uid, display), UNITS[self.profile][0])
+        return display
+
     def start_profile(self):
         if self.profile == "desktop-labwc":
             uid, _ = self.user()
             if not self.testing and not Path(PAYLOAD + "/display-relay.py").is_file():
                 raise Failure("display-relay-unavailable")
-            self.save(phase="compositor", capture="unverified", protocols="unverified")
+            graphics = self.probe_desktop_graphics()
+            self.save(phase="compositor", capture="unverified", protocols="unverified",
+                      **self._desktop_graphics_state_fields(graphics))
             # Linger keeps the user manager boot-persistent; starting it explicitly
             # only closes the enable-linger race right after install or first boot.
             self.run(["systemctl", "start", "user@%d.service" % uid], reason="user-service-unavailable")
-            self.unit_ctl(["start", UNITS[self.profile][0]], timeout=20, reason="compositor-start-failed")
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    display = self.display_name()
-                    break
-                except Failure:
-                    self.check_cancel()
-                    self.unit_ctl(["is-active", "--quiet", UNITS[self.profile][0]], reason="service-not-active")
-                    if time.monotonic() >= deadline:
-                        raise Failure("desktop-session-timeout") from None
-                    time.sleep(0.1)
-            self.wait_socket("/run/user/%d/%s" % (uid, display), UNITS[self.profile][0])
+            self.ensure_desktop_compositor_unit(graphics, reload_if_changed=True)
+            try:
+                self._start_desktop_compositor(uid)
+            except Cancelled:
+                raise
+            except Failure:
+                if not graphics.get("hardware_accelerated"):
+                    raise
+                # Single-shot automatic fallback to pixman so desktop never black-screens.
+                self.unit_ctl(["stop", UNITS[self.profile][0]], timeout=10, required=False, cancellable=False)
+                self.path("/run/user/%d/orchestella/desktop-clients.json" % uid).unlink(missing_ok=True)
+                graphics = self._software_desktop_graphics(
+                    "compositor-init-failed",
+                    gl_version=graphics.get("gl_version", ""),
+                    vk_api_version=graphics.get("vk_api_version", ""),
+                )
+                self.ensure_desktop_compositor_unit(graphics, reload_if_changed=True)
+                self.save(**self._desktop_graphics_state_fields(graphics))
+                self._start_desktop_compositor(uid)
             self.save(phase="wayland-protocols")
             _, protocols = self.as_user(["wayland-info"], timeout=15, reason="wayland-probe-failed")
             if any(name not in protocols for name in ("zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1", "zwlr_screencopy_manager_v1")):
@@ -1462,7 +1748,8 @@ class Controller:
                 self.unit_ctl(["is-active", "--quiet", unit], reason="service-not-active")
             self.check_cancel()
             self.save(state="awaiting-frame", phase="host-frame-confirmation", reason="awaiting-host-frame",
-                      audio_relay="unverified", audio_relay_reason="none")
+                      audio_relay="unverified", audio_relay_reason="none",
+                      **self._desktop_graphics_state_fields(graphics))
             self.queue_audio_relay()
         elif self.profile == "code-server":
             self.start_code()
@@ -1731,6 +2018,19 @@ class Controller:
             "container_port": "unverified",
         }
 
+    def desktop_graphics_reset(self):
+        default_renderer = "pixman" if self.profile == "desktop-labwc" else "none"
+        return {
+            "renderer": default_renderer,
+            "compositor_renderer": default_renderer,
+            "gl_version": "",
+            "vk_api_version": "",
+            "hardware_accelerated": False,
+            "fallback_reason": "",
+            "blender_gl43_supported": False,
+            "blender_vk12_supported": False,
+        }
+
     def stop_profile(self):
         stop_units = list(reversed(UNITS[self.profile]))
         if self.profile == "docker-engine":
@@ -1934,7 +2234,7 @@ class Controller:
             elif self.options.action == "stop":
                 self.stop_profile()
                 self.save(state="installed" if self.state()["installed"] else "planned", phase="stopped", reason="none", generation="none", health="unverified", capture="unverified", authenticationConfigured=False, guest_relay=False, guest_relay_address="none", guest_relay_port=0, audio_relay="unverified", audio_relay_reason="none",
-                          **self.docker_runtime_reset())
+                          **self.docker_runtime_reset(), **self.desktop_graphics_reset())
             elif self.options.action in ("expose", "unexpose"):
                 self.relay_profile(self.options.action == "expose")
         except (Failure, OSError, ValueError, KeyError) as error:
@@ -1949,7 +2249,8 @@ class Controller:
                 except (Failure, OSError):
                     pass
             reason = error.reason if isinstance(error, Failure) else "disk-full" if isinstance(error, OSError) and error.errno == errno.ENOSPC else "io-failed"
-            self.save(state="cancelled" if reason == "cancelled" else "failed", phase="stopped" if reason == "cancelled" else self.state()["phase"], reason=reason, health="unverified", capture="unverified")
+            extra_reset = self.desktop_graphics_reset() if self.options.action in ("start", "stop") and self.profile == "desktop-labwc" else {}
+            self.save(state="cancelled" if reason == "cancelled" else "failed", phase="stopped" if reason == "cancelled" else self.state()["phase"], reason=reason, health="unverified", capture="unverified", **extra_reset)
         finally:
             with self.mutex():
                 owner = self.job_owner()
@@ -1981,7 +2282,7 @@ class Controller:
                 changed = False
                 if state["state"] in ("awaiting-frame", "ready") and state.get("verified_boot") != self.boot_id():
                     state.update(state="installed", reason="restart-required", generation="none", health="unverified", capture="unverified", authenticationConfigured=False, guest_relay=False, audio_relay="unverified", audio_relay_reason="none",
-                                 **self.docker_runtime_reset())
+                                 **self.docker_runtime_reset(), **self.desktop_graphics_reset())
                     changed = True
                 if state["state"] in ("installing", "starting") and not self.live_job(self.job_owner(allow_corrupt=True)):
                     state.update(state="failed", reason="interrupted", phase="recovery-required")
@@ -2003,7 +2304,7 @@ class Controller:
             if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "code-server", "docker-engine"):
                 if not all(self.units_active(self.profile, timeout=0.7)):
                     unit_reason = "docker-daemon-unavailable" if self.profile == "docker-engine" else "service-not-active"
-                    extra_reset = self.docker_runtime_reset() if self.profile == "docker-engine" else {}
+                    extra_reset = self.docker_runtime_reset() if self.profile == "docker-engine" else (self.desktop_graphics_reset() if self.profile == "desktop-labwc" else {})
                     state = self.save(state="failed", reason=unit_reason, health="unverified", capture="unverified", **extra_reset)
             if self.profile == "code-server" and state.get("guest_relay"):
                 rc, _ = self.run(["systemctl", "is-active", "--quiet", UNITS[self.profile][1]], timeout=0.5, required=False)
@@ -2031,10 +2332,13 @@ class Controller:
                 result, _ = self.command()
             finally:
                 self.options.action = previous_action
+            if self.profile == "desktop-labwc" and result["state"] not in ("awaiting-frame", "ready"):
+                result.update(self._desktop_graphics_state_fields(self.probe_desktop_graphics()))
+            desktop_backend = "labwc-headless-" + str(result.get("compositor_renderer") or "pixman")
             result.update(metadata, selectable=True, runtime_verified=result["state"] == "ready", packages=",".join(PACKAGES[self.profile]),
                           minimum_disk_free_bytes={"desktop-labwc": 700 << 20, "podman": 600 << 20, "code-server": 1800 << 20, "docker-cli": 400 << 20, "docker-engine": 1500 << 20}[self.profile],
                           recommended_ram_bytes={"desktop-labwc": 1024 << 20, "podman": 1024 << 20, "code-server": 1024 << 20, "docker-cli": 256 << 20, "docker-engine": 1024 << 20}[self.profile],
-                          backend="labwc-headless-pixman" if self.profile == "desktop-labwc" else "rootless-slirp4netns" if self.profile == "podman" else "local-service" if self.profile == "code-server" else "dockerd-systemd" if self.profile == "docker-engine" else "cli-only",
+                          backend=desktop_backend if self.profile == "desktop-labwc" else "rootless-slirp4netns" if self.profile == "podman" else "local-service" if self.profile == "code-server" else "dockerd-systemd" if self.profile == "docker-engine" else "cli-only",
                           research_status="signed-packages-and-fixed-inputs", resource_estimate="planning-budget-not-measured")
             return result, 0
         if action in ("expose", "unexpose"):

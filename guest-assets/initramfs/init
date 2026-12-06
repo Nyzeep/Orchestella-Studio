@@ -1364,7 +1364,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_A928998704926EE7
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_0FE8E37C15A278A3' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_3ADD197F93FE6C68' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -1532,6 +1532,33 @@ def process_identity(pid):
         return None
 
 
+def _version_ge(version_str, req_major, req_minor):
+    if not isinstance(version_str, str) or not version_str.strip():
+        return False
+    parts = version_str.strip().split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        return False
+    return (major, minor) >= (req_major, req_minor)
+
+
+def _is_cpu_renderer_token(value):
+    if not isinstance(value, str) or not value:
+        return False
+    lowered = value.strip().lower()
+    if lowered == "cpu":
+        return True
+    return any(
+        token in lowered
+        for token in (
+            "lavapipe", "llvmpipe", "softpipe", "swrast", "swiftshader",
+            "lvp_icd", "libvulkan_lvp", "software", "physical_device_type_cpu",
+        )
+    )
+
+
 class Controller:
     def __init__(self, options):
         self.root = Path(options.test_root).resolve() if options.test_root else Path("/")
@@ -1567,6 +1594,13 @@ class Controller:
                 # desktop never inherits an audio failure as its own reason.
                 "audio_relay": "unverified", "audio_relay_reason": "none",
                 "renderer": "pixman" if self.profile == "desktop-labwc" else "none",
+                "compositor_renderer": "pixman" if self.profile == "desktop-labwc" else "none",
+                "gl_version": "",
+                "vk_api_version": "",
+                "hardware_accelerated": False,
+                "fallback_reason": "",
+                "blender_gl43_supported": False,
+                "blender_vk12_supported": False,
                 "transport": "cpu-copy-rfb" if self.profile == "desktop-labwc" else "none",
                 "units_version": 0, "updated_at": 0}
 
@@ -2191,6 +2225,234 @@ class Controller:
             restart=True,
         )
 
+    @staticmethod
+    def _desktop_graphics_state_fields(graphics):
+        return {
+            "renderer": graphics["renderer"],
+            "compositor_renderer": graphics["compositor_renderer"],
+            "gl_version": graphics["gl_version"],
+            "vk_api_version": graphics["vk_api_version"],
+            "hardware_accelerated": bool(graphics["hardware_accelerated"]),
+            "fallback_reason": graphics["fallback_reason"],
+            "blender_gl43_supported": bool(graphics["blender_gl43_supported"]),
+            "blender_vk12_supported": bool(graphics["blender_vk12_supported"]),
+        }
+
+    def _software_desktop_graphics(self, fallback_reason, gl_version="", vk_api_version=""):
+        return {
+            "renderer": "pixman",
+            "compositor_renderer": "pixman",
+            "gallium_driver": "llvmpipe",
+            "vk_icd_filenames": "",
+            "gl_version": gl_version,
+            "vk_api_version": vk_api_version,
+            "hardware_accelerated": False,
+            "fallback_reason": fallback_reason,
+            "blender_gl43_supported": False,
+            "blender_vk12_supported": False,
+        }
+
+    def _check_vulkan_icd_candidate(self, guest_path):
+        icd_file = self.path(guest_path)
+        if not icd_file.is_file() or icd_file.is_symlink():
+            return None, False, False
+        if _is_cpu_renderer_token(icd_file.name):
+            return None, True, False
+        try:
+            payload = read_json(icd_file)
+        except Failure:
+            return None, False, True
+        if not isinstance(payload, dict) or not isinstance(payload.get("ICD"), dict):
+            return None, False, True
+        lib_path = payload["ICD"].get("library_path", "")
+        if not isinstance(lib_path, str) or not lib_path:
+            return None, False, True
+        if _is_cpu_renderer_token(lib_path):
+            return None, True, False
+        if lib_path.startswith("/"):
+            if self.path(lib_path).is_file():
+                return guest_path, False, False
+        else:
+            parent_guest = str(PurePosixPath(guest_path).parent)
+            for search_dir in (parent_guest, "/usr/local/lib/orchestella", "/usr/local/lib", "/usr/lib/aarch64-linux-gnu", "/usr/lib"):
+                if self.path(search_dir + "/" + lib_path).is_file():
+                    return guest_path, False, False
+        return None, False, True
+
+    def probe_desktop_graphics(self):
+        env = dict(os.environ)
+        if self.testing and isinstance(self.fixture.get("gpu_env"), dict):
+            env.update({str(k): str(v) for k, v in self.fixture["gpu_env"].items()})
+
+        if (env.get("ORCHESTELLA_GPU_DISABLED") == "1"
+                or env.get("DROIDLAYER_GPU_DISABLED") == "1"
+                or env.get("VIRGL_FORCE_LLVMPIPE") == "1"):
+            return self._software_desktop_graphics("disabled")
+
+        cmdline_path = self.path("/proc/cmdline")
+        if cmdline_path.is_file() and cmdline_path.stat().st_size < 4096:
+            words = set(cmdline_path.read_text(encoding="utf-8", errors="ignore").split())
+            if words.intersection(("orchestella.gpu=0", "droidlayer.gpu=0", "nomodeset")):
+                return self._software_desktop_graphics("cmdline-disabled")
+
+        probe = None
+        if self.testing and isinstance(self.fixture.get("gpu_probe"), dict):
+            probe = self.fixture["gpu_probe"]
+        else:
+            for candidate in ("/run/orchestella/gpu.probe.json", "/etc/orchestella/gpu.probe.json"):
+                probe_file = self.path(candidate)
+                if probe_file.is_file() and not probe_file.is_symlink():
+                    try:
+                        parsed = read_json(probe_file)
+                        if isinstance(parsed, dict):
+                            probe = parsed
+                            break
+                    except Failure:
+                        probe = {"available": False, "tier": "unavailable"}
+                        break
+
+        cpu_vk_seen = False
+        vk_broken = False
+        vk_rejected = False
+        tier = ""
+        vk_api_version = ""
+        gl_version = ""
+        blender_gl43 = None
+        blender_vk12 = None
+
+        if isinstance(probe, dict):
+            tier = str(probe.get("tier") or probe.get("gpu_tier") or "").strip().lower()
+            dev_type = str(probe.get("deviceType") or probe.get("device_type") or "")
+            dev_name = str(probe.get("deviceName") or probe.get("device_name") or "")
+            vk_api_version = str(probe.get("deviceApiVersion") or probe.get("device_api_version") or probe.get("vk_api_version") or "").strip()
+            gl_version = str(probe.get("gl_version") or probe.get("glVersion") or "").strip()
+            if isinstance(probe.get("blender_gl43_supported"), bool):
+                blender_gl43 = probe["blender_gl43_supported"]
+            if isinstance(probe.get("blender_vk12_supported"), bool):
+                blender_vk12 = probe["blender_vk12_supported"]
+            if _is_cpu_renderer_token(dev_type) or _is_cpu_renderer_token(dev_name) or tier == "llvmpipe":
+                cpu_vk_seen = True
+                vk_rejected = True
+            elif probe.get("available") is False or probe.get("hardware_accelerated") is False or tier == "unavailable":
+                vk_broken = True
+                vk_rejected = True
+
+        selected_icd = ""
+        if not vk_rejected:
+            explicit_icd = env.get("ORCHESTELLA_VK_ICD_PATH", "").strip()
+            candidates = []
+            if explicit_icd:
+                candidates.append(explicit_icd)
+            else:
+                for icd_dir in ("/etc/orchestella/vulkan", "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"):
+                    host_dir = self.path(icd_dir)
+                    if not host_dir.is_dir():
+                        continue
+                    names = sorted(p.name for p in host_dir.iterdir() if p.is_file() and p.name.endswith(".json"))
+                    preferred = [n for n in names if n == "orchestella_icd.json" or n.startswith("orchestella")]
+                    others = [n for n in names if n not in preferred]
+                    for name in (*preferred, *others):
+                        candidates.append(icd_dir + "/" + name)
+            for candidate in candidates:
+                matched, saw_cpu, saw_broken = self._check_vulkan_icd_candidate(candidate)
+                if saw_cpu:
+                    cpu_vk_seen = True
+                if saw_broken:
+                    vk_broken = True
+                if matched:
+                    selected_icd = matched
+                    break
+
+        if selected_icd:
+            is_tier2 = tier in ("basic-3d", "vulkan-gles3") or (
+                tier not in ("vulkan-native-1.2", "vulkan-zink-gl43", "vulkan-zink")
+                and (
+                    (bool(gl_version) and not _version_ge(gl_version, 4, 3))
+                    or (
+                        bool(vk_api_version)
+                        and not _version_ge(vk_api_version, 1, 2)
+                        and not _version_ge(gl_version, 4, 3)
+                    )
+                )
+            )
+            if is_tier2:
+                renderer = "vulkan-gles3"
+                b_gl43 = False
+                b_vk12 = False
+            else:
+                renderer = "vulkan-zink"
+                b_gl43 = blender_gl43 if isinstance(blender_gl43, bool) else (
+                    tier == "vulkan-zink-gl43" or _version_ge(gl_version, 4, 3)
+                )
+                b_vk12 = blender_vk12 if isinstance(blender_vk12, bool) else (
+                    tier == "vulkan-native-1.2" or _version_ge(vk_api_version, 1, 2)
+                )
+            requested_wlr = env.get("ORCHESTELLA_WLR_RENDERER", "").strip().lower()
+            if self.testing and not requested_wlr:
+                requested_wlr = str(self.fixture.get("wlr_renderer", "")).strip().lower()
+            compositor_renderer = "vulkan" if requested_wlr == "vulkan" else "gles2"
+            return {
+                "renderer": renderer,
+                "compositor_renderer": compositor_renderer,
+                "gallium_driver": "zink",
+                "vk_icd_filenames": selected_icd,
+                "gl_version": gl_version,
+                "vk_api_version": vk_api_version,
+                "hardware_accelerated": True,
+                "fallback_reason": "",
+                "blender_gl43_supported": b_gl43,
+                "blender_vk12_supported": b_vk12,
+            }
+
+        has_virgl = (
+            self.path("/dev/dri/renderD128").exists()
+            or self.path("/sys/class/drm/renderD128").is_dir()
+        )
+        if has_virgl:
+            return {
+                "renderer": "virgl",
+                "compositor_renderer": "gles2",
+                "gallium_driver": "virgl",
+                "vk_icd_filenames": "",
+                "gl_version": "",
+                "vk_api_version": "",
+                "hardware_accelerated": True,
+                "fallback_reason": "",
+                "blender_gl43_supported": False,
+                "blender_vk12_supported": False,
+            }
+
+        reason = "cpu-vulkan-rejected" if cpu_vk_seen else ("vulkan-probe-failed" if vk_broken else "no-gpu-channel")
+        return self._software_desktop_graphics(reason)
+
+    def desktop_compositor_unit_body(self, graphics):
+        lines = [
+            "Environment=WLR_BACKENDS=headless\n",
+            "Environment=WLR_RENDERER=%s\n" % graphics["compositor_renderer"],
+            "Environment=WLR_HEADLESS_OUTPUTS=1\n",
+            "Environment=GALLIUM_DRIVER=%s\n" % graphics["gallium_driver"],
+        ]
+        if graphics.get("hardware_accelerated") and graphics.get("vk_icd_filenames"):
+            lines.append("Environment=VK_ICD_FILENAMES=%s\n" % graphics["vk_icd_filenames"])
+        return self.user_service_body(
+            "/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home
+            + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
+            "".join(lines),
+        )
+
+    def ensure_desktop_compositor_unit(self, graphics, reload_if_changed=False):
+        expected = "# Orchestella owned unit schema=%s\n%s" % (
+            self.inputs()["units_version"],
+            self.desktop_compositor_unit_body(graphics),
+        )
+        unit_path = self.path(self.home + "/.config/systemd/user/" + UNITS["desktop-labwc"][0])
+        if unit_path.is_file() and not unit_path.is_symlink() and unit_path.read_text(encoding="utf-8") == expected:
+            return False
+        self.user_unit(UNITS["desktop-labwc"][0], self.desktop_compositor_unit_body(graphics))
+        if reload_if_changed:
+            self.user_reload()
+        return True
+
     def payload_text(self, name, default):
         path = self.path(PAYLOAD + "/" + name)
         if path.is_file() and not path.is_symlink():
@@ -2222,8 +2484,8 @@ class Controller:
             # of the installed pulseaudio package; user edits of default.pa survive.
             self.config(self.home + "/.config/pulse/default.pa", self.payload_text("desktop-pulse-default.pa", PULSE_DEFAULT_PA))
             self.config(self.home + "/.config/pulse/client.conf", "autospawn = no\n")
-            extra = "Environment=WLR_BACKENDS=headless\nEnvironment=WLR_RENDERER=pixman\nEnvironment=WLR_HEADLESS_OUTPUTS=1\n"
-            self.user_unit(UNITS[self.profile][0], self.user_service_body("/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'", extra))
+            graphics = self.probe_desktop_graphics()
+            self.user_unit(UNITS[self.profile][0], self.desktop_compositor_unit_body(graphics))
             self.user_unit(UNITS[self.profile][1], self.user_service_body("/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py wayvnc", dependency="Requires=orchestella-desktop-compositor.service\nAfter=orchestella-desktop-compositor.service\nBindsTo=orchestella-desktop-compositor.service\n"))
             self.user_unit(DESKTOP_AUDIO_USER_UNIT, self.desktop_audio_unit_body())
             # The relays are root supervisors (root-only token/device FDs plus
@@ -2782,28 +3044,52 @@ class Controller:
             except OSError:
                 raise Failure("desktop-client-unavailable") from None
 
+    def _start_desktop_compositor(self, uid):
+        self.unit_ctl(["start", UNITS[self.profile][0]], timeout=20, reason="compositor-start-failed")
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                display = self.display_name()
+                break
+            except Failure:
+                self.check_cancel()
+                self.unit_ctl(["is-active", "--quiet", UNITS[self.profile][0]], reason="service-not-active")
+                if time.monotonic() >= deadline:
+                    raise Failure("desktop-session-timeout") from None
+                time.sleep(0.1)
+        self.wait_socket("/run/user/%d/%s" % (uid, display), UNITS[self.profile][0])
+        return display
+
     def start_profile(self):
         if self.profile == "desktop-labwc":
             uid, _ = self.user()
             if not self.testing and not Path(PAYLOAD + "/display-relay.py").is_file():
                 raise Failure("display-relay-unavailable")
-            self.save(phase="compositor", capture="unverified", protocols="unverified")
+            graphics = self.probe_desktop_graphics()
+            self.save(phase="compositor", capture="unverified", protocols="unverified",
+                      **self._desktop_graphics_state_fields(graphics))
             # Linger keeps the user manager boot-persistent; starting it explicitly
             # only closes the enable-linger race right after install or first boot.
             self.run(["systemctl", "start", "user@%d.service" % uid], reason="user-service-unavailable")
-            self.unit_ctl(["start", UNITS[self.profile][0]], timeout=20, reason="compositor-start-failed")
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    display = self.display_name()
-                    break
-                except Failure:
-                    self.check_cancel()
-                    self.unit_ctl(["is-active", "--quiet", UNITS[self.profile][0]], reason="service-not-active")
-                    if time.monotonic() >= deadline:
-                        raise Failure("desktop-session-timeout") from None
-                    time.sleep(0.1)
-            self.wait_socket("/run/user/%d/%s" % (uid, display), UNITS[self.profile][0])
+            self.ensure_desktop_compositor_unit(graphics, reload_if_changed=True)
+            try:
+                self._start_desktop_compositor(uid)
+            except Cancelled:
+                raise
+            except Failure:
+                if not graphics.get("hardware_accelerated"):
+                    raise
+                # Single-shot automatic fallback to pixman so desktop never black-screens.
+                self.unit_ctl(["stop", UNITS[self.profile][0]], timeout=10, required=False, cancellable=False)
+                self.path("/run/user/%d/orchestella/desktop-clients.json" % uid).unlink(missing_ok=True)
+                graphics = self._software_desktop_graphics(
+                    "compositor-init-failed",
+                    gl_version=graphics.get("gl_version", ""),
+                    vk_api_version=graphics.get("vk_api_version", ""),
+                )
+                self.ensure_desktop_compositor_unit(graphics, reload_if_changed=True)
+                self.save(**self._desktop_graphics_state_fields(graphics))
+                self._start_desktop_compositor(uid)
             self.save(phase="wayland-protocols")
             _, protocols = self.as_user(["wayland-info"], timeout=15, reason="wayland-probe-failed")
             if any(name not in protocols for name in ("zwlr_virtual_pointer_manager_v1", "zwp_virtual_keyboard_manager_v1", "zwlr_screencopy_manager_v1")):
@@ -2829,7 +3115,8 @@ class Controller:
                 self.unit_ctl(["is-active", "--quiet", unit], reason="service-not-active")
             self.check_cancel()
             self.save(state="awaiting-frame", phase="host-frame-confirmation", reason="awaiting-host-frame",
-                      audio_relay="unverified", audio_relay_reason="none")
+                      audio_relay="unverified", audio_relay_reason="none",
+                      **self._desktop_graphics_state_fields(graphics))
             self.queue_audio_relay()
         elif self.profile == "code-server":
             self.start_code()
@@ -3098,6 +3385,19 @@ class Controller:
             "container_port": "unverified",
         }
 
+    def desktop_graphics_reset(self):
+        default_renderer = "pixman" if self.profile == "desktop-labwc" else "none"
+        return {
+            "renderer": default_renderer,
+            "compositor_renderer": default_renderer,
+            "gl_version": "",
+            "vk_api_version": "",
+            "hardware_accelerated": False,
+            "fallback_reason": "",
+            "blender_gl43_supported": False,
+            "blender_vk12_supported": False,
+        }
+
     def stop_profile(self):
         stop_units = list(reversed(UNITS[self.profile]))
         if self.profile == "docker-engine":
@@ -3301,7 +3601,7 @@ class Controller:
             elif self.options.action == "stop":
                 self.stop_profile()
                 self.save(state="installed" if self.state()["installed"] else "planned", phase="stopped", reason="none", generation="none", health="unverified", capture="unverified", authenticationConfigured=False, guest_relay=False, guest_relay_address="none", guest_relay_port=0, audio_relay="unverified", audio_relay_reason="none",
-                          **self.docker_runtime_reset())
+                          **self.docker_runtime_reset(), **self.desktop_graphics_reset())
             elif self.options.action in ("expose", "unexpose"):
                 self.relay_profile(self.options.action == "expose")
         except (Failure, OSError, ValueError, KeyError) as error:
@@ -3316,7 +3616,8 @@ class Controller:
                 except (Failure, OSError):
                     pass
             reason = error.reason if isinstance(error, Failure) else "disk-full" if isinstance(error, OSError) and error.errno == errno.ENOSPC else "io-failed"
-            self.save(state="cancelled" if reason == "cancelled" else "failed", phase="stopped" if reason == "cancelled" else self.state()["phase"], reason=reason, health="unverified", capture="unverified")
+            extra_reset = self.desktop_graphics_reset() if self.options.action in ("start", "stop") and self.profile == "desktop-labwc" else {}
+            self.save(state="cancelled" if reason == "cancelled" else "failed", phase="stopped" if reason == "cancelled" else self.state()["phase"], reason=reason, health="unverified", capture="unverified", **extra_reset)
         finally:
             with self.mutex():
                 owner = self.job_owner()
@@ -3348,7 +3649,7 @@ class Controller:
                 changed = False
                 if state["state"] in ("awaiting-frame", "ready") and state.get("verified_boot") != self.boot_id():
                     state.update(state="installed", reason="restart-required", generation="none", health="unverified", capture="unverified", authenticationConfigured=False, guest_relay=False, audio_relay="unverified", audio_relay_reason="none",
-                                 **self.docker_runtime_reset())
+                                 **self.docker_runtime_reset(), **self.desktop_graphics_reset())
                     changed = True
                 if state["state"] in ("installing", "starting") and not self.live_job(self.job_owner(allow_corrupt=True)):
                     state.update(state="failed", reason="interrupted", phase="recovery-required")
@@ -3370,7 +3671,7 @@ class Controller:
             if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "code-server", "docker-engine"):
                 if not all(self.units_active(self.profile, timeout=0.7)):
                     unit_reason = "docker-daemon-unavailable" if self.profile == "docker-engine" else "service-not-active"
-                    extra_reset = self.docker_runtime_reset() if self.profile == "docker-engine" else {}
+                    extra_reset = self.docker_runtime_reset() if self.profile == "docker-engine" else (self.desktop_graphics_reset() if self.profile == "desktop-labwc" else {})
                     state = self.save(state="failed", reason=unit_reason, health="unverified", capture="unverified", **extra_reset)
             if self.profile == "code-server" and state.get("guest_relay"):
                 rc, _ = self.run(["systemctl", "is-active", "--quiet", UNITS[self.profile][1]], timeout=0.5, required=False)
@@ -3398,10 +3699,13 @@ class Controller:
                 result, _ = self.command()
             finally:
                 self.options.action = previous_action
+            if self.profile == "desktop-labwc" and result["state"] not in ("awaiting-frame", "ready"):
+                result.update(self._desktop_graphics_state_fields(self.probe_desktop_graphics()))
+            desktop_backend = "labwc-headless-" + str(result.get("compositor_renderer") or "pixman")
             result.update(metadata, selectable=True, runtime_verified=result["state"] == "ready", packages=",".join(PACKAGES[self.profile]),
                           minimum_disk_free_bytes={"desktop-labwc": 700 << 20, "podman": 600 << 20, "code-server": 1800 << 20, "docker-cli": 400 << 20, "docker-engine": 1500 << 20}[self.profile],
                           recommended_ram_bytes={"desktop-labwc": 1024 << 20, "podman": 1024 << 20, "code-server": 1024 << 20, "docker-cli": 256 << 20, "docker-engine": 1024 << 20}[self.profile],
-                          backend="labwc-headless-pixman" if self.profile == "desktop-labwc" else "rootless-slirp4netns" if self.profile == "podman" else "local-service" if self.profile == "code-server" else "dockerd-systemd" if self.profile == "docker-engine" else "cli-only",
+                          backend=desktop_backend if self.profile == "desktop-labwc" else "rootless-slirp4netns" if self.profile == "podman" else "local-service" if self.profile == "code-server" else "dockerd-systemd" if self.profile == "docker-engine" else "cli-only",
                           research_status="signed-packages-and-fixed-inputs", resource_estimate="planning-budget-not-measured")
             return result, 0
         if action in ("expose", "unexpose"):
@@ -3605,7 +3909,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_0FE8E37C15A278A3
+ORCHESTELLA_FEATURE_3ADD197F93FE6C68
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
     cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_251B22C0F3EC085C' || return 1
@@ -6048,7 +6352,7 @@ load-module module-native-protocol-unix
 ORCHESTELLA_FEATURE_30564877BE9430A7
     chmod 0644 "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" || return 1
     mv "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" "$1/usr/local/lib/orchestella/desktop-pulse-default.pa" || return 1
-    cat > "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" <<'ORCHESTELLA_FEATURE_D2C59B389702345D' || return 1
+    cat > "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" <<'ORCHESTELLA_FEATURE_22216822909613BA' || return 1
 #!/usr/bin/env bash
 # Orchestella One-Click Desktop Launch Script
 set -euo pipefail
@@ -6082,42 +6386,65 @@ export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-32}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=1
 
-# Source Mesa graphics acceleration configuration if available
-if [[ -f "/etc/profile.d/10-orchestella-graphics.sh" ]]; then
-    # shellcheck disable=SC1091
-    source "/etc/profile.d/10-orchestella-graphics.sh"
+# Source Vulkan / Mesa Zink graphics environment configuration if available
+GRAPHICS_SCRIPT="${ORCHESTELLA_GRAPHICS_SCRIPT:-/etc/profile.d/10-orchestella-graphics.sh}"
+if [[ -f "$GRAPHICS_SCRIPT" ]]; then
+    # shellcheck disable=SC1090
+    source "$GRAPHICS_SCRIPT"
 fi
 
 # 3. Launch droidlayer-display-agent in background if available
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-DISPLAY_AGENT_BIN="${SCRIPT_DIR}/../agent/display-agent"
-if [[ -x "$DISPLAY_AGENT_BIN" ]] && ! pgrep -f "display-agent" >/dev/null 2>&1; then
-    "$DISPLAY_AGENT_BIN" &
+if [[ "${ORCHESTELLA_SKIP_DISPLAY_AGENT:-0}" != "1" ]]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    DISPLAY_AGENT_BIN="${SCRIPT_DIR}/../agent/display-agent"
+    if [[ -x "$DISPLAY_AGENT_BIN" ]] && ! pgrep -f "display-agent" >/dev/null 2>&1; then
+        "$DISPLAY_AGENT_BIN" &
+    fi
 fi
 
 # 4. Check if compositor is already running
-if pgrep -x labwc >/dev/null 2>&1; then
+if [[ "${ORCHESTELLA_SKIP_PGREP:-0}" != "1" ]] && pgrep -x labwc >/dev/null 2>&1; then
     printf 'labwc compositor is already running.\n'
     exit 0
 fi
 
 # 5. Background watcher to link orchestella-wayland socket
-(
-    for _ in $(seq 1 50); do
-        if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
-            ln -sf "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/orchestella-wayland" 2>/dev/null || true
-            break
-        fi
-        sleep 0.1
-    done
-) &
-
-# 6. Launch labwc Compositor
-# Check DRM/DRI availability; fallback to headless/pixman if no GPU DRM device
-if [[ ! -d "/dev/dri" ]] || [[ ! -e "/dev/dri/card0" ]]; then
-    export WLR_BACKENDS="${WLR_BACKENDS:-headless}"
-    export WLR_RENDERER="${WLR_RENDERER:-pixman}"
+if [[ "${ORCHESTELLA_SKIP_SOCKET_WATCHER:-0}" != "1" ]]; then
+    (
+        for _ in $(seq 1 50); do
+            if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
+                ln -sf "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/orchestella-wayland" 2>/dev/null || true
+                break
+            fi
+            sleep 0.1
+        done
+    ) &
 fi
+
+# 6. Configure wlroots backend and honest hardware vs pixman renderer
+DRI_DIR="${ORCHESTELLA_DRI_DIR:-/dev/dri}"
+if [[ ! -d "$DRI_DIR" ]] || [[ ! -e "$DRI_DIR/card0" ]]; then
+    export WLR_BACKENDS="${WLR_BACKENDS:-headless}"
+fi
+
+case "${ORCHESTELLA_GRAPHICS_BACKEND:-llvmpipe}" in
+    vulkan-zink|vulkan-gles3|virgl)
+        if [[ "${ORCHESTELLA_GPU_HARDWARE_ACCELERATED:-0}" == "1" ]]; then
+            export WLR_RENDERER="${WLR_RENDERER:-gles2}"
+        else
+            export WLR_RENDERER="pixman"
+            export GALLIUM_DRIVER="llvmpipe"
+            unset VK_ICD_FILENAMES
+        fi
+        ;;
+    *)
+        export WLR_RENDERER="pixman"
+        export GALLIUM_DRIVER="llvmpipe"
+        unset VK_ICD_FILENAMES
+        ;;
+esac
+unset MESA_GL_VERSION_OVERRIDE
+unset MESA_GLES_VERSION_OVERRIDE
 
 # Ensure headless backend initializes at least one virtual output (Bug 1 fix)
 # Without this, wlroots headless backend creates 0 outputs, preventing window mapping
@@ -6125,8 +6452,36 @@ if [[ "${WLR_BACKENDS:-}" =~ headless ]]; then
     export WLR_HEADLESS_OUTPUTS="${WLR_HEADLESS_OUTPUTS:-1}"
 fi
 
+# 7. Launch labwc Compositor with automatic single-shot fallback to pixman
 unset WAYLAND_DISPLAY
 if command -v labwc >/dev/null 2>&1; then
+    if [[ "${WLR_RENDERER:-pixman}" != "pixman" ]]; then
+        _or_hw_renderer="${WLR_RENDERER}"
+        set +e
+        labwc "$@"
+        _or_labwc_rc=$?
+        set -e
+        if [[ "$_or_labwc_rc" -eq 0 ]]; then
+            exit 0
+        fi
+        printf 'ORCHESTELLA_DESKTOP_FALLBACK from=%s to=pixman reason=compositor-init-failed exit_code=%d\n' \
+            "$_or_hw_renderer" "$_or_labwc_rc" >&2
+        _or_fb_file="${ORCHESTELLA_DESKTOP_FALLBACK_FILE:-${XDG_RUNTIME_DIR}/orchestella-compositor-fallback}"
+        printf 'renderer=pixman\ncompositor_renderer=pixman\nhardware_accelerated=false\nfallback_reason=compositor-init-failed\nfailed_renderer=%s\nexit_code=%d\n' \
+            "$_or_hw_renderer" "$_or_labwc_rc" > "$_or_fb_file" 2>/dev/null || true
+        export WLR_RENDERER="pixman"
+        export GALLIUM_DRIVER="llvmpipe"
+        export ORCHESTELLA_GRAPHICS_BACKEND="llvmpipe"
+        export DROIDLAYER_GRAPHICS_BACKEND="llvmpipe"
+        export ORCHESTELLA_GPU_TIER="llvmpipe"
+        export ORCHESTELLA_GPU_HARDWARE_ACCELERATED="0"
+        export ORCHESTELLA_GPU_FALLBACK_REASON="compositor-init-failed"
+        export ORCHESTELLA_BLENDER_GL43_SUPPORTED="0"
+        export ORCHESTELLA_BLENDER_VK12_SUPPORTED="0"
+        unset VK_ICD_FILENAMES
+        unset MESA_GL_VERSION_OVERRIDE
+        unset MESA_GLES_VERSION_OVERRIDE
+    fi
     exec labwc "$@"
 elif command -v weston >/dev/null 2>&1; then
     exec weston "$@"
@@ -6134,7 +6489,7 @@ else
     printf 'Error: neither labwc nor weston is installed. Run orchestella-desktop-setup.sh first.\n' >&2
     exit 127
 fi
-ORCHESTELLA_FEATURE_D2C59B389702345D
+ORCHESTELLA_FEATURE_22216822909613BA
     chmod 0755 "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh" || return 1
 }
@@ -7427,58 +7782,382 @@ EOF
 
     cat > "$target_root/etc/profile.d/10-orchestella-graphics.sh" <<'EOF'
 #!/bin/sh
-# Orchestella Guest Mesa 3D Graphics Environment Configuration
-# Automatically configures Mesa Gallium VirGL 3D hardware acceleration
-# or smoothly falls back to llvmpipe CPU rasterization if host GPU is unavailable.
+# Orchestella Guest Vulkan + Mesa Zink & 3-Tier Honest Graphics Configuration
+# Configures Track 2 UML Vulkan Remoting ICD + Mesa Zink (Tier 1 vulkan-zink /
+# Tier 2 basic-3d vulkan-gles3), legacy VirGL DRM render nodes, or falls back
+# honestly to llvmpipe CPU rasterization.
+#
+# Honesty invariants:
+#   - NEVER sets MESA_GL_VERSION_OVERRIDE or MESA_GLES_VERSION_OVERRIDE.
+#   - NEVER advertises lavapipe, llvmpipe, softpipe, swrast, swiftshader, or CPU Vulkan devices
+#     as hardware_accelerated.
+#   - Always honors ORCHESTELLA_GPU_DISABLED=1, DROIDLAYER_GPU_DISABLED=1,
+#     VIRGL_FORCE_LLVMPIPE=1, and /proc/cmdline gpu=0 / nomodeset escape hatches.
+#
 # Installed into /etc/profile.d/10-orchestella-graphics.sh
 
+__orchestella_gfx_set_llvmpipe() {
+    export GALLIUM_DRIVER=llvmpipe
+    export ORCHESTELLA_GRAPHICS_BACKEND=llvmpipe
+    export DROIDLAYER_GRAPHICS_BACKEND=llvmpipe
+    export ORCHESTELLA_GPU_TIER=llvmpipe
+    export ORCHESTELLA_GPU_HARDWARE_ACCELERATED=0
+    export ORCHESTELLA_GPU_FALLBACK_REASON="$1"
+    export ORCHESTELLA_GPU_GL_VERSION=""
+    export ORCHESTELLA_GPU_VK_API_VERSION=""
+    export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
+    export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
+    unset VK_ICD_FILENAMES
+    unset MESA_GL_VERSION_OVERRIDE
+    unset MESA_GLES_VERSION_OVERRIDE
+}
+
+__orchestella_gfx_ver_ge() {
+    _or_gfx_v="$1"
+    _or_gfx_req_maj="$2"
+    _or_gfx_req_min="$3"
+    [ -n "$_or_gfx_v" ] || return 1
+    _or_gfx_maj="${_or_gfx_v%%.*}"
+    _or_gfx_rest="${_or_gfx_v#*.}"
+    if [ "$_or_gfx_rest" = "$_or_gfx_v" ]; then
+        _or_gfx_min=0
+    else
+        _or_gfx_min="${_or_gfx_rest%%.*}"
+    fi
+    case "$_or_gfx_maj" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_or_gfx_min" in ''|*[!0-9]*) _or_gfx_min=0 ;; esac
+    if [ "$_or_gfx_maj" -gt "$_or_gfx_req_maj" ]; then
+        return 0
+    fi
+    if [ "$_or_gfx_maj" -eq "$_or_gfx_req_maj" ] && [ "$_or_gfx_min" -ge "$_or_gfx_req_min" ]; then
+        return 0
+    fi
+    return 1
+}
+
+__orchestella_gfx_json_str() {
+    printf '%s\n' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+__orchestella_gfx_json_bool() {
+    _or_gfx_bv="$(printf '%s\n' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([a-z]*\).*/\1/p' | head -n 1)"
+    case "$_or_gfx_bv" in
+        true|false) printf '%s\n' "$_or_gfx_bv" ;;
+    esac
+}
+
+__orchestella_gfx_is_cpu_name() {
+    _or_gfx_lc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$_or_gfx_lc" in
+        *lavapipe*|*llvmpipe*|*softpipe*|*swrast*|*swiftshader*|*lvp_icd*|*libvulkan_lvp*|*software*|cpu|*physical_device_type_cpu*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+__orchestella_gfx_check_icd() {
+    _or_gfx_cand="$1"
+    [ -r "$_or_gfx_cand" ] && [ -f "$_or_gfx_cand" ] || return 1
+    _or_gfx_base="${_or_gfx_cand##*/}"
+    if __orchestella_gfx_is_cpu_name "$_or_gfx_base"; then
+        _or_gfx_cpu_vk_seen=1
+        return 1
+    fi
+    _or_gfx_icd_content="$(tr '\n\r' '  ' < "$_or_gfx_cand" 2>/dev/null || true)"
+    _or_gfx_lib="$(__orchestella_gfx_json_str "$_or_gfx_icd_content" "library_path")"
+    if [ -z "$_or_gfx_lib" ]; then
+        _or_gfx_vk_broken=1
+        return 1
+    fi
+    if __orchestella_gfx_is_cpu_name "$_or_gfx_lib"; then
+        _or_gfx_cpu_vk_seen=1
+        return 1
+    fi
+    case "$_or_gfx_lib" in
+        /*)
+            if [ -r "$_or_gfx_lib" ]; then
+                _or_gfx_selected_icd="$_or_gfx_cand"
+                return 0
+            fi
+            ;;
+        *)
+            _or_gfx_icd_dir="${_or_gfx_cand%/*}"
+            for _or_gfx_search in "$_or_gfx_icd_dir" /usr/local/lib/orchestella /usr/local/lib /usr/lib/aarch64-linux-gnu /usr/lib; do
+                if [ -r "${_or_gfx_search}/${_or_gfx_lib}" ]; then
+                    _or_gfx_selected_icd="$_or_gfx_cand"
+                    return 0
+                fi
+            done
+            ;;
+    esac
+    _or_gfx_vk_broken=1
+    return 1
+}
+
 __orchestella_probe_graphics() {
-    if [ "${ORCHESTELLA_GPU_DISABLED:-0}" = "1" ] || [ "${DROIDLAYER_GPU_DISABLED:-0}" = "1" ] || [ "${VIRGL_FORCE_LLVMPIPE:-0}" = "1" ]; then
-        export GALLIUM_DRIVER=llvmpipe
-        export ORCHESTELLA_GRAPHICS_BACKEND=llvmpipe
-        export DROIDLAYER_GRAPHICS_BACKEND=llvmpipe
+    # Always clear legacy fake version overrides first
+    unset MESA_GL_VERSION_OVERRIDE
+    unset MESA_GLES_VERSION_OVERRIDE
+
+    # 1. Explicit disable escape hatches (environment variables)
+    if [ "${ORCHESTELLA_GPU_DISABLED:-0}" = "1" ] \
+        || [ "${DROIDLAYER_GPU_DISABLED:-0}" = "1" ] \
+        || [ "${VIRGL_FORCE_LLVMPIPE:-0}" = "1" ]; then
+        __orchestella_gfx_set_llvmpipe "disabled"
+        return 0
+    fi
+
+    # 2. Explicit disable escape hatches (/proc/cmdline)
+    _or_gfx_cmdline="${ORCHESTELLA_PROC_CMDLINE:-/proc/cmdline}"
+    if [ -r "$_or_gfx_cmdline" ]; then
+        if grep -Eq '(^|[[:space:]])(orchestella\.gpu=0|droidlayer\.gpu=0|nomodeset)([[:space:]]|$)' "$_or_gfx_cmdline" 2>/dev/null; then
+            __orchestella_gfx_set_llvmpipe "cmdline-disabled"
+            return 0
+        fi
+    fi
+
+    # 3. Load optional structured GPU probe metadata (from host preflight / guest probe)
+    _or_gfx_probe_raw=""
+    if [ -n "${ORCHESTELLA_GPU_PROBE_JSON:-}" ]; then
+        _or_gfx_probe_raw="$(printf '%s' "$ORCHESTELLA_GPU_PROBE_JSON" | tr '\n\r' '  ')"
+    elif [ -n "${ORCHESTELLA_GPU_PROBE_FILE:-}" ]; then
+        if [ -r "$ORCHESTELLA_GPU_PROBE_FILE" ]; then
+            _or_gfx_probe_raw="$(tr '\n\r' '  ' < "$ORCHESTELLA_GPU_PROBE_FILE" 2>/dev/null || true)"
+        fi
+    else
+        for _or_gfx_pf in /run/orchestella/gpu.probe.json /etc/orchestella/gpu.probe.json; do
+            if [ -r "$_or_gfx_pf" ]; then
+                _or_gfx_probe_raw="$(tr '\n\r' '  ' < "$_or_gfx_pf" 2>/dev/null || true)"
+                break
+            fi
+        done
+    fi
+
+    _or_gfx_probe_tier=""
+    _or_gfx_probe_dev_type=""
+    _or_gfx_probe_dev_name=""
+    _or_gfx_probe_avail=""
+    _or_gfx_probe_hw=""
+    _or_gfx_vk_ver=""
+    _or_gfx_gl_ver=""
+    _or_gfx_b_gl43=""
+    _or_gfx_b_vk12=""
+    _or_gfx_cpu_vk_seen=0
+    _or_gfx_vk_broken=0
+    _or_gfx_vk_rejected=0
+
+    if [ -n "$_or_gfx_probe_raw" ]; then
+        _or_gfx_probe_tier="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "tier")"
+        [ -n "$_or_gfx_probe_tier" ] || _or_gfx_probe_tier="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "gpu_tier")"
+        _or_gfx_probe_dev_type="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "deviceType")"
+        [ -n "$_or_gfx_probe_dev_type" ] || _or_gfx_probe_dev_type="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "device_type")"
+        _or_gfx_probe_dev_name="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "deviceName")"
+        [ -n "$_or_gfx_probe_dev_name" ] || _or_gfx_probe_dev_name="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "device_name")"
+        _or_gfx_probe_avail="$(__orchestella_gfx_json_bool "$_or_gfx_probe_raw" "available")"
+        _or_gfx_probe_hw="$(__orchestella_gfx_json_bool "$_or_gfx_probe_raw" "hardware_accelerated")"
+        _or_gfx_vk_ver="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "deviceApiVersion")"
+        [ -n "$_or_gfx_vk_ver" ] || _or_gfx_vk_ver="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "device_api_version")"
+        [ -n "$_or_gfx_vk_ver" ] || _or_gfx_vk_ver="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "vk_api_version")"
+        _or_gfx_gl_ver="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "gl_version")"
+        [ -n "$_or_gfx_gl_ver" ] || _or_gfx_gl_ver="$(__orchestella_gfx_json_str "$_or_gfx_probe_raw" "glVersion")"
+        _or_gfx_b_gl43="$(__orchestella_gfx_json_bool "$_or_gfx_probe_raw" "blender_gl43_supported")"
+        _or_gfx_b_vk12="$(__orchestella_gfx_json_bool "$_or_gfx_probe_raw" "blender_vk12_supported")"
+
+        # Reject CPU / software renderers reported by probe metadata
+        if __orchestella_gfx_is_cpu_name "$_or_gfx_probe_dev_type" \
+            || __orchestella_gfx_is_cpu_name "$_or_gfx_probe_dev_name" \
+            || [ "$_or_gfx_probe_tier" = "llvmpipe" ]; then
+            _or_gfx_cpu_vk_seen=1
+            _or_gfx_vk_rejected=1
+        elif [ "$_or_gfx_probe_avail" = "false" ] || [ "$_or_gfx_probe_hw" = "false" ] || [ "$_or_gfx_probe_tier" = "unavailable" ]; then
+            _or_gfx_vk_broken=1
+            _or_gfx_vk_rejected=1
+        fi
+    fi
+
+    # 4. Probe Track 2 / Track 1 non-CPU Vulkan ICD (excluding lavapipe / llvmpipe / swiftshader)
+    _or_gfx_selected_icd=""
+    if [ "$_or_gfx_vk_rejected" -eq 0 ]; then
+        if [ -n "${ORCHESTELLA_VK_ICD_PATH:-}" ]; then
+            __orchestella_gfx_check_icd "$ORCHESTELLA_VK_ICD_PATH" || true
+        else
+            _or_gfx_icd_dirs="${ORCHESTELLA_VK_ICD_DIRS:-}"
+            if [ -z "$_or_gfx_icd_dirs" ]; then
+                _or_gfx_icd_dirs="/etc/orchestella/vulkan"
+                _or_gfx_icd_dirs="${_or_gfx_icd_dirs}:/usr/share/vulkan/icd.d"
+                _or_gfx_icd_dirs="${_or_gfx_icd_dirs}:/etc/vulkan/icd.d"
+            fi
+            # First pass: prefer managed Orchestella Vulkan Remoting ICD
+            _or_gfx_rem="${_or_gfx_icd_dirs}:"
+            while [ -n "$_or_gfx_rem" ] && [ -z "$_or_gfx_selected_icd" ]; do
+                _or_gfx_dir="${_or_gfx_rem%%:*}"
+                _or_gfx_rem="${_or_gfx_rem#*:}"
+                [ -n "$_or_gfx_dir" ] && [ -d "$_or_gfx_dir" ] || continue
+                for _or_gfx_file in "$_or_gfx_dir"/orchestella_icd.json "$_or_gfx_dir"/orchestella*.json; do
+                    [ -f "$_or_gfx_file" ] || continue
+                    if __orchestella_gfx_check_icd "$_or_gfx_file"; then
+                        break
+                    fi
+                done
+            done
+            # Second pass: other non-CPU hardware / Venus ICDs
+            _or_gfx_rem="${_or_gfx_icd_dirs}:"
+            while [ -n "$_or_gfx_rem" ] && [ -z "$_or_gfx_selected_icd" ]; do
+                _or_gfx_dir="${_or_gfx_rem%%:*}"
+                _or_gfx_rem="${_or_gfx_rem#*:}"
+                [ -n "$_or_gfx_dir" ] && [ -d "$_or_gfx_dir" ] || continue
+                for _or_gfx_file in "$_or_gfx_dir"/*.json; do
+                    [ -f "$_or_gfx_file" ] || continue
+                    if __orchestella_gfx_check_icd "$_or_gfx_file"; then
+                        break
+                    fi
+                done
+            done
+        fi
+    fi
+
+    # 5. Live vulkaninfo sanity check when available (strictly reject CPU Vulkan devices)
+    if [ -n "$_or_gfx_selected_icd" ]; then
+        _or_gfx_vkinfo_bin="${ORCHESTELLA_VULKANINFO_BIN:-vulkaninfo}"
+        if command -v "$_or_gfx_vkinfo_bin" >/dev/null 2>&1 || [ -x "$_or_gfx_vkinfo_bin" ]; then
+            _or_gfx_vk_out="$(VK_ICD_FILENAMES="$_or_gfx_selected_icd" "$_or_gfx_vkinfo_bin" --summary 2>/dev/null)"
+            _or_gfx_vk_rc=$?
+            if [ "$_or_gfx_vk_rc" -ne 0 ] || [ -z "$_or_gfx_vk_out" ]; then
+                _or_gfx_selected_icd=""
+                _or_gfx_vk_broken=1
+            else
+                _or_gfx_live_type="$(printf '%s\n' "$_or_gfx_vk_out" | sed -n 's/.*deviceType[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)"
+                _or_gfx_live_name="$(printf '%s\n' "$_or_gfx_vk_out" | sed -n 's/.*deviceName[[:space:]]*=[[:space:]]*\(.*\)/\1/p' | head -n 1)"
+                _or_gfx_live_api="$(printf '%s\n' "$_or_gfx_vk_out" | sed -n 's/.*apiVersion[[:space:]]*=[[:space:]]*\([0-9][0-9.]*\).*/\1/p' | head -n 1)"
+                if __orchestella_gfx_is_cpu_name "$_or_gfx_live_type" || __orchestella_gfx_is_cpu_name "$_or_gfx_live_name"; then
+                    _or_gfx_selected_icd=""
+                    _or_gfx_cpu_vk_seen=1
+                elif [ -n "$_or_gfx_live_api" ] && [ -z "$_or_gfx_vk_ver" ]; then
+                    _or_gfx_vk_ver="$_or_gfx_live_api"
+                fi
+            fi
+        fi
+    fi
+
+    # 6. Activate Mesa Zink over verified non-CPU Vulkan ICD
+    if [ -n "$_or_gfx_selected_icd" ]; then
+        export VK_ICD_FILENAMES="$_or_gfx_selected_icd"
+        export GALLIUM_DRIVER=zink
+        unset MESA_GL_VERSION_OVERRIDE
+        unset MESA_GLES_VERSION_OVERRIDE
+
+        _or_gfx_is_tier2=0
+        case "$_or_gfx_probe_tier" in
+            basic-3d|vulkan-gles3)
+                _or_gfx_is_tier2=1 ;;
+            vulkan-native-1.2|vulkan-zink-gl43|vulkan-zink)
+                _or_gfx_is_tier2=0 ;;
+            *)
+                if [ -n "$_or_gfx_gl_ver" ] && ! __orchestella_gfx_ver_ge "$_or_gfx_gl_ver" 4 3; then
+                    _or_gfx_is_tier2=1
+                elif [ -n "$_or_gfx_vk_ver" ] && ! __orchestella_gfx_ver_ge "$_or_gfx_vk_ver" 1 2; then
+                    if ! __orchestella_gfx_ver_ge "$_or_gfx_gl_ver" 4 3; then
+                        _or_gfx_is_tier2=1
+                    fi
+                fi
+                ;;
+        esac
+
+        if [ "$_or_gfx_is_tier2" -eq 1 ]; then
+            export ORCHESTELLA_GRAPHICS_BACKEND=vulkan-gles3
+            export DROIDLAYER_GRAPHICS_BACKEND=vulkan-gles3
+            export ORCHESTELLA_GPU_TIER=basic-3d
+            export ORCHESTELLA_GPU_HARDWARE_ACCELERATED=1
+            export ORCHESTELLA_GPU_FALLBACK_REASON=""
+            export ORCHESTELLA_GPU_GL_VERSION="$_or_gfx_gl_ver"
+            export ORCHESTELLA_GPU_VK_API_VERSION="$_or_gfx_vk_ver"
+            export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
+            export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
+        else
+            export ORCHESTELLA_GRAPHICS_BACKEND=vulkan-zink
+            export DROIDLAYER_GRAPHICS_BACKEND=vulkan-zink
+            export ORCHESTELLA_GPU_TIER=vulkan-zink
+            export ORCHESTELLA_GPU_HARDWARE_ACCELERATED=1
+            export ORCHESTELLA_GPU_FALLBACK_REASON=""
+            export ORCHESTELLA_GPU_GL_VERSION="$_or_gfx_gl_ver"
+            export ORCHESTELLA_GPU_VK_API_VERSION="$_or_gfx_vk_ver"
+            if [ "$_or_gfx_b_gl43" = "true" ]; then
+                export ORCHESTELLA_BLENDER_GL43_SUPPORTED=1
+            elif [ "$_or_gfx_b_gl43" = "false" ]; then
+                export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
+            elif [ "$_or_gfx_probe_tier" = "vulkan-zink-gl43" ] || __orchestella_gfx_ver_ge "$_or_gfx_gl_ver" 4 3; then
+                export ORCHESTELLA_BLENDER_GL43_SUPPORTED=1
+            else
+                export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
+            fi
+            if [ "$_or_gfx_b_vk12" = "true" ]; then
+                export ORCHESTELLA_BLENDER_VK12_SUPPORTED=1
+            elif [ "$_or_gfx_b_vk12" = "false" ]; then
+                export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
+            elif [ "$_or_gfx_probe_tier" = "vulkan-native-1.2" ] || __orchestella_gfx_ver_ge "$_or_gfx_vk_ver" 1 2; then
+                export ORCHESTELLA_BLENDER_VK12_SUPPORTED=1
+            else
+                export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
+            fi
+        fi
+        return 0
+    fi
+
+    # 7. Legacy VirGL DRM render node fallback (NO MESA_GL_VERSION_OVERRIDE!)
+    _or_gfx_dri_dir="${ORCHESTELLA_DRI_DIR:-/dev/dri}"
+    _or_gfx_sys_drm="${ORCHESTELLA_SYS_DRM_DIR:-/sys/class/drm}"
+    _or_gfx_sys_virtio="${ORCHESTELLA_SYS_VIRTIO_GPU_DIR:-/sys/bus/virtio/drivers/virtio_gpu}"
+    _or_gfx_proc_mods="${ORCHESTELLA_PROC_MODULES:-/proc/modules}"
+    _or_gfx_has_virgl=0
+    if [ -c "${_or_gfx_dri_dir}/renderD128" ] || [ -d "${_or_gfx_sys_drm}/renderD128" ]; then
+        _or_gfx_has_virgl=1
+    elif [ -c "${_or_gfx_dri_dir}/card0" ] || [ -d "${_or_gfx_sys_drm}/card0" ]; then
+        if [ -d "$_or_gfx_sys_virtio" ] || grep -qs 'virtio_gpu' "$_or_gfx_proc_mods" 2>/dev/null; then
+            _or_gfx_has_virgl=1
+        fi
+    fi
+
+    if [ "$_or_gfx_has_virgl" -eq 1 ]; then
+        export GALLIUM_DRIVER=virgl
+        export ORCHESTELLA_GRAPHICS_BACKEND=virgl
+        export DROIDLAYER_GRAPHICS_BACKEND=virgl
+        export ORCHESTELLA_GPU_TIER=virgl
+        export ORCHESTELLA_GPU_HARDWARE_ACCELERATED=1
+        export ORCHESTELLA_GPU_FALLBACK_REASON=""
+        export ORCHESTELLA_GPU_GL_VERSION=""
+        export ORCHESTELLA_GPU_VK_API_VERSION=""
+        export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
+        export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
+        unset VK_ICD_FILENAMES
         unset MESA_GL_VERSION_OVERRIDE
         unset MESA_GLES_VERSION_OVERRIDE
         return 0
     fi
 
-    if [ -r /proc/cmdline ]; then
-        if grep -qs 'orchestella.gpu=0' /proc/cmdline || grep -qs 'droidlayer.gpu=0' /proc/cmdline || grep -qs 'nomodeset' /proc/cmdline; then
-            export GALLIUM_DRIVER=llvmpipe
-            export ORCHESTELLA_GRAPHICS_BACKEND=llvmpipe
-            export DROIDLAYER_GRAPHICS_BACKEND=llvmpipe
-            unset MESA_GL_VERSION_OVERRIDE
-            unset MESA_GLES_VERSION_OVERRIDE
-            return 0
-        fi
-    fi
-
-    _has_virgl_node=0
-    if [ -c /dev/dri/renderD128 ] || [ -d /sys/class/drm/renderD128 ]; then
-        _has_virgl_node=1
-    elif [ -c /dev/dri/card0 ] || [ -d /sys/class/drm/card0 ]; then
-        if [ -d /sys/bus/virtio/drivers/virtio_gpu ] || grep -qs 'virtio_gpu' /proc/modules 2>/dev/null; then
-            _has_virgl_node=1
-        fi
-    fi
-
-    if [ "$_has_virgl_node" -eq 1 ]; then
-        export GALLIUM_DRIVER=virgl
-        export MESA_GL_VERSION_OVERRIDE=3.2
-        export MESA_GLES_VERSION_OVERRIDE=3.2
-        export ORCHESTELLA_GRAPHICS_BACKEND=virgl
-        export DROIDLAYER_GRAPHICS_BACKEND=virgl
+    # 8. Tier 3 honest software rasterization fallback
+    if [ "$_or_gfx_cpu_vk_seen" -eq 1 ]; then
+        __orchestella_gfx_set_llvmpipe "cpu-vulkan-rejected"
+    elif [ "$_or_gfx_vk_broken" -eq 1 ]; then
+        __orchestella_gfx_set_llvmpipe "vulkan-probe-failed"
     else
-        export GALLIUM_DRIVER=llvmpipe
-        export ORCHESTELLA_GRAPHICS_BACKEND=llvmpipe
-        export DROIDLAYER_GRAPHICS_BACKEND=llvmpipe
-        unset MESA_GL_VERSION_OVERRIDE
-        unset MESA_GLES_VERSION_OVERRIDE
+        __orchestella_gfx_set_llvmpipe "no-gpu-channel"
     fi
 }
 
 __orchestella_probe_graphics
-unset -f __orchestella_probe_graphics 2>/dev/null || true
+unset -f __orchestella_probe_graphics __orchestella_gfx_set_llvmpipe \
+    __orchestella_gfx_ver_ge __orchestella_gfx_json_str __orchestella_gfx_json_bool \
+    __orchestella_gfx_is_cpu_name __orchestella_gfx_check_icd 2>/dev/null || true
+unset _or_gfx_v _or_gfx_req_maj _or_gfx_req_min _or_gfx_maj _or_gfx_rest _or_gfx_min \
+    _or_gfx_bv _or_gfx_lc _or_gfx_cand _or_gfx_base _or_gfx_icd_content _or_gfx_lib _or_gfx_icd_dir \
+    _or_gfx_search _or_gfx_cmdline _or_gfx_probe_raw _or_gfx_pf _or_gfx_probe_tier \
+    _or_gfx_probe_dev_type _or_gfx_probe_dev_name _or_gfx_probe_avail _or_gfx_probe_hw \
+    _or_gfx_vk_ver _or_gfx_gl_ver _or_gfx_b_gl43 _or_gfx_b_vk12 _or_gfx_cpu_vk_seen \
+    _or_gfx_vk_broken _or_gfx_vk_rejected _or_gfx_selected_icd _or_gfx_icd_dirs \
+    _or_gfx_rem _or_gfx_dir _or_gfx_file _or_gfx_vkinfo_bin _or_gfx_vk_out _or_gfx_vk_rc \
+    _or_gfx_live_type _or_gfx_live_name _or_gfx_live_api _or_gfx_is_tier2 \
+    _or_gfx_dri_dir _or_gfx_sys_drm _or_gfx_sys_virtio _or_gfx_proc_mods _or_gfx_has_virgl \
+    2>/dev/null || true
 EOF
     chmod 0755 "$target_root/etc/profile.d/10-orchestella-graphics.sh"
     ln -sf /etc/profile.d/10-orchestella-graphics.sh "$target_root/etc/profile.d/10-droidlayer-graphics.sh" 2>/dev/null || cp -f "$target_root/etc/profile.d/10-orchestella-graphics.sh" "$target_root/etc/profile.d/10-droidlayer-graphics.sh"

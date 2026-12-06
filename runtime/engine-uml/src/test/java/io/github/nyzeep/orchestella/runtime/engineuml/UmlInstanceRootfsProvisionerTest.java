@@ -582,6 +582,7 @@ public final class UmlInstanceRootfsProvisionerTest {
         AtomicBoolean hadTerminalIntegration = new AtomicBoolean(false);
         AtomicBoolean hadShellBundle = new AtomicBoolean(false);
         AtomicBoolean hadEnvLoader = new AtomicBoolean(false);
+        AtomicBoolean hadGraphicsLoader = new AtomicBoolean(false);
         AtomicBoolean hadGuestAgentBinary = new AtomicBoolean(false);
 
         UmlProcessFactory fakeFactory = (spec, cols, rows) -> {
@@ -600,10 +601,14 @@ public final class UmlInstanceRootfsProvisionerTest {
                         ga.resolve("etc/profile.d/20-orchestella-terminal-integration.sh")));
                 hadEnvLoader.set(Files.isRegularFile(
                         ga.resolve("etc/profile.d/00-orchestella-env.sh")));
+                hadGraphicsLoader.set(Files.isRegularFile(
+                        ga.resolve("etc/profile.d/10-orchestella-graphics.sh")));
                 hadShellBundle.set(Files.isRegularFile(
                         ga.resolve("etc/orchestella/shell/orchestella-prompt.sh"))
                         && Files.isRegularFile(
                                 ga.resolve("etc/orchestella/shell/00-orchestella-env.sh"))
+                        && Files.isRegularFile(
+                                ga.resolve("etc/orchestella/shell/10-orchestella-graphics.sh"))
                         && Files.isRegularFile(
                                 ga.resolve("etc/orchestella/shell/20-orchestella-terminal-integration.sh"))
                         && Files.isRegularFile(
@@ -662,8 +667,10 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertTrue(hadCredsService.get());
         assertTrue(hadTerminalIntegration.get());
         assertTrue(hadEnvLoader.get());
+        assertTrue(hadGraphicsLoader.get());
         assertTrue(hadShellBundle.get());
         // The provisioning guest must actually copy the bundle into the new ext4 root.
+        assertTrue(provisionScript.get().contains("/mnt/target/etc/profile.d/10-orchestella-graphics.sh"));
         assertTrue(provisionScript.get().contains("mkdir -p /mnt/target/etc/orchestella/shell"));
         assertTrue(provisionScript.get().contains("/mnt/target/etc/orchestella/shell/${shell_asset##*/}"));
         assertTrue(markerContent.get().contains("kernel_profile=full-smp-arm64"));

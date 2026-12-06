@@ -291,15 +291,14 @@ android {
         } else {
             36
         }
-        // 0.6.3 / 603 — optimization & hardening pass: launch-path deep modules
-        // (InstanceLaunchCoordinator / ControlChannelLifecycle / UmlKeepAliveSession) with
-        // contract tests, cold-start IO moved off the main thread, wizard input debounce,
-        // reset no-op root fix, BACK confirm while creating, storage-full precheck, theme
-        // runtime tiers and a uniform icon set. No new shell capability, so MINOR stays at
-        // 6 and PATCH moves (VERSIONING.md §3.2).
+        // 0.7.0 / 700 — Wave 01–04 full UML Linux runtime + Wayland desktop + host
+        // NDK-Vulkan acceleration backend (W04·07) + Guest Mesa Zink / Vulkan 3-tier
+        // honest degradation & UI identity projection (W04·08). Major subsystem
+        // expansion while staying backward-compatible, so MINOR advances to 7 and
+        // PATCH resets to 0 (VERSIONING.md §3.2).
         // versionCode = MAJOR*10000 + MINOR*100 + PATCH (VERSIONING.md §2).
-        versionCode = 603
-        versionName = "0.6.3"
+        versionCode = 700
+        versionName = "0.7.0"
         buildConfigField("String", "BUILD_CHANNEL", "\"$buildChannel\"")
         buildConfigField("boolean", "IS_ISOLATED_QA_BUILD", (buildChannel == "qa").toString())
         buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "true")
