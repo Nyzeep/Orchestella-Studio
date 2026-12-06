@@ -5,6 +5,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities;
@@ -179,5 +181,86 @@ public final class DesktopHudFormatterTest {
         assertTrue(honestGpu.gpuAccelerated());
         assertEquals("GPU", honestGpu.rendererLabel());
         assertEquals("AVF", honestGpu.engineLabel());
+    }
+
+    @Test
+    public void testUmlGpuVerdictProjectsVulkanZinkFallbackDisabledAndProtectsQemu() {
+        WaylandSurfaceController.HudBadgeInfo info = new WaylandSurfaceController.HudBadgeInfo(
+                60, DisplayChannel.ConnectionState.CONNECTED, 1080, 2400, 1920, 1080, 100L, 0L, 1.0);
+        FullLinuxContract.CapabilityMatrix umlMatrix = FullLinuxContract.CapabilityMatrix.from(
+                SessionCapabilities.builder(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+                        .terminal(true)
+                        .bridge(true)
+                        .display(SessionCapabilities.DisplayTransport.RFB)
+                        .build());
+        UmlGpuCapabilityEvaluator.Assessment preLaunch = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3");
+
+        // Verified Vulkan/Zink ACTIVE
+        UmlGpuCapabilityEvaluator.RuntimeVerdict activeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("vulkan-zink", "4.5", "1.3.275", true, "", true, true));
+        ExecutionStrategyPresentation.RuntimeIdentity activeIdentity =
+                ExecutionStrategyPresentation.forStrategy(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        "full-smp-arm64", umlMatrix, activeVerdict);
+        DesktopHudFormatter.RuntimeContext activeCtx = DesktopHudFormatter.resolveRuntimeContext(
+                activeIdentity, umlMatrix, "ZRLE", false, activeVerdict);
+        assertTrue(activeCtx.gpuAccelerated());
+        assertEquals("Vulkan/Zink", activeCtx.rendererLabel());
+        assertEquals("UML · Wayland · ZRLE · Vulkan/Zink · 60 FPS",
+                DesktopHudFormatter.formatUnifiedCollapsed(info, activeCtx));
+
+        // Null-matrix identity bugfix: recognizes GPU 硬件加速 (Vulkan/Zink) and Basic 3D labels
+        DesktopHudFormatter.RuntimeContext nullMatrixActive = DesktopHudFormatter.resolveRuntimeContext(
+                activeIdentity, null, "ZRLE", true);
+        assertTrue(nullMatrixActive.gpuAccelerated());
+
+        // Verified Basic 3D ACTIVE
+        UmlGpuCapabilityEvaluator.RuntimeVerdict basic3dVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("basic-3d", "3.2", "1.1.0", true, "", false, false));
+        DesktopHudFormatter.RuntimeContext basic3dCtx = DesktopHudFormatter.resolveRuntimeContext(
+                activeIdentity, umlMatrix, "ZRLE", false, basic3dVerdict);
+        assertTrue(basic3dCtx.gpuAccelerated());
+        assertEquals("Vulkan/Zink 基础 3D", basic3dCtx.rendererLabel());
+
+        // Forged lavapipe -> FALLBACK -> 2D (llvmpipe)
+        UmlGpuCapabilityEvaluator.RuntimeVerdict lavapipeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("lavapipe", "4.5", "1.3.0", true, "NONE", true, true));
+        DesktopHudFormatter.RuntimeContext fallbackCtx = DesktopHudFormatter.resolveRuntimeContext(
+                activeIdentity, umlMatrix, "ZRLE", true, lavapipeVerdict);
+        assertFalse(fallbackCtx.gpuAccelerated());
+        assertEquals("2D (llvmpipe)", fallbackCtx.rendererLabel());
+        assertEquals("UML · Wayland · ZRLE · 2D (llvmpipe) · 60 FPS",
+                DesktopHudFormatter.formatUnifiedCollapsed(info, fallbackCtx));
+
+        // User disabled -> DISABLED -> 2D (llvmpipe)
+        UmlGpuCapabilityEvaluator.RuntimeVerdict disabledVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, false, null);
+        DesktopHudFormatter.RuntimeContext disabledCtx = DesktopHudFormatter.resolveRuntimeContext(
+                activeIdentity, umlMatrix, "Raw", true, disabledVerdict);
+        assertFalse(disabledCtx.gpuAccelerated());
+        assertEquals("2D (llvmpipe)", disabledCtx.rendererLabel());
+
+        // Pending guest probe -> 2D (never fakes GPU before probe receipt)
+        UmlGpuCapabilityEvaluator.RuntimeVerdict pendingVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true, null);
+        DesktopHudFormatter.RuntimeContext pendingCtx = DesktopHudFormatter.resolveRuntimeContext(
+                activeIdentity, umlMatrix, "Raw", true, pendingVerdict);
+        assertFalse(pendingCtx.gpuAccelerated());
+        assertEquals("2D", pendingCtx.rendererLabel());
+
+        // QEMU must NEVER adopt a UML GPU verdict; strictly gated on CapabilityMatrix.supportsGpuAcceleration()
+        FullLinuxContract.CapabilityMatrix qemuSwMatrix =
+                FullLinuxContract.CapabilityMatrix.softwareVirtualizationWithGraphics();
+        DesktopHudFormatter.RuntimeContext qemuGuarded = DesktopHudFormatter.resolveRuntimeContext(
+                ExecutionStrategyPresentation.forStrategy(
+                        FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, null, qemuSwMatrix),
+                qemuSwMatrix, "Raw", true, activeVerdict);
+        assertFalse(qemuGuarded.gpuAccelerated());
+        assertEquals("2D", qemuGuarded.rendererLabel());
+        assertEquals("QEMU", qemuGuarded.engineLabel());
     }
 }

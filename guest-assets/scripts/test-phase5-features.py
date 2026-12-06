@@ -11,17 +11,19 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
 
 FEATURES = Path(__file__).resolve().parents[1] / "features"
 OUTPUT = None
+SYNTHETIC_ROOTS = None
 
 
 class ProfileContracts(unittest.TestCase):
     def setUp(self):
-        self.root = OUTPUT / "synthetic-roots" / uuid.uuid4().hex
+        self.root = SYNTHETIC_ROOTS / uuid.uuid4().hex
         self.root.mkdir(parents=True)
         (self.root / ".orchestella-profile-test-root").write_text("synthetic-only\n", encoding="utf-8")
         (self.root / "etc").mkdir()
@@ -458,7 +460,7 @@ class ProfileContracts(unittest.TestCase):
         inputs["code_server"]["url"] = "https://evil.invalid/code-server.tar.gz"
         (self.root / "inputs.json").write_text(json.dumps(inputs))
         self.ctl("install", "code-server")
-        value = self.wait("code-server", {"failed"})
+        value = self.wait("code-server", {"failed"}, require_inactive=True)
         self.assertEqual("invalid-input-pin", value["reason"])
         self.assertFalse((self.root / "commands.jsonl").exists())
         inputs = self.code_archive()
@@ -1905,6 +1907,390 @@ class ProfileContracts(unittest.TestCase):
         self.assertIn('"0.3.0"', commands)
         self.assertNotIn('"0.8.3"', commands)
 
+    def _plant_vulkan_icd(self, filename="orchestella_icd.json", libname="libvulkan_orchestella.so"):
+        vk_dir = self.root / "etc/orchestella/vulkan"
+        vk_dir.mkdir(parents=True, exist_ok=True)
+        so_path = vk_dir / libname
+        so_path.write_bytes(b"\x7fELFsynthetic-icd\n")
+        icd_path = vk_dir / filename
+        icd_path.write_text(
+            json.dumps({
+                "file_format_version": "1.0.0",
+                "ICD": {"library_path": "/etc/orchestella/vulkan/" + libname, "api_version": "1.2.0"},
+            }) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        return "/etc/orchestella/vulkan/" + filename
+
+    def _plant_gpu_probe(self, payload):
+        probe_path = self.root / "run/orchestella/gpu.probe.json"
+        probe_path.parent.mkdir(parents=True, exist_ok=True)
+        probe_path.write_text(json.dumps(payload) + "\n", encoding="utf-8", newline="\n")
+
+    def test_desktop_vulkan_zink_launches_hardware_compositor_and_reports_structured_fields(self):
+        self._configure_uml_baseline("debian", "13")
+        icd_guest_path = self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "vulkan-zink-gl43",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.2.198",
+            "gl_version": "4.6",
+            "hardware_accelerated": True,
+            "blender_gl43_supported": True,
+            "blender_vk12_supported": True,
+        })
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        unit = (self.root / "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=WLR_RENDERER=gles2\n", unit)
+        self.assertIn("Environment=GALLIUM_DRIVER=zink\n", unit)
+        self.assertIn("Environment=VK_ICD_FILENAMES=" + icd_guest_path + "\n", unit)
+        self.assertNotIn("MESA_GL_VERSION_OVERRIDE", unit)
+        self.assertNotIn("MESA_GLES_VERSION_OVERRIDE", unit)
+        self.assertEqual("vulkan-zink", awaiting["renderer"])
+        self.assertEqual("gles2", awaiting["compositor_renderer"])
+        self.assertEqual("4.6", awaiting["gl_version"])
+        self.assertEqual("1.2.198", awaiting["vk_api_version"])
+        self.assertIs(True, awaiting["hardware_accelerated"])
+        self.assertEqual("", awaiting["fallback_reason"])
+        self.assertIs(True, awaiting["blender_gl43_supported"])
+        self.assertIs(True, awaiting["blender_vk12_supported"])
+        rc, probed = self.ctl("probe", "desktop-labwc")
+        self.assertEqual(0, rc, probed)
+        self.assertEqual("vulkan-zink", probed["renderer"])
+        self.assertIs(True, probed["hardware_accelerated"])
+
+        # Tier 2 basic-3d (device-4k: Vulkan 1.1.128, Zink GLES 3.2, no GL 4.3)
+        self.setUp()
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "basic-3d",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.1.128",
+            "gl_version": "3.1",
+            "hardware_accelerated": True,
+            "blender_gl43_supported": False,
+            "blender_vk12_supported": False,
+        })
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.ctl("start", "desktop-labwc")
+        tier2 = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", tier2["state"], tier2)
+        self.assertEqual("vulkan-gles3", tier2["renderer"])
+        self.assertEqual("gles2", tier2["compositor_renderer"])
+        self.assertEqual("3.1", tier2["gl_version"])
+        self.assertEqual("1.1.128", tier2["vk_api_version"])
+        self.assertIs(True, tier2["hardware_accelerated"])
+        self.assertEqual("", tier2["fallback_reason"])
+        self.assertIs(False, tier2["blender_gl43_supported"])
+        self.assertIs(False, tier2["blender_vk12_supported"])
+
+    def test_desktop_hardware_compositor_failure_falls_back_once_to_pixman(self):
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "vulkan-zink-gl43",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.2.198",
+            "gl_version": "4.6",
+            "hardware_accelerated": True,
+            "blender_gl43_supported": True,
+            "blender_vk12_supported": True,
+        })
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.fixture(fail_hw_compositor=True)
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        self.assertEqual("pixman", awaiting["renderer"])
+        self.assertEqual("pixman", awaiting["compositor_renderer"])
+        self.assertIs(False, awaiting["hardware_accelerated"])
+        self.assertEqual("compositor-init-failed", awaiting["fallback_reason"])
+        self.assertIs(False, awaiting["blender_gl43_supported"])
+        self.assertIs(False, awaiting["blender_vk12_supported"])
+        unit = (self.root / "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=WLR_RENDERER=pixman\n", unit)
+        self.assertIn("Environment=GALLIUM_DRIVER=llvmpipe\n", unit)
+        self.assertNotIn("VK_ICD_FILENAMES", unit)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text(encoding="utf-8").splitlines()]
+        compositor_starts = [
+            call for call in commands
+            if call[:1] == ["runuser"] and call[-2:] == ["start", "orchestella-desktop-compositor.service"]
+        ]
+        self.assertEqual(2, len(compositor_starts), compositor_starts)
+        rc, ready = self.ctl("confirm-frame", "desktop-labwc", started["generation"])
+        self.assertEqual(0, rc, ready)
+        self.assertEqual("ready", ready["state"])
+        self.assertEqual("pixman", ready["renderer"])
+        self.assertIs(False, ready["hardware_accelerated"])
+        self.assertEqual("compositor-init-failed", ready["fallback_reason"])
+
+    def test_desktop_rejects_lavapipe_and_gpu_disabled_from_hardware_acceleration(self):
+        # 1. CPU Vulkan / lavapipe must never launch hardware renderer or claim hardware_accelerated=True
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd("lvp_icd.aarch64.json", "libvulkan_lvp.so")
+        self._plant_gpu_probe({
+            "available": False,
+            "tier": "llvmpipe",
+            "deviceName": "llvmpipe (LLVM 19.1.7)",
+            "deviceType": "VK_PHYSICAL_DEVICE_TYPE_CPU",
+            "deviceApiVersion": "1.3.289",
+            "hardware_accelerated": False,
+        })
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.ctl("start", "desktop-labwc")
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        self.assertEqual("pixman", awaiting["renderer"])
+        self.assertEqual("pixman", awaiting["compositor_renderer"])
+        self.assertIs(False, awaiting["hardware_accelerated"])
+        self.assertEqual("cpu-vulkan-rejected", awaiting["fallback_reason"])
+        self.assertIs(False, awaiting["blender_gl43_supported"])
+        self.assertIs(False, awaiting["blender_vk12_supported"])
+        unit = (self.root / "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=WLR_RENDERER=pixman\n", unit)
+        self.assertNotIn("VK_ICD_FILENAMES", unit)
+
+        # 2. ORCHESTELLA_GPU_DISABLED=1 / cmdline orchestella.gpu=0 forces pixman even with hardware probe
+        self.setUp()
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "vulkan-zink-gl43",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.2.198",
+            "gl_version": "4.6",
+            "hardware_accelerated": True,
+        })
+        self.fixture(gpu_env={"ORCHESTELLA_GPU_DISABLED": "1"})
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.ctl("start", "desktop-labwc")
+        disabled = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", disabled["state"], disabled)
+        self.assertEqual("pixman", disabled["renderer"])
+        self.assertEqual("pixman", disabled["compositor_renderer"])
+        self.assertIs(False, disabled["hardware_accelerated"])
+        self.assertEqual("disabled", disabled["fallback_reason"])
+        unit = (self.root / "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=WLR_RENDERER=pixman\n", unit)
+        self.assertIn("Environment=GALLIUM_DRIVER=llvmpipe\n", unit)
+        self.assertNotIn("VK_ICD_FILENAMES", unit)
+
+        # 3. softpipe and swrast software renderers must also be rejected from hardware acceleration
+        for sw_name in ("softpipe", "swrast"):
+            with self.subTest(software_renderer=sw_name):
+                self.setUp()
+                self._configure_uml_baseline("debian", "13")
+                self._plant_vulkan_icd()
+                self._plant_gpu_probe({
+                    "available": True,
+                    "tier": "vulkan-zink-gl43",
+                    "deviceName": f"Mesa {sw_name} software renderer",
+                    "deviceType": "INTEGRATED_GPU",
+                    "deviceApiVersion": "1.3.289",
+                    "gl_version": "4.6",
+                    "hardware_accelerated": True,
+                })
+                self.ctl("install", "desktop-labwc")
+                self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+                self.ctl("start", "desktop-labwc")
+                sw = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+                self.assertEqual("awaiting-frame", sw["state"], sw)
+                self.assertEqual("pixman", sw["renderer"])
+                self.assertEqual("pixman", sw["compositor_renderer"])
+                self.assertIs(False, sw["hardware_accelerated"])
+                self.assertEqual("cpu-vulkan-rejected", sw["fallback_reason"])
+                self.assertIs(False, sw["blender_gl43_supported"])
+                self.assertIs(False, sw["blender_vk12_supported"])
+
+    def test_desktop_stop_and_boot_id_mismatch_reset_stale_gpu_fields(self):
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({
+            "available": True,
+            "tier": "vulkan-zink-gl43",
+            "deviceName": "Orchestella Virtual Vulkan GPU (Host NDK)",
+            "deviceType": "INTEGRATED_GPU",
+            "deviceApiVersion": "1.2.198",
+            "gl_version": "4.6",
+            "hardware_accelerated": True,
+            "blender_gl43_supported": True,
+            "blender_vk12_supported": True,
+        })
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+
+        # 1. Start and confirm hardware-accelerated session, then stop -> status must reset GPU fields
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertIs(True, awaiting["hardware_accelerated"])
+        rc, ready = self.ctl("confirm-frame", "desktop-labwc", started["generation"])
+        self.assertEqual(0, rc, ready)
+        self.assertEqual("ready", ready["state"])
+        self.assertIs(True, ready["hardware_accelerated"])
+
+        rc, _ = self.ctl("stop", "desktop-labwc")
+        self.assertEqual(0, rc)
+        stopped = self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.assertEqual("pixman", stopped["renderer"])
+        self.assertEqual("pixman", stopped["compositor_renderer"])
+        self.assertIs(False, stopped["hardware_accelerated"])
+        self.assertEqual("", stopped["fallback_reason"])
+        self.assertEqual("", stopped["gl_version"])
+        self.assertEqual("", stopped["vk_api_version"])
+        self.assertIs(False, stopped["blender_gl43_supported"])
+        self.assertIs(False, stopped["blender_vk12_supported"])
+
+        # 2. Start again and confirm ready, then simulate reboot (boot_id mismatch) -> status must reset GPU fields
+        rc, restarted = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, restarted)
+        self.wait("desktop-labwc", {"awaiting-frame"}, require_inactive=True)
+        rc, ready2 = self.ctl("confirm-frame", "desktop-labwc", restarted["generation"])
+        self.assertEqual(0, rc, ready2)
+        self.assertIs(True, ready2["hardware_accelerated"])
+
+        self.fixture(boot_id="rebooted-synthetic-boot")
+        rc, after_reboot = self.ctl("status", "desktop-labwc")
+        self.assertEqual(0, rc, after_reboot)
+        self.assertEqual("installed", after_reboot["state"])
+        self.assertEqual("restart-required", after_reboot["reason"])
+        self.assertEqual("pixman", after_reboot["renderer"])
+        self.assertEqual("pixman", after_reboot["compositor_renderer"])
+        self.assertIs(False, after_reboot["hardware_accelerated"])
+        self.assertEqual("", after_reboot["fallback_reason"])
+        self.assertEqual("", after_reboot["gl_version"])
+        self.assertEqual("", after_reboot["vk_api_version"])
+        self.assertIs(False, after_reboot["blender_gl43_supported"])
+        self.assertIs(False, after_reboot["blender_vk12_supported"])
+
+    def test_desktop_launch_script_hardware_gles2_and_single_shot_pixman_fallback(self):
+        if os.name != "posix":
+            self.skipTest("bash desktop launcher contract runs under POSIX/WSL")
+        launch_script = FEATURES.parent / "scripts/orchestella-desktop-launch.sh"
+        gfx_script = FEATURES.parent / "shell/10-orchestella-graphics.sh"
+        icd_dir = self.root / "etc/orchestella/vulkan"
+        icd_dir.mkdir(parents=True, exist_ok=True)
+        so_path = icd_dir / "libvulkan_orchestella.so"
+        so_path.write_bytes(b"\x7fELFsynthetic-icd\n")
+        icd_path = icd_dir / "orchestella_icd.json"
+        icd_path.write_text(
+            json.dumps({
+                "file_format_version": "1.0.0",
+                "ICD": {"library_path": str(so_path), "api_version": "1.2.0"},
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        probe_path = self.root / "gpu.probe.json"
+        probe_path.write_text(
+            json.dumps({
+                "available": True,
+                "tier": "vulkan-zink-gl43",
+                "deviceType": "INTEGRATED_GPU",
+                "deviceApiVersion": "1.2.198",
+                "gl_version": "4.6",
+                "hardware_accelerated": True,
+            }) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        empty_dir = self.root / "empty"
+        empty_dir.mkdir(exist_ok=True)
+        cmdline = self.root / "cmdline"
+        cmdline.write_text("console=ttyAMA0\n", encoding="utf-8", newline="\n")
+        runtime_dir = self.root / "xdg-runtime"
+        runtime_dir.mkdir(exist_ok=True)
+        stub_bin = self.root / "launch-bin"
+        stub_bin.mkdir(exist_ok=True)
+        log_file = self.root / "labwc-calls.log"
+        labwc_stub = stub_bin / "labwc"
+        labwc_stub.write_text(
+            "#!/bin/sh\n"
+            'printf "renderer=%s gallium=%s icd=%s gl_ovr=%s reason=%s\\n" '
+            '"${WLR_RENDERER:-}" "${GALLIUM_DRIVER:-}" "${VK_ICD_FILENAMES:-}" '
+            '"${MESA_GL_VERSION_OVERRIDE:-__UNSET__}" "${ORCHESTELLA_GPU_FALLBACK_REASON:-}" '
+            '>> "$ORCHESTELLA_TEST_LABWC_LOG"\n'
+            'if [ "${ORCHESTELLA_TEST_FAIL_HW:-0}" = "1" ] && [ "${WLR_RENDERER:-}" != "pixman" ]; then\n'
+            '    exit 1\n'
+            'fi\n'
+            'exit 0\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        labwc_stub.chmod(0o755)
+
+        def run_launch(extra_env=None):
+            log_file.unlink(missing_ok=True)
+            fallback_file = runtime_dir / "orchestella-compositor-fallback"
+            fallback_file.unlink(missing_ok=True)
+            env = {
+                "PATH": str(stub_bin) + os.pathsep + "/usr/bin:/bin",
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "ORCHESTELLA_GRAPHICS_SCRIPT": str(gfx_script),
+                "ORCHESTELLA_PROC_CMDLINE": str(cmdline),
+                "ORCHESTELLA_VK_ICD_DIRS": str(icd_dir),
+                "ORCHESTELLA_DRI_DIR": str(empty_dir),
+                "ORCHESTELLA_SYS_DRM_DIR": str(empty_dir),
+                "ORCHESTELLA_GPU_PROBE_FILE": str(probe_path),
+                "ORCHESTELLA_VULKANINFO_BIN": str(empty_dir / "no-vulkaninfo"),
+                "ORCHESTELLA_SKIP_DISPLAY_AGENT": "1",
+                "ORCHESTELLA_SKIP_PGREP": "1",
+                "ORCHESTELLA_SKIP_SOCKET_WATCHER": "1",
+                "ORCHESTELLA_TEST_LABWC_LOG": str(log_file),
+            }
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                ["bash", str(launch_script)],
+                capture_output=True, text=True, timeout=10, env=env,
+            )
+            calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+            return proc, calls, fallback_file
+
+        # 1. Hardware Vulkan/Zink succeeds with WLR_RENDERER=gles2 on headless backend
+        proc, calls, fb = run_launch()
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(1, len(calls), calls)
+        self.assertIn("renderer=gles2 gallium=zink icd=" + str(icd_path), calls[0])
+        self.assertIn("gl_ovr=__UNSET__", calls[0])
+        self.assertFalse(fb.exists())
+
+        # 2. Hardware gles2 fails -> single-shot automatic fallback to pixman + llvmpipe
+        proc, calls, fb = run_launch({"ORCHESTELLA_TEST_FAIL_HW": "1"})
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(2, len(calls), calls)
+        self.assertIn("renderer=gles2 gallium=zink", calls[0])
+        self.assertIn("renderer=pixman gallium=llvmpipe icd= gl_ovr=__UNSET__ reason=compositor-init-failed", calls[1])
+        self.assertIn("ORCHESTELLA_DESKTOP_FALLBACK", proc.stderr)
+        self.assertTrue(fb.is_file())
+        self.assertIn("compositor-init-failed", fb.read_text(encoding="utf-8"))
+
+        # 3. ORCHESTELLA_GPU_DISABLED=1 goes straight to pixman in 1 call
+        proc, calls, fb = run_launch({"ORCHESTELLA_GPU_DISABLED": "1"})
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(1, len(calls), calls)
+        self.assertIn("renderer=pixman gallium=llvmpipe icd= gl_ovr=__UNSET__ reason=disabled", calls[0])
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -1913,9 +2299,25 @@ if __name__ == "__main__":
     options = parser.parse_args()
     OUTPUT = options.output.resolve()
     OUTPUT.mkdir(parents=True, exist_ok=True)
+    SYNTHETIC_ROOTS = OUTPUT / "synthetic-roots"
+    temp_roots = None
+    if os.name == "posix":
+        probe = OUTPUT / (".posix-chmod-probe-" + uuid.uuid4().hex)
+        try:
+            probe.write_text("probe\n", encoding="ascii")
+            probe.chmod(0o600)
+            if (probe.stat().st_mode & 0o777) != 0o600:
+                temp_roots = Path(tempfile.mkdtemp(prefix="orchestella-phase5-roots-"))
+                SYNTHETIC_ROOTS = temp_roots
+        finally:
+            probe.unlink(missing_ok=True)
     suite = unittest.defaultTestLoader.loadTestsFromNames(options.tests, sys.modules[__name__]) if options.tests else unittest.defaultTestLoader.loadTestsFromTestCase(ProfileContracts)
-    with (OUTPUT / "profile-contracts.log.txt").open("w", encoding="utf-8") as evidence:
-        result = unittest.TextTestRunner(stream=evidence, verbosity=2).run(suite)
+    try:
+        with (OUTPUT / "profile-contracts.log.txt").open("w", encoding="utf-8") as evidence:
+            result = unittest.TextTestRunner(stream=evidence, verbosity=2).run(suite)
+    finally:
+        if temp_roots is not None:
+            shutil.rmtree(temp_roots, ignore_errors=True)
     print(json.dumps({"suite": "synthetic-profile-cli", "tests": result.testsRun,
                       "failures": len(result.failures), "errors": len(result.errors), "skips": len(result.skipped),
                       "guestValidated": False}, separators=(",", ":")))

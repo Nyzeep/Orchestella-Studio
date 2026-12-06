@@ -31,42 +31,65 @@ export QT_SCALE_FACTOR="${QT_SCALE_FACTOR:-2}"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-32}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=1
 
-# Source Mesa graphics acceleration configuration if available
-if [[ -f "/etc/profile.d/10-orchestella-graphics.sh" ]]; then
-    # shellcheck disable=SC1091
-    source "/etc/profile.d/10-orchestella-graphics.sh"
+# Source Vulkan / Mesa Zink graphics environment configuration if available
+GRAPHICS_SCRIPT="${ORCHESTELLA_GRAPHICS_SCRIPT:-/etc/profile.d/10-orchestella-graphics.sh}"
+if [[ -f "$GRAPHICS_SCRIPT" ]]; then
+    # shellcheck disable=SC1090
+    source "$GRAPHICS_SCRIPT"
 fi
 
 # 3. Launch droidlayer-display-agent in background if available
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-DISPLAY_AGENT_BIN="${SCRIPT_DIR}/../agent/display-agent"
-if [[ -x "$DISPLAY_AGENT_BIN" ]] && ! pgrep -f "display-agent" >/dev/null 2>&1; then
-    "$DISPLAY_AGENT_BIN" &
+if [[ "${ORCHESTELLA_SKIP_DISPLAY_AGENT:-0}" != "1" ]]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    DISPLAY_AGENT_BIN="${SCRIPT_DIR}/../agent/display-agent"
+    if [[ -x "$DISPLAY_AGENT_BIN" ]] && ! pgrep -f "display-agent" >/dev/null 2>&1; then
+        "$DISPLAY_AGENT_BIN" &
+    fi
 fi
 
 # 4. Check if compositor is already running
-if pgrep -x labwc >/dev/null 2>&1; then
+if [[ "${ORCHESTELLA_SKIP_PGREP:-0}" != "1" ]] && pgrep -x labwc >/dev/null 2>&1; then
     printf 'labwc compositor is already running.\n'
     exit 0
 fi
 
 # 5. Background watcher to link orchestella-wayland socket
-(
-    for _ in $(seq 1 50); do
-        if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
-            ln -sf "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/orchestella-wayland" 2>/dev/null || true
-            break
-        fi
-        sleep 0.1
-    done
-) &
-
-# 6. Launch labwc Compositor
-# Check DRM/DRI availability; fallback to headless/pixman if no GPU DRM device
-if [[ ! -d "/dev/dri" ]] || [[ ! -e "/dev/dri/card0" ]]; then
-    export WLR_BACKENDS="${WLR_BACKENDS:-headless}"
-    export WLR_RENDERER="${WLR_RENDERER:-pixman}"
+if [[ "${ORCHESTELLA_SKIP_SOCKET_WATCHER:-0}" != "1" ]]; then
+    (
+        for _ in $(seq 1 50); do
+            if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
+                ln -sf "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/orchestella-wayland" 2>/dev/null || true
+                break
+            fi
+            sleep 0.1
+        done
+    ) &
 fi
+
+# 6. Configure wlroots backend and honest hardware vs pixman renderer
+DRI_DIR="${ORCHESTELLA_DRI_DIR:-/dev/dri}"
+if [[ ! -d "$DRI_DIR" ]] || [[ ! -e "$DRI_DIR/card0" ]]; then
+    export WLR_BACKENDS="${WLR_BACKENDS:-headless}"
+fi
+
+case "${ORCHESTELLA_GRAPHICS_BACKEND:-llvmpipe}" in
+    vulkan-zink|vulkan-gles3|virgl)
+        if [[ "${ORCHESTELLA_GPU_HARDWARE_ACCELERATED:-0}" == "1" ]]; then
+            export WLR_RENDERER="${WLR_RENDERER:-gles2}"
+        else
+            export WLR_RENDERER="pixman"
+            export GALLIUM_DRIVER="llvmpipe"
+            unset VK_ICD_FILENAMES
+        fi
+        ;;
+    *)
+        export WLR_RENDERER="pixman"
+        export GALLIUM_DRIVER="llvmpipe"
+        unset VK_ICD_FILENAMES
+        ;;
+esac
+unset MESA_GL_VERSION_OVERRIDE
+unset MESA_GLES_VERSION_OVERRIDE
 
 # Ensure headless backend initializes at least one virtual output (Bug 1 fix)
 # Without this, wlroots headless backend creates 0 outputs, preventing window mapping
@@ -74,8 +97,36 @@ if [[ "${WLR_BACKENDS:-}" =~ headless ]]; then
     export WLR_HEADLESS_OUTPUTS="${WLR_HEADLESS_OUTPUTS:-1}"
 fi
 
+# 7. Launch labwc Compositor with automatic single-shot fallback to pixman
 unset WAYLAND_DISPLAY
 if command -v labwc >/dev/null 2>&1; then
+    if [[ "${WLR_RENDERER:-pixman}" != "pixman" ]]; then
+        _or_hw_renderer="${WLR_RENDERER}"
+        set +e
+        labwc "$@"
+        _or_labwc_rc=$?
+        set -e
+        if [[ "$_or_labwc_rc" -eq 0 ]]; then
+            exit 0
+        fi
+        printf 'ORCHESTELLA_DESKTOP_FALLBACK from=%s to=pixman reason=compositor-init-failed exit_code=%d\n' \
+            "$_or_hw_renderer" "$_or_labwc_rc" >&2
+        _or_fb_file="${ORCHESTELLA_DESKTOP_FALLBACK_FILE:-${XDG_RUNTIME_DIR}/orchestella-compositor-fallback}"
+        printf 'renderer=pixman\ncompositor_renderer=pixman\nhardware_accelerated=false\nfallback_reason=compositor-init-failed\nfailed_renderer=%s\nexit_code=%d\n' \
+            "$_or_hw_renderer" "$_or_labwc_rc" > "$_or_fb_file" 2>/dev/null || true
+        export WLR_RENDERER="pixman"
+        export GALLIUM_DRIVER="llvmpipe"
+        export ORCHESTELLA_GRAPHICS_BACKEND="llvmpipe"
+        export DROIDLAYER_GRAPHICS_BACKEND="llvmpipe"
+        export ORCHESTELLA_GPU_TIER="llvmpipe"
+        export ORCHESTELLA_GPU_HARDWARE_ACCELERATED="0"
+        export ORCHESTELLA_GPU_FALLBACK_REASON="compositor-init-failed"
+        export ORCHESTELLA_BLENDER_GL43_SUPPORTED="0"
+        export ORCHESTELLA_BLENDER_VK12_SUPPORTED="0"
+        unset VK_ICD_FILENAMES
+        unset MESA_GL_VERSION_OVERRIDE
+        unset MESA_GLES_VERSION_OVERRIDE
+    fi
     exec labwc "$@"
 elif command -v weston >/dev/null 2>&1; then
     exec weston "$@"

@@ -398,5 +398,29 @@ class InstanceDetailViewModelTest {
         assertFalse(stdState.canLaunchDesktop)
         assertFalse(stdState.allowsDesktopEntry)
         assertFalse(stdState.allowsFeatureControlPlaneEntry)
+
+        val preLaunch = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3",
+        )
+        val disabledVerdict = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluateRuntime(
+            preLaunch, false, null,
+        )
+        val disabledSession = PresentationSession(
+            FullLinuxContract.CapabilityMatrix.userModeKernelBaseline(),
+            "full-smp-arm64",
+            disabledVerdict,
+        )
+        val disabledVm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeSessionProvider = { disabledSession },
+            isolatedQaFullProfileEnabled = true,
+        )
+        val disabledState = disabledVm.loadInstance(instance.id())!!
+        assertEquals("2D 回退 (llvmpipe)", disabledState.runtimeIdentity.graphicsLabel)
+        assertTrue(disabledState.unsupportedCapabilitiesSummary.contains("2D 回退 (llvmpipe)"))
+        assertFalse(disabledState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速"))
     }
 }

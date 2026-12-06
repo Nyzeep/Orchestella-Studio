@@ -54,6 +54,7 @@ import io.github.nyzeep.orchestella.GpuDeviceModelProbeOwner
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
 import io.github.nyzeep.orchestella.ui.design.components.OeSlider
@@ -606,17 +607,30 @@ fun HardwareStepContent(state: WizardUiState, controller: WizardScreenModel) {
             style = Oe3Typography.style(Oe3TextRole.Caption),
             color = colors.onSurfaceVariant.oe3Color(),
         )
-        // 后台探测完成后刷新能力提示，未确认支持前使用 2D 回退口径。
-        val gpuDeviceModelSupported = GpuDeviceModelProbeOwner.supportedOrConservativeFalse()
-        val gpuAssessment = androidx.compose.runtime.remember(gpuDeviceModelSupported) {
-            GpuCapabilityEvaluator.evaluate(VirglJniBridge.isAvailable(), gpuDeviceModelSupported)
+        val umlGpu = state.hardware.umlGpu
+        if (umlGpu != null) {
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Oe3SwitchRow(
+                title = umlGpu.label,
+                subtitle = umlGpu.subtitle,
+                checked = umlGpu.checked,
+                onCheckedChange = controller::onUmlGpuAccelerationChange,
+                enabled = umlGpu.enabled && !state.isCreating,
+                modifier = Modifier.testTag("wizard:uml-gpu-toggle"),
+            )
+        } else {
+            // 后台探测完成后刷新能力提示，未确认支持前使用 2D 回退口径。
+            val gpuDeviceModelSupported = GpuDeviceModelProbeOwner.supportedOrConservativeFalse()
+            val gpuAssessment = androidx.compose.runtime.remember(gpuDeviceModelSupported) {
+                GpuCapabilityEvaluator.evaluate(VirglJniBridge.isAvailable(), gpuDeviceModelSupported)
+            }
+            Text(
+                text = stringResource(wizardGpuNoteRes(gpuAssessment)),
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.onSurfaceVariant.oe3Color(),
+                modifier = Modifier.testTag("wizard:gpu-note"),
+            )
         }
-        Text(
-            text = stringResource(wizardGpuNoteRes(gpuAssessment)),
-            style = Oe3Typography.style(Oe3TextRole.Caption),
-            color = colors.onSurfaceVariant.oe3Color(),
-            modifier = Modifier.testTag("wizard:gpu-note"),
-        )
         Spacer(Modifier.height(Oe3Spacing.sm))
 
         // vCPU：唯一滑块 + 步进按钮（整数步）。
@@ -736,10 +750,36 @@ private fun ExecutionStrategyCard(
     hardwareError: String? = null,
 ) {
     val strategyUi = state.hardware.executionStrategy?.takeIf { it.shouldShowCard } ?: return
+    val umlGpuUi = state.hardware.umlGpu
+    val umlGpuVerdict = if (strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+        umlGpuUi != null &&
+        umlGpuUi.assessment != null
+    ) {
+        when {
+            umlGpuUi.enabled && !umlGpuUi.checked ->
+                UmlGpuCapabilityEvaluator.evaluateRuntime(umlGpuUi.assessment, false, null)
+            !umlGpuUi.assessment.available() ->
+                UmlGpuCapabilityEvaluator.evaluateRuntime(umlGpuUi.assessment, true, null)
+            else -> null
+        }
+    } else {
+        null
+    }
+    val umlGpuAssessment = if (strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+        umlGpuUi != null &&
+        umlGpuUi.enabled &&
+        umlGpuUi.checked
+    ) {
+        umlGpuUi.assessment
+    } else {
+        null
+    }
     val identity = ExecutionStrategyPresentation.forStrategy(
         strategyUi.selectedStrategy,
         strategyUi.kernelProfileFor(strategyUi.selectedStrategy),
         strategyUi.activeCapabilityMatrix,
+        umlGpuVerdict,
+        umlGpuAssessment,
     )
     val colors = Oe3ThemeValues.colors
     Oe3Card(

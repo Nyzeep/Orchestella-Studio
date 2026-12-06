@@ -6,6 +6,8 @@ import android.os.SystemClock;
 import android.util.Log;
 import io.github.nyzeep.orchestella.audio.StreamConnection;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeControl;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeHandshake;
@@ -25,6 +27,11 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlBootPlanResolver;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlEphemeralRootFixture;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuBackendSupervisor;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuCapabilityAdapter;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuPreflightResult;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuProcessFactory;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuQuotaPolicy;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceBudget;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
@@ -67,8 +74,10 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -121,6 +130,14 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 UmlDistroCapabilityCatalog.KernelProfile profile,
                 String distroId,
                 boolean requireRootfsSeed);
+    }
+
+    /** Evaluates pre-launch UML GPU acceleration eligibility (QA channel, profile, host Vulkan). */
+    @FunctionalInterface
+    public interface UmlGpuPreLaunchEvaluator {
+        UmlGpuCapabilityEvaluator.Assessment evaluate(
+                boolean qaChannelEnabled,
+                UmlDistroCapabilityCatalog.KernelProfile kernelProfile);
     }
 
     /** Refusal raised before launch mutations when channel, profile, or persisted config conflicts. */
@@ -176,6 +193,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     private static final ConcurrentMap<String, RuntimeProcessSupervisor.StopResult>
             LAST_FAILED_CLEANUP = new ConcurrentHashMap<>();
     private static final AtomicBoolean PROCESS_BUDGET_CONFIGURED = new AtomicBoolean(false);
+    private static final long UML_GPU_PREFLIGHT_TIMEOUT_MS = 5_000L;
+    private static final ConcurrentMap<String, UmlGpuPreflightResult> HOST_UML_GPU_PREFLIGHT_CACHE =
+            new ConcurrentHashMap<>();
 
     private final Context context;
     private final ExecutableResolver executableResolver;
@@ -197,6 +217,152 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     private final Clock clock;
     private final BooleanSupplier isolatedQaChannelAllowed;
     private final ProfilePreflightEvaluator preflightEvaluator;
+    private final UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator;
+    private final Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier;
+
+    /**
+     * Evaluates host pre-launch UML GPU eligibility on Android using QA channel status,
+     * {@code full-smp-arm64} profile requirement, verified {@code libuml_vk_host.so} bundle,
+     * and isolated subprocess Vulkan preflight (process-cached per verified binary path).
+     */
+    public static UmlGpuCapabilityEvaluator.Assessment evaluateHostUmlGpuPreLaunch(
+            Context context, UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
+        return evaluateHostUmlGpuPreLaunch(context, BuildConfig.IS_ISOLATED_QA_BUILD, kernelProfile);
+    }
+
+    /** Evaluates host pre-launch UML GPU eligibility with explicit QA channel flag. */
+    public static UmlGpuCapabilityEvaluator.Assessment evaluateHostUmlGpuPreLaunch(
+            Context context,
+            boolean qaChannelEnabled,
+            UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
+        boolean fullProfile =
+                kernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+        if (!qaChannelEnabled || !fullProfile || context == null) {
+            return UmlGpuCapabilityAdapter.assessPreLaunch(
+                    qaChannelEnabled, kernelProfile, false, null);
+        }
+        Context appContext = context.getApplicationContext();
+        String nativeDir =
+                appContext.getApplicationInfo() != null
+                        ? appContext.getApplicationInfo().nativeLibraryDir
+                        : null;
+        if (nativeDir == null || nativeDir.isBlank()) {
+            return UmlGpuCapabilityAdapter.assessPreLaunch(
+                    qaChannelEnabled,
+                    kernelProfile,
+                    false,
+                    UmlGpuPreflightResult.unavailable("nativeLibraryDir is missing"));
+        }
+        File libDir = new File(nativeDir);
+        java.util.Map<String, String> manifestDigests = readGpuBackendManifest(appContext);
+        UmlKernelAssets.GpuBackendVerificationResult verification =
+                UmlKernelAssets.verifyGpuBackendPayload(
+                        libDir, manifestDigests, UmlKernelAssets.GpuBackend.packagedPins());
+        if (!verification.ok() || verification.binaryPath() == null) {
+            return UmlGpuCapabilityAdapter.assessPreLaunch(
+                    qaChannelEnabled,
+                    kernelProfile,
+                    false,
+                    UmlGpuPreflightResult.unavailable(verification.detail()));
+        }
+        String binaryPath = verification.binaryPath();
+        UmlGpuPreflightResult preflight =
+                HOST_UML_GPU_PREFLIGHT_CACHE.computeIfAbsent(
+                        binaryPath,
+                        path -> runHostVulkanPreflight(appContext, Paths.get(path)));
+        return UmlGpuCapabilityAdapter.assessPreLaunch(
+                qaChannelEnabled, kernelProfile, true, preflight);
+    }
+
+    /**
+     * Non-blocking fast path for UI composition: immediately returns fail-closed assessment when
+     * QA channel or full profile is absent, or returns cached host Vulkan preflight if already
+     * evaluated; otherwise returns {@code null} until background IO probe finishes.
+     */
+    public static UmlGpuCapabilityEvaluator.Assessment cachedHostUmlGpuPreLaunchOrQuickReject(
+            Context context, UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
+        boolean qaChannelEnabled = BuildConfig.IS_ISOLATED_QA_BUILD;
+        boolean fullProfile =
+                kernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+        if (!qaChannelEnabled || !fullProfile) {
+            return UmlGpuCapabilityAdapter.assessPreLaunch(
+                    qaChannelEnabled, kernelProfile, false, null);
+        }
+        if (context == null) {
+            return null;
+        }
+        Context appContext = context.getApplicationContext();
+        String nativeDir =
+                appContext.getApplicationInfo() != null
+                        ? appContext.getApplicationInfo().nativeLibraryDir
+                        : null;
+        if (nativeDir == null || nativeDir.isBlank()) {
+            return null;
+        }
+        String candidatePath =
+                new File(nativeDir, UmlKernelAssets.GpuBackend.HOST_LIB_NAME).getAbsolutePath();
+        UmlGpuPreflightResult cached = HOST_UML_GPU_PREFLIGHT_CACHE.get(candidatePath);
+        if (cached == null) {
+            return null;
+        }
+        return UmlGpuCapabilityAdapter.assessPreLaunch(qaChannelEnabled, kernelProfile, true, cached);
+    }
+
+    private static java.util.Map<String, String> readGpuBackendManifest(Context appContext) {
+        try (InputStream in =
+                appContext
+                        .getAssets()
+                        .open(UmlKernelAssets.GpuBackend.BUNDLED_MANIFEST_FILE_NAME)) {
+            java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            int read;
+            while ((read = in.read(chunk)) >= 0) {
+                buffer.write(chunk, 0, read);
+            }
+            String text = new String(buffer.toByteArray(), StandardCharsets.UTF_8);
+            java.util.Map<String, String> digests = new java.util.LinkedHashMap<>();
+            for (String line : text.split("\\r?\\n")) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                    continue;
+                }
+                String[] parts = trimmed.split("\\s+", 2);
+                if (parts.length == 2) {
+                    digests.put(parts[1].trim(), parts[0].trim().toLowerCase(Locale.ROOT));
+                }
+            }
+            return digests;
+        } catch (IOException | RuntimeException ignored) {
+            return java.util.Collections.emptyMap();
+        }
+    }
+
+    private static UmlGpuPreflightResult runHostVulkanPreflight(
+            Context appContext, Path hostBinaryPath) {
+        try {
+            HostHardwareProfile profile = HostHardwareDetector.detect(appContext);
+            UmlGpuQuotaPolicy quotaPolicy =
+                    UmlGpuQuotaPolicy.forHostRamMb(profile.totalRamMb(), profile.availRamMb());
+            Path probeRuntimeDir = appContext.getFilesDir().toPath().resolve("uml-gpu-preflight");
+            Files.createDirectories(probeRuntimeDir);
+            UmlGpuBackendSupervisor supervisor =
+                    new UmlGpuBackendSupervisor(UmlGpuProcessFactory.systemDefault(), null);
+            return supervisor.preflight(
+                    hostBinaryPath,
+                    probeRuntimeDir,
+                    "host-preflight",
+                    "probe",
+                    quotaPolicy,
+                    UML_GPU_PREFLIGHT_TIMEOUT_MS);
+        } catch (UmlGpuQuotaPolicy.QuotaViolationException quotaFailure) {
+            return UmlGpuPreflightResult.unavailable(quotaFailure.getMessage());
+        } catch (IOException | RuntimeException failure) {
+            String msg = failure.getMessage();
+            return UmlGpuPreflightResult.unavailable(
+                    "Host Vulkan preflight failed"
+                            + (msg != null && !msg.isBlank() ? ": " + msg : ""));
+        }
+    }
 
     /** Configures the process-wide UML memory budget against Android host RAM and ride-along usage. */
     public static void configureProcessBudget(Context context) {
@@ -275,6 +441,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 StandaloneUmlPreflightProbe.forAndroid(
                                 appContext, profile, distroId, requireRootfsSeed)
                         .probe();
+        this.umlGpuPreLaunchEvaluator = (qa, profile) ->
+                evaluateHostUmlGpuPreLaunch(appContext, qa, profile);
+        this.umlGpuHostStateSupplier = null;
         this.seedInputSupplier = (parameters, distroId) ->
                 resolveProductionSeed(
                         appContext,
@@ -308,6 +477,35 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 channelsCloseTimeoutMs);
     }
 
+    /** Pure-JVM injectable constructor for W3-01 disposable HOSTFS contract tests with GPU seams. */
+    public UmlInstanceLauncher(
+            File nativeLibraryDir,
+            File filesDir,
+            UmlProcessFactory processFactory,
+            UmlRootReservationRegistry reservationRegistry,
+            UmlEphemeralRootFixture.TarSource tarSource,
+            LongSupplier monotonicNanos,
+            long stopGraceMs,
+            long forceWaitMs,
+            long channelsCloseTimeoutMs,
+            UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator,
+            Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier) {
+        this(
+                nativeLibraryDir,
+                filesDir,
+                processFactory,
+                reservationRegistry,
+                permissiveJvmBudget(),
+                new LoopbackEndpointRegistry(),
+                tarSource,
+                monotonicNanos,
+                stopGraceMs,
+                forceWaitMs,
+                channelsCloseTimeoutMs,
+                umlGpuPreLaunchEvaluator,
+                umlGpuHostStateSupplier);
+    }
+
     /** Pure-JVM injectable constructor for W3-04 multi-instance disposable HOSTFS tests. */
     public UmlInstanceLauncher(
             File nativeLibraryDir,
@@ -321,6 +519,36 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             long stopGraceMs,
             long forceWaitMs,
             long channelsCloseTimeoutMs) {
+        this(
+                nativeLibraryDir,
+                filesDir,
+                processFactory,
+                reservationRegistry,
+                instanceBudget,
+                endpointRegistry,
+                tarSource,
+                monotonicNanos,
+                stopGraceMs,
+                forceWaitMs,
+                channelsCloseTimeoutMs,
+                null,
+                null);
+    }
+
+    private UmlInstanceLauncher(
+            File nativeLibraryDir,
+            File filesDir,
+            UmlProcessFactory processFactory,
+            UmlRootReservationRegistry reservationRegistry,
+            UmlInstanceBudget instanceBudget,
+            LoopbackEndpointRegistry endpointRegistry,
+            UmlEphemeralRootFixture.TarSource tarSource,
+            LongSupplier monotonicNanos,
+            long stopGraceMs,
+            long forceWaitMs,
+            long channelsCloseTimeoutMs,
+            UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator,
+            Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier) {
         Objects.requireNonNull(nativeLibraryDir, "nativeLibraryDir");
         this.context = null;
         this.executableResolver = soName -> new File(nativeLibraryDir, soName).getAbsolutePath();
@@ -342,6 +570,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         this.clock = Clock.systemUTC();
         this.isolatedQaChannelAllowed = () -> true;
         this.preflightEvaluator = null;
+        this.umlGpuPreLaunchEvaluator = umlGpuPreLaunchEvaluator;
+        this.umlGpuHostStateSupplier = umlGpuHostStateSupplier;
     }
 
     /** Pure-JVM injectable constructor for W3-02 persistent ext4 ubd0 contract tests. */
@@ -433,6 +663,49 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             long channelsCloseTimeoutMs,
             BooleanSupplier isolatedQaChannelAllowed,
             ProfilePreflightEvaluator preflightEvaluator) {
+        this(
+                nativeLibraryDir,
+                filesDir,
+                processFactory,
+                reservationRegistry,
+                instanceBudget,
+                endpointRegistry,
+                instanceProvisioner,
+                seedInputSupplier,
+                instanceWriteLock,
+                instanceStore,
+                clock,
+                monotonicNanos,
+                stopGraceMs,
+                forceWaitMs,
+                channelsCloseTimeoutMs,
+                isolatedQaChannelAllowed,
+                preflightEvaluator,
+                null,
+                null);
+    }
+
+    /** Pure-JVM injectable constructor with explicit channel gate, preflight, and GPU seams. */
+    public UmlInstanceLauncher(
+            File nativeLibraryDir,
+            File filesDir,
+            UmlProcessFactory processFactory,
+            UmlRootReservationRegistry reservationRegistry,
+            UmlInstanceBudget instanceBudget,
+            LoopbackEndpointRegistry endpointRegistry,
+            UmlInstanceRootfsProvisioner instanceProvisioner,
+            SeedInputSupplier seedInputSupplier,
+            Object instanceWriteLock,
+            InstanceLifecycle.FileStore instanceStore,
+            Clock clock,
+            LongSupplier monotonicNanos,
+            long stopGraceMs,
+            long forceWaitMs,
+            long channelsCloseTimeoutMs,
+            BooleanSupplier isolatedQaChannelAllowed,
+            ProfilePreflightEvaluator preflightEvaluator,
+            UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator,
+            Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier) {
         Objects.requireNonNull(nativeLibraryDir, "nativeLibraryDir");
         this.context = null;
         this.executableResolver = soName -> new File(nativeLibraryDir, soName).getAbsolutePath();
@@ -455,6 +728,31 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         this.isolatedQaChannelAllowed =
                 Objects.requireNonNull(isolatedQaChannelAllowed, "isolatedQaChannelAllowed");
         this.preflightEvaluator = preflightEvaluator;
+        this.umlGpuPreLaunchEvaluator = umlGpuPreLaunchEvaluator;
+        this.umlGpuHostStateSupplier = umlGpuHostStateSupplier;
+    }
+
+    private UmlGpuCapabilityEvaluator.Assessment evaluateUmlGpuPreLaunch(
+            boolean qaChannelEnabled, UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
+        if (umlGpuPreLaunchEvaluator != null) {
+            UmlGpuCapabilityEvaluator.Assessment assessed =
+                    umlGpuPreLaunchEvaluator.evaluate(qaChannelEnabled, kernelProfile);
+            if (assessed != null) {
+                return assessed;
+            }
+        }
+        return UmlGpuCapabilityAdapter.assessPreLaunch(qaChannelEnabled, kernelProfile, false, null);
+    }
+
+    private UmlGpuBackendSupervisor.State resolveHostGpuState(
+            UmlGpuCapabilityEvaluator.Assessment preLaunch) {
+        if (umlGpuHostStateSupplier != null) {
+            UmlGpuBackendSupervisor.State supplied = umlGpuHostStateSupplier.get();
+            return supplied != null ? supplied : UmlGpuBackendSupervisor.State.UNAVAILABLE;
+        }
+        return (context != null && preLaunch != null && preLaunch.available())
+                ? UmlGpuBackendSupervisor.State.RUNNING
+                : UmlGpuBackendSupervisor.State.UNAVAILABLE;
     }
 
     private static UmlInstanceBudget permissiveJvmBudget() {
@@ -562,6 +860,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
             final UmlLaunchSpec spec;
             final String kernelProfileId;
+            final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunch;
+            final UmlGpuBackendSupervisor.State hostGpuSupervisorState;
+            final boolean userGpuEnabled = config.gpuAccelerationEnabled();
             if (persistentVolumeMode) {
                 UmlBootPlan plan = resolvePersistentBootPlan(
                         parameters, requestedDistroId, rootVolumePath);
@@ -694,6 +995,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 baseStageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_VERIFIED);
                 timeline.mark(LaunchTimeline.Stage.ASSETS_VERIFIED);
 
+                umlGpuPreLaunch = evaluateUmlGpuPreLaunch(
+                        isolatedQaChannelAllowed.getAsBoolean(), kernelProfile);
+                hostGpuSupervisorState = resolveHostGpuState(umlGpuPreLaunch);
+                boolean enableGuestGpu = UmlGpuCapabilityAdapter.shouldEnableGuestGpu(
+                        umlGpuPreLaunch, userGpuEnabled, hostGpuSupervisorState);
+
                 spec = UmlLaunchSpec.builder()
                         .kernelPath(binaries.kernelPath())
                         .stubExePath(binaries.stubExePath())
@@ -705,6 +1012,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .umInitPath(binaries.runtimeProfile().nativeInitPath())
                         .credsHostfsDir(bootCredsDir)
                         .runtimeDir(runtimeDir)
+                        .gpuAccelerationEnabled(enableGuestGpu)
                         .extraArgs(List.of("console=tty0"))
                         .build();
                 try {
@@ -759,6 +1067,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 baseStageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_VERIFIED);
                 timeline.mark(LaunchTimeline.Stage.ASSETS_VERIFIED);
 
+                umlGpuPreLaunch = evaluateUmlGpuPreLaunch(
+                        isolatedQaChannelAllowed.getAsBoolean(), kernelProfile);
+                hostGpuSupervisorState = resolveHostGpuState(umlGpuPreLaunch);
+                boolean enableGuestGpu = UmlGpuCapabilityAdapter.shouldEnableGuestGpu(
+                        umlGpuPreLaunch, userGpuEnabled, hostGpuSupervisorState);
+
                 spec = UmlLaunchSpec.builder()
                         .kernelPath(binaries.kernelPath())
                         .stubExePath(binaries.stubExePath())
@@ -767,6 +1081,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .smpKernel(smpKernel)
                         .ephemeralRootDir(ephemeralRootDir)
                         .runtimeDir(runtimeDir)
+                        .gpuAccelerationEnabled(enableGuestGpu)
                         .extraArgs(List.of("console=tty0"))
                         .build();
             }
@@ -822,7 +1137,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     kernelProfileId,
                     displayConnector,
                     parameters.bridgeToken,
-                    DesktopEntryPolicy::isQaDesktopEntryEnabled);
+                    DesktopEntryPolicy::isQaDesktopEntryEnabled,
+                    umlGpuPreLaunch,
+                    userGpuEnabled,
+                    hostGpuSupervisorState,
+                    true);
             registeredSession = session;
 
             try {
@@ -1488,6 +1807,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private volatile AudioHostRelay audioRelay;
         private volatile String audioConsumerSocketName;
         private volatile boolean desktopFeatureReady;
+        private final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunchAssessment;
+        private final boolean umlGpuUserEnabled;
+        private final UmlGpuBackendSupervisor.State umlGpuHostState;
+        private final AtomicReference<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuRuntimeVerdict =
+                new AtomicReference<>();
 
         Session(
                 String instanceId,
@@ -1591,6 +1915,60 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 RfbDisplayChannel.StreamConnector displayConnector,
                 String displayToken,
                 BooleanSupplier qaDesktopSwitchProvider) {
+            this(
+                    instanceId,
+                    generation,
+                    handle,
+                    network,
+                    ephemeralRootDir,
+                    reservationRegistry,
+                    reservation,
+                    instanceBudget,
+                    memoryLease,
+                    readinessTracker,
+                    timeline,
+                    baseStageTrace,
+                    monotonicNanos,
+                    forceWaitMs,
+                    channelsCloseTimeoutMs,
+                    terminateGraceMs,
+                    closeGraceMs,
+                    kernelProfile,
+                    displayConnector,
+                    displayToken,
+                    qaDesktopSwitchProvider,
+                    null,
+                    true,
+                    UmlGpuBackendSupervisor.State.RUNNING,
+                    false);
+        }
+
+        Session(
+                String instanceId,
+                String generation,
+                UmlProcessHandle handle,
+                UmlPasstNetwork network,
+                Path ephemeralRootDir,
+                UmlRootReservationRegistry reservationRegistry,
+                UmlRootReservationRegistry.Reservation reservation,
+                UmlInstanceBudget instanceBudget,
+                UmlInstanceBudget.MemoryLease memoryLease,
+                UmlReadinessTracker readinessTracker,
+                LaunchTimeline timeline,
+                LaunchStageObserver baseStageTrace,
+                LongSupplier monotonicNanos,
+                long forceWaitMs,
+                long channelsCloseTimeoutMs,
+                long terminateGraceMs,
+                long closeGraceMs,
+                String kernelProfile,
+                RfbDisplayChannel.StreamConnector displayConnector,
+                String displayToken,
+                BooleanSupplier qaDesktopSwitchProvider,
+                UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunchAssessment,
+                boolean umlGpuUserEnabled,
+                UmlGpuBackendSupervisor.State umlGpuHostState,
+                boolean initializeUmlGpuVerdict) {
             this.instanceId = instanceId;
             this.generation = generation;
             this.kernelProfile = kernelProfile;
@@ -1598,6 +1976,20 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             this.network = network;
             this.ephemeralRootDir = ephemeralRootDir;
             this.readinessTracker = readinessTracker;
+            this.umlGpuPreLaunchAssessment = umlGpuPreLaunchAssessment;
+            this.umlGpuUserEnabled = umlGpuUserEnabled;
+            this.umlGpuHostState =
+                    umlGpuHostState != null
+                            ? umlGpuHostState
+                            : UmlGpuBackendSupervisor.State.UNAVAILABLE;
+            if (initializeUmlGpuVerdict) {
+                this.umlGpuRuntimeVerdict.set(
+                        UmlGpuCapabilityAdapter.assessRuntime(
+                                this.umlGpuPreLaunchAssessment,
+                                this.umlGpuUserEnabled,
+                                this.umlGpuHostState,
+                                null));
+            }
             this.timeline = timeline;
             this.monotonicNanos = monotonicNanos;
             this.channelsCloseTimeoutMs = channelsCloseTimeoutMs;
@@ -1650,6 +2042,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private void closeChannelsQuietly() {
             closed.set(true);
             desktopFeatureReady = false;
+            umlGpuRuntimeVerdict.set(null);
             AudioHostRelay relay = audioRelay;
             audioRelay = null;
             audioConsumerSocketName = null;
@@ -1775,6 +2168,24 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         @Override
         public void markDesktopFeatureReady(boolean ready) {
             this.desktopFeatureReady = ready;
+        }
+
+        @Override
+        public UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuRuntimeVerdict() {
+            return umlGpuRuntimeVerdict.get();
+        }
+
+        @Override
+        public void updateUmlGpuRuntimeReceipt(UmlGpuRuntimeReceipt receipt) {
+            if (closed.get()) {
+                return;
+            }
+            umlGpuRuntimeVerdict.set(
+                    UmlGpuCapabilityAdapter.assessRuntime(
+                            umlGpuPreLaunchAssessment,
+                            umlGpuUserEnabled,
+                            umlGpuHostState,
+                            receipt));
         }
 
         @Override

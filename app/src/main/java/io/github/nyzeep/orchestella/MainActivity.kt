@@ -1051,11 +1051,24 @@ class MainActivity : AppCompatActivity() {
         distroRuntimeRecommendations = emptyMap()
         runtimeRecommendationRefresh = lifecycleScope.launch {
             val distroIds = DistroCatalogRegistry.getInstance().listAll().map { it.id() }
+            val umlGpuAssessment = withContext(Dispatchers.IO) {
+                UmlInstanceLauncher.evaluateHostUmlGpuPreLaunch(
+                    applicationContext,
+                    io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                )
+            }
             distroRuntimeRecommendations = WizardController.recommendExecutionStrategies(applicationContext, distroIds)
                 .mapValues { (_, recommendation) ->
                     DistroRuntimeRecommendation(
                         ExecutionStrategyPresentation.forStrategy(
-                            recommendation.strategy, recommendation.kernelProfile, recommendation.matrix,
+                            recommendation.strategy,
+                            recommendation.kernelProfile,
+                            recommendation.matrix,
+                            umlGpuAssessment = if (recommendation.strategy == ExecutionStrategy.USER_MODE_KERNEL) {
+                                umlGpuAssessment
+                            } else {
+                                null
+                            },
                         ),
                         recommendation.reason,
                     )
@@ -1440,6 +1453,7 @@ class MainActivity : AppCompatActivity() {
             ),
             guestIp = guestIp,
             session = session,
+            umlGpuVerdict = session?.umlGpuRuntimeVerdict(),
         )
     }
 

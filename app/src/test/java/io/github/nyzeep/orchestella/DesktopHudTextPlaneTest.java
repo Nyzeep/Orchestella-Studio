@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import org.junit.Test;
 
 /**
@@ -102,5 +104,58 @@ public final class DesktopHudTextPlaneTest {
         DesktopHudTextPlane plane = new DesktopHudTextPlane();
         assertEquals(DesktopHudController.composeStatusSuffix("实例未运行"),
                 plane.composeTickText(null, "实例未运行"));
+    }
+
+    @Test
+    public void umlGpuVerdictProjectsActiveVersionsAndHonestFallbackReasons() {
+        UmlGpuCapabilityEvaluator.Assessment preLaunch = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3");
+        UmlGpuCapabilityEvaluator.RuntimeVerdict activeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("vulkan-zink", "4.5", "1.3.275", true, "", true, true));
+        UmlGpuCapabilityEvaluator.RuntimeVerdict lavapipeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("lavapipe", "4.5", "1.3.0", true, "NONE", true, true));
+        UmlGpuCapabilityEvaluator.RuntimeVerdict disabledVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, false, null);
+
+        String activeSuffix = DesktopHudTextPlane.composeStatusSuffix("已连接", true, activeVerdict);
+        assertEquals(
+                "\nRFB 显示通路 · 已连接\nGPU 硬件加速 (Vulkan/Zink) · GL 4.5 / Vulkan 1.3.275",
+                activeSuffix);
+
+        String fallbackSuffix = DesktopHudTextPlane.composeStatusSuffix("已连接", false, lavapipeVerdict);
+        assertTrue(fallbackSuffix.contains("2D 回退 (llvmpipe)"));
+        assertTrue(fallbackSuffix.contains("已拒绝 CPU 软渲染"));
+        assertFalse(fallbackSuffix.contains("GPU 硬件加速"));
+        assertFalse("Internal reason tokens must not leak into user HUD",
+                fallbackSuffix.toLowerCase(java.util.Locale.ROOT).contains("backend"));
+
+        String disabledSuffix = DesktopHudTextPlane.composeStatusSuffix("已连接", false, disabledVerdict);
+        assertTrue(disabledSuffix.contains("2D 回退 (llvmpipe)"));
+        assertTrue(disabledSuffix.contains("已手动关闭加速"));
+        assertFalse(disabledSuffix.contains("GPU 硬件加速"));
+
+        UmlGpuCapabilityEvaluator.Assessment missingComponent = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                true, true, false, "", false, "未打包");
+        UmlGpuCapabilityEvaluator.RuntimeVerdict missingVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                missingComponent, true, null);
+        String missingSuffix = DesktopHudTextPlane.composeStatusSuffix("已连接", false, missingVerdict);
+        assertTrue(missingSuffix.contains("2D 回退 (llvmpipe)"));
+        assertTrue(missingSuffix.contains("未内置图形加速组件"));
+        assertFalse("Must not expose implementation term BACKEND in user copy",
+                missingSuffix.toUpperCase(java.util.Locale.ROOT).contains("BACKEND"));
+
+        DesktopHudTextPlane plane = new DesktopHudTextPlane();
+        plane.setUmlGpuVerdict(activeVerdict);
+        String tick1 = plane.composeTickText(BADGE, "已连接");
+        assertTrue(tick1.contains("GPU 硬件加速 (Vulkan/Zink) · GL 4.5 / Vulkan 1.3.275"));
+        assertNull("unchanged tick with same verdict must be diff-gated",
+                plane.composeTickText(BADGE, "已连接"));
+
+        plane.setUmlGpuVerdict(lavapipeVerdict);
+        String tick2 = plane.composeTickText(BADGE, "已连接");
+        assertTrue(tick2.contains("2D 回退 (llvmpipe)"));
+        assertFalse(tick2.contains("GPU 硬件加速"));
     }
 }

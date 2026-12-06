@@ -49,7 +49,7 @@ class InstanceCreationWizardModel(
         const val DRAFT_SCHEMA = "1"
         private val DRAFT_KEYS = setOf("schema", "step", "distro", "version", "diskGb", "cpu", "ram",
             "mirror", "autoUpdate", "username", "hostname", "sudo", "desktop", "podman", "editor",
-            "creating", "executionStrategy")
+            "creating", "executionStrategy", "umlGpuOverride")
 
         /** Restores safe choices only, against today's catalog and host budgets. Never starts work. */
         @JvmStatic
@@ -79,6 +79,13 @@ class InstanceCreationWizardModel(
             val executionStrategy = if (strategyRaw.isEmpty()) null else {
                 FullLinuxContract.ExecutionStrategy.valueOf(strategyRaw)
             }
+            val umlGpuOverrideRaw = text("umlGpuOverride")
+            val umlGpuOverride: Boolean? = when (umlGpuOverrideRaw) {
+                "" -> null
+                "true" -> true
+                "false" -> false
+                else -> throw IllegalArgumentException("草稿选项无效，请重新确认创建配置。")
+            }
             val model = InstanceCreationWizardModel(distro, text("version"), profile,
                 CreationStep.valueOf(text("step")))
             model.setCustomDiskSizeGb(disk)
@@ -88,6 +95,9 @@ class InstanceCreationWizardModel(
             model.setAutoUpdateOnFirstBoot(flag("autoUpdate"))
             model.updateGuestIdentityDraft(username, hostname, flag("sudo"))
             model.selectExecutionStrategy(executionStrategy)
+            if (umlGpuOverride != null) {
+                model.setUmlGpuAccelerationEnabled(umlGpuOverride)
+            }
             model.setOptionalProfiles(flag("desktop"), flag("podman"), flag("editor"))
             model.setCreating(flag("creating"))
             return model
@@ -174,8 +184,19 @@ class InstanceCreationWizardModel(
     var selectedExecutionStrategy: FullLinuxContract.ExecutionStrategy? = null
         private set
 
+    /**
+     * Optional user override for W04-08 UML GPU acceleration toggle in the hardware step.
+     * Null follows {@code UmlGpuCapabilityEvaluator.Assessment.defaultEnabled()}.
+     */
+    var umlGpuAccelerationOverride: Boolean? = null
+        private set
+
     fun selectExecutionStrategy(strategy: FullLinuxContract.ExecutionStrategy?) {
         selectedExecutionStrategy = strategy
+    }
+
+    fun setUmlGpuAccelerationEnabled(enabled: Boolean) {
+        umlGpuAccelerationOverride = enabled
     }
 
     fun setUserConfig(config: io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig) {
@@ -216,7 +237,8 @@ class InstanceCreationWizardModel(
         "username" to guestUsernameDraft, "hostname" to guestHostnameDraft, "sudo" to guestSudoDraft.toString(),
         "desktop" to desktopSelected.toString(), "podman" to podmanSelected.toString(),
         "editor" to editorSelected.toString(), "creating" to isCreating.toString(),
-        "executionStrategy" to (selectedExecutionStrategy?.name ?: "")
+        "executionStrategy" to (selectedExecutionStrategy?.name ?: ""),
+        "umlGpuOverride" to (umlGpuAccelerationOverride?.toString() ?: "")
     )
 
     var isCreating: Boolean = false

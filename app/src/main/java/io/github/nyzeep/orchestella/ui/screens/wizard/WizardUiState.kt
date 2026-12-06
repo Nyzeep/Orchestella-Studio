@@ -11,6 +11,7 @@ import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
@@ -273,6 +274,7 @@ data class WizardUiState(
             // values in the wizard so a multi-core request on the UP profile stops being a
             // silent observation-only number.
             val cpuUmlNotice = cpuUmlNoticeFor(executionStrategy, model.distroId)
+            val umlGpu = umlGpuToggleUi(model, facts, executionStrategy)
             return HardwareUi(
                 cpuCores = cpuCores,
                 cpuMax = model.hardwareProfile.totalCores().coerceAtLeast(1),
@@ -287,7 +289,62 @@ data class WizardUiState(
                 badge = badge,
                 needsAuthEntry = avfUi.needsAuthEntry,
                 executionStrategy = executionStrategy,
+                umlGpu = umlGpu,
             )
+        }
+
+        private fun umlGpuToggleUi(
+            model: InstanceCreationWizardModel,
+            facts: WizardFacts,
+            executionStrategy: ExecutionStrategyUi?,
+        ): UmlGpuToggleUi? {
+            if (executionStrategy?.selectedStrategy != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+                return null
+            }
+            val isFullProfile = executionStrategy.resolvedUmlKernelProfile ==
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+            val assessment = facts.umlGpuCapability
+            if (isFullProfile && assessment != null && assessment.available()) {
+                val checked = model.umlGpuAccelerationOverride ?: assessment.defaultEnabled()
+                val subtitle = if (checked) {
+                    assessment.statusBadgeText()
+                } else {
+                    "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（已手动关闭）"
+                }
+                return UmlGpuToggleUi(
+                    enabled = true,
+                    checked = checked,
+                    label = assessment.toggleLabel(),
+                    subtitle = subtitle,
+                    assessment = assessment,
+                )
+            }
+            val fallbackReason = when {
+                !isFullProfile -> UmlGpuCapabilityEvaluator.FALLBACK_REASON_FULL_PROFILE_REQUIRED
+                assessment != null -> assessment.fallbackReason()
+                else -> UmlGpuCapabilityEvaluator.FALLBACK_REASON_HOST_VULKAN_UNAVAILABLE
+            }
+            return UmlGpuToggleUi(
+                enabled = false,
+                checked = false,
+                label = UmlGpuCapabilityEvaluator.TOGGLE_LABEL,
+                subtitle = "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（${umlGpuFallbackCopy(fallbackReason)}）",
+                assessment = assessment,
+            )
+        }
+
+        private fun umlGpuFallbackCopy(reason: String?): String = when (reason?.trim()) {
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_QA_CHANNEL_REQUIRED -> "需 4 KB QA 隔离通道"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_FULL_PROFILE_REQUIRED -> "需使用 UML 完整档"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_BACKEND_NOT_BUNDLED -> "宿主 Vulkan 加速组件未打包"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_CPU_SOFTWARE_RENDERER_REJECTED ->
+                "检测到 CPU 软件渲染，已诚实回退"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_USER_DISABLED -> "已手动关闭"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_PENDING_GUEST_PROBE -> "等待 Guest 图形探测回执"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_RUNTIME_FALLBACK -> "运行时已自动回退"
+            UmlGpuCapabilityEvaluator.FALLBACK_REASON_HOST_VULKAN_UNAVAILABLE, "", null ->
+                "宿主 Vulkan 预检未就绪"
+            else -> "运行时已自动回退"
         }
 
         private data class StrategyProjection(
@@ -773,6 +830,8 @@ data class WizardFacts(
     val isolatedQaFullProfileEnabled: Boolean = false,
     val distroCandidateValidationEnabled: Boolean = false,
     val cpuCoresEdited: Boolean = false,
+    /** W04-08：UML 宿主 Vulkan 预检能力评估；null 表示 fail-closed 不可用（保持既有快照零漂移）。 */
+    val umlGpuCapability: UmlGpuCapabilityEvaluator.Assessment? = null,
 )
 
 data class StorageUi(
@@ -821,6 +880,17 @@ data class HardwareUi(
     val needsAuthEntry: Boolean,
     /** 执行策略准入与能力矩阵；发行版、硬件和启动步共用。 */
     val executionStrategy: ExecutionStrategyUi? = null,
+    /** W04-08：仅选中 USER_MODE_KERNEL 策略时投影的 UML GPU 硬件加速开关；QEMU/AVF 为 null。 */
+    val umlGpu: UmlGpuToggleUi? = null,
+)
+
+/** W04-08：向导硬件步 UML GPU 硬件加速开关的只读投影。 */
+data class UmlGpuToggleUi(
+    val enabled: Boolean,
+    val checked: Boolean,
+    val label: String,
+    val subtitle: String,
+    val assessment: UmlGpuCapabilityEvaluator.Assessment? = null,
 )
 
 /**

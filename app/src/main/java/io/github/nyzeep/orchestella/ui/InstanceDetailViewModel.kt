@@ -10,6 +10,7 @@ import io.github.nyzeep.orchestella.InstanceActionSafety
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
@@ -250,8 +251,13 @@ class InstanceDetailViewModel(
             ?: launchDiagnostic?.resolvedStrategy()
             ?: identity.strategy().strategy()
         val capabilityMatrix = liveMatrix ?: ExecutionStrategyPresentation.baselineMatrixFor(effectiveStrategy)
+        val liveUmlGpuVerdict = if (isRunning && effectiveStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            liveSession?.umlGpuRuntimeVerdict()
+        } else {
+            null
+        }
         val runtimeIdentity = ExecutionStrategyPresentation.presentInstance(
-            instance, liveMatrix, liveSession?.kernelProfile(),
+            instance, liveMatrix, liveSession?.kernelProfile(), liveUmlGpuVerdict,
         )
         val executionStrategyLabel = ExecutionStrategyPresentation.strategyBindingLabel(identity, runtimeIdentity)
         val rootVolumeFormatLabel = ExecutionStrategyPresentation.rootVolumeFormatLabel(identity.volumeFormat())
@@ -266,10 +272,16 @@ class InstanceDetailViewModel(
                 instance.kernelProfile(),
                 isolatedQaFullProfileEnabled,
             ).isNotEmpty()
-        val unsupportedSummary = if (unverified.isNotEmpty() && !allowsDesktopEntry) {
-            "当前策略未声明能力：${unverified.joinToString("、")}"
-        } else {
-            "${capabilityMatrix.graphicsBadge()} · ${capabilityMatrix.gpuBadge()}"
+        val unsupportedSummary = when {
+            liveUmlGpuVerdict != null &&
+                (liveUmlGpuVerdict.hardwareAccelerated() ||
+                    liveUmlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK ||
+                    liveUmlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED) ->
+                "${capabilityMatrix.graphicsBadge()} · ${liveUmlGpuVerdict.statusBadgeText()}"
+            unverified.isNotEmpty() && !allowsDesktopEntry ->
+                "当前策略未声明能力：${unverified.joinToString("、")}"
+            else ->
+                "${capabilityMatrix.graphicsBadge()} · ${capabilityMatrix.gpuBadge()}"
         }
         val recoveryGuidance = launchDiagnostic?.recoveryGuidance()?.takeIf { it.isNotBlank() }
             ?: launchDiagnostic?.takeIf {

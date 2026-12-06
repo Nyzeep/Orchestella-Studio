@@ -84,6 +84,12 @@ public final class UmlShellAssetUpgraderTest {
 
         assertEquals("UPDATED", runGuestRefresh(root, bundle));
         assertEquals(UmlGuestShellAssets.profileLoader(), Files.readString(legacyStub));
+        assertEquals(
+                UmlGuestShellAssets.profileGraphicsLoader(),
+                Files.readString(root.resolve("etc/profile.d/10-orchestella-graphics.sh")));
+        assertEquals(
+                UmlGuestShellAssets.graphics(),
+                Files.readString(root.resolve("etc/orchestella/shell/10-orchestella-graphics.sh")));
         assertEquals("alias gs='git status'\n", Files.readString(bashrc));
         Path stamp = root.resolve("etc/orchestella/shell/" + UmlGuestShellAssets.STAMP_FILE);
         assertEquals(UmlShellAssetUpgrader.stampBody(), Files.readString(stamp));
@@ -255,6 +261,11 @@ public final class UmlShellAssetUpgraderTest {
                 Files.readString(legacyStub, StandardCharsets.UTF_8));
         assertTrue(Files.isRegularFile(
                 root.resolve("etc/profile.d/00-orchestella-env.sh")));
+        assertEquals(
+                UmlGuestShellAssets.profileGraphicsLoader(),
+                Files.readString(
+                        root.resolve("etc/profile.d/10-orchestella-graphics.sh"),
+                        StandardCharsets.UTF_8));
         for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
             Path installed = root.resolve("etc/orchestella/shell/" + asset.fileName());
             assertTrue("bundle asset must be installed: " + installed, Files.isRegularFile(installed));
@@ -406,16 +417,18 @@ public final class UmlShellAssetUpgraderTest {
         for (String relative : List.of(
                 "etc/orchestella/shell/orchestella-prompt.sh",
                 "etc/orchestella/shell/00-orchestella-env.sh",
+                "etc/orchestella/shell/10-orchestella-graphics.sh",
                 "etc/orchestella/shell/20-orchestella-terminal-integration.sh",
                 "etc/orchestella/shell/aliases.sh",
                 "etc/profile.d/00-orchestella-env.sh",
+                "etc/profile.d/10-orchestella-graphics.sh",
                 "etc/profile.d/20-orchestella-terminal-integration.sh")) {
             assertTrue("stamp must record " + relative, stamp.contains("\n" + relative + "=")
                     || stamp.startsWith(relative + "="));
         }
         assertTrue("stamp must carry the bundle version", stamp.startsWith("version="));
         assertEquals("every managed path must appear exactly once",
-                6, stamp.lines().filter(line -> line.contains("=") && !line.startsWith("version=")).count());
+                8, stamp.lines().filter(line -> line.contains("=") && !line.startsWith("version=")).count());
     }
 
     @Test

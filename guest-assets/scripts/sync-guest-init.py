@@ -26,6 +26,10 @@ functions = (assets / "initramfs/runtime-functions.sh").read_text(encoding="utf-
 terminal_hook = (assets / "shell/20-orchestella-terminal-integration.sh").read_text(encoding="utf-8")
 shell_prompt = (assets / "shell/orchestella-prompt.sh").read_text(encoding="utf-8")
 shell_aliases = (assets / "shell/aliases.sh").read_text(encoding="utf-8")
+shell_graphics_path = assets / "shell/10-orchestella-graphics.sh"
+shell_graphics = shell_graphics_path.read_text(encoding="utf-8")
+shell_graphics_bytes = shell_graphics.encode("utf-8")
+shell_droidlayer_graphics_path = assets / "shell/10-droidlayer-graphics.sh"
 functions += ("\ninstall_guest_terminal_integration() {\n"
               '    mkdir -p "$1/etc/orchestella/shell"\n'
               '    cat > "$1/etc/orchestella/shell/20-orchestella-terminal-integration.sh" <<\'ORCHESTELLA_TERMINAL_HOOK_EOF\'\n'
@@ -104,6 +108,12 @@ aliases_anchor = '    cat > "$target_root/etc/orchestella/shell/aliases.sh" <<\'
 aliases_offset = updated.index(aliases_anchor) + len(aliases_anchor)
 aliases_finish = updated.index("\nEOF\n", aliases_offset)
 updated = updated[:aliases_offset] + shell_aliases.rstrip("\n") + updated[aliases_finish:]
+# Graphics probe script is also a single canonical asset shared across initramfs,
+# guest-assets/shell, and app/src/main/assets/shell (W04-08).
+graphics_anchor = '    cat > "$target_root/etc/profile.d/10-orchestella-graphics.sh" <<\'EOF\'\n'
+graphics_offset = updated.index(graphics_anchor) + len(graphics_anchor)
+graphics_finish = updated.index("\nEOF\n", graphics_offset)
+updated = updated[:graphics_offset] + shell_graphics.rstrip("\n") + updated[graphics_finish:]
 # Terminal worker owns the hook source; this module only embeds and sources its exact bytes.
 hook_start = "# ORCHESTELLA_TERMINAL_PROFILE_BEGIN\n"
 hook_end = "# ORCHESTELLA_TERMINAL_PROFILE_END\n"
@@ -122,7 +132,19 @@ else:
 entry_start = updated.index(entry_marker)
 entry = (assets / "initramfs/runtime-entry.sh").read_text(encoding="utf-8")
 updated = updated[:entry_start] + entry_marker + entry + "# ORCHESTELLA_RUNTIME_ENTRY_END\n"
+app_shell_dir = assets.parent / "app/src/main/assets/shell"
+app_graphics_path = app_shell_dir / "10-orchestella-graphics.sh"
+app_droidlayer_graphics_path = app_shell_dir / "10-droidlayer-graphics.sh"
 if options.prepare_resource:
+    if shell_graphics_path.read_bytes() != shell_graphics_bytes:
+        raise SystemExit("guest-assets/shell/10-orchestella-graphics.sh must use LF line endings")
+    if not shell_droidlayer_graphics_path.is_file() or shell_droidlayer_graphics_path.read_bytes() != shell_graphics_bytes:
+        raise SystemExit("guest-assets/shell/10-droidlayer-graphics.sh is out of sync")
+    if app_shell_dir.is_dir():
+        if not app_graphics_path.is_file() or app_graphics_path.read_bytes() != shell_graphics_bytes:
+            raise SystemExit("app/src/main/assets/shell/10-orchestella-graphics.sh is out of sync")
+        if not app_droidlayer_graphics_path.is_file() or app_droidlayer_graphics_path.read_bytes() != shell_graphics_bytes:
+            raise SystemExit("app/src/main/assets/shell/10-droidlayer-graphics.sh is out of sync")
     if source.read_bytes() != updated.encode("utf-8"):
         raise SystemExit("guest-init canonical runtime modules are out of sync")
     resource.parent.mkdir(parents=True, exist_ok=True)
@@ -137,14 +159,28 @@ if options.prepare_resource:
             temporary.unlink(missing_ok=True)
     print("GUEST_INIT_RESOURCE_PREPARED")
 elif options.check:
+    if shell_graphics_path.read_bytes() != shell_graphics_bytes:
+        raise SystemExit("guest-assets/shell/10-orchestella-graphics.sh must use LF line endings")
+    if not shell_droidlayer_graphics_path.is_file() or shell_droidlayer_graphics_path.read_bytes() != shell_graphics_bytes:
+        raise SystemExit("guest-assets/shell/10-droidlayer-graphics.sh is out of sync")
     if source.read_bytes() != updated.encode("utf-8"):
         raise SystemExit("guest-init canonical runtime modules are out of sync")
+    if app_shell_dir.is_dir():
+        if not app_graphics_path.is_file() or app_graphics_path.read_bytes() != shell_graphics_bytes:
+            raise SystemExit("app/src/main/assets/shell/10-orchestella-graphics.sh is out of sync")
+        if not app_droidlayer_graphics_path.is_file() or app_droidlayer_graphics_path.read_bytes() != shell_graphics_bytes:
+            raise SystemExit("app/src/main/assets/shell/10-droidlayer-graphics.sh is out of sync")
     if not resource.is_file():
         raise SystemExit("guest-init APK template is missing; run --prepare-resource first")
     if resource.read_bytes() != updated.encode("utf-8"):
         raise SystemExit("guest-init APK template bytes are out of sync")
     print("GUEST_INIT_TEMPLATE_SYNC_OK")
 else:
+    shell_droidlayer_graphics_path.write_text(shell_graphics, encoding="utf-8", newline="\n")
     source.write_text(updated, encoding="utf-8", newline="\n")
+    resource.parent.mkdir(parents=True, exist_ok=True)
     resource.write_text(updated, encoding="utf-8", newline="\n")
+    if app_shell_dir.is_dir():
+        app_graphics_path.write_text(shell_graphics, encoding="utf-8", newline="\n")
+        app_droidlayer_graphics_path.write_text(shell_graphics, encoding="utf-8", newline="\n")
     print("GUEST_INIT_TEMPLATES_UPDATED")

@@ -19,6 +19,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import androidx.activity.ComponentActivity;
 import com.google.android.material.button.MaterialButton;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
@@ -80,10 +81,12 @@ public class DesktopActivity extends ComponentActivity
         hudController = new DesktopHudController(this, this,
                 () -> session != null ? session.displayStatus() : "实例未运行",
                 DesktopHudController.onHandler(uiHandler), matrix);
-        hudController.setRuntimeContext(
-                resolveRuntimeIdentity(matrix),
-                resolveEncodingLabel(),
-                matrix.supportsGpuAcceleration());
+        refreshHudRuntimeContext();
+        sessionCoordinator.setUmlGpuVerdictListener(verdict -> uiHandler.post(() -> {
+            if (!isFinishing() && !isDestroyed()) {
+                refreshHudRuntimeContext();
+            }
+        }));
         hudController.setSurfaceView(surfaceController.view());
         peripheralController = new DesktopPeripheralController(this, session, bridgeClient, bridgeToken,
                 target -> DesktopControlClient.of(target.bridgeClient()));
@@ -215,11 +218,27 @@ public class DesktopActivity extends ComponentActivity
     }
 
     private ExecutionStrategyPresentation.RuntimeIdentity resolveRuntimeIdentity(
-            FullLinuxContract.CapabilityMatrix matrix) {
+            FullLinuxContract.CapabilityMatrix matrix,
+            UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
         return ExecutionStrategyPresentation.forStrategy(
                 matrix.executionStrategy(),
                 session != null ? session.kernelProfile() : null,
-                matrix);
+                matrix,
+                umlGpuVerdict);
+    }
+
+    private void refreshHudRuntimeContext() {
+        if (hudController == null) {
+            return;
+        }
+        FullLinuxContract.CapabilityMatrix matrix = resolveCapabilityMatrix();
+        UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict =
+                session != null ? session.umlGpuRuntimeVerdict() : null;
+        hudController.setRuntimeContext(
+                resolveRuntimeIdentity(matrix, umlGpuVerdict),
+                resolveEncodingLabel(),
+                matrix.supportsGpuAcceleration(),
+                umlGpuVerdict);
     }
 
     private String resolveEncodingLabel() {
@@ -294,11 +313,7 @@ public class DesktopActivity extends ComponentActivity
                 peripheralController.detachDisplayChannel();
             }
         }
-        FullLinuxContract.CapabilityMatrix matrix = resolveCapabilityMatrix();
-        hudController.setRuntimeContext(
-                resolveRuntimeIdentity(matrix),
-                resolveEncodingLabel(),
-                matrix.supportsGpuAcceleration());
+        refreshHudRuntimeContext();
         hudController.start();
         peripheralController.onForeground();
     }

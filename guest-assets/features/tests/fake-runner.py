@@ -64,6 +64,15 @@ def systemctl_fixture(service_args):
         if name.startswith("user@"):
             path("/run/user/1000").mkdir(parents=True, exist_ok=True)
         if name == "orchestella-desktop-compositor.service":
+            if fixture.get("fail_hw_compositor"):
+                unit_files = list(path("/home").glob("*/.config/systemd/user/orchestella-desktop-compositor.service"))
+                unit_text = unit_files[0].read_text(encoding="utf-8") if unit_files else ""
+                if "WLR_RENDERER=gles2" in unit_text or "WLR_RENDERER=vulkan" in unit_text:
+                    services[name] = False
+                    fixture["services"] = services
+                    store(root / "fixture.json", fixture)
+                    print("synthetic hardware compositor failed to initialize")
+                    sys.exit(1)
             path("/run/user/1000/wayland-0").touch()
             store(path("/run/user/1000/orchestella/desktop-clients.json"), {"display": "wayland-0", "foot": 1, "waybar": 2})
         if name == "orchestella-desktop-wayvnc.service":

@@ -5,6 +5,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy;
@@ -152,5 +154,61 @@ public final class DesktopHudControllerTest {
         // A tick that raced past stop must be inert (isHudUpdating already false).
         scheduler.posted.get(0).run();
         assertTrue(scheduler.delayed.isEmpty());
+    }
+
+    @Test
+    public void runtimeContextWithUmlGpuVerdictUpdatesOverlayAndTextPlaneHonestly() {
+        RecordingScheduler scheduler = new RecordingScheduler();
+        FixedHost host = new FixedHost();
+        CapabilityMatrix umlMatrix = CapabilityMatrix.from(
+                SessionCapabilities.builder(ExecutionStrategy.USER_MODE_KERNEL)
+                        .terminal(true)
+                        .bridge(true)
+                        .display(SessionCapabilities.DisplayTransport.RFB)
+                        .build());
+        DesktopHudOverlay overlay = new DesktopHudOverlay(null, umlMatrix);
+        overlay.setCollapsed(true);
+        DesktopHudController controller = new DesktopHudController(
+                host, () -> "已连接", scheduler, overlay, null, null);
+        WaylandSurfaceController.HudBadgeInfo info = new WaylandSurfaceController.HudBadgeInfo(
+                60, DisplayChannel.ConnectionState.CONNECTED, 1080, 2400, 1920, 1080, 10L, 0L, 1.0);
+
+        UmlGpuCapabilityEvaluator.Assessment preLaunch = UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3");
+        UmlGpuCapabilityEvaluator.RuntimeVerdict activeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("vulkan-zink", "4.5", "1.3.275", true, "", true, true));
+        ExecutionStrategyPresentation.RuntimeIdentity activeIdentity =
+                ExecutionStrategyPresentation.forStrategy(
+                        ExecutionStrategy.USER_MODE_KERNEL, "full-smp-arm64", umlMatrix, activeVerdict);
+
+        controller.setRuntimeContext(activeIdentity, "ZRLE", false, activeVerdict);
+        assertEquals("UML · Wayland · ZRLE · Vulkan/Zink · 60 FPS", overlay.formatBadge(info));
+        assertTrue(controller.statusSuffixForCurrentContext("已连接")
+                .contains("GPU 硬件加速 (Vulkan/Zink) · GL 4.5 / Vulkan 1.3.275"));
+
+        // Changing encoding label preserves the live UML GPU verdict.
+        controller.setEncodingLabel("Raw");
+        assertEquals("UML · Wayland · Raw · Vulkan/Zink · 60 FPS", overlay.formatBadge(info));
+
+        // Transitioning to software fallback (forged lavapipe) drops GPU claims everywhere.
+        UmlGpuCapabilityEvaluator.RuntimeVerdict lavapipeVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, true,
+                new UmlGpuRuntimeReceipt("lavapipe", "4.5", "1.3.0", true, "NONE", true, true));
+        controller.setRuntimeContext(activeIdentity, "ZRLE", true, lavapipeVerdict);
+        assertEquals("UML · Wayland · ZRLE · 2D (llvmpipe) · 60 FPS", overlay.formatBadge(info));
+        String fallbackSuffix = controller.statusSuffixForCurrentContext("已连接");
+        assertTrue(fallbackSuffix.contains("2D 回退 (llvmpipe)"));
+        assertFalse(fallbackSuffix.contains("GPU 硬件加速"));
+
+        // Transitioning to DISABLED shows honest 2D fallback with localized user-disabled copy.
+        UmlGpuCapabilityEvaluator.RuntimeVerdict disabledVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(
+                preLaunch, false, null);
+        controller.setRuntimeContext(activeIdentity, "ZRLE", false, disabledVerdict);
+        assertEquals("UML · Wayland · ZRLE · 2D (llvmpipe) · 60 FPS", overlay.formatBadge(info));
+        String disabledSuffix = controller.statusSuffixForCurrentContext("已连接");
+        assertTrue(disabledSuffix.contains("2D 回退 (llvmpipe)"));
+        assertTrue(disabledSuffix.contains("已手动关闭加速"));
+        assertFalse(disabledSuffix.contains("GPU 硬件加速"));
     }
 }

@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella;
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import java.util.Locale;
@@ -23,19 +24,38 @@ public final class DesktopHudFormatter {
         private final String displayProtocol;
         private final String encodingLabel;
         private final boolean gpuAccelerated;
+        private final UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict;
 
         public RuntimeContext(
                 String engineLabel,
                 String displayProtocol,
                 String encodingLabel,
                 boolean gpuAccelerated) {
+            this(engineLabel, displayProtocol, encodingLabel, gpuAccelerated, null);
+        }
+
+        public RuntimeContext(
+                String engineLabel,
+                String displayProtocol,
+                String encodingLabel,
+                boolean gpuAccelerated,
+                UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
             this.engineLabel = (engineLabel == null || engineLabel.trim().isEmpty())
                     ? "未知引擎" : engineLabel.trim();
             this.displayProtocol = (displayProtocol == null || displayProtocol.trim().isEmpty())
                     ? "Wayland" : displayProtocol.trim();
             this.encodingLabel = (encodingLabel == null || encodingLabel.trim().isEmpty())
                     ? "Raw" : encodingLabel.trim();
-            this.gpuAccelerated = gpuAccelerated;
+            this.umlGpuVerdict = umlGpuVerdict;
+            if (umlGpuVerdict != null) {
+                this.gpuAccelerated = gpuAccelerated
+                        && umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE
+                        && umlGpuVerdict.hardwareAccelerated()
+                        && umlGpuVerdict.tier().isHardwareAccelerated()
+                        && !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(umlGpuVerdict.renderer());
+            } else {
+                this.gpuAccelerated = gpuAccelerated;
+            }
         }
 
         public String engineLabel() {
@@ -54,12 +74,31 @@ public final class DesktopHudFormatter {
             return gpuAccelerated;
         }
 
+        public UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict() {
+            return umlGpuVerdict;
+        }
+
         public String rendererLabel() {
+            if (umlGpuVerdict != null) {
+                if (gpuAccelerated
+                        && umlGpuVerdict.hardwareAccelerated()
+                        && !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(umlGpuVerdict.renderer())) {
+                    return umlGpuVerdict.tier() == UmlGpuCapabilityEvaluator.Tier.BASIC_3D
+                            ? "Vulkan/Zink 基础 3D"
+                            : "Vulkan/Zink";
+                }
+                if (umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK
+                        || umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED) {
+                    return "2D (llvmpipe)";
+                }
+                return "2D";
+            }
             return gpuAccelerated ? "GPU" : "2D";
         }
 
         public RuntimeContext withEncodingLabel(String newEncodingLabel) {
-            return new RuntimeContext(engineLabel, displayProtocol, newEncodingLabel, gpuAccelerated);
+            return new RuntimeContext(
+                    engineLabel, displayProtocol, newEncodingLabel, gpuAccelerated, umlGpuVerdict);
         }
     }
 
@@ -94,15 +133,63 @@ public final class DesktopHudFormatter {
             FullLinuxContract.CapabilityMatrix matrix,
             String encodingLabel,
             boolean requestedGpuAccelerated) {
+        return resolveRuntimeContext(identity, matrix, encodingLabel, requestedGpuAccelerated, null);
+    }
+
+    /**
+     * Resolves a unified {@link RuntimeContext} with optional W04-08 UML GPU runtime verdict.
+     *
+     * <p>For UML ({@code USER_MODE_KERNEL}) with a live {@code umlGpuVerdict}, GPU acceleration is
+     * reported only when the verdict is verified {@code ACTIVE} on a non-CPU hardware tier; any
+     * software renderer ({@code lavapipe}/{@code llvmpipe}/{@code pixman}) or {@code DISABLED}
+     * state fails closed to {@code 2D (llvmpipe)}. Non-UML strategies (QEMU/AVF) stay strictly
+     * gated on {@link FullLinuxContract.CapabilityMatrix#supportsGpuAcceleration()}.
+     */
+    public static RuntimeContext resolveRuntimeContext(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            FullLinuxContract.CapabilityMatrix matrix,
+            String encodingLabel,
+            boolean requestedGpuAccelerated,
+            UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
+        FullLinuxContract.ExecutionStrategy strategy =
+                (identity != null && identity.getStrategy() != null)
+                        ? identity.getStrategy()
+                        : (matrix != null ? matrix.executionStrategy() : null);
+        if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                && umlGpuVerdict != null) {
+            boolean honestUmlGpu =
+                    umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE
+                            && umlGpuVerdict.hardwareAccelerated()
+                            && umlGpuVerdict.tier().isHardwareAccelerated()
+                            && !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(
+                                    umlGpuVerdict.renderer());
+            return new RuntimeContext(
+                    shortEngineLabel(identity, matrix),
+                    "Wayland",
+                    encodingLabel,
+                    honestUmlGpu,
+                    umlGpuVerdict);
+        }
         boolean honestGpu;
         if (matrix != null) {
             honestGpu = requestedGpuAccelerated && matrix.supportsGpuAcceleration();
         } else {
             honestGpu = requestedGpuAccelerated
                     && identity != null
-                    && "GPU 硬件加速".equals(identity.getGraphicsLabel());
+                    && isVerifiedGpuGraphicsLabel(identity.getGraphicsLabel());
         }
-        return new RuntimeContext(shortEngineLabel(identity, matrix), "Wayland", encodingLabel, honestGpu);
+        return new RuntimeContext(
+                shortEngineLabel(identity, matrix), "Wayland", encodingLabel, honestGpu, null);
+    }
+
+    private static boolean isVerifiedGpuGraphicsLabel(String graphicsLabel) {
+        if (graphicsLabel == null || graphicsLabel.trim().isEmpty()) {
+            return false;
+        }
+        String trimmed = graphicsLabel.trim();
+        return "GPU 硬件加速".equals(trimmed)
+                || UmlGpuCapabilityEvaluator.BADGE_VULKAN_ZINK.equals(trimmed)
+                || UmlGpuCapabilityEvaluator.BADGE_BASIC_3D.equals(trimmed);
     }
 
     /** Formats collapsed unified runtime capsule (e.g. {@code UML · Wayland · ZRLE · 2D · 60 FPS}). */

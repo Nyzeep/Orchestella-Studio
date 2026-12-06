@@ -370,5 +370,34 @@ public class UmlLaunchSpecTest {
                 1, spec.vcpus());
         assertFalse(spec.smpKernel());
         assertTrue(spec.argv().stream().noneMatch(arg -> arg.startsWith("ncpus=")));
+        assertFalse(spec.environment().containsKey("ORCHESTELLA_GPU_DISABLED"));
+    }
+
+    @Test
+    public void environmentEmitsGpuDisabledOnlyWhenGpuAccelerationExplicitlyDisabled() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-gpu-env");
+        UmlLaunchSpec disabledSpec = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .gpuAccelerationEnabled(false)
+                .build();
+        assertTrue(disabledSpec.argv().contains(UmlLaunchSpec.KERNEL_ARG_GPU_DISABLED));
+        assertEquals("1", disabledSpec.environment().get("ORCHESTELLA_GPU_DISABLED"));
+
+        UmlLaunchSpec enabledSpec = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .gpuAccelerationEnabled(true)
+                .build();
+        assertTrue(enabledSpec.argv().contains(UmlLaunchSpec.KERNEL_ARG_GPU_ENABLED));
+        assertFalse(enabledSpec.environment().containsKey("ORCHESTELLA_GPU_DISABLED"));
     }
 }

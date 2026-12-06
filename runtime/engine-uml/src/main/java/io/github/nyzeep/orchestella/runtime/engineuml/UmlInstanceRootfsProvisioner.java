@@ -1105,6 +1105,11 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlGuestShellAssets.profileEnvLoader(),
                     0644,
                     false);
+            writeUtf8(
+                    profileD.resolve("10-orchestella-graphics.sh"),
+                    UmlGuestShellAssets.profileGraphicsLoader(),
+                    0644,
+                    false);
             stageShellBundle(etcOrch, runtimeProfile);
             writeUtf8(
                     systemdNetwork.resolve("10-orchestella-vec0.network"),
@@ -1546,6 +1551,8 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("\"$BB\" chmod 0644 /mnt/target/etc/profile.d/20-orchestella-terminal-integration.sh\n")
                 .append("\"$BB\" cp /guest-assets/etc/profile.d/00-orchestella-env.sh /mnt/target/etc/profile.d/00-orchestella-env.sh || fail_prov cp_prof_env $?\n")
                 .append("\"$BB\" chmod 0644 /mnt/target/etc/profile.d/00-orchestella-env.sh\n")
+                .append("\"$BB\" cp /guest-assets/etc/profile.d/10-orchestella-graphics.sh /mnt/target/etc/profile.d/10-orchestella-graphics.sh || fail_prov cp_prof_gfx $?\n")
+                .append("\"$BB\" chmod 0644 /mnt/target/etc/profile.d/10-orchestella-graphics.sh\n")
                 .append("\"$BB\" mkdir -p /mnt/target/etc/orchestella/shell || fail_prov mkdir_shell $?\n")
                 .append("for shell_asset in /guest-assets/etc/orchestella/shell/*; do\n")
                 .append("    [ -f \"$shell_asset\" ] || continue\n")

@@ -6,6 +6,7 @@ import android.os.Handler;
 import android.view.Gravity;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens;
@@ -108,6 +109,14 @@ public final class DesktopHudController {
         return DesktopHudTextPlane.composeStatusSuffix(displayStatus, gpuAccelerated);
     }
 
+    /** The status suffix appended below the badge with optional W04-08 UML GPU runtime verdict. */
+    public static String composeStatusSuffix(
+            String displayStatus,
+            boolean gpuAccelerated,
+            UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
+        return DesktopHudTextPlane.composeStatusSuffix(displayStatus, gpuAccelerated, umlGpuVerdict);
+    }
+
     /** Formats an already resolved runtime identity for the HUD without starting display. */
     public static String formatRuntimeIdentity(ExecutionStrategyPresentation.RuntimeIdentity identity) {
         return identity.getLabelWithGraphics();
@@ -121,14 +130,33 @@ public final class DesktopHudController {
             ExecutionStrategyPresentation.RuntimeIdentity identity,
             String encodingLabel,
             boolean gpuAccelerated) {
+        setRuntimeContext(identity, encodingLabel, gpuAccelerated, null);
+    }
+
+    /**
+     * Feeds resolved runtime identity, negotiated RFB encoding, GPU state, and optional W04-08
+     * UML GPU runtime verdict into the unified OE3 HUD capsule and diff-gated text plane.
+     */
+    public void setRuntimeContext(
+            ExecutionStrategyPresentation.RuntimeIdentity identity,
+            String encodingLabel,
+            boolean gpuAccelerated,
+            UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
         if (hudOverlay != null) {
             DesktopHudFormatter.RuntimeContext resolved =
-                    hudOverlay.setRuntimeContext(identity, encodingLabel, gpuAccelerated);
+                    hudOverlay.setRuntimeContext(identity, encodingLabel, gpuAccelerated, umlGpuVerdict);
             textPlane.setGpuAccelerated(resolved.gpuAccelerated());
+            textPlane.setUmlGpuVerdict(resolved.umlGpuVerdict());
         } else {
             textPlane.setGpuAccelerated(false);
+            textPlane.setUmlGpuVerdict(umlGpuVerdict);
         }
         textPlane.invalidate();
+    }
+
+    /** Package-private test seam returning the current text-plane suffix for {@code displayStatus}. */
+    String statusSuffixForCurrentContext(String displayStatus) {
+        return textPlane.statusSuffixFor(displayStatus);
     }
 
     /** Updates the negotiated RFB encoding label (e.g. {@code ZRLE} or {@code Raw}) on the live capsule. */

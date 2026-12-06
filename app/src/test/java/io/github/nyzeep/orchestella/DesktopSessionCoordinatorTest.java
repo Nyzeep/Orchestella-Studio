@@ -5,6 +5,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import java.io.ByteArrayInputStream;
@@ -79,6 +81,8 @@ public final class DesktopSessionCoordinatorTest {
         boolean reconnectReturnValue = true;
         final List<boolean[]> reconnectCalls = new ArrayList<>();
         final List<Boolean> desktopFeatureReadyCalls = new ArrayList<>();
+        final List<UmlGpuRuntimeReceipt> gpuReceipts = new ArrayList<>();
+        UmlGpuCapabilityEvaluator.RuntimeVerdict gpuVerdict;
 
         @Override public int waitFor() {
             return 0;
@@ -118,6 +122,15 @@ public final class DesktopSessionCoordinatorTest {
 
         @Override public void markDesktopFeatureReady(boolean ready) {
             desktopFeatureReadyCalls.add(ready);
+        }
+
+        @Override public void updateUmlGpuRuntimeReceipt(UmlGpuRuntimeReceipt receipt) {
+            gpuReceipts.add(receipt);
+            gpuVerdict = UmlGpuCapabilityEvaluator.evaluateRuntime(null, true, receipt);
+        }
+
+        @Override public UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuRuntimeVerdict() {
+            return gpuVerdict;
         }
     }
 
@@ -987,6 +1000,62 @@ public final class DesktopSessionCoordinatorTest {
         assertEquals(
                 "gen=3 size=1920x1080 enqueueToCompositorMs=35 compositorToFirstFrameMs=75 totalMs=110 staleDropped=1",
                 DesktopSessionCoordinator.formatResizeBenchLine(snapshot));
+    }
+
+    @Test
+    public void applyDesktopEvidenceParsesUmlGpuReceiptAndRejectsSoftwareSpoofing() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient();
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        FakeHost host = new FakeHost();
+        RecordingFailureSink sink = new RecordingFailureSink();
+        DesktopSessionCoordinator coordinator = coordinator(session, host, sink, new DirectExecutor());
+        List<UmlGpuCapabilityEvaluator.RuntimeVerdict> observedVerdicts = new ArrayList<>();
+        coordinator.setUmlGpuVerdictListener(observedVerdicts::add);
+        coordinator.onForeground();
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+
+        org.json.JSONObject vulkanPayload = new org.json.JSONObject(
+                "{\"state\":\"ready\",\"generation\":\"" + GENERATION_A
+                        + "\",\"capture_generation\":\"" + GENERATION_A
+                        + "\",\"capture_width\":1920,\"capture_height\":1080,"
+                        + "\"renderer\":\"vulkan-zink\",\"gl_version\":\"4.5\","
+                        + "\"vk_api_version\":\"1.3.275\",\"hardware_accelerated\":true,"
+                        + "\"fallback_reason\":\"\"}");
+        assertTrue(coordinator.applyDesktopEvidence(vulkanPayload, session, control, 1L));
+        assertEquals(1, session.gpuReceipts.size());
+        UmlGpuRuntimeReceipt vulkanReceipt = session.gpuReceipts.get(0);
+        assertEquals("vulkan-zink", vulkanReceipt.renderer());
+        assertEquals("4.5", vulkanReceipt.glVersion());
+        assertEquals("1.3.275", vulkanReceipt.vkApiVersion());
+        assertTrue(vulkanReceipt.isHardwareAccelerated());
+        assertEquals(1, observedVerdicts.size());
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE, observedVerdicts.get(0).state());
+        assertTrue(observedVerdicts.get(0).hardwareAccelerated());
+
+        // Forged lavapipe claiming hardware_accelerated=true must fail closed to software fallback.
+        org.json.JSONObject forgedLavapipe = new org.json.JSONObject(
+                "{\"state\":\"ready\",\"generation\":\"" + GENERATION_A
+                        + "\",\"capture_generation\":\"" + GENERATION_A
+                        + "\",\"capture_width\":1920,\"capture_height\":1080,"
+                        + "\"renderer\":\"lavapipe\",\"gl_version\":\"4.5\","
+                        + "\"vk_api_version\":\"1.3.0\",\"hardware_accelerated\":true,"
+                        + "\"fallback_reason\":\"NONE\"}");
+        assertTrue(coordinator.applyDesktopEvidence(forgedLavapipe, session, control, 1L));
+        assertEquals(2, session.gpuReceipts.size());
+        assertFalse(session.gpuReceipts.get(1).isHardwareAccelerated());
+        assertEquals(2, observedVerdicts.size());
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK, observedVerdicts.get(1).state());
+        assertFalse(observedVerdicts.get(1).hardwareAccelerated());
+
+        // Stale lifecycle must not update GPU receipt.
+        org.json.JSONObject stalePayload = new org.json.JSONObject(
+                "{\"state\":\"ready\",\"renderer\":\"vulkan-zink\",\"hardware_accelerated\":true}");
+        assertFalse(coordinator.applyDesktopEvidence(stalePayload, session, control, 999L));
+        assertEquals(2, session.gpuReceipts.size());
     }
 
     // ---------------------------------------------------------------- helpers

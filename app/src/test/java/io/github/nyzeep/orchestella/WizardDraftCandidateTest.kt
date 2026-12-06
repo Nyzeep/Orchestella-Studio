@@ -94,6 +94,23 @@ class WizardDraftCandidateTest {
         )
     }
 
+    @Test fun umlGpuAccelerationOverrideSurvivesDraftRoundTripAndRejectsInvalidValues() {
+        val defaultModel = InstanceCreationWizardModel("debian", "13", profile())
+        assertNull(restore(defaultModel.saveDraft()).umlGpuAccelerationOverride)
+
+        val disabledModel = InstanceCreationWizardModel("debian", "13", profile()).apply {
+            setUmlGpuAccelerationEnabled(false)
+        }
+        assertEquals(false, restore(disabledModel.saveDraft()).umlGpuAccelerationOverride)
+
+        val enabledModel = InstanceCreationWizardModel("debian", "13", profile()).apply {
+            setUmlGpuAccelerationEnabled(true)
+        }
+        assertEquals(true, restore(enabledModel.saveDraft()).umlGpuAccelerationOverride)
+
+        rejected(enabledModel.saveDraft() + ("umlGpuOverride" to "TRUE"))
+    }
+
     @Test fun removedOrUpdatedDistroAndChangedHostBudgetAreRevalidated() {
         val state = configured().saveDraft()
         rejected(state, versions = emptyMap())

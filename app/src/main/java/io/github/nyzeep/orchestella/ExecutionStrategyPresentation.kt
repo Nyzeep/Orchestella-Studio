@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella
 
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
@@ -30,10 +31,13 @@ object ExecutionStrategyPresentation {
     private val unknown = RuntimeIdentity(null, "未识别策略（已阻断启动）", "未知引擎", null)
 
     @JvmStatic
+    @JvmOverloads
     fun forStrategy(
         strategy: ExecutionStrategy?,
         kernelProfile: String? = null,
         matrix: FullLinuxContract.CapabilityMatrix? = null,
+        umlGpuVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
+        umlGpuAssessment: UmlGpuCapabilityEvaluator.Assessment? = null,
     ): RuntimeIdentity {
         if (strategy == null) return unresolved
         val capabilities = matrix?.takeIf { it.executionStrategy() == strategy } ?: baselineMatrixFor(strategy)
@@ -61,6 +65,23 @@ object ExecutionStrategyPresentation {
             ExecutionStrategy.HARDWARE_VIRTUALIZATION -> "AVF 硬件"
         }
         val graphicsLabel = when {
+            strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+                umlGpuVerdict != null &&
+                umlGpuVerdict.hardwareAccelerated() &&
+                !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(umlGpuVerdict.renderer()) ->
+                umlGpuVerdict.statusBadgeText()
+            strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+                umlGpuVerdict != null &&
+                (umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK ||
+                    umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED) ->
+                UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK
+            strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+                umlGpuVerdict == null &&
+                umlGpuAssessment != null &&
+                profile == KernelProfile.FULL_SMP_ARM64 &&
+                umlGpuAssessment.available() &&
+                umlGpuAssessment.tier().isHardwareAccelerated ->
+                umlGpuAssessment.statusBadgeText()
             capabilities.supportsGpuAcceleration() -> "GPU 硬件加速"
             capabilities.supportsRfbDisplay() ||
                 capabilities.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND) -> "2D 软件渲染"
@@ -74,12 +95,18 @@ object ExecutionStrategyPresentation {
 
     @JvmStatic
     fun forInstance(instance: InstanceLifecycle.Instance?, session: ExecutionSession?): RuntimeIdentity =
-        presentInstance(instance, session?.capabilityMatrix(), session?.kernelProfile())
+        presentInstance(
+            instance,
+            session?.capabilityMatrix(),
+            session?.kernelProfile(),
+            session?.umlGpuRuntimeVerdict(),
+        )
 
     internal fun presentInstance(
         instance: InstanceLifecycle.Instance?,
         liveMatrix: FullLinuxContract.CapabilityMatrix?,
         liveKernelProfile: String? = null,
+        umlGpuVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
     ): RuntimeIdentity {
         val declared = instance?.executionIdentity()?.strategy()
         // A legacy explicit UML declaration without a profile launches the fast UP payload.
@@ -90,9 +117,14 @@ object ExecutionStrategyPresentation {
             null
         }
         return when {
-            liveMatrix != null -> forStrategy(liveMatrix.executionStrategy(), liveKernelProfile ?: savedProfile, liveMatrix)
+            liveMatrix != null -> forStrategy(
+                liveMatrix.executionStrategy(),
+                liveKernelProfile ?: savedProfile,
+                liveMatrix,
+                umlGpuVerdict,
+            )
             declared?.isUnknown == true -> unknown
-            else -> forStrategy(declared?.strategy(), savedProfile)
+            else -> forStrategy(declared?.strategy(), savedProfile, umlGpuVerdict = umlGpuVerdict)
         }
     }
 

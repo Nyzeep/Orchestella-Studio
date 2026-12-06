@@ -41,6 +41,12 @@ public final class UmlLaunchSpec {
      * UML kernel clamps against this limit, so requests above it are resolved, not rejected.
      */
     public static final int MAX_SMP_VCPUS = 16;
+    /** Explicit kernel cmdline escape valve forcing Guest Mesa to llvmpipe software rendering. */
+    public static final String KERNEL_ARG_GPU_DISABLED = "orchestella.gpu=0";
+    /** Explicit kernel cmdline hint signalling an active host Vulkan acceleration channel. */
+    public static final String KERNEL_ARG_GPU_ENABLED = "orchestella.gpu=1";
+    /** Explicit environment escape valve forcing Guest graphics profile scripts to software fallback. */
+    public static final String ENV_GPU_DISABLED = "ORCHESTELLA_GPU_DISABLED";
     private static final String DEFAULT_PATH = "/system/bin:/system/xbin:/vendor/bin";
 
     private final String kernelPath;
@@ -56,6 +62,7 @@ public final class UmlLaunchSpec {
     private final Path runtimeDir;
     private final int controlInFd;
     private final int controlOutFd;
+    private final Boolean gpuAccelerationOverride;
     private final List<String> extraArgs;
 
     private UmlLaunchSpec(Builder builder) {
@@ -124,6 +131,7 @@ public final class UmlLaunchSpec {
         }
         this.controlInFd = builder.controlInFd;
         this.controlOutFd = builder.controlOutFd;
+        this.gpuAccelerationOverride = builder.gpuAccelerationOverride;
         this.extraArgs = List.copyOf(builder.extraArgs);
     }
 
@@ -183,6 +191,16 @@ public final class UmlLaunchSpec {
 
     public int controlOutFd() {
         return controlOutFd;
+    }
+
+    /** True iff GPU acceleration was explicitly enabled for this UML launch. */
+    public boolean gpuAccelerationEnabled() {
+        return Boolean.TRUE.equals(gpuAccelerationOverride);
+    }
+
+    /** True iff GPU acceleration was explicitly disabled ({@code orchestella.gpu=0}). */
+    public boolean gpuAccelerationExplicitlyDisabled() {
+        return Boolean.FALSE.equals(gpuAccelerationOverride);
     }
 
     public List<String> extraArgs() {
@@ -251,6 +269,11 @@ public final class UmlLaunchSpec {
             args.add("uminit=" + umInitPath);
         }
         args.add("um.standalone=1");
+        if (Boolean.FALSE.equals(gpuAccelerationOverride)) {
+            args.add(KERNEL_ARG_GPU_DISABLED);
+        } else if (Boolean.TRUE.equals(gpuAccelerationOverride)) {
+            args.add(KERNEL_ARG_GPU_ENABLED);
+        }
         args.addAll(extraArgs);
         return Collections.unmodifiableList(args);
     }
@@ -261,6 +284,9 @@ public final class UmlLaunchSpec {
         env.put("TMPDIR", runtimeDir.resolve("tmp").toAbsolutePath().toString());
         env.put("HOME", runtimeDir.toAbsolutePath().toString());
         env.put("PATH", DEFAULT_PATH);
+        if (Boolean.FALSE.equals(gpuAccelerationOverride)) {
+            env.put(ENV_GPU_DISABLED, "1");
+        }
         return Collections.unmodifiableMap(env);
     }
 
@@ -285,6 +311,7 @@ public final class UmlLaunchSpec {
         private Path runtimeDir;
         private int controlInFd = DEFAULT_CONTROL_IN_FD;
         private int controlOutFd = DEFAULT_CONTROL_OUT_FD;
+        private Boolean gpuAccelerationOverride;
         private List<String> extraArgs = List.of();
 
         private Builder() {}
@@ -353,6 +380,17 @@ public final class UmlLaunchSpec {
 
         public Builder controlOutFd(int controlOutFd) {
             this.controlOutFd = controlOutFd;
+            return this;
+        }
+
+        /**
+         * Configures explicit Guest GPU policy on the kernel command line: {@code false} emits
+         * {@link #KERNEL_ARG_GPU_DISABLED} ({@code orchestella.gpu=0}) and {@code true} emits
+         * {@link #KERNEL_ARG_GPU_ENABLED} ({@code orchestella.gpu=1}). Leaving this unset omits
+         * the argument for backward compatibility with legacy callers.
+         */
+        public Builder gpuAccelerationEnabled(boolean gpuAccelerationEnabled) {
+            this.gpuAccelerationOverride = gpuAccelerationEnabled;
             return this;
         }
 

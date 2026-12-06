@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
@@ -50,6 +51,7 @@ data class InstanceCardUiModel(
             gpuAccelerationStatus: GpuAccelerationStatus? = null,
             gpuCapability: GpuCapabilityEvaluator.Assessment? = null,
             session: ExecutionSession? = null,
+            umlGpuVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
         ): InstanceCardUiModel {
             val distroId = instance.distro().id()
             val distroDisplayName = distroId.replaceFirstChar { it.uppercase() }
@@ -87,21 +89,48 @@ data class InstanceCardUiModel(
             val ramMb = hw?.ramMegabytes() ?: 2048
             val diskGb = (hw?.diskCapacityBytes() ?: (8L * 1024L * 1024L * 1024L)).let { (it / (1024L * 1024L * 1024L)).toInt() }
             val liveMatrix = session?.capabilityMatrix() ?: capabilityMatrix.takeIf { isRunning }
+            val strategyDecl = instance.executionIdentity().strategy()
+            val effectiveStrategy = liveMatrix?.executionStrategy() ?: strategyDecl.strategy()
+            val isUmlStrategy = effectiveStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+            val effectiveUmlVerdict = if (isRunning && isUmlStrategy) {
+                umlGpuVerdict ?: session?.umlGpuRuntimeVerdict()
+            } else {
+                null
+            }
             val gpuStatus = if (isRunning) gpuAccelerationStatus ?: session?.gpuAccelerationStatus() else null
-            // ACTIVE reports device wiring. The badge also requires verified guest rendering.
-            val gpuEnabled = gpuStatus?.gpuDeviceActive() == true &&
-                liveMatrix?.supportsGpuAcceleration() == true &&
-                (gpuCapability ?: GpuCapabilityEvaluator.evaluate(
-                    VirglJniBridge.isAvailable(),
-                    GpuDeviceModelProbeOwner.supportedOrConservativeFalse(),
-                )).available()
+            // W04-08: UML strategy consumes UmlGpuCapabilityEvaluator's verified runtime verdict
+            // (never trusting software renderers like llvmpipe/lavapipe/pixman). QEMU/other
+            // strategies keep the W4-04 honest GpuCapabilityEvaluator contract unchanged.
+            val gpuEnabled = if (isUmlStrategy) {
+                effectiveUmlVerdict != null &&
+                    effectiveUmlVerdict.hardwareAccelerated() &&
+                    !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(effectiveUmlVerdict.renderer())
+            } else {
+                // ACTIVE reports device wiring. The badge also requires verified guest rendering.
+                gpuStatus?.gpuDeviceActive() == true &&
+                    liveMatrix?.supportsGpuAcceleration() == true &&
+                    (gpuCapability ?: GpuCapabilityEvaluator.evaluate(
+                        VirglJniBridge.isAvailable(),
+                        GpuDeviceModelProbeOwner.supportedOrConservativeFalse(),
+                    )).available()
+            }
 
             val hwText = buildString {
                 append("$cpuCores vCPU · $ramMb MB · $diskGb GB")
-                if (gpuEnabled) {
-                    append(" · GPU加速")
-                } else if (gpuStatus?.state() == GpuAccelerationStatus.State.FALLBACK) {
-                    append(" · 2D 回退")
+                if (isUmlStrategy) {
+                    if (gpuEnabled && effectiveUmlVerdict != null) {
+                        append(" · ${effectiveUmlVerdict.statusBadgeText()}")
+                    } else if (effectiveUmlVerdict?.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK ||
+                        effectiveUmlVerdict?.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED
+                    ) {
+                        append(" · ${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}")
+                    }
+                } else {
+                    if (gpuEnabled) {
+                        append(" · GPU加速")
+                    } else if (gpuStatus?.state() == GpuAccelerationStatus.State.FALLBACK) {
+                        append(" · 2D 回退")
+                    }
                 }
             }
 
@@ -111,9 +140,8 @@ data class InstanceCardUiModel(
                 else -> "运行中"
             }
 
-            val strategyDecl = instance.executionIdentity().strategy()
             val runtimeIdentity = ExecutionStrategyPresentation.presentInstance(
-                instance, liveMatrix, session?.kernelProfile(),
+                instance, liveMatrix, session?.kernelProfile(), effectiveUmlVerdict,
             )
             val matrixSupportsDesktop = liveMatrix?.supportsRfbDisplay()
                 ?: ExecutionStrategyPresentation.strategySupportsGraphics(strategyDecl.strategy())
