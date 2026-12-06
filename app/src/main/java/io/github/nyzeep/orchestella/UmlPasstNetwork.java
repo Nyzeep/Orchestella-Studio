@@ -119,6 +119,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private final PasstLauncher passtLauncher;
     private final RouteMonitor routeMonitor;
     private final LoopbackEndpointRegistry endpointRegistry;
+    private final boolean allowHostLoopbackForGpu;
     private final Map<String, LoopbackEndpointRegistry.EndpointLease> ownedEndpoints =
             new LinkedHashMap<>();
     private final SecureRandom random = new SecureRandom();
@@ -143,6 +144,13 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     UmlPasstNetwork(Context context, Path runtimeDir, String instanceId, String generation,
             String token, ParcelFileDescriptor guestSocket,
             LoopbackEndpointRegistry endpointRegistry) {
+        this(context, runtimeDir, instanceId, generation, token, guestSocket, endpointRegistry, false);
+    }
+
+    UmlPasstNetwork(Context context, Path runtimeDir, String instanceId, String generation,
+            String token, ParcelFileDescriptor guestSocket,
+            LoopbackEndpointRegistry endpointRegistry,
+            boolean allowHostLoopbackForGpu) {
         this(
                 runtimeDir,
                 context.getFilesDir().toPath().resolve("network"),
@@ -154,7 +162,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 guestSocket != null ? guestSocket : () -> {},
                 androidPasstLauncher(),
                 new AndroidRouteMonitor(context.getSystemService(ConnectivityManager.class)),
-                endpointRegistry);
+                endpointRegistry,
+                allowHostLoopbackForGpu);
     }
 
     UmlPasstNetwork(
@@ -184,6 +193,23 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             PasstLauncher passtLauncher,
             RouteMonitor routeMonitor,
             LoopbackEndpointRegistry endpointRegistry) {
+        this(runtimeDir, networkStoreRoot, instanceId, generation, token, executableSupplier,
+                guestFd, guestSocketCloser, passtLauncher, routeMonitor, endpointRegistry, false);
+    }
+
+    UmlPasstNetwork(
+            Path runtimeDir,
+            Path networkStoreRoot,
+            String instanceId,
+            String generation,
+            String token,
+            ExecutableSupplier executableSupplier,
+            int guestFd,
+            Closeable guestSocketCloser,
+            PasstLauncher passtLauncher,
+            RouteMonitor routeMonitor,
+            LoopbackEndpointRegistry endpointRegistry,
+            boolean allowHostLoopbackForGpu) {
         this.runtimeDir = Objects.requireNonNull(runtimeDir, "runtimeDir");
         this.store = new FilePortForwardingStore(Objects.requireNonNull(networkStoreRoot, "networkStoreRoot"));
         this.instanceId = Objects.requireNonNull(instanceId, "instanceId");
@@ -195,6 +221,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         this.passtLauncher = Objects.requireNonNull(passtLauncher, "passtLauncher");
         this.routeMonitor = Objects.requireNonNull(routeMonitor, "routeMonitor");
         this.endpointRegistry = Objects.requireNonNull(endpointRegistry, "endpointRegistry");
+        this.allowHostLoopbackForGpu = allowHostLoopbackForGpu;
     }
 
     void restoreBeforePublish() {
@@ -341,7 +368,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             int port = relayLease.hostPort();
             reservedPort = port;
             pidFile = Files.createTempFile(runtimeDir, "passt-", ".pid");
-            PasstProcess process = passtLauncher.spawn(argv(executable, pidFile, port, next.dns()), pidFile);
+            PasstProcess process = passtLauncher.spawn(
+                    argv(executable, pidFile, port, next.dns(), allowHostLoopbackForGpu), pidFile);
             candidate = new Attempt(process.pid(), port, process, next);
             final Path readinessFile = pidFile;
             final Attempt active = candidate;
@@ -432,14 +460,44 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     static String[] argv(String executable, Path pidFile, int relayPort, String resolver) {
-        List<String> args = new ArrayList<>(List.of(
-                executable, "-f", "-q", "-F", "3", "-4",
-                "-a", UmlNetworkProfile.GUEST_ADDRESS + "/" + UmlNetworkProfile.PREFIX_LENGTH,
-                "-g", UmlNetworkProfile.GUEST_GATEWAY, "--no-map-gw", "--no-icmp", "--no-dhcp",
-                "--dns-forward", UmlNetworkProfile.GUEST_DNS,
-                "--dns-host", resolver != null ? resolver : UNREACHABLE_RESOLVER,
-                "-t", LOOPBACK + "/" + relayPort + ":" + UmlNetworkProfile.GUEST_RELAY_PORT,
-                "-u", "none", "-P", pidFile.toAbsolutePath().toString()));
+        return argv(executable, pidFile, relayPort, resolver, false);
+    }
+
+    static String[] argv(
+            String executable,
+            Path pidFile,
+            int relayPort,
+            String resolver,
+            boolean allowHostLoopbackForGpu) {
+        List<String> args = new ArrayList<>(20);
+        args.add(executable);
+        args.add("-f");
+        args.add("-q");
+        args.add("-F");
+        args.add("3");
+        args.add("-4");
+        args.add("-a");
+        args.add(UmlNetworkProfile.GUEST_ADDRESS + "/" + UmlNetworkProfile.PREFIX_LENGTH);
+        args.add("-g");
+        args.add(UmlNetworkProfile.GUEST_GATEWAY);
+        if (allowHostLoopbackForGpu) {
+            args.add("--map-host-loopback");
+            args.add(UmlNetworkProfile.GUEST_GATEWAY);
+        } else {
+            args.add("--no-map-gw");
+        }
+        args.add("--no-icmp");
+        args.add("--no-dhcp");
+        args.add("--dns-forward");
+        args.add(UmlNetworkProfile.GUEST_DNS);
+        args.add("--dns-host");
+        args.add(resolver != null ? resolver : UNREACHABLE_RESOLVER);
+        args.add("-t");
+        args.add(LOOPBACK + "/" + relayPort + ":" + UmlNetworkProfile.GUEST_RELAY_PORT);
+        args.add("-u");
+        args.add("none");
+        args.add("-P");
+        args.add(pidFile.toAbsolutePath().toString());
         return args.toArray(String[]::new);
     }
 

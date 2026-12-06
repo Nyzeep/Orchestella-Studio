@@ -1,9 +1,12 @@
 package io.github.nyzeep.orchestella.runtime.engineuml;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -25,7 +28,9 @@ public interface UmlGpuProcessFactory {
                 throw new IllegalArgumentException("argv must not be empty");
             }
             ProcessBuilder builder = new ProcessBuilder(argv);
-            builder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            // Android ART (core-oj.jar) lacks Java 9 ProcessBuilder.Redirect.DISCARD.
+            // Redirect stdout to the OS null sink instead so it works across Android API 26-36 & JVM.
+            builder.redirectOutput(ProcessBuilder.Redirect.to(osNullFile()));
             Map<String, String> processEnv = builder.environment();
             processEnv.clear();
             if (env != null && !env.isEmpty()) {
@@ -37,6 +42,12 @@ public interface UmlGpuProcessFactory {
             Process process = builder.start();
             return new ProcessBackedHandle(process);
         };
+    }
+
+    /** Returns the OS null sink file ({@code /dev/null} on POSIX/Android, {@code NUL} on Windows). */
+    static File osNullFile() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        return os.contains("win") ? new File("NUL") : new File("/dev/null");
     }
 
     /** {@link UmlGpuProcessHandle} adapter over a real {@link java.lang.Process}. */
@@ -51,9 +62,24 @@ public interface UmlGpuProcessFactory {
         public long pid() {
             try {
                 return process.pid();
-            } catch (UnsupportedOperationException ignored) {
-                return -1L;
+            } catch (NoSuchMethodError | UnsupportedOperationException ignored) {
+                return readUnixProcessPidReflective(process);
             }
+        }
+
+        private static long readUnixProcessPidReflective(Process process) {
+            try {
+                Field pidField = process.getClass().getDeclaredField("pid");
+                pidField.setAccessible(true);
+                Object value = pidField.get(process);
+                if (value instanceof Number num) {
+                    long pid = num.longValue();
+                    return pid > 0L ? pid : -1L;
+                }
+            } catch (Throwable ignored) {
+                // Fall back to ready-file PID parsed by UmlGpuBackendSupervisor.
+            }
+            return -1L;
         }
 
         @Override

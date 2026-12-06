@@ -25,6 +25,10 @@ __orchestella_gfx_set_llvmpipe() {
     export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
     export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
     unset VK_ICD_FILENAMES
+    unset ORCHESTELLA_VK_HOST
+    unset ORCHESTELLA_VK_PORT
+    unset ORCHESTELLA_VK_TOKEN_FILE
+    unset ORCHESTELLA_VK_HOSTFS_DIR
     unset MESA_GL_VERSION_OVERRIDE
     unset MESA_GLES_VERSION_OVERRIDE
 }
@@ -233,11 +237,63 @@ __orchestella_probe_graphics() {
         fi
     fi
 
+    # 4b. Prepare Orchestella Vulkan transport variables before live vulkaninfo probe
+    _or_gfx_is_orchestella_icd=0
+    _or_gfx_vk_host=""
+    _or_gfx_vk_port=""
+    _or_gfx_vk_token=""
+    _or_gfx_vk_hostfs=""
+    if [ -n "$_or_gfx_selected_icd" ]; then
+        case "${_or_gfx_selected_icd##*/}" in
+            orchestella*.json) _or_gfx_is_orchestella_icd=1 ;;
+        esac
+        if [ "$_or_gfx_is_orchestella_icd" -eq 1 ]; then
+            _or_gfx_vk_host="${ORCHESTELLA_VK_HOST:-10.0.2.2}"
+            _or_gfx_port_file="${ORCHESTELLA_GPU_PORT_FILE:-/run/orchestella/gpu.port}"
+            if [ -r "$_or_gfx_port_file" ]; then
+                _or_gfx_port_raw="$(tr -d ' \t\r\n' < "$_or_gfx_port_file" 2>/dev/null || true)"
+                case "$_or_gfx_port_raw" in
+                    ''|0*|*[!0-9]*) _or_gfx_vk_port="" ;;
+                    *)
+                        if [ "$_or_gfx_port_raw" -ge 1 ] && [ "$_or_gfx_port_raw" -le 65535 ]; then
+                            _or_gfx_vk_port="$_or_gfx_port_raw"
+                        fi
+                        ;;
+                esac
+            fi
+            if [ -z "$_or_gfx_vk_port" ]; then
+                _or_gfx_vk_port="${ORCHESTELLA_VK_PORT:-65356}"
+            fi
+            _or_gfx_vk_token="${ORCHESTELLA_VK_TOKEN_FILE:-${ORCHESTELLA_GPU_TOKEN_FILE:-/run/orchestella/gpu.token}}"
+            _or_gfx_hostfs_cand="${ORCHESTELLA_GPU_HOSTFS_DIR:-/run/orchestella/gpu-hostfs}"
+            if [ -d "$_or_gfx_hostfs_cand" ]; then
+                _or_gfx_vk_hostfs="$_or_gfx_hostfs_cand"
+            fi
+        fi
+    fi
+
     # 5. Live vulkaninfo sanity check when available (strictly reject CPU Vulkan devices)
     if [ -n "$_or_gfx_selected_icd" ]; then
         _or_gfx_vkinfo_bin="${ORCHESTELLA_VULKANINFO_BIN:-vulkaninfo}"
         if command -v "$_or_gfx_vkinfo_bin" >/dev/null 2>&1 || [ -x "$_or_gfx_vkinfo_bin" ]; then
-            _or_gfx_vk_out="$(VK_ICD_FILENAMES="$_or_gfx_selected_icd" "$_or_gfx_vkinfo_bin" --summary 2>/dev/null)"
+            if [ "$_or_gfx_is_orchestella_icd" -eq 1 ]; then
+                if [ -n "$_or_gfx_vk_hostfs" ]; then
+                    _or_gfx_vk_out="$(VK_ICD_FILENAMES="$_or_gfx_selected_icd" \
+                        ORCHESTELLA_VK_HOST="$_or_gfx_vk_host" \
+                        ORCHESTELLA_VK_PORT="$_or_gfx_vk_port" \
+                        ORCHESTELLA_VK_TOKEN_FILE="$_or_gfx_vk_token" \
+                        ORCHESTELLA_VK_HOSTFS_DIR="$_or_gfx_vk_hostfs" \
+                        "$_or_gfx_vkinfo_bin" --summary 2>/dev/null)"
+                else
+                    _or_gfx_vk_out="$(VK_ICD_FILENAMES="$_or_gfx_selected_icd" \
+                        ORCHESTELLA_VK_HOST="$_or_gfx_vk_host" \
+                        ORCHESTELLA_VK_PORT="$_or_gfx_vk_port" \
+                        ORCHESTELLA_VK_TOKEN_FILE="$_or_gfx_vk_token" \
+                        "$_or_gfx_vkinfo_bin" --summary 2>/dev/null)"
+                fi
+            else
+                _or_gfx_vk_out="$(VK_ICD_FILENAMES="$_or_gfx_selected_icd" "$_or_gfx_vkinfo_bin" --summary 2>/dev/null)"
+            fi
             _or_gfx_vk_rc=$?
             if [ "$_or_gfx_vk_rc" -ne 0 ] || [ -z "$_or_gfx_vk_out" ]; then
                 _or_gfx_selected_icd=""
@@ -260,6 +316,21 @@ __orchestella_probe_graphics() {
     if [ -n "$_or_gfx_selected_icd" ]; then
         export VK_ICD_FILENAMES="$_or_gfx_selected_icd"
         export GALLIUM_DRIVER=zink
+        if [ "$_or_gfx_is_orchestella_icd" -eq 1 ]; then
+            export ORCHESTELLA_VK_HOST="$_or_gfx_vk_host"
+            export ORCHESTELLA_VK_PORT="$_or_gfx_vk_port"
+            export ORCHESTELLA_VK_TOKEN_FILE="$_or_gfx_vk_token"
+            if [ -n "$_or_gfx_vk_hostfs" ]; then
+                export ORCHESTELLA_VK_HOSTFS_DIR="$_or_gfx_vk_hostfs"
+            else
+                unset ORCHESTELLA_VK_HOSTFS_DIR
+            fi
+        else
+            unset ORCHESTELLA_VK_HOST
+            unset ORCHESTELLA_VK_PORT
+            unset ORCHESTELLA_VK_TOKEN_FILE
+            unset ORCHESTELLA_VK_HOSTFS_DIR
+        fi
         unset MESA_GL_VERSION_OVERRIDE
         unset MESA_GLES_VERSION_OVERRIDE
 
@@ -346,6 +417,10 @@ __orchestella_probe_graphics() {
         export ORCHESTELLA_BLENDER_GL43_SUPPORTED=0
         export ORCHESTELLA_BLENDER_VK12_SUPPORTED=0
         unset VK_ICD_FILENAMES
+        unset ORCHESTELLA_VK_HOST
+        unset ORCHESTELLA_VK_PORT
+        unset ORCHESTELLA_VK_TOKEN_FILE
+        unset ORCHESTELLA_VK_HOSTFS_DIR
         unset MESA_GL_VERSION_OVERRIDE
         unset MESA_GLES_VERSION_OVERRIDE
         return 0
@@ -374,4 +449,6 @@ unset _or_gfx_v _or_gfx_req_maj _or_gfx_req_min _or_gfx_maj _or_gfx_rest _or_gfx
     _or_gfx_rem _or_gfx_dir _or_gfx_file _or_gfx_vkinfo_bin _or_gfx_vk_out _or_gfx_vk_rc \
     _or_gfx_live_type _or_gfx_live_name _or_gfx_live_api _or_gfx_is_tier2 \
     _or_gfx_dri_dir _or_gfx_sys_drm _or_gfx_sys_virtio _or_gfx_proc_mods _or_gfx_has_virgl \
+    _or_gfx_is_orchestella_icd _or_gfx_port_file _or_gfx_port_raw _or_gfx_vk_host \
+    _or_gfx_vk_port _or_gfx_vk_token _or_gfx_hostfs_cand _or_gfx_vk_hostfs \
     2>/dev/null || true

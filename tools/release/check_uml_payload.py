@@ -82,6 +82,13 @@ from typing import Sequence
 FAST_MANIFEST_ENTRY = "assets/uml-fast-profile-v1.sha256"
 FULL_MANIFEST_ENTRY = "assets/uml-full-profile-v1.sha256"
 GPU_BACKEND_MANIFEST_ENTRY = "assets/uml-gpu-backend-v1.sha256"
+GPU_GUEST_ASSETS_PREFIX = "assets/uml-gpu-guest/"
+GPU_GUEST_ICD_SO_ENTRY = GPU_GUEST_ASSETS_PREFIX + "libvulkan_orchestella.so"
+GPU_GUEST_ICD_JSON_ENTRY = GPU_GUEST_ASSETS_PREFIX + "orchestella_icd.json"
+GPU_GUEST_ALLOWED_ENTRIES: frozenset[str] = frozenset({
+    GPU_GUEST_ICD_SO_ENTRY,
+    GPU_GUEST_ICD_JSON_ENTRY,
+})
 NET_HELPER_MANIFEST_ENTRY = "assets/uml-net-helper-v1.sha256"
 PVM_MANIFEST_ENTRY = "assets/PVM-COMPILER-MANIFEST"
 QEMU_MANIFEST_ENTRY = "assets/runtime-artifacts-v1.sha256"
@@ -660,6 +667,13 @@ def _detect_forbidden_gpu_backend_entries(names: set[str]) -> list[Problem]:
                 "uml-vk-host-arm64 GPU backend binary is restricted to isolated QA builds",
                 code="GPU_BACKEND_FORBIDDEN",
             ))
+        elif entry.startswith(GPU_GUEST_ASSETS_PREFIX):
+            forbidden.append(Problem(
+                entry,
+                "uml-gpu-guest Vulkan ICD asset is restricted to isolated QA builds "
+                "(rebuild without -Porchestella.uml.gpuBackendDir)",
+                code="GPU_BACKEND_FORBIDDEN",
+            ))
     return forbidden
 
 
@@ -863,6 +877,105 @@ def check_elf64_gpu_backend_binary(data: bytes, entry: str) -> list[Problem]:
     return problems
 
 
+def check_elf64_aarch64_guest_icd_binary(data: bytes, entry: str) -> list[Problem]:
+    """Fail-closed ELF64 little-endian EM_AARCH64 check for optional QA guest Vulkan ICD."""
+    if len(data) < 64 or data[0:4] != b"\x7fELF":
+        return [Problem(entry, "guest Vulkan ICD is not a valid ELF binary", code="MANIFEST_APK_MISMATCH")]
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class != 2 or ei_data != 1:
+        return [Problem(
+            entry,
+            f"expected 64-bit little-endian ELF for guest Vulkan ICD (class=2, data=1), "
+            f"got class={ei_class} data={ei_data}",
+            code="MANIFEST_APK_MISMATCH",
+        )]
+    (
+        _e_ident, _e_type, e_machine, _e_version, _e_entry,
+        _e_phoff, _e_shoff, _e_flags, _e_ehsize, _e_phentsize, _e_phnum,
+        _e_shentsize, _e_shnum, _e_shstrndx,
+    ) = struct.unpack_from("<16sHHIQQQIHHHHHH", data, 0)
+    if e_machine != 183:
+        return [Problem(
+            entry,
+            f"expected EM_AARCH64 (183) for guest Vulkan ICD, got e_machine={e_machine}",
+            code="MANIFEST_APK_MISMATCH",
+        )]
+    return []
+
+
+def _check_optional_gpu_guest_icd_assets(
+    archive: zipfile.ZipFile,
+    names: set[str],
+) -> tuple[list[Problem], list[Verified]]:
+    """Validate optional QA assets/uml-gpu-guest/{libvulkan_orchestella.so,orchestella_icd.json}."""
+    guest_entries = sorted(
+        entry for entry in names
+        if entry.startswith(GPU_GUEST_ASSETS_PREFIX) and not entry.endswith("/")
+    )
+    if not guest_entries:
+        return [], []
+    problems: list[Problem] = []
+    verified: list[Verified] = []
+    for entry in guest_entries:
+        if entry not in GPU_GUEST_ALLOWED_ENTRIES:
+            problems.append(Problem(
+                entry,
+                f"unexpected entry under {GPU_GUEST_ASSETS_PREFIX} "
+                f"(only {sorted(GPU_GUEST_ALLOWED_ENTRIES)} allowed)",
+                code="MANIFEST_APK_MISMATCH",
+            ))
+    for required in sorted(GPU_GUEST_ALLOWED_ENTRIES):
+        if required not in names:
+            problems.append(Problem(
+                required,
+                f"incomplete {GPU_GUEST_ASSETS_PREFIX} pair: missing {required}",
+                code="MISSING_PAYLOAD",
+            ))
+    if GPU_GUEST_ICD_SO_ENTRY in names:
+        so_bytes = archive.read(GPU_GUEST_ICD_SO_ENTRY)
+        if not so_bytes:
+            problems.append(Problem(
+                GPU_GUEST_ICD_SO_ENTRY,
+                "guest Vulkan ICD binary is empty",
+                code="MANIFEST_APK_MISMATCH",
+            ))
+        else:
+            elf_problems = check_elf64_aarch64_guest_icd_binary(so_bytes, GPU_GUEST_ICD_SO_ENTRY)
+            problems.extend(elf_problems)
+            if not elf_problems:
+                verified.append(Verified(GPU_GUEST_ICD_SO_ENTRY, hashlib.sha256(so_bytes).hexdigest()))
+    if GPU_GUEST_ICD_JSON_ENTRY in names:
+        json_bytes = archive.read(GPU_GUEST_ICD_JSON_ENTRY)
+        if not json_bytes.strip():
+            problems.append(Problem(
+                GPU_GUEST_ICD_JSON_ENTRY,
+                "guest Vulkan ICD manifest JSON is empty",
+                code="MANIFEST_APK_MISMATCH",
+            ))
+        else:
+            try:
+                parsed = json.loads(json_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                problems.append(Problem(
+                    GPU_GUEST_ICD_JSON_ENTRY,
+                    f"unreadable guest Vulkan ICD JSON: {exc}",
+                    code="MANIFEST_APK_MISMATCH",
+                ))
+            else:
+                icd = parsed.get("ICD") if isinstance(parsed, dict) else None
+                lib_path = icd.get("library_path") if isinstance(icd, dict) else None
+                if not isinstance(lib_path, str) or not lib_path.strip():
+                    problems.append(Problem(
+                        GPU_GUEST_ICD_JSON_ENTRY,
+                        "guest Vulkan ICD JSON is missing a non-empty ICD.library_path",
+                        code="MANIFEST_APK_MISMATCH",
+                    ))
+                else:
+                    verified.append(Verified(GPU_GUEST_ICD_JSON_ENTRY, hashlib.sha256(json_bytes).hexdigest()))
+    return problems, verified
+
+
 def _check_gpu_backend_manifest_and_binary(
     archive: zipfile.ZipFile,
     names: set[str],
@@ -942,6 +1055,9 @@ def _check_gpu_backend_manifest_and_binary(
             f"GPU backend native binary {host_entry} is missing from the APK",
             code="MISSING_PAYLOAD",
         ))
+    guest_problems, guest_verified = _check_optional_gpu_guest_icd_assets(archive, names)
+    problems.extend(guest_problems)
+    verified.extend(guest_verified)
     return problems, verified
 
 

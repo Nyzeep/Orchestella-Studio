@@ -400,4 +400,33 @@ public class UmlLaunchSpecTest {
         assertTrue(enabledSpec.argv().contains(UmlLaunchSpec.KERNEL_ARG_GPU_ENABLED));
         assertFalse(enabledSpec.environment().containsKey("ORCHESTELLA_GPU_DISABLED"));
     }
+
+    @Test
+    public void emitsGpuHostfsArgOnlyWhenConfigured() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-gpuhfs");
+        Path gpuHostfs = runtimeDir.resolve("gpu-inst-gen1/hostfs");
+        UmlLaunchSpec withoutHostfs = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .build();
+        assertEquals(null, withoutHostfs.gpuHostfsDir());
+        assertTrue(withoutHostfs.argv().stream().noneMatch(arg -> arg.startsWith("um.gpuhfs=")));
+
+        UmlLaunchSpec withHostfs = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .gpuHostfsDir(gpuHostfs)
+                .gpuAccelerationEnabled(true)
+                .build();
+        assertEquals(gpuHostfs, withHostfs.gpuHostfsDir());
+        assertTrue(withHostfs.argv().contains("um.gpuhfs=" + gpuHostfs.toAbsolutePath()));
+    }
 }

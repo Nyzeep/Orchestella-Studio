@@ -172,6 +172,10 @@ public final class DesktopSessionCoordinator {
     /** Activity teardown: stops the shared evidence executor and invalidates the gate. */
     public void onActivityDestroyed() {
         displayForeground = false;
+        umlGpuVerdictListener = null;
+        if (session instanceof UmlInstanceLauncher.Session umlSession) {
+            umlSession.setUmlGpuVerdictChangeListener(null);
+        }
         invalidateActiveResize();
         displayEvidence.shutdown();
         presentationGate.invalidate();
@@ -490,9 +494,27 @@ public final class DesktopSessionCoordinator {
                 && !host.isFinishing() && !host.isDestroyed();
     }
 
-    /** Registers an optional listener notified whenever desktop evidence updates the UML GPU receipt. */
+    /**
+     * Registers an optional listener notified whenever desktop evidence or a live host GPU
+     * supervisor fallback updates the UML GPU runtime verdict.
+     */
     public void setUmlGpuVerdictListener(Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> listener) {
         this.umlGpuVerdictListener = listener;
+        if (session instanceof UmlInstanceLauncher.Session umlSession) {
+            if (listener == null) {
+                umlSession.setUmlGpuVerdictChangeListener(null);
+            } else {
+                umlSession.setUmlGpuVerdictChangeListener(verdict -> {
+                    Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> current = this.umlGpuVerdictListener;
+                    if (current != null
+                            && session != null
+                            && ExecutionSessionRegistry.get(instanceId) == session
+                            && (host == null || (!host.isFinishing() && !host.isDestroyed()))) {
+                        current.accept(verdict);
+                    }
+                });
+            }
+        }
     }
 
     /**

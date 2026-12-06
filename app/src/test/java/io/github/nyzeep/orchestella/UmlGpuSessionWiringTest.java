@@ -10,10 +10,16 @@ import io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlEphemeralRootFixture;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuBackendSupervisor;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuEndpointLayout;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuProcessFactory;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuProcessHandle;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuQuotaPolicy;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceBudget;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessFactory;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessHandle;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry;
+import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -23,11 +29,18 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import org.junit.After;
 import org.junit.Rule;
@@ -239,6 +252,394 @@ public final class UmlGpuSessionWiringTest {
                 UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK,
                 session.umlGpuRuntimeVerdict().state());
         assertFalse(session.umlGpuRuntimeVerdict().hardwareAccelerated());
+    }
+
+    @Test(timeout = 15000)
+    public void realGpuSupervisorStagesCredsHostfsPropagatesCrashToCoordinatorAndCleansUp()
+            throws Exception {
+        File nativeDir = tmp.newFolder("native-lib-live-gpu");
+        Files.write(new File(nativeDir, "libuml_kernel.so").toPath(), "k".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(nativeDir, "libuml_stub.so").toPath(), "s".getBytes(StandardCharsets.UTF_8));
+        File vkHostBin = new File(nativeDir, UmlKernelAssets.GpuBackend.HOST_LIB_NAME);
+        Files.write(vkHostBin.toPath(), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+        vkHostBin.setExecutable(true);
+        File filesDir = tmp.newFolder("files-live-gpu");
+
+        UmlGpuCapabilityEvaluator.Assessment vulkanReady =
+                UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                        true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3");
+        List<UmlLaunchSpec> capturedSpecs = new ArrayList<>();
+        AtomicLong clockNs = new AtomicLong(1_000_000L);
+        UmlRootReservationRegistry reservations = new UmlRootReservationRegistry();
+        LoopbackEndpointRegistry endpoints = new LoopbackEndpointRegistry();
+        UmlInstanceBudget budget = new UmlInstanceBudget(
+                () -> new UmlInstanceBudget.HostMemorySnapshot(65536, 65536, false),
+                () -> 0,
+                UmlInstanceBudget.BudgetPolicy.defaults());
+        AtomicReference<FakeGpuDaemonHandle> daemonHandleRef = new AtomicReference<>();
+        AtomicInteger capturedPort = new AtomicInteger(-1);
+
+        UmlGpuProcessFactory fakeGpuFactory = (argv, env, workingDir) -> {
+            if (argv.contains("--probe")) {
+                Path probeOut = Paths.get(argValue(argv, "--probe-out"));
+                Files.write(
+                        probeOut,
+                        ("{\"available\":true,\"tier\":\"vulkan-zink-gl43\","
+                                + "\"deviceName\":\"Adreno 740\",\"instanceApiVersion\":\"1.3.275\","
+                                + "\"deviceApiVersion\":\"1.3.275\",\"deviceType\":\"INTEGRATED_GPU\","
+                                + "\"quotaBytes\":268435456,\"renderSmokePassed\":true}\n")
+                                .getBytes(StandardCharsets.UTF_8));
+                return FakeGpuDaemonHandle.exitedImmediately(41001L, 0);
+            }
+            int port = Integer.parseInt(argValue(argv, "--port"));
+            capturedPort.set(port);
+            Path readyFile = Paths.get(argValue(argv, "--ready-file"));
+            long pid = 42002L;
+            Files.write(
+                    readyFile,
+                    ("READY " + port + " " + pid + "\n").getBytes(StandardCharsets.UTF_8));
+            FakeGpuDaemonHandle daemon = new FakeGpuDaemonHandle(pid);
+            daemonHandleRef.set(daemon);
+            return daemon;
+        };
+
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir,
+                filesDir,
+                recordingFactory(capturedSpecs),
+                reservations,
+                budget,
+                endpoints,
+                minimalTarSource(),
+                clockNs::get,
+                100L,
+                200L,
+                200L,
+                (qa, profile) -> vulkanReady,
+                fakeGpuFactory,
+                () -> UmlGpuQuotaPolicy.forHostRamMb(8192, 4096),
+                () -> true,
+                credsDir -> {
+                    Files.write(credsDir.resolve("libvulkan_orchestella.so"), bElfStub());
+                    Files.write(
+                            credsDir.resolve("orchestella_icd.json"),
+                            ("{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\"/usr/local/lib/orchestella/libvulkan_orchestella.so\"}}\n")
+                                    .getBytes(StandardCharsets.UTF_8));
+                });
+
+        String id = "uml-live-gpu-1";
+        cleanupInstanceIds.add(id);
+        Path rootVol = filesDir.toPath().resolve("live-gpu.raw");
+        Files.createFile(rootVol);
+        VmHardwareConfig gpuOnConfig = VmHardwareConfig.builder()
+                .cpuCores(2)
+                .ramMegabytes(1024)
+                .diskCapacityBytes(VmHardwareConfig.MIN_DISK_CAPACITY_BYTES)
+                .gpuAccelerationEnabled(true)
+                .build();
+
+        ExecutionSession rawSession = launcher.launch(new InstanceStrategyLauncher.LaunchParameters(
+                id,
+                TOKEN,
+                "alpine-minirootfs.tar.gz",
+                rootVol.toString(),
+                filesDir.toPath().resolve("rt-live-gpu").toString(),
+                filesDir.toPath().resolve("inputs").toString(),
+                null,
+                gpuOnConfig));
+        UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) rawSession;
+
+        assertEquals(1, capturedSpecs.size());
+        UmlLaunchSpec spec = capturedSpecs.get(0);
+        assertTrue(spec.gpuAccelerationEnabled());
+        assertTrue(spec.argv().contains(UmlLaunchSpec.KERNEL_ARG_GPU_ENABLED));
+        assertNotNull("um.gpuhfs hostfs dir must be passed", spec.gpuHostfsDir());
+        assertTrue(spec.argv().contains("um.gpuhfs=" + spec.gpuHostfsDir().toAbsolutePath()));
+        assertNotNull("boot-creds dir must be staged for GPU transport", spec.credsHostfsDir());
+        assertTrue(Files.isRegularFile(spec.credsHostfsDir().resolve("gpu.token")));
+        assertTrue(UmlGpuEndpointLayout.isValidHexToken(
+                new String(
+                        Files.readAllBytes(spec.credsHostfsDir().resolve("gpu.token")),
+                        StandardCharsets.US_ASCII)));
+        assertEquals(
+                String.valueOf(capturedPort.get()),
+                new String(
+                        Files.readAllBytes(spec.credsHostfsDir().resolve("gpu.port")),
+                        StandardCharsets.US_ASCII).trim());
+        String probeJson = new String(
+                Files.readAllBytes(spec.credsHostfsDir().resolve("gpu.probe.json")),
+                StandardCharsets.UTF_8);
+        assertTrue(probeJson.contains("\"Adreno 740\""));
+        assertTrue(Files.isRegularFile(spec.credsHostfsDir().resolve("libvulkan_orchestella.so")));
+        assertTrue(Files.isRegularFile(spec.credsHostfsDir().resolve("orchestella_icd.json")));
+        assertEquals(42002L, session.getGpuDaemonPid());
+        assertTrue(endpoints.hasActiveEndpointForInstance(id));
+
+        // Promote verdict to ACTIVE, wire DesktopSessionCoordinator, then crash host GPU daemon.
+        session.updateUmlGpuRuntimeReceipt(new UmlGpuRuntimeReceipt(
+                "vulkan-zink", "4.6", "1.3.275", true, "", true, true));
+        assertEquals(
+                UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE,
+                session.umlGpuRuntimeVerdict().state());
+
+        ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor();
+        CountDownLatch fallbackLatch = new CountDownLatch(1);
+        List<UmlGpuCapabilityEvaluator.RuntimeVerdict> coordinatorObserved = new CopyOnWriteArrayList<>();
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session,
+                id,
+                null,
+                1920,
+                1080,
+                1.0,
+                new DesktopSessionCoordinator.Host() {
+                    @Override public boolean isFinishing() { return false; }
+                    @Override public boolean isDestroyed() { return false; }
+                },
+                (target, client, lifecycle, msg) -> {},
+                exec);
+        coordinator.setUmlGpuVerdictListener(verdict -> {
+            coordinatorObserved.add(verdict);
+            if (verdict != null && verdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK) {
+                fallbackLatch.countDown();
+            }
+        });
+
+        try {
+            // Simulate unexpected host daemon crash (SIGSEGV -> 139) without polling FEATURE STATUS.
+            daemonHandleRef.get().crashWithExitCode(139);
+            assertTrue("DesktopSessionCoordinator must observe immediate FALLBACK on daemon crash",
+                    fallbackLatch.await(3, TimeUnit.SECONDS));
+            assertEquals(-1L, session.getGpuDaemonPid());
+            assertEquals(
+                    UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK,
+                    session.umlGpuRuntimeVerdict().state());
+            assertEquals("HOST_SUPERVISOR_FALLBACK", session.umlGpuRuntimeVerdict().fallbackReason());
+            assertFalse(session.umlGpuRuntimeVerdict().hardwareAccelerated());
+            assertFalse(coordinatorObserved.isEmpty());
+            assertEquals(
+                    UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK,
+                    coordinatorObserved.get(coordinatorObserved.size() - 1).state());
+
+            // Late hardware receipt after crash must NEVER restore ACTIVE.
+            session.updateUmlGpuRuntimeReceipt(new UmlGpuRuntimeReceipt(
+                    "vulkan-zink", "4.6", "1.3.275", true, "", true, true));
+            assertEquals(
+                    UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK,
+                    session.umlGpuRuntimeVerdict().state());
+            assertEquals("HOST_SUPERVISOR_FALLBACK", session.umlGpuRuntimeVerdict().fallbackReason());
+        } finally {
+            coordinator.onActivityDestroyed();
+            exec.shutdownNow();
+        }
+
+        // Closing session stops supervisor cleanly, releases port lease, and leaves 0 residual procs.
+        UmlGpuBackendSupervisor gpuSup = session.gpuSupervisorForTest();
+        assertNotNull(gpuSup);
+        session.close();
+        assertEquals(0, gpuSup.residualProcessCount());
+        assertFalse("GPU loopback port lease must be released on close",
+                endpoints.hasActiveEndpointForInstance(id));
+    }
+
+    @Test
+    public void lowHostRamQuotaFallsBackGracefullyWithoutBlockingLaunchAndLaunchFailureReleasesGpu()
+            throws Exception {
+        File nativeDir = tmp.newFolder("native-lib-quota-fail");
+        Files.write(new File(nativeDir, "libuml_kernel.so").toPath(), "k".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(nativeDir, "libuml_stub.so").toPath(), "s".getBytes(StandardCharsets.UTF_8));
+        File vkHostBin = new File(nativeDir, UmlKernelAssets.GpuBackend.HOST_LIB_NAME);
+        Files.write(vkHostBin.toPath(), "#!/bin/sh\n".getBytes(StandardCharsets.UTF_8));
+        vkHostBin.setExecutable(true);
+        File filesDir = tmp.newFolder("files-quota-fail");
+
+        UmlGpuCapabilityEvaluator.Assessment vulkanReady =
+                UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                        true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3");
+        List<UmlLaunchSpec> capturedSpecs = new ArrayList<>();
+        AtomicLong clockNs = new AtomicLong(1_000_000L);
+        UmlRootReservationRegistry reservations = new UmlRootReservationRegistry();
+        LoopbackEndpointRegistry endpoints = new LoopbackEndpointRegistry();
+        UmlInstanceBudget budget = new UmlInstanceBudget(
+                () -> new UmlInstanceBudget.HostMemorySnapshot(65536, 65536, false),
+                () -> 0,
+                UmlInstanceBudget.BudgetPolicy.defaults());
+
+        // 1. Quota below 64 MiB floor -> software fallback, never blocks launch.
+        UmlInstanceLauncher lowRamLauncher = new UmlInstanceLauncher(
+                nativeDir,
+                filesDir,
+                recordingFactory(capturedSpecs),
+                reservations,
+                budget,
+                endpoints,
+                minimalTarSource(),
+                clockNs::get,
+                100L,
+                200L,
+                200L,
+                (qa, profile) -> vulkanReady,
+                (argv, env, workingDir) -> {
+                    throw new AssertionError("GPU daemon must not spawn when quota is below floor");
+                },
+                () -> UmlGpuQuotaPolicy.forHostRamMb(128, 128),
+                () -> true,
+                null);
+
+        String lowRamId = "uml-low-ram-fallback";
+        cleanupInstanceIds.add(lowRamId);
+        Path lowRamVol = filesDir.toPath().resolve("lowram.raw");
+        Files.createFile(lowRamVol);
+        VmHardwareConfig gpuOnConfig = VmHardwareConfig.builder()
+                .cpuCores(2)
+                .ramMegabytes(1024)
+                .diskCapacityBytes(VmHardwareConfig.MIN_DISK_CAPACITY_BYTES)
+                .gpuAccelerationEnabled(true)
+                .build();
+
+        UmlInstanceLauncher.Session lowRamSession = (UmlInstanceLauncher.Session) lowRamLauncher.launch(
+                new InstanceStrategyLauncher.LaunchParameters(
+                        lowRamId,
+                        TOKEN,
+                        "alpine-minirootfs.tar.gz",
+                        lowRamVol.toString(),
+                        filesDir.toPath().resolve("rt-lowram").toString(),
+                        filesDir.toPath().resolve("inputs").toString(),
+                        null,
+                        gpuOnConfig));
+        assertFalse(capturedSpecs.get(0).gpuAccelerationEnabled());
+        assertEquals(null, capturedSpecs.get(0).gpuHostfsDir());
+        assertEquals(-1L, lowRamSession.getGpuDaemonPid());
+        assertEquals(
+                UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK,
+                lowRamSession.umlGpuRuntimeVerdict().state());
+        assertFalse(endpoints.hasActiveEndpointForInstance(lowRamId));
+
+        // 2. UML spawn failure AFTER GPU supervisor started -> stops daemon & releases port lease.
+        AtomicReference<FakeGpuDaemonHandle> spawnedDaemon = new AtomicReference<>();
+        UmlGpuProcessFactory gpuFactory = (argv, env, workingDir) -> {
+            if (argv.contains("--probe")) {
+                Path probeOut = Paths.get(argValue(argv, "--probe-out"));
+                Files.write(
+                        probeOut,
+                        ("{\"available\":true,\"tier\":\"vulkan-zink-gl43\","
+                                + "\"deviceName\":\"Adreno 740\",\"deviceApiVersion\":\"1.3.275\","
+                                + "\"deviceType\":\"INTEGRATED_GPU\",\"renderSmokePassed\":true}\n")
+                                .getBytes(StandardCharsets.UTF_8));
+                return FakeGpuDaemonHandle.exitedImmediately(43001L, 0);
+            }
+            int port = Integer.parseInt(argValue(argv, "--port"));
+            Path readyFile = Paths.get(argValue(argv, "--ready-file"));
+            Files.write(
+                    readyFile,
+                    ("READY " + port + " 43002\n").getBytes(StandardCharsets.UTF_8));
+            FakeGpuDaemonHandle daemon = new FakeGpuDaemonHandle(43002L);
+            spawnedDaemon.set(daemon);
+            return daemon;
+        };
+        UmlInstanceLauncher failingSpawnLauncher = new UmlInstanceLauncher(
+                nativeDir,
+                filesDir,
+                (spec, cols, rows) -> {
+                    throw new IOException("simulated UML spawn failure");
+                },
+                reservations,
+                budget,
+                endpoints,
+                minimalTarSource(),
+                clockNs::get,
+                100L,
+                200L,
+                200L,
+                (qa, profile) -> vulkanReady,
+                gpuFactory,
+                () -> UmlGpuQuotaPolicy.forHostRamMb(8192, 4096),
+                () -> true,
+                null);
+
+        String failId = "uml-spawn-fail-gpu-cleanup";
+        Path failVol = filesDir.toPath().resolve("fail.raw");
+        Files.createFile(failVol);
+        try {
+            failingSpawnLauncher.launch(new InstanceStrategyLauncher.LaunchParameters(
+                    failId,
+                    TOKEN,
+                    "alpine-minirootfs.tar.gz",
+                    failVol.toString(),
+                    filesDir.toPath().resolve("rt-fail").toString(),
+                    filesDir.toPath().resolve("inputs").toString(),
+                    null,
+                    gpuOnConfig));
+            throw new AssertionError("expected IOException from failing UML process factory");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("simulated UML spawn failure"));
+        }
+        assertNotNull(spawnedDaemon.get());
+        assertFalse("GPU daemon must be stopped on UML spawn failure", spawnedDaemon.get().isAlive());
+        assertFalse("GPU port lease must be released on UML spawn failure",
+                endpoints.hasActiveEndpointForInstance(failId));
+    }
+
+    private static String argValue(List<String> argv, String flag) {
+        int idx = argv.indexOf(flag);
+        if (idx < 0 || idx + 1 >= argv.size()) {
+            throw new AssertionError("missing flag " + flag + " in " + argv);
+        }
+        return argv.get(idx + 1);
+    }
+
+    private static byte[] bElfStub() {
+        return new byte[] {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
+    }
+
+    private static final class FakeGpuDaemonHandle implements UmlGpuProcessHandle {
+        private final long pid;
+        private final AtomicBoolean alive = new AtomicBoolean(true);
+        private final CountDownLatch exitLatch = new CountDownLatch(1);
+        private volatile int exitCode = 0;
+
+        FakeGpuDaemonHandle(long pid) {
+            this.pid = pid;
+        }
+
+        static FakeGpuDaemonHandle exitedImmediately(long pid, int code) {
+            FakeGpuDaemonHandle h = new FakeGpuDaemonHandle(pid);
+            h.exitCode = code;
+            h.alive.set(false);
+            h.exitLatch.countDown();
+            return h;
+        }
+
+        void crashWithExitCode(int code) {
+            this.exitCode = code;
+            this.alive.set(false);
+            this.exitLatch.countDown();
+        }
+
+        @Override public long pid() { return pid; }
+        @Override public boolean isAlive() { return alive.get(); }
+        @Override public int waitFor() throws InterruptedException {
+            exitLatch.await();
+            return exitCode;
+        }
+        @Override public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            return exitLatch.await(timeout, unit);
+        }
+        @Override public int exitValue() {
+            if (alive.get()) {
+                throw new IllegalThreadStateException("still alive");
+            }
+            return exitCode;
+        }
+        @Override public void destroy() {
+            crashWithExitCode(143);
+        }
+        @Override public void destroyForcibly() {
+            crashWithExitCode(137);
+        }
+        @Override public InputStream stderr() {
+            return new ByteArrayInputStream(new byte[0]);
+        }
     }
 
     private static UmlProcessFactory recordingFactory(List<UmlLaunchSpec> captured) {

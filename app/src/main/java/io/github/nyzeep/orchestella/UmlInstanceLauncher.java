@@ -16,6 +16,7 @@ import io.github.nyzeep.orchestella.runtime.contract.DisplayControl;
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine;
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
 import io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
@@ -29,6 +30,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlEphemeralRootFixture;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuBackendSupervisor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuCapabilityAdapter;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuEndpointLayout;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuPreflightResult;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuProcessFactory;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuQuotaPolicy;
@@ -43,6 +45,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlReadinessTracker;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRuntimeSupervisor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlVolumeInspector;
+import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotArbiter;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import io.github.nyzeep.orchestella.runtime.network.download.ResilientDownloadEngine;
@@ -53,6 +56,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
@@ -62,6 +67,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.Comparator;
 import java.util.EnumSet;
@@ -76,6 +82,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -140,6 +147,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile);
     }
 
+    /** Optional hook staging QA guest Vulkan ICD assets into one boot-creds directory. */
+    @FunctionalInterface
+    interface GuestIcdAssetStager {
+        void stageIfPresent(Path bootCredsDir) throws IOException;
+    }
+
     /** Refusal raised before launch mutations when channel, profile, or persisted config conflicts. */
     public static final class UmlLaunchAdmissionException extends IllegalStateException {
         private static final long serialVersionUID = 1L;
@@ -194,6 +207,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             LAST_FAILED_CLEANUP = new ConcurrentHashMap<>();
     private static final AtomicBoolean PROCESS_BUDGET_CONFIGURED = new AtomicBoolean(false);
     private static final long UML_GPU_PREFLIGHT_TIMEOUT_MS = 5_000L;
+    private static final long UML_GPU_READY_TIMEOUT_MS = 5_000L;
+    private static final String GPU_GUEST_ASSET_DIR = "uml-gpu-guest";
+    private static final String GPU_GUEST_ICD_SO_NAME = "libvulkan_orchestella.so";
+    private static final String GPU_GUEST_ICD_JSON_NAME = "orchestella_icd.json";
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final ConcurrentMap<String, UmlGpuPreflightResult> HOST_UML_GPU_PREFLIGHT_CACHE =
             new ConcurrentHashMap<>();
 
@@ -219,6 +237,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     private final ProfilePreflightEvaluator preflightEvaluator;
     private final UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator;
     private final Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier;
+    private final UmlGpuProcessFactory umlGpuProcessFactory;
+    private final Supplier<UmlGpuQuotaPolicy> umlGpuQuotaPolicySupplier;
+    private final BooleanSupplier umlGpuBackendBundledSupplier;
+    private final GuestIcdAssetStager guestIcdAssetStager;
 
     /**
      * Evaluates host pre-launch UML GPU eligibility on Android using QA channel status,
@@ -444,6 +466,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         this.umlGpuPreLaunchEvaluator = (qa, profile) ->
                 evaluateHostUmlGpuPreLaunch(appContext, qa, profile);
         this.umlGpuHostStateSupplier = null;
+        this.umlGpuProcessFactory = UmlGpuProcessFactory.systemDefault();
+        this.umlGpuQuotaPolicySupplier = () -> {
+            HostHardwareProfile profile = HostHardwareDetector.detect(appContext);
+            return UmlGpuQuotaPolicy.forHostRamMb(profile.totalRamMb(), profile.availRamMb());
+        };
+        this.umlGpuBackendBundledSupplier = () -> BuildConfig.UML_BUNDLED_GPU_BACKEND;
+        this.guestIcdAssetStager = credsDir -> stageOptionalGuestIcdAssets(appContext, credsDir);
         this.seedInputSupplier = (parameters, distroId) ->
                 resolveProductionSeed(
                         appContext,
@@ -535,6 +564,44 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 null);
     }
 
+    /** Pure-JVM injectable constructor exercising real UmlGpuBackendSupervisor lifecycle. */
+    UmlInstanceLauncher(
+            File nativeLibraryDir,
+            File filesDir,
+            UmlProcessFactory processFactory,
+            UmlRootReservationRegistry reservationRegistry,
+            UmlInstanceBudget instanceBudget,
+            LoopbackEndpointRegistry endpointRegistry,
+            UmlEphemeralRootFixture.TarSource tarSource,
+            LongSupplier monotonicNanos,
+            long stopGraceMs,
+            long forceWaitMs,
+            long channelsCloseTimeoutMs,
+            UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator,
+            UmlGpuProcessFactory umlGpuProcessFactory,
+            Supplier<UmlGpuQuotaPolicy> umlGpuQuotaPolicySupplier,
+            BooleanSupplier umlGpuBackendBundledSupplier,
+            GuestIcdAssetStager guestIcdAssetStager) {
+        this(
+                nativeLibraryDir,
+                filesDir,
+                processFactory,
+                reservationRegistry,
+                instanceBudget,
+                endpointRegistry,
+                tarSource,
+                monotonicNanos,
+                stopGraceMs,
+                forceWaitMs,
+                channelsCloseTimeoutMs,
+                umlGpuPreLaunchEvaluator,
+                null,
+                umlGpuProcessFactory,
+                umlGpuQuotaPolicySupplier,
+                umlGpuBackendBundledSupplier,
+                guestIcdAssetStager);
+    }
+
     private UmlInstanceLauncher(
             File nativeLibraryDir,
             File filesDir,
@@ -549,6 +616,44 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             long channelsCloseTimeoutMs,
             UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator,
             Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier) {
+        this(
+                nativeLibraryDir,
+                filesDir,
+                processFactory,
+                reservationRegistry,
+                instanceBudget,
+                endpointRegistry,
+                tarSource,
+                monotonicNanos,
+                stopGraceMs,
+                forceWaitMs,
+                channelsCloseTimeoutMs,
+                umlGpuPreLaunchEvaluator,
+                umlGpuHostStateSupplier,
+                null,
+                null,
+                () -> false,
+                null);
+    }
+
+    private UmlInstanceLauncher(
+            File nativeLibraryDir,
+            File filesDir,
+            UmlProcessFactory processFactory,
+            UmlRootReservationRegistry reservationRegistry,
+            UmlInstanceBudget instanceBudget,
+            LoopbackEndpointRegistry endpointRegistry,
+            UmlEphemeralRootFixture.TarSource tarSource,
+            LongSupplier monotonicNanos,
+            long stopGraceMs,
+            long forceWaitMs,
+            long channelsCloseTimeoutMs,
+            UmlGpuPreLaunchEvaluator umlGpuPreLaunchEvaluator,
+            Supplier<UmlGpuBackendSupervisor.State> umlGpuHostStateSupplier,
+            UmlGpuProcessFactory umlGpuProcessFactory,
+            Supplier<UmlGpuQuotaPolicy> umlGpuQuotaPolicySupplier,
+            BooleanSupplier umlGpuBackendBundledSupplier,
+            GuestIcdAssetStager guestIcdAssetStager) {
         Objects.requireNonNull(nativeLibraryDir, "nativeLibraryDir");
         this.context = null;
         this.executableResolver = soName -> new File(nativeLibraryDir, soName).getAbsolutePath();
@@ -572,6 +677,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         this.preflightEvaluator = null;
         this.umlGpuPreLaunchEvaluator = umlGpuPreLaunchEvaluator;
         this.umlGpuHostStateSupplier = umlGpuHostStateSupplier;
+        this.umlGpuProcessFactory = umlGpuProcessFactory;
+        this.umlGpuQuotaPolicySupplier = umlGpuQuotaPolicySupplier;
+        this.umlGpuBackendBundledSupplier =
+                umlGpuBackendBundledSupplier != null ? umlGpuBackendBundledSupplier : () -> false;
+        this.guestIcdAssetStager = guestIcdAssetStager;
     }
 
     /** Pure-JVM injectable constructor for W3-02 persistent ext4 ubd0 contract tests. */
@@ -730,6 +840,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         this.preflightEvaluator = preflightEvaluator;
         this.umlGpuPreLaunchEvaluator = umlGpuPreLaunchEvaluator;
         this.umlGpuHostStateSupplier = umlGpuHostStateSupplier;
+        this.umlGpuProcessFactory = null;
+        this.umlGpuQuotaPolicySupplier = null;
+        this.umlGpuBackendBundledSupplier = () -> false;
+        this.guestIcdAssetStager = null;
     }
 
     private UmlGpuCapabilityEvaluator.Assessment evaluateUmlGpuPreLaunch(
@@ -744,15 +858,317 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         return UmlGpuCapabilityAdapter.assessPreLaunch(qaChannelEnabled, kernelProfile, false, null);
     }
 
-    private UmlGpuBackendSupervisor.State resolveHostGpuState(
-            UmlGpuCapabilityEvaluator.Assessment preLaunch) {
+    private record GpuBootCreds(String authTokenHex, int listenPort, String probeJson) {}
+
+    private record StartedGpuBackend(
+            UmlGpuBackendSupervisor.State state,
+            UmlGpuBackendSupervisor supervisor,
+            LoopbackEndpointRegistry.EndpointLease portLease,
+            int listenPort,
+            long daemonPid,
+            String authTokenHex,
+            Path hostfsDir,
+            String probeJson) {
+        static StartedGpuBackend inactive(UmlGpuBackendSupervisor.State state) {
+            return new StartedGpuBackend(
+                    state != null ? state : UmlGpuBackendSupervisor.State.UNAVAILABLE,
+                    null,
+                    null,
+                    0,
+                    -1L,
+                    null,
+                    null,
+                    null);
+        }
+    }
+
+    private StartedGpuBackend startHostGpuBackendIfEligible(
+            String instanceId,
+            String generation,
+            Path runtimeDir,
+            UmlGpuCapabilityEvaluator.Assessment preLaunch,
+            boolean userGpuEnabled,
+            AtomicReference<Session> liveSessionRef) {
         if (umlGpuHostStateSupplier != null) {
             UmlGpuBackendSupervisor.State supplied = umlGpuHostStateSupplier.get();
-            return supplied != null ? supplied : UmlGpuBackendSupervisor.State.UNAVAILABLE;
+            return StartedGpuBackend.inactive(
+                    supplied != null ? supplied : UmlGpuBackendSupervisor.State.UNAVAILABLE);
         }
-        return (context != null && preLaunch != null && preLaunch.available())
-                ? UmlGpuBackendSupervisor.State.RUNNING
-                : UmlGpuBackendSupervisor.State.UNAVAILABLE;
+        if (!userGpuEnabled || preLaunch == null || !preLaunch.available()) {
+            return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
+        }
+        if (!umlGpuBackendBundledSupplier.getAsBoolean() || umlGpuProcessFactory == null) {
+            return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
+        }
+
+        final Path hostBinaryPath;
+        UmlGpuPreflightResult preVerifiedPreflight = null;
+        if (context != null) {
+            String nativeDir =
+                    context.getApplicationInfo() != null
+                            ? context.getApplicationInfo().nativeLibraryDir
+                            : null;
+            if (nativeDir == null || nativeDir.isBlank()) {
+                return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
+            }
+            File libDir = new File(nativeDir);
+            java.util.Map<String, String> manifestDigests = readGpuBackendManifest(context);
+            UmlKernelAssets.GpuBackendVerificationResult verification =
+                    UmlKernelAssets.verifyGpuBackendPayload(
+                            libDir, manifestDigests, UmlKernelAssets.GpuBackend.packagedPins());
+            if (!verification.ok() || verification.binaryPath() == null) {
+                Log.w(TAG, "uml-gpu-host-unverified: " + verification.detail());
+                return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
+            }
+            hostBinaryPath = Paths.get(verification.binaryPath());
+            preVerifiedPreflight = HOST_UML_GPU_PREFLIGHT_CACHE.get(verification.binaryPath());
+        } else {
+            try {
+                String resolved = executableResolver.resolve(UmlKernelAssets.GpuBackend.HOST_LIB_NAME);
+                if (resolved == null || !Files.isRegularFile(Paths.get(resolved))) {
+                    return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
+                }
+                hostBinaryPath = Paths.get(resolved);
+            } catch (IOException | RuntimeException missing) {
+                return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
+            }
+        }
+
+        final UmlGpuQuotaPolicy quotaPolicy;
+        try {
+            quotaPolicy = umlGpuQuotaPolicySupplier != null ? umlGpuQuotaPolicySupplier.get() : null;
+            if (quotaPolicy == null) {
+                return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.FALLBACK);
+            }
+        } catch (UmlGpuQuotaPolicy.QuotaViolationException quotaBelowFloor) {
+            logWarnSafe("uml-gpu-quota-fallback: " + quotaBelowFloor.getMessage());
+            return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.FALLBACK);
+        } catch (RuntimeException quotaFailure) {
+            logWarnSafe("uml-gpu-quota-error: " + quotaFailure.getMessage());
+            return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.FALLBACK);
+        }
+
+        final LoopbackEndpointRegistry.EndpointLease portLease;
+        try {
+            portLease = acquireGpuPortLease(instanceId, generation);
+        } catch (IOException leaseFailure) {
+            logWarnSafe("uml-gpu-port-lease-failed: " + leaseFailure.getMessage());
+            return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.FALLBACK);
+        }
+
+        String tokenHex = generateGpuAuthTokenHex();
+        UmlGpuBackendSupervisor.DiagnosticListener diagListener = event -> {
+            if (event != null && event.state() == UmlGpuBackendSupervisor.State.FALLBACK) {
+                Session active = liveSessionRef.get();
+                if (active != null) {
+                    active.onHostGpuSupervisorFallback(event);
+                }
+            }
+        };
+        UmlGpuBackendSupervisor supervisor =
+                new UmlGpuBackendSupervisor(umlGpuProcessFactory, diagListener);
+        try {
+            UmlGpuBackendSupervisor.StartRequest startRequest =
+                    new UmlGpuBackendSupervisor.StartRequest(
+                            instanceId,
+                            generation,
+                            runtimeDir,
+                            hostBinaryPath,
+                            portLease.hostPort(),
+                            tokenHex,
+                            quotaPolicy,
+                            true,
+                            UML_GPU_READY_TIMEOUT_MS,
+                            UML_GPU_PREFLIGHT_TIMEOUT_MS);
+            UmlGpuBackendSupervisor.StartOutcome outcome =
+                    supervisor.start(startRequest, preVerifiedPreflight);
+            if (outcome.state() == UmlGpuBackendSupervisor.State.RUNNING
+                    && outcome.endpointPaths() != null) {
+                String probeJson = readOrSerializeGpuProbeJson(
+                        outcome.endpointPaths(), outcome.preflight());
+                return new StartedGpuBackend(
+                        UmlGpuBackendSupervisor.State.RUNNING,
+                        supervisor,
+                        portLease,
+                        portLease.hostPort(),
+                        outcome.daemonPid(),
+                        tokenHex,
+                        outcome.endpointPaths().hostfsDir(),
+                        probeJson);
+            }
+            logWarnSafe("uml-gpu-supervisor-fallback state=" + outcome.state()
+                    + " reason=" + outcome.diagnosticReason());
+            supervisor.stop(UmlGpuBackendSupervisor.DEFAULT_FORCE_WAIT_MS);
+            if (supervisor.residualProcessCount() == 0) {
+                endpointRegistry.release(portLease);
+            }
+            UmlGpuBackendSupervisor.State fallbackState =
+                    outcome.state() == UmlGpuBackendSupervisor.State.UNAVAILABLE
+                            ? UmlGpuBackendSupervisor.State.UNAVAILABLE
+                            : UmlGpuBackendSupervisor.State.FALLBACK;
+            return StartedGpuBackend.inactive(fallbackState);
+        } catch (RuntimeException startFailure) {
+            logWarnSafe("uml-gpu-supervisor-start-failed: " + startFailure.getMessage());
+            try {
+                supervisor.stop(UmlGpuBackendSupervisor.DEFAULT_FORCE_WAIT_MS);
+            } catch (RuntimeException ignored) {
+            }
+            if (supervisor.residualProcessCount() == 0) {
+                endpointRegistry.release(portLease);
+            }
+            return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.FALLBACK);
+        }
+    }
+
+    private LoopbackEndpointRegistry.EndpointLease acquireGpuPortLease(
+            String instanceId, String generation) throws IOException {
+        for (int attempt = 0; attempt < 16; attempt++) {
+            int port;
+            try (ServerSocket pickPort = new ServerSocket()) {
+                pickPort.bind(new InetSocketAddress(PortForwardingRule.LOOPBACK_ADDRESS, 0));
+                port = pickPort.getLocalPort();
+            }
+            if (!PortForwardingRule.isReservedHostPort(port)
+                    && (port < GatewaySlotArbiter.PORT_BASE
+                            || port >= GatewaySlotArbiter.PORT_BASE + GatewaySlotArbiter.PORT_SLOTS)) {
+                try {
+                    return endpointRegistry.acquire(
+                            PortForwardingRule.LOOPBACK_ADDRESS,
+                            port,
+                            instanceId,
+                            generation,
+                            "uml-gpu-host");
+                } catch (IOException ownedElsewhere) {
+                    // Retry with another ephemeral loopback port.
+                }
+            }
+        }
+        throw new IOException("no unreserved local loopback port available for GPU host service");
+    }
+
+    private static String generateGpuAuthTokenHex() {
+        byte[] bytes = new byte[32];
+        SECURE_RANDOM.nextBytes(bytes);
+        return StorageContract.bytesToHex(bytes);
+    }
+
+    private static String readOrSerializeGpuProbeJson(
+            UmlGpuEndpointLayout.EndpointPaths endpointPaths,
+            UmlGpuPreflightResult preflight) {
+        if (endpointPaths != null && Files.isRegularFile(endpointPaths.probeOutFile())) {
+            try {
+                String raw = new String(
+                        Files.readAllBytes(endpointPaths.probeOutFile()),
+                        StandardCharsets.UTF_8);
+                if (!raw.isBlank()) {
+                    return raw;
+                }
+            } catch (IOException ignored) {
+                // Fall back to canonical serialization of the verified preflight record.
+            }
+        }
+        return serializeGpuPreflightJson(preflight);
+    }
+
+    static String serializeGpuPreflightJson(UmlGpuPreflightResult preflight) {
+        if (preflight == null) {
+            return "{\"available\":false,\"tier\":\"unavailable\",\"hardware_accelerated\":false}\n";
+        }
+        boolean hwAccel = preflight.available() && preflight.tier().isHardwareAccelerated();
+        StringBuilder sb = new StringBuilder(256);
+        sb.append('{');
+        sb.append("\"available\":").append(preflight.available()).append(',');
+        sb.append("\"tier\":\"").append(escapeJson(preflight.tier().wireValue())).append("\",");
+        sb.append("\"deviceName\":\"").append(escapeJson(preflight.deviceName())).append("\",");
+        sb.append("\"instanceApiVersion\":\"")
+                .append(escapeJson(preflight.instanceApiVersion()))
+                .append("\",");
+        sb.append("\"deviceApiVersion\":\"")
+                .append(escapeJson(preflight.deviceApiVersion()))
+                .append("\",");
+        sb.append("\"deviceType\":\"").append(escapeJson(preflight.deviceType())).append("\",");
+        sb.append("\"quotaBytes\":").append(preflight.quotaBytes()).append(',');
+        sb.append("\"probeLatencyMs\":").append(preflight.probeLatencyMs()).append(',');
+        sb.append("\"renderSmokePassed\":").append(preflight.renderSmokePassed()).append(',');
+        sb.append("\"hardware_accelerated\":").append(hwAccel).append(',');
+        sb.append("\"diagnosticReason\":\"")
+                .append(escapeJson(preflight.diagnosticReason()))
+                .append("\"");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    private static String escapeJson(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(raw.length() + 8);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    private static void stageOptionalGuestIcdAssets(Context appContext, Path bootCredsDir) {
+        if (appContext == null || bootCredsDir == null) {
+            return;
+        }
+        String soAsset = GPU_GUEST_ASSET_DIR + "/" + GPU_GUEST_ICD_SO_NAME;
+        String jsonAsset = GPU_GUEST_ASSET_DIR + "/" + GPU_GUEST_ICD_JSON_NAME;
+        try (InputStream soIn = appContext.getAssets().open(soAsset);
+                InputStream jsonIn = appContext.getAssets().open(jsonAsset)) {
+            Path soTarget = bootCredsDir.resolve(GPU_GUEST_ICD_SO_NAME);
+            copyStreamToFile(soIn, soTarget, 0755);
+            Path jsonTarget = bootCredsDir.resolve(GPU_GUEST_ICD_JSON_NAME);
+            copyStreamToFile(jsonIn, jsonTarget, 0644);
+        } catch (IOException absent) {
+            // Optional QA guest ICD assets are absent in standard or host-only APKs.
+        }
+    }
+
+    private static void copyStreamToFile(InputStream in, Path target, int mode) throws IOException {
+        try (OutputStream out = Files.newOutputStream(
+                target,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE)) {
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+        }
+        target.toFile().setReadable(true, false);
+        if ((mode & 0100) != 0) {
+            target.toFile().setExecutable(true, false);
+        }
+        applyFileModeBestEffort(target, mode);
+    }
+
+    private static void logWarnSafe(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (RuntimeException ignored) {
+            // Plain JVM unit tests use the unmocked android.jar Log stub.
+        }
     }
 
     private static UmlInstanceBudget permissiveJvmBudget() {
@@ -845,12 +1261,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         Path ephemeralRootDir = null;
         Path bootCredsDir = null;
+        Path ephemeralGpuBootCredsDir = null;
         UmlProcessHandle spawnedHandle = null;
         ParcelFileDescriptor spawnedNetworkSocket = null;
         UmlPasstNetwork spawnedNetwork = null;
+        UmlGpuBackendSupervisor spawnedGpuSupervisor = null;
+        LoopbackEndpointRegistry.EndpointLease spawnedGpuPortLease = null;
         UmlInstanceBudget.MemoryLease memoryLease = null;
         Session registeredSession = null;
         boolean retainReservationOnUnconfirmedStop = false;
+        AtomicReference<Session> liveSessionRef = new AtomicReference<>();
         try {
             int requestedMemMb = Math.max(UmlLaunchSpec.MIN_MEMORY_MB, config.ramMegabytes());
             memoryLease = instanceBudget.acquire(parameters.instanceId, generation, requestedMemMb);
@@ -861,8 +1281,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             final UmlLaunchSpec spec;
             final String kernelProfileId;
             final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunch;
-            final UmlGpuBackendSupervisor.State hostGpuSupervisorState;
+            final StartedGpuBackend startedGpu;
             final boolean userGpuEnabled = config.gpuAccelerationEnabled();
+            final boolean allowHostLoopbackForGpu;
             if (persistentVolumeMode) {
                 UmlBootPlan plan = resolvePersistentBootPlan(
                         parameters, requestedDistroId, rootVolumePath);
@@ -990,16 +1411,37 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     timeline.markCredentialsOnly(LaunchTimeline.CredentialsOnlyOutcome.HIT);
                 }
 
-                bootCredsDir = prepareBootCredsDir(
-                        runtimeDir, generation, parameters.bridgeToken, binaries.hostname());
-                baseStageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_VERIFIED);
-                timeline.mark(LaunchTimeline.Stage.ASSETS_VERIFIED);
-
                 umlGpuPreLaunch = evaluateUmlGpuPreLaunch(
                         isolatedQaChannelAllowed.getAsBoolean(), kernelProfile);
-                hostGpuSupervisorState = resolveHostGpuState(umlGpuPreLaunch);
+                startedGpu = startHostGpuBackendIfEligible(
+                        parameters.instanceId,
+                        generation,
+                        runtimeDir,
+                        umlGpuPreLaunch,
+                        userGpuEnabled,
+                        liveSessionRef);
+                spawnedGpuSupervisor = startedGpu.supervisor();
+                spawnedGpuPortLease = startedGpu.portLease();
                 boolean enableGuestGpu = UmlGpuCapabilityAdapter.shouldEnableGuestGpu(
-                        umlGpuPreLaunch, userGpuEnabled, hostGpuSupervisorState);
+                        umlGpuPreLaunch, userGpuEnabled, startedGpu.state());
+                allowHostLoopbackForGpu = enableGuestGpu && startedGpu.listenPort() > 0;
+                GpuBootCreds gpuBootCreds =
+                        (allowHostLoopbackForGpu && startedGpu.authTokenHex() != null)
+                                ? new GpuBootCreds(
+                                        startedGpu.authTokenHex(),
+                                        startedGpu.listenPort(),
+                                        startedGpu.probeJson())
+                                : null;
+
+                bootCredsDir = prepareBootCredsDir(
+                        runtimeDir,
+                        generation,
+                        parameters.bridgeToken,
+                        binaries.hostname(),
+                        gpuBootCreds,
+                        guestIcdAssetStager);
+                baseStageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_VERIFIED);
+                timeline.mark(LaunchTimeline.Stage.ASSETS_VERIFIED);
 
                 spec = UmlLaunchSpec.builder()
                         .kernelPath(binaries.kernelPath())
@@ -1011,6 +1453,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .ubd0Path(rootVolumePath)
                         .umInitPath(binaries.runtimeProfile().nativeInitPath())
                         .credsHostfsDir(bootCredsDir)
+                        .gpuHostfsDir(allowHostLoopbackForGpu ? startedGpu.hostfsDir() : null)
                         .runtimeDir(runtimeDir)
                         .gpuAccelerationEnabled(enableGuestGpu)
                         .extraArgs(List.of("console=tty0"))
@@ -1069,9 +1512,31 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
                 umlGpuPreLaunch = evaluateUmlGpuPreLaunch(
                         isolatedQaChannelAllowed.getAsBoolean(), kernelProfile);
-                hostGpuSupervisorState = resolveHostGpuState(umlGpuPreLaunch);
+                startedGpu = startHostGpuBackendIfEligible(
+                        parameters.instanceId,
+                        generation,
+                        runtimeDir,
+                        umlGpuPreLaunch,
+                        userGpuEnabled,
+                        liveSessionRef);
+                spawnedGpuSupervisor = startedGpu.supervisor();
+                spawnedGpuPortLease = startedGpu.portLease();
                 boolean enableGuestGpu = UmlGpuCapabilityAdapter.shouldEnableGuestGpu(
-                        umlGpuPreLaunch, userGpuEnabled, hostGpuSupervisorState);
+                        umlGpuPreLaunch, userGpuEnabled, startedGpu.state());
+                allowHostLoopbackForGpu = enableGuestGpu && startedGpu.listenPort() > 0;
+                if (allowHostLoopbackForGpu && startedGpu.authTokenHex() != null) {
+                    GpuBootCreds gpuBootCreds = new GpuBootCreds(
+                            startedGpu.authTokenHex(),
+                            startedGpu.listenPort(),
+                            startedGpu.probeJson());
+                    ephemeralGpuBootCredsDir = prepareBootCredsDir(
+                            runtimeDir,
+                            generation,
+                            parameters.bridgeToken,
+                            binaries.hostname(),
+                            gpuBootCreds,
+                            guestIcdAssetStager);
+                }
 
                 spec = UmlLaunchSpec.builder()
                         .kernelPath(binaries.kernelPath())
@@ -1080,6 +1545,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .vcpus(resolvedVcpus)
                         .smpKernel(smpKernel)
                         .ephemeralRootDir(ephemeralRootDir)
+                        .credsHostfsDir(ephemeralGpuBootCredsDir)
+                        .gpuHostfsDir(allowHostLoopbackForGpu ? startedGpu.hostfsDir() : null)
                         .runtimeDir(runtimeDir)
                         .gpuAccelerationEnabled(enableGuestGpu)
                         .extraArgs(List.of("console=tty0"))
@@ -1099,7 +1566,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 }
                 network = new UmlPasstNetwork(
                         context, runtimeDir, parameters.instanceId, generation,
-                        parameters.bridgeToken, spawnedNetworkSocket, endpointRegistry);
+                        parameters.bridgeToken, spawnedNetworkSocket, endpointRegistry,
+                        allowHostLoopbackForGpu);
                 spawnedNetworkSocket = null;
                 spawnedNetwork = network;
             } else {
@@ -1122,6 +1590,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     handle,
                     network,
                     sessionTempDir,
+                    ephemeralGpuBootCredsDir,
                     reservationRegistry,
                     reservation,
                     instanceBudget,
@@ -1140,8 +1609,17 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     DesktopEntryPolicy::isQaDesktopEntryEnabled,
                     umlGpuPreLaunch,
                     userGpuEnabled,
-                    hostGpuSupervisorState,
+                    startedGpu.state(),
+                    startedGpu.supervisor(),
+                    startedGpu.portLease(),
+                    endpointRegistry,
+                    startedGpu.daemonPid(),
                     true);
+            liveSessionRef.set(session);
+            if (startedGpu.supervisor() != null
+                    && startedGpu.supervisor().state() == UmlGpuBackendSupervisor.State.FALLBACK) {
+                session.onHostGpuSupervisorFallback(null);
+            }
             registeredSession = session;
 
             try {
@@ -1242,6 +1720,33 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 spawnedHandle.closeChannels();
                 if (!reaped) {
                     retainReservationOnUnconfirmedStop = true;
+                }
+            }
+            if (registeredSession == null) {
+                if (spawnedGpuSupervisor != null) {
+                    try {
+                        UmlGpuBackendSupervisor.StopEvidence gpuStop =
+                                spawnedGpuSupervisor.stop(UmlGpuBackendSupervisor.DEFAULT_FORCE_WAIT_MS);
+                        if (gpuStop.result() == UmlGpuBackendSupervisor.StopResult.UNCONFIRMED
+                                || spawnedGpuSupervisor.residualProcessCount() != 0) {
+                            retainReservationOnUnconfirmedStop = true;
+                        } else if (spawnedGpuPortLease != null) {
+                            endpointRegistry.release(spawnedGpuPortLease);
+                            spawnedGpuPortLease = null;
+                        }
+                    } catch (RuntimeException gpuStopFailure) {
+                        retainReservationOnUnconfirmedStop = true;
+                        failure.addSuppressed(gpuStopFailure);
+                    }
+                }
+                if (spawnedGpuPortLease != null && !retainReservationOnUnconfirmedStop) {
+                    endpointRegistry.release(spawnedGpuPortLease);
+                }
+                if (ephemeralGpuBootCredsDir != null) {
+                    try {
+                        deleteTempTree(ephemeralGpuBootCredsDir);
+                    } catch (IOException | RuntimeException ignored) {
+                    }
                 }
             }
             if (!LAST_FAILED_CLEANUP.containsKey(parameters.instanceId)) {
@@ -1558,7 +2063,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     }
 
     private static Path prepareBootCredsDir(
-            Path runtimeDir, String generation, String bridgeToken, String hostname)
+            Path runtimeDir,
+            String generation,
+            String bridgeToken,
+            String hostname,
+            GpuBootCreds gpuBootCreds,
+            GuestIcdAssetStager guestIcdStager)
             throws IOException {
         String safeGen = generation.replaceAll("[^A-Za-z0-9._-]", "_");
         if (safeGen.isEmpty() || ".".equals(safeGen) || "..".equals(safeGen)) {
@@ -1592,6 +2102,48 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 StandardOpenOption.WRITE);
         hostFile.toFile().setReadable(true, false);
         applyFileModeBestEffort(hostFile, 0644);
+        if (gpuBootCreds != null
+                && UmlGpuEndpointLayout.isValidHexToken(gpuBootCreds.authTokenHex())
+                && gpuBootCreds.listenPort() > 0) {
+            Path gpuTokenFile = credsDir.resolve(UmlGpuEndpointLayout.TOKEN_FILE_NAME);
+            Files.write(
+                    gpuTokenFile,
+                    gpuBootCreds.authTokenHex().getBytes(StandardCharsets.US_ASCII),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE);
+            gpuTokenFile.toFile().setReadable(true, true);
+            applyFileModeBestEffort(gpuTokenFile, 0600);
+
+            Path gpuPortFile = credsDir.resolve("gpu.port");
+            Files.write(
+                    gpuPortFile,
+                    (gpuBootCreds.listenPort() + "\n").getBytes(StandardCharsets.US_ASCII),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE);
+            gpuPortFile.toFile().setReadable(true, false);
+            applyFileModeBestEffort(gpuPortFile, 0644);
+
+            if (gpuBootCreds.probeJson() != null && !gpuBootCreds.probeJson().isBlank()) {
+                Path gpuProbeFile = credsDir.resolve(UmlGpuEndpointLayout.PROBE_OUT_FILE_NAME);
+                Files.write(
+                        gpuProbeFile,
+                        gpuBootCreds.probeJson().getBytes(StandardCharsets.UTF_8),
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE);
+                gpuProbeFile.toFile().setReadable(true, false);
+                applyFileModeBestEffort(gpuProbeFile, 0644);
+            }
+            if (guestIcdStager != null) {
+                try {
+                    guestIcdStager.stageIfPresent(credsDir);
+                } catch (IOException | RuntimeException stageFailure) {
+                    logWarnSafe("uml-gpu-guest-icd-stage-skipped: " + stageFailure.getMessage());
+                }
+            }
+        }
         return credsDir;
     }
 
@@ -1623,11 +2175,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
-        Path tokenFile = dir.resolve("bridge.token");
-        if (Files.isRegularFile(tokenFile, LinkOption.NOFOLLOW_LINKS)) {
-            try {
-                Files.write(tokenFile, new byte[65], StandardOpenOption.TRUNCATE_EXISTING);
-            } catch (IOException ignored) {
+        for (String sensitive : new String[] {"bridge.token", UmlGpuEndpointLayout.TOKEN_FILE_NAME}) {
+            Path tokenFile = dir.resolve(sensitive);
+            if (Files.isRegularFile(tokenFile, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Files.write(tokenFile, new byte[65], StandardOpenOption.TRUNCATE_EXISTING);
+                } catch (IOException ignored) {
+                }
             }
         }
         List<Path> entries;
@@ -1809,7 +2363,14 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private volatile boolean desktopFeatureReady;
         private final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunchAssessment;
         private final boolean umlGpuUserEnabled;
-        private final UmlGpuBackendSupervisor.State umlGpuHostState;
+        private final Object umlGpuLock = new Object();
+        private volatile UmlGpuBackendSupervisor.State umlGpuHostState;
+        private final UmlGpuBackendSupervisor gpuSupervisor;
+        private final LoopbackEndpointRegistry.EndpointLease gpuPortLease;
+        private final LoopbackEndpointRegistry endpointRegistry;
+        private final Path extraBootCredsDir;
+        private volatile long gpuDaemonPid;
+        private volatile Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuVerdictChangeListener;
         private final AtomicReference<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuRuntimeVerdict =
                 new AtomicReference<>();
 
@@ -1969,12 +2530,77 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 boolean umlGpuUserEnabled,
                 UmlGpuBackendSupervisor.State umlGpuHostState,
                 boolean initializeUmlGpuVerdict) {
+            this(
+                    instanceId,
+                    generation,
+                    handle,
+                    network,
+                    ephemeralRootDir,
+                    null,
+                    reservationRegistry,
+                    reservation,
+                    instanceBudget,
+                    memoryLease,
+                    readinessTracker,
+                    timeline,
+                    baseStageTrace,
+                    monotonicNanos,
+                    forceWaitMs,
+                    channelsCloseTimeoutMs,
+                    terminateGraceMs,
+                    closeGraceMs,
+                    kernelProfile,
+                    displayConnector,
+                    displayToken,
+                    qaDesktopSwitchProvider,
+                    umlGpuPreLaunchAssessment,
+                    umlGpuUserEnabled,
+                    umlGpuHostState,
+                    null,
+                    null,
+                    null,
+                    -1L,
+                    initializeUmlGpuVerdict);
+        }
+
+        Session(
+                String instanceId,
+                String generation,
+                UmlProcessHandle handle,
+                UmlPasstNetwork network,
+                Path ephemeralRootDir,
+                Path extraBootCredsDir,
+                UmlRootReservationRegistry reservationRegistry,
+                UmlRootReservationRegistry.Reservation reservation,
+                UmlInstanceBudget instanceBudget,
+                UmlInstanceBudget.MemoryLease memoryLease,
+                UmlReadinessTracker readinessTracker,
+                LaunchTimeline timeline,
+                LaunchStageObserver baseStageTrace,
+                LongSupplier monotonicNanos,
+                long forceWaitMs,
+                long channelsCloseTimeoutMs,
+                long terminateGraceMs,
+                long closeGraceMs,
+                String kernelProfile,
+                RfbDisplayChannel.StreamConnector displayConnector,
+                String displayToken,
+                BooleanSupplier qaDesktopSwitchProvider,
+                UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunchAssessment,
+                boolean umlGpuUserEnabled,
+                UmlGpuBackendSupervisor.State umlGpuHostState,
+                UmlGpuBackendSupervisor gpuSupervisor,
+                LoopbackEndpointRegistry.EndpointLease gpuPortLease,
+                LoopbackEndpointRegistry endpointRegistry,
+                long gpuDaemonPid,
+                boolean initializeUmlGpuVerdict) {
             this.instanceId = instanceId;
             this.generation = generation;
             this.kernelProfile = kernelProfile;
             this.handle = handle;
             this.network = network;
             this.ephemeralRootDir = ephemeralRootDir;
+            this.extraBootCredsDir = extraBootCredsDir;
             this.readinessTracker = readinessTracker;
             this.umlGpuPreLaunchAssessment = umlGpuPreLaunchAssessment;
             this.umlGpuUserEnabled = umlGpuUserEnabled;
@@ -1982,6 +2608,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     umlGpuHostState != null
                             ? umlGpuHostState
                             : UmlGpuBackendSupervisor.State.UNAVAILABLE;
+            this.gpuSupervisor = gpuSupervisor;
+            this.gpuPortLease = gpuPortLease;
+            this.endpointRegistry = endpointRegistry;
+            this.gpuDaemonPid =
+                    this.umlGpuHostState == UmlGpuBackendSupervisor.State.RUNNING ? gpuDaemonPid : -1L;
             if (initializeUmlGpuVerdict) {
                 this.umlGpuRuntimeVerdict.set(
                         UmlGpuCapabilityAdapter.assessRuntime(
@@ -2008,13 +2639,39 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     handle,
                     this::closeChannelsQuietly,
                     () -> {
-                        if (network != null) network.closeAfterGuestExit();
+                        RuntimeException firstFailure = null;
+                        try {
+                            if (network != null) network.closeAfterGuestExit();
+                        } catch (RuntimeException netFailure) {
+                            firstFailure = netFailure;
+                        }
+                        try {
+                            stopGpuSupervisorAndReleasePort();
+                        } catch (RuntimeException gpuFailure) {
+                            if (firstFailure == null) {
+                                firstFailure = gpuFailure;
+                            } else {
+                                firstFailure.addSuppressed(gpuFailure);
+                            }
+                        }
                         try {
                             cleanupEphemeralRoot(ephemeralRootDir);
+                            if (extraBootCredsDir != null && !extraBootCredsDir.equals(ephemeralRootDir)) {
+                                cleanupEphemeralRoot(extraBootCredsDir);
+                            }
+                        } catch (RuntimeException rootFailure) {
+                            if (firstFailure == null) {
+                                firstFailure = rootFailure;
+                            } else {
+                                firstFailure.addSuppressed(rootFailure);
+                            }
                         } finally {
                             if (instanceBudget != null && memoryLease != null) {
                                 instanceBudget.release(memoryLease);
                             }
+                        }
+                        if (firstFailure != null) {
+                            throw firstFailure;
                         }
                     },
                     reservationRegistry,
@@ -2022,6 +2679,31 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     forceWaitMs,
                     channelsCloseTimeoutMs,
                     new TimelineStopObserver());
+        }
+
+        private void stopGpuSupervisorAndReleasePort() {
+            boolean gpuUnconfirmed = false;
+            if (gpuSupervisor != null) {
+                UmlGpuBackendSupervisor.StopEvidence evidence =
+                        gpuSupervisor.stop(UmlGpuBackendSupervisor.DEFAULT_FORCE_WAIT_MS);
+                if (evidence.result() == UmlGpuBackendSupervisor.StopResult.UNCONFIRMED
+                        || gpuSupervisor.residualProcessCount() != 0) {
+                    gpuUnconfirmed = true;
+                }
+            }
+            if (!gpuUnconfirmed) {
+                if (gpuPortLease != null && endpointRegistry != null) {
+                    endpointRegistry.release(gpuPortLease);
+                }
+                synchronized (umlGpuLock) {
+                    gpuDaemonPid = -1L;
+                    if (gpuSupervisor != null) {
+                        umlGpuHostState = UmlGpuBackendSupervisor.State.STOPPED;
+                    }
+                }
+            } else {
+                throw new IllegalStateException("UML GPU host backend stop unconfirmed");
+            }
         }
 
         private static void cleanupEphemeralRoot(Path dir) {
@@ -2042,7 +2724,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private void closeChannelsQuietly() {
             closed.set(true);
             desktopFeatureReady = false;
-            umlGpuRuntimeVerdict.set(null);
+            synchronized (umlGpuLock) {
+                umlGpuVerdictChangeListener = null;
+                umlGpuRuntimeVerdict.set(null);
+            }
             AudioHostRelay relay = audioRelay;
             audioRelay = null;
             audioConsumerSocketName = null;
@@ -2175,17 +2860,70 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             return umlGpuRuntimeVerdict.get();
         }
 
+        /** Active isolated host GPU daemon PID, or {@code -1L} when inactive/fallback/stopped. */
+        public long getGpuDaemonPid() {
+            if (closed.get()) {
+                return -1L;
+            }
+            return umlGpuHostState == UmlGpuBackendSupervisor.State.RUNNING ? gpuDaemonPid : -1L;
+        }
+
+        /** Current host GPU backend supervisor state observed by this session. */
+        public UmlGpuBackendSupervisor.State umlGpuHostState() {
+            return umlGpuHostState;
+        }
+
+        /** Registers an optional listener notified immediately on live host GPU fallback transitions. */
+        public void setUmlGpuVerdictChangeListener(
+                Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> listener) {
+            synchronized (umlGpuLock) {
+                this.umlGpuVerdictChangeListener = closed.get() ? null : listener;
+            }
+        }
+
+        void onHostGpuSupervisorFallback(UmlGpuBackendSupervisor.GpuDiagnosticEvent event) {
+            final UmlGpuCapabilityEvaluator.RuntimeVerdict updated;
+            final Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> listener;
+            synchronized (umlGpuLock) {
+                if (closed.get()) {
+                    return;
+                }
+                umlGpuHostState = UmlGpuBackendSupervisor.State.FALLBACK;
+                gpuDaemonPid = -1L;
+                updated = UmlGpuCapabilityAdapter.assessRuntime(
+                        umlGpuPreLaunchAssessment,
+                        umlGpuUserEnabled,
+                        UmlGpuBackendSupervisor.State.FALLBACK,
+                        null);
+                umlGpuRuntimeVerdict.set(updated);
+                listener = umlGpuVerdictChangeListener;
+            }
+            if (listener != null) {
+                try {
+                    listener.accept(updated);
+                } catch (RuntimeException ignored) {
+                    // Listener faults must never disrupt GPU crash fallback handling.
+                }
+            }
+        }
+
+        UmlGpuBackendSupervisor gpuSupervisorForTest() {
+            return gpuSupervisor;
+        }
+
         @Override
         public void updateUmlGpuRuntimeReceipt(UmlGpuRuntimeReceipt receipt) {
-            if (closed.get()) {
-                return;
+            synchronized (umlGpuLock) {
+                if (closed.get()) {
+                    return;
+                }
+                umlGpuRuntimeVerdict.set(
+                        UmlGpuCapabilityAdapter.assessRuntime(
+                                umlGpuPreLaunchAssessment,
+                                umlGpuUserEnabled,
+                                umlGpuHostState,
+                                receipt));
             }
-            umlGpuRuntimeVerdict.set(
-                    UmlGpuCapabilityAdapter.assessRuntime(
-                            umlGpuPreLaunchAssessment,
-                            umlGpuUserEnabled,
-                            umlGpuHostState,
-                            receipt));
         }
 
         @Override
