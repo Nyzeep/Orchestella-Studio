@@ -1,0 +1,31 @@
+{
+  "profile": "uml-vk-host-arm64",
+  "schema_version": 1,
+  "upstream_vulkan_headers": {
+    "repo": "https://github.com/KhronosGroup/Vulkan-Headers",
+    "tag": "v1.4.309",
+    "commit": "952f776f6573aafbb62ea717d871cd1d6816c387",
+    "license": "Apache-2.0 OR MIT",
+    "vk_xml_path": "registry/vk.xml",
+    "vk_xml_sha256": "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82"
+  },
+  "toolchain": {
+    "android_ndk_version": "r29",
+    "android_ndk_archive": "android-ndk-r29-linux.zip",
+    "android_ndk_archive_sha256": "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf",
+    "target": "aarch64-linux-android30",
+    "source_date_epoch": 0
+  },
+  "host_binary": {
+    "artifact_name": "uml-vk-host",
+    "apk_lib_name": "libuml_vk_host.so",
+    "license": "GPL-3.0-or-later",
+    "pt_load_align_min": 16384,
+    "require_relro": true,
+    "forbidden_dt_needed": [
+      "libvulkan.so"
+    ],
+    "sha256": "b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c",
+    "size_bytes": 148080
+  }
+}

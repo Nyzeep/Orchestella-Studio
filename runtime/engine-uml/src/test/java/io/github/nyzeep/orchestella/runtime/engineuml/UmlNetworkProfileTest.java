@@ -19,12 +19,27 @@ public final class UmlNetworkProfileTest {
         assertEquals(65353, UmlNetworkProfile.GUEST_RELAY_PORT);
         assertEquals(65354, UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT);
         assertEquals(65355, UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT);
+        assertEquals(65356, UmlNetworkProfile.GUEST_GPU_RELAY_PORT);
         assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_RELAY_PORT));
         assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT));
         assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT));
+        assertTrue(UmlNetworkProfile.isInternalRelayPort(UmlNetworkProfile.GUEST_GPU_RELAY_PORT));
         assertFalse(UmlNetworkProfile.isInternalRelayPort(22));
         assertFalse(UmlNetworkProfile.isInternalRelayPort(8080));
         assertFalse(UmlNetworkProfile.isInternalRelayPort(65352));
-        assertFalse(UmlNetworkProfile.isInternalRelayPort(65356));
+        assertFalse(UmlNetworkProfile.isInternalRelayPort(65357));
+    }
+
+    @Test
+    public void gpuRelayPortIsValidInternalRelayPortAndBlockedFromUserPortForwarding() {
+        int gpuPort = UmlNetworkProfile.GUEST_GPU_RELAY_PORT;
+        assertEquals(65356, gpuPort);
+        assertTrue(gpuPort >= 1 && gpuPort <= 65535);
+        assertFalse(PortForwardingRule.isReservedHostPort(gpuPort));
+        assertTrue(UmlNetworkProfile.isInternalRelayPort(gpuPort));
+        assertFalse(UmlNetworkProfile.isUserForwardableGuestPort(gpuPort));
+        assertTrue(UmlNetworkProfile.isUserForwardableGuestPort(8080));
+        assertFalse(UmlNetworkProfile.isUserForwardableGuestPort(0));
+        assertFalse(UmlNetworkProfile.isUserForwardableGuestPort(65536));
     }
 }

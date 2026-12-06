@@ -590,6 +590,159 @@ public final class UmlKernelAssets {
         }
     }
 
+    /** Outcome of verifying the optional QA Vulkan remoting host binary without fallback. */
+    public record GpuBackendVerificationResult(
+            boolean ok,
+            UmlKernelPayloadContract.FailureCode failureCode,
+            String binaryPath,
+            String detail) {
+        public GpuBackendVerificationResult {
+            detail = detail == null ? "" : detail;
+        }
+    }
+
+    /**
+     * The optional QA {@code uml-vk-host-arm64} Vulkan remoting host backend
+     * ({@code libuml_vk_host.so}), staged exclusively for isolated QA builds via
+     * {@code -Porchestella.uml.gpuBackendDir}.
+     *
+     * <p>Artifact keys in {@link #PIN_MANIFEST} are strictly disjoint from
+     * {@link FastProfile#PIN_MANIFEST} and {@link FullProfile#PIN_MANIFEST} so
+     * build-time pin parsing cannot collide.
+     */
+    public static final class GpuBackend {
+
+        public static final String PROFILE_ID = "uml-vk-host-arm64";
+        public static final String BUNDLED_MANIFEST_FILE_NAME = "uml-gpu-backend-v1.sha256";
+        public static final String HOST_LIB_NAME = "libuml_vk_host.so";
+        public static final String HOST_ARTIFACT = "uml-vk-host";
+        public static final String VK_XML_TAG = "v1.4.309";
+        public static final String VK_XML_SHA256 =
+                "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82";
+
+        public static final String PIN_MANIFEST =
+                "b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c  uml-vk-host";
+
+        private static final Map<String, String> PINS = parsePins(PIN_MANIFEST);
+
+        private GpuBackend() {
+        }
+
+        public static Map<String, String> pins() {
+            return PINS;
+        }
+
+        public static String packagedLibName(String artifact) {
+            if (HOST_ARTIFACT.equals(artifact)) {
+                return HOST_LIB_NAME;
+            }
+            throw new IllegalArgumentException(
+                    "gpu-backend artifact has no packaged lib placement: " + artifact);
+        }
+
+        public static Map<String, String> packagedPins() {
+            return Map.of(HOST_LIB_NAME, requireGpuPin(HOST_ARTIFACT));
+        }
+
+        public static GpuBackendVerificationResult verifyGpuBackendPayload(
+                File nativeLibraryDir,
+                Map<String, String> inApkManifestDigests,
+                Map<String, String> expectedPins) {
+            Objects.requireNonNull(expectedPins, "expectedPins");
+            if (nativeLibraryDir == null || !nativeLibraryDir.isDirectory()) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD,
+                        null,
+                        "nativeLibraryDir is missing");
+            }
+            File binaryFile = new File(nativeLibraryDir, HOST_LIB_NAME);
+            if (!binaryFile.isFile()) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD,
+                        null,
+                        "missing GPU backend binary: " + HOST_LIB_NAME);
+            }
+            if (binaryFile.length() <= 0L) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD,
+                        null,
+                        "empty GPU backend binary: " + HOST_LIB_NAME);
+            }
+            if (!binaryFile.canExecute()) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD,
+                        null,
+                        "non-executable GPU backend binary: " + HOST_LIB_NAME);
+            }
+
+            String expectedPin = expectedPins.get(HOST_LIB_NAME);
+            if (inApkManifestDigests == null
+                    || !inApkManifestDigests.containsKey(HOST_LIB_NAME)
+                    || expectedPin == null
+                    || expectedPin.isBlank()) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MANIFEST_APK_MISMATCH,
+                        null,
+                        "accounting manifest " + BUNDLED_MANIFEST_FILE_NAME
+                                + " or expected pin set is missing or incomplete");
+            }
+            String manifestPin = inApkManifestDigests.get(HOST_LIB_NAME);
+            if (manifestPin == null || !expectedPin.equalsIgnoreCase(manifestPin)) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MANIFEST_APK_MISMATCH,
+                        null,
+                        "accounting manifest digest disagrees with pinned " + PROFILE_ID
+                                + " expectation");
+            }
+
+            try {
+                String actualSha = sha256Hex(binaryFile);
+                if (!actualSha.equalsIgnoreCase(expectedPin)) {
+                    return new GpuBackendVerificationResult(
+                            false,
+                            UmlKernelPayloadContract.FailureCode.SHA256_MISMATCH,
+                            null,
+                            "GPU backend sha256 mismatch for " + HOST_LIB_NAME
+                                    + ": expected=" + expectedPin + " actual=" + actualSha);
+                }
+            } catch (IOException readError) {
+                return new GpuBackendVerificationResult(
+                        false,
+                        UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD,
+                        null,
+                        "failed to hash UML GPU backend payload: " + readError.getMessage());
+            }
+
+            return new GpuBackendVerificationResult(
+                    true,
+                    null,
+                    binaryFile.getAbsolutePath(),
+                    "verified " + PROFILE_ID + " (" + HOST_LIB_NAME + ")");
+        }
+
+        private static String requireGpuPin(String artifact) {
+            String pin = PINS.get(artifact);
+            if (pin == null) {
+                throw new IllegalArgumentException("gpu-backend artifact is not pinned: " + artifact);
+            }
+            return pin;
+        }
+    }
+
+    /** Convenience delegator for {@link GpuBackend#verifyGpuBackendPayload}. */
+    public static GpuBackendVerificationResult verifyGpuBackendPayload(
+            File nativeLibraryDir,
+            Map<String, String> inApkManifestDigests,
+            Map<String, String> expectedPins) {
+        return GpuBackend.verifyGpuBackendPayload(nativeLibraryDir, inApkManifestDigests, expectedPins);
+    }
+
     /** Outcome of selecting and verifying a specific UML kernel profile payload without fallback. */
     public record ProfileVerificationResult(
             boolean ok,

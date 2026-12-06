@@ -190,3 +190,36 @@ baseline components above:
   - Licensing status: libuml_kernel_full.so follows GPL-2.0-only;
     libuml_stub_full.so carries the same open licensing-attribution ruling
     recorded under `stub_exe` above without claiming a closed verdict.
+
+uml-vk-host-arm64 optional QA GPU backend (staged via -Porchestella.uml.gpuBackendDir)
+--------------------------------------------------------------------------------------
+When an isolated QA build stages the W04-07 Vulkan remoting host backend, it
+ships lib/arm64-v8a/libuml_vk_host.so alongside the baseline components above:
+
+  - Project source (GPL-3.0-or-later):
+      tools/uml-vk-host/src/uml_vk_host.c
+      tools/uml-vk-host/src/uml_vk_host_cmd.inc
+      tools/uml-vk-host/src/uml_vk_handles.h
+      tools/uml-vk-host/src/uml_vk_handles.c
+      tools/uml-vk-host/src/uml_vk_quota.h
+      tools/uml-vk-host/src/uml_vk_quota.c
+      tools/uml-vk-host/src/uml_vk_probe.h
+      tools/uml-vk-host/src/uml_vk_probe.c
+      tools/uml-vk-host/src/vk_remoting_proto.h
+    plus code generator tools/uml-vk-host/codegen_vk_remoting.py, build
+    entrypoint tools/uml-vk-host/build-uml-vk-host.sh, and build-input lock
+    tools/uml-vk-host/uml-vk-host.lock.json.
+  - Build-time Khronos registry input: KhronosGroup/Vulkan-Headers tag
+    `v1.4.309` (commit 952f776f6573aafbb62ea717d871cd1d6816c387, licensed
+    under Apache-2.0 OR MIT), registry/vk.xml sha256
+    26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82.
+  - Runtime linkage: zero third-party runtime shared libraries are bundled;
+    the host binary loads the platform Vulkan loader solely at runtime via
+    dlopen("libvulkan.so") with no DT_NEEDED dependency on libvulkan.so, and
+    is linked with 16 KB PT_LOAD page alignment and GNU_RELRO.
+  - Product pin (UmlKernelAssets.GpuBackend.PIN_MANIFEST):
+      lib/arm64-v8a/libuml_vk_host.so  (uml-vk-host)  b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c
+  - Accounting manifest: assets/uml-gpu-backend-v1.sha256.
+  - Licensing status: libuml_vk_host.so is this project's own work under the
+    root LICENSE (GPL-3.0-or-later); build-time protocol metadata is derived
+    from Apache-2.0 OR MIT Khronos Vulkan-Headers v1.4.309.
