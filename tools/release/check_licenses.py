@@ -271,7 +271,76 @@ def check_gpl_sources_musl(checker: Checker) -> None:
 PROJECT_SPDX_FILES = (
     "guest-assets/display/display-relay.py",
     "guest-assets/initramfs/init",
+    "tools/uml-vk-host/src/uml_vk_host.c",
 )
+
+GPU_BACKEND_LOCK_REL = "tools/uml-vk-host/uml-vk-host.lock.json"
+GPU_BACKEND_SRC_DIR_REL = "tools/uml-vk-host/src"
+GPU_BACKEND_SRC_SUFFIXES = (".c", ".h", ".inc")
+GPU_BACKEND_VK_XML_SHA256 = "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82"
+GPU_BACKEND_ATTRIBUTION_DOCS = (
+    "app/src/main/assets/NOTICE.UML",
+    "app/src/main/assets/UML-BUILD-INPUTS",
+    "app/src/main/assets/UML-GPL-SOURCES.md",
+)
+
+
+def check_gpu_backend_lock_and_attribution(checker: Checker) -> None:
+    if checker.check(
+        f"GPU backend lock exists: {GPU_BACKEND_LOCK_REL}",
+        checker.exists(GPU_BACKEND_LOCK_REL),
+    ):
+        try:
+            data = json.loads(checker.read(GPU_BACKEND_LOCK_REL))
+        except (json.JSONDecodeError, OSError) as exc:
+            checker.check("uml-vk-host.lock.json is valid JSON", False, str(exc))
+            data = None
+        if isinstance(data, dict):
+            checker.check("uml-vk-host.lock.json is valid JSON", True)
+            upstream = data.get("upstream_vulkan_headers")
+            upstream = upstream if isinstance(upstream, dict) else {}
+            host_binary = data.get("host_binary")
+            host_binary = host_binary if isinstance(host_binary, dict) else {}
+
+            checker.check(
+                "uml-vk-host.lock.json locks Vulkan-Headers license",
+                upstream.get("license") == "Apache-2.0 OR MIT",
+                f"expected 'Apache-2.0 OR MIT', got {upstream.get('license')!r}",
+            )
+            checker.check(
+                "uml-vk-host.lock.json locks registry/vk.xml sha256",
+                upstream.get("vk_xml_sha256") == GPU_BACKEND_VK_XML_SHA256,
+                f"expected {GPU_BACKEND_VK_XML_SHA256}, got {upstream.get('vk_xml_sha256')!r}",
+            )
+            checker.check(
+                "uml-vk-host.lock.json locks host_binary license",
+                host_binary.get("license") == "GPL-3.0-or-later",
+                f"expected 'GPL-3.0-or-later', got {host_binary.get('license')!r}",
+            )
+            align = host_binary.get("pt_load_align_min")
+            align_ok = isinstance(align, int) and not isinstance(align, bool) and align >= 16384
+            checker.check(
+                "uml-vk-host.lock.json enforces 16 KB PT_LOAD alignment",
+                align_ok,
+                f"expected integer >= 16384, got {align!r}",
+            )
+        elif data is not None:
+            checker.check("uml-vk-host.lock.json is valid JSON", False, "root must be a JSON object")
+
+    for rel in GPU_BACKEND_ATTRIBUTION_DOCS:
+        if not checker.exists(rel):
+            continue
+        text = checker.read(rel)
+        ok = (
+            "libuml_vk_host.so" in text
+            and "Vulkan-Headers" in text
+            and "v1.4.309" in text
+        )
+        checker.check(
+            f"{rel} declares libuml_vk_host.so and Vulkan-Headers v1.4.309",
+            ok,
+            "missing libuml_vk_host.so, Vulkan-Headers, or v1.4.309 attribution",
+        )
 
 
 def check_phase5_notice(checker: Checker) -> None:
@@ -287,7 +356,9 @@ def check_phase5_notice(checker: Checker) -> None:
 
 
 def check_project_spdx(checker: Checker) -> None:
+    checked: set[str] = set()
     for rel in PROJECT_SPDX_FILES:
+        checked.add(rel)
         if not checker.check(f"project source exists: {rel}", checker.exists(rel)):
             continue
         text = checker.read(rel)
@@ -297,6 +368,33 @@ def check_project_spdx(checker: Checker) -> None:
             and "SPDX-License-Identifier: Apache-2.0" not in text,
             "expected GPL-3.0-or-later SPDX and no Apache-2.0 SPDX",
         )
+
+    gpu_src_dir = checker.path(GPU_BACKEND_SRC_DIR_REL)
+    if checker.check(
+        f"GPU backend source dir exists: {GPU_BACKEND_SRC_DIR_REL}",
+        gpu_src_dir.is_dir(),
+    ):
+        gpu_src_files = sorted(
+            p for p in gpu_src_dir.iterdir()
+            if p.is_file() and p.suffix in GPU_BACKEND_SRC_SUFFIXES
+        )
+        checker.check(
+            f"GPU backend source dir contains C/header/inc sources: {GPU_BACKEND_SRC_DIR_REL}",
+            bool(gpu_src_files),
+            f"no *{GPU_BACKEND_SRC_SUFFIXES} files found",
+        )
+        for path in gpu_src_files:
+            rel = path.relative_to(checker.root).as_posix()
+            if rel in checked:
+                continue
+            checked.add(rel)
+            text = checker.read(rel)
+            checker.check(
+                f"project source carries GPL-3.0-or-later SPDX: {rel}",
+                "SPDX-License-Identifier: GPL-3.0-or-later" in text
+                and "SPDX-License-Identifier: Apache-2.0" not in text,
+                "expected GPL-3.0-or-later SPDX and no Apache-2.0 SPDX",
+            )
 
 
 def extract_references(text: str) -> set[str]:
@@ -380,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     check_notice_musl(checker)
     check_gpl_sources_musl(checker)
     check_project_spdx(checker)
+    check_gpu_backend_lock_and_attribution(checker)
     check_phase5_notice(checker)
     check_references(checker)
     check_release_manifest(checker)

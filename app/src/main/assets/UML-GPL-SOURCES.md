@@ -128,6 +128,37 @@ repository.
   linked with `-Wl,-z,max-page-size=16384` (16 KB PT_LOAD aligned).
 - License: GPL-3.0-or-later (project root `LICENSE`).
 
+### 4b. Optional QA Vulkan Remoting Host GPU Backend (W04-07, GPL-3.0-or-later)
+
+- Profile identifier: `uml-vk-host-arm64` (staged optionally for isolated QA
+  builds via `-Porchestella.uml.gpuBackendDir` into
+  `lib/arm64-v8a/libuml_vk_host.so` and `assets/uml-gpu-backend-v1.sha256`).
+- Project sources and build control (preferred form for modification,
+  GPL-3.0-or-later):
+  - `tools/uml-vk-host/src/uml_vk_host.c`
+  - `tools/uml-vk-host/src/uml_vk_host_cmd.inc`
+  - `tools/uml-vk-host/src/uml_vk_handles.h`
+  - `tools/uml-vk-host/src/uml_vk_handles.c`
+  - `tools/uml-vk-host/src/uml_vk_quota.h`
+  - `tools/uml-vk-host/src/uml_vk_quota.c`
+  - `tools/uml-vk-host/src/uml_vk_probe.h`
+  - `tools/uml-vk-host/src/uml_vk_probe.c`
+  - `tools/uml-vk-host/src/vk_remoting_proto.h`
+  - `tools/uml-vk-host/codegen_vk_remoting.py`
+  - `tools/uml-vk-host/build-uml-vk-host.sh`
+  - `tools/uml-vk-host/uml-vk-host.lock.json`
+- Build-time upstream registry input (no third-party runtime `.so` shipped):
+  - `KhronosGroup/Vulkan-Headers` tag `v1.4.309`, commit
+    `952f776f6573aafbb62ea717d871cd1d6816c387`, license `Apache-2.0 OR MIT`
+  - `registry/vk.xml` SHA-256
+    `26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82`
+- Runtime linkage and binary hardening: loads Android's platform Vulkan loader
+  solely via `dlopen("libvulkan.so")` (zero `DT_NEEDED` on `libvulkan.so`),
+  16 KB `PT_LOAD` aligned with `GNU_RELRO`.
+- Pinned product (`UmlKernelAssets.GpuBackend.PIN_MANIFEST`):
+  - `lib/arm64-v8a/libuml_vk_host.so` (`uml-vk-host`):
+    `b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c` (148,080 bytes)
+
 ## 5. Corresponding Source Offer and Remaining Pre-Release Closure Items
 
 The complete corresponding source for every GPL work listed above consists of

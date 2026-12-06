@@ -1,0 +1,4623 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Orchestella Production Host Vulkan Remoting Daemon (libuml_vk_host.so)
+ * Independent 16 KB-aligned PIE executable packaged in lib/arm64-v8a/libuml_vk_host.so.
+ * Dynamically dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL) ONLY — zero DT_NEEDED libvulkan.so.
+ * Strictly anonymized: NEVER exposes or logs raw deviceName, vendorID, deviceID,
+ * driverName, driverInfo, pipelineCacheUUID, deviceUUID, or host personal paths. */
+#define _GNU_SOURCE
+#define VK_NO_PROTOTYPES
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+
+#include "../generated/vk_remoting_ext_allowlist_gen.h"
+#include "../generated/vk_remoting_pnext_gen.h"
+#include "uml_vk_handles.h"
+#include "uml_vk_probe.h"
+#include "uml_vk_quota.h"
+#include "vk_remoting_proto.h"
+
+/* -------------------------------------------------------------------------
+ * Global daemon configuration & state
+ * ------------------------------------------------------------------------- */
+static char              g_auth_token[VKREM_TOKEN_HEX_LEN];
+static UmlVkQuota        g_quota;
+static UmlVkQuotaConfig  g_quota_cfg = {
+    .quota_bytes = VKREM_DEFAULT_QUOTA_BYTES,
+    .max_single_alloc_bytes = VKREM_DEFAULT_MAX_SINGLE_ALLOC_BYTES,
+    .max_alloc_count = VKREM_DEFAULT_MAX_ALLOC_COUNT,
+    .max_handles = VKREM_DEFAULT_MAX_HANDLES,
+};
+static uint32_t          g_max_clients = VKREM_DEFAULT_MAX_CLIENTS;
+static char              g_hostfs_dir[512] = {0};
+static char              g_ready_file[512] = {0};
+static atomic_uint       g_hostfs_seq = 1u;
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+#define UML_VK_MAX_TRACKED_CLIENTS 64u
+typedef struct {
+    bool      active;
+    bool      exited;
+    int       fd;
+    pthread_t tid;
+} ClientSlot;
+
+static pthread_mutex_t   g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static ClientSlot        g_clients[UML_VK_MAX_TRACKED_CLIENTS];
+
+static void *g_vk_lib = NULL;
+static PFN_vkGetInstanceProcAddr      g_vkGetInstanceProcAddr = NULL;
+static PFN_vkEnumerateInstanceVersion g_vkEnumerateInstanceVersion = NULL;
+static PFN_vkCreateInstance           g_vkCreateInstance = NULL;
+
+/* -------------------------------------------------------------------------
+ * Vulkan dispatch tables
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    PFN_vkDestroyInstance                            vkDestroyInstance;
+    PFN_vkEnumeratePhysicalDevices                   vkEnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties                vkGetPhysicalDeviceProperties;
+    PFN_vkGetPhysicalDeviceProperties2               vkGetPhysicalDeviceProperties2;
+    PFN_vkGetPhysicalDeviceFeatures                  vkGetPhysicalDeviceFeatures;
+    PFN_vkGetPhysicalDeviceFeatures2                 vkGetPhysicalDeviceFeatures2;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties     vkGetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties2    vkGetPhysicalDeviceQueueFamilyProperties2;
+    PFN_vkGetPhysicalDeviceMemoryProperties          vkGetPhysicalDeviceMemoryProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2         vkGetPhysicalDeviceMemoryProperties2;
+    PFN_vkEnumerateDeviceExtensionProperties         vkEnumerateDeviceExtensionProperties;
+    PFN_vkGetPhysicalDeviceFormatProperties          vkGetPhysicalDeviceFormatProperties;
+    PFN_vkGetPhysicalDeviceFormatProperties2         vkGetPhysicalDeviceFormatProperties2;
+    PFN_vkGetPhysicalDeviceImageFormatProperties     vkGetPhysicalDeviceImageFormatProperties;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2    vkGetPhysicalDeviceImageFormatProperties2;
+    PFN_vkGetPhysicalDeviceSparseImageFormatProperties vkGetPhysicalDeviceSparseImageFormatProperties;
+    PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT  vkGetPhysicalDeviceMultisamplePropertiesEXT;
+    PFN_vkCreateDevice                               vkCreateDevice;
+    PFN_vkGetDeviceProcAddr                          vkGetDeviceProcAddr;
+} HostInstFns;
+
+typedef struct {
+    PFN_vkDestroyDevice                       vkDestroyDevice;
+    PFN_vkGetDeviceQueue                      vkGetDeviceQueue;
+    PFN_vkGetDeviceQueue2                     vkGetDeviceQueue2;
+    PFN_vkDeviceWaitIdle                      vkDeviceWaitIdle;
+    PFN_vkQueueWaitIdle                       vkQueueWaitIdle;
+    PFN_vkAllocateMemory                      vkAllocateMemory;
+    PFN_vkFreeMemory                          vkFreeMemory;
+    PFN_vkMapMemory                           vkMapMemory;
+    PFN_vkUnmapMemory                         vkUnmapMemory;
+    PFN_vkFlushMappedMemoryRanges             vkFlushMappedMemoryRanges;
+    PFN_vkInvalidateMappedMemoryRanges        vkInvalidateMappedMemoryRanges;
+    PFN_vkGetDeviceMemoryCommitment           vkGetDeviceMemoryCommitment;
+    PFN_vkCreateBuffer                        vkCreateBuffer;
+    PFN_vkDestroyBuffer                       vkDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements         vkGetBufferMemoryRequirements;
+    PFN_vkGetBufferMemoryRequirements2        vkGetBufferMemoryRequirements2;
+    PFN_vkGetDeviceBufferMemoryRequirements   vkGetDeviceBufferMemoryRequirements;
+    PFN_vkBindBufferMemory                    vkBindBufferMemory;
+    PFN_vkBindBufferMemory2                   vkBindBufferMemory2;
+    PFN_vkGetBufferDeviceAddressKHR           vkGetBufferDeviceAddressKHR;
+    PFN_vkCreateBufferView                    vkCreateBufferView;
+    PFN_vkDestroyBufferView                   vkDestroyBufferView;
+    PFN_vkCreateImage                         vkCreateImage;
+    PFN_vkDestroyImage                        vkDestroyImage;
+    PFN_vkGetImageMemoryRequirements          vkGetImageMemoryRequirements;
+    PFN_vkGetImageMemoryRequirements2         vkGetImageMemoryRequirements2;
+    PFN_vkGetDeviceImageMemoryRequirements    vkGetDeviceImageMemoryRequirements;
+    PFN_vkBindImageMemory                     vkBindImageMemory;
+    PFN_vkBindImageMemory2                    vkBindImageMemory2;
+    PFN_vkGetImageSubresourceLayout           vkGetImageSubresourceLayout;
+    PFN_vkCreateImageView                     vkCreateImageView;
+    PFN_vkDestroyImageView                    vkDestroyImageView;
+    PFN_vkCreateSampler                       vkCreateSampler;
+    PFN_vkDestroySampler                      vkDestroySampler;
+    PFN_vkCreateShaderModule                  vkCreateShaderModule;
+    PFN_vkDestroyShaderModule                 vkDestroyShaderModule;
+    PFN_vkCreateDescriptorSetLayout           vkCreateDescriptorSetLayout;
+    PFN_vkDestroyDescriptorSetLayout          vkDestroyDescriptorSetLayout;
+    PFN_vkGetDescriptorSetLayoutSupport       vkGetDescriptorSetLayoutSupport;
+    PFN_vkCreatePipelineLayout                vkCreatePipelineLayout;
+    PFN_vkDestroyPipelineLayout               vkDestroyPipelineLayout;
+    PFN_vkCreateDescriptorPool                vkCreateDescriptorPool;
+    PFN_vkDestroyDescriptorPool               vkDestroyDescriptorPool;
+    PFN_vkResetDescriptorPool                 vkResetDescriptorPool;
+    PFN_vkAllocateDescriptorSets              vkAllocateDescriptorSets;
+    PFN_vkFreeDescriptorSets                  vkFreeDescriptorSets;
+    PFN_vkUpdateDescriptorSets                vkUpdateDescriptorSets;
+    PFN_vkCreateDescriptorUpdateTemplate      vkCreateDescriptorUpdateTemplate;
+    PFN_vkDestroyDescriptorUpdateTemplate     vkDestroyDescriptorUpdateTemplate;
+    PFN_vkUpdateDescriptorSetWithTemplate     vkUpdateDescriptorSetWithTemplate;
+    PFN_vkCreateRenderPass                    vkCreateRenderPass;
+    PFN_vkCreateRenderPass2KHR                vkCreateRenderPass2KHR;
+    PFN_vkDestroyRenderPass                   vkDestroyRenderPass;
+    PFN_vkGetRenderAreaGranularity            vkGetRenderAreaGranularity;
+    PFN_vkCreateFramebuffer                   vkCreateFramebuffer;
+    PFN_vkDestroyFramebuffer                  vkDestroyFramebuffer;
+    PFN_vkCreatePipelineCache                 vkCreatePipelineCache;
+    PFN_vkDestroyPipelineCache                vkDestroyPipelineCache;
+    PFN_vkGetPipelineCacheData                vkGetPipelineCacheData;
+    PFN_vkMergePipelineCaches                 vkMergePipelineCaches;
+    PFN_vkCreateGraphicsPipelines             vkCreateGraphicsPipelines;
+    PFN_vkCreateComputePipelines              vkCreateComputePipelines;
+    PFN_vkDestroyPipeline                     vkDestroyPipeline;
+    PFN_vkCreateCommandPool                   vkCreateCommandPool;
+    PFN_vkDestroyCommandPool                  vkDestroyCommandPool;
+    PFN_vkResetCommandPool                    vkResetCommandPool;
+    PFN_vkAllocateCommandBuffers              vkAllocateCommandBuffers;
+    PFN_vkFreeCommandBuffers                  vkFreeCommandBuffers;
+    PFN_vkBeginCommandBuffer                  vkBeginCommandBuffer;
+    PFN_vkEndCommandBuffer                    vkEndCommandBuffer;
+    PFN_vkResetCommandBuffer                  vkResetCommandBuffer;
+    PFN_vkCreateFence                         vkCreateFence;
+    PFN_vkDestroyFence                        vkDestroyFence;
+    PFN_vkWaitForFences                       vkWaitForFences;
+    PFN_vkResetFences                         vkResetFences;
+    PFN_vkGetFenceStatus                      vkGetFenceStatus;
+    PFN_vkCreateSemaphore                     vkCreateSemaphore;
+    PFN_vkDestroySemaphore                    vkDestroySemaphore;
+    PFN_vkGetSemaphoreCounterValueKHR         vkGetSemaphoreCounterValueKHR;
+    PFN_vkWaitSemaphoresKHR                   vkWaitSemaphoresKHR;
+    PFN_vkSignalSemaphoreKHR                  vkSignalSemaphoreKHR;
+    PFN_vkCreateEvent                         vkCreateEvent;
+    PFN_vkDestroyEvent                        vkDestroyEvent;
+    PFN_vkGetEventStatus                      vkGetEventStatus;
+    PFN_vkSetEvent                            vkSetEvent;
+    PFN_vkResetEvent                          vkResetEvent;
+    PFN_vkCreateQueryPool                     vkCreateQueryPool;
+    PFN_vkDestroyQueryPool                    vkDestroyQueryPool;
+    PFN_vkGetQueryPoolResults                 vkGetQueryPoolResults;
+    PFN_vkResetQueryPoolEXT                   vkResetQueryPoolEXT;
+    PFN_vkQueueSubmit                         vkQueueSubmit;
+    PFN_vkQueueSubmit2KHR                     vkQueueSubmit2KHR;
+    /* Command buffer recording fns */
+    PFN_vkCmdBeginRenderPass                  vkCmdBeginRenderPass;
+    PFN_vkCmdBeginRenderPass2KHR              vkCmdBeginRenderPass2KHR;
+    PFN_vkCmdNextSubpass                      vkCmdNextSubpass;
+    PFN_vkCmdNextSubpass2KHR                  vkCmdNextSubpass2KHR;
+    PFN_vkCmdEndRenderPass                    vkCmdEndRenderPass;
+    PFN_vkCmdEndRenderPass2KHR                vkCmdEndRenderPass2KHR;
+    PFN_vkCmdBeginRenderingKHR                vkCmdBeginRenderingKHR;
+    PFN_vkCmdEndRenderingKHR                  vkCmdEndRenderingKHR;
+    PFN_vkCmdBindPipeline                     vkCmdBindPipeline;
+    PFN_vkCmdBindVertexBuffers                vkCmdBindVertexBuffers;
+    PFN_vkCmdBindVertexBuffers2EXT            vkCmdBindVertexBuffers2EXT;
+    PFN_vkCmdBindIndexBuffer                  vkCmdBindIndexBuffer;
+    PFN_vkCmdBindDescriptorSets               vkCmdBindDescriptorSets;
+    PFN_vkCmdPushConstants                    vkCmdPushConstants;
+    PFN_vkCmdPushDescriptorSetKHR             vkCmdPushDescriptorSetKHR;
+    PFN_vkCmdSetViewport                      vkCmdSetViewport;
+    PFN_vkCmdSetScissor                       vkCmdSetScissor;
+    PFN_vkCmdSetLineWidth                     vkCmdSetLineWidth;
+    PFN_vkCmdSetDepthBias                     vkCmdSetDepthBias;
+    PFN_vkCmdSetBlendConstants                vkCmdSetBlendConstants;
+    PFN_vkCmdSetDepthBounds                   vkCmdSetDepthBounds;
+    PFN_vkCmdSetStencilCompareMask            vkCmdSetStencilCompareMask;
+    PFN_vkCmdSetStencilWriteMask              vkCmdSetStencilWriteMask;
+    PFN_vkCmdSetStencilReference              vkCmdSetStencilReference;
+    PFN_vkCmdSetCullModeEXT                   vkCmdSetCullModeEXT;
+    PFN_vkCmdSetFrontFaceEXT                  vkCmdSetFrontFaceEXT;
+    PFN_vkCmdSetPrimitiveTopologyEXT          vkCmdSetPrimitiveTopologyEXT;
+    PFN_vkCmdSetViewportWithCountEXT          vkCmdSetViewportWithCountEXT;
+    PFN_vkCmdSetScissorWithCountEXT           vkCmdSetScissorWithCountEXT;
+    PFN_vkCmdSetDepthTestEnableEXT            vkCmdSetDepthTestEnableEXT;
+    PFN_vkCmdSetDepthWriteEnableEXT           vkCmdSetDepthWriteEnableEXT;
+    PFN_vkCmdSetDepthCompareOpEXT             vkCmdSetDepthCompareOpEXT;
+    PFN_vkCmdSetDepthBoundsTestEnableEXT      vkCmdSetDepthBoundsTestEnableEXT;
+    PFN_vkCmdSetStencilTestEnableEXT          vkCmdSetStencilTestEnableEXT;
+    PFN_vkCmdSetStencilOpEXT                  vkCmdSetStencilOpEXT;
+    PFN_vkCmdSetLineStippleEXT                vkCmdSetLineStippleEXT;
+    PFN_vkCmdSetSampleLocationsEXT            vkCmdSetSampleLocationsEXT;
+    PFN_vkCmdDraw                             vkCmdDraw;
+    PFN_vkCmdDrawIndexed                      vkCmdDrawIndexed;
+    PFN_vkCmdDrawIndirect                     vkCmdDrawIndirect;
+    PFN_vkCmdDrawIndexedIndirect              vkCmdDrawIndexedIndirect;
+    PFN_vkCmdDrawIndirectCountKHR             vkCmdDrawIndirectCountKHR;
+    PFN_vkCmdDrawIndexedIndirectCountKHR      vkCmdDrawIndexedIndirectCountKHR;
+    PFN_vkCmdDispatch                         vkCmdDispatch;
+    PFN_vkCmdDispatchBase                     vkCmdDispatchBase;
+    PFN_vkCmdDispatchIndirect                 vkCmdDispatchIndirect;
+    PFN_vkCmdCopyBuffer                       vkCmdCopyBuffer;
+    PFN_vkCmdCopyBuffer2KHR                   vkCmdCopyBuffer2KHR;
+    PFN_vkCmdCopyImage                        vkCmdCopyImage;
+    PFN_vkCmdCopyImage2KHR                    vkCmdCopyImage2KHR;
+    PFN_vkCmdBlitImage                        vkCmdBlitImage;
+    PFN_vkCmdBlitImage2KHR                    vkCmdBlitImage2KHR;
+    PFN_vkCmdCopyBufferToImage                vkCmdCopyBufferToImage;
+    PFN_vkCmdCopyBufferToImage2KHR            vkCmdCopyBufferToImage2KHR;
+    PFN_vkCmdCopyImageToBuffer                vkCmdCopyImageToBuffer;
+    PFN_vkCmdCopyImageToBuffer2KHR            vkCmdCopyImageToBuffer2KHR;
+    PFN_vkCmdResolveImage                     vkCmdResolveImage;
+    PFN_vkCmdResolveImage2KHR                 vkCmdResolveImage2KHR;
+    PFN_vkCmdClearColorImage                  vkCmdClearColorImage;
+    PFN_vkCmdClearDepthStencilImage           vkCmdClearDepthStencilImage;
+    PFN_vkCmdClearAttachments                 vkCmdClearAttachments;
+    PFN_vkCmdFillBuffer                       vkCmdFillBuffer;
+    PFN_vkCmdUpdateBuffer                     vkCmdUpdateBuffer;
+    PFN_vkCmdPipelineBarrier                  vkCmdPipelineBarrier;
+    PFN_vkCmdPipelineBarrier2KHR              vkCmdPipelineBarrier2KHR;
+    PFN_vkCmdSetEvent                         vkCmdSetEvent;
+    PFN_vkCmdSetEvent2KHR                     vkCmdSetEvent2KHR;
+    PFN_vkCmdResetEvent                       vkCmdResetEvent;
+    PFN_vkCmdResetEvent2KHR                   vkCmdResetEvent2KHR;
+    PFN_vkCmdWaitEvents                       vkCmdWaitEvents;
+    PFN_vkCmdWaitEvents2KHR                   vkCmdWaitEvents2KHR;
+    PFN_vkCmdBeginQuery                       vkCmdBeginQuery;
+    PFN_vkCmdEndQuery                         vkCmdEndQuery;
+    PFN_vkCmdResetQueryPool                   vkCmdResetQueryPool;
+    PFN_vkCmdWriteTimestamp                   vkCmdWriteTimestamp;
+    PFN_vkCmdWriteTimestamp2KHR               vkCmdWriteTimestamp2KHR;
+    PFN_vkCmdCopyQueryPoolResults             vkCmdCopyQueryPoolResults;
+    PFN_vkCmdExecuteCommands                  vkCmdExecuteCommands;
+    PFN_vkCmdBindTransformFeedbackBuffersEXT  vkCmdBindTransformFeedbackBuffersEXT;
+    PFN_vkCmdBeginTransformFeedbackEXT        vkCmdBeginTransformFeedbackEXT;
+    PFN_vkCmdEndTransformFeedbackEXT          vkCmdEndTransformFeedbackEXT;
+    PFN_vkCmdBeginQueryIndexedEXT             vkCmdBeginQueryIndexedEXT;
+    PFN_vkCmdEndQueryIndexedEXT               vkCmdEndQueryIndexedEXT;
+    PFN_vkCmdDrawIndirectByteCountEXT         vkCmdDrawIndirectByteCountEXT;
+} HostDevFns;
+
+typedef struct HostQueue {
+    pthread_mutex_t queue_lock;
+    VkQueue         queue;
+} HostQueue;
+
+typedef struct HostDevice {
+    uint64_t                         id;
+    VkDevice                         dev;
+    VkPhysicalDevice                 phys;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    uint64_t                         non_coherent_atom_size;
+    HostDevFns                       fn;
+    uint32_t                         in_flight_ops;
+    bool                             destroying;
+    pthread_cond_t                   drain_cond;
+    struct HostDevice               *next;
+} HostDevice;
+
+typedef struct HostMem {
+    uint64_t        id;
+    HostDevice     *hd;
+    VkDeviceMemory  mem;
+    uint64_t        size;
+    uint32_t        mem_type;
+    bool            is_coherent;
+    void           *mapped;
+} HostMem;
+
+typedef struct HostUpdateTemplate {
+    uint32_t                               entry_count;
+    VkDescriptorUpdateTemplateEntry       *entries;
+    size_t                                 data_size;
+} HostUpdateTemplate;
+
+typedef struct HostSession {
+    pthread_mutex_t  lock;
+    uint32_t         active_clients;
+    VkInstance       inst;
+    HostInstFns      ifn;
+    UmlVkHandleTable ht;
+    HostDevice      *devs;
+} HostSession;
+
+static HostSession g_session;
+
+/* -------------------------------------------------------------------------
+ * Growable temporary allocation tracker (eliminates fixed-cap leaks)
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    void  **ptrs;
+    size_t  len;
+    size_t  cap;
+} TempArena;
+
+static bool ta_track(TempArena *a, void *p) {
+    if (!p) return false;
+    if (a->len >= a->cap) {
+        size_t nc = a->cap ? (a->cap * 2u) : 64u;
+        void **np = (void **)realloc(a->ptrs, nc * sizeof(void *));
+        if (!np) {
+            free(p);
+            return false;
+        }
+        a->ptrs = np;
+        a->cap = nc;
+    }
+    a->ptrs[a->len++] = p;
+    return true;
+}
+
+static void ta_free_all(TempArena *a) {
+    for (size_t i = 0u; i < a->len; ++i) {
+        free(a->ptrs[i]);
+    }
+    free(a->ptrs);
+    a->ptrs = NULL;
+    a->len = 0u;
+    a->cap = 0u;
+}
+
+/* -------------------------------------------------------------------------
+ * Session typed handle wrappers (with handle quota accounting)
+ * ------------------------------------------------------------------------- */
+static uint64_t session_ht_insert_pooled(HostSession *s, UmlVkHandleType type,
+                                         uint64_t parent_dev_id, uint64_t parent_pool_id,
+                                         uint64_t native_handle, void *aux_ptr) {
+    if (uml_vk_quota_try_acquire_handle(&g_quota) != UML_VK_QUOTA_OK) {
+        return 0u;
+    }
+    uint64_t id = uml_vk_ht_insert_pooled(&s->ht, type, parent_dev_id, parent_pool_id,
+                                          native_handle, aux_ptr);
+    if (id == 0u) {
+        uml_vk_quota_release_handle(&g_quota);
+    }
+    return id;
+}
+
+static uint64_t session_ht_insert(HostSession *s, UmlVkHandleType type,
+                                  uint64_t parent_dev_id, uint64_t native_handle,
+                                  void *aux_ptr) {
+    return session_ht_insert_pooled(s, type, parent_dev_id, 0u, native_handle, aux_ptr);
+}
+
+static bool session_ht_remove(HostSession *s, uint64_t id, UmlVkHandleType type,
+                              uint64_t *native_out, void **aux_out) {
+    if (!uml_vk_ht_remove(&s->ht, id, type, native_out, aux_out)) return false;
+    uml_vk_quota_release_handle(&g_quota);
+    return true;
+}
+
+static bool session_ht_remove_owned(HostSession *s, uint64_t id, UmlVkHandleType type,
+                                    uint64_t parent_dev_id,
+                                    uint64_t *native_out, void **aux_out) {
+    if (!uml_vk_ht_remove_owned(&s->ht, id, type, parent_dev_id, native_out, aux_out)) return false;
+    uml_vk_quota_release_handle(&g_quota);
+    return true;
+}
+
+static void session_ht_evict_by_pool(HostSession *s, uint64_t parent_dev_id, uint64_t parent_pool_id) {
+    uint32_t evicted = uml_vk_ht_evict_by_pool(&s->ht, parent_dev_id, parent_pool_id, NULL, NULL);
+    for (uint32_t i = 0u; i < evicted; ++i) {
+        uml_vk_quota_release_handle(&g_quota);
+    }
+}
+
+static HostDevice *lookup_dev(const HostSession *s, uint64_t dev_id) {
+    void *aux = NULL;
+    if (!uml_vk_ht_lookup(&s->ht, dev_id, UML_VK_HT_DEVICE, NULL, &aux)) return NULL;
+    HostDevice *hd = (HostDevice *)aux;
+    if (!hd || hd->destroying) return NULL;
+    return hd;
+}
+
+static HostMem *lookup_mem(const HostSession *s, uint64_t dev_id, uint64_t mem_id) {
+    void *aux = NULL;
+    if (!uml_vk_ht_lookup_owned(&s->ht, mem_id, UML_VK_HT_DEVICE_MEMORY, dev_id, NULL, &aux)) return NULL;
+    return (HostMem *)aux;
+}
+
+static HostQueue *lookup_queue(const HostSession *s, uint64_t dev_id, uint64_t q_id) {
+    void *aux = NULL;
+    if (!uml_vk_ht_lookup_owned(&s->ht, q_id, UML_VK_HT_QUEUE, dev_id, NULL, &aux)) return NULL;
+    return (HostQueue *)aux;
+}
+
+static bool lookup_typed_raw(const HostSession *s, uint64_t dev_id, uint64_t id,
+                             UmlVkHandleType type, uint64_t *out) {
+    if (id == 0u) { *out = 0u; return true; }
+    return uml_vk_ht_lookup_owned(&s->ht, id, type, dev_id, out, NULL);
+}
+
+/* -------------------------------------------------------------------------
+ * Strict anonymization helpers (NEVER leak hardware/vendor/driver IDs or names)
+ * ------------------------------------------------------------------------- */
+static const uint8_t ANON_UUID[VK_UUID_SIZE] = {
+    0x4F,0x52,0x43,0x48,0x45,0x53,0x54,0x45,0x4C,0x4C,0x41,0x56,0x4B,0x30,0x30,0x32
+};
+
+static void sanitize_phys_props(VkPhysicalDeviceProperties *p) {
+    p->driverVersion = VK_MAKE_VERSION(1, 0, 0);
+    p->vendorID = 0x1AF4u;
+    p->deviceID = 0x0001u;
+    memset(p->deviceName, 0, sizeof(p->deviceName));
+    snprintf(p->deviceName, sizeof(p->deviceName), "Orchestella Virtual Vulkan GPU (Host NDK)");
+    memcpy(p->pipelineCacheUUID, ANON_UUID, VK_UUID_SIZE);
+}
+
+static void sanitize_prop_pnext_node(VkBaseOutStructure *node) {
+    switch (node->sType) {
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+        VkPhysicalDeviceDriverProperties *dp = (VkPhysicalDeviceDriverProperties *)node;
+        dp->driverID = (VkDriverId)0;
+        memset(dp->driverName, 0, sizeof(dp->driverName));
+        snprintf(dp->driverName, sizeof(dp->driverName), "Orchestella Virtual Vulkan Host");
+        memset(dp->driverInfo, 0, sizeof(dp->driverInfo));
+        snprintf(dp->driverInfo, sizeof(dp->driverInfo), "Orchestella Remoting Proxy v2");
+        break;
+    }
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
+        VkPhysicalDeviceIDProperties *ip = (VkPhysicalDeviceIDProperties *)node;
+        memcpy(ip->deviceUUID, ANON_UUID, VK_UUID_SIZE);
+        memcpy(ip->driverUUID, ANON_UUID, VK_UUID_SIZE);
+        memset(ip->deviceLUID, 0, VK_LUID_SIZE);
+        ip->deviceLUIDValid = VK_FALSE;
+        break;
+    }
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
+        VkPhysicalDeviceVulkan11Properties *p11 = (VkPhysicalDeviceVulkan11Properties *)node;
+        memcpy(p11->deviceUUID, ANON_UUID, VK_UUID_SIZE);
+        memcpy(p11->driverUUID, ANON_UUID, VK_UUID_SIZE);
+        memset(p11->deviceLUID, 0, VK_LUID_SIZE);
+        p11->deviceLUIDValid = VK_FALSE;
+        break;
+    }
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+        VkPhysicalDeviceVulkan12Properties *p12 = (VkPhysicalDeviceVulkan12Properties *)node;
+        p12->driverID = (VkDriverId)0;
+        memset(p12->driverName, 0, sizeof(p12->driverName));
+        snprintf(p12->driverName, sizeof(p12->driverName), "Orchestella Virtual Vulkan Host");
+        memset(p12->driverInfo, 0, sizeof(p12->driverInfo));
+        snprintf(p12->driverInfo, sizeof(p12->driverInfo), "Orchestella Remoting Proxy v2");
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void clamp_memory_properties(VkPhysicalDeviceMemoryProperties *mp) {
+    for (uint32_t i = 0u; i < mp->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
+        mp->memoryHeaps[i].size = uml_vk_quota_clamp_heap_size(&g_quota, mp->memoryHeaps[i].size);
+    }
+}
+
+static void clamp_memory_budget_node(VkBaseOutStructure *node, uint32_t heap_count) {
+    if (node->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT *mb = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)node;
+    uint64_t allocated = uml_vk_quota_allocated_bytes(&g_quota);
+    uint64_t remaining = uml_vk_quota_remaining_bytes(&g_quota);
+    uint64_t budget_cap = allocated + remaining;
+    for (uint32_t i = 0u; i < heap_count && i < VK_MAX_MEMORY_HEAPS; ++i) {
+        if (mb->heapBudget[i] > budget_cap) mb->heapBudget[i] = budget_cap;
+        if (mb->heapUsage[i] > allocated) mb->heapUsage[i] = allocated;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Non-coherent mapped memory range alignment helper (overflow-safe)
+ * ------------------------------------------------------------------------- */
+static void align_non_coherent_range(uint64_t off, uint64_t sz, uint64_t mem_size,
+                                     uint64_t atom, uint64_t *out_off, uint64_t *out_sz) {
+    if (atom == 0u) atom = 1u;
+    if (off >= mem_size) {
+        *out_off = 0u;
+        *out_sz = VK_WHOLE_SIZE;
+        return;
+    }
+    uint64_t aligned_off = (off / atom) * atom;
+    if (sz == VK_WHOLE_SIZE || sz > mem_size - off) {
+        *out_off = aligned_off;
+        *out_sz = VK_WHOLE_SIZE;
+        return;
+    }
+    uint64_t end = off + sz;
+    uint64_t rem = end % atom;
+    uint64_t aligned_end = (rem == 0u) ? end : ((end > UINT64_MAX - (atom - rem)) ? mem_size : (end + (atom - rem)));
+    if (aligned_end >= mem_size) {
+        *out_off = aligned_off;
+        *out_sz = VK_WHOLE_SIZE;
+    } else {
+        *out_off = aligned_off;
+        *out_sz = aligned_end - aligned_off;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Host Vulkan dynamic loader (dlopen ONLY)
+ * ------------------------------------------------------------------------- */
+static bool load_host_vulkan(void) {
+    g_vk_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_vk_lib) {
+        fprintf(stderr, "uml_vk_host: dlopen(libvulkan.so) failed\n");
+        return false;
+    }
+    g_vkGetInstanceProcAddr =
+        (PFN_vkGetInstanceProcAddr)dlsym(g_vk_lib, "vkGetInstanceProcAddr");
+    if (!g_vkGetInstanceProcAddr) {
+        fprintf(stderr, "uml_vk_host: dlsym(vkGetInstanceProcAddr) failed\n");
+        return false;
+    }
+    g_vkEnumerateInstanceVersion =
+        (PFN_vkEnumerateInstanceVersion)g_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+    g_vkCreateInstance =
+        (PFN_vkCreateInstance)g_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    return g_vkCreateInstance != NULL;
+}
+
+static void load_inst_fns(VkInstance inst, HostInstFns *f) {
+    memset(f, 0, sizeof(*f));
+#define LI(n) f->n = (PFN_##n)g_vkGetInstanceProcAddr(inst, #n)
+#define LI2(field, a, b) do { \
+    f->field = (PFN_##field)g_vkGetInstanceProcAddr(inst, #a); \
+    if (!f->field) f->field = (PFN_##field)g_vkGetInstanceProcAddr(inst, #b); \
+} while (0)
+    LI(vkDestroyInstance);
+    LI(vkEnumeratePhysicalDevices);
+    LI(vkGetPhysicalDeviceProperties);
+    LI2(vkGetPhysicalDeviceProperties2, vkGetPhysicalDeviceProperties2, vkGetPhysicalDeviceProperties2KHR);
+    LI(vkGetPhysicalDeviceFeatures);
+    LI2(vkGetPhysicalDeviceFeatures2, vkGetPhysicalDeviceFeatures2, vkGetPhysicalDeviceFeatures2KHR);
+    LI(vkGetPhysicalDeviceQueueFamilyProperties);
+    LI2(vkGetPhysicalDeviceQueueFamilyProperties2, vkGetPhysicalDeviceQueueFamilyProperties2, vkGetPhysicalDeviceQueueFamilyProperties2KHR);
+    LI(vkGetPhysicalDeviceMemoryProperties);
+    LI2(vkGetPhysicalDeviceMemoryProperties2, vkGetPhysicalDeviceMemoryProperties2, vkGetPhysicalDeviceMemoryProperties2KHR);
+    LI(vkEnumerateDeviceExtensionProperties);
+    LI(vkGetPhysicalDeviceFormatProperties);
+    LI2(vkGetPhysicalDeviceFormatProperties2, vkGetPhysicalDeviceFormatProperties2, vkGetPhysicalDeviceFormatProperties2KHR);
+    LI(vkGetPhysicalDeviceImageFormatProperties);
+    LI2(vkGetPhysicalDeviceImageFormatProperties2, vkGetPhysicalDeviceImageFormatProperties2, vkGetPhysicalDeviceImageFormatProperties2KHR);
+    LI(vkGetPhysicalDeviceSparseImageFormatProperties);
+    LI(vkGetPhysicalDeviceMultisamplePropertiesEXT);
+    LI(vkCreateDevice);
+    LI(vkGetDeviceProcAddr);
+#undef LI
+#undef LI2
+}
+
+static void load_dev_fns(HostInstFns *ifn, VkDevice dev, HostDevFns *f) {
+    memset(f, 0, sizeof(*f));
+    if (!ifn || !ifn->vkGetDeviceProcAddr) return;
+#define LD(n) f->n = (PFN_##n)ifn->vkGetDeviceProcAddr(dev, #n)
+#define LD2(field, a, b) do { \
+    f->field = (PFN_##field)ifn->vkGetDeviceProcAddr(dev, #a); \
+    if (!f->field) f->field = (PFN_##field)ifn->vkGetDeviceProcAddr(dev, #b); \
+} while (0)
+    LD(vkDestroyDevice); LD(vkGetDeviceQueue); LD(vkGetDeviceQueue2);
+    LD(vkDeviceWaitIdle); LD(vkQueueWaitIdle);
+    LD(vkAllocateMemory); LD(vkFreeMemory); LD(vkMapMemory); LD(vkUnmapMemory);
+    LD(vkFlushMappedMemoryRanges); LD(vkInvalidateMappedMemoryRanges); LD(vkGetDeviceMemoryCommitment);
+    LD(vkCreateBuffer); LD(vkDestroyBuffer); LD(vkGetBufferMemoryRequirements);
+    LD2(vkGetBufferMemoryRequirements2, vkGetBufferMemoryRequirements2, vkGetBufferMemoryRequirements2KHR);
+    LD2(vkGetDeviceBufferMemoryRequirements, vkGetDeviceBufferMemoryRequirements, vkGetDeviceBufferMemoryRequirementsKHR);
+    LD(vkBindBufferMemory);
+    LD2(vkBindBufferMemory2, vkBindBufferMemory2, vkBindBufferMemory2KHR);
+    LD2(vkGetBufferDeviceAddressKHR, vkGetBufferDeviceAddress, vkGetBufferDeviceAddressKHR);
+    LD(vkCreateBufferView); LD(vkDestroyBufferView);
+    LD(vkCreateImage); LD(vkDestroyImage); LD(vkGetImageMemoryRequirements);
+    LD2(vkGetImageMemoryRequirements2, vkGetImageMemoryRequirements2, vkGetImageMemoryRequirements2KHR);
+    LD2(vkGetDeviceImageMemoryRequirements, vkGetDeviceImageMemoryRequirements, vkGetDeviceImageMemoryRequirementsKHR);
+    LD(vkBindImageMemory);
+    LD2(vkBindImageMemory2, vkBindImageMemory2, vkBindImageMemory2KHR);
+    LD(vkGetImageSubresourceLayout); LD(vkCreateImageView); LD(vkDestroyImageView);
+    LD(vkCreateSampler); LD(vkDestroySampler);
+    LD(vkCreateShaderModule); LD(vkDestroyShaderModule);
+    LD(vkCreateDescriptorSetLayout); LD(vkDestroyDescriptorSetLayout); LD(vkGetDescriptorSetLayoutSupport);
+    LD(vkCreatePipelineLayout); LD(vkDestroyPipelineLayout);
+    LD(vkCreateDescriptorPool); LD(vkDestroyDescriptorPool); LD(vkResetDescriptorPool);
+    LD(vkAllocateDescriptorSets); LD(vkFreeDescriptorSets); LD(vkUpdateDescriptorSets);
+    LD2(vkCreateDescriptorUpdateTemplate, vkCreateDescriptorUpdateTemplate, vkCreateDescriptorUpdateTemplateKHR);
+    LD2(vkDestroyDescriptorUpdateTemplate, vkDestroyDescriptorUpdateTemplate, vkDestroyDescriptorUpdateTemplateKHR);
+    LD2(vkUpdateDescriptorSetWithTemplate, vkUpdateDescriptorSetWithTemplate, vkUpdateDescriptorSetWithTemplateKHR);
+    LD(vkCreateRenderPass);
+    LD2(vkCreateRenderPass2KHR, vkCreateRenderPass2, vkCreateRenderPass2KHR);
+    LD(vkDestroyRenderPass); LD(vkGetRenderAreaGranularity);
+    LD(vkCreateFramebuffer); LD(vkDestroyFramebuffer);
+    LD(vkCreatePipelineCache); LD(vkDestroyPipelineCache); LD(vkGetPipelineCacheData); LD(vkMergePipelineCaches);
+    LD(vkCreateGraphicsPipelines); LD(vkCreateComputePipelines); LD(vkDestroyPipeline);
+    LD(vkCreateCommandPool); LD(vkDestroyCommandPool); LD(vkResetCommandPool);
+    LD(vkAllocateCommandBuffers); LD(vkFreeCommandBuffers);
+    LD(vkBeginCommandBuffer); LD(vkEndCommandBuffer); LD(vkResetCommandBuffer);
+    LD(vkCreateFence); LD(vkDestroyFence); LD(vkWaitForFences); LD(vkResetFences); LD(vkGetFenceStatus);
+    LD(vkCreateSemaphore); LD(vkDestroySemaphore);
+    LD2(vkGetSemaphoreCounterValueKHR, vkGetSemaphoreCounterValue, vkGetSemaphoreCounterValueKHR);
+    LD2(vkWaitSemaphoresKHR, vkWaitSemaphores, vkWaitSemaphoresKHR);
+    LD2(vkSignalSemaphoreKHR, vkSignalSemaphore, vkSignalSemaphoreKHR);
+    LD(vkCreateEvent); LD(vkDestroyEvent); LD(vkGetEventStatus); LD(vkSetEvent); LD(vkResetEvent);
+    LD(vkCreateQueryPool); LD(vkDestroyQueryPool); LD(vkGetQueryPoolResults);
+    LD2(vkResetQueryPoolEXT, vkResetQueryPool, vkResetQueryPoolEXT);
+    LD(vkQueueSubmit);
+    LD2(vkQueueSubmit2KHR, vkQueueSubmit2, vkQueueSubmit2KHR);
+    /* Command buffer recording */
+    LD(vkCmdBeginRenderPass);
+    LD2(vkCmdBeginRenderPass2KHR, vkCmdBeginRenderPass2, vkCmdBeginRenderPass2KHR);
+    LD(vkCmdNextSubpass);
+    LD2(vkCmdNextSubpass2KHR, vkCmdNextSubpass2, vkCmdNextSubpass2KHR);
+    LD(vkCmdEndRenderPass);
+    LD2(vkCmdEndRenderPass2KHR, vkCmdEndRenderPass2, vkCmdEndRenderPass2KHR);
+    LD2(vkCmdBeginRenderingKHR, vkCmdBeginRendering, vkCmdBeginRenderingKHR);
+    LD2(vkCmdEndRenderingKHR, vkCmdEndRendering, vkCmdEndRenderingKHR);
+    LD(vkCmdBindPipeline); LD(vkCmdBindVertexBuffers);
+    LD2(vkCmdBindVertexBuffers2EXT, vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2EXT);
+    LD(vkCmdBindIndexBuffer); LD(vkCmdBindDescriptorSets); LD(vkCmdPushConstants);
+    LD(vkCmdPushDescriptorSetKHR);
+    LD(vkCmdSetViewport); LD(vkCmdSetScissor); LD(vkCmdSetLineWidth); LD(vkCmdSetDepthBias);
+    LD(vkCmdSetBlendConstants); LD(vkCmdSetDepthBounds);
+    LD(vkCmdSetStencilCompareMask); LD(vkCmdSetStencilWriteMask); LD(vkCmdSetStencilReference);
+    LD2(vkCmdSetCullModeEXT, vkCmdSetCullMode, vkCmdSetCullModeEXT);
+    LD2(vkCmdSetFrontFaceEXT, vkCmdSetFrontFace, vkCmdSetFrontFaceEXT);
+    LD2(vkCmdSetPrimitiveTopologyEXT, vkCmdSetPrimitiveTopology, vkCmdSetPrimitiveTopologyEXT);
+    LD2(vkCmdSetViewportWithCountEXT, vkCmdSetViewportWithCount, vkCmdSetViewportWithCountEXT);
+    LD2(vkCmdSetScissorWithCountEXT, vkCmdSetScissorWithCount, vkCmdSetScissorWithCountEXT);
+    LD2(vkCmdSetDepthTestEnableEXT, vkCmdSetDepthTestEnable, vkCmdSetDepthTestEnableEXT);
+    LD2(vkCmdSetDepthWriteEnableEXT, vkCmdSetDepthWriteEnable, vkCmdSetDepthWriteEnableEXT);
+    LD2(vkCmdSetDepthCompareOpEXT, vkCmdSetDepthCompareOp, vkCmdSetDepthCompareOpEXT);
+    LD2(vkCmdSetDepthBoundsTestEnableEXT, vkCmdSetDepthBoundsTestEnable, vkCmdSetDepthBoundsTestEnableEXT);
+    LD2(vkCmdSetStencilTestEnableEXT, vkCmdSetStencilTestEnable, vkCmdSetStencilTestEnableEXT);
+    LD2(vkCmdSetStencilOpEXT, vkCmdSetStencilOp, vkCmdSetStencilOpEXT);
+    LD(vkCmdSetLineStippleEXT);
+    LD(vkCmdSetSampleLocationsEXT);
+    LD(vkCmdDraw); LD(vkCmdDrawIndexed); LD(vkCmdDrawIndirect); LD(vkCmdDrawIndexedIndirect);
+    LD2(vkCmdDrawIndirectCountKHR, vkCmdDrawIndirectCount, vkCmdDrawIndirectCountKHR);
+    LD2(vkCmdDrawIndexedIndirectCountKHR, vkCmdDrawIndexedIndirectCount, vkCmdDrawIndexedIndirectCountKHR);
+    LD(vkCmdDispatch); LD(vkCmdDispatchBase); LD(vkCmdDispatchIndirect);
+    LD(vkCmdCopyBuffer);
+    LD2(vkCmdCopyBuffer2KHR, vkCmdCopyBuffer2, vkCmdCopyBuffer2KHR);
+    LD(vkCmdCopyImage);
+    LD2(vkCmdCopyImage2KHR, vkCmdCopyImage2, vkCmdCopyImage2KHR);
+    LD(vkCmdBlitImage);
+    LD2(vkCmdBlitImage2KHR, vkCmdBlitImage2, vkCmdBlitImage2KHR);
+    LD(vkCmdCopyBufferToImage);
+    LD2(vkCmdCopyBufferToImage2KHR, vkCmdCopyBufferToImage2, vkCmdCopyBufferToImage2KHR);
+    LD(vkCmdCopyImageToBuffer);
+    LD2(vkCmdCopyImageToBuffer2KHR, vkCmdCopyImageToBuffer2, vkCmdCopyImageToBuffer2KHR);
+    LD(vkCmdResolveImage);
+    LD2(vkCmdResolveImage2KHR, vkCmdResolveImage2, vkCmdResolveImage2KHR);
+    LD(vkCmdClearColorImage); LD(vkCmdClearDepthStencilImage); LD(vkCmdClearAttachments);
+    LD(vkCmdFillBuffer); LD(vkCmdUpdateBuffer);
+    LD(vkCmdPipelineBarrier);
+    LD2(vkCmdPipelineBarrier2KHR, vkCmdPipelineBarrier2, vkCmdPipelineBarrier2KHR);
+    LD(vkCmdSetEvent);
+    LD2(vkCmdSetEvent2KHR, vkCmdSetEvent2, vkCmdSetEvent2KHR);
+    LD(vkCmdResetEvent);
+    LD2(vkCmdResetEvent2KHR, vkCmdResetEvent2, vkCmdResetEvent2KHR);
+    LD(vkCmdWaitEvents);
+    LD2(vkCmdWaitEvents2KHR, vkCmdWaitEvents2, vkCmdWaitEvents2KHR);
+    LD(vkCmdBeginQuery); LD(vkCmdEndQuery); LD(vkCmdResetQueryPool);
+    LD(vkCmdWriteTimestamp);
+    LD2(vkCmdWriteTimestamp2KHR, vkCmdWriteTimestamp2, vkCmdWriteTimestamp2KHR);
+    LD(vkCmdCopyQueryPoolResults); LD(vkCmdExecuteCommands);
+    LD(vkCmdBindTransformFeedbackBuffersEXT); LD(vkCmdBeginTransformFeedbackEXT);
+    LD(vkCmdEndTransformFeedbackEXT); LD(vkCmdBeginQueryIndexedEXT);
+    LD(vkCmdEndQueryIndexedEXT); LD(vkCmdDrawIndirectByteCountEXT);
+#undef LD
+#undef LD2
+}
+
+#include "uml_vk_host_cmd.inc"
+
+/* -------------------------------------------------------------------------
+ * Hardened hostfs bulk transfer helpers (O_NOFOLLOW | O_EXCL + atomic rename)
+ * ------------------------------------------------------------------------- */
+static bool hostfs_valid_filename(const char *name) {
+    if (!name || strncmp(name, "xfer_", 5) != 0) return false;
+    size_t len = strlen(name);
+    if (len < 6u || len > 64u) return false;
+    for (size_t i = 0u; i < len; ++i) {
+        char c = name[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && i + 1u < len && name[i + 1u] == '.') return false;
+    }
+    return true;
+}
+
+static bool hostfs_write_file_atomic(const char *dir, const char *filename,
+                                     const void *data, size_t len) {
+    if (!dir || dir[0] == '\0' || !hostfs_valid_filename(filename)) return false;
+    char tmp_path[640];
+    char final_path[640];
+    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/%s.tmp", dir, filename);
+    int n2 = snprintf(final_path, sizeof(final_path), "%s/%s", dir, filename);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(tmp_path) || n2 <= 0 || (size_t)n2 >= sizeof(final_path)) {
+        return false;
+    }
+    unlink(tmp_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path);
+            return false;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, final_path) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+static bool hostfs_read_file_strict(const char *dir, const char *filename,
+                                    void *dst, size_t len) {
+    if (!dir || dir[0] == '\0' || !hostfs_valid_filename(filename)) return false;
+    char path[640];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, filename);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    uint8_t *p = (uint8_t *)dst;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t rd = read(fd, p + off, len - off);
+        if (rd < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (rd == 0) {
+            close(fd);
+            return false;
+        }
+        off += (size_t)rd;
+    }
+    close(fd);
+    unlink(path);
+    return true;
+}
+
+static void hostfs_cleanup_xfer_files(const char *dir) {
+    if (!dir || dir[0] == '\0') return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "xfer_", 5) != 0) continue;
+        if (!hostfs_valid_filename(ent->d_name)) continue;
+        char full[640];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+        if (n > 0 && (size_t)n < sizeof(full)) {
+            unlink(full);
+        }
+    }
+    closedir(d);
+}
+
+/* -------------------------------------------------------------------------
+ * Per-device child handle destruction (called with s->lock held)
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    HostSession    *s;
+    HostDevice     *hd;
+    UmlVkHandleType target_type;
+} DeviceChildDestroyCtx;
+
+static void destroy_child_pass_cb(uint64_t id, UmlVkHandleType type,
+                                  uint64_t native_handle, void *aux_ptr,
+                                  void *user_ctx) {
+    DeviceChildDestroyCtx *ctx = (DeviceChildDestroyCtx *)user_ctx;
+    if (type != ctx->target_type) return;
+    HostDevice *hd = ctx->hd;
+    HostDevFns *fn = &hd->fn;
+
+    switch (type) {
+    case UML_VK_HT_FRAMEBUFFER:
+        if (fn->vkDestroyFramebuffer && native_handle) fn->vkDestroyFramebuffer(hd->dev, (VkFramebuffer)native_handle, NULL);
+        break;
+    case UML_VK_HT_PIPELINE:
+        if (fn->vkDestroyPipeline && native_handle) fn->vkDestroyPipeline(hd->dev, (VkPipeline)native_handle, NULL);
+        break;
+    case UML_VK_HT_PIPELINE_LAYOUT:
+        if (fn->vkDestroyPipelineLayout && native_handle) fn->vkDestroyPipelineLayout(hd->dev, (VkPipelineLayout)native_handle, NULL);
+        break;
+    case UML_VK_HT_DESCRIPTOR_UPDATE_TEMPLATE:
+        if (fn->vkDestroyDescriptorUpdateTemplate && native_handle) {
+            fn->vkDestroyDescriptorUpdateTemplate(hd->dev, (VkDescriptorUpdateTemplate)native_handle, NULL);
+        }
+        if (aux_ptr) {
+            HostUpdateTemplate *ut = (HostUpdateTemplate *)aux_ptr;
+            free(ut->entries);
+            free(ut);
+        }
+        break;
+    case UML_VK_HT_DESCRIPTOR_SET:
+        /* Implicitly freed when parent descriptor pool is destroyed */
+        break;
+    case UML_VK_HT_DESCRIPTOR_POOL:
+        if (fn->vkDestroyDescriptorPool && native_handle) fn->vkDestroyDescriptorPool(hd->dev, (VkDescriptorPool)native_handle, NULL);
+        break;
+    case UML_VK_HT_DESCRIPTOR_SET_LAYOUT:
+        if (fn->vkDestroyDescriptorSetLayout && native_handle) fn->vkDestroyDescriptorSetLayout(hd->dev, (VkDescriptorSetLayout)native_handle, NULL);
+        break;
+    case UML_VK_HT_RENDER_PASS:
+        if (fn->vkDestroyRenderPass && native_handle) fn->vkDestroyRenderPass(hd->dev, (VkRenderPass)native_handle, NULL);
+        break;
+    case UML_VK_HT_IMAGE_VIEW:
+        if (fn->vkDestroyImageView && native_handle) fn->vkDestroyImageView(hd->dev, (VkImageView)native_handle, NULL);
+        break;
+    case UML_VK_HT_BUFFER_VIEW:
+        if (fn->vkDestroyBufferView && native_handle) fn->vkDestroyBufferView(hd->dev, (VkBufferView)native_handle, NULL);
+        break;
+    case UML_VK_HT_IMAGE:
+        if (fn->vkDestroyImage && native_handle) fn->vkDestroyImage(hd->dev, (VkImage)native_handle, NULL);
+        break;
+    case UML_VK_HT_BUFFER:
+        if (fn->vkDestroyBuffer && native_handle) fn->vkDestroyBuffer(hd->dev, (VkBuffer)native_handle, NULL);
+        break;
+    case UML_VK_HT_SAMPLER:
+        if (fn->vkDestroySampler && native_handle) fn->vkDestroySampler(hd->dev, (VkSampler)native_handle, NULL);
+        break;
+    case UML_VK_HT_SHADER_MODULE:
+        if (fn->vkDestroyShaderModule && native_handle) fn->vkDestroyShaderModule(hd->dev, (VkShaderModule)native_handle, NULL);
+        break;
+    case UML_VK_HT_PIPELINE_CACHE:
+        if (fn->vkDestroyPipelineCache && native_handle) fn->vkDestroyPipelineCache(hd->dev, (VkPipelineCache)native_handle, NULL);
+        break;
+    case UML_VK_HT_COMMAND_BUFFER:
+        /* Implicitly freed when parent command pool is destroyed */
+        break;
+    case UML_VK_HT_COMMAND_POOL:
+        if (fn->vkDestroyCommandPool && native_handle) fn->vkDestroyCommandPool(hd->dev, (VkCommandPool)native_handle, NULL);
+        break;
+    case UML_VK_HT_FENCE:
+        if (fn->vkDestroyFence && native_handle) fn->vkDestroyFence(hd->dev, (VkFence)native_handle, NULL);
+        break;
+    case UML_VK_HT_SEMAPHORE:
+        if (fn->vkDestroySemaphore && native_handle) fn->vkDestroySemaphore(hd->dev, (VkSemaphore)native_handle, NULL);
+        break;
+    case UML_VK_HT_EVENT:
+        if (fn->vkDestroyEvent && native_handle) fn->vkDestroyEvent(hd->dev, (VkEvent)native_handle, NULL);
+        break;
+    case UML_VK_HT_QUERY_POOL:
+        if (fn->vkDestroyQueryPool && native_handle) fn->vkDestroyQueryPool(hd->dev, (VkQueryPool)native_handle, NULL);
+        break;
+    case UML_VK_HT_QUEUE:
+        if (aux_ptr) {
+            HostQueue *hq = (HostQueue *)aux_ptr;
+            pthread_mutex_destroy(&hq->queue_lock);
+            free(hq);
+        }
+        break;
+    case UML_VK_HT_DEVICE_MEMORY:
+        if (aux_ptr) {
+            HostMem *hm = (HostMem *)aux_ptr;
+            if (hm->mapped && fn->vkUnmapMemory) fn->vkUnmapMemory(hd->dev, hm->mem);
+            if (fn->vkFreeMemory) fn->vkFreeMemory(hd->dev, hm->mem, NULL);
+            uml_vk_quota_free(&g_quota, hm->size);
+            free(hm);
+        }
+        break;
+    default:
+        break;
+    }
+    session_ht_remove(ctx->s, id, type, NULL, NULL);
+}
+
+static void destroy_host_device_locked(HostSession *s, HostDevice *hd) {
+    if (!hd) return;
+    hd->destroying = true;
+    while (hd->in_flight_ops > 0u) {
+        pthread_cond_wait(&hd->drain_cond, &s->lock);
+    }
+
+    if (hd->fn.vkDeviceWaitIdle) {
+        hd->fn.vkDeviceWaitIdle(hd->dev);
+    }
+
+    static const UmlVkHandleType DESTROY_ORDER[] = {
+        UML_VK_HT_FRAMEBUFFER,
+        UML_VK_HT_PIPELINE,
+        UML_VK_HT_PIPELINE_LAYOUT,
+        UML_VK_HT_DESCRIPTOR_UPDATE_TEMPLATE,
+        UML_VK_HT_DESCRIPTOR_SET,
+        UML_VK_HT_DESCRIPTOR_POOL,
+        UML_VK_HT_DESCRIPTOR_SET_LAYOUT,
+        UML_VK_HT_RENDER_PASS,
+        UML_VK_HT_IMAGE_VIEW,
+        UML_VK_HT_BUFFER_VIEW,
+        UML_VK_HT_IMAGE,
+        UML_VK_HT_BUFFER,
+        UML_VK_HT_SAMPLER,
+        UML_VK_HT_SHADER_MODULE,
+        UML_VK_HT_PIPELINE_CACHE,
+        UML_VK_HT_COMMAND_BUFFER,
+        UML_VK_HT_COMMAND_POOL,
+        UML_VK_HT_FENCE,
+        UML_VK_HT_SEMAPHORE,
+        UML_VK_HT_EVENT,
+        UML_VK_HT_QUERY_POOL,
+        UML_VK_HT_QUEUE,
+        UML_VK_HT_DEVICE_MEMORY,
+    };
+
+    for (size_t i = 0u; i < sizeof(DESTROY_ORDER) / sizeof(DESTROY_ORDER[0]); ++i) {
+        DeviceChildDestroyCtx ctx = { .s = s, .hd = hd, .target_type = DESTROY_ORDER[i] };
+        uml_vk_ht_for_each_child(&s->ht, hd->id, destroy_child_pass_cb, &ctx);
+    }
+
+    if (hd->fn.vkDestroyDevice) {
+        hd->fn.vkDestroyDevice(hd->dev, NULL);
+    }
+    session_ht_remove(s, hd->id, UML_VK_HT_DEVICE, NULL, NULL);
+
+    HostDevice **pp = &s->devs;
+    while (*pp) {
+        if (*pp == hd) {
+            *pp = hd->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_cond_destroy(&hd->drain_cond);
+    free(hd);
+}
+
+static void reset_shared_session_locked(HostSession *s) {
+    while (s->devs) {
+        destroy_host_device_locked(s, s->devs);
+    }
+    if (s->inst != VK_NULL_HANDLE && s->ifn.vkDestroyInstance) {
+        s->ifn.vkDestroyInstance(s->inst, NULL);
+        s->inst = VK_NULL_HANDLE;
+    }
+    memset(&s->ifn, 0, sizeof(s->ifn));
+    uint32_t leftover = uml_vk_ht_count(&s->ht);
+    for (uint32_t i = 0u; i < leftover; ++i) {
+        uml_vk_quota_release_handle(&g_quota);
+    }
+    uml_vk_ht_destroy(&s->ht);
+    (void)uml_vk_ht_init(&s->ht, g_quota_cfg.max_handles);
+    hostfs_cleanup_xfer_files(g_hostfs_dir);
+}
+
+/* -------------------------------------------------------------------------
+ * RPC handler (called with s->lock HELD; temporarily releases s->lock
+ * around blocking waits and queue submissions!)
+ * ------------------------------------------------------------------------- */
+static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
+                           const uint8_t *req_data, size_t req_len, RemBuf *resp, uint32_t *resp_flags) {
+    RemReader r;
+    rr_init(&r, req_data, req_len);
+    *resp_flags = 0u;
+
+    switch (opcode) {
+    case OP_ENUMERATE_INSTANCE_VERSION: {
+        uint32_t ver = VK_API_VERSION_1_0;
+        if (g_vkEnumerateInstanceVersion) (void)g_vkEnumerateInstanceVersion(&ver);
+        rb_u32(resp, ver);
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_INSTANCE: {
+        if (s->inst != VK_NULL_HANDLE) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        uint32_t api_ver = rr_u32(&r);
+        uint32_t ext_cnt = rr_u32(&r);
+        if (r.err || ext_cnt > VKREM_MAX_EXTENSIONS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        const char **exts = NULL;
+        char **ext_strs = NULL;
+        uint32_t kept = 0u;
+        if (ext_cnt > 0u) {
+            exts = (const char **)calloc(ext_cnt, sizeof(char *));
+            ext_strs = (char **)calloc(ext_cnt, sizeof(char *));
+            if (!exts || !ext_strs) {
+                free(exts);
+                free(ext_strs);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            for (uint32_t i = 0u; i < ext_cnt; ++i) {
+                ext_strs[i] = rr_str_dup(&r);
+                if (ext_strs[i] && vkrem_is_instance_ext_allowed(ext_strs[i])) {
+                    exts[kept++] = ext_strs[i];
+                }
+            }
+        }
+        VkResult vr = VK_ERROR_UNKNOWN;
+        if (!r.err && g_vkCreateInstance) {
+            VkApplicationInfo app = {
+                .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                .pApplicationName = "OrchestellaVulkanHost",
+                .applicationVersion = VK_MAKE_VERSION(2, 0, 0),
+                .pEngineName = "OrchestellaRemoting",
+                .engineVersion = VK_MAKE_VERSION(2, 0, 0),
+                .apiVersion = api_ver ? api_ver : VK_API_VERSION_1_1,
+            };
+            VkInstanceCreateInfo ici = {
+                .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                .pApplicationInfo = &app,
+                .enabledExtensionCount = kept,
+                .ppEnabledExtensionNames = kept ? exts : NULL,
+            };
+            VkInstance inst = VK_NULL_HANDLE;
+            vr = g_vkCreateInstance(&ici, NULL, &inst);
+            if (vr == VK_SUCCESS) {
+                uint64_t id = session_ht_insert(s, UML_VK_HT_INSTANCE, 0u, (uint64_t)(uintptr_t)inst, NULL);
+                if (id == 0u) {
+                    PFN_vkDestroyInstance fn_di =
+                        (PFN_vkDestroyInstance)g_vkGetInstanceProcAddr(inst, "vkDestroyInstance");
+                    if (fn_di) fn_di(inst, NULL);
+                    vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+                } else {
+                    s->inst = inst;
+                    load_inst_fns(inst, &s->ifn);
+                    rb_u64(resp, id);
+                }
+            }
+        }
+        if (ext_strs) {
+            for (uint32_t i = 0u; i < ext_cnt; ++i) free(ext_strs[i]);
+            free(ext_strs);
+        }
+        free(exts);
+        return vr;
+    }
+    case OP_DESTROY_INSTANCE: {
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (session_ht_remove(s, id, UML_VK_HT_INSTANCE, &raw, NULL)) {
+            while (s->devs) {
+                destroy_host_device_locked(s, s->devs);
+            }
+            /* Evict physical device handles parented by this instance */
+            session_ht_evict_by_pool(s, id, id);
+            VkInstance inst = (VkInstance)(uintptr_t)raw;
+            if (inst && s->ifn.vkDestroyInstance) {
+                s->ifn.vkDestroyInstance(inst, NULL);
+                if (s->inst == inst) {
+                    s->inst = VK_NULL_HANDLE;
+                    memset(&s->ifn, 0, sizeof(s->ifn));
+                }
+            }
+        }
+        return VK_SUCCESS;
+    }
+    case OP_ENUMERATE_PHYSICAL_DEVICES: {
+        uint64_t inst_id = rr_u64(&r);
+        uint64_t inst_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, inst_id, UML_VK_HT_INSTANCE, &inst_raw, NULL) ||
+            !s->ifn.vkEnumeratePhysicalDevices) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkInstance inst = (VkInstance)(uintptr_t)inst_raw;
+        uint32_t cnt = 0u;
+        VkResult vr = s->ifn.vkEnumeratePhysicalDevices(inst, &cnt, NULL);
+        if (vr != VK_SUCCESS) return vr;
+        if (cnt > 16u) cnt = 16u;
+        VkPhysicalDevice pds[16];
+        memset(pds, 0, sizeof(pds));
+        vr = s->ifn.vkEnumeratePhysicalDevices(inst, &cnt, pds);
+        if (vr != VK_SUCCESS && vr != VK_INCOMPLETE) return vr;
+        size_t resp_mark = resp->len;
+        uint64_t ids[16];
+        uint32_t inserted = 0u;
+        rb_u32(resp, cnt);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t pd_id = session_ht_insert_pooled(s, UML_VK_HT_PHYSICAL_DEVICE, inst_id, inst_id,
+                                                      (uint64_t)(uintptr_t)pds[i], NULL);
+            if (pd_id == 0u) {
+                for (uint32_t k = 0u; k < inserted; ++k) {
+                    session_ht_remove(s, ids[k], UML_VK_HT_PHYSICAL_DEVICE, NULL, NULL);
+                }
+                resp->len = resp_mark;
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            ids[inserted++] = pd_id;
+            rb_u64(resp, pd_id);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_PROPERTIES: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDeviceProperties props;
+        memset(&props, 0, sizeof(props));
+        s->ifn.vkGetPhysicalDeviceProperties((VkPhysicalDevice)(uintptr_t)pd_raw, &props);
+        sanitize_phys_props(&props);
+        rb_write(resp, &props, sizeof(props));
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_PROPERTIES2: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        uint32_t pnext_cnt = rr_u32(&r);
+        if (r.err || pnext_cnt > VKREM_MAX_PNEXT_NODES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        void *nodes[VKREM_MAX_PNEXT_NODES];
+        size_t sizes[VKREM_MAX_PNEXT_NODES];
+        VkStructureType types[VKREM_MAX_PNEXT_NODES];
+        uint32_t built = 0u;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)&p2;
+        for (uint32_t i = 0u; i < pnext_cnt; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&r);
+            size_t sz = vkrem_property_struct_size(st);
+            if (sz > 0u) {
+                void *mem = calloc(1u, sz);
+                if (!mem) break;
+                ((VkBaseOutStructure *)mem)->sType = st;
+                tail->pNext = (VkBaseOutStructure *)mem;
+                tail = (VkBaseOutStructure *)mem;
+                nodes[built] = mem;
+                sizes[built] = sz;
+                types[built] = st;
+                built++;
+            }
+        }
+        if (s->ifn.vkGetPhysicalDeviceProperties2) {
+            s->ifn.vkGetPhysicalDeviceProperties2(pd, &p2);
+        } else {
+            s->ifn.vkGetPhysicalDeviceProperties(pd, &p2.properties);
+        }
+        sanitize_phys_props(&p2.properties);
+        rb_write(resp, &p2.properties, sizeof(p2.properties));
+        rb_u32(resp, built);
+        for (uint32_t i = 0u; i < built; ++i) {
+            sanitize_prop_pnext_node((VkBaseOutStructure *)nodes[i]);
+            ((VkBaseOutStructure *)nodes[i])->pNext = NULL;
+            rb_u32(resp, (uint32_t)types[i]);
+            rb_u32(resp, (uint32_t)sizes[i]);
+            rb_write(resp, nodes[i], sizes[i]);
+            free(nodes[i]);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_FEATURES: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceFeatures) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDeviceFeatures f;
+        memset(&f, 0, sizeof(f));
+        s->ifn.vkGetPhysicalDeviceFeatures((VkPhysicalDevice)(uintptr_t)pd_raw, &f);
+        rb_write(resp, &f, sizeof(f));
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_FEATURES2: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceFeatures) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        uint32_t pnext_cnt = rr_u32(&r);
+        if (r.err || pnext_cnt > VKREM_MAX_PNEXT_NODES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        void *nodes[VKREM_MAX_PNEXT_NODES];
+        size_t sizes[VKREM_MAX_PNEXT_NODES];
+        VkStructureType types[VKREM_MAX_PNEXT_NODES];
+        uint32_t built = 0u;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)&f2;
+        for (uint32_t i = 0u; i < pnext_cnt; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&r);
+            size_t sz = vkrem_feature_struct_size(st);
+            if (sz > 0u) {
+                void *mem = calloc(1u, sz);
+                if (!mem) break;
+                ((VkBaseOutStructure *)mem)->sType = st;
+                tail->pNext = (VkBaseOutStructure *)mem;
+                tail = (VkBaseOutStructure *)mem;
+                nodes[built] = mem;
+                sizes[built] = sz;
+                types[built] = st;
+                built++;
+            }
+        }
+        if (s->ifn.vkGetPhysicalDeviceFeatures2) {
+            s->ifn.vkGetPhysicalDeviceFeatures2(pd, &f2);
+        } else {
+            s->ifn.vkGetPhysicalDeviceFeatures(pd, &f2.features);
+        }
+        rb_write(resp, &f2.features, sizeof(f2.features));
+        rb_u32(resp, built);
+        for (uint32_t i = 0u; i < built; ++i) {
+            ((VkBaseOutStructure *)nodes[i])->pNext = NULL;
+            rb_u32(resp, (uint32_t)types[i]);
+            rb_u32(resp, (uint32_t)sizes[i]);
+            rb_write(resp, nodes[i], sizes[i]);
+            free(nodes[i]);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_QUEUE_FAMILY_PROPERTIES:
+    case OP_GET_PHYS_DEV_QUEUE_FAMILY_PROPERTIES2: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceQueueFamilyProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        uint32_t cnt = 0u;
+        if (opcode == OP_GET_PHYS_DEV_QUEUE_FAMILY_PROPERTIES2 && s->ifn.vkGetPhysicalDeviceQueueFamilyProperties2) {
+            s->ifn.vkGetPhysicalDeviceQueueFamilyProperties2(pd, &cnt, NULL);
+            if (cnt > VKREM_MAX_QUEUE_FAMILIES) cnt = VKREM_MAX_QUEUE_FAMILIES;
+            VkQueueFamilyProperties2 qps2[VKREM_MAX_QUEUE_FAMILIES];
+            memset(qps2, 0, sizeof(qps2));
+            for (uint32_t i = 0u; i < cnt; ++i) qps2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+            if (cnt > 0u) s->ifn.vkGetPhysicalDeviceQueueFamilyProperties2(pd, &cnt, qps2);
+            rb_u32(resp, cnt);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                rb_write(resp, &qps2[i].queueFamilyProperties, sizeof(VkQueueFamilyProperties));
+            }
+            return VK_SUCCESS;
+        }
+        s->ifn.vkGetPhysicalDeviceQueueFamilyProperties(pd, &cnt, NULL);
+        if (cnt > VKREM_MAX_QUEUE_FAMILIES) cnt = VKREM_MAX_QUEUE_FAMILIES;
+        VkQueueFamilyProperties qps[VKREM_MAX_QUEUE_FAMILIES];
+        if (cnt > 0u) s->ifn.vkGetPhysicalDeviceQueueFamilyProperties(pd, &cnt, qps);
+        rb_u32(resp, cnt);
+        if (cnt > 0u) rb_write(resp, qps, (size_t)cnt * sizeof(VkQueueFamilyProperties));
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_MEMORY_PROPERTIES: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceMemoryProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDeviceMemoryProperties mp;
+        memset(&mp, 0, sizeof(mp));
+        s->ifn.vkGetPhysicalDeviceMemoryProperties((VkPhysicalDevice)(uintptr_t)pd_raw, &mp);
+        clamp_memory_properties(&mp);
+        rb_write(resp, &mp, sizeof(mp));
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_MEMORY_PROPERTIES2: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceMemoryProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        uint32_t pnext_cnt = rr_u32(&r);
+        if (r.err || pnext_cnt > VKREM_MAX_PNEXT_NODES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkPhysicalDeviceMemoryProperties2 mp2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+        void *nodes[VKREM_MAX_PNEXT_NODES];
+        size_t sizes[VKREM_MAX_PNEXT_NODES];
+        VkStructureType types[VKREM_MAX_PNEXT_NODES];
+        uint32_t built = 0u;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)&mp2;
+        for (uint32_t i = 0u; i < pnext_cnt; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&r);
+            size_t sz = vkrem_memory_prop_struct_size(st);
+            if (sz > 0u) {
+                void *mem = calloc(1u, sz);
+                if (!mem) break;
+                ((VkBaseOutStructure *)mem)->sType = st;
+                tail->pNext = (VkBaseOutStructure *)mem;
+                tail = (VkBaseOutStructure *)mem;
+                nodes[built] = mem;
+                sizes[built] = sz;
+                types[built] = st;
+                built++;
+            }
+        }
+        if (s->ifn.vkGetPhysicalDeviceMemoryProperties2) {
+            s->ifn.vkGetPhysicalDeviceMemoryProperties2(pd, &mp2);
+        } else {
+            s->ifn.vkGetPhysicalDeviceMemoryProperties(pd, &mp2.memoryProperties);
+        }
+        clamp_memory_properties(&mp2.memoryProperties);
+        rb_write(resp, &mp2.memoryProperties, sizeof(mp2.memoryProperties));
+        rb_u32(resp, built);
+        for (uint32_t i = 0u; i < built; ++i) {
+            clamp_memory_budget_node((VkBaseOutStructure *)nodes[i], mp2.memoryProperties.memoryHeapCount);
+            ((VkBaseOutStructure *)nodes[i])->pNext = NULL;
+            rb_u32(resp, (uint32_t)types[i]);
+            rb_u32(resp, (uint32_t)sizes[i]);
+            rb_write(resp, nodes[i], sizes[i]);
+            free(nodes[i]);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkEnumerateDeviceExtensionProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        uint32_t cnt = 0u;
+        VkResult vr = s->ifn.vkEnumerateDeviceExtensionProperties(pd, NULL, &cnt, NULL);
+        if (vr != VK_SUCCESS) return vr;
+        if (cnt > 2048u) cnt = 2048u;
+        VkExtensionProperties *exts = cnt ? (VkExtensionProperties *)calloc(cnt, sizeof(*exts)) : NULL;
+        VkExtensionProperties *filtered = cnt ? (VkExtensionProperties *)calloc(cnt, sizeof(*filtered)) : NULL;
+        if (cnt && (!exts || !filtered)) {
+            free(exts);
+            free(filtered);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        vr = s->ifn.vkEnumerateDeviceExtensionProperties(pd, NULL, &cnt, exts);
+        if (vr == VK_SUCCESS || vr == VK_INCOMPLETE) {
+            uint32_t kept = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (vkrem_is_device_ext_allowed(exts[i].extensionName)) {
+                    filtered[kept++] = exts[i];
+                }
+            }
+            rb_u32(resp, kept);
+            if (kept > 0u) rb_write(resp, filtered, (size_t)kept * sizeof(VkExtensionProperties));
+        }
+        free(exts);
+        free(filtered);
+        return vr;
+    }
+    case OP_GET_PHYS_DEV_FORMAT_PROPERTIES:
+    case OP_GET_PHYS_DEV_FORMAT_PROPERTIES2: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceFormatProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        VkFormat fmt = (VkFormat)rr_u32(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        if (opcode == OP_GET_PHYS_DEV_FORMAT_PROPERTIES2 && s->ifn.vkGetPhysicalDeviceFormatProperties2) {
+            VkFormatProperties3 fp3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+            VkFormatProperties2 fp2 = {
+                .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                .pNext = &fp3,
+            };
+            s->ifn.vkGetPhysicalDeviceFormatProperties2(pd, fmt, &fp2);
+            rb_write(resp, &fp2.formatProperties, sizeof(VkFormatProperties));
+            rb_u64(resp, fp3.linearTilingFeatures);
+            rb_u64(resp, fp3.optimalTilingFeatures);
+            rb_u64(resp, fp3.bufferFeatures);
+            return VK_SUCCESS;
+        }
+        VkFormatProperties fp;
+        memset(&fp, 0, sizeof(fp));
+        s->ifn.vkGetPhysicalDeviceFormatProperties(pd, fmt, &fp);
+        rb_write(resp, &fp, sizeof(fp));
+        if (opcode == OP_GET_PHYS_DEV_FORMAT_PROPERTIES2) {
+            rb_u64(resp, (uint64_t)fp.linearTilingFeatures);
+            rb_u64(resp, (uint64_t)fp.optimalTilingFeatures);
+            rb_u64(resp, (uint64_t)fp.bufferFeatures);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_IMAGE_FORMAT_PROPERTIES:
+    case OP_GET_PHYS_DEV_IMAGE_FORMAT_PROPERTIES2: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkGetPhysicalDeviceImageFormatProperties) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        VkFormat fmt = (VkFormat)rr_u32(&r);
+        VkImageType type = (VkImageType)rr_u32(&r);
+        VkImageTiling til = (VkImageTiling)rr_u32(&r);
+        VkImageUsageFlags usage = rr_u32(&r);
+        VkImageCreateFlags flags = rr_u32(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        if (opcode == OP_GET_PHYS_DEV_IMAGE_FORMAT_PROPERTIES2 && s->ifn.vkGetPhysicalDeviceImageFormatProperties2) {
+            VkPhysicalDeviceImageFormatInfo2 info = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                .format = fmt, .type = type, .tiling = til, .usage = usage, .flags = flags,
+            };
+            VkImageFormatProperties2 ifp2 = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+            VkResult vr = s->ifn.vkGetPhysicalDeviceImageFormatProperties2(pd, &info, &ifp2);
+            if (vr == VK_SUCCESS) rb_write(resp, &ifp2.imageFormatProperties, sizeof(VkImageFormatProperties));
+            return vr;
+        }
+        VkImageFormatProperties ifp;
+        memset(&ifp, 0, sizeof(ifp));
+        VkResult vr = s->ifn.vkGetPhysicalDeviceImageFormatProperties(pd, fmt, type, til, usage, flags, &ifp);
+        if (vr == VK_SUCCESS) rb_write(resp, &ifp, sizeof(ifp));
+        return vr;
+    }
+    case OP_GET_PHYS_DEV_SPARSE_IMAGE_FORMAT_PROPERTIES: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        VkFormat fmt = (VkFormat)rr_u32(&r);
+        VkImageType type = (VkImageType)rr_u32(&r);
+        VkSampleCountFlagBits samples = (VkSampleCountFlagBits)rr_u32(&r);
+        VkImageUsageFlags usage = rr_u32(&r);
+        VkImageTiling til = (VkImageTiling)rr_u32(&r);
+        uint32_t cnt = 0u;
+        if (!r.err && s->ifn.vkGetPhysicalDeviceSparseImageFormatProperties) {
+            s->ifn.vkGetPhysicalDeviceSparseImageFormatProperties(pd, fmt, type, samples, usage, til, &cnt, NULL);
+        }
+        if (cnt > 32u) cnt = 32u;
+        VkSparseImageFormatProperties props[32];
+        if (cnt > 0u && s->ifn.vkGetPhysicalDeviceSparseImageFormatProperties) {
+            s->ifn.vkGetPhysicalDeviceSparseImageFormatProperties(pd, fmt, type, samples, usage, til, &cnt, props);
+        }
+        rb_u32(resp, cnt);
+        if (cnt > 0u) rb_write(resp, props, (size_t)cnt * sizeof(VkSparseImageFormatProperties));
+        return VK_SUCCESS;
+    }
+    case OP_GET_PHYS_DEV_MULTISAMPLE_PROPERTIES: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkSampleCountFlagBits samples = (VkSampleCountFlagBits)rr_u32(&r);
+        VkMultisamplePropertiesEXT mp = { .sType = VK_STRUCTURE_TYPE_MULTISAMPLE_PROPERTIES_EXT };
+        if (!r.err && s->ifn.vkGetPhysicalDeviceMultisamplePropertiesEXT) {
+            s->ifn.vkGetPhysicalDeviceMultisamplePropertiesEXT((VkPhysicalDevice)(uintptr_t)pd_raw, samples, &mp);
+        }
+        rb_write(resp, &mp.maxSampleLocationGridSize, sizeof(VkExtent2D));
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_DEVICE: {
+        uint64_t pd_raw = 0u;
+        if (!uml_vk_ht_lookup(&s->ht, rr_u64(&r), UML_VK_HT_PHYSICAL_DEVICE, &pd_raw, NULL) ||
+            !s->ifn.vkCreateDevice) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)pd_raw;
+        uint32_t qcnt = rr_u32(&r);
+        if (r.err || qcnt > VKREM_MAX_QUEUES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkDeviceQueueCreateInfo qcis[VKREM_MAX_QUEUES];
+        float prios[VKREM_MAX_QUEUES][VKREM_MAX_QUEUES];
+        memset(qcis, 0, sizeof(qcis));
+        for (uint32_t i = 0u; i < qcnt; ++i) {
+            qcis[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qcis[i].flags = rr_u32(&r);
+            qcis[i].queueFamilyIndex = rr_u32(&r);
+            qcis[i].queueCount = rr_u32(&r);
+            if (r.err || qcis[i].queueCount > VKREM_MAX_QUEUES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (qcis[i].queueCount > 0u) {
+                rr_read(&r, prios[i], (size_t)qcis[i].queueCount * sizeof(float));
+                qcis[i].pQueuePriorities = prios[i];
+            }
+        }
+        uint32_t ecnt = rr_u32(&r);
+        if (r.err || ecnt > VKREM_MAX_EXTENSIONS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        char *ext_strs[VKREM_MAX_EXTENSIONS];
+        const char *exts[VKREM_MAX_EXTENSIONS];
+        memset(ext_strs, 0, sizeof(ext_strs));
+        uint32_t kept = 0u;
+        for (uint32_t i = 0u; i < ecnt; ++i) {
+            ext_strs[i] = rr_str_dup(&r);
+            if (ext_strs[i] && vkrem_is_device_ext_allowed(ext_strs[i])) {
+                exts[kept++] = ext_strs[i];
+            }
+        }
+        uint32_t has_feat = rr_u32(&r);
+        VkPhysicalDeviceFeatures feat;
+        memset(&feat, 0, sizeof(feat));
+        if (has_feat) rr_read(&r, &feat, sizeof(feat));
+        uint32_t pnext_cnt = rr_u32(&r);
+        if (r.err || pnext_cnt > VKREM_MAX_PNEXT_NODES) {
+            for (uint32_t i = 0u; i < ecnt; ++i) free(ext_strs[i]);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkDeviceCreateInfo dci = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .queueCreateInfoCount = qcnt,
+            .pQueueCreateInfos = qcnt ? qcis : NULL,
+            .enabledExtensionCount = kept,
+            .ppEnabledExtensionNames = kept ? exts : NULL,
+            .pEnabledFeatures = has_feat ? &feat : NULL,
+        };
+        void *pnodes[VKREM_MAX_PNEXT_NODES];
+        uint32_t built = 0u;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)&dci;
+        for (uint32_t i = 0u; i < pnext_cnt; ++i) {
+            VkStructureType st = (VkStructureType)rr_u32(&r);
+            uint32_t sz = rr_u32(&r);
+            const uint8_t *raw = rr_view(&r, sz);
+            size_t expect = (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+                                ? sizeof(VkPhysicalDeviceFeatures2)
+                                : vkrem_feature_struct_size(st);
+            if (raw && expect > 0u && sz == expect) {
+                void *mem = malloc(sz);
+                if (!mem) {
+                    r.err = true;
+                    break;
+                }
+                memcpy(mem, raw, sz);
+                ((VkBaseOutStructure *)mem)->sType = st;
+                ((VkBaseOutStructure *)mem)->pNext = NULL;
+                tail->pNext = (VkBaseOutStructure *)mem;
+                tail = (VkBaseOutStructure *)mem;
+                pnodes[built++] = mem;
+            }
+        }
+        VkDevice dev = VK_NULL_HANDLE;
+        VkResult vr = r.err ? VK_ERROR_OUT_OF_HOST_MEMORY : s->ifn.vkCreateDevice(pd, &dci, NULL, &dev);
+        for (uint32_t i = 0u; i < built; ++i) free(pnodes[i]);
+        for (uint32_t i = 0u; i < ecnt; ++i) free(ext_strs[i]);
+        if (vr == VK_SUCCESS) {
+            HostDevice *hd = (HostDevice *)calloc(1u, sizeof(HostDevice));
+            if (!hd) {
+                PFN_vkDestroyDevice fn_dd = (PFN_vkDestroyDevice)s->ifn.vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+                if (fn_dd) fn_dd(dev, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            hd->dev = dev;
+            hd->phys = pd;
+            hd->non_coherent_atom_size = 1u;
+            pthread_cond_init(&hd->drain_cond, NULL);
+            if (s->ifn.vkGetPhysicalDeviceProperties) {
+                VkPhysicalDeviceProperties props;
+                memset(&props, 0, sizeof(props));
+                s->ifn.vkGetPhysicalDeviceProperties(pd, &props);
+                if (props.limits.nonCoherentAtomSize > 0u) {
+                    hd->non_coherent_atom_size = props.limits.nonCoherentAtomSize;
+                }
+            }
+            if (s->ifn.vkGetPhysicalDeviceMemoryProperties) {
+                s->ifn.vkGetPhysicalDeviceMemoryProperties(pd, &hd->mem_props);
+            }
+            load_dev_fns(&s->ifn, dev, &hd->fn);
+            hd->id = session_ht_insert(s, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)dev, hd);
+            if (hd->id == 0u) {
+                if (hd->fn.vkDestroyDevice) hd->fn.vkDestroyDevice(dev, NULL);
+                pthread_cond_destroy(&hd->drain_cond);
+                free(hd);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            hd->next = s->devs;
+            s->devs = hd;
+            rb_u64(resp, hd->id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_DEVICE: {
+        uint64_t dev_id = rr_u64(&r);
+        HostDevice *hd = lookup_dev(s, dev_id);
+        if (hd) {
+            destroy_host_device_locked(s, hd);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_DEVICE_QUEUE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t qf = rr_u32(&r), qi = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkGetDeviceQueue) return VK_ERROR_DEVICE_LOST;
+        VkQueue q = VK_NULL_HANDLE;
+        hd->fn.vkGetDeviceQueue(hd->dev, qf, qi, &q);
+        HostQueue *hq = (HostQueue *)calloc(1u, sizeof(HostQueue));
+        if (!hq) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        pthread_mutex_init(&hq->queue_lock, NULL);
+        hq->queue = q;
+        uint64_t qid = session_ht_insert(s, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)q, hq);
+        if (qid == 0u) {
+            pthread_mutex_destroy(&hq->queue_lock);
+            free(hq);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        rb_u64(resp, qid);
+        return VK_SUCCESS;
+    }
+    case OP_GET_DEVICE_QUEUE2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), qf = rr_u32(&r), qi = rr_u32(&r);
+        if (r.err || !hd) return VK_ERROR_DEVICE_LOST;
+        VkQueue q = VK_NULL_HANDLE;
+        if (hd->fn.vkGetDeviceQueue2) {
+            VkDeviceQueueInfo2 dqi = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+                .flags = flags, .queueFamilyIndex = qf, .queueIndex = qi,
+            };
+            hd->fn.vkGetDeviceQueue2(hd->dev, &dqi, &q);
+        } else if (hd->fn.vkGetDeviceQueue) {
+            hd->fn.vkGetDeviceQueue(hd->dev, qf, qi, &q);
+        } else {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        HostQueue *hq = (HostQueue *)calloc(1u, sizeof(HostQueue));
+        if (!hq) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        pthread_mutex_init(&hq->queue_lock, NULL);
+        hq->queue = q;
+        uint64_t qid = session_ht_insert(s, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)q, hq);
+        if (qid == 0u) {
+            pthread_mutex_destroy(&hq->queue_lock);
+            free(hq);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        rb_u64(resp, qid);
+        return VK_SUCCESS;
+    }
+    case OP_DEVICE_WAIT_IDLE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkDeviceWaitIdle) return VK_ERROR_DEVICE_LOST;
+        VkDevice dev = hd->dev;
+        PFN_vkDeviceWaitIdle fn = hd->fn.vkDeviceWaitIdle;
+        hd->in_flight_ops++;
+        pthread_mutex_unlock(&s->lock);
+        VkResult vr = fn(dev);
+        pthread_mutex_lock(&s->lock);
+        hd->in_flight_ops--;
+        if (hd->in_flight_ops == 0u && hd->destroying) pthread_cond_broadcast(&hd->drain_cond);
+        return vr;
+    }
+    case OP_QUEUE_WAIT_IDLE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t q_id = rr_u64(&r);
+        HostQueue *hq = hd ? lookup_queue(s, hd->id, q_id) : NULL;
+        if (!hd || !hq || !hq->queue || !hd->fn.vkQueueWaitIdle) return VK_ERROR_DEVICE_LOST;
+        VkQueue q = hq->queue;
+        PFN_vkQueueWaitIdle fn = hd->fn.vkQueueWaitIdle;
+        hd->in_flight_ops++;
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_lock(&hq->queue_lock);
+        VkResult vr = fn(q);
+        pthread_mutex_unlock(&hq->queue_lock);
+        pthread_mutex_lock(&s->lock);
+        hd->in_flight_ops--;
+        if (hd->in_flight_ops == 0u && hd->destroying) pthread_cond_broadcast(&hd->drain_cond);
+        return vr;
+    }
+    case OP_ALLOCATE_MEMORY: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t alloc_size = rr_u64(&r);
+        uint32_t mem_type = rr_u32(&r);
+        uint32_t has_ded = rr_u32(&r);
+        uint64_t ded_img_id = rr_u64(&r), ded_buf_id = rr_u64(&r);
+        uint32_t has_flags = rr_u32(&r);
+        uint32_t alloc_flags = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkAllocateMemory) return VK_ERROR_DEVICE_LOST;
+
+        uint64_t ded_img_raw = 0u, ded_buf_raw = 0u;
+        if (has_ded) {
+            if (!lookup_typed_raw(s, hd->id, ded_img_id, UML_VK_HT_IMAGE, &ded_img_raw) ||
+                !lookup_typed_raw(s, hd->id, ded_buf_id, UML_VK_HT_BUFFER, &ded_buf_raw)) {
+                return VK_ERROR_UNKNOWN;
+            }
+        }
+
+        UmlVkQuotaStatus qs = uml_vk_quota_try_alloc(&g_quota, alloc_size);
+        if (qs != UML_VK_QUOTA_OK) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+
+        VkMemoryDedicatedAllocateInfo ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = (VkImage)ded_img_raw,
+            .buffer = (VkBuffer)ded_buf_raw,
+        };
+        VkMemoryAllocateFlagsInfo afi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .flags = alloc_flags,
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = alloc_size,
+            .memoryTypeIndex = mem_type,
+        };
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)&mai;
+        if (has_ded) { tail->pNext = (VkBaseOutStructure *)&ded; tail = (VkBaseOutStructure *)&ded; }
+        if (has_flags) { tail->pNext = (VkBaseOutStructure *)&afi; tail = (VkBaseOutStructure *)&afi; }
+
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkAllocateMemory(hd->dev, &mai, NULL, &mem);
+        if (vr != VK_SUCCESS) {
+            uml_vk_quota_free(&g_quota, alloc_size);
+            return vr;
+        }
+        HostMem *hm = (HostMem *)calloc(1u, sizeof(HostMem));
+        if (!hm) {
+            if (hd->fn.vkFreeMemory) hd->fn.vkFreeMemory(hd->dev, mem, NULL);
+            uml_vk_quota_free(&g_quota, alloc_size);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        hm->hd = hd;
+        hm->mem = mem;
+        hm->size = alloc_size;
+        hm->mem_type = mem_type;
+        if (mem_type < hd->mem_props.memoryTypeCount) {
+            hm->is_coherent = (hd->mem_props.memoryTypes[mem_type].propertyFlags &
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+        }
+        hm->id = session_ht_insert(s, UML_VK_HT_DEVICE_MEMORY, hd->id, (uint64_t)mem, hm);
+        if (hm->id == 0u) {
+            if (hd->fn.vkFreeMemory) hd->fn.vkFreeMemory(hd->dev, mem, NULL);
+            uml_vk_quota_free(&g_quota, alloc_size);
+            free(hm);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        rb_u64(resp, hm->id);
+        return VK_SUCCESS;
+    }
+    case OP_FREE_MEMORY: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t mem_id = rr_u64(&r);
+        if (!hd) return VK_ERROR_DEVICE_LOST;
+        void *aux = NULL;
+        if (session_ht_remove_owned(s, mem_id, UML_VK_HT_DEVICE_MEMORY, hd->id, NULL, &aux) && aux) {
+            HostMem *hm = (HostMem *)aux;
+            if (hm->mapped && hd->fn.vkUnmapMemory) hd->fn.vkUnmapMemory(hd->dev, hm->mem);
+            if (hd->fn.vkFreeMemory) hd->fn.vkFreeMemory(hd->dev, hm->mem, NULL);
+            uml_vk_quota_free(&g_quota, hm->size);
+            free(hm);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_MEM_READ: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t mem_id = rr_u64(&r);
+        HostMem *hm = hd ? lookup_mem(s, hd->id, mem_id) : NULL;
+        uint64_t off = rr_u64(&r), sz = rr_u64(&r);
+        if (r.err || !hd || !hm || hm->hd != hd || off > hm->size || sz > hm->size - off) {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        if (!hm->mapped) {
+            if (!hd->fn.vkMapMemory) return VK_ERROR_MEMORY_MAP_FAILED;
+            VkResult vr = hd->fn.vkMapMemory(hd->dev, hm->mem, 0u, hm->size, 0u, &hm->mapped);
+            if (vr != VK_SUCCESS) return vr;
+        }
+        if (!hm->is_coherent && hd->fn.vkInvalidateMappedMemoryRanges && sz > 0u) {
+            uint64_t aoff = 0u, asz = VK_WHOLE_SIZE;
+            align_non_coherent_range(off, sz, hm->size, hd->non_coherent_atom_size, &aoff, &asz);
+            VkMappedMemoryRange rng = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                .memory = hm->mem, .offset = aoff, .size = asz,
+            };
+            (void)hd->fn.vkInvalidateMappedMemoryRanges(hd->dev, 1u, &rng);
+        }
+        const uint8_t *src = (const uint8_t *)hm->mapped + off;
+        if ((req_flags & VKREM_FLAG_HOSTFS) && g_hostfs_dir[0] != '\0') {
+            if (sz > (uint64_t)g_quota_cfg.max_single_alloc_bytes) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            uint32_t seq = atomic_fetch_add(&g_hostfs_seq, 1u);
+            char fname[64];
+            snprintf(fname, sizeof(fname), "xfer_r_%u.bin", seq);
+            if (!hostfs_write_file_atomic(g_hostfs_dir, fname, src, (size_t)sz)) {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            *resp_flags = VKREM_FLAG_HOSTFS;
+            rb_u32(resp, seq);
+            rb_u64(resp, sz);
+            return VK_SUCCESS;
+        }
+        if (sz > (uint64_t)VKREM_MAX_PAYLOAD_BYTES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        rb_write(resp, src, (size_t)sz);
+        return resp->oom ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+    }
+    case OP_MEM_WRITE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t mem_id = rr_u64(&r);
+        HostMem *hm = hd ? lookup_mem(s, hd->id, mem_id) : NULL;
+        uint64_t off = rr_u64(&r), sz = rr_u64(&r);
+        if (r.err || !hd || !hm || hm->hd != hd || off > hm->size || sz > hm->size - off) {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        if (!hm->mapped) {
+            if (!hd->fn.vkMapMemory) return VK_ERROR_MEMORY_MAP_FAILED;
+            VkResult vr = hd->fn.vkMapMemory(hd->dev, hm->mem, 0u, hm->size, 0u, &hm->mapped);
+            if (vr != VK_SUCCESS) return vr;
+        }
+        uint8_t *dst = (uint8_t *)hm->mapped + off;
+        if ((req_flags & VKREM_FLAG_HOSTFS) && g_hostfs_dir[0] != '\0') {
+            uint32_t seq = rr_u32(&r);
+            if (r.err) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            char fname[64];
+            snprintf(fname, sizeof(fname), "xfer_w_%u.bin", seq);
+            if (!hostfs_read_file_strict(g_hostfs_dir, fname, dst, (size_t)sz)) {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        } else {
+            if (sz > (uint64_t)VKREM_MAX_PAYLOAD_BYTES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            const uint8_t *src = rr_view(&r, (size_t)sz);
+            if (r.err || (!src && sz > 0u)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (sz > 0u) memcpy(dst, src, (size_t)sz);
+        }
+        if (!hm->is_coherent && hd->fn.vkFlushMappedMemoryRanges && sz > 0u) {
+            uint64_t aoff = 0u, asz = VK_WHOLE_SIZE;
+            align_non_coherent_range(off, sz, hm->size, hd->non_coherent_atom_size, &aoff, &asz);
+            VkMappedMemoryRange rng = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                .memory = hm->mem, .offset = aoff, .size = asz,
+            };
+            (void)hd->fn.vkFlushMappedMemoryRanges(hd->dev, 1u, &rng);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_FLUSH_MAPPED_MEMORY_RANGES:
+    case OP_INVALIDATE_MAPPED_MEMORY_RANGES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || !hd || cnt > VKREM_MAX_FLUSH_RANGES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkMappedMemoryRange rngs[VKREM_MAX_FLUSH_RANGES];
+        uint32_t valid = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            HostMem *hm = lookup_mem(s, hd->id, rr_u64(&r));
+            uint64_t off = rr_u64(&r), sz = rr_u64(&r);
+            if (r.err || !hm || hm->hd != hd) return VK_ERROR_MEMORY_MAP_FAILED;
+            if (hm->mapped && !hm->is_coherent) {
+                uint64_t aoff = 0u, asz = VK_WHOLE_SIZE;
+                align_non_coherent_range(off, sz, hm->size, hd->non_coherent_atom_size, &aoff, &asz);
+                memset(&rngs[valid], 0, sizeof(VkMappedMemoryRange));
+                rngs[valid].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                rngs[valid].memory = hm->mem;
+                rngs[valid].offset = aoff;
+                rngs[valid].size = asz;
+                valid++;
+            }
+        }
+        if (valid == 0u) return VK_SUCCESS;
+        if (opcode == OP_FLUSH_MAPPED_MEMORY_RANGES) {
+            return hd->fn.vkFlushMappedMemoryRanges
+                       ? hd->fn.vkFlushMappedMemoryRanges(hd->dev, valid, rngs)
+                       : VK_SUCCESS;
+        }
+        return hd->fn.vkInvalidateMappedMemoryRanges
+                   ? hd->fn.vkInvalidateMappedMemoryRanges(hd->dev, valid, rngs)
+                   : VK_SUCCESS;
+    }
+    case OP_GET_DEVICE_MEMORY_COMMITMENT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t mem_id = rr_u64(&r);
+        HostMem *hm = hd ? lookup_mem(s, hd->id, mem_id) : NULL;
+        VkDeviceSize comm = 0u;
+        if (hd && hm && hd->fn.vkGetDeviceMemoryCommitment) {
+            hd->fn.vkGetDeviceMemoryCommitment(hd->dev, hm->mem, &comm);
+        }
+        rb_u64(resp, comm);
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_BUFFER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateBuffer) return VK_ERROR_DEVICE_LOST;
+        VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bci.flags = rr_u32(&r);
+        bci.size = rr_u64(&r);
+        bci.usage = rr_u32(&r);
+        bci.sharingMode = (VkSharingMode)rr_u32(&r);
+        bci.queueFamilyIndexCount = rr_u32(&r);
+        uint32_t qfs[VKREM_MAX_QUEUES];
+        if (r.err || bci.queueFamilyIndexCount > VKREM_MAX_QUEUES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (bci.queueFamilyIndexCount > 0u) {
+            rr_read(&r, qfs, (size_t)bci.queueFamilyIndexCount * sizeof(uint32_t));
+            bci.pQueueFamilyIndices = qfs;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateBuffer(hd->dev, &bci, NULL, &buf);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_BUFFER, hd->id, (uint64_t)buf, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyBuffer) hd->fn.vkDestroyBuffer(hd->dev, buf, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_BUFFER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_BUFFER, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyBuffer) {
+            hd->fn.vkDestroyBuffer(hd->dev, (VkBuffer)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_BUFFER_MEM_REQ:
+    case OP_GET_BUFFER_MEMORY_REQUIREMENTS2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t buf_raw = 0u;
+        if (!hd || !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_BUFFER, hd->id, &buf_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (opcode == OP_GET_BUFFER_MEMORY_REQUIREMENTS2 && hd->fn.vkGetBufferMemoryRequirements2) {
+            VkBufferMemoryRequirementsInfo2 info = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+                .buffer = (VkBuffer)buf_raw,
+            };
+            VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+            VkMemoryRequirements2 mr2 = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                .pNext = &ded,
+            };
+            hd->fn.vkGetBufferMemoryRequirements2(hd->dev, &info, &mr2);
+            rb_write(resp, &mr2.memoryRequirements, sizeof(VkMemoryRequirements));
+            rb_u32(resp, ded.prefersDedicatedAllocation);
+            rb_u32(resp, ded.requiresDedicatedAllocation);
+            return VK_SUCCESS;
+        }
+        if (!hd->fn.vkGetBufferMemoryRequirements) return VK_ERROR_DEVICE_LOST;
+        VkMemoryRequirements mr;
+        memset(&mr, 0, sizeof(mr));
+        hd->fn.vkGetBufferMemoryRequirements(hd->dev, (VkBuffer)buf_raw, &mr);
+        rb_write(resp, &mr, sizeof(mr));
+        if (opcode == OP_GET_BUFFER_MEMORY_REQUIREMENTS2) {
+            rb_u32(resp, VK_FALSE);
+            rb_u32(resp, VK_FALSE);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_DEVICE_BUFFER_MEMORY_REQUIREMENTS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd) return VK_ERROR_DEVICE_LOST;
+        VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bci.flags = rr_u32(&r);
+        bci.size = rr_u64(&r);
+        bci.usage = rr_u32(&r);
+        bci.sharingMode = (VkSharingMode)rr_u32(&r);
+        bci.queueFamilyIndexCount = rr_u32(&r);
+        uint32_t qfs[VKREM_MAX_QUEUES];
+        if (r.err || bci.queueFamilyIndexCount > VKREM_MAX_QUEUES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (bci.queueFamilyIndexCount > 0u) {
+            rr_read(&r, qfs, (size_t)bci.queueFamilyIndexCount * sizeof(uint32_t));
+            bci.pQueueFamilyIndices = qfs;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        VkMemoryRequirements2 mr2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &ded,
+        };
+        if (hd->fn.vkGetDeviceBufferMemoryRequirements) {
+            VkDeviceBufferMemoryRequirements info = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+                .pCreateInfo = &bci,
+            };
+            hd->fn.vkGetDeviceBufferMemoryRequirements(hd->dev, &info, &mr2);
+        } else if (hd->fn.vkCreateBuffer && hd->fn.vkGetBufferMemoryRequirements && hd->fn.vkDestroyBuffer) {
+            VkBuffer tmp = VK_NULL_HANDLE;
+            VkResult vr = hd->fn.vkCreateBuffer(hd->dev, &bci, NULL, &tmp);
+            if (vr != VK_SUCCESS) return vr;
+            hd->fn.vkGetBufferMemoryRequirements(hd->dev, tmp, &mr2.memoryRequirements);
+            hd->fn.vkDestroyBuffer(hd->dev, tmp, NULL);
+        } else {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        rb_write(resp, &mr2.memoryRequirements, sizeof(VkMemoryRequirements));
+        rb_u32(resp, ded.prefersDedicatedAllocation);
+        rb_u32(resp, ded.requiresDedicatedAllocation);
+        return VK_SUCCESS;
+    }
+    case OP_BIND_BUFFER_MEM: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t buf_raw = 0u, mem_raw = 0u;
+        if (!hd || !hd->fn.vkBindBufferMemory ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_BUFFER, hd->id, &buf_raw, NULL) ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint64_t off = rr_u64(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        return hd->fn.vkBindBufferMemory(hd->dev, (VkBuffer)buf_raw, (VkDeviceMemory)mem_raw, off);
+    }
+    case OP_BIND_BUFFER_MEMORY2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || !hd || cnt > VKREM_MAX_BIND_INFOS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkBindBufferMemoryInfo infos[VKREM_MAX_BIND_INFOS];
+        memset(infos, 0, sizeof(infos));
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t buf_raw = 0u, mem_raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_BUFFER, hd->id, &buf_raw, NULL) ||
+                !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
+                return VK_ERROR_UNKNOWN;
+            }
+            infos[i].sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+            infos[i].buffer = (VkBuffer)buf_raw;
+            infos[i].memory = (VkDeviceMemory)mem_raw;
+            infos[i].memoryOffset = rr_u64(&r);
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        if (cnt == 0u) return VK_SUCCESS;
+        if (hd->fn.vkBindBufferMemory2) {
+            return hd->fn.vkBindBufferMemory2(hd->dev, cnt, infos);
+        }
+        if (!hd->fn.vkBindBufferMemory) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            VkResult vr = hd->fn.vkBindBufferMemory(hd->dev, infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
+            if (vr != VK_SUCCESS) return vr;
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_BUFFER_DEVICE_ADDRESS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t buf_raw = 0u;
+        if (!hd || !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_BUFFER, hd->id, &buf_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        VkDeviceAddress addr = 0u;
+        if (hd->fn.vkGetBufferDeviceAddressKHR) {
+            VkBufferDeviceAddressInfo ai = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                .buffer = (VkBuffer)buf_raw,
+            };
+            addr = hd->fn.vkGetBufferDeviceAddressKHR(hd->dev, &ai);
+        }
+        rb_u64(resp, addr);
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_BUFFER_VIEW: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateBufferView) return VK_ERROR_DEVICE_LOST;
+        VkBufferViewCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
+        ci.flags = rr_u32(&r);
+        uint64_t buf_raw = 0u;
+        if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_BUFFER, hd->id, &buf_raw, NULL)) return VK_ERROR_UNKNOWN;
+        ci.buffer = (VkBuffer)buf_raw;
+        ci.format = (VkFormat)rr_u32(&r);
+        ci.offset = rr_u64(&r);
+        ci.range = rr_u64(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkBufferView bv = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateBufferView(hd->dev, &ci, NULL, &bv);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_BUFFER_VIEW, hd->id, (uint64_t)bv, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyBufferView) hd->fn.vkDestroyBufferView(hd->dev, bv, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_BUFFER_VIEW: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_BUFFER_VIEW, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyBufferView) {
+            hd->fn.vkDestroyBufferView(hd->dev, (VkBufferView)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_IMAGE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateImage) return VK_ERROR_DEVICE_LOST;
+        VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ici.flags = rr_u32(&r);
+        ici.imageType = (VkImageType)rr_u32(&r);
+        ici.format = (VkFormat)rr_u32(&r);
+        rr_read(&r, &ici.extent, sizeof(VkExtent3D));
+        ici.mipLevels = rr_u32(&r);
+        ici.arrayLayers = rr_u32(&r);
+        ici.samples = (VkSampleCountFlagBits)rr_u32(&r);
+        ici.tiling = (VkImageTiling)rr_u32(&r);
+        ici.usage = rr_u32(&r);
+        ici.sharingMode = (VkSharingMode)rr_u32(&r);
+        ici.queueFamilyIndexCount = rr_u32(&r);
+        uint32_t qfs[VKREM_MAX_QUEUES];
+        if (r.err || ici.queueFamilyIndexCount > VKREM_MAX_QUEUES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (ici.queueFamilyIndexCount > 0u) {
+            rr_read(&r, qfs, (size_t)ici.queueFamilyIndexCount * sizeof(uint32_t));
+            ici.pQueueFamilyIndices = qfs;
+        }
+        ici.initialLayout = (VkImageLayout)rr_u32(&r);
+        uint32_t fmt_list_cnt = rr_u32(&r);
+        if (r.err || fmt_list_cnt > 32u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkFormat fmts[32];
+        VkImageFormatListCreateInfo flci = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+        if (fmt_list_cnt > 0u) {
+            rr_read(&r, fmts, (size_t)fmt_list_cnt * sizeof(VkFormat));
+            flci.viewFormatCount = fmt_list_cnt;
+            flci.pViewFormats = fmts;
+            ici.pNext = &flci;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkImage img = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateImage(hd->dev, &ici, NULL, &img);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_IMAGE, hd->id, (uint64_t)img, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyImage) hd->fn.vkDestroyImage(hd->dev, img, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_IMAGE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_IMAGE, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyImage) {
+            hd->fn.vkDestroyImage(hd->dev, (VkImage)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_IMAGE_MEM_REQ:
+    case OP_GET_IMAGE_MEMORY_REQUIREMENTS2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t img_raw = 0u;
+        if (!hd || !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (opcode == OP_GET_IMAGE_MEMORY_REQUIREMENTS2 && hd->fn.vkGetImageMemoryRequirements2) {
+            VkImageMemoryRequirementsInfo2 info = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+                .image = (VkImage)img_raw,
+            };
+            VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+            VkMemoryRequirements2 mr2 = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                .pNext = &ded,
+            };
+            hd->fn.vkGetImageMemoryRequirements2(hd->dev, &info, &mr2);
+            rb_write(resp, &mr2.memoryRequirements, sizeof(VkMemoryRequirements));
+            rb_u32(resp, ded.prefersDedicatedAllocation);
+            rb_u32(resp, ded.requiresDedicatedAllocation);
+            return VK_SUCCESS;
+        }
+        if (!hd->fn.vkGetImageMemoryRequirements) return VK_ERROR_DEVICE_LOST;
+        VkMemoryRequirements mr;
+        memset(&mr, 0, sizeof(mr));
+        hd->fn.vkGetImageMemoryRequirements(hd->dev, (VkImage)img_raw, &mr);
+        rb_write(resp, &mr, sizeof(mr));
+        if (opcode == OP_GET_IMAGE_MEMORY_REQUIREMENTS2) {
+            rb_u32(resp, VK_FALSE);
+            rb_u32(resp, VK_FALSE);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_DEVICE_IMAGE_MEMORY_REQUIREMENTS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd) return VK_ERROR_DEVICE_LOST;
+        VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ici.flags = rr_u32(&r);
+        ici.imageType = (VkImageType)rr_u32(&r);
+        ici.format = (VkFormat)rr_u32(&r);
+        rr_read(&r, &ici.extent, sizeof(VkExtent3D));
+        ici.mipLevels = rr_u32(&r);
+        ici.arrayLayers = rr_u32(&r);
+        ici.samples = (VkSampleCountFlagBits)rr_u32(&r);
+        ici.tiling = (VkImageTiling)rr_u32(&r);
+        ici.usage = rr_u32(&r);
+        ici.sharingMode = (VkSharingMode)rr_u32(&r);
+        ici.queueFamilyIndexCount = rr_u32(&r);
+        uint32_t qfs[VKREM_MAX_QUEUES];
+        if (r.err || ici.queueFamilyIndexCount > VKREM_MAX_QUEUES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (ici.queueFamilyIndexCount > 0u) {
+            rr_read(&r, qfs, (size_t)ici.queueFamilyIndexCount * sizeof(uint32_t));
+            ici.pQueueFamilyIndices = qfs;
+        }
+        ici.initialLayout = (VkImageLayout)rr_u32(&r);
+        VkImageAspectFlagBits plane_aspect = (VkImageAspectFlagBits)rr_u32(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        VkMemoryRequirements2 mr2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &ded,
+        };
+        if (hd->fn.vkGetDeviceImageMemoryRequirements) {
+            VkDeviceImageMemoryRequirements info = {
+                .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+                .pCreateInfo = &ici,
+                .planeAspect = plane_aspect,
+            };
+            hd->fn.vkGetDeviceImageMemoryRequirements(hd->dev, &info, &mr2);
+        } else if (hd->fn.vkCreateImage && hd->fn.vkGetImageMemoryRequirements && hd->fn.vkDestroyImage) {
+            VkImage tmp = VK_NULL_HANDLE;
+            VkResult vr = hd->fn.vkCreateImage(hd->dev, &ici, NULL, &tmp);
+            if (vr != VK_SUCCESS) return vr;
+            hd->fn.vkGetImageMemoryRequirements(hd->dev, tmp, &mr2.memoryRequirements);
+            hd->fn.vkDestroyImage(hd->dev, tmp, NULL);
+        } else {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        rb_write(resp, &mr2.memoryRequirements, sizeof(VkMemoryRequirements));
+        rb_u32(resp, ded.prefersDedicatedAllocation);
+        rb_u32(resp, ded.requiresDedicatedAllocation);
+        return VK_SUCCESS;
+    }
+    case OP_BIND_IMAGE_MEM: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t img_raw = 0u, mem_raw = 0u;
+        if (!hd || !hd->fn.vkBindImageMemory ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL) ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint64_t off = rr_u64(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        return hd->fn.vkBindImageMemory(hd->dev, (VkImage)img_raw, (VkDeviceMemory)mem_raw, off);
+    }
+    case OP_BIND_IMAGE_MEMORY2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || !hd || cnt > VKREM_MAX_BIND_INFOS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkBindImageMemoryInfo infos[VKREM_MAX_BIND_INFOS];
+        memset(infos, 0, sizeof(infos));
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t img_raw = 0u, mem_raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL) ||
+                !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
+                return VK_ERROR_UNKNOWN;
+            }
+            infos[i].sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+            infos[i].image = (VkImage)img_raw;
+            infos[i].memory = (VkDeviceMemory)mem_raw;
+            infos[i].memoryOffset = rr_u64(&r);
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        if (cnt == 0u) return VK_SUCCESS;
+        if (hd->fn.vkBindImageMemory2) {
+            return hd->fn.vkBindImageMemory2(hd->dev, cnt, infos);
+        }
+        if (!hd->fn.vkBindImageMemory) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            VkResult vr = hd->fn.vkBindImageMemory(hd->dev, infos[i].image, infos[i].memory, infos[i].memoryOffset);
+            if (vr != VK_SUCCESS) return vr;
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_IMAGE_SUBRESOURCE_LAYOUT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t img_raw = 0u;
+        if (!hd || !hd->fn.vkGetImageSubresourceLayout ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        VkImageSubresource sub;
+        rr_read(&r, &sub, sizeof(sub));
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkSubresourceLayout lay;
+        memset(&lay, 0, sizeof(lay));
+        hd->fn.vkGetImageSubresourceLayout(hd->dev, (VkImage)img_raw, &sub, &lay);
+        rb_write(resp, &lay, sizeof(lay));
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_IMAGE_VIEW: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateImageView) return VK_ERROR_DEVICE_LOST;
+        VkImageViewCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        ci.flags = rr_u32(&r);
+        uint64_t img_raw = 0u;
+        if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL)) return VK_ERROR_UNKNOWN;
+        ci.image = (VkImage)img_raw;
+        ci.viewType = (VkImageViewType)rr_u32(&r);
+        ci.format = (VkFormat)rr_u32(&r);
+        rr_read(&r, &ci.components, sizeof(VkComponentMapping));
+        rr_read(&r, &ci.subresourceRange, sizeof(VkImageSubresourceRange));
+        uint32_t has_usage = rr_u32(&r);
+        VkImageViewUsageCreateInfo uci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
+        if (has_usage) { uci.usage = rr_u32(&r); ci.pNext = &uci; }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkImageView iv = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateImageView(hd->dev, &ci, NULL, &iv);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_IMAGE_VIEW, hd->id, (uint64_t)iv, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyImageView) hd->fn.vkDestroyImageView(hd->dev, iv, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_IMAGE_VIEW: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_IMAGE_VIEW, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyImageView) {
+            hd->fn.vkDestroyImageView(hd->dev, (VkImageView)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_SAMPLER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateSampler) return VK_ERROR_DEVICE_LOST;
+        VkSamplerCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        rr_read(&r, &ci, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        ci.pNext = NULL;
+        uint32_t has_cbc = rr_u32(&r);
+        VkSamplerCustomBorderColorCreateInfoEXT cbc;
+        memset(&cbc, 0, sizeof(cbc));
+        if (has_cbc) {
+            rr_read(&r, &cbc, sizeof(cbc));
+            cbc.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT;
+            cbc.pNext = NULL;
+            ci.pNext = &cbc;
+        }
+        uint32_t has_red = rr_u32(&r);
+        VkSamplerReductionModeCreateInfo red = { .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO };
+        if (has_red) {
+            red.reductionMode = (VkSamplerReductionMode)rr_u32(&r);
+            red.pNext = ci.pNext;
+            ci.pNext = &red;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkSampler samp = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateSampler(hd->dev, &ci, NULL, &samp);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_SAMPLER, hd->id, (uint64_t)samp, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroySampler) hd->fn.vkDestroySampler(hd->dev, samp, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_SAMPLER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_SAMPLER, hd->id, &raw, NULL) && raw && hd->fn.vkDestroySampler) {
+            hd->fn.vkDestroySampler(hd->dev, (VkSampler)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_SHADER_MODULE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateShaderModule) return VK_ERROR_DEVICE_LOST;
+        uint32_t flags = rr_u32(&r);
+        uint32_t code_size = rr_u32(&r);
+        if (r.err || code_size == 0u || (code_size % 4u) != 0u || code_size > VKREM_MAX_SHADER_CODE_BYTES) {
+            return VK_ERROR_INVALID_SHADER_NV;
+        }
+        const uint8_t *code = rr_view(&r, code_size);
+        if (!code) return VK_ERROR_INVALID_SHADER_NV;
+        uint32_t *aligned = (uint32_t *)malloc(code_size);
+        if (!aligned) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        memcpy(aligned, code, code_size);
+        VkShaderModuleCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .flags = flags, .codeSize = code_size, .pCode = aligned,
+        };
+        VkShaderModule sm = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateShaderModule(hd->dev, &ci, NULL, &sm);
+        free(aligned);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_SHADER_MODULE, hd->id, (uint64_t)sm, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyShaderModule) hd->fn.vkDestroyShaderModule(hd->dev, sm, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_SHADER_MODULE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_SHADER_MODULE, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyShaderModule) {
+            hd->fn.vkDestroyShaderModule(hd->dev, (VkShaderModule)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_DESC_SET_LAYOUT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), bcnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkCreateDescriptorSetLayout || bcnt > VKREM_MAX_DESC_BINDINGS) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkDescriptorSetLayoutBinding *binds = bcnt ? (VkDescriptorSetLayoutBinding *)calloc(bcnt, sizeof(*binds)) : NULL;
+        if (bcnt && !binds) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkSampler *samps = NULL;
+        uint32_t total_samps = 0u;
+        for (uint32_t i = 0u; i < bcnt; ++i) {
+            binds[i].binding = rr_u32(&r);
+            binds[i].descriptorType = (VkDescriptorType)rr_u32(&r);
+            binds[i].descriptorCount = rr_u32(&r);
+            binds[i].stageFlags = rr_u32(&r);
+            uint32_t has_imm = rr_u32(&r);
+            if (r.err) { free(samps); free(binds); return VK_ERROR_UNKNOWN; }
+            if (has_imm) {
+                uint32_t sc = binds[i].descriptorCount;
+                if (sc > VKREM_MAX_DESC_INFOS - total_samps) {
+                    free(samps);
+                    free(binds);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                if (sc > 0u) {
+                    VkSampler *ns = (VkSampler *)realloc(samps, (size_t)(total_samps + sc) * sizeof(VkSampler));
+                    if (!ns) {
+                        free(samps);
+                        free(binds);
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    samps = ns;
+                    for (uint32_t j = 0u; j < sc; ++j) {
+                        uint64_t sraw = 0u;
+                        if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_SAMPLER, &sraw)) {
+                            free(samps);
+                            free(binds);
+                            return VK_ERROR_UNKNOWN;
+                        }
+                        samps[total_samps + j] = (VkSampler)sraw;
+                    }
+                    binds[i].pImmutableSamplers = (const VkSampler *)(uintptr_t)(total_samps + 1u);
+                    total_samps += sc;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < bcnt; ++i) {
+            if (binds[i].pImmutableSamplers) {
+                size_t off = (size_t)(uintptr_t)binds[i].pImmutableSamplers - 1u;
+                binds[i].pImmutableSamplers = &samps[off];
+            }
+        }
+        uint32_t has_bflags = rr_u32(&r);
+        VkDescriptorBindingFlags bflags[VKREM_MAX_DESC_BINDINGS];
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bfci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+        };
+        if (has_bflags) {
+            uint32_t fc = rr_u32(&r);
+            if (r.err || fc > VKREM_MAX_DESC_BINDINGS) {
+                free(samps);
+                free(binds);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            if (fc > 0u) {
+                rr_read(&r, bflags, (size_t)fc * sizeof(VkDescriptorBindingFlags));
+                bfci.bindingCount = fc;
+                bfci.pBindingFlags = bflags;
+            }
+        }
+        VkDescriptorSetLayoutCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .pNext = has_bflags ? &bfci : NULL,
+            .flags = flags, .bindingCount = bcnt, .pBindings = binds,
+        };
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VkResult vr = r.err ? VK_ERROR_UNKNOWN : hd->fn.vkCreateDescriptorSetLayout(hd->dev, &ci, NULL, &dsl);
+        free(samps);
+        free(binds);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_DESCRIPTOR_SET_LAYOUT, hd->id, (uint64_t)dsl, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyDescriptorSetLayout) hd->fn.vkDestroyDescriptorSetLayout(hd->dev, dsl, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_DESC_SET_LAYOUT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_DESCRIPTOR_SET_LAYOUT, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyDescriptorSetLayout) {
+            hd->fn.vkDestroyDescriptorSetLayout(hd->dev, (VkDescriptorSetLayout)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_DESC_SET_LAYOUT_SUPPORT: {
+        rb_u32(resp, VK_TRUE);
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_PIPELINE_LAYOUT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), scnt = rr_u32(&r), pcnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkCreatePipelineLayout || scnt > 32u || pcnt > 32u) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkDescriptorSetLayout dsls[32];
+        VkPushConstantRange pcrs[32];
+        for (uint32_t i = 0u; i < scnt; ++i) {
+            uint64_t raw = 0u;
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET_LAYOUT, &raw)) return VK_ERROR_UNKNOWN;
+            dsls[i] = (VkDescriptorSetLayout)raw;
+        }
+        if (pcnt > 0u) rr_read(&r, pcrs, (size_t)pcnt * sizeof(VkPushConstantRange));
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkPipelineLayoutCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .flags = flags, .setLayoutCount = scnt, .pSetLayouts = scnt ? dsls : NULL,
+            .pushConstantRangeCount = pcnt, .pPushConstantRanges = pcnt ? pcrs : NULL,
+        };
+        VkPipelineLayout pl = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreatePipelineLayout(hd->dev, &ci, NULL, &pl);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_PIPELINE_LAYOUT, hd->id, (uint64_t)pl, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyPipelineLayout) hd->fn.vkDestroyPipelineLayout(hd->dev, pl, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_PIPELINE_LAYOUT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_PIPELINE_LAYOUT, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyPipelineLayout) {
+            hd->fn.vkDestroyPipelineLayout(hd->dev, (VkPipelineLayout)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_DESC_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), max_sets = rr_u32(&r), pcnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkCreateDescriptorPool || pcnt > 64u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkDescriptorPoolSize ps[64];
+        if (pcnt > 0u) rr_read(&r, ps, (size_t)pcnt * sizeof(VkDescriptorPoolSize));
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkDescriptorPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags = flags, .maxSets = max_sets, .poolSizeCount = pcnt, .pPoolSizes = pcnt ? ps : NULL,
+        };
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateDescriptorPool(hd->dev, &ci, NULL, &dp);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_DESCRIPTOR_POOL, hd->id, (uint64_t)dp, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyDescriptorPool) hd->fn.vkDestroyDescriptorPool(hd->dev, dp, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_DESC_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_DESCRIPTOR_POOL, hd->id, &raw, NULL)) {
+            session_ht_evict_by_pool(s, hd->id, id);
+            if (raw && hd->fn.vkDestroyDescriptorPool) {
+                hd->fn.vkDestroyDescriptorPool(hd->dev, (VkDescriptorPool)raw, NULL);
+            }
+        }
+        return VK_SUCCESS;
+    }
+    case OP_RESET_DESC_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t dp_id = rr_u64(&r);
+        uint64_t dp_raw = 0u;
+        if (!hd || !hd->fn.vkResetDescriptorPool ||
+            !uml_vk_ht_lookup_owned(&s->ht, dp_id, UML_VK_HT_DESCRIPTOR_POOL, hd->id, &dp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t flags = rr_u32(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkResult vr = hd->fn.vkResetDescriptorPool(hd->dev, (VkDescriptorPool)dp_raw, flags);
+        if (vr == VK_SUCCESS) {
+            session_ht_evict_by_pool(s, hd->id, dp_id);
+        }
+        return vr;
+    }
+    case OP_ALLOC_DESC_SETS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t dp_id = rr_u64(&r);
+        uint64_t dp_raw = 0u;
+        if (!hd || !hd->fn.vkAllocateDescriptorSets ||
+            !uml_vk_ht_lookup_owned(&s->ht, dp_id, UML_VK_HT_DESCRIPTOR_POOL, hd->id, &dp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || cnt > VKREM_MAX_DESC_SETS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkDescriptorSetLayout dsls[VKREM_MAX_DESC_SETS];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET_LAYOUT, hd->id, &raw, NULL)) {
+                return VK_ERROR_UNKNOWN;
+            }
+            dsls[i] = (VkDescriptorSetLayout)raw;
+        }
+        uint32_t has_var = rr_u32(&r);
+        uint32_t vcounts[VKREM_MAX_DESC_SETS];
+        VkDescriptorSetVariableDescriptorCountAllocateInfo vai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+        };
+        if (has_var) {
+            uint32_t vc = rr_u32(&r);
+            if (r.err || vc > VKREM_MAX_DESC_SETS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (vc > 0u) {
+                rr_read(&r, vcounts, (size_t)vc * sizeof(uint32_t));
+                vai.descriptorSetCount = vc;
+                vai.pDescriptorCounts = vcounts;
+            }
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkDescriptorSetAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .pNext = has_var ? &vai : NULL,
+            .descriptorPool = (VkDescriptorPool)dp_raw,
+            .descriptorSetCount = cnt,
+            .pSetLayouts = cnt ? dsls : NULL,
+        };
+        VkDescriptorSet sets[VKREM_MAX_DESC_SETS];
+        VkResult vr = hd->fn.vkAllocateDescriptorSets(hd->dev, &ai, sets);
+        if (vr == VK_SUCCESS) {
+            size_t resp_mark = resp->len;
+            uint64_t ids[VKREM_MAX_DESC_SETS];
+            uint32_t inserted = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                uint64_t id = session_ht_insert_pooled(s, UML_VK_HT_DESCRIPTOR_SET, hd->id, dp_id,
+                                                       (uint64_t)sets[i], NULL);
+                if (id == 0u) {
+                    for (uint32_t k = 0u; k < inserted; ++k) {
+                        session_ht_remove_owned(s, ids[k], UML_VK_HT_DESCRIPTOR_SET, hd->id, NULL, NULL);
+                    }
+                    if (hd->fn.vkFreeDescriptorSets && cnt > 0u) {
+                        (void)hd->fn.vkFreeDescriptorSets(hd->dev, (VkDescriptorPool)dp_raw, cnt, sets);
+                    }
+                    resp->len = resp_mark;
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                ids[inserted++] = id;
+                rb_u64(resp, id);
+            }
+        }
+        return vr;
+    }
+    case OP_FREE_DESC_SETS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t dp_raw = 0u;
+        if (!hd || !hd->fn.vkFreeDescriptorSets ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_POOL, hd->id, &dp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || cnt > VKREM_MAX_DESC_SETS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkDescriptorSet sets[VKREM_MAX_DESC_SETS];
+        uint32_t valid = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (session_ht_remove_owned(s, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, hd->id, &raw, NULL) && raw) {
+                sets[valid++] = (VkDescriptorSet)raw;
+            }
+        }
+        if (valid == 0u) return VK_SUCCESS;
+        return hd->fn.vkFreeDescriptorSets(hd->dev, (VkDescriptorPool)dp_raw, valid, sets);
+    }
+    case OP_UPDATE_DESC_SETS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t wcnt = rr_u32(&r), ccnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkUpdateDescriptorSets ||
+            wcnt > VKREM_MAX_DESC_WRITES || ccnt > VKREM_MAX_DESC_WRITES) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkWriteDescriptorSet *writes = wcnt ? (VkWriteDescriptorSet *)calloc(wcnt, sizeof(*writes)) : NULL;
+        VkCopyDescriptorSet *copies = ccnt ? (VkCopyDescriptorSet *)calloc(ccnt, sizeof(*copies)) : NULL;
+        VkDescriptorImageInfo *imgs = (VkDescriptorImageInfo *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*imgs));
+        VkDescriptorBufferInfo *bufs = (VkDescriptorBufferInfo *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*bufs));
+        VkBufferView *texs = (VkBufferView *)calloc(VKREM_MAX_DESC_INFOS, sizeof(*texs));
+        if ((wcnt && !writes) || (ccnt && !copies) || !imgs || !bufs || !texs) {
+            free(writes); free(copies); free(imgs); free(bufs); free(texs);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        uint32_t iu = 0u, bu = 0u, tu = 0u;
+        bool bad = false;
+        for (uint32_t i = 0u; i < wcnt && !bad; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            uint64_t ds_raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, hd->id, &ds_raw, NULL)) { bad = true; break; }
+            writes[i].dstSet = (VkDescriptorSet)ds_raw;
+            writes[i].dstBinding = rr_u32(&r);
+            writes[i].dstArrayElement = rr_u32(&r);
+            writes[i].descriptorCount = rr_u32(&r);
+            writes[i].descriptorType = (VkDescriptorType)rr_u32(&r);
+            uint32_t kind = rr_u32(&r);
+            uint32_t dc = writes[i].descriptorCount;
+            if (kind == 1u && dc <= VKREM_MAX_DESC_INFOS - iu) {
+                writes[i].pImageInfo = &imgs[iu];
+                for (uint32_t j = 0u; j < dc; ++j) {
+                    uint64_t sraw = 0u, ivraw = 0u;
+                    if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_SAMPLER, &sraw) ||
+                        !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_IMAGE_VIEW, &ivraw)) { bad = true; break; }
+                    imgs[iu].sampler = (VkSampler)sraw;
+                    imgs[iu].imageView = (VkImageView)ivraw;
+                    imgs[iu].imageLayout = (VkImageLayout)rr_u32(&r);
+                    iu++;
+                }
+            } else if (kind == 2u && dc <= VKREM_MAX_DESC_INFOS - bu) {
+                writes[i].pBufferInfo = &bufs[bu];
+                for (uint32_t j = 0u; j < dc; ++j) {
+                    uint64_t braw = 0u;
+                    if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_BUFFER, &braw)) { bad = true; break; }
+                    bufs[bu].buffer = (VkBuffer)braw;
+                    bufs[bu].offset = rr_u64(&r);
+                    bufs[bu].range = rr_u64(&r);
+                    bu++;
+                }
+            } else if (kind == 3u && dc <= VKREM_MAX_DESC_INFOS - tu) {
+                writes[i].pTexelBufferView = &texs[tu];
+                for (uint32_t j = 0u; j < dc; ++j) {
+                    uint64_t bvraw = 0u;
+                    if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_BUFFER_VIEW, &bvraw)) { bad = true; break; }
+                    texs[tu++] = (VkBufferView)bvraw;
+                }
+            } else {
+                bad = true;
+            }
+        }
+        for (uint32_t i = 0u; i < ccnt && !bad; ++i) {
+            copies[i].sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+            uint64_t sraw = 0u, draw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, hd->id, &sraw, NULL)) { bad = true; break; }
+            copies[i].srcSet = (VkDescriptorSet)sraw;
+            copies[i].srcBinding = rr_u32(&r);
+            copies[i].srcArrayElement = rr_u32(&r);
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, hd->id, &draw, NULL)) { bad = true; break; }
+            copies[i].dstSet = (VkDescriptorSet)draw;
+            copies[i].dstBinding = rr_u32(&r);
+            copies[i].dstArrayElement = rr_u32(&r);
+            copies[i].descriptorCount = rr_u32(&r);
+        }
+        if (!bad && !r.err) hd->fn.vkUpdateDescriptorSets(hd->dev, wcnt, writes, ccnt, copies);
+        free(writes); free(copies); free(imgs); free(bufs); free(texs);
+        return (bad || r.err) ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+    }
+    case OP_CREATE_DESC_UPDATE_TEMPLATE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateDescriptorUpdateTemplate) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        VkDescriptorUpdateTemplateCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+        };
+        ci.flags = rr_u32(&r);
+        ci.templateType = (VkDescriptorUpdateTemplateType)rr_u32(&r);
+        uint64_t dsl_raw = 0u, pl_raw = 0u;
+        if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET_LAYOUT, &dsl_raw) ||
+            !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE_LAYOUT, &pl_raw)) {
+            return VK_ERROR_UNKNOWN;
+        }
+        ci.descriptorSetLayout = (VkDescriptorSetLayout)dsl_raw;
+        ci.pipelineBindPoint = (VkPipelineBindPoint)rr_u32(&r);
+        ci.pipelineLayout = (VkPipelineLayout)pl_raw;
+        ci.set = rr_u32(&r);
+        uint32_t ecnt = rr_u32(&r);
+        if (r.err || ecnt == 0u || ecnt > VKREM_MAX_DESC_BINDINGS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkDescriptorUpdateTemplateEntry *entries =
+            (VkDescriptorUpdateTemplateEntry *)calloc(ecnt, sizeof(*entries));
+        if (!entries) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        size_t max_end = 0u;
+        for (uint32_t i = 0u; i < ecnt; ++i) {
+            entries[i].dstBinding = rr_u32(&r);
+            entries[i].dstArrayElement = rr_u32(&r);
+            entries[i].descriptorCount = rr_u32(&r);
+            entries[i].descriptorType = (VkDescriptorType)rr_u32(&r);
+            entries[i].offset = (size_t)rr_u64(&r);
+            entries[i].stride = (size_t)rr_u64(&r);
+            if (entries[i].descriptorCount > VKREM_MAX_DESC_INFOS || entries[i].offset > VKREM_MAX_PAYLOAD_BYTES ||
+                entries[i].stride > 4096u ||
+                (entries[i].descriptorCount > 1u && entries[i].stride == 0u)) {
+                free(entries);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            size_t item_sz = sizeof(VkDescriptorImageInfo) > sizeof(VkDescriptorBufferInfo)
+                                 ? sizeof(VkDescriptorImageInfo)
+                                 : sizeof(VkDescriptorBufferInfo);
+            size_t end = entries[i].offset + (size_t)entries[i].descriptorCount *
+                                                 (entries[i].stride ? entries[i].stride : item_sz);
+            if (end > max_end) max_end = end;
+        }
+        if (r.err || max_end > VKREM_MAX_PAYLOAD_BYTES) {
+            free(entries);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        ci.descriptorUpdateEntryCount = ecnt;
+        ci.pDescriptorUpdateEntries = entries;
+        VkDescriptorUpdateTemplate tpl = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateDescriptorUpdateTemplate(hd->dev, &ci, NULL, &tpl);
+        if (vr != VK_SUCCESS) {
+            free(entries);
+            return vr;
+        }
+        HostUpdateTemplate *ut = (HostUpdateTemplate *)calloc(1u, sizeof(HostUpdateTemplate));
+        if (!ut) {
+            if (hd->fn.vkDestroyDescriptorUpdateTemplate) {
+                hd->fn.vkDestroyDescriptorUpdateTemplate(hd->dev, tpl, NULL);
+            }
+            free(entries);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        ut->entry_count = ecnt;
+        ut->entries = entries;
+        ut->data_size = max_end;
+        uint64_t id = session_ht_insert(s, UML_VK_HT_DESCRIPTOR_UPDATE_TEMPLATE, hd->id, (uint64_t)tpl, ut);
+        if (id == 0u) {
+            if (hd->fn.vkDestroyDescriptorUpdateTemplate) {
+                hd->fn.vkDestroyDescriptorUpdateTemplate(hd->dev, tpl, NULL);
+            }
+            free(entries);
+            free(ut);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        rb_u64(resp, id);
+        return VK_SUCCESS;
+    }
+    case OP_DESTROY_DESC_UPDATE_TEMPLATE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        void *aux = NULL;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_DESCRIPTOR_UPDATE_TEMPLATE, hd->id, &raw, &aux)) {
+            if (raw && hd->fn.vkDestroyDescriptorUpdateTemplate) {
+                hd->fn.vkDestroyDescriptorUpdateTemplate(hd->dev, (VkDescriptorUpdateTemplate)raw, NULL);
+            }
+            if (aux) {
+                HostUpdateTemplate *ut = (HostUpdateTemplate *)aux;
+                free(ut->entries);
+                free(ut);
+            }
+        }
+        return VK_SUCCESS;
+    }
+    case OP_UPDATE_DESC_SET_WITH_TEMPLATE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t ds_raw = 0u, tpl_raw = 0u;
+        void *tpl_aux = NULL;
+        if (!hd || !hd->fn.vkUpdateDescriptorSetWithTemplate ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, hd->id, &ds_raw, NULL) ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DESCRIPTOR_UPDATE_TEMPLATE, hd->id, &tpl_raw, &tpl_aux) ||
+            !tpl_aux) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        HostUpdateTemplate *ut = (HostUpdateTemplate *)tpl_aux;
+        uint32_t data_sz = rr_u32(&r);
+        if (r.err || data_sz > VKREM_MAX_PAYLOAD_BYTES || data_sz < ut->data_size) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        const uint8_t *wire_data = rr_view(&r, data_sz);
+        if (!wire_data && data_sz > 0u) return VK_ERROR_UNKNOWN;
+        uint8_t *local = (uint8_t *)malloc(data_sz ? data_sz : 1u);
+        if (!local) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (data_sz > 0u) memcpy(local, wire_data, data_sz);
+
+        /* Translate guest handle IDs inside template slots using aligned memcpy (zero unaligned UB) */
+        bool bad = false;
+        for (uint32_t i = 0u; i < ut->entry_count && !bad; ++i) {
+            const VkDescriptorUpdateTemplateEntry *e = &ut->entries[i];
+            if (e->descriptorCount > 1u && e->stride == 0u) {
+                bad = true;
+                break;
+            }
+            for (uint32_t j = 0u; j < e->descriptorCount && !bad; ++j) {
+                size_t off = e->offset + (size_t)j * e->stride;
+                switch (e->descriptorType) {
+                case VK_DESCRIPTOR_TYPE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+                    if (off > data_sz || sizeof(VkDescriptorImageInfo) > data_sz - off) { bad = true; break; }
+                    VkDescriptorImageInfo ii;
+                    memcpy(&ii, local + off, sizeof(ii));
+                    uint64_t sraw = 0u, ivraw = 0u;
+                    if (!lookup_typed_raw(s, hd->id, (uint64_t)ii.sampler, UML_VK_HT_SAMPLER, &sraw) ||
+                        !lookup_typed_raw(s, hd->id, (uint64_t)ii.imageView, UML_VK_HT_IMAGE_VIEW, &ivraw)) {
+                        bad = true; break;
+                    }
+                    ii.sampler = (VkSampler)sraw;
+                    ii.imageView = (VkImageView)ivraw;
+                    memcpy(local + off, &ii, sizeof(ii));
+                    break;
+                }
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+                    if (off > data_sz || sizeof(VkDescriptorBufferInfo) > data_sz - off) { bad = true; break; }
+                    VkDescriptorBufferInfo bi;
+                    memcpy(&bi, local + off, sizeof(bi));
+                    uint64_t braw = 0u;
+                    if (!lookup_typed_raw(s, hd->id, (uint64_t)bi.buffer, UML_VK_HT_BUFFER, &braw)) {
+                        bad = true; break;
+                    }
+                    bi.buffer = (VkBuffer)braw;
+                    memcpy(local + off, &bi, sizeof(bi));
+                    break;
+                }
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+                    if (off > data_sz || sizeof(VkBufferView) > data_sz - off) { bad = true; break; }
+                    VkBufferView bv = VK_NULL_HANDLE;
+                    memcpy(&bv, local + off, sizeof(bv));
+                    uint64_t bvraw = 0u;
+                    if (!lookup_typed_raw(s, hd->id, (uint64_t)bv, UML_VK_HT_BUFFER_VIEW, &bvraw)) {
+                        bad = true; break;
+                    }
+                    bv = (VkBufferView)bvraw;
+                    memcpy(local + off, &bv, sizeof(bv));
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+        if (!bad) {
+            hd->fn.vkUpdateDescriptorSetWithTemplate(
+                hd->dev, (VkDescriptorSet)ds_raw, (VkDescriptorUpdateTemplate)tpl_raw, local);
+        }
+        free(local);
+        return bad ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+    }
+    case OP_CREATE_RENDER_PASS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), acnt = rr_u32(&r), scnt = rr_u32(&r), dcnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkCreateRenderPass ||
+            acnt > VKREM_MAX_ATTACHMENTS || scnt > VKREM_MAX_SUBPASSES || dcnt > VKREM_MAX_SUBPASS_DEPS) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkAttachmentDescription atts[VKREM_MAX_ATTACHMENTS];
+        VkSubpassDescription subs[VKREM_MAX_SUBPASSES];
+        VkSubpassDependency deps[VKREM_MAX_SUBPASS_DEPS];
+        VkAttachmentReference refs[VKREM_MAX_ATTACHMENT_REFS];
+        uint32_t pres[VKREM_MAX_PRESERVE_REFS];
+        uint32_t ref_u = 0u, pre_u = 0u;
+        memset(subs, 0, sizeof(subs));
+        if (acnt > 0u) rr_read(&r, atts, (size_t)acnt * sizeof(VkAttachmentDescription));
+        for (uint32_t i = 0u; i < scnt; ++i) {
+            subs[i].flags = rr_u32(&r);
+            subs[i].pipelineBindPoint = (VkPipelineBindPoint)rr_u32(&r);
+            uint32_t ic = rr_u32(&r), cc = rr_u32(&r), has_res = rr_u32(&r), has_ds = rr_u32(&r), pc = rr_u32(&r);
+            if (r.err) return VK_ERROR_UNKNOWN;
+            if (ic > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (ic > 0u) {
+                subs[i].inputAttachmentCount = ic;
+                subs[i].pInputAttachments = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], (size_t)ic * sizeof(VkAttachmentReference));
+                ref_u += ic;
+            }
+            if (cc > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (cc > 0u) {
+                subs[i].colorAttachmentCount = cc;
+                subs[i].pColorAttachments = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], (size_t)cc * sizeof(VkAttachmentReference));
+                ref_u += cc;
+            }
+            if (has_res && cc > 0u) {
+                if (cc > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                subs[i].pResolveAttachments = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], (size_t)cc * sizeof(VkAttachmentReference));
+                ref_u += cc;
+            }
+            if (has_ds) {
+                if (1u > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                subs[i].pDepthStencilAttachment = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], sizeof(VkAttachmentReference));
+                ref_u += 1u;
+            }
+            if (pc > VKREM_MAX_PRESERVE_REFS - pre_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (pc > 0u) {
+                subs[i].preserveAttachmentCount = pc;
+                subs[i].pPreserveAttachments = &pres[pre_u];
+                rr_read(&r, &pres[pre_u], (size_t)pc * sizeof(uint32_t));
+                pre_u += pc;
+            }
+        }
+        if (dcnt > 0u) rr_read(&r, deps, (size_t)dcnt * sizeof(VkSubpassDependency));
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkRenderPassCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .flags = flags, .attachmentCount = acnt, .pAttachments = acnt ? atts : NULL,
+            .subpassCount = scnt, .pSubpasses = scnt ? subs : NULL,
+            .dependencyCount = dcnt, .pDependencies = dcnt ? deps : NULL,
+        };
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateRenderPass(hd->dev, &ci, NULL, &rp);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, (uint64_t)rp, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyRenderPass) hd->fn.vkDestroyRenderPass(hd->dev, rp, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_CREATE_RENDER_PASS2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), acnt = rr_u32(&r), scnt = rr_u32(&r), dcnt = rr_u32(&r), ccnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkCreateRenderPass2KHR ||
+            acnt > VKREM_MAX_ATTACHMENTS || scnt > VKREM_MAX_SUBPASSES ||
+            dcnt > VKREM_MAX_SUBPASS_DEPS || ccnt > VKREM_MAX_ATTACHMENTS) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkAttachmentDescription2 atts[VKREM_MAX_ATTACHMENTS];
+        VkSubpassDescription2 subs[VKREM_MAX_SUBPASSES];
+        VkSubpassDependency2 deps[VKREM_MAX_SUBPASS_DEPS];
+        VkAttachmentReference2 refs[VKREM_MAX_ATTACHMENT_REFS];
+        uint32_t pres[VKREM_MAX_PRESERVE_REFS], corrs[VKREM_MAX_ATTACHMENTS];
+        uint32_t ref_u = 0u, pre_u = 0u;
+        memset(atts, 0, sizeof(atts));
+        memset(subs, 0, sizeof(subs));
+        memset(deps, 0, sizeof(deps));
+        memset(refs, 0, sizeof(refs));
+        for (uint32_t i = 0u; i < acnt; ++i) {
+            rr_read(&r, &atts[i], sizeof(VkAttachmentDescription2));
+            atts[i].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+            atts[i].pNext = NULL;
+        }
+        for (uint32_t i = 0u; i < scnt; ++i) {
+            subs[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            subs[i].flags = rr_u32(&r);
+            subs[i].pipelineBindPoint = (VkPipelineBindPoint)rr_u32(&r);
+            subs[i].viewMask = rr_u32(&r);
+            uint32_t ic = rr_u32(&r), cc = rr_u32(&r), has_res = rr_u32(&r), has_ds = rr_u32(&r), pc = rr_u32(&r);
+            if (r.err) return VK_ERROR_UNKNOWN;
+            if (ic > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (ic > 0u) {
+                subs[i].inputAttachmentCount = ic;
+                subs[i].pInputAttachments = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], (size_t)ic * sizeof(VkAttachmentReference2));
+                for (uint32_t j = 0u; j < ic; ++j) {
+                    refs[ref_u + j].sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+                    refs[ref_u + j].pNext = NULL;
+                }
+                ref_u += ic;
+            }
+            if (cc > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (cc > 0u) {
+                subs[i].colorAttachmentCount = cc;
+                subs[i].pColorAttachments = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], (size_t)cc * sizeof(VkAttachmentReference2));
+                for (uint32_t j = 0u; j < cc; ++j) {
+                    refs[ref_u + j].sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+                    refs[ref_u + j].pNext = NULL;
+                }
+                ref_u += cc;
+            }
+            if (has_res && cc > 0u) {
+                if (cc > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                subs[i].pResolveAttachments = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], (size_t)cc * sizeof(VkAttachmentReference2));
+                for (uint32_t j = 0u; j < cc; ++j) {
+                    refs[ref_u + j].sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+                    refs[ref_u + j].pNext = NULL;
+                }
+                ref_u += cc;
+            }
+            if (has_ds) {
+                if (1u > VKREM_MAX_ATTACHMENT_REFS - ref_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                subs[i].pDepthStencilAttachment = &refs[ref_u];
+                rr_read(&r, &refs[ref_u], sizeof(VkAttachmentReference2));
+                refs[ref_u].sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+                refs[ref_u].pNext = NULL;
+                ref_u += 1u;
+            }
+            if (pc > VKREM_MAX_PRESERVE_REFS - pre_u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (pc > 0u) {
+                subs[i].preserveAttachmentCount = pc;
+                subs[i].pPreserveAttachments = &pres[pre_u];
+                rr_read(&r, &pres[pre_u], (size_t)pc * sizeof(uint32_t));
+                pre_u += pc;
+            }
+        }
+        for (uint32_t i = 0u; i < dcnt; ++i) {
+            rr_read(&r, &deps[i], sizeof(VkSubpassDependency2));
+            deps[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+            deps[i].pNext = NULL;
+        }
+        if (ccnt > 0u) rr_read(&r, corrs, (size_t)ccnt * sizeof(uint32_t));
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkRenderPassCreateInfo2 ci = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+            .flags = flags, .attachmentCount = acnt, .pAttachments = acnt ? atts : NULL,
+            .subpassCount = scnt, .pSubpasses = scnt ? subs : NULL,
+            .dependencyCount = dcnt, .pDependencies = dcnt ? deps : NULL,
+            .correlatedViewMaskCount = ccnt, .pCorrelatedViewMasks = ccnt ? corrs : NULL,
+        };
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateRenderPass2KHR(hd->dev, &ci, NULL, &rp);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, (uint64_t)rp, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyRenderPass) hd->fn.vkDestroyRenderPass(hd->dev, rp, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_RENDER_PASS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_RENDER_PASS, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyRenderPass) {
+            hd->fn.vkDestroyRenderPass(hd->dev, (VkRenderPass)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_RENDER_AREA_GRANULARITY: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t rp_raw = 0u;
+        VkExtent2D ext = {1u, 1u};
+        if (hd && hd->fn.vkGetRenderAreaGranularity &&
+            uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_RENDER_PASS, hd->id, &rp_raw, NULL)) {
+            hd->fn.vkGetRenderAreaGranularity(hd->dev, (VkRenderPass)rp_raw, &ext);
+        }
+        rb_write(resp, &ext, sizeof(ext));
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_FRAMEBUFFER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateFramebuffer) return VK_ERROR_DEVICE_LOST;
+        uint32_t flags = rr_u32(&r);
+        uint64_t rp_raw = 0u;
+        if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_RENDER_PASS, hd->id, &rp_raw, NULL)) return VK_ERROR_UNKNOWN;
+        uint32_t acnt = rr_u32(&r);
+        uint32_t w = rr_u32(&r), h = rr_u32(&r), layers = rr_u32(&r);
+        if (r.err || acnt > VKREM_MAX_ATTACHMENTS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkImageView views[VKREM_MAX_ATTACHMENTS];
+        for (uint32_t i = 0u; i < acnt; ++i) {
+            uint64_t iv_raw = 0u;
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_IMAGE_VIEW, &iv_raw)) return VK_ERROR_UNKNOWN;
+            views[i] = (VkImageView)iv_raw;
+        }
+        uint32_t imageless_cnt = rr_u32(&r);
+        if (r.err || imageless_cnt > VKREM_MAX_ATTACHMENTS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkFramebufferAttachmentImageInfo infos[VKREM_MAX_ATTACHMENTS];
+        VkFormat fmts[VKREM_MAX_ATTACHMENTS][16];
+        VkFramebufferAttachmentsCreateInfo faci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO,
+        };
+        if (imageless_cnt > 0u) {
+            for (uint32_t i = 0u; i < imageless_cnt; ++i) {
+                memset(&infos[i], 0, sizeof(infos[i]));
+                infos[i].sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO;
+                infos[i].flags = rr_u32(&r);
+                infos[i].usage = rr_u32(&r);
+                infos[i].width = rr_u32(&r);
+                infos[i].height = rr_u32(&r);
+                infos[i].layerCount = rr_u32(&r);
+                infos[i].viewFormatCount = rr_u32(&r);
+                if (r.err || infos[i].viewFormatCount > 16u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                if (infos[i].viewFormatCount > 0u) {
+                    rr_read(&r, fmts[i], (size_t)infos[i].viewFormatCount * sizeof(VkFormat));
+                    infos[i].pViewFormats = fmts[i];
+                }
+            }
+            faci.attachmentImageInfoCount = imageless_cnt;
+            faci.pAttachmentImageInfos = infos;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkFramebufferCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .pNext = imageless_cnt ? &faci : NULL,
+            .flags = flags, .renderPass = (VkRenderPass)rp_raw,
+            .attachmentCount = acnt, .pAttachments = (acnt && !imageless_cnt) ? views : NULL,
+            .width = w, .height = h, .layers = layers,
+        };
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateFramebuffer(hd->dev, &ci, NULL, &fb);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_FRAMEBUFFER, hd->id, (uint64_t)fb, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyFramebuffer) hd->fn.vkDestroyFramebuffer(hd->dev, fb, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_FRAMEBUFFER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_FRAMEBUFFER, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyFramebuffer) {
+            hd->fn.vkDestroyFramebuffer(hd->dev, (VkFramebuffer)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_PIPELINE_CACHE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreatePipelineCache) return VK_ERROR_DEVICE_LOST;
+        uint32_t flags = rr_u32(&r), sz = rr_u32(&r);
+        if (r.err || sz > VKREM_MAX_PIPELINE_CACHE_BYTES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        const uint8_t *init = sz ? rr_view(&r, sz) : NULL;
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkPipelineCacheCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            .flags = flags, .initialDataSize = sz, .pInitialData = init,
+        };
+        VkPipelineCache pc = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreatePipelineCache(hd->dev, &ci, NULL, &pc);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_PIPELINE_CACHE, hd->id, (uint64_t)pc, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyPipelineCache) hd->fn.vkDestroyPipelineCache(hd->dev, pc, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_PIPELINE_CACHE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_PIPELINE_CACHE, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyPipelineCache) {
+            hd->fn.vkDestroyPipelineCache(hd->dev, (VkPipelineCache)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_PIPELINE_CACHE_DATA: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t pc_raw = 0u;
+        if (!hd || !hd->fn.vkGetPipelineCacheData ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_PIPELINE_CACHE, hd->id, &pc_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        size_t sz = 0u;
+        VkResult vr = hd->fn.vkGetPipelineCacheData(hd->dev, (VkPipelineCache)pc_raw, &sz, NULL);
+        if (vr != VK_SUCCESS) return vr;
+        if (sz > VKREM_MAX_PIPELINE_CACHE_BYTES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        uint8_t *buf = sz ? (uint8_t *)malloc(sz) : NULL;
+        if (sz && !buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        vr = hd->fn.vkGetPipelineCacheData(hd->dev, (VkPipelineCache)pc_raw, &sz, buf);
+        if (vr == VK_SUCCESS) {
+            rb_u32(resp, (uint32_t)sz);
+            if (sz > 0u) rb_write(resp, buf, sz);
+        }
+        free(buf);
+        return vr;
+    }
+    case OP_MERGE_PIPELINE_CACHES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t dst_raw = 0u;
+        if (!hd || !hd->fn.vkMergePipelineCaches ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_PIPELINE_CACHE, hd->id, &dst_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || cnt > 64u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkPipelineCache srcs[64];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_PIPELINE_CACHE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+            srcs[i] = (VkPipelineCache)raw;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        return hd->fn.vkMergePipelineCaches(hd->dev, (VkPipelineCache)dst_raw, cnt, cnt ? srcs : NULL);
+    }
+    case OP_CREATE_GRAPHICS_PIPELINES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cache_raw = 0u;
+        if (!hd || !hd->fn.vkCreateGraphicsPipelines ||
+            !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE_CACHE, &cache_raw)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || cnt == 0u || cnt > VKREM_MAX_PIPELINE_BATCH) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkGraphicsPipelineCreateInfo gpcis[VKREM_MAX_PIPELINE_BATCH];
+        memset(gpcis, 0, sizeof(gpcis));
+        TempArena ta = {0};
+        bool ok = true;
+
+        for (uint32_t i = 0u; i < cnt && ok; ++i) {
+            VkGraphicsPipelineCreateInfo *g = &gpcis[i];
+            g->sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            g->flags = rr_u32(&r);
+            uint32_t sc = rr_u32(&r);
+            if (r.err || sc > VKREM_MAX_PIPELINE_STAGES) { ok = false; break; }
+            VkPipelineShaderStageCreateInfo *stages =
+                (VkPipelineShaderStageCreateInfo *)calloc(sc ? sc : 1u, sizeof(*stages));
+            if (!ta_track(&ta, stages)) { ok = false; break; }
+            for (uint32_t j = 0u; j < sc && ok; ++j) {
+                stages[j].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                stages[j].flags = rr_u32(&r);
+                stages[j].stage = (VkShaderStageFlagBits)rr_u32(&r);
+                uint64_t sm_raw = 0u;
+                if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_SHADER_MODULE, &sm_raw)) { ok = false; break; }
+                stages[j].module = (VkShaderModule)sm_raw;
+                char *nm = rr_str_dup(&r);
+                if (nm && !ta_track(&ta, nm)) { ok = false; break; }
+                stages[j].pName = nm ? nm : "main";
+                if (rr_u32(&r)) {
+                    VkSpecializationInfo *si = (VkSpecializationInfo *)calloc(1u, sizeof(*si));
+                    if (!ta_track(&ta, si)) { ok = false; break; }
+                    si->mapEntryCount = rr_u32(&r);
+                    si->dataSize = rr_u32(&r);
+                    if (r.err || si->mapEntryCount > VKREM_MAX_SPEC_ENTRIES ||
+                        si->dataSize > VKREM_MAX_SPEC_DATA_BYTES) { ok = false; break; }
+                    if (si->mapEntryCount > 0u) {
+                        VkSpecializationMapEntry *me =
+                            (VkSpecializationMapEntry *)malloc((size_t)si->mapEntryCount * sizeof(*me));
+                        if (!ta_track(&ta, me)) { ok = false; break; }
+                        rr_read(&r, me, (size_t)si->mapEntryCount * sizeof(*me));
+                        si->pMapEntries = me;
+                    }
+                    void *sd = malloc(si->dataSize ? si->dataSize : 1u);
+                    if (!ta_track(&ta, sd)) { ok = false; break; }
+                    if (si->dataSize > 0u) rr_read(&r, sd, si->dataSize);
+                    si->pData = sd;
+                    stages[j].pSpecializationInfo = si;
+                }
+            }
+            if (!ok) break;
+            g->stageCount = sc;
+            g->pStages = sc ? stages : NULL;
+
+            if (rr_u32(&r)) { /* VertexInput */
+                VkPipelineVertexInputStateCreateInfo *vi =
+                    (VkPipelineVertexInputStateCreateInfo *)calloc(1u, sizeof(*vi));
+                if (!ta_track(&ta, vi)) { ok = false; break; }
+                vi->sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+                vi->flags = rr_u32(&r);
+                vi->vertexBindingDescriptionCount = rr_u32(&r);
+                vi->vertexAttributeDescriptionCount = rr_u32(&r);
+                if (r.err || vi->vertexBindingDescriptionCount > VKREM_MAX_VERTEX_BINDINGS ||
+                    vi->vertexAttributeDescriptionCount > VKREM_MAX_VERTEX_ATTRS) { ok = false; break; }
+                if (vi->vertexBindingDescriptionCount > 0u) {
+                    VkVertexInputBindingDescription *bd =
+                        (VkVertexInputBindingDescription *)malloc((size_t)vi->vertexBindingDescriptionCount * sizeof(*bd));
+                    if (!ta_track(&ta, bd)) { ok = false; break; }
+                    rr_read(&r, bd, (size_t)vi->vertexBindingDescriptionCount * sizeof(*bd));
+                    vi->pVertexBindingDescriptions = bd;
+                }
+                if (vi->vertexAttributeDescriptionCount > 0u) {
+                    VkVertexInputAttributeDescription *ad =
+                        (VkVertexInputAttributeDescription *)malloc((size_t)vi->vertexAttributeDescriptionCount * sizeof(*ad));
+                    if (!ta_track(&ta, ad)) { ok = false; break; }
+                    rr_read(&r, ad, (size_t)vi->vertexAttributeDescriptionCount * sizeof(*ad));
+                    vi->pVertexAttributeDescriptions = ad;
+                }
+                if (rr_u32(&r)) {
+                    VkPipelineVertexInputDivisorStateCreateInfoEXT *dv =
+                        (VkPipelineVertexInputDivisorStateCreateInfoEXT *)calloc(1u, sizeof(*dv));
+                    if (!ta_track(&ta, dv)) { ok = false; break; }
+                    dv->sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
+                    dv->vertexBindingDivisorCount = rr_u32(&r);
+                    if (r.err || dv->vertexBindingDivisorCount > VKREM_MAX_VERTEX_BINDINGS) { ok = false; break; }
+                    if (dv->vertexBindingDivisorCount > 0u) {
+                        VkVertexInputBindingDivisorDescriptionEXT *dd =
+                            (VkVertexInputBindingDivisorDescriptionEXT *)malloc((size_t)dv->vertexBindingDivisorCount * sizeof(*dd));
+                        if (!ta_track(&ta, dd)) { ok = false; break; }
+                        rr_read(&r, dd, (size_t)dv->vertexBindingDivisorCount * sizeof(*dd));
+                        dv->pVertexBindingDivisors = dd;
+                    }
+                    vi->pNext = dv;
+                }
+                g->pVertexInputState = vi;
+            }
+            if (rr_u32(&r)) { /* InputAssembly */
+                VkPipelineInputAssemblyStateCreateInfo *ia =
+                    (VkPipelineInputAssemblyStateCreateInfo *)calloc(1u, sizeof(*ia));
+                if (!ta_track(&ta, ia)) { ok = false; break; }
+                rr_read(&r, ia, sizeof(*ia));
+                ia->sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+                ia->pNext = NULL;
+                g->pInputAssemblyState = ia;
+            }
+            if (rr_u32(&r)) { /* Tessellation */
+                VkPipelineTessellationStateCreateInfo *ts =
+                    (VkPipelineTessellationStateCreateInfo *)calloc(1u, sizeof(*ts));
+                if (!ta_track(&ta, ts)) { ok = false; break; }
+                rr_read(&r, ts, sizeof(*ts));
+                ts->sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+                ts->pNext = NULL;
+                g->pTessellationState = ts;
+            }
+            if (rr_u32(&r)) { /* Viewport */
+                VkPipelineViewportStateCreateInfo *vp =
+                    (VkPipelineViewportStateCreateInfo *)calloc(1u, sizeof(*vp));
+                if (!ta_track(&ta, vp)) { ok = false; break; }
+                vp->sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+                vp->flags = rr_u32(&r);
+                vp->viewportCount = rr_u32(&r);
+                uint32_t has_vps = rr_u32(&r);
+                if (r.err || vp->viewportCount > VKREM_MAX_VIEWPORTS) { ok = false; break; }
+                if (has_vps && vp->viewportCount > 0u) {
+                    VkViewport *v = (VkViewport *)malloc((size_t)vp->viewportCount * sizeof(*v));
+                    if (!ta_track(&ta, v)) { ok = false; break; }
+                    rr_read(&r, v, (size_t)vp->viewportCount * sizeof(*v));
+                    vp->pViewports = v;
+                }
+                vp->scissorCount = rr_u32(&r);
+                uint32_t has_scs = rr_u32(&r);
+                if (r.err || vp->scissorCount > VKREM_MAX_VIEWPORTS) { ok = false; break; }
+                if (has_scs && vp->scissorCount > 0u) {
+                    VkRect2D *sc2 = (VkRect2D *)malloc((size_t)vp->scissorCount * sizeof(*sc2));
+                    if (!ta_track(&ta, sc2)) { ok = false; break; }
+                    rr_read(&r, sc2, (size_t)vp->scissorCount * sizeof(*sc2));
+                    vp->pScissors = sc2;
+                }
+                g->pViewportState = vp;
+            }
+            if (rr_u32(&r)) { /* Rasterization */
+                VkPipelineRasterizationStateCreateInfo *rs =
+                    (VkPipelineRasterizationStateCreateInfo *)calloc(1u, sizeof(*rs));
+                if (!ta_track(&ta, rs)) { ok = false; break; }
+                rr_read(&r, rs, sizeof(*rs));
+                rs->sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+                rs->pNext = NULL;
+                VkBaseOutStructure *rtail = (VkBaseOutStructure *)rs;
+                if (rr_u32(&r)) {
+                    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *pv =
+                        (VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *)calloc(1u, sizeof(*pv));
+                    if (!ta_track(&ta, pv)) { ok = false; break; }
+                    pv->sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+                    pv->provokingVertexMode = (VkProvokingVertexModeEXT)rr_u32(&r);
+                    rtail->pNext = (VkBaseOutStructure *)pv;
+                    rtail = (VkBaseOutStructure *)pv;
+                }
+                if (rr_u32(&r)) {
+                    VkPipelineRasterizationLineStateCreateInfoEXT *lr =
+                        (VkPipelineRasterizationLineStateCreateInfoEXT *)calloc(1u, sizeof(*lr));
+                    if (!ta_track(&ta, lr)) { ok = false; break; }
+                    rr_read(&r, lr, sizeof(*lr));
+                    lr->sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT;
+                    lr->pNext = NULL;
+                    rtail->pNext = (VkBaseOutStructure *)lr;
+                    rtail = (VkBaseOutStructure *)lr;
+                }
+                g->pRasterizationState = rs;
+            }
+            if (rr_u32(&r)) { /* Multisample */
+                VkPipelineMultisampleStateCreateInfo *ms =
+                    (VkPipelineMultisampleStateCreateInfo *)calloc(1u, sizeof(*ms));
+                if (!ta_track(&ta, ms)) { ok = false; break; }
+                rr_read(&r, ms, sizeof(*ms));
+                ms->sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+                ms->pNext = NULL;
+                ms->pSampleMask = NULL;
+                if (rr_u32(&r)) {
+                    VkSampleMask *sm = (VkSampleMask *)malloc(2u * sizeof(VkSampleMask));
+                    if (!ta_track(&ta, sm)) { ok = false; break; }
+                    rr_read(&r, sm, 2u * sizeof(VkSampleMask));
+                    ms->pSampleMask = sm;
+                }
+                g->pMultisampleState = ms;
+            }
+            if (rr_u32(&r)) { /* DepthStencil */
+                VkPipelineDepthStencilStateCreateInfo *ds =
+                    (VkPipelineDepthStencilStateCreateInfo *)calloc(1u, sizeof(*ds));
+                if (!ta_track(&ta, ds)) { ok = false; break; }
+                rr_read(&r, ds, sizeof(*ds));
+                ds->sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+                ds->pNext = NULL;
+                g->pDepthStencilState = ds;
+            }
+            if (rr_u32(&r)) { /* ColorBlend */
+                VkPipelineColorBlendStateCreateInfo *cb =
+                    (VkPipelineColorBlendStateCreateInfo *)calloc(1u, sizeof(*cb));
+                if (!ta_track(&ta, cb)) { ok = false; break; }
+                rr_read(&r, cb, sizeof(*cb));
+                cb->sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+                cb->pNext = NULL;
+                cb->pAttachments = NULL;
+                if (cb->attachmentCount > VKREM_MAX_ATTACHMENTS) { ok = false; break; }
+                if (cb->attachmentCount > 0u) {
+                    VkPipelineColorBlendAttachmentState *ca =
+                        (VkPipelineColorBlendAttachmentState *)malloc((size_t)cb->attachmentCount * sizeof(*ca));
+                    if (!ta_track(&ta, ca)) { ok = false; break; }
+                    rr_read(&r, ca, (size_t)cb->attachmentCount * sizeof(*ca));
+                    cb->pAttachments = ca;
+                }
+                g->pColorBlendState = cb;
+            }
+            if (rr_u32(&r)) { /* DynamicState */
+                VkPipelineDynamicStateCreateInfo *dy =
+                    (VkPipelineDynamicStateCreateInfo *)calloc(1u, sizeof(*dy));
+                if (!ta_track(&ta, dy)) { ok = false; break; }
+                dy->sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+                dy->flags = rr_u32(&r);
+                dy->dynamicStateCount = rr_u32(&r);
+                if (r.err || dy->dynamicStateCount > VKREM_MAX_DYNAMIC_STATES) { ok = false; break; }
+                if (dy->dynamicStateCount > 0u) {
+                    VkDynamicState *ds2 = (VkDynamicState *)malloc((size_t)dy->dynamicStateCount * sizeof(*ds2));
+                    if (!ta_track(&ta, ds2)) { ok = false; break; }
+                    rr_read(&r, ds2, (size_t)dy->dynamicStateCount * sizeof(*ds2));
+                    dy->pDynamicStates = ds2;
+                }
+                g->pDynamicState = dy;
+            }
+            uint64_t pl_raw = 0u, rp_raw = 0u, bp_raw = 0u;
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE_LAYOUT, &pl_raw) ||
+                !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_RENDER_PASS, &rp_raw)) { ok = false; break; }
+            g->layout = (VkPipelineLayout)pl_raw;
+            g->renderPass = (VkRenderPass)rp_raw;
+            g->subpass = rr_u32(&r);
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE, &bp_raw)) { ok = false; break; }
+            g->basePipelineHandle = (VkPipeline)bp_raw;
+            g->basePipelineIndex = rr_i32(&r);
+        }
+        VkPipeline pipes[VKREM_MAX_PIPELINE_BATCH];
+        memset(pipes, 0, sizeof(pipes));
+        VkResult vr = (ok && !r.err)
+                          ? hd->fn.vkCreateGraphicsPipelines(hd->dev, (VkPipelineCache)cache_raw, cnt, gpcis, NULL, pipes)
+                          : VK_ERROR_OUT_OF_HOST_MEMORY;
+        ta_free_all(&ta);
+        if (vr == VK_SUCCESS) {
+            size_t resp_mark = resp->len;
+            uint64_t ids[VKREM_MAX_PIPELINE_BATCH];
+            uint32_t inserted = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                uint64_t id = session_ht_insert(s, UML_VK_HT_PIPELINE, hd->id, (uint64_t)pipes[i], NULL);
+                if (id == 0u) {
+                    for (uint32_t k = 0u; k < inserted; ++k) {
+                        session_ht_remove_owned(s, ids[k], UML_VK_HT_PIPELINE, hd->id, NULL, NULL);
+                    }
+                    if (hd->fn.vkDestroyPipeline) {
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            if (pipes[k] != VK_NULL_HANDLE) hd->fn.vkDestroyPipeline(hd->dev, pipes[k], NULL);
+                        }
+                    }
+                    resp->len = resp_mark;
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                ids[inserted++] = id;
+                rb_u64(resp, id);
+            }
+        }
+        return vr;
+    }
+    case OP_CREATE_COMPUTE_PIPELINES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cache_raw = 0u;
+        if (!hd || !hd->fn.vkCreateComputePipelines ||
+            !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE_CACHE, &cache_raw)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || cnt == 0u || cnt > VKREM_MAX_PIPELINE_BATCH) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkComputePipelineCreateInfo cpcis[VKREM_MAX_PIPELINE_BATCH];
+        memset(cpcis, 0, sizeof(cpcis));
+        TempArena ta = {0};
+        bool ok = true;
+        for (uint32_t i = 0u; i < cnt && ok; ++i) {
+            cpcis[i].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpcis[i].flags = rr_u32(&r);
+            cpcis[i].stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpcis[i].stage.flags = rr_u32(&r);
+            cpcis[i].stage.stage = (VkShaderStageFlagBits)rr_u32(&r);
+            uint64_t sm_raw = 0u;
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_SHADER_MODULE, &sm_raw)) { ok = false; break; }
+            cpcis[i].stage.module = (VkShaderModule)sm_raw;
+            char *nm = rr_str_dup(&r);
+            if (nm && !ta_track(&ta, nm)) { ok = false; break; }
+            cpcis[i].stage.pName = nm ? nm : "main";
+            if (rr_u32(&r)) {
+                VkSpecializationInfo *si = (VkSpecializationInfo *)calloc(1u, sizeof(*si));
+                if (!ta_track(&ta, si)) { ok = false; break; }
+                si->mapEntryCount = rr_u32(&r);
+                si->dataSize = rr_u32(&r);
+                if (r.err || si->mapEntryCount > VKREM_MAX_SPEC_ENTRIES ||
+                    si->dataSize > VKREM_MAX_SPEC_DATA_BYTES) { ok = false; break; }
+                if (si->mapEntryCount > 0u) {
+                    VkSpecializationMapEntry *me =
+                        (VkSpecializationMapEntry *)malloc((size_t)si->mapEntryCount * sizeof(*me));
+                    if (!ta_track(&ta, me)) { ok = false; break; }
+                    rr_read(&r, me, (size_t)si->mapEntryCount * sizeof(*me));
+                    si->pMapEntries = me;
+                }
+                void *sd = malloc(si->dataSize ? si->dataSize : 1u);
+                if (!ta_track(&ta, sd)) { ok = false; break; }
+                if (si->dataSize > 0u) rr_read(&r, sd, si->dataSize);
+                si->pData = sd;
+                cpcis[i].stage.pSpecializationInfo = si;
+            }
+            uint64_t pl_raw = 0u, bp_raw = 0u;
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE_LAYOUT, &pl_raw) ||
+                !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE, &bp_raw)) { ok = false; break; }
+            cpcis[i].layout = (VkPipelineLayout)pl_raw;
+            cpcis[i].basePipelineHandle = (VkPipeline)bp_raw;
+            cpcis[i].basePipelineIndex = rr_i32(&r);
+        }
+        VkPipeline pipes[VKREM_MAX_PIPELINE_BATCH];
+        memset(pipes, 0, sizeof(pipes));
+        VkResult vr = (ok && !r.err)
+                          ? hd->fn.vkCreateComputePipelines(hd->dev, (VkPipelineCache)cache_raw, cnt, cpcis, NULL, pipes)
+                          : VK_ERROR_OUT_OF_HOST_MEMORY;
+        ta_free_all(&ta);
+        if (vr == VK_SUCCESS) {
+            size_t resp_mark = resp->len;
+            uint64_t ids[VKREM_MAX_PIPELINE_BATCH];
+            uint32_t inserted = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                uint64_t id = session_ht_insert(s, UML_VK_HT_PIPELINE, hd->id, (uint64_t)pipes[i], NULL);
+                if (id == 0u) {
+                    for (uint32_t k = 0u; k < inserted; ++k) {
+                        session_ht_remove_owned(s, ids[k], UML_VK_HT_PIPELINE, hd->id, NULL, NULL);
+                    }
+                    if (hd->fn.vkDestroyPipeline) {
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            if (pipes[k] != VK_NULL_HANDLE) hd->fn.vkDestroyPipeline(hd->dev, pipes[k], NULL);
+                        }
+                    }
+                    resp->len = resp_mark;
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                ids[inserted++] = id;
+                rb_u64(resp, id);
+            }
+        }
+        return vr;
+    }
+    case OP_DESTROY_PIPELINE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_PIPELINE, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyPipeline) {
+            hd->fn.vkDestroyPipeline(hd->dev, (VkPipeline)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_CREATE_COMMAND_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateCommandPool) return VK_ERROR_DEVICE_LOST;
+        VkCommandPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = rr_u32(&r), .queueFamilyIndex = rr_u32(&r),
+        };
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkCommandPool cp = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateCommandPool(hd->dev, &ci, NULL, &cp);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_COMMAND_POOL, hd->id, (uint64_t)cp, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyCommandPool) hd->fn.vkDestroyCommandPool(hd->dev, cp, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_COMMAND_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_COMMAND_POOL, hd->id, &raw, NULL)) {
+            session_ht_evict_by_pool(s, hd->id, id);
+            if (raw && hd->fn.vkDestroyCommandPool) {
+                hd->fn.vkDestroyCommandPool(hd->dev, (VkCommandPool)raw, NULL);
+            }
+        }
+        return VK_SUCCESS;
+    }
+    case OP_RESET_COMMAND_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cp_id = rr_u64(&r);
+        uint64_t cp_raw = 0u;
+        if (!hd || !hd->fn.vkResetCommandPool ||
+            !uml_vk_ht_lookup_owned(&s->ht, cp_id, UML_VK_HT_COMMAND_POOL, hd->id, &cp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t flags = rr_u32(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        /* Per Vulkan §6.2, vkResetCommandPool resets allocated command buffers to initial state
+         * without freeing their handles; child handles remain valid until FreeCommandBuffers or
+         * DestroyCommandPool (which calls session_ht_evict_by_pool). */
+        return hd->fn.vkResetCommandPool(hd->dev, (VkCommandPool)cp_raw, flags);
+    }
+    case OP_ALLOC_COMMAND_BUFFERS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cp_id = rr_u64(&r);
+        uint64_t cp_raw = 0u;
+        if (!hd || !hd->fn.vkAllocateCommandBuffers ||
+            !uml_vk_ht_lookup_owned(&s->ht, cp_id, UML_VK_HT_COMMAND_POOL, hd->id, &cp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t level = rr_u32(&r), cnt = rr_u32(&r);
+        if (r.err || cnt > VKREM_MAX_CMD_BUFFERS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkCommandBufferAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = (VkCommandPool)cp_raw,
+            .level = (VkCommandBufferLevel)level,
+            .commandBufferCount = cnt,
+        };
+        VkCommandBuffer cbs[VKREM_MAX_CMD_BUFFERS];
+        VkResult vr = hd->fn.vkAllocateCommandBuffers(hd->dev, &ai, cbs);
+        if (vr == VK_SUCCESS) {
+            size_t resp_mark = resp->len;
+            uint64_t ids[VKREM_MAX_CMD_BUFFERS];
+            uint32_t inserted = 0u;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                uint64_t id = session_ht_insert_pooled(s, UML_VK_HT_COMMAND_BUFFER, hd->id, cp_id,
+                                                       (uint64_t)(uintptr_t)cbs[i], NULL);
+                if (id == 0u) {
+                    for (uint32_t k = 0u; k < inserted; ++k) {
+                        session_ht_remove_owned(s, ids[k], UML_VK_HT_COMMAND_BUFFER, hd->id, NULL, NULL);
+                    }
+                    if (hd->fn.vkFreeCommandBuffers && cnt > 0u) {
+                        hd->fn.vkFreeCommandBuffers(hd->dev, (VkCommandPool)cp_raw, cnt, cbs);
+                    }
+                    resp->len = resp_mark;
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                ids[inserted++] = id;
+                rb_u64(resp, id);
+            }
+        }
+        return vr;
+    }
+    case OP_FREE_COMMAND_BUFFERS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cp_raw = 0u;
+        if (!hd || !hd->fn.vkFreeCommandBuffers ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_POOL, hd->id, &cp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || cnt > VKREM_MAX_CMD_BUFFERS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkCommandBuffer cbs[VKREM_MAX_CMD_BUFFERS];
+        uint32_t valid = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (session_ht_remove_owned(s, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL) && raw) {
+                cbs[valid++] = (VkCommandBuffer)(uintptr_t)raw;
+            }
+        }
+        if (valid > 0u) hd->fn.vkFreeCommandBuffers(hd->dev, (VkCommandPool)cp_raw, valid, cbs);
+        return VK_SUCCESS;
+    }
+    case OP_RESET_COMMAND_BUFFER: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cb_raw = 0u;
+        if (!hd || !hd->fn.vkResetCommandBuffer ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &cb_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t flags = rr_u32(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        return hd->fn.vkResetCommandBuffer((VkCommandBuffer)(uintptr_t)cb_raw, flags);
+    }
+    case OP_SUBMIT_COMMAND_STREAM: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cb_raw = 0u;
+        if (!hd || !hd->fn.vkBeginCommandBuffer || !hd->fn.vkEndCommandBuffer ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &cb_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)cb_raw;
+        uint32_t begin_flags = rr_u32(&r);
+        uint32_t has_inh = rr_u32(&r);
+        VkCommandBufferInheritanceInfo inh = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO };
+        if (has_inh) {
+            uint64_t rp_raw = 0u, fb_raw = 0u;
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_RENDER_PASS, &rp_raw)) return VK_ERROR_UNKNOWN;
+            inh.renderPass = (VkRenderPass)rp_raw;
+            inh.subpass = rr_u32(&r);
+            if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_FRAMEBUFFER, &fb_raw)) return VK_ERROR_UNKNOWN;
+            inh.framebuffer = (VkFramebuffer)fb_raw;
+            inh.occlusionQueryEnable = rr_u32(&r);
+            inh.queryFlags = rr_u32(&r);
+            inh.pipelineStatistics = rr_u32(&r);
+        }
+        uint32_t stream_len = rr_u32(&r);
+        const uint8_t *stream = rr_view(&r, stream_len);
+        if (r.err || (!stream && stream_len > 0u)) return VK_ERROR_UNKNOWN;
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = begin_flags,
+            .pInheritanceInfo = has_inh ? &inh : NULL,
+        };
+        VkResult vr = hd->fn.vkBeginCommandBuffer(cb, &bi);
+        if (vr != VK_SUCCESS) return vr;
+        vr = host_replay_cmd_stream(s, hd, cb, stream, stream_len);
+        if (vr != VK_SUCCESS) return vr;
+        return hd->fn.vkEndCommandBuffer(cb);
+    }
+    case OP_CREATE_FENCE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateFence) return VK_ERROR_DEVICE_LOST;
+        VkFenceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = rr_u32(&r) };
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkFence f = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateFence(hd->dev, &ci, NULL, &f);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_FENCE, hd->id, (uint64_t)f, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyFence) hd->fn.vkDestroyFence(hd->dev, f, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_FENCE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_FENCE, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyFence) {
+            hd->fn.vkDestroyFence(hd->dev, (VkFence)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_WAIT_FOR_FENCES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t cnt = rr_u32(&r), wait_all = rr_u32(&r);
+        uint64_t timeout = rr_u64(&r);
+        if (r.err || !hd || !hd->fn.vkWaitForFences || cnt > VKREM_MAX_FENCES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkFence fs[VKREM_MAX_FENCES];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_FENCE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+            fs[i] = (VkFence)raw;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkDevice dev = hd->dev;
+        PFN_vkWaitForFences fn = hd->fn.vkWaitForFences;
+        hd->in_flight_ops++;
+        pthread_mutex_unlock(&s->lock);
+        VkResult vr = fn(dev, cnt, cnt ? fs : NULL, wait_all, timeout);
+        pthread_mutex_lock(&s->lock);
+        hd->in_flight_ops--;
+        if (hd->in_flight_ops == 0u && hd->destroying) pthread_cond_broadcast(&hd->drain_cond);
+        return vr;
+    }
+    case OP_RESET_FENCES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t cnt = rr_u32(&r);
+        if (r.err || !hd || !hd->fn.vkResetFences || cnt > VKREM_MAX_FENCES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkFence fs[VKREM_MAX_FENCES];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_FENCE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+            fs[i] = (VkFence)raw;
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        return hd->fn.vkResetFences(hd->dev, cnt, cnt ? fs : NULL);
+    }
+    case OP_GET_FENCE_STATUS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t f_raw = 0u;
+        if (!hd || !hd->fn.vkGetFenceStatus ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_FENCE, hd->id, &f_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        return hd->fn.vkGetFenceStatus(hd->dev, (VkFence)f_raw);
+    }
+    case OP_CREATE_SEMAPHORE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateSemaphore) return VK_ERROR_DEVICE_LOST;
+        uint32_t flags = rr_u32(&r), is_tl = rr_u32(&r);
+        uint64_t init_val = rr_u64(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkSemaphoreTypeCreateInfo stci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = init_val,
+        };
+        VkSemaphoreCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = is_tl ? &stci : NULL,
+            .flags = flags,
+        };
+        VkSemaphore sem = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateSemaphore(hd->dev, &ci, NULL, &sem);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_SEMAPHORE, hd->id, (uint64_t)sem, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroySemaphore) hd->fn.vkDestroySemaphore(hd->dev, sem, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_SEMAPHORE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroySemaphore) {
+            hd->fn.vkDestroySemaphore(hd->dev, (VkSemaphore)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_SEMAPHORE_COUNTER_VALUE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t sem_raw = 0u;
+        if (!hd || !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &sem_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (!hd->fn.vkGetSemaphoreCounterValueKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        uint64_t val = 0u;
+        VkResult vr = hd->fn.vkGetSemaphoreCounterValueKHR(hd->dev, (VkSemaphore)sem_raw, &val);
+        if (vr == VK_SUCCESS) rb_u64(resp, val);
+        return vr;
+    }
+    case OP_WAIT_SEMAPHORES: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint32_t flags = rr_u32(&r), cnt = rr_u32(&r);
+        uint64_t timeout = rr_u64(&r);
+        if (r.err || !hd || !hd->fn.vkWaitSemaphoresKHR || cnt > VKREM_MAX_SEMAPHORES) {
+            return (!hd || !hd->fn.vkWaitSemaphoresKHR) ? VK_ERROR_EXTENSION_NOT_PRESENT : VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkSemaphore sems[VKREM_MAX_SEMAPHORES];
+        uint64_t vals[VKREM_MAX_SEMAPHORES];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t raw = 0u;
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+            sems[i] = (VkSemaphore)raw;
+            vals[i] = rr_u64(&r);
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkSemaphoreWaitInfo wi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .flags = flags, .semaphoreCount = cnt,
+            .pSemaphores = cnt ? sems : NULL, .pValues = cnt ? vals : NULL,
+        };
+        VkDevice dev = hd->dev;
+        PFN_vkWaitSemaphoresKHR fn = hd->fn.vkWaitSemaphoresKHR;
+        hd->in_flight_ops++;
+        pthread_mutex_unlock(&s->lock);
+        VkResult vr = fn(dev, &wi, timeout);
+        pthread_mutex_lock(&s->lock);
+        hd->in_flight_ops--;
+        if (hd->in_flight_ops == 0u && hd->destroying) pthread_cond_broadcast(&hd->drain_cond);
+        return vr;
+    }
+    case OP_SIGNAL_SEMAPHORE: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t sem_raw = 0u;
+        if (!hd || !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &sem_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint64_t val = rr_u64(&r);
+        if (r.err) return VK_ERROR_UNKNOWN;
+        if (!hd->fn.vkSignalSemaphoreKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        VkSemaphoreSignalInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+            .semaphore = (VkSemaphore)sem_raw, .value = val,
+        };
+        return hd->fn.vkSignalSemaphoreKHR(hd->dev, &si);
+    }
+    case OP_CREATE_EVENT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateEvent) return VK_ERROR_DEVICE_LOST;
+        VkEventCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO, .flags = rr_u32(&r) };
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkEvent ev = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateEvent(hd->dev, &ci, NULL, &ev);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_EVENT, hd->id, (uint64_t)ev, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyEvent) hd->fn.vkDestroyEvent(hd->dev, ev, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_EVENT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_EVENT, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyEvent) {
+            hd->fn.vkDestroyEvent(hd->dev, (VkEvent)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_EVENT_STATUS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t raw = 0u;
+        if (!hd || !hd->fn.vkGetEventStatus ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_EVENT, hd->id, &raw, NULL)) return VK_ERROR_DEVICE_LOST;
+        return hd->fn.vkGetEventStatus(hd->dev, (VkEvent)raw);
+    }
+    case OP_SET_EVENT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t raw = 0u;
+        if (!hd || !hd->fn.vkSetEvent ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_EVENT, hd->id, &raw, NULL)) return VK_ERROR_DEVICE_LOST;
+        return hd->fn.vkSetEvent(hd->dev, (VkEvent)raw);
+    }
+    case OP_RESET_EVENT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t raw = 0u;
+        if (!hd || !hd->fn.vkResetEvent ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_EVENT, hd->id, &raw, NULL)) return VK_ERROR_DEVICE_LOST;
+        return hd->fn.vkResetEvent(hd->dev, (VkEvent)raw);
+    }
+    case OP_CREATE_QUERY_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        if (!hd || !hd->fn.vkCreateQueryPool) return VK_ERROR_DEVICE_LOST;
+        VkQueryPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .flags = rr_u32(&r), .queryType = (VkQueryType)rr_u32(&r),
+            .queryCount = rr_u32(&r), .pipelineStatistics = rr_u32(&r),
+        };
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkQueryPool qp = VK_NULL_HANDLE;
+        VkResult vr = hd->fn.vkCreateQueryPool(hd->dev, &ci, NULL, &qp);
+        if (vr == VK_SUCCESS) {
+            uint64_t id = session_ht_insert(s, UML_VK_HT_QUERY_POOL, hd->id, (uint64_t)qp, NULL);
+            if (id == 0u) {
+                if (hd->fn.vkDestroyQueryPool) hd->fn.vkDestroyQueryPool(hd->dev, qp, NULL);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            rb_u64(resp, id);
+        }
+        return vr;
+    }
+    case OP_DESTROY_QUERY_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t id = rr_u64(&r);
+        uint64_t raw = 0u;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_QUERY_POOL, hd->id, &raw, NULL) &&
+            raw && hd->fn.vkDestroyQueryPool) {
+            hd->fn.vkDestroyQueryPool(hd->dev, (VkQueryPool)raw, NULL);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_GET_QUERY_POOL_RESULTS: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t qp_raw = 0u;
+        if (!hd || !hd->fn.vkGetQueryPoolResults ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_QUERY_POOL, hd->id, &qp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t fq = rr_u32(&r), qc = rr_u32(&r);
+        uint64_t dsz = rr_u64(&r), stride = rr_u64(&r);
+        uint32_t flags = rr_u32(&r);
+        if (r.err || dsz > VKREM_MAX_QUERY_DATA_BYTES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        uint8_t *buf = (uint8_t *)calloc(1u, dsz ? (size_t)dsz : 1u);
+        if (!buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkResult vr = hd->fn.vkGetQueryPoolResults(hd->dev, (VkQueryPool)qp_raw, fq, qc,
+                                                  (size_t)dsz, buf, stride, flags);
+        if ((vr == VK_SUCCESS || vr == VK_NOT_READY) && dsz > 0u) rb_write(resp, buf, (size_t)dsz);
+        free(buf);
+        return vr;
+    }
+    case OP_RESET_QUERY_POOL: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t qp_raw = 0u;
+        if (!hd || !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_QUERY_POOL, hd->id, &qp_raw, NULL)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint32_t fq = rr_u32(&r), qc = rr_u32(&r);
+        if (!r.err && hd->fn.vkResetQueryPoolEXT) {
+            hd->fn.vkResetQueryPoolEXT(hd->dev, (VkQueryPool)qp_raw, fq, qc);
+        }
+        return VK_SUCCESS;
+    }
+    case OP_QUEUE_SUBMIT: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t q_id = rr_u64(&r);
+        HostQueue *hq = hd ? lookup_queue(s, hd->id, q_id) : NULL;
+        uint32_t scnt = rr_u32(&r);
+        uint64_t fence_raw = 0u;
+        if (!hd || !hq || !hq->queue || !hd->fn.vkQueueSubmit ||
+            !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_FENCE, &fence_raw)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (r.err || scnt > VKREM_MAX_SUBMITS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkSubmitInfo sis[VKREM_MAX_SUBMITS];
+        VkTimelineSemaphoreSubmitInfo tsis[VKREM_MAX_SUBMITS];
+        VkSemaphore wsems[VKREM_MAX_SUBMIT_ITEMS], ssems[VKREM_MAX_SUBMIT_ITEMS];
+        VkPipelineStageFlags wstages[VKREM_MAX_SUBMIT_ITEMS];
+        VkCommandBuffer cbs[VKREM_MAX_SUBMIT_ITEMS];
+        uint64_t wvals[VKREM_MAX_SUBMIT_ITEMS], svals[VKREM_MAX_SUBMIT_ITEMS];
+        uint32_t wu = 0u, su = 0u, cu = 0u, wvu = 0u, svu = 0u;
+        memset(sis, 0, sizeof(sis));
+        memset(tsis, 0, sizeof(tsis));
+        for (uint32_t i = 0u; i < scnt; ++i) {
+            sis[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            uint32_t wc = rr_u32(&r), cc = rr_u32(&r), sc = rr_u32(&r), has_tl = rr_u32(&r);
+            if (r.err || wc > VKREM_MAX_SUBMIT_ITEMS - wu ||
+                cc > VKREM_MAX_SUBMIT_ITEMS - cu || sc > VKREM_MAX_SUBMIT_ITEMS - su) {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            if (wc > 0u) {
+                sis[i].waitSemaphoreCount = wc;
+                sis[i].pWaitSemaphores = &wsems[wu];
+                sis[i].pWaitDstStageMask = &wstages[wu];
+                for (uint32_t j = 0u; j < wc; ++j) {
+                    uint64_t raw = 0u;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    wsems[wu] = (VkSemaphore)raw;
+                    wstages[wu] = rr_u32(&r);
+                    wu++;
+                }
+            }
+            if (cc > 0u) {
+                sis[i].commandBufferCount = cc;
+                sis[i].pCommandBuffers = &cbs[cu];
+                for (uint32_t j = 0u; j < cc; ++j) {
+                    uint64_t raw = 0u;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    cbs[cu++] = (VkCommandBuffer)(uintptr_t)raw;
+                }
+            }
+            if (sc > 0u) {
+                sis[i].signalSemaphoreCount = sc;
+                sis[i].pSignalSemaphores = &ssems[su];
+                for (uint32_t j = 0u; j < sc; ++j) {
+                    uint64_t raw = 0u;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    ssems[su++] = (VkSemaphore)raw;
+                }
+            }
+            if (has_tl) {
+                uint32_t wvc = rr_u32(&r), svc = rr_u32(&r);
+                if (r.err || wvc > VKREM_MAX_SUBMIT_ITEMS - wvu || svc > VKREM_MAX_SUBMIT_ITEMS - svu) {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                tsis[i].sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                tsis[i].waitSemaphoreValueCount = wvc;
+                tsis[i].pWaitSemaphoreValues = wvc ? &wvals[wvu] : NULL;
+                for (uint32_t j = 0u; j < wvc; ++j) wvals[wvu++] = rr_u64(&r);
+                tsis[i].signalSemaphoreValueCount = svc;
+                tsis[i].pSignalSemaphoreValues = svc ? &svals[svu] : NULL;
+                for (uint32_t j = 0u; j < svc; ++j) svals[svu++] = rr_u64(&r);
+                sis[i].pNext = &tsis[i];
+            }
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkQueue q = hq->queue;
+        PFN_vkQueueSubmit fn = hd->fn.vkQueueSubmit;
+        hd->in_flight_ops++;
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_lock(&hq->queue_lock);
+        VkResult vr = fn(q, scnt, scnt ? sis : NULL, (VkFence)fence_raw);
+        pthread_mutex_unlock(&hq->queue_lock);
+        pthread_mutex_lock(&s->lock);
+        hd->in_flight_ops--;
+        if (hd->in_flight_ops == 0u && hd->destroying) pthread_cond_broadcast(&hd->drain_cond);
+        return vr;
+    }
+    case OP_QUEUE_SUBMIT2: {
+        HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t q_id = rr_u64(&r);
+        HostQueue *hq = hd ? lookup_queue(s, hd->id, q_id) : NULL;
+        uint32_t scnt = rr_u32(&r);
+        uint64_t fence_raw = 0u;
+        if (!hd || !hq || !hq->queue || !hd->fn.vkQueueSubmit2KHR ||
+            !lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_FENCE, &fence_raw)) {
+            return (!hd || !hd->fn.vkQueueSubmit2KHR) ? VK_ERROR_EXTENSION_NOT_PRESENT : VK_ERROR_DEVICE_LOST;
+        }
+        if (r.err || scnt > VKREM_MAX_SUBMITS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkSubmitInfo2 sis[VKREM_MAX_SUBMITS];
+        VkSemaphoreSubmitInfo wsems[VKREM_MAX_SUBMIT_ITEMS], ssems[VKREM_MAX_SUBMIT_ITEMS];
+        VkCommandBufferSubmitInfo cbs[VKREM_MAX_SUBMIT_ITEMS];
+        uint32_t wu = 0u, su = 0u, cu = 0u;
+        memset(sis, 0, sizeof(sis));
+        for (uint32_t i = 0u; i < scnt; ++i) {
+            sis[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            sis[i].flags = rr_u32(&r);
+            uint32_t wc = rr_u32(&r), cc = rr_u32(&r), sc = rr_u32(&r);
+            if (r.err || wc > VKREM_MAX_SUBMIT_ITEMS - wu ||
+                cc > VKREM_MAX_SUBMIT_ITEMS - cu || sc > VKREM_MAX_SUBMIT_ITEMS - su) {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            if (wc > 0u) {
+                sis[i].waitSemaphoreInfoCount = wc;
+                sis[i].pWaitSemaphoreInfos = &wsems[wu];
+                for (uint32_t j = 0u; j < wc; ++j) {
+                    uint64_t raw = 0u;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    memset(&wsems[wu], 0, sizeof(VkSemaphoreSubmitInfo));
+                    wsems[wu].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                    wsems[wu].semaphore = (VkSemaphore)raw;
+                    wsems[wu].value = rr_u64(&r);
+                    wsems[wu].stageMask = rr_u64(&r);
+                    wsems[wu].deviceIndex = rr_u32(&r);
+                    wu++;
+                }
+            }
+            if (cc > 0u) {
+                sis[i].commandBufferInfoCount = cc;
+                sis[i].pCommandBufferInfos = &cbs[cu];
+                for (uint32_t j = 0u; j < cc; ++j) {
+                    uint64_t raw = 0u;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    memset(&cbs[cu], 0, sizeof(VkCommandBufferSubmitInfo));
+                    cbs[cu].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                    cbs[cu].commandBuffer = (VkCommandBuffer)(uintptr_t)raw;
+                    cbs[cu].deviceMask = rr_u32(&r);
+                    cu++;
+                }
+            }
+            if (sc > 0u) {
+                sis[i].signalSemaphoreInfoCount = sc;
+                sis[i].pSignalSemaphoreInfos = &ssems[su];
+                for (uint32_t j = 0u; j < sc; ++j) {
+                    uint64_t raw = 0u;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    memset(&ssems[su], 0, sizeof(VkSemaphoreSubmitInfo));
+                    ssems[su].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                    ssems[su].semaphore = (VkSemaphore)raw;
+                    ssems[su].value = rr_u64(&r);
+                    ssems[su].stageMask = rr_u64(&r);
+                    ssems[su].deviceIndex = rr_u32(&r);
+                    su++;
+                }
+            }
+        }
+        if (r.err) return VK_ERROR_UNKNOWN;
+        VkQueue q = hq->queue;
+        PFN_vkQueueSubmit2KHR fn = hd->fn.vkQueueSubmit2KHR;
+        hd->in_flight_ops++;
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_lock(&hq->queue_lock);
+        VkResult vr = fn(q, scnt, scnt ? sis : NULL, (VkFence)fence_raw);
+        pthread_mutex_unlock(&hq->queue_lock);
+        pthread_mutex_lock(&s->lock);
+        hd->in_flight_ops--;
+        if (hd->in_flight_ops == 0u && hd->destroying) pthread_cond_broadcast(&hd->drain_cond);
+        return vr;
+    }
+    default:
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Client connection thread (fail-closed auth + SO_RCVTIMEO + joinable shutdown)
+ * ------------------------------------------------------------------------- */
+static void mark_client_slot_exited(uint32_t slot_idx) {
+    pthread_mutex_lock(&g_clients_lock);
+    if (slot_idx < UML_VK_MAX_TRACKED_CLIENTS) {
+        g_clients[slot_idx].fd = -1;
+        g_clients[slot_idx].exited = true;
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+}
+
+static uint32_t reap_exited_clients(void) {
+    pthread_t to_join[UML_VK_MAX_TRACKED_CLIENTS];
+    uint32_t join_cnt = 0u;
+    uint32_t still_running = 0u;
+
+    pthread_mutex_lock(&g_clients_lock);
+    for (uint32_t i = 0u; i < UML_VK_MAX_TRACKED_CLIENTS; ++i) {
+        if (!g_clients[i].active) continue;
+        if (g_clients[i].exited) {
+            to_join[join_cnt++] = g_clients[i].tid;
+            g_clients[i].active = false;
+            g_clients[i].exited = false;
+            g_clients[i].fd = -1;
+        } else {
+            still_running++;
+        }
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+
+    for (uint32_t i = 0u; i < join_cnt; ++i) {
+        (void)pthread_join(to_join[i], NULL);
+    }
+    return still_running;
+}
+
+static void *client_thread(void *arg) {
+    uint32_t slot_idx = (uint32_t)(uintptr_t)arg;
+    pthread_mutex_lock(&g_clients_lock);
+    int cfd = (slot_idx < UML_VK_MAX_TRACKED_CLIENTS) ? g_clients[slot_idx].fd : -1;
+    pthread_mutex_unlock(&g_clients_lock);
+    if (cfd < 0) {
+        mark_client_slot_exited(slot_idx);
+        return NULL;
+    }
+
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int buf_sz = 1 << 20;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+
+    /* Enforce strict auth handshake timeout */
+    struct timeval auth_tv = { .tv_sec = (time_t)VKREM_AUTH_TIMEOUT_SEC, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &auth_tv, sizeof(auth_tv));
+
+    VkRemAuthReq areq;
+    if (!sock_recv_all(cfd, &areq, sizeof(areq))) {
+        close(cfd);
+        mark_client_slot_exited(slot_idx);
+        return NULL;
+    }
+
+    VkRemAuthResp aresp = {
+        .magic = VKREM_MAGIC,
+        .status = VKREM_AUTH_FAILED,
+        .flags = g_hostfs_dir[0] ? VKREM_FLAG_HOSTFS : 0u,
+        .reserved = VKREM_PROTO_VERSION,
+    };
+    bool version_ok = (areq.version >= VKREM_PROTO_VERSION_MIN && areq.version <= VKREM_PROTO_VERSION_MAX);
+    if (areq.magic != VKREM_MAGIC || !version_ok ||
+        !ct_eq(areq.token, g_auth_token, VKREM_TOKEN_HEX_LEN)) {
+        fprintf(stderr, "uml_vk_host: AUTH_REJECTED\n");
+        (void)sock_send_all(cfd, &aresp, sizeof(aresp));
+        close(cfd);
+        mark_client_slot_exited(slot_idx);
+        return NULL;
+    }
+    aresp.status = VKREM_AUTH_OK;
+    if (!sock_send_all(cfd, &aresp, sizeof(aresp))) {
+        close(cfd);
+        mark_client_slot_exited(slot_idx);
+        return NULL;
+    }
+
+    /* Clear receive timeout after auth completes */
+    struct timeval zero_tv = { .tv_sec = 0, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+
+    pthread_mutex_lock(&g_session.lock);
+    g_session.active_clients++;
+    pthread_mutex_unlock(&g_session.lock);
+
+    RemBuf resp;
+    rb_init(&resp, 65536u);
+    uint8_t *req_buf = NULL;
+    size_t req_cap = 0u;
+
+    while (!g_shutdown_requested) {
+        VkRemReqHdr hdr;
+        if (!sock_recv_all(cfd, &hdr, sizeof(hdr))) break;
+        if (hdr.payload_len > VKREM_MAX_PAYLOAD_BYTES) break;
+        if (hdr.payload_len > req_cap) {
+            uint8_t *nb = (uint8_t *)realloc(req_buf, hdr.payload_len);
+            if (!nb) break;
+            req_buf = nb;
+            req_cap = hdr.payload_len;
+        }
+        if (hdr.payload_len > 0u && !sock_recv_all(cfd, req_buf, hdr.payload_len)) break;
+
+        rb_reset(&resp);
+        uint32_t rflags = 0u;
+        pthread_mutex_lock(&g_session.lock);
+        VkResult vr = handle_rpc(&g_session, hdr.opcode, hdr.flags, req_buf, hdr.payload_len, &resp, &rflags);
+        pthread_mutex_unlock(&g_session.lock);
+
+        if (resp.oom) {
+            rb_reset(&resp);
+            vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        VkRemRespHdr rhdr = {
+            .vk_result = (int32_t)vr,
+            .flags = rflags,
+            .payload_len = (uint32_t)resp.len,
+            .reserved = 0u,
+        };
+        if (!sock_send_all(cfd, &rhdr, sizeof(rhdr))) break;
+        if (resp.len > 0u && !sock_send_all(cfd, resp.data, resp.len)) break;
+    }
+
+    free(req_buf);
+    rb_free(&resp);
+    close(cfd);
+
+    pthread_mutex_lock(&g_session.lock);
+    if (g_session.active_clients > 0u) g_session.active_clients--;
+    if (g_session.active_clients == 0u) {
+        reset_shared_session_locked(&g_session);
+    }
+    pthread_mutex_unlock(&g_session.lock);
+
+    mark_client_slot_exited(slot_idx);
+    return NULL;
+}
+
+static bool load_token_file(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char tmp[128];
+    ssize_t n = read(fd, tmp, sizeof(tmp) - 1u);
+    close(fd);
+    if (n < (ssize_t)VKREM_TOKEN_HEX_LEN) return false;
+    memcpy(g_auth_token, tmp, VKREM_TOKEN_HEX_LEN);
+    return true;
+}
+
+static void on_shutdown_signal(int sig) {
+    (void)sig;
+    g_shutdown_requested = 1;
+}
+
+static bool write_ready_file_atomic(const char *path, int port) {
+    if (!path || path[0] == '\0') return true;
+    char tmp[640];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    char line[64];
+    int len = snprintf(line, sizeof(line), "READY %d %ld\n", port, (long)getpid());
+    bool ok = (len > 0 && write(fd, line, (size_t)len) == (ssize_t)len);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_shutdown_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    int port = 0;
+    const char *token_file = NULL;
+    bool run_probe = false;
+    const char *probe_out = NULL;
+    bool single_alloc_set = false;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) {
+            token_file = argv[++i];
+        } else if (strcmp(argv[i], "--quota-bytes") == 0 && i + 1 < argc) {
+            g_quota_cfg.quota_bytes = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-single-alloc-bytes") == 0 && i + 1 < argc) {
+            g_quota_cfg.max_single_alloc_bytes = strtoull(argv[++i], NULL, 10);
+            single_alloc_set = true;
+        } else if (strcmp(argv[i], "--max-alloc-count") == 0 && i + 1 < argc) {
+            g_quota_cfg.max_alloc_count = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-handles") == 0 && i + 1 < argc) {
+            g_quota_cfg.max_handles = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-clients") == 0 && i + 1 < argc) {
+            g_max_clients = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--hostfs-dir") == 0 && i + 1 < argc) {
+            snprintf(g_hostfs_dir, sizeof(g_hostfs_dir), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
+            snprintf(g_ready_file, sizeof(g_ready_file), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--probe") == 0) {
+            run_probe = true;
+        } else if (strcmp(argv[i], "--probe-out") == 0 && i + 1 < argc) {
+            probe_out = argv[++i];
+        }
+    }
+
+    if (run_probe) {
+        return uml_vk_run_probe(probe_out, g_quota_cfg.quota_bytes);
+    }
+
+    if (!single_alloc_set || g_quota_cfg.max_single_alloc_bytes > g_quota_cfg.quota_bytes) {
+        g_quota_cfg.max_single_alloc_bytes = g_quota_cfg.quota_bytes;
+    }
+    if (g_quota_cfg.max_handles == 0u) g_quota_cfg.max_handles = VKREM_DEFAULT_MAX_HANDLES;
+    if (g_max_clients == 0u) g_max_clients = VKREM_DEFAULT_MAX_CLIENTS;
+    if (g_max_clients > UML_VK_MAX_TRACKED_CLIENTS) g_max_clients = UML_VK_MAX_TRACKED_CLIENTS;
+    for (uint32_t i = 0u; i < UML_VK_MAX_TRACKED_CLIENTS; ++i) {
+        g_clients[i].active = false;
+        g_clients[i].exited = false;
+        g_clients[i].fd = -1;
+    }
+
+    if (port <= 0 || port > 65535 || !token_file || !load_token_file(token_file)) {
+        fprintf(stderr, "uml_vk_host: invalid --port or --token-file\n");
+        return 2;
+    }
+    if (!uml_vk_quota_init(&g_quota, &g_quota_cfg)) {
+        fprintf(stderr, "uml_vk_host: quota init failed\n");
+        return 3;
+    }
+    if (!load_host_vulkan()) {
+        uml_vk_quota_destroy(&g_quota);
+        return 3;
+    }
+
+    memset(&g_session, 0, sizeof(g_session));
+    pthread_mutex_init(&g_session.lock, NULL);
+    if (!uml_vk_ht_init(&g_session.ht, g_quota_cfg.max_handles)) {
+        fprintf(stderr, "uml_vk_host: handle table init failed\n");
+        uml_vk_quota_destroy(&g_quota);
+        return 3;
+    }
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return 4;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, (int)g_max_clients) != 0) {
+        fprintf(stderr, "uml_vk_host: bind/listen port %d failed errno=%d\n", port, errno);
+        close(lfd);
+        return 5;
+    }
+
+    if (g_ready_file[0] != '\0') {
+        (void)write_ready_file_atomic(g_ready_file, port);
+    }
+    fprintf(stderr, "uml_vk_host: listening 127.0.0.1:%d quota=%llu max_clients=%u hostfs=%s pid=%ld\n",
+            port, (unsigned long long)g_quota_cfg.quota_bytes, g_max_clients,
+            g_hostfs_dir[0] ? "on" : "off", (long)getpid());
+
+    while (!g_shutdown_requested) {
+        (void)reap_exited_clients();
+        struct pollfd pfd = { .fd = lfd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1u, 250);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0 || (pfd.revents & POLLIN) == 0) continue;
+
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        uint32_t active_cnt = reap_exited_clients();
+        if (active_cnt >= g_max_clients) {
+            close(cfd);
+            continue;
+        }
+
+        uint32_t slot = UML_VK_MAX_TRACKED_CLIENTS;
+        pthread_mutex_lock(&g_clients_lock);
+        for (uint32_t i = 0u; i < g_max_clients && i < UML_VK_MAX_TRACKED_CLIENTS; ++i) {
+            if (!g_clients[i].active) {
+                slot = i;
+                g_clients[i].active = true;
+                g_clients[i].exited = false;
+                g_clients[i].fd = cfd;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_clients_lock);
+
+        if (slot >= UML_VK_MAX_TRACKED_CLIENTS) {
+            close(cfd);
+            continue;
+        }
+        if (pthread_create(&g_clients[slot].tid, NULL, client_thread, (void *)(uintptr_t)slot) != 0) {
+            pthread_mutex_lock(&g_clients_lock);
+            g_clients[slot].active = false;
+            g_clients[slot].exited = false;
+            g_clients[slot].fd = -1;
+            pthread_mutex_unlock(&g_clients_lock);
+            close(cfd);
+        }
+    }
+
+    close(lfd);
+    if (g_ready_file[0] != '\0') unlink(g_ready_file);
+
+    /* Wake all worker threads blocked on recv() by shutting down active client sockets */
+    pthread_mutex_lock(&g_clients_lock);
+    for (uint32_t i = 0u; i < UML_VK_MAX_TRACKED_CLIENTS; ++i) {
+        if (g_clients[i].active && !g_clients[i].exited && g_clients[i].fd >= 0) {
+            (void)shutdown(g_clients[i].fd, SHUT_RDWR);
+        }
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+
+    /* Join all worker threads cleanly within bounded 2s grace window */
+    uint32_t remaining = reap_exited_clients();
+    for (int i = 0; i < 40 && remaining > 0u; ++i) {
+        usleep(50000);
+        remaining = reap_exited_clients();
+    }
+
+    hostfs_cleanup_xfer_files(g_hostfs_dir);
+
+    /* If a worker thread is irreversibly stuck inside a vendor Vulkan blocking wait,
+     * NEVER destroy shared mutexes/tables or dlclose(libvulkan.so) underneath it! */
+    if (remaining > 0u) {
+        _exit(0);
+    }
+
+    pthread_mutex_lock(&g_session.lock);
+    reset_shared_session_locked(&g_session);
+    uml_vk_ht_destroy(&g_session.ht);
+    pthread_mutex_unlock(&g_session.lock);
+    pthread_mutex_destroy(&g_session.lock);
+    uml_vk_quota_destroy(&g_quota);
+    if (g_vk_lib) dlclose(g_vk_lib);
+    return 0;
+}

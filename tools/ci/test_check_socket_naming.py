@@ -39,14 +39,26 @@ def write_fixture(root: Path, **overrides: str) -> None:
         "gui_audio_prefix": "orchestella-audio-",
         "crossfire_terminal_prefix": "droidlayer-terminal-",
         "pvm_probe_terminal": ': "droidlayer-terminal-" + instance.id()',
+        "gpu_relay_port_java": "65356",
+        "gpu_relay_port_header": "65356u",
+        "gpu_dir_prefix": "gpu-",
+        "gpu_token_file": "gpu.token",
+        "gpu_ready_file": "gpu.ready",
+        "gpu_hostfs_subdir": "hostfs",
+        "gpu_probe_out_file": "gpu.probe.json",
+        "gpu_layout_extra": "",
     }
     values.update(overrides)
 
     app_java = root / "app/src/main/java/io/github/nyzeep/orchestella"
     app_android_test = root / "app/src/androidTest/java/io/github/nyzeep/orchestella"
+    engine_uml_java = root / "runtime/engine-uml/src/main/java/io/github/nyzeep/orchestella/runtime/engineuml"
+    vk_host_gen = root / "tools/uml-vk-host/generated"
     dv_dir = root / "tools/device-validation"
     app_java.mkdir(parents=True, exist_ok=True)
     app_android_test.mkdir(parents=True, exist_ok=True)
+    engine_uml_java.mkdir(parents=True, exist_ok=True)
+    vk_host_gen.mkdir(parents=True, exist_ok=True)
     dv_dir.mkdir(parents=True, exist_ok=True)
 
     (app_java / "QemuInstanceLauncher.java").write_text(
@@ -105,6 +117,31 @@ TERMINAL_SOCKET_PREFIX = "{values['gui_terminal_prefix']}"
     )
     (dv_dir / "dv_pvm_crossfire.py").write_text(
         f'TERMINAL_SOCKET_PREFIX = "{values["crossfire_terminal_prefix"]}"\n',
+        encoding="utf-8",
+    )
+    (engine_uml_java / "UmlNetworkProfile.java").write_text(
+        f"""package io.github.nyzeep.orchestella.runtime.engineuml;
+public final class UmlNetworkProfile {{
+    public static final int GUEST_GPU_RELAY_PORT = {values['gpu_relay_port_java']};
+}}
+""",
+        encoding="utf-8",
+    )
+    (engine_uml_java / "UmlGpuEndpointLayout.java").write_text(
+        f"""package io.github.nyzeep.orchestella.runtime.engineuml;
+public final class UmlGpuEndpointLayout {{
+    public static final String GPU_ENDPOINT_DIR_PREFIX = "{values['gpu_dir_prefix']}";
+    public static final String TOKEN_FILE_NAME = "{values['gpu_token_file']}";
+    public static final String READY_FILE_NAME = "{values['gpu_ready_file']}";
+    public static final String HOSTFS_SUBDIR_NAME = "{values['gpu_hostfs_subdir']}";
+    public static final String PROBE_OUT_FILE_NAME = "{values['gpu_probe_out_file']}";
+    {values['gpu_layout_extra']}
+}}
+""",
+        encoding="utf-8",
+    )
+    (vk_host_gen / "vk_remoting_proto_limits_gen.h").write_text(
+        f"#define GUEST_GPU_RELAY_PORT {values['gpu_relay_port_header']}\n",
         encoding="utf-8",
     )
 
@@ -183,6 +220,34 @@ class CheckSocketNamingTest(unittest.TestCase):
             result = run(root)
             self.assertEqual(1, result.returncode, result.stdout + result.stderr)
             self.assertIn("FAIL  UmlInstanceLauncher.java audio socket delegation", result.stdout)
+
+    def test_gpu_relay_port_drift_in_header_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fixture(root, gpu_relay_port_header="65399u")
+            result = run(root)
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+            self.assertIn("FAIL  vk_remoting_proto_limits_gen.h GPU relay port", result.stdout)
+
+    def test_gpu_endpoint_layout_missing_constant_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fixture(root, gpu_token_file="wrong.token")
+            result = run(root)
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+            self.assertIn("FAIL  UmlGpuEndpointLayout.java token file name", result.stdout)
+
+    def test_forbidden_legacy_gpu_socket_name_fails(self) -> None:
+        for forbidden in ("droidlayer-gpu", "orchestella-gpu-abstract", "/tmp/orchestella-gpu"):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_fixture(
+                    root,
+                    gpu_layout_extra=f'static final String BAD = "{forbidden}";',
+                )
+                result = run(root)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn("forbids legacy/unsafe GPU socket names", result.stdout)
 
     def test_current_repository_is_green(self) -> None:
         result = run(REPOSITORY)

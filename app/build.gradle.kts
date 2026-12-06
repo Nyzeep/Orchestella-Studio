@@ -248,6 +248,17 @@ if (umlFullProfileDir != null) {
             "current buildChannel='$buildChannel'"
     }
 }
+val umlGpuBackendDir: String? = providers.gradleProperty("orchestella.uml.gpuBackendDir")
+    .orNull
+    ?.trim()
+    ?.ifEmpty { null }
+if (umlGpuBackendDir != null) {
+    require(buildChannel == "qa") {
+        "orchestella.uml.gpuBackendDir is restricted to isolated QA builds " +
+            "(-Porchestella.buildChannel=qa -Porchestella.buildPurpose=<purpose>); " +
+            "current buildChannel='$buildChannel'"
+    }
+}
 
 plugins {
     alias(libs.plugins.android.application)
@@ -299,6 +310,7 @@ android {
         // gate; off answers a disabled report / closed gate with zero side effects.
         buildConfigField("boolean", "UML_BUNDLED_FAST_PROFILE", umlBundledFastProfile.toString())
         buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", "false")
+        buildConfigField("boolean", "UML_BUNDLED_GPU_BACKEND", "false")
         buildConfigField("boolean", "UML_ROOTFS_DOWNLOAD_ENABLED", umlRootfsDownload.toString())
         // UML fast-profile launch shape (research/uml-fastboot README §4);
         // consumed by UmlFaceLauncher.FastProfile.currentBuild() through the
@@ -537,6 +549,11 @@ android {
                 "UML_BUNDLED_FULL_PROFILE",
                 (buildChannel == "qa" && umlFullProfileDir != null).toString(),
             )
+            buildConfigField(
+                "boolean",
+                "UML_BUNDLED_GPU_BACKEND",
+                (buildChannel == "qa" && umlGpuBackendDir != null).toString(),
+            )
             if (buildChannel != "release") {
                 // Internal channels always use the debug key, even when a release
                 // keystore is configured for this machine.
@@ -561,6 +578,7 @@ android {
         }
         release {
             buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", "false")
+            buildConfigField("boolean", "UML_BUNDLED_GPU_BACKEND", "false")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -613,6 +631,9 @@ android {
             keepDebugSymbols += "**/libuml_stub.so"
             keepDebugSymbols += "**/libuml_kernel_full.so"
             keepDebugSymbols += "**/libuml_stub_full.so"
+            // W04-07 optional QA Vulkan remoting host: keep bytes and 16 KB
+            // PT_LOAD alignment untouched so uml-gpu-backend-v1.sha256 holds.
+            keepDebugSymbols += "**/libuml_vk_host.so"
             // Gate 2 net helper (2026-11-13, umnet 候选 a): libuml_net.so /
             // libuml_passt.so are static bionic executables carrying a .so
             // name (the umnet supervisor and its passt child, staged by
@@ -1741,14 +1762,165 @@ val verifyNoLegacyFullProfileInMainSources = tasks.register("verifyNoLegacyFullP
     }
 }
 
+// W04-07: variant-isolated uml-vk-host-arm64 optional QA GPU backend staging.
+// Always attaches variant-specific generated jniLibs/assets directories on debug variants so
+// switching QA -> Standard without `clean` empties those directories and evicts QA GPU payloads;
+// never touches app/src/main/** and refuses non-QA / release variants fail-closed.
+abstract class StageUmlGpuBackendTask : DefaultTask() {
+    @get:Input
+    abstract val gpuBackendEnabled: Property<Boolean>
+
+    @get:Input
+    @get:Optional
+    abstract val sourceDirPath: Property<String>
+
+    @get:InputFiles
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceInputs: ConfigurableFileCollection
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val kernelAssetsSourceFile: RegularFileProperty
+
+    @get:Input
+    @get:Optional
+    abstract val qaBuildPurpose: Property<String>
+
+    @get:OutputDirectory
+    abstract val jniLibsOutputDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val assetsOutputDir: DirectoryProperty
+
+    @TaskAction
+    fun stage() {
+        val jniOut = jniLibsOutputDir.get().asFile
+        val assetsOut = assetsOutputDir.get().asFile
+        jniOut.deleteRecursively()
+        assetsOut.deleteRecursively()
+        jniOut.mkdirs()
+        assetsOut.mkdirs()
+
+        if (!gpuBackendEnabled.get()) {
+            logger.lifecycle(
+                "stageUmlGpuBackend: uml-vk-host-arm64 disabled for this build; cleared variant generated dirs."
+            )
+            return
+        }
+
+        val backendRoot = File(sourceDirPath.get())
+        if (!backendRoot.isDirectory || Files.isSymbolicLink(backendRoot.toPath())) {
+            throw GradleException(
+                "stageUmlGpuBackend: orchestella.uml.gpuBackendDir must be an existing non-symlink directory: " +
+                    backendRoot.name
+            )
+        }
+
+        fun sha256Of(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(1 shl 16)
+                var read = input.read(buffer)
+                while (read != -1) {
+                    digest.update(buffer, 0, read)
+                    read = input.read(buffer)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        val sourceText = kernelAssetsSourceFile.get().asFile.readText()
+        val pinMatch = Regex("\"([0-9a-f]{64})  uml-vk-host\"").find(sourceText)
+        val expectedPin = pinMatch?.groupValues?.get(1)
+            ?: throw GradleException(
+                "stageUmlGpuBackend: could not parse uml-vk-host pin from UmlKernelAssets.java GpuBackend.PIN_MANIFEST"
+            )
+        val vkXmlTag = Regex("VK_XML_TAG\\s*=\\s*\"([^\"]+)\"").find(sourceText)?.groupValues?.get(1)
+            ?: "v1.4.309"
+
+        val hostSource = File(backendRoot, "libuml_vk_host.so").takeIf {
+            it.exists() || Files.isSymbolicLink(it.toPath())
+        } ?: File(backendRoot, "uml-vk-host")
+
+        val problems = mutableListOf<String>()
+        if (!hostSource.isFile || Files.isSymbolicLink(hostSource.toPath())) {
+            problems += "  - missing or symlinked artifact: libuml_vk_host.so / uml-vk-host"
+        } else {
+            val actual = sha256Of(hostSource)
+            if (!actual.equals(expectedPin, ignoreCase = true)) {
+                problems += "  - sha256 mismatch: uml-vk-host expected=$expectedPin actual=$actual"
+            }
+        }
+
+        if (problems.isNotEmpty()) {
+            problems.forEach { logger.error("stageUmlGpuBackend: $it") }
+            throw GradleException(
+                "The uml-vk-host-arm64 GPU backend staging failed sha accounting.\n" +
+                    problems.joinToString("\n")
+            )
+        }
+
+        val hostTarget = File(jniOut, "arm64-v8a/libuml_vk_host.so")
+        hostTarget.parentFile.mkdirs()
+        hostSource.copyTo(hostTarget, overwrite = true)
+
+        val accounting = File(assetsOut, "uml-gpu-backend-v1.sha256")
+        accounting.parentFile.mkdirs()
+        accounting.writeText(
+            "# profile=uml-vk-host-arm64\n" +
+                "# qa_purpose=${qaBuildPurpose.get()}\n" +
+                "# vk_xml_tag=$vkXmlTag\n" +
+                "$expectedPin  libuml_vk_host.so\n"
+        )
+        logger.lifecycle(
+            "stageUmlGpuBackend: staged uml-vk-host-arm64 into variant generated directory " +
+                "(purpose=${qaBuildPurpose.get()})."
+        )
+    }
+}
+
+val verifyNoLegacyGpuBackendInMainSources = tasks.register("verifyNoLegacyGpuBackendInMainSources") {
+    group = "verification"
+    description = "Fails closed without deleting user files if legacy GPU backend payloads remain in app/src/main."
+    doLast {
+        val repoRoot = rootProject.projectDir
+        val relative: (File) -> String = { it.relativeToOrSelf(repoRoot).invariantSeparatorsPath }
+        val offenders = mutableListOf<File>()
+        val legacyManifest = file("src/main/assets/uml-gpu-backend-v1.sha256")
+        if (legacyManifest.exists() || Files.isSymbolicLink(legacyManifest.toPath())) {
+            offenders += legacyManifest
+        }
+        val jniRoot = file("src/main/jniLibs")
+        if (jniRoot.isDirectory) {
+            jniRoot.walkTopDown()
+                .filter { it.isFile || Files.isSymbolicLink(it.toPath()) }
+                .filter { it.name == "libuml_vk_host.so" }
+                .forEach { offenders += it }
+        }
+        if (offenders.isNotEmpty()) {
+            val paths = offenders.sortedBy { relative(it) }.joinToString("\n") { "  - ${relative(it)}" }
+            throw GradleException(
+                "Legacy uml-vk-host-arm64 QA GPU backend artifacts detected under app/src/main/ (shared by all variants):\n" +
+                    paths + "\n" +
+                    "Gradle preserved these files without deleting them. Move or remove them from app/src/main/ " +
+                    "so standard/release builds cannot inherit QA GPU payloads; approved QA builds stage into " +
+                    "app/build/generated/umlGpuBackend/<variant>/ via -Porchestella.buildChannel=qa " +
+                    "-Porchestella.buildPurpose=<purpose> -Porchestella.uml.gpuBackendDir=<dir>."
+            )
+        }
+    }
+}
+
 val verifyNoQaFullProfileInRelease = tasks.register("verifyNoQaFullProfileInRelease") {
     group = "verification"
-    description = "Blocks release packaging when QA channel or full-profile staging properties are active."
+    description = "Blocks release packaging when QA channel or QA UML staging properties are active."
     doLast {
-        if (buildChannel == "qa" || umlFullProfileDir != null) {
+        if (buildChannel == "qa" || umlFullProfileDir != null || umlGpuBackendDir != null) {
             throw GradleException(
-                "Release tasks forbid QA channel or full-smp-arm64 payload staging " +
-                    "(buildChannel=$buildChannel, fullProfileDirPresent=${umlFullProfileDir != null})."
+                "Release tasks forbid QA channel, full-smp-arm64, or uml-vk-host-arm64 payload staging " +
+                    "(buildChannel=$buildChannel, fullProfileDirPresent=${umlFullProfileDir != null}, " +
+                    "gpuBackendDirPresent=${umlGpuBackendDir != null})."
             )
         }
     }
@@ -1763,7 +1935,7 @@ tasks.matching {
 tasks.matching {
     it.name in setOf("preBuild", "mergeDebugJniLibFolders", "mergeReleaseJniLibFolders", "mergeDebugAssets", "mergeReleaseAssets")
 }.configureEach {
-    dependsOn(verifyNoLegacyFullProfileInMainSources)
+    dependsOn(verifyNoLegacyFullProfileInMainSources, verifyNoLegacyGpuBackendInMainSources)
 }
 
 androidComponents {
@@ -1819,6 +1991,32 @@ androidComponents {
         variant.sources.assets?.addGeneratedSourceDirectory(
             stageTask,
             StageUmlFullProfileTask::assetsOutputDir,
+        )
+
+        val gpuEnabled = buildChannel == "qa" && umlGpuBackendDir != null
+        val stageGpuTask = tasks.register<StageUmlGpuBackendTask>("stageUmlGpuBackend$capName") {
+            group = "verification"
+            description = "Stages (or clears) uml-vk-host-arm64 GPU backend in ${variant.name} generated dirs."
+            gpuBackendEnabled.set(gpuEnabled)
+            kernelAssetsSourceFile.set(
+                layout.projectDirectory.file("src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java")
+            )
+            if (gpuEnabled) {
+                val resolvedDir = rootProject.file(umlGpuBackendDir!!)
+                sourceDirPath.set(resolvedDir.absolutePath)
+                sourceInputs.from(fileTree(resolvedDir))
+                qaBuildPurpose.set(buildPurpose!!)
+            }
+            jniLibsOutputDir.set(layout.buildDirectory.dir("generated/umlGpuBackend/${variant.name}/jniLibs"))
+            assetsOutputDir.set(layout.buildDirectory.dir("generated/umlGpuBackend/${variant.name}/assets"))
+        }
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(
+            stageGpuTask,
+            StageUmlGpuBackendTask::jniLibsOutputDir,
+        )
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            stageGpuTask,
+            StageUmlGpuBackendTask::assetsOutputDir,
         )
     }
 }

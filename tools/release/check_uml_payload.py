@@ -71,6 +71,7 @@ import hashlib
 import json
 import re
 import string
+import struct
 import sys
 import tempfile
 import zipfile
@@ -80,6 +81,7 @@ from typing import Sequence
 
 FAST_MANIFEST_ENTRY = "assets/uml-fast-profile-v1.sha256"
 FULL_MANIFEST_ENTRY = "assets/uml-full-profile-v1.sha256"
+GPU_BACKEND_MANIFEST_ENTRY = "assets/uml-gpu-backend-v1.sha256"
 NET_HELPER_MANIFEST_ENTRY = "assets/uml-net-helper-v1.sha256"
 PVM_MANIFEST_ENTRY = "assets/PVM-COMPILER-MANIFEST"
 QEMU_MANIFEST_ENTRY = "assets/runtime-artifacts-v1.sha256"
@@ -90,6 +92,10 @@ LIB_DIR = "lib/arm64-v8a/"
 REQUIRED_FAST_NAMES: tuple[str, ...] = ("libuml_kernel.so", "libuml_stub.so")
 # W01-02 full-smp-arm64 artifacts staged by stageUmlFullProfile.
 REQUIRED_FULL_NAMES: tuple[str, ...] = ("libuml_kernel_full.so", "libuml_stub_full.so")
+# W04-07 uml-vk-host-arm64 optional QA GPU backend staged by stageUmlGpuBackend.
+REQUIRED_GPU_BACKEND_NAMES: tuple[str, ...] = ("libuml_vk_host.so",)
+# Strict W04-06 §4.1.1 DT_NEEDED allowlist for libuml_vk_host.so (dlopen-only Vulkan).
+ALLOWED_GPU_DT_NEEDED: frozenset[str] = frozenset({"libdl.so", "libc.so", "liblog.so"})
 # The Gate 2 pair stageUmlNetHelper always stages (umnet supervisor + passt).
 REQUIRED_NET_HELPER_NAMES: tuple[str, ...] = ("libuml_net.so", "libuml_passt.so")
 # The embedded rootfs tar a full-package build must carry (the provisioner's
@@ -132,6 +138,7 @@ UML_RELEASE_ATTRIBUTION_ENTRIES: tuple[str, ...] = (
 # lib/<abi>/libuml_*; every one of them must be declared by the notice.
 _APK_UML_LIB_ENTRY = re.compile(r"lib/[^/]+/libuml_")
 _FULL_PROFILE_LIB_ENTRY = re.compile(r"^lib/[^/]+/libuml_.*_full\.so$")
+_GPU_BACKEND_LIB_ENTRY = re.compile(r"^lib/[^/]+/libuml_vk_host\.so$")
 _PIN_SOURCE_LINE_RE = re.compile(r'"([0-9a-f]{64})  ([A-Za-z0-9._\-]+)"')
 _FULL_PROFILE_HEADER_RE = re.compile(r"^#\s*profile\s*=\s*(\S+)\s*$")
 # The declaration grammar NOTICE.UML actually uses (pinned by the tests
@@ -145,6 +152,9 @@ _NOTICE_LIST_ITEM_RE = re.compile(r"^\s*-\s+")
 _NOTICE_HEADING_RULE_RE = re.compile(r"^\s*[-=]{3,}\s*$")
 _NOTICE_OPTIONAL_FULL_SECTION_RE = re.compile(
     r"(?ms)^full-smp-arm64 optional QA profile.*?(?=^[A-Za-z0-9_./() -]+\n[-=]{3,}\s*$|\Z)"
+)
+_NOTICE_OPTIONAL_GPU_SECTION_RE = re.compile(
+    r"(?ms)^uml-vk-host-arm64 optional QA GPU backend.*?(?=^[A-Za-z0-9_./() -]+\n[-=]{3,}\s*$|\Z)"
 )
 
 
@@ -372,11 +382,13 @@ def parse_notice_uml_entries(text: str) -> tuple[set[str], set[str]]:
     jniLibs unpacking rule the accounting manifests use (apk_entry_for), so
     both spellings land on the same APK entry.
 
-    The optional QA `full-smp-arm64` section is parsed separately by
-    `parse_notice_uml_full_entries` so historical fast-only `--fullpkg` builds
+    The optional QA `full-smp-arm64` and `uml-vk-host-arm64` sections are parsed
+    separately by `parse_notice_uml_full_entries` and
+    `parse_notice_uml_gpu_entries` so historical fast-only `--fullpkg` builds
     and baseline declaration tests keep exact parity.
     """
     baseline_text = _NOTICE_OPTIONAL_FULL_SECTION_RE.sub("", text)
+    baseline_text = _NOTICE_OPTIONAL_GPU_SECTION_RE.sub("", baseline_text)
     return _extract_notice_lib_entries(baseline_text), set(_NOTICE_TAR_TOKEN.findall(baseline_text))
 
 
@@ -385,19 +397,31 @@ def parse_notice_uml_full_entries(text: str) -> set[str]:
     return _extract_notice_lib_entries(text, full_only=True)
 
 
+def parse_notice_uml_gpu_entries(text: str) -> set[str]:
+    """Extract declared optional QA GPU backend native library entries from NOTICE.UML."""
+    declared: set[str] = set()
+    for match in _NOTICE_OPTIONAL_GPU_SECTION_RE.finditer(text):
+        declared.update(_extract_notice_lib_entries(match.group(0)))
+    for entry in _extract_notice_lib_entries(text):
+        if entry.endswith("/libuml_vk_host.so"):
+            declared.add(entry)
+    return declared
+
+
 def check_notice_uml_consistency(
     archive: zipfile.ZipFile,
     *,
     include_full_profile: bool = False,
     qa_full_only: bool = False,
+    include_gpu_backend: bool = False,
+    qa_gpu_only: bool = False,
 ) -> list[Problem]:
     """assets/NOTICE.UML's declared UML lane <-> the APK's shipped entries.
 
     W1-04 (R-08, 2026-11-22): the notice says "Shipped bytes and this notice
     must never disagree", so the fullpkg smoke enforces exactly that, in both
-    directions. When `include_full_profile` is True (or full-profile entries are
-    present in the APK), the full-profile libraries must also agree with
-    NOTICE.UML.
+    directions. When `include_full_profile` or `include_gpu_backend` is True,
+    the corresponding optional QA libraries must also agree with NOTICE.UML.
     """
     problems: list[Problem] = []
     names = set(archive.namelist())
@@ -419,20 +443,37 @@ def check_notice_uml_consistency(
         return problems
     declared_libs, declared_tars = parse_notice_uml_entries(text)
     declared_full = parse_notice_uml_full_entries(text)
+    declared_gpu = parse_notice_uml_gpu_entries(text)
     full_shipped = {
         entry for entry in names
         if _APK_UML_LIB_ENTRY.match(entry) and "_full.so" in entry
     }
     check_full = include_full_profile or bool(full_shipped) or (FULL_MANIFEST_ENTRY in names)
-    if qa_full_only:
-        mandatory_qa = {
-            LIB_DIR + n for n in (REQUIRED_FULL_NAMES + REQUIRED_NET_HELPER_NAMES)
-        }
+    if qa_gpu_only:
+        mandatory_gpu = {LIB_DIR + n for n in REQUIRED_GPU_BACKEND_NAMES}
         shipped = {
             entry for entry in names
             if _APK_UML_LIB_ENTRY.match(entry)
         }
-        declared_all_libs = declared_libs | declared_full
+        declared_all_libs = declared_libs | declared_gpu | (declared_full if include_full_profile else set())
+        declared = mandatory_gpu | (declared_all_libs & shipped)
+        for missing_decl in sorted(mandatory_gpu - declared_gpu):
+            problems.append(Problem(
+                missing_decl,
+                f"required for --qa-gpu-backend but not declared by {NOTICE_UML_ENTRY}",
+                code="MANIFEST_APK_MISMATCH",
+            ))
+    elif qa_full_only:
+        mandatory_qa = {
+            LIB_DIR + n for n in (REQUIRED_FULL_NAMES + REQUIRED_NET_HELPER_NAMES)
+        }
+        if include_gpu_backend:
+            mandatory_qa |= {LIB_DIR + n for n in REQUIRED_GPU_BACKEND_NAMES}
+        shipped = {
+            entry for entry in names
+            if _APK_UML_LIB_ENTRY.match(entry)
+        }
+        declared_all_libs = declared_libs | declared_full | (declared_gpu if include_gpu_backend else set())
         # In --qa-full-profile mode, full-profile + net-helper libs are required
         # in both NOTICE.UML and the APK; co-shipped fast-profile libs (in a
         # dual-profile fullpkg APK) are allowed whenever NOTICE.UML declares them.
@@ -449,6 +490,8 @@ def check_notice_uml_consistency(
         shipped.update(names & {FULLPKG_ROOTFS_TAR})
         if check_full:
             declared = declared | declared_full
+        if include_gpu_backend:
+            declared = declared | declared_gpu
     for entry in sorted(declared - names):
         problems.append(Problem(
             entry,
@@ -600,6 +643,308 @@ def _detect_forbidden_full_profile_entries(names: set[str]) -> list[Problem]:
     return forbidden
 
 
+def _detect_forbidden_gpu_backend_entries(names: set[str]) -> list[Problem]:
+    """Standard/release builds must never carry uml-vk-host-arm64 QA GPU artifacts."""
+    forbidden: list[Problem] = []
+    if GPU_BACKEND_MANIFEST_ENTRY in names:
+        forbidden.append(Problem(
+            GPU_BACKEND_MANIFEST_ENTRY,
+            "uml-vk-host-arm64 GPU backend accounting manifest is restricted to isolated QA builds "
+            "(rebuild without -Porchestella.uml.gpuBackendDir)",
+            code="GPU_BACKEND_FORBIDDEN",
+        ))
+    for entry in sorted(names):
+        if _GPU_BACKEND_LIB_ENTRY.match(entry):
+            forbidden.append(Problem(
+                entry,
+                "uml-vk-host-arm64 GPU backend binary is restricted to isolated QA builds",
+                code="GPU_BACKEND_FORBIDDEN",
+            ))
+    return forbidden
+
+
+def _parse_gpu_backend_pin_from_source(pin_source: Path) -> str:
+    text = pin_source.read_text(encoding="utf-8")
+    for match in _PIN_SOURCE_LINE_RE.finditer(text):
+        if match.group(2) == "uml-vk-host":
+            return match.group(1).lower()
+    raise ValueError(f"pin source {pin_source} is missing GPU backend pin for 'uml-vk-host'")
+
+
+def _parse_gpu_backend_pin_from_lock(gpu_lock: Path) -> str:
+    data = json.loads(gpu_lock.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"gpu lock {gpu_lock} must be a JSON object")
+    host_binary = data.get("host_binary")
+    raw = host_binary.get("sha256") if isinstance(host_binary, dict) else data.get("sha256")
+    if not isinstance(raw, str) or len(raw) != 64 or any(c not in string.hexdigits for c in raw):
+        raise ValueError(f"gpu lock {gpu_lock} is missing a valid 64-hex host_binary.sha256")
+    return raw.lower()
+
+
+def check_elf64_gpu_backend_binary(data: bytes, entry: str) -> list[Problem]:
+    """Pure-Python fail-closed ELF64 AArch64 16 KB PT_LOAD + RELRO + BIND_NOW + DT_NEEDED audit."""
+    problems: list[Problem] = []
+    if len(data) < 64 or data[0:4] != b"\x7fELF":
+        return [Problem(entry, "not a valid ELF binary", code="ELF_16KB_UNALIGNED")]
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class != 2 or ei_data != 1:
+        return [Problem(
+            entry,
+            f"expected 64-bit little-endian ELF (class=2, data=1), got class={ei_class} data={ei_data}",
+            code="ELF_16KB_UNALIGNED",
+        )]
+    (
+        _e_ident, _e_type, e_machine, _e_version, _e_entry,
+        e_phoff, e_shoff, _e_flags, _e_ehsize, e_phentsize, e_phnum,
+        e_shentsize, e_shnum, _e_shstrndx,
+    ) = struct.unpack_from("<16sHHIQQQIHHHHHH", data, 0)
+    if e_machine != 183:
+        return [Problem(
+            entry,
+            f"expected EM_AARCH64 (183), got e_machine={e_machine}",
+            code="ELF_16KB_UNALIGNED",
+        )]
+    if e_phnum == 0 or e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(data):
+        return [Problem(entry, "missing or truncated ELF64 program header table", code="ELF_16KB_UNALIGNED")]
+
+    pt_loads: list[tuple[int, int, int, int]] = []  # (p_offset, p_vaddr, p_filesz, p_align)
+    pt_dynamic: tuple[int, int] | None = None
+    has_gnu_relro = False
+
+    for index in range(e_phnum):
+        ph_off = e_phoff + index * e_phentsize
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, ph_off
+        )
+        if p_type == 1:  # PT_LOAD
+            pt_loads.append((p_offset, p_vaddr, p_filesz, p_align))
+            is_pow2 = p_align > 0 and (p_align & (p_align - 1)) == 0
+            if (
+                p_align < 16384
+                or (p_align % 16384) != 0
+                or not is_pow2
+                or (p_vaddr % 16384) != (p_offset % 16384)
+            ):
+                problems.append(Problem(
+                    entry,
+                    f"PT_LOAD[{index}] violates 16 KB power-of-two alignment: p_align={p_align}, "
+                    f"p_vaddr=0x{p_vaddr:x}, p_offset=0x{p_offset:x}",
+                    code="ELF_16KB_UNALIGNED",
+                ))
+        elif p_type == 2:  # PT_DYNAMIC
+            pt_dynamic = (p_offset, p_filesz)
+        elif p_type == 0x6474E552:  # PT_GNU_RELRO
+            has_gnu_relro = True
+
+    if not pt_loads:
+        problems.append(Problem(entry, "ELF64 contains no PT_LOAD segments", code="ELF_16KB_UNALIGNED"))
+    if not has_gnu_relro:
+        problems.append(Problem(entry, "ELF64 is missing PT_GNU_RELRO segment", code="ELF_16KB_UNALIGNED"))
+
+    # Fail-closed PT_DYNAMIC parsing (required for BIND_NOW and DT_NEEDED audit).
+    if pt_dynamic is None:
+        problems.append(Problem(
+            entry,
+            "ELF64 is missing PT_DYNAMIC segment; cannot audit BIND_NOW or DT_NEEDED",
+            code="ELF_MISSING_DYNAMIC",
+        ))
+        return problems
+    dyn_off, dyn_size = pt_dynamic
+    if dyn_size < 16 or dyn_off + dyn_size > len(data):
+        problems.append(Problem(
+            entry,
+            f"ELF64 PT_DYNAMIC is truncated or out of bounds (offset=0x{dyn_off:x}, size={dyn_size})",
+            code="ELF_MISSING_DYNAMIC",
+        ))
+        return problems
+
+    dyn_entries: list[tuple[int, int]] = []
+    for pos in range(dyn_off, dyn_off + dyn_size - 15, 16):
+        d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+        if d_tag == 0:
+            break
+        dyn_entries.append((d_tag, d_val))
+
+    if not dyn_entries:
+        problems.append(Problem(
+            entry,
+            "ELF64 PT_DYNAMIC contains no dynamic entries; cannot audit BIND_NOW or DT_NEEDED",
+            code="ELF_MISSING_DYNAMIC",
+        ))
+        return problems
+
+    strtab_bytes: bytes | None = None
+    strtab_vaddr: int | None = None
+    strtab_size: int | None = None
+    needed_offsets: list[int] = []
+    has_bind_now = False
+    for d_tag, d_val in dyn_entries:
+        if d_tag == 1:  # DT_NEEDED
+            needed_offsets.append(d_val)
+        elif d_tag == 5:  # DT_STRTAB
+            strtab_vaddr = d_val
+        elif d_tag == 10:  # DT_STRSZ
+            strtab_size = d_val
+        elif d_tag == 24:  # DT_BIND_NOW
+            has_bind_now = True
+        elif d_tag == 30 and (d_val & 0x8):  # DT_FLAGS & DF_BIND_NOW
+            has_bind_now = True
+        elif d_tag == 0x6FFFFFFB and (d_val & 0x1):  # DT_FLAGS_1 & DF_1_NOW
+            has_bind_now = True
+
+    if not has_bind_now:
+        problems.append(Problem(
+            entry,
+            "ELF64 is missing BIND_NOW (require DT_BIND_NOW, DT_FLAGS:DF_BIND_NOW, or DT_FLAGS_1:DF_1_NOW)",
+            code="ELF_NO_BIND_NOW",
+        ))
+
+    if strtab_vaddr is not None:
+        for p_offset, p_vaddr, p_filesz, _p_align in pt_loads:
+            if p_vaddr <= strtab_vaddr < p_vaddr + p_filesz:
+                file_off = p_offset + (strtab_vaddr - p_vaddr)
+                max_len = (p_offset + p_filesz) - file_off
+                length = min(strtab_size, max_len) if (strtab_size and strtab_size > 0) else max_len
+                if file_off + length <= len(data):
+                    strtab_bytes = data[file_off:file_off + length]
+                break
+
+    if strtab_bytes is None and e_shoff > 0 and e_shnum > 0 and e_shentsize >= 64:
+        sh_end = e_shoff + e_shnum * e_shentsize
+        if sh_end <= len(data):
+            sections = [
+                struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + idx * e_shentsize)
+                for idx in range(e_shnum)
+            ]
+            for sec in sections:
+                sh_type = sec[1]
+                if sh_type == 6:  # SHT_DYNAMIC
+                    sh_link = sec[6]
+                    if 0 <= sh_link < len(sections):
+                        link_sec = sections[sh_link]
+                        l_off, l_size = link_sec[4], link_sec[5]
+                        if l_off + l_size <= len(data):
+                            strtab_bytes = data[l_off:l_off + l_size]
+                    break
+
+    if strtab_bytes is None:
+        problems.append(Problem(
+            entry,
+            "ELF64 DT_STRTAB cannot be resolved via PT_LOAD or SHT_STRTAB; refusing to skip DT_NEEDED audit",
+            code="FORBIDDEN_DT_NEEDED",
+        ))
+        return problems
+
+    for off in needed_offsets:
+        if off < 0 or off >= len(strtab_bytes):
+            problems.append(Problem(
+                entry,
+                f"ELF64 DT_NEEDED string offset {off} out of DT_STRTAB bounds ({len(strtab_bytes)})",
+                code="FORBIDDEN_DT_NEEDED",
+            ))
+            continue
+        end = strtab_bytes.find(b"\x00", off)
+        if end == -1:
+            problems.append(Problem(
+                entry,
+                f"ELF64 DT_NEEDED entry at offset {off} is not NUL-terminated",
+                code="FORBIDDEN_DT_NEEDED",
+            ))
+            continue
+        lib_name = strtab_bytes[off:end].decode("utf-8", errors="replace")
+        if lib_name not in ALLOWED_GPU_DT_NEEDED:
+            problems.append(Problem(
+                entry,
+                f"forbidden DT_NEEDED {lib_name!r} (only {sorted(ALLOWED_GPU_DT_NEEDED)} allowed)",
+                code="FORBIDDEN_DT_NEEDED",
+            ))
+    return problems
+
+
+def _check_gpu_backend_manifest_and_binary(
+    archive: zipfile.ZipFile,
+    names: set[str],
+    *,
+    pin_source: Path | None = None,
+    gpu_lock: Path | None = None,
+) -> tuple[list[Problem], list[Verified]]:
+    problems: list[Problem] = []
+    verified: list[Verified] = []
+    gpu_problems, gpu_verified, gpu_present = reconcile_manifest(
+        archive, GPU_BACKEND_MANIFEST_ENTRY, REQUIRED_GPU_BACKEND_NAMES
+    )
+    problems.extend(_classify_manifest_problems(gpu_problems))
+    verified.extend(gpu_verified)
+    if not gpu_present:
+        problems.append(Problem(
+            GPU_BACKEND_MANIFEST_ENTRY,
+            f"missing GPU backend accounting manifest {GPU_BACKEND_MANIFEST_ENTRY}",
+            code="MISSING_PAYLOAD",
+        ))
+    else:
+        try:
+            text = archive.read(GPU_BACKEND_MANIFEST_ENTRY).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            problems.append(Problem(
+                GPU_BACKEND_MANIFEST_ENTRY, f"unreadable manifest: {exc}", code="MANIFEST_APK_MISMATCH"
+            ))
+            text = ""
+        if text:
+            profile_headers = [
+                m.group(1)
+                for raw in text.splitlines()
+                if (m := _FULL_PROFILE_HEADER_RE.match(raw.strip())) is not None
+            ]
+            if profile_headers != ["uml-vk-host-arm64"]:
+                problems.append(Problem(
+                    GPU_BACKEND_MANIFEST_ENTRY,
+                    f"expected exactly one '# profile=uml-vk-host-arm64' header in "
+                    f"{GPU_BACKEND_MANIFEST_ENTRY}; got {profile_headers!r}",
+                    code="MANIFEST_APK_MISMATCH",
+                ))
+            digests, _ = parse_manifest(text, GPU_BACKEND_MANIFEST_ENTRY)
+            allowed = set(REQUIRED_GPU_BACKEND_NAMES)
+            for extra_name in sorted(set(digests) - allowed):
+                problems.append(Problem(
+                    extra_name,
+                    f"unexpected entry {extra_name!r} inside {GPU_BACKEND_MANIFEST_ENTRY} "
+                    f"(only {REQUIRED_GPU_BACKEND_NAMES} allowed)",
+                    code="MANIFEST_APK_MISMATCH",
+                ))
+            manifest_sha = digests.get("libuml_vk_host.so")
+            if pin_source is not None:
+                expected_pin = _parse_gpu_backend_pin_from_source(pin_source)
+                if manifest_sha is None or manifest_sha != expected_pin:
+                    problems.append(Problem(
+                        GPU_BACKEND_MANIFEST_ENTRY,
+                        f"manifest pin for 'libuml_vk_host.so' ({manifest_sha}) does not match "
+                        f"source pin ({expected_pin})",
+                        code="MANIFEST_APK_MISMATCH",
+                    ))
+            if gpu_lock is not None:
+                expected_lock_sha = _parse_gpu_backend_pin_from_lock(gpu_lock)
+                if manifest_sha is None or manifest_sha != expected_lock_sha:
+                    problems.append(Problem(
+                        GPU_BACKEND_MANIFEST_ENTRY,
+                        f"manifest pin for 'libuml_vk_host.so' ({manifest_sha}) does not match "
+                        f"gpu lock ({expected_lock_sha})",
+                        code="MANIFEST_APK_MISMATCH",
+                    ))
+
+    host_entry = LIB_DIR + "libuml_vk_host.so"
+    if host_entry in names:
+        problems.extend(check_elf64_gpu_backend_binary(archive.read(host_entry), host_entry))
+    elif not gpu_present:
+        problems.append(Problem(
+            host_entry,
+            f"GPU backend native binary {host_entry} is missing from the APK",
+            code="MISSING_PAYLOAD",
+        ))
+    return problems, verified
+
+
 def _parse_full_profile_pins_from_source(pin_source: Path) -> dict[str, str]:
     text = pin_source.read_text(encoding="utf-8")
     raw_pins: dict[str, str] = {}
@@ -680,6 +1025,8 @@ def _check_qa_full_profile(
     names: set[str],
     require_attribution_closed: bool,
     pin_source: Path | None = None,
+    require_gpu_backend: bool = False,
+    gpu_lock: Path | None = None,
 ) -> Result:
     problems: list[Problem] = []
     verified: list[Verified] = []
@@ -701,8 +1048,20 @@ def _check_qa_full_profile(
             "missing UML net-helper manifest " + NET_HELPER_MANIFEST_ENTRY,
             code="MISSING_PAYLOAD",
         ))
+    if require_gpu_backend:
+        gpu_problems, gpu_verified = _check_gpu_backend_manifest_and_binary(
+            archive, names, pin_source=pin_source, gpu_lock=gpu_lock
+        )
+        problems.extend(gpu_problems)
+        verified.extend(gpu_verified)
+    else:
+        problems.extend(_detect_forbidden_gpu_backend_entries(names))
     problems.extend(check_notice_uml_consistency(
-        archive, include_full_profile=True, qa_full_only=True))
+        archive,
+        include_full_profile=True,
+        qa_full_only=True,
+        include_gpu_backend=require_gpu_backend,
+    ))
     notice_open_items = _read_notice_uml_open_items(archive)
     if require_attribution_closed:
         problems.extend(check_release_attribution_closed(
@@ -713,7 +1072,41 @@ def _check_qa_full_profile(
         verified=verified,
         notice_open_items=notice_open_items,
         failure_codes=sorted({p.code for p in problems if p.code}),
-        verified_scope="qa-uml-full-profile",
+        verified_scope="qa-uml-full-profile+gpu" if require_gpu_backend else "qa-uml-full-profile",
+    )
+
+
+def _check_qa_gpu_backend(
+    archive: zipfile.ZipFile,
+    names: set[str],
+    *,
+    require_full_profile: bool = False,
+    pin_source: Path | None = None,
+    gpu_lock: Path | None = None,
+) -> Result:
+    problems: list[Problem] = []
+    verified: list[Verified] = []
+    gpu_problems, gpu_verified = _check_gpu_backend_manifest_and_binary(
+        archive, names, pin_source=pin_source, gpu_lock=gpu_lock
+    )
+    problems.extend(gpu_problems)
+    verified.extend(gpu_verified)
+    if not require_full_profile:
+        problems.extend(_detect_forbidden_full_profile_entries(names))
+    problems.extend(check_notice_uml_consistency(
+        archive,
+        include_full_profile=require_full_profile,
+        include_gpu_backend=True,
+        qa_gpu_only=True,
+    ))
+    notice_open_items = _read_notice_uml_open_items(archive)
+    return Result(
+        status="fail" if problems else "ok",
+        problems=problems,
+        verified=verified,
+        notice_open_items=notice_open_items,
+        failure_codes=sorted({p.code for p in problems if p.code}),
+        verified_scope="qa-uml-gpu-backend",
     )
 
 
@@ -725,16 +1118,34 @@ def check_apk(
     require_full_profile: bool = False,
     qa_full_profile: bool = False,
     pin_source: Path | None = None,
+    require_gpu_backend: bool = False,
+    qa_gpu_backend: bool = False,
+    gpu_lock: Path | None = None,
 ) -> Result:
     """The artifact-level verdict: ok / skip / fail (error is the caller's)."""
     problems: list[Problem] = []
     verified: list[Verified] = []
     notice_open_items: list[str] = []
+    allow_gpu_backend = require_gpu_backend or qa_gpu_backend
     with zipfile.ZipFile(apk) as archive:
         names = set(archive.namelist())
         if qa_full_profile:
             return _check_qa_full_profile(
-                archive, names, require_attribution_closed, pin_source=pin_source)
+                archive,
+                names,
+                require_attribution_closed,
+                pin_source=pin_source,
+                require_gpu_backend=allow_gpu_backend,
+                gpu_lock=gpu_lock,
+            )
+        if qa_gpu_backend and not fullpkg and not require_payload:
+            return _check_qa_gpu_backend(
+                archive,
+                names,
+                require_full_profile=require_full_profile,
+                pin_source=pin_source,
+                gpu_lock=gpu_lock,
+            )
 
         fast_problems, fast_verified, fast_present = reconcile_manifest(
             archive, FAST_MANIFEST_ENTRY, REQUIRED_FAST_NAMES)
@@ -756,6 +1167,15 @@ def check_apk(
                 problems.append(_missing_full_manifest_problem(fast_present, names))
         else:
             problems.extend(_detect_forbidden_full_profile_entries(names))
+
+        if allow_gpu_backend:
+            gpu_problems, gpu_verified = _check_gpu_backend_manifest_and_binary(
+                archive, names, pin_source=pin_source, gpu_lock=gpu_lock
+            )
+            problems.extend(gpu_problems)
+            verified.extend(gpu_verified)
+        else:
+            problems.extend(_detect_forbidden_gpu_backend_entries(names))
 
         if fullpkg:
             pvm_problems, pvm_verified = check_pvm_manifest(archive)
@@ -803,6 +1223,7 @@ def check_apk(
                 archive,
                 include_full_profile=require_full_profile,
                 qa_full_only=False,
+                include_gpu_backend=allow_gpu_backend,
             ))
             notice_open_items = _read_notice_uml_open_items(archive)
             if require_attribution_closed:
@@ -842,6 +1263,7 @@ def check_apk(
         and not net_present
         and not full_present
         and not require_full_profile
+        and not allow_gpu_backend
         and not require_attribution_closed
         and not problems
     ):
@@ -1373,6 +1795,104 @@ def run_selftest() -> int:
             }), "--qa-full-profile"],
             "1", "MANIFEST_APK_MISMATCH",
         ))
+        # W04-07 GPU backend selftest cases: valid 16 KB AArch64 ELF64 + isolation + ELF guards.
+        def _selftest_elf64(
+            align: int = 16384,
+            needed: tuple[str, ...] = ("libc.so", "libdl.so"),
+            bind_now: bool = True,
+        ) -> bytes:
+            st = bytearray(b"\x00")
+            offs = []
+            for lib in needed:
+                offs.append(len(st))
+                st.extend(lib.encode("utf-8") + b"\x00")
+            st_off, dyn_off = 512, 1024
+            dyn = [(5, st_off), (10, len(st))]
+            if bind_now:
+                dyn.append((0x6FFFFFFB, 0x1))  # DT_FLAGS_1 = DF_1_NOW
+            dyn += [(1, o) for o in offs] + [(0, 0)]
+            dyn_b = b"".join(struct.pack("<qQ", t, v) for t, v in dyn)
+            sz = dyn_off + len(dyn_b)
+            ph = b"".join([
+                struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, sz, sz, align),
+                struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn_b), len(dyn_b), 8),
+                struct.pack("<IIQQQQQQ", 0x6474E552, 4, dyn_off, dyn_off, dyn_off, len(dyn_b), len(dyn_b), 1),
+            ])
+            eh = struct.pack(
+                "<16sHHIQQQIHHHHHH",
+                b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8,
+                3, 183, 1, 0, 64, 0, 0, 64, 56, 3, 0, 0, 0,
+            )
+            buf = bytearray(sz)
+            buf[0:len(eh)] = eh
+            buf[64:64 + len(ph)] = ph
+            buf[st_off:st_off + len(st)] = st
+            buf[dyn_off:dyn_off + len(dyn_b)] = dyn_b
+            return bytes(buf)
+
+        vk_ok = _selftest_elf64()
+        vk_4k = _selftest_elf64(align=4096)
+        vk_dt = _selftest_elf64(needed=("libc.so", "libvulkan.so"))
+        vk_nobind = _selftest_elf64(bind_now=False)
+        gpu_notice = (
+            "uml-vk-host-arm64 optional QA GPU backend\n"
+            "-----------------------------------------\n"
+            f"ships {LIB_DIR}libuml_vk_host.so\n"
+        ).encode("utf-8")
+        gpu_manifest_ok = (
+            "# profile=uml-vk-host-arm64\n"
+            f"{hashlib.sha256(vk_ok).hexdigest()}  libuml_vk_host.so\n"
+        ).encode("utf-8")
+        cases.append((
+            "ok-qa-gpu-backend",
+            ["--apk", apk("qa_gpu_ok.apk", {
+                LIB_DIR + "libuml_vk_host.so": vk_ok,
+                GPU_BACKEND_MANIFEST_ENTRY: gpu_manifest_ok,
+                NOTICE_UML_ENTRY: gpu_notice,
+            }), "--qa-gpu-backend"],
+            "0", "UML_QA_GPU_BACKEND_GATE_OK",
+        ))
+        cases.append((
+            "fail-auto-forbids-stray-gpu-backend",
+            ["--apk", apk("stray_gpu.apk", {LIB_DIR + "libuml_vk_host.so": vk_ok})],
+            "1", "GPU_BACKEND_FORBIDDEN",
+        ))
+        cases.append((
+            "fail-qa-gpu-backend-4kb",
+            ["--apk", apk("qa_gpu_4kb.apk", {
+                LIB_DIR + "libuml_vk_host.so": vk_4k,
+                GPU_BACKEND_MANIFEST_ENTRY: (
+                    "# profile=uml-vk-host-arm64\n"
+                    f"{hashlib.sha256(vk_4k).hexdigest()}  libuml_vk_host.so\n"
+                ).encode("utf-8"),
+                NOTICE_UML_ENTRY: gpu_notice,
+            }), "--qa-gpu-backend"],
+            "1", "ELF_16KB_UNALIGNED",
+        ))
+        cases.append((
+            "fail-qa-gpu-backend-dt-needed-libvulkan",
+            ["--apk", apk("qa_gpu_dt.apk", {
+                LIB_DIR + "libuml_vk_host.so": vk_dt,
+                GPU_BACKEND_MANIFEST_ENTRY: (
+                    "# profile=uml-vk-host-arm64\n"
+                    f"{hashlib.sha256(vk_dt).hexdigest()}  libuml_vk_host.so\n"
+                ).encode("utf-8"),
+                NOTICE_UML_ENTRY: gpu_notice,
+            }), "--qa-gpu-backend"],
+            "1", "FORBIDDEN_DT_NEEDED",
+        ))
+        cases.append((
+            "fail-qa-gpu-backend-no-bind-now",
+            ["--apk", apk("qa_gpu_nobind.apk", {
+                LIB_DIR + "libuml_vk_host.so": vk_nobind,
+                GPU_BACKEND_MANIFEST_ENTRY: (
+                    "# profile=uml-vk-host-arm64\n"
+                    f"{hashlib.sha256(vk_nobind).hexdigest()}  libuml_vk_host.so\n"
+                ).encode("utf-8"),
+                NOTICE_UML_ENTRY: gpu_notice,
+            }), "--qa-gpu-backend"],
+            "1", "ELF_NO_BIND_NOW",
+        ))
 
         # Usage error: not a zip at all.
         not_zip = root / "not-a-zip.apk"
@@ -1439,9 +1959,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--qa-full-profile", action="store_true",
                         help="isolated QA check for full-smp-arm64 + net-helper + NOTICE.UML "
                              "without requiring QEMU/pVM fullpkg entries")
+    parser.add_argument("--require-gpu-backend", action="store_true",
+                        help="require the optional QA uml-vk-host-arm64 GPU backend "
+                             "(libuml_vk_host.so + uml-gpu-backend-v1.sha256 + 16 KB ELF/RELRO/DT_NEEDED)")
+    parser.add_argument("--qa-gpu-backend", action="store_true",
+                        help="isolated QA check for uml-vk-host-arm64 GPU backend + NOTICE.UML "
+                             "without requiring QEMU/pVM fullpkg entries")
+    parser.add_argument("--gpu-lock", type=Path,
+                        help="optional tools/uml-vk-host/uml-vk-host.lock.json to verify the "
+                             "shipped GPU backend digest against the build-input lock")
     parser.add_argument("--pin-source", type=Path,
                         help="optional UmlKernelAssets.java source file to verify full-profile "
-                             "pins against fake accounting manifests in QA mode")
+                             "or GPU backend pins against fake accounting manifests in QA mode")
     parser.add_argument("--json", type=Path, help="write a machine-readable result")
     parser.add_argument("--selftest", action="store_true",
                         help="run the built-in synthetic fixture cases and exit")
@@ -1455,10 +1984,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--require-release-attribution-closed requires --fullpkg")
     if args.qa_full_profile and args.fullpkg:
         parser.error("--qa-full-profile cannot be combined with --fullpkg")
-    if args.pin_source is not None and not (args.qa_full_profile or args.require_full_profile):
-        parser.error("--pin-source requires --qa-full-profile or --require-full-profile")
+    if args.qa_gpu_backend and args.fullpkg:
+        parser.error("--qa-gpu-backend cannot be combined with --fullpkg")
+    if args.pin_source is not None and not (
+        args.qa_full_profile or args.require_full_profile
+        or args.qa_gpu_backend or args.require_gpu_backend
+    ):
+        parser.error(
+            "--pin-source requires --qa-full-profile, --require-full-profile, "
+            "--qa-gpu-backend, or --require-gpu-backend"
+        )
+    if args.gpu_lock is not None and not (args.qa_gpu_backend or args.require_gpu_backend):
+        parser.error("--gpu-lock requires --qa-gpu-backend or --require-gpu-backend")
     if args.pin_source is not None and not args.pin_source.is_file():
         print(f"UML_PAYLOAD_GATE_ERROR pin source not found: {args.pin_source}", file=sys.stderr)
+        return 2
+    if args.gpu_lock is not None and not args.gpu_lock.is_file():
+        print(f"UML_PAYLOAD_GATE_ERROR gpu lock not found: {args.gpu_lock}", file=sys.stderr)
         return 2
     require_payload = args.require_payload or args.fullpkg
 
@@ -1475,8 +2017,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_full_profile=args.require_full_profile,
             qa_full_profile=args.qa_full_profile,
             pin_source=args.pin_source,
+            require_gpu_backend=args.require_gpu_backend,
+            qa_gpu_backend=args.qa_gpu_backend,
+            gpu_lock=args.gpu_lock,
         )
-    except (zipfile.BadZipFile, ValueError) as exc:
+    except (zipfile.BadZipFile, ValueError, json.JSONDecodeError) as exc:
         result = Result(status="error", reason=f"invalid input: {exc}")
         print(f"UML_PAYLOAD_GATE_ERROR {result.reason}", file=sys.stderr)
         _write_json(args.json, args, result)
@@ -1499,6 +2044,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                   f"for (scope={result.verified_scope}): {names}")
         elif args.qa_full_profile:
             print(f"UML_QA_FULL_PROFILE_GATE_OK scope={result.verified_scope}: {names}")
+        elif args.qa_gpu_backend:
+            print(f"UML_QA_GPU_BACKEND_GATE_OK scope={result.verified_scope}: {names}")
         else:
             print(f"UML_PAYLOAD_GATE_OK every accounted payload artifact is present "
                   f"and matches the in-APK manifest: {names}")
@@ -1547,6 +2094,8 @@ def _write_json(path: Path | None, args: argparse.Namespace, result: Result) -> 
                 "fullpkg": args.fullpkg,
                 "require_full_profile": args.require_full_profile,
                 "qa_full_profile": args.qa_full_profile,
+                "require_gpu_backend": args.require_gpu_backend,
+                "qa_gpu_backend": args.qa_gpu_backend,
                 "require_release_attribution_closed": args.require_release_attribution_closed,
                 "status": result.status,
                 "verified_scope": result.verified_scope,

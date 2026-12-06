@@ -25,6 +25,7 @@ import contextlib
 import hashlib
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -615,6 +616,11 @@ class NoticeUmlDeclarationTest(unittest.TestCase):
             declared_full,
         )
 
+    def test_real_repo_notice_declares_optional_gpu_backend_entries(self) -> None:
+        text = NOTICE_UML_ASSET.read_text(encoding="utf-8")
+        declared_gpu = gate.parse_notice_uml_gpu_entries(text)
+        self.assertEqual({LIB + "libuml_vk_host.so"}, declared_gpu)
+
     def test_real_repo_notice_surfaces_expected_open_items_without_spillover(self) -> None:
         text = NOTICE_UML_ASSET.read_text(encoding="utf-8")
         items = gate.find_notice_uml_open_items(text)
@@ -1048,6 +1054,278 @@ class FullProfilePayloadGateTest(unittest.TestCase):
             ])
         self.assertEqual(1, code)
         self.assertIn("MANIFEST_APK_MISMATCH", json.loads(out_pin.read_text(encoding="utf-8"))["failure_codes"])
+
+
+def _build_synthetic_aarch64_elf(
+    *,
+    pt_load_align: int = 16384,
+    pt_load_vaddr: int = 0,
+    pt_load_offset: int = 0,
+    include_relro: bool = True,
+    include_dynamic: bool = True,
+    include_strtab: bool = True,
+    bind_now_mode: str = "flags_1",  # "flags_1" | "flags" | "dt_bind_now" | "none"
+    dt_needed: tuple[str, ...] = ("libc.so", "libdl.so"),
+    e_machine: int = 183,
+) -> bytes:
+    """Construct a minimal valid ELF64 AArch64 shared/PIE image for unit tests."""
+    strtab = bytearray(b"\x00")
+    needed_offsets: list[int] = []
+    for name in dt_needed:
+        needed_offsets.append(len(strtab))
+        strtab.extend(name.encode("utf-8") + b"\x00")
+
+    strtab_offset = 512
+    dyn_offset = 1024
+    dyn_entries: list[tuple[int, int]] = []
+    if include_strtab:
+        dyn_entries.append((5, pt_load_vaddr + strtab_offset))   # DT_STRTAB
+        dyn_entries.append((10, len(strtab)))                    # DT_STRSZ
+    if bind_now_mode == "flags_1":
+        dyn_entries.append((0x6FFFFFFB, 0x1))                    # DT_FLAGS_1 = DF_1_NOW
+    elif bind_now_mode == "flags":
+        dyn_entries.append((30, 0x8))                            # DT_FLAGS = DF_BIND_NOW
+    elif bind_now_mode == "dt_bind_now":
+        dyn_entries.append((24, 0))                              # DT_BIND_NOW
+    for off in needed_offsets:
+        dyn_entries.append((1, off))                             # DT_NEEDED
+    dyn_entries.append((0, 0))                                   # DT_NULL
+    dyn_bytes = b"".join(struct.pack("<qQ", tag, val) for tag, val in dyn_entries)
+
+    total_size = dyn_offset + len(dyn_bytes)
+    phdrs: list[bytes] = [
+        # PT_LOAD
+        struct.pack(
+            "<IIQQQQQQ",
+            1, 5, pt_load_offset, pt_load_vaddr, pt_load_vaddr,
+            total_size, total_size, pt_load_align,
+        ),
+    ]
+    if include_dynamic:
+        phdrs.append(
+            # PT_DYNAMIC
+            struct.pack(
+                "<IIQQQQQQ",
+                2, 6, dyn_offset, pt_load_vaddr + dyn_offset, pt_load_vaddr + dyn_offset,
+                len(dyn_bytes), len(dyn_bytes), 8,
+            )
+        )
+    if include_relro:
+        phdrs.append(
+            # PT_GNU_RELRO
+            struct.pack(
+                "<IIQQQQQQ",
+                0x6474E552, 4, dyn_offset, pt_load_vaddr + dyn_offset, pt_load_vaddr + dyn_offset,
+                len(dyn_bytes), len(dyn_bytes), 1,
+            )
+        )
+
+    e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + (b"\x00" * 8)
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        e_ident,
+        3,           # ET_DYN
+        e_machine,   # EM_AARCH64 = 183
+        1,           # EV_CURRENT
+        0,           # e_entry
+        64,          # e_phoff
+        0,           # e_shoff
+        0,           # e_flags
+        64,          # e_ehsize
+        56,          # e_phentsize
+        len(phdrs),  # e_phnum
+        0,           # e_shentsize
+        0,           # e_shnum
+        0,           # e_shstrndx
+    )
+    buf = bytearray(total_size)
+    buf[0:len(ehdr)] = ehdr
+    phdr_blob = b"".join(phdrs)
+    buf[64:64 + len(phdr_blob)] = phdr_blob
+    buf[strtab_offset:strtab_offset + len(strtab)] = strtab
+    buf[dyn_offset:dyn_offset + len(dyn_bytes)] = dyn_bytes
+    return bytes(buf)
+
+
+class GpuBackendPayloadGateTest(unittest.TestCase):
+    """W04-07 optional QA GPU backend (libuml_vk_host.so) gate contracts."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.vk_host = _build_synthetic_aarch64_elf()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _apk(self, name: str, entries: dict[str, bytes]) -> Path:
+        apk = self.root / name
+        with zipfile.ZipFile(apk, "w") as archive:
+            for entry_name, payload in entries.items():
+                archive.writestr(entry_name, payload)
+        return apk
+
+    def _gpu_manifest(self, payload: bytes | None = None, profile: str = "uml-vk-host-arm64") -> bytes:
+        data = self.vk_host if payload is None else payload
+        return (
+            f"# profile={profile}\n"
+            "# qa_purpose=w0407\n"
+            "# vk_xml_tag=v1.4.309\n"
+            f"{_sha(data)}  libuml_vk_host.so\n"
+        ).encode("utf-8")
+
+    def _qa_gpu_entries(self, payload: bytes | None = None) -> dict[str, bytes]:
+        data = self.vk_host if payload is None else payload
+        return {
+            LIB + "libuml_vk_host.so": data,
+            "assets/uml-gpu-backend-v1.sha256": self._gpu_manifest(data),
+            NOTICE_UML_ENTRY: NOTICE_UML_ASSET.read_bytes(),
+        }
+
+    def test_standard_modes_forbid_leaked_gpu_backend_entries(self) -> None:
+        for label, entries in (
+            ("stray_so", {LIB + "libuml_vk_host.so": self.vk_host}),
+            ("stray_manifest", {"assets/uml-gpu-backend-v1.sha256": self._gpu_manifest()}),
+        ):
+            apk = self._apk(f"std_{label}.apk", entries)
+            out = self.root / f"std_{label}.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = gate.main(["--apk", str(apk), "--json", str(out)])
+            self.assertEqual(1, code, label)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertIn("GPU_BACKEND_FORBIDDEN", payload["failure_codes"], label)
+
+        base = FullpkgSmokeTest()
+        base.setUp()
+        try:
+            fullpkg_entries = base._fullpkg_entries()
+        finally:
+            base.tearDown()
+        fullpkg_entries[LIB + "libuml_vk_host.so"] = self.vk_host
+        fullpkg_entries["assets/uml-gpu-backend-v1.sha256"] = self._gpu_manifest()
+        out_fp = self.root / "leaked_gpu_fullpkg.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main([
+                "--apk", str(self._apk("leaked_gpu_fullpkg.apk", fullpkg_entries)),
+                "--fullpkg", "--json", str(out_fp),
+            ])
+        self.assertEqual(1, code)
+        self.assertIn("GPU_BACKEND_FORBIDDEN", json.loads(out_fp.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_passes_with_valid_16kb_elf_manifest_lock_and_notice(self) -> None:
+        lock_file = self.root / "uml-vk-host.lock.json"
+        lock_file.write_text(json.dumps({
+            "schema": 1,
+            "host_binary": {
+                "name": "libuml_vk_host.so",
+                "sha256": _sha(self.vk_host),
+                "license": "GPL-3.0-or-later",
+                "pt_load_align_min": 16384,
+            },
+        }), encoding="utf-8")
+        apk = self._apk("qa_gpu_ok.apk", self._qa_gpu_entries())
+        out = self.root / "qa_gpu_ok.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = gate.main([
+                "--apk", str(apk), "--qa-gpu-backend",
+                "--gpu-lock", str(lock_file), "--json", str(out),
+            ])
+        self.assertEqual(0, code, buf.getvalue())
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual("ok", payload["status"])
+        self.assertEqual("qa-uml-gpu-backend", payload["verified_scope"])
+        self.assertIn("UML_QA_GPU_BACKEND_GATE_OK", buf.getvalue())
+
+    def test_qa_gpu_backend_rejects_4kb_pt_load_alignment(self) -> None:
+        bad_elf = _build_synthetic_aarch64_elf(pt_load_align=4096)
+        apk = self._apk("qa_gpu_4kb.apk", self._qa_gpu_entries(bad_elf))
+        out = self.root / "qa_gpu_4kb.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        self.assertIn("ELF_16KB_UNALIGNED", json.loads(out.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_rejects_dt_needed_libvulkan(self) -> None:
+        bad_elf = _build_synthetic_aarch64_elf(dt_needed=("libc.so", "libvulkan.so"))
+        apk = self._apk("qa_gpu_dt_needed.apk", self._qa_gpu_entries(bad_elf))
+        out = self.root / "qa_gpu_dt_needed.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        self.assertIn("FORBIDDEN_DT_NEEDED", json.loads(out.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_rejects_tampered_sha256(self) -> None:
+        entries = self._qa_gpu_entries()
+        entries[LIB + "libuml_vk_host.so"] = _build_synthetic_aarch64_elf(dt_needed=("libc.so",))
+        apk = self._apk("qa_gpu_bad_sha.apk", entries)
+        out = self.root / "qa_gpu_bad_sha.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        self.assertIn("SHA256_MISMATCH", json.loads(out.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_rejects_non_power_of_two_pt_load_alignment(self) -> None:
+        bad_elf = _build_synthetic_aarch64_elf(pt_load_align=24576)
+        apk = self._apk("qa_gpu_non_pow2.apk", self._qa_gpu_entries(bad_elf))
+        out = self.root / "qa_gpu_non_pow2.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        self.assertIn("ELF_16KB_UNALIGNED", json.loads(out.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_rejects_missing_pt_dynamic_fail_closed(self) -> None:
+        bad_elf = _build_synthetic_aarch64_elf(include_dynamic=False)
+        apk = self._apk("qa_gpu_no_dyn.apk", self._qa_gpu_entries(bad_elf))
+        out = self.root / "qa_gpu_no_dyn.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual("fail", payload["status"])
+        self.assertTrue(payload["failure_codes"])
+
+    def test_qa_gpu_backend_rejects_unresolvable_dt_strtab_fail_closed(self) -> None:
+        bad_elf = _build_synthetic_aarch64_elf(include_strtab=False)
+        apk = self._apk("qa_gpu_no_strtab.apk", self._qa_gpu_entries(bad_elf))
+        out = self.root / "qa_gpu_no_strtab.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        self.assertIn("FORBIDDEN_DT_NEEDED", json.loads(out.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_rejects_missing_bind_now(self) -> None:
+        bad_elf = _build_synthetic_aarch64_elf(bind_now_mode="none")
+        apk = self._apk("qa_gpu_no_bind_now.apk", self._qa_gpu_entries(bad_elf))
+        out = self.root / "qa_gpu_no_bind_now.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+        self.assertEqual(1, code)
+        self.assertIn("ELF_NO_BIND_NOW", json.loads(out.read_text(encoding="utf-8"))["failure_codes"])
+
+    def test_qa_gpu_backend_accepts_all_standard_bind_now_encodings(self) -> None:
+        for mode in ("dt_bind_now", "flags", "flags_1"):
+            elf = _build_synthetic_aarch64_elf(
+                bind_now_mode=mode, dt_needed=("libc.so", "libdl.so", "liblog.so")
+            )
+            apk = self._apk(f"qa_gpu_bind_{mode}.apk", self._qa_gpu_entries(elf))
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = gate.main(["--apk", str(apk), "--qa-gpu-backend"])
+            self.assertEqual(0, code, f"BIND_NOW mode {mode} should pass")
+
+    def test_qa_gpu_backend_rejects_non_allowlisted_dt_needed(self) -> None:
+        for bad_lib in ("libfoo.so", "/vendor/lib64/libgpu.so"):
+            bad_elf = _build_synthetic_aarch64_elf(dt_needed=("libc.so", bad_lib))
+            apk = self._apk(f"qa_gpu_bad_dt_{abs(hash(bad_lib))}.apk", self._qa_gpu_entries(bad_elf))
+            out = self.root / f"qa_gpu_bad_dt_{abs(hash(bad_lib))}.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = gate.main(["--apk", str(apk), "--qa-gpu-backend", "--json", str(out)])
+            self.assertEqual(1, code, bad_lib)
+            self.assertIn(
+                "FORBIDDEN_DT_NEEDED",
+                json.loads(out.read_text(encoding="utf-8"))["failure_codes"],
+                bad_lib,
+            )
 
 
 if __name__ == "__main__":

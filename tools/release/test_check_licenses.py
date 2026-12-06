@@ -20,7 +20,37 @@ NOTICE_UML = (
     "UML engine components ship in the main APK. The written-offer text for "
     "the guest-runtime assets is guest-assets/SOURCE-OFFER.txt; the UML "
     "components ride the same written-offer channel.\n"
+    "Optional QA GPU backend: lib/arm64-v8a/libuml_vk_host.so using "
+    "KhronosGroup/Vulkan-Headers v1.4.309 (Apache-2.0 OR MIT).\n"
 )
+UML_BUILD_INPUTS = (
+    "schema=uml-build-inputs-1\n"
+    "gpu_backend_host_apk_entry=lib/arm64-v8a/libuml_vk_host.so\n"
+    "gpu_backend_vulkan_headers_repo=KhronosGroup/Vulkan-Headers\n"
+    "gpu_backend_vulkan_headers_tag=v1.4.309\n"
+)
+GPU_BACKEND_LOCK = {
+    "profile": "uml-vk-host-arm64",
+    "schema_version": 1,
+    "upstream_vulkan_headers": {
+        "repo": "https://github.com/KhronosGroup/Vulkan-Headers",
+        "tag": "v1.4.309",
+        "commit": "952f776f6573aafbb62ea717d871cd1d6816c387",
+        "license": "Apache-2.0 OR MIT",
+        "vk_xml_path": "registry/vk.xml",
+        "vk_xml_sha256": "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82",
+    },
+    "host_binary": {
+        "artifact_name": "uml-vk-host",
+        "apk_lib_name": "libuml_vk_host.so",
+        "license": "GPL-3.0-or-later",
+        "pt_load_align_min": 16384,
+        "require_relro": True,
+        "forbidden_dt_needed": ["libvulkan.so"],
+        "sha256": "",
+        "size_bytes": 0,
+    },
+}
 NOTICE_GUEST = (
     "The agent is statically linked with musl 1.2.6-r2.\n"
     "Musl pin: tools/phase5/guest-agent-inputs.lock.json.\n"
@@ -82,7 +112,7 @@ class LicenseCheckTests(unittest.TestCase):
         )
         write(self.root, "app/src/main/assets/NOTICE.QEMU", NOTICE_QEMU)
         write(self.root, "app/src/main/assets/NOTICE.UML", NOTICE_UML)
-        write(self.root, "app/src/main/assets/UML-BUILD-INPUTS", "schema=1\n")
+        write(self.root, "app/src/main/assets/UML-BUILD-INPUTS", UML_BUILD_INPUTS)
         write(self.root, "app/src/main/assets/UML-GPL-SOURCES.md", NOTICE_UML)
         write(self.root, "app/src/main/assets/NOTICE.GUEST-RUNTIME", NOTICE_GUEST)
         write(self.root, "app/src/main/assets/QEMU-GPL-SOURCES.md", NOTICE_QEMU)
@@ -124,6 +154,27 @@ class LicenseCheckTests(unittest.TestCase):
             "guest-assets/initramfs/init",
             "# SPDX-License-Identifier: GPL-3.0-or-later\n",
         )
+        write(
+            self.root,
+            "tools/uml-vk-host/uml-vk-host.lock.json",
+            json.dumps(GPU_BACKEND_LOCK),
+        )
+        for src_name in (
+            "uml_vk_host.c",
+            "uml_vk_host_cmd.inc",
+            "uml_vk_handles.h",
+            "uml_vk_handles.c",
+            "uml_vk_quota.h",
+            "uml_vk_quota.c",
+            "uml_vk_probe.h",
+            "uml_vk_probe.c",
+            "vk_remoting_proto.h",
+        ):
+            write(
+                self.root,
+                f"tools/uml-vk-host/src/{src_name}",
+                "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
+            )
         write(
             self.root,
             "tools/release/release_bundle_manifest.json",
@@ -225,6 +276,66 @@ class LicenseCheckTests(unittest.TestCase):
         self.assert_failure(
             self.run_check(),
             "FAIL  root LICENSE is the GNU GPL version 3 text",
+        )
+
+    def test_gpu_backend_lock_bad_license_fails(self) -> None:
+        bad = json.loads(json.dumps(GPU_BACKEND_LOCK))
+        bad["upstream_vulkan_headers"]["license"] = "Proprietary"
+        write(self.root, "tools/uml-vk-host/uml-vk-host.lock.json", json.dumps(bad))
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  uml-vk-host.lock.json locks Vulkan-Headers license",
+        )
+
+    def test_gpu_backend_lock_bad_alignment_fails(self) -> None:
+        bad = json.loads(json.dumps(GPU_BACKEND_LOCK))
+        bad["host_binary"]["pt_load_align_min"] = 4096
+        write(self.root, "tools/uml-vk-host/uml-vk-host.lock.json", json.dumps(bad))
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  uml-vk-host.lock.json enforces 16 KB PT_LOAD alignment",
+        )
+
+    def test_gpu_backend_lock_vk_xml_sha_mismatch_fails(self) -> None:
+        bad = json.loads(json.dumps(GPU_BACKEND_LOCK))
+        bad["upstream_vulkan_headers"]["vk_xml_sha256"] = "0" * 64
+        write(self.root, "tools/uml-vk-host/uml-vk-host.lock.json", json.dumps(bad))
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  uml-vk-host.lock.json locks registry/vk.xml sha256",
+        )
+
+    def test_gpu_backend_host_source_missing_spdx_fails(self) -> None:
+        write(self.root, "tools/uml-vk-host/src/uml_vk_host.c", "/* no spdx */\n")
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  project source carries GPL-3.0-or-later SPDX: tools/uml-vk-host/src/uml_vk_host.c",
+        )
+
+    def test_gpu_backend_auxiliary_src_missing_spdx_fails(self) -> None:
+        for rel in (
+            "tools/uml-vk-host/src/uml_vk_host_cmd.inc",
+            "tools/uml-vk-host/src/vk_remoting_proto.h",
+            "tools/uml-vk-host/src/uml_vk_quota.c",
+        ):
+            write(self.root, rel, "/* missing spdx */\n")
+            try:
+                self.assert_failure(
+                    self.run_check(),
+                    f"FAIL  project source carries GPL-3.0-or-later SPDX: {rel}",
+                )
+            finally:
+                write(self.root, rel, "/* SPDX-License-Identifier: GPL-3.0-or-later */\n")
+
+    def test_gpu_backend_missing_notice_attribution_fails(self) -> None:
+        write(
+            self.root,
+            "app/src/main/assets/NOTICE.UML",
+            "UML engine components ship in the main APK.\n",
+        )
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  app/src/main/assets/NOTICE.UML declares libuml_vk_host.so and Vulkan-Headers v1.4.309",
         )
 
 
