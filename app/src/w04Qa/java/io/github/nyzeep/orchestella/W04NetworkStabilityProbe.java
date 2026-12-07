@@ -199,7 +199,7 @@ final class W04NetworkStabilityProbe {
                     "python3 -c \"import socket; s = socket.create_connection(('1.1.1.1', 443), 4); s.close(); print('PUBLIC_TCP_OK')\" "
                     + "|| python3 -c \"import socket; s = socket.create_connection(('223.5.5.5', 443), 4); s.close(); print('PUBLIC_TCP_OK')\"",
                     10_000);
-            boolean ok = res.completed() && res.exitCode() == 0 && res.stdout().contains("PUBLIC_TCP_OK");
+            boolean ok = res.completed() && res.exitCode() == 0 && res.output().contains("PUBLIC_TCP_OK");
             probe.put("ok", ok).put("exit_code", res.exitCode()).put("completed", res.completed());
         } catch (Exception failure) {
             try {
