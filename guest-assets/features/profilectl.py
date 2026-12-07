@@ -1209,6 +1209,42 @@ class Controller:
         reason = "cpu-vulkan-rejected" if cpu_vk_seen else ("vulkan-probe-failed" if vk_broken else "no-gpu-channel")
         return self._software_desktop_graphics(reason)
 
+    def desktop_compositor_session_flag(self):
+        if not self.testing:
+            labwc_bin = Path("/usr/bin/labwc")
+            if labwc_bin.is_file() and os.access(str(labwc_bin), os.X_OK):
+                try:
+                    proc = subprocess.run(
+                        [str(labwc_bin), "--help"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        errors="replace",
+                        timeout=5,
+                        check=False,
+                    )
+                    output = proc.stdout or ""
+                    if re.search(r"(?:^|[\s,])(?:-S|--session)(?:[\s,=]|$)", output, re.M):
+                        return "-S"
+                    return "-s"
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        explicit = self.fixture.get("labwc_supports_session")
+        if isinstance(explicit, bool):
+            return "-S" if explicit else "-s"
+        try:
+            os_values = {}
+            for line in self.path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    os_values[k] = v.strip().strip('"')
+            if os_values.get("ID") == "ubuntu" and os_values.get("VERSION_ID") == "24.04":
+                return "-s"
+        except OSError:
+            pass
+        return "-S"
+
     def desktop_compositor_unit_body(self, graphics):
         lines = [
             "Environment=WLR_BACKENDS=headless\n",
@@ -1224,21 +1260,23 @@ class Controller:
                 lines.append("Environment=ORCHESTELLA_VK_TOKEN_FILE=%s\n" % graphics["vk_token_file"])
                 if graphics.get("vk_hostfs_dir"):
                     lines.append("Environment=ORCHESTELLA_VK_HOSTFS_DIR=%s\n" % graphics["vk_hostfs_dir"])
+        flag = self.desktop_compositor_session_flag()
         return self.user_service_body(
             "/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home
-            + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
+            + "/.config/labwc " + flag + " '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
             "".join(lines),
         )
 
     def ensure_desktop_compositor_unit(self, graphics, reload_if_changed=False):
+        body = self.desktop_compositor_unit_body(graphics)
         expected = "# Orchestella owned unit schema=%s\n%s" % (
             self.inputs()["units_version"],
-            self.desktop_compositor_unit_body(graphics),
+            body,
         )
         unit_path = self.path(self.home + "/.config/systemd/user/" + UNITS["desktop-labwc"][0])
         if unit_path.is_file() and not unit_path.is_symlink() and unit_path.read_text(encoding="utf-8") == expected:
             return False
-        self.user_unit(UNITS["desktop-labwc"][0], self.desktop_compositor_unit_body(graphics))
+        self.user_unit(UNITS["desktop-labwc"][0], body)
         if reload_if_changed:
             self.user_reload()
         return True

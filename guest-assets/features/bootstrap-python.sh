@@ -146,6 +146,9 @@ version="$(sed -n 's/^VERSION_ID=//p' "$ROOT/etc/os-release" | tr -d '"\047\r')"
 case "$distro:$version:$profile" in
     debian:13:*) ;;
     ubuntu:24.04:podman|ubuntu:24.04:code-server) ;;
+    ubuntu:24.04:desktop-labwc)
+        grep -Fqx 'runtime=uml' "$ROOT/var/lib/orchestella/provision/state" 2>/dev/null || failure unsupported-distro bootstrap
+        ;;
     *) failure unsupported-distro bootstrap ;;
 esac
 [ -n "$ROOT" ] || [ "$(uname -m)" = aarch64 ] || failure unsupported-architecture bootstrap

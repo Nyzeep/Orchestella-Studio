@@ -1364,7 +1364,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_A928998704926EE7
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_E2117292653AE2C0' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_4C2FBB366DAAC3F0' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -2576,6 +2576,42 @@ class Controller:
         reason = "cpu-vulkan-rejected" if cpu_vk_seen else ("vulkan-probe-failed" if vk_broken else "no-gpu-channel")
         return self._software_desktop_graphics(reason)
 
+    def desktop_compositor_session_flag(self):
+        if not self.testing:
+            labwc_bin = Path("/usr/bin/labwc")
+            if labwc_bin.is_file() and os.access(str(labwc_bin), os.X_OK):
+                try:
+                    proc = subprocess.run(
+                        [str(labwc_bin), "--help"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        errors="replace",
+                        timeout=5,
+                        check=False,
+                    )
+                    output = proc.stdout or ""
+                    if re.search(r"(?:^|[\s,])(?:-S|--session)(?:[\s,=]|$)", output, re.M):
+                        return "-S"
+                    return "-s"
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        explicit = self.fixture.get("labwc_supports_session")
+        if isinstance(explicit, bool):
+            return "-S" if explicit else "-s"
+        try:
+            os_values = {}
+            for line in self.path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    os_values[k] = v.strip().strip('"')
+            if os_values.get("ID") == "ubuntu" and os_values.get("VERSION_ID") == "24.04":
+                return "-s"
+        except OSError:
+            pass
+        return "-S"
+
     def desktop_compositor_unit_body(self, graphics):
         lines = [
             "Environment=WLR_BACKENDS=headless\n",
@@ -2591,21 +2627,23 @@ class Controller:
                 lines.append("Environment=ORCHESTELLA_VK_TOKEN_FILE=%s\n" % graphics["vk_token_file"])
                 if graphics.get("vk_hostfs_dir"):
                     lines.append("Environment=ORCHESTELLA_VK_HOSTFS_DIR=%s\n" % graphics["vk_hostfs_dir"])
+        flag = self.desktop_compositor_session_flag()
         return self.user_service_body(
             "/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home
-            + "/.config/labwc -S '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
+            + "/.config/labwc " + flag + " '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
             "".join(lines),
         )
 
     def ensure_desktop_compositor_unit(self, graphics, reload_if_changed=False):
+        body = self.desktop_compositor_unit_body(graphics)
         expected = "# Orchestella owned unit schema=%s\n%s" % (
             self.inputs()["units_version"],
-            self.desktop_compositor_unit_body(graphics),
+            body,
         )
         unit_path = self.path(self.home + "/.config/systemd/user/" + UNITS["desktop-labwc"][0])
         if unit_path.is_file() and not unit_path.is_symlink() and unit_path.read_text(encoding="utf-8") == expected:
             return False
-        self.user_unit(UNITS["desktop-labwc"][0], self.desktop_compositor_unit_body(graphics))
+        self.user_unit(UNITS["desktop-labwc"][0], body)
         if reload_if_changed:
             self.user_reload()
         return True
@@ -4079,7 +4117,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_E2117292653AE2C0
+ORCHESTELLA_FEATURE_4C2FBB366DAAC3F0
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
     cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_251B22C0F3EC085C' || return 1
@@ -4134,7 +4172,7 @@ ORCHESTELLA_FEATURE_E2117292653AE2C0
 ORCHESTELLA_FEATURE_251B22C0F3EC085C
     chmod 0644 "$1/usr/local/lib/orchestella/inputs.json.next" || return 1
     mv "$1/usr/local/lib/orchestella/inputs.json.next" "$1/usr/local/lib/orchestella/inputs.json" || return 1
-    cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_2E6BF988E31EC413' || return 1
+    cat > "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" <<'ORCHESTELLA_FEATURE_48C73A85707C3E37' || return 1
 #!/bin/sh
 # Bootstrap only Debian 13/Ubuntu 24.04 ARM64, after the mandatory baseline.
 # No init changes, host operations, service auto-enable, or unknown downloads.
@@ -4283,6 +4321,9 @@ version="$(sed -n 's/^VERSION_ID=//p' "$ROOT/etc/os-release" | tr -d '"\047\r')"
 case "$distro:$version:$profile" in
     debian:13:*) ;;
     ubuntu:24.04:podman|ubuntu:24.04:code-server) ;;
+    ubuntu:24.04:desktop-labwc)
+        grep -Fqx 'runtime=uml' "$ROOT/var/lib/orchestella/provision/state" 2>/dev/null || failure unsupported-distro bootstrap
+        ;;
     *) failure unsupported-distro bootstrap ;;
 esac
 [ -n "$ROOT" ] || [ "$(uname -m)" = aarch64 ] || failure unsupported-architecture bootstrap
@@ -4340,7 +4381,7 @@ fi
 cleanup
 trap - EXIT INT TERM HUP
 exit "$code"
-ORCHESTELLA_FEATURE_2E6BF988E31EC413
+ORCHESTELLA_FEATURE_48C73A85707C3E37
     chmod 0755 "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" "$1/usr/local/lib/orchestella/bootstrap-python.sh" || return 1
     cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_1D31A68781BAD5E5' || return 1
