@@ -124,6 +124,83 @@ public final class UmlDisplaySessionTest {
         expectRfbFirstFrameAfterShmFailure(true);
     }
 
+    @Test(timeout = 10_000)
+    public void activeTransportLabelReportsDashWhenDisconnectedAndSwitchesShmToZrleAsynchronously()
+            throws Exception {
+        ByteBuffer ring = createTestRing(2, 2);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0);
+
+        try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                for (int conn = 0; conn < 2; conn++) {
+                    try (Socket client = server.accept()) {
+                        client.setSoTimeout(5_000);
+                        DataInputStream in = new DataInputStream(client.getInputStream());
+                        DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                        String preamble = readAsciiLine(in);
+                        if (preamble.startsWith("ORCHESTELLA/DISPLAY-SHM 1 ")) {
+                            out.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                            sendShmNotify(out, 0, 1L);
+                            // Wait until client disconnects on switch to ZRLE.
+                            while (in.read() != -1) {
+                                // Drain input events if any.
+                            }
+                            continue;
+                        }
+                        if (preamble.equals("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n")) {
+                            serveMinimalRfbOnce(in, out);
+                            Thread.sleep(2_000L);
+                        }
+                    } catch (Exception ignored) {
+                        // Test teardown.
+                    }
+                }
+            }, "mock-shm-to-zrle-relay");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            AtomicBoolean preferShm = new AtomicBoolean(true);
+            RfbDisplayChannel.StreamConnector connector = () -> openLoopback(port);
+            UmlDisplaySession session = new UmlDisplaySession(
+                    new RfbDisplaySession(connector, TOKEN, () -> null, 0L, true, true, 60),
+                    gen -> new UmlShmDisplayChannel(connector, () -> region, TOKEN, gen),
+                    preferShm::get);
+            session.onGenerationObserved(GENERATION);
+            try {
+                // Disconnected session must report "—" so HUD never shows stale transport.
+                assertEquals("—", session.activeTransportLabel());
+
+                BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                session.registerFrameListener(received::offer);
+
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertTrue(session.isShmActive());
+                assertEquals("SHM", session.activeTransportLabel());
+                assertNotNull("expected initial SHM frame", received.poll(5, TimeUnit.SECONDS));
+
+                // Explicit switch from SHM -> ZRLE: RFB handshakes asynchronously.
+                received.clear();
+                preferShm.set(false);
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertEquals(UmlDisplaySession.ActiveTransport.RFB, session.activeTransport());
+                assertFalse(session.isShmActive());
+                assertFalse("explicit ZRLE switch must not mark SHM fallback", session.wasShmFallbackTriggered());
+
+                DisplayChannel.FrameData zrleFrame = received.poll(5, TimeUnit.SECONDS);
+                assertNotNull("expected ZRLE frame after switch", zrleFrame);
+                assertTrue(session.isConnected());
+                assertEquals("ZRLE", session.activeTransportLabel());
+            } finally {
+                session.close();
+                mockRelay.interrupt();
+            }
+        }
+    }
+
     private static void expectRfbFirstFrameAfterShmFailure(boolean connectShmFirst) throws Exception {
         CountDownLatch closeShm = new CountDownLatch(1);
         try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {

@@ -549,4 +549,65 @@ class InstanceDetailViewModelTest {
         vm.loadInstance(instance.id())
         assertEquals(1, emissions)
     }
+
+    @Test
+    fun disconnectedUmlDisplaySessionDoesNotMisreportRawRfbTransport() {
+        val rootVol = tempDir.resolve("debian-uml-disconnected-channel.raw")
+        Files.createFile(rootVol)
+        val instance = controller.create(
+            InstanceLifecycle.DistroReference("debian", "13"),
+            rootVol,
+            VmHardwareConfig.defaultConfig(),
+            InstanceUserConfig.defaultRoot(),
+            ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                StorageContract.RootVolumeFormat.RAW_SPARSE,
+            ),
+            "full-smp-arm64",
+        )
+        controller.beginProvisioning(instance.id())
+        controller.completeProvisioning(instance.id())
+        controller.start(instance.id())
+
+        val umlDisplayMatrix = FullLinuxContract.CapabilityMatrix.from(
+            io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.builder(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            )
+                .terminal(true)
+                .bridge(true)
+                .display(io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.DisplayTransport.RFB)
+                .build(),
+        )
+        val disconnectedUmlChannel = io.github.nyzeep.orchestella.UmlDisplaySession(
+            { throw IOException("not connected") },
+            "0".repeat(64),
+            { null },
+            null,
+            { true },
+        )
+        assertEquals("—", disconnectedUmlChannel.activeTransportLabel())
+        val runningSession = object : io.github.nyzeep.orchestella.ExecutionSession {
+            override fun waitFor(): Int = 0
+            override fun terminalInput(): java.io.OutputStream = java.io.ByteArrayOutputStream()
+            override fun terminalOutput(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun controlInput(): java.io.OutputStream = java.io.ByteArrayOutputStream()
+            override fun controlOutput(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun capabilityMatrix(): FullLinuxContract.CapabilityMatrix = umlDisplayMatrix
+            override fun kernelProfile(): String = "full-smp-arm64"
+            override fun displayChannel(): io.github.nyzeep.orchestella.runtime.contract.DisplayChannel =
+                disconnectedUmlChannel
+            override fun close() {}
+        }
+        val vm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeSessionProvider = { runningSession },
+            isolatedQaFullProfileEnabled = true,
+        )
+        val state = vm.loadInstance(instance.id())!!
+        assertFalse(state.unsupportedCapabilitiesSummary.contains("RFB 显示（Raw）"))
+        assertFalse(state.unsupportedCapabilitiesSummary.contains("SHM 共享内存显示"))
+    }
 }

@@ -374,9 +374,16 @@ class InstanceDetailViewModel(
             is UmlDisplaySession -> when (channel.activeTransportLabel()) {
                 "SHM" -> "SHM 共享内存显示"
                 "ZRLE" -> "RFB 显示（ZRLE）"
-                else -> "RFB 显示（Raw）"
+                "Raw" -> "RFB 显示（Raw）"
+                else -> matrix.graphicsBadge()
             }
-            is RfbDisplaySession -> if (channel.isExperimentalZrleEnabled) "RFB 显示（ZRLE）" else "RFB 显示（Raw）"
+            is RfbDisplaySession -> if (!channel.isConnected) {
+                matrix.graphicsBadge()
+            } else if (channel.isExperimentalZrleEnabled) {
+                "RFB 显示（ZRLE）"
+            } else {
+                "RFB 显示（Raw）"
+            }
             else -> if (liveSession.displayStatus().startsWith("display-shm")) {
                 "SHM 共享内存显示"
             } else {
