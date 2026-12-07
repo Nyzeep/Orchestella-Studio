@@ -67,6 +67,7 @@ public final class DesktopHudController {
     private final UiScheduler scheduler;
     private final Host host;
     private final Supplier<String> displayStatusSupplier;
+    private Supplier<String> encodingLabelSupplier;
     private final DesktopHudTextPlane textPlane = new DesktopHudTextPlane();
     private final LinearLayout hudContainer;
     private final DesktopHudOverlay hudOverlay;
@@ -82,7 +83,11 @@ public final class DesktopHudController {
         this.scheduler = scheduler;
         this.hudTextView = buildHudTextView(context);
         this.hudContainer = buildHudContainer(context);
-        this.hudContainer.addView(this.hudTextView);
+        this.hudContainer.addView(
+                this.hudTextView,
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
         this.hudOverlay = new DesktopHudOverlay(this.hudContainer, capabilityMatrix);
         this.textPlane.setGpuAccelerated(
                 capabilityMatrix != null && capabilityMatrix.supportsGpuAcceleration());
@@ -167,6 +172,30 @@ public final class DesktopHudController {
         textPlane.invalidate();
     }
 
+    /** Supplies live display transport/encoding label polled on each HUD refresh tick (W04-11 F-02). */
+    public void setEncodingLabelSupplier(Supplier<String> encodingLabelSupplier) {
+        this.encodingLabelSupplier = encodingLabelSupplier;
+    }
+
+    /** Pulls the latest transport/encoding label from {@link #encodingLabelSupplier} when changed. */
+    boolean syncEncodingLabelIfNeeded() {
+        if (encodingLabelSupplier == null || hudOverlay == null) {
+            return false;
+        }
+        String liveEncoding = encodingLabelSupplier.get();
+        if (liveEncoding == null || liveEncoding.trim().isEmpty()) {
+            return false;
+        }
+        String trimmed = liveEncoding.trim();
+        DesktopHudFormatter.RuntimeContext current = hudOverlay.getRuntimeContext();
+        if (current != null && trimmed.equals(current.encodingLabel())) {
+            return false;
+        }
+        hudOverlay.setEncodingLabel(trimmed);
+        textPlane.invalidate();
+        return true;
+    }
+
     /** Returns the currently active unified runtime capsule context, if configured. */
     public DesktopHudFormatter.RuntimeContext runtimeContext() {
         return hudOverlay != null ? hudOverlay.getRuntimeContext() : null;
@@ -177,13 +206,13 @@ public final class DesktopHudController {
         LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.HORIZONTAL);
         container.setGravity(Gravity.CENTER_VERTICAL);
-        container.setMinimumHeight(dp(context, 44));
+        container.setMinimumHeight(context.getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary));
         ThemeApplier.setRole(container, ThemeApplier.Role.PRESERVE);
 
         Oe3ColorTokens colors = resolveOe3Colors(context);
         GradientDrawable capsule = new GradientDrawable();
         capsule.setShape(GradientDrawable.RECTANGLE);
-        capsule.setCornerRadius(context.getResources().getDimension(R.dimen.oe_btn_pill_radius));
+        capsule.setCornerRadius(context.getResources().getDimension(R.dimen.oe_corner_md));
         int translucentFill = (colors.getSurfaceFloating() & 0x00FFFFFF) | (CAPSULE_FILL_ALPHA << 24);
         capsule.setColor(translucentFill);
         capsule.setStroke(Math.max(1, dp(context, 1)), colors.getDivider());
@@ -191,6 +220,7 @@ public final class DesktopHudController {
 
         container.setClickable(true);
         container.setFocusable(true);
+        container.setContentDescription(context.getString(R.string.desktop_hud_toggle_content_desc));
         int side = context.getResources().getDimensionPixelSize(R.dimen.oe_space_md);
         int vertical = context.getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
         container.setPadding(side, vertical, side, vertical);
@@ -205,6 +235,7 @@ public final class DesktopHudController {
         text.setTextColor(colors.getOnSurface());
         text.setTextSize(12f);
         text.setTypeface(OeLegacyViewStyle.monoTypeface(context));
+        text.setHorizontallyScrolling(false);
         text.setText("等待显示");
         return text;
     }
@@ -262,6 +293,7 @@ public final class DesktopHudController {
             if (isHudUpdating && surfaceView != null && !host.isFinishing()) {
                 // G-10：文案预组装 + diff 门控——状态串不变时复用缓存后缀，全文不变时
                 // 跳过 setText；节拍与最终文案内容与 pre-G-10 逐字节一致。
+                syncEncodingLabelIfNeeded();
                 String badgeText = hudOverlay.formatBadge(surfaceView.getHudBadgeInfo());
                 String fullText = textPlane.composeTickText(badgeText, displayStatusSupplier.get());
                 if (fullText != null && hudTextView != null) {

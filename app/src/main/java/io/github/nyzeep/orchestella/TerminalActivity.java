@@ -256,6 +256,7 @@ public class TerminalActivity extends ComponentActivity {
                 if (drawerLayout.isDrawerOpen(GravityCompat.END)) {
                     drawerLayout.closeDrawer(GravityCompat.END);
                 } else {
+                    refreshLiveRuntimeIdentity();
                     if (drawerPanel != null) {
                         drawerPanel.refresh();
                     }
@@ -427,6 +428,7 @@ public class TerminalActivity extends ComponentActivity {
             @Override
             public void onDrawerOpened(View drawerView) {
                 refreshDrawerPower();
+                refreshLiveRuntimeIdentity();
             }
         });
 
@@ -831,6 +833,7 @@ public class TerminalActivity extends ComponentActivity {
     protected void onResume() {
         super.onResume();
         terminalResumed = true;
+        refreshLiveRuntimeIdentity();
         if (terminalView != null) terminalView.setBellForeground(attachedHolder != null);
         if (terminalView != null && terminalView.getVisibility() == View.VISIBLE) {
             terminalView.post(() -> {
@@ -1028,6 +1031,42 @@ public class TerminalActivity extends ComponentActivity {
                 ? identity.getLabelWithGraphics()
                 : getString(R.string.terminal_drawer_disconnected_runtime, label,
                         getString(R.string.terminal_connection_disconnected)));
+    }
+
+    /**
+     * Re-projects the drawer subtitle and floating runtime chip from the latest live session
+     * (e.g. after async UML GPU probe settlement, fallback to llvmpipe, or session stop).
+     */
+    void refreshLiveRuntimeIdentity() {
+        if (drawerPanel == null || TextUtils.isEmpty(instanceId)) {
+            return;
+        }
+        InstanceLifecycle.Instance instance = null;
+        if (instanceStore != null) {
+            try {
+                instance = instanceStore.load(instanceId);
+            } catch (Exception ignored) {
+                // Best-effort lookup; live session matrix still supplies the runtime identity.
+            }
+        }
+        ExecutionSession liveSession = ExecutionSessionRegistry.get(instanceId);
+        if (liveSession != null) {
+            ExecutionStrategyPresentation.RuntimeIdentity identity =
+                    ExecutionStrategyPresentation.forInstance(instance, liveSession);
+            sessionRuntimeIdentity = identity;
+            PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
+            boolean connected = holder != null ? holder.isAlive() : terminalConnected;
+            drawerPanel.setRuntimeIdentitySubtitle(connected
+                    ? identity.getLabelWithGraphics()
+                    : getString(R.string.terminal_drawer_disconnected_runtime, identity.getLabel(),
+                            getString(R.string.terminal_connection_disconnected)));
+        } else {
+            updateRuntimeIdentity(instance, null, false);
+        }
+        TerminalSessionInstance active = multiManager != null
+                ? multiManager.getActiveSession(instanceId)
+                : null;
+        updateSessionChip(active);
     }
 
     private void showTerminalSession(PersistentTerminalSessionPool.SessionHolder holder, boolean consoleConnected) {

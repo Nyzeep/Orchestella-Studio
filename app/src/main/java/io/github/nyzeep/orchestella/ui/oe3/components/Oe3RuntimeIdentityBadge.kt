@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.R
@@ -18,7 +20,6 @@ import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.Execution
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
-import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
@@ -39,7 +40,7 @@ fun Oe3RuntimeIdentityBadge(
     val ink = ThemeColors.onColor(fill).oe3Color()
     Column(
         modifier = modifier
-            .background(fill.oe3Color(), Oe3Shapes.pill)
+            .background(fill.oe3Color(), RoundedCornerShape(22.dp))
             .heightIn(min = Oe3Sizes.sectionActionVisual)
             .padding(horizontal = Oe3Spacing.md, vertical = Oe3Spacing.xs),
         verticalArrangement = Arrangement.Center,

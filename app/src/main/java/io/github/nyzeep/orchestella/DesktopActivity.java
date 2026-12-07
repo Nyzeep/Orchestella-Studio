@@ -18,6 +18,9 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import androidx.activity.ComponentActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import com.google.android.material.button.MaterialButton;
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
@@ -81,6 +84,7 @@ public class DesktopActivity extends ComponentActivity
         hudController = new DesktopHudController(this, this,
                 () -> session != null ? session.displayStatus() : "实例未运行",
                 DesktopHudController.onHandler(uiHandler), matrix);
+        hudController.setEncodingLabelSupplier(this::resolveEncodingLabel);
         refreshHudRuntimeContext();
         sessionCoordinator.setUmlGpuVerdictListener(verdict -> uiHandler.post(() -> {
             if (!isFinishing() && !isDestroyed()) {
@@ -121,16 +125,29 @@ public class DesktopActivity extends ComponentActivity
         return root;
     }
 
-    /** Top bar: terminal switch, pointer capture, touch sensitivity and the HUD badge. */
-    private View buildTopBar() {
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBaselineAligned(false);
+    /**
+     * Top bar (W04-11 F-01): two-row responsive assembly so portrait 360dp and 130% font scale
+     * never clip the right edge of the HUD capsule. Row 1 keeps the action pills scrollable;
+     * Row 2 places the HUD capsule directly under the viewport-bounded vertical container so
+     * multi-line text wraps cleanly inside screen bounds and respects display cutouts.
+     */
+    View buildTopBar() {
+        LinearLayout topBarRoot = new LinearLayout(this);
+        topBarRoot.setOrientation(LinearLayout.VERTICAL);
         int barPad = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
         int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
         int actionHeight = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
-        topBar.setPadding(barPad, barPad, barPad, barPad);
+        topBarRoot.setPadding(barPad, barPad, barPad, barPad);
+        ViewCompat.setOnApplyWindowInsetsListener(topBarRoot, (v, insets) -> {
+            Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(barPad + cutout.left, barPad + cutout.top, barPad + cutout.right, barPad);
+            return insets;
+        });
+
+        LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER_VERTICAL);
+        controlsRow.setBaselineAligned(false);
 
         btnSwitchTerminal = topBarButton(R.string.desktop_open_terminal, false);
         Button btnPointerCapture = topBarButton(R.string.mouse_capture, true);
@@ -146,17 +163,22 @@ public class DesktopActivity extends ComponentActivity
         LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, actionHeight);
         gapParams.leftMargin = gap;
+        controlsRow.addView(btnSwitchTerminal, switchParams);
+        controlsRow.addView(btnPointerCapture, gapParams);
+        controlsRow.addView(btnToggleTouchMode, gapParams);
+
+        HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
+        controlsScroll.setHorizontalScrollBarEnabled(false);
+        controlsScroll.setFillViewport(true);
+        controlsScroll.addView(controlsRow);
+        topBarRoot.addView(controlsScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         LinearLayout.LayoutParams hudParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hudParams.leftMargin = gap;
-        topBar.addView(btnSwitchTerminal, switchParams);
-        topBar.addView(btnPointerCapture, gapParams);
-        topBar.addView(btnToggleTouchMode, gapParams);
-        topBar.addView(hudController.hudContainer(), hudParams);
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.addView(topBar);
-        return scroll;
+        hudParams.topMargin = gap;
+        topBarRoot.addView(hudController.hudContainer(), hudParams);
+        return topBarRoot;
     }
 
     /**
@@ -306,6 +328,12 @@ public class DesktopActivity extends ComponentActivity
         sessionCoordinator.runStartupNegotiation();
         enableImmersiveMode();
         surfaceController.onResume();
+        if (instanceId != null) {
+            ExecutionSession latestSession = ExecutionSessionRegistry.get(instanceId);
+            if (latestSession != session) {
+                session = latestSession;
+            }
+        }
         DisplayChannel activeChannel = session != null ? session.displayChannel() : null;
         if (activeChannel != observedDisplayChannel) {
             observeDisplayEncoding(activeChannel);

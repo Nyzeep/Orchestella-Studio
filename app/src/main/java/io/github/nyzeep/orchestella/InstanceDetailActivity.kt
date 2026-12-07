@@ -249,6 +249,7 @@ class InstanceDetailActivity : AppCompatActivity() {
         bindViews()
         ThemeApplier.bind(this)
 
+        toolbar.navigationContentDescription = getString(R.string.wizard_back_desc)
         toolbar.setNavigationOnClickListener { finish() }
 
         // Initialize ViewModel & capabilities
@@ -485,15 +486,24 @@ class InstanceDetailActivity : AppCompatActivity() {
         )
         instanceTitle.text = "${state.distroDisplayName} Linux ${state.distroVersion}"
         instanceIdText.text = "ID: ${state.instanceId} · ${state.defaultUser}@${state.hostname}"
+        instanceIdText.contentDescription = getString(
+            R.string.detail_cd_instance_credentials_with_value,
+            state.instanceId,
+            state.defaultUser,
+            state.hostname,
+        )
         instanceIdText.setOnClickListener { showCredentialsDialog(state.instance) }
         statusBadge.text = state.stateBadgeText
         statusBadge.setTextColor(getColor(state.stateBadgeColorRes))
         Oe3RuntimeIdentityView.bind(runtimeBadge, state.runtimeIdentity, state.runtimeIdentity.labelWithGraphics)
 
         if (state.hasCrashDiagnostic) {
+            statusBadge.contentDescription = getString(R.string.detail_cd_crash_diagnostic, state.stateBadgeText)
             statusBadge.setOnClickListener { showCrashDiagnosticDialog(state.instance) }
         } else {
+            statusBadge.contentDescription = null
             statusBadge.setOnClickListener(null)
+            statusBadge.isClickable = false
         }
 
         specsSummary.text = "${state.vCpu} vCPU · ${state.ramMb} MB · ${state.diskCapacityGb} GB"

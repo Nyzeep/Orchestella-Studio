@@ -189,6 +189,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         btnCollapse = new Button(context);
         OeLegacyViewStyle.action(btnCollapse, ButtonSize.COMPACT);
         btnCollapse.setText("收起 ❯");
+        btnCollapse.setContentDescription(context.getString(R.string.terminal_drawer_collapse_content_desc));
         btnCollapse.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         btnCollapse.setTypeface(OeLegacyViewStyle.monoTypeface(context));
         btnCollapse.setOnClickListener(v -> {

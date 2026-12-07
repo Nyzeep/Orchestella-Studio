@@ -86,6 +86,20 @@ class SettingsSubActivity : AppCompatActivity() {
 
         fun intent(context: Context, section: String): Intent =
             Intent(context, SettingsSubActivity::class.java).putExtra(EXTRA_SECTION, section)
+
+        internal fun resolveFallbackEngineNote(isIsolatedQaUmlFullProfile: Boolean): String =
+            if (isIsolatedQaUmlFullProfile) {
+                "当前默认使用 UML 独立内核（可切换至 QEMU 兼容回退）"
+            } else {
+                "当前使用 QEMU"
+            }
+
+        internal fun resolveLaunchPathLine(isIsolatedQaUmlFullProfile: Boolean): String =
+            if (isIsolatedQaUmlFullProfile) {
+                "默认运行路径：UML 独立内核（完整档 SMP）；支持切换至 QEMU 兼容回退"
+            } else {
+                "启动路径：QEMU"
+            }
     }
 
     private lateinit var settingsManager: SettingsManager
@@ -376,6 +390,10 @@ class SettingsSubActivity : AppCompatActivity() {
         var toggleGeneration = 0
         fun repaintIndicator() {
             indicator?.text = if (expanded) "▾" else "▸"
+            ViewCompat.setStateDescription(
+                header,
+                getString(if (expanded) R.string.a11y_state_expanded else R.string.a11y_state_collapsed),
+            )
         }
         repaintIndicator()
         header.setOnClickListener {
@@ -428,6 +446,12 @@ class SettingsSubActivity : AppCompatActivity() {
             • USE_CUSTOM_VIRTUAL_MACHINE：${AvfHostFactsProbe.permissionLabel(facts.useCustomVirtualMachinePermissionState())}
         """.trimIndent()
         val launchNotice = getString(R.string.avf_preflight_boundary)
+        val isolatedQaUml = isIsolatedQaUmlFullProfile()
+        findViewById<TextView?>(R.id.txt_settings_system_hint)?.setText(
+            if (isolatedQaUml) R.string.config_system_hint_isolated_qa_uml else R.string.config_system_hint,
+        )
+        val fallbackEngineNote = resolveFallbackEngineNote(isolatedQaUml)
+        val launchPathLine = resolveLaunchPathLine(isolatedQaUml)
 
         when (readiness.status()) {
             AvfCapabilityEvaluator.AvfStatus.READY -> {
@@ -455,26 +479,29 @@ class SettingsSubActivity : AppCompatActivity() {
             AvfCapabilityEvaluator.AvfStatus.MODE_UNKNOWN -> {
                 txtAvfBadge.text = "AVF 模式未验证"
                 txtAvfBadge.setTextColor(getColor(R.color.zone_yellow))
-                txtAvfDetails.text = "$factsSummary\n• 预检原因：${readiness.reasons().joinToString("；")}\n• 授权不会改变 VM 模式；当前使用 QEMU\n$launchNotice"
+                txtAvfDetails.text = "$factsSummary\n• 预检原因：${readiness.reasons().joinToString("；")}\n• 授权不会改变 VM 模式；$fallbackEngineNote\n$launchNotice"
             }
             AvfCapabilityEvaluator.AvfStatus.HIDDEN_API_BLOCKED -> {
                 txtAvfBadge.text = "AVF 平台接口受限"
                 txtAvfBadge.setTextColor(getColor(R.color.zone_red))
-                txtAvfDetails.text = "$factsSummary\n• 预检原因：${readiness.reasons().joinToString("；")}\n• 这是系统隐藏 API 限制，不是权限问题；当前使用 QEMU\n$launchNotice"
+                txtAvfDetails.text = "$factsSummary\n• 预检原因：${readiness.reasons().joinToString("；")}\n• 这是系统隐藏 API 限制，不是权限问题；$fallbackEngineNote\n$launchNotice"
             }
             AvfCapabilityEvaluator.AvfStatus.REFLECTION_UNAVAILABLE -> {
                 txtAvfBadge.text = "AVF 平台接口缺失"
                 txtAvfBadge.setTextColor(getColor(R.color.zone_red))
-                txtAvfDetails.text = "$factsSummary\n• 预检原因：${readiness.reasons().joinToString("；")}\n• 当前系统未提供该平台接口；当前使用 QEMU\n$launchNotice"
+                txtAvfDetails.text = "$factsSummary\n• 预检原因：${readiness.reasons().joinToString("；")}\n• 当前系统未提供该平台接口；$fallbackEngineNote\n$launchNotice"
             }
             AvfCapabilityEvaluator.AvfStatus.UNSUPPORTED -> {
                 txtAvfBadge.text = "AVF 预检未满足"
                 txtAvfBadge.setTextColor(getColor(R.color.zone_red))
                 val reasons = readiness.reasons().joinToString("；")
-                txtAvfDetails.text = "$factsSummary\n• 预检原因：$reasons\n• 启动路径：QEMU\n$launchNotice"
+                txtAvfDetails.text = "$factsSummary\n• 预检原因：$reasons\n• $launchPathLine\n$launchNotice"
             }
         }
     }
+
+    private fun isIsolatedQaUmlFullProfile(): Boolean =
+        BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
 
     /**
      * Lane B motion consumption: the "启动验证与回退" explanation card becomes a
@@ -491,6 +518,10 @@ class SettingsSubActivity : AppCompatActivity() {
         var toggleGeneration = 0
         fun repaintIndicator() {
             indicator?.text = if (expanded) "▾" else "▸"
+            ViewCompat.setStateDescription(
+                header,
+                getString(if (expanded) R.string.a11y_state_expanded else R.string.a11y_state_collapsed),
+            )
         }
         repaintIndicator()
         header.setOnClickListener {
@@ -597,6 +628,8 @@ class SettingsSubActivity : AppCompatActivity() {
                         // with a direct guide, instead of a generic fallback.
                         txtAccelStatus.text = "pVM 编译加速：未安装 pVM 加速扩展（点此查看安装引导）"
                         txtAccelStatus.setTextColor(getColor(R.color.zone_neutral))
+                        txtAccelStatus.minHeight = resources.getDimensionPixelSize(R.dimen.oe_btn_h_secondary)
+                        txtAccelStatus.gravity = android.view.Gravity.CENTER_VERTICAL
                         txtAccelStatus.setOnClickListener {
                             openAcceleratorExtensionGuide()
                         }

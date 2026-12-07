@@ -17,10 +17,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.components.OeSlider
@@ -389,26 +391,85 @@ private fun TextScaleCard(state: ThemeStudioState, onEvent: (ThemeStudioEvent) -
             .fillMaxWidth()
             .padding(horizontal = Oe3Spacing.rowHorizontal, vertical = 4.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val followChip: @Composable () -> Unit = {
             Oe3Chip(
                 label = stringResource(R.string.ui3_theme_text_follow),
                 selected = !custom,
                 onClick = { onEvent(ThemeStudioEvent.SetTextScaleMode(OeTextScaleMode.FollowSystem)) },
                 modifier = Modifier.testTag("theme-row:text-scale:follow"),
             )
+        }
+        val customChip: @Composable () -> Unit = {
             Oe3Chip(
                 label = stringResource(R.string.ui3_theme_text_custom),
                 selected = custom,
                 onClick = { onEvent(ThemeStudioEvent.SetTextScaleMode(OeTextScaleMode.Custom)) },
                 modifier = Modifier.testTag("theme-row:text-scale:custom"),
             )
-            Spacer(Modifier.weight(1f))
+        }
+        val percentReadout: @Composable () -> Unit = {
             Text(
                 text = stringResource(R.string.ui3_theme_text_percent, state.textScalePercent),
                 modifier = Modifier.testTag("theme-value:text-scale:percent"),
                 style = Oe3Typography.style(Oe3TextRole.Mono),
                 color = colors.onSurface.oe3Color(),
             )
+        }
+        SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
+            val gapPx = 6.dp.roundToPx()
+            val vGapPx = Oe3Spacing.xs.roundToPx()
+            val followMeasurable = subcompose("text-scale-follow", followChip).first()
+            val customMeasurable = subcompose("text-scale-custom", customChip).first()
+            val percentMeasurable = subcompose("text-scale-percent", percentReadout).first()
+            val followNatural = followMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+            val customNatural = customMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+            val percentNatural = percentMeasurable.maxIntrinsicWidth(Constraints.Infinity)
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val maxW = constraints.maxWidth
+            val followP = followMeasurable.measure(loose)
+            val customP = customMeasurable.measure(loose)
+            val percentP = percentMeasurable.measure(loose)
+
+            if (followNatural + gapPx + customNatural + gapPx + percentNatural <= maxW) {
+                val width = if (constraints.hasBoundedWidth) {
+                    maxW
+                } else {
+                    followP.width + gapPx + customP.width + gapPx + percentP.width
+                }
+                val height = maxOf(followP.height, customP.height, percentP.height)
+                layout(width, height) {
+                    followP.placeRelative(0, 0)
+                    customP.placeRelative(followP.width + gapPx, 0)
+                    percentP.placeRelative(
+                        (width - percentP.width).coerceAtLeast(followP.width + gapPx + customP.width + gapPx),
+                        0,
+                    )
+                }
+            } else {
+                val row1TwoChips = followP.width + gapPx + customP.width <= maxW
+                val customX = if (row1TwoChips) followP.width + gapPx else 0
+                val customY = if (row1TwoChips) 0 else followP.height + vGapPx
+                val curRowEnd = customX + customP.width
+                val curRowHeight = if (row1TwoChips) maxOf(followP.height, customP.height) else customP.height
+                val percentSameRow = curRowEnd + gapPx + percentP.width <= maxW
+                val percentX = if (percentSameRow) curRowEnd + gapPx else 0
+                val percentY = if (percentSameRow) customY else customY + curRowHeight + vGapPx
+                val totalHeight = maxOf(
+                    followP.height,
+                    customY + customP.height,
+                    percentY + percentP.height,
+                )
+                val width = if (constraints.hasBoundedWidth) {
+                    maxW
+                } else {
+                    maxOf(curRowEnd, percentX + percentP.width)
+                }
+                layout(width, totalHeight) {
+                    followP.placeRelative(0, 0)
+                    customP.placeRelative(customX, customY)
+                    percentP.placeRelative(percentX, percentY)
+                }
+            }
         }
         OeSlider(
             value = state.textScalePercent.toFloat(),

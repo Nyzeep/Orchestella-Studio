@@ -257,7 +257,7 @@
 
     <!-- About Screen -->
     <string name="about_title">关于 Orchestella</string>
-    <string name="about_app_desc">Orchestella Studio 是专为 Android 移动平台设计的高性能 Linux 运行环境与移动工作站。支持 pKVM / AVF 原生硬件加速虚拟化与高兼容度 QEMU 动态仿真，具备 7 大主流官方 Linux 发行版矩阵支持、多层级镜像源容灾及直接触控终端交互体验。</string>
+    <string name="about_app_desc">Orchestella Studio 是专为 Android 移动平台设计的高性能 Linux 运行环境与移动工作站。支持 UML 独立内核、pKVM / AVF 原生硬件虚拟化与高兼容度 QEMU 软件模拟，具备 7 大主流官方 Linux 发行版矩阵支持、多层级镜像源容灾及直接触控终端交互体验。</string>
     <string name="about_author_card_title">项目作者 (Author)</string>
     <string name="about_author_name">Nyzeep</string>
     <string name="about_author_github_url">https://github.com/Nyzeep</string>
@@ -595,4 +595,11 @@
     <string name="detail_cd_no_graphics">当前执行策略仅支持 CLI 终端与回环端口转发</string>
     <string name="detail_cd_desktop_tools">查看当前实例的可选功能安装、启动与真实状态</string>
     <string name="detail_cd_feature_control">查看当前实例的 Docker 与功能控制面</string>
+    <string name="detail_cd_instance_credentials">查看实例连接凭据与默认账号信息</string>
+    <string name="detail_cd_instance_credentials_with_value">实例 %1$s，%2$s@%3$s，点按查看连接凭据</string>
+    <string name="detail_cd_crash_diagnostic">%1$s，点按查看崩溃诊断详情</string>
+    <string name="desktop_hud_toggle_content_desc">桌面运行时状态栏，点按切换精简或详细指标</string>
+    <string name="terminal_drawer_collapse_content_desc">收起终端会话抽屉</string>
+    <string name="a11y_state_expanded">已展开</string>
+    <string name="a11y_state_collapsed">已收起</string>
 </resources>

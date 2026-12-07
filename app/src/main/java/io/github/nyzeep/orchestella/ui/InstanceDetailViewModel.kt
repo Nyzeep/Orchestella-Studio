@@ -10,6 +10,8 @@ import io.github.nyzeep.orchestella.InstanceActionSafety
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.RfbDisplaySession
+import io.github.nyzeep.orchestella.UmlDisplaySession
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
@@ -261,7 +263,7 @@ class InstanceDetailViewModel(
         )
         val executionStrategyLabel = ExecutionStrategyPresentation.strategyBindingLabel(identity, runtimeIdentity)
         val rootVolumeFormatLabel = ExecutionStrategyPresentation.rootVolumeFormatLabel(identity.volumeFormat())
-        val capabilitySummary = buildCapabilitySummary(capabilityMatrix)
+        val capabilitySummary = buildCapabilitySummary(capabilityMatrix, liveUmlGpuVerdict)
         val unverified = ExecutionStrategyPresentation.unverifiedCapabilities(capabilityMatrix)
         val allowsDesktopEntry = liveMatrix?.supportsRfbDisplay()
             ?: ExecutionStrategyPresentation.strategySupportsGraphics(capabilityMatrix.executionStrategy())
@@ -272,16 +274,17 @@ class InstanceDetailViewModel(
                 instance.kernelProfile(),
                 isolatedQaFullProfileEnabled,
             ).isNotEmpty()
+        val displayTransportBadge = resolveDisplayTransportBadge(isRunning, liveSession, capabilityMatrix)
         val unsupportedSummary = when {
             liveUmlGpuVerdict != null &&
                 (liveUmlGpuVerdict.hardwareAccelerated() ||
                     liveUmlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK ||
                     liveUmlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED) ->
-                "${capabilityMatrix.graphicsBadge()} · ${liveUmlGpuVerdict.statusBadgeText()}"
+                "$displayTransportBadge · ${liveUmlGpuVerdict.statusBadgeText()}"
             unverified.isNotEmpty() && !allowsDesktopEntry ->
                 "当前策略未声明能力：${unverified.joinToString("、")}"
             else ->
-                "${capabilityMatrix.graphicsBadge()} · ${capabilityMatrix.gpuBadge()}"
+                "$displayTransportBadge · ${capabilityMatrix.gpuBadge()}"
         }
         val recoveryGuidance = launchDiagnostic?.recoveryGuidance()?.takeIf { it.isNotBlank() }
             ?: launchDiagnostic?.takeIf {
@@ -338,14 +341,45 @@ class InstanceDetailViewModel(
         )
     }
 
-    private fun buildCapabilitySummary(matrix: FullLinuxContract.CapabilityMatrix): String {
+    private fun resolveDisplayTransportBadge(
+        isRunning: Boolean,
+        liveSession: ExecutionSession?,
+        matrix: FullLinuxContract.CapabilityMatrix,
+    ): String {
+        if (!isRunning || liveSession == null) {
+            return matrix.graphicsBadge()
+        }
+        return when (val channel = liveSession.displayChannel()) {
+            is UmlDisplaySession -> when (channel.activeTransportLabel()) {
+                "SHM" -> "SHM 共享内存显示"
+                "ZRLE" -> "RFB 显示（ZRLE）"
+                else -> "RFB 显示（Raw）"
+            }
+            is RfbDisplaySession -> if (channel.isExperimentalZrleEnabled) "RFB 显示（ZRLE）" else "RFB 显示（Raw）"
+            else -> if (liveSession.displayStatus().startsWith("display-shm")) {
+                "SHM 共享内存显示"
+            } else {
+                matrix.graphicsBadge()
+            }
+        }
+    }
+
+    private fun buildCapabilitySummary(
+        matrix: FullLinuxContract.CapabilityMatrix,
+        liveUmlGpuVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
+    ): String {
+        val verifiedUmlGpu = liveUmlGpuVerdict != null &&
+            liveUmlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE &&
+            liveUmlGpuVerdict.hardwareAccelerated() &&
+            liveUmlGpuVerdict.tier().isHardwareAccelerated &&
+            !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(liveUmlGpuVerdict.renderer())
         val items = buildList {
             if (matrix.supports(FullLinuxContract.Capability.TERMINAL)) add("终端")
             if (matrix.supports(FullLinuxContract.Capability.BRIDGE_HANDSHAKE)) add("Bridge 控制面")
             if (matrix.supports(FullLinuxContract.Capability.PORT_FORWARDING)) add("回环端口转发")
             if (matrix.supports(FullLinuxContract.Capability.HARDWARE_ACCELERATION)) add("硬件虚拟化")
             if (matrix.supportsSharedDirectory()) add("共享目录")
-            if (matrix.supportsGpuAcceleration()) add("GPU 加速")
+            if (matrix.supportsGpuAcceleration() || verifiedUmlGpu) add("GPU 加速")
             if (matrix.supportsRfbDisplay() || matrix.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND)) {
                 add("图形显示")
             }

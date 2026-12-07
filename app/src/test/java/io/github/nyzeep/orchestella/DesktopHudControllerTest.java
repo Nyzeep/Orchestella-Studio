@@ -211,4 +211,40 @@ public final class DesktopHudControllerTest {
         assertTrue(disabledSuffix.contains("已手动关闭加速"));
         assertFalse(disabledSuffix.contains("GPU 硬件加速"));
     }
+
+    @Test
+    public void encodingLabelSupplierSyncsShmToZrleFallbackOnTick() {
+        RecordingScheduler scheduler = new RecordingScheduler();
+        FixedHost host = new FixedHost();
+        CapabilityMatrix umlMatrix = CapabilityMatrix.from(
+                SessionCapabilities.builder(ExecutionStrategy.USER_MODE_KERNEL)
+                        .terminal(true)
+                        .bridge(true)
+                        .display(SessionCapabilities.DisplayTransport.RFB)
+                        .build());
+        DesktopHudOverlay overlay = new DesktopHudOverlay(null, umlMatrix);
+        overlay.setCollapsed(true);
+        java.util.concurrent.atomic.AtomicReference<String> transport =
+                new java.util.concurrent.atomic.AtomicReference<>("SHM");
+        DesktopHudController controller = new DesktopHudController(
+                host, () -> "display-shm-active", scheduler, overlay, null, null);
+        controller.setEncodingLabelSupplier(transport::get);
+        ExecutionStrategyPresentation.RuntimeIdentity identity =
+                ExecutionStrategyPresentation.forStrategy(
+                        ExecutionStrategy.USER_MODE_KERNEL, "full-smp-arm64", umlMatrix);
+        controller.setRuntimeContext(identity, "SHM", false);
+
+        WaylandSurfaceController.HudBadgeInfo info = new WaylandSurfaceController.HudBadgeInfo(
+                60, DisplayChannel.ConnectionState.CONNECTED, 1080, 2400, 1920, 1080, 10L, 0L, 1.0);
+        assertFalse("Steady SHM tick should not mark encoding changed",
+                controller.syncEncodingLabelIfNeeded());
+        assertEquals("UML · Wayland · SHM · 2D · 60 FPS", overlay.formatBadge(info));
+
+        transport.set("ZRLE");
+        assertTrue("Fallback to ZRLE must refresh live encoding label",
+                controller.syncEncodingLabelIfNeeded());
+        assertEquals("UML · Wayland · ZRLE · 2D · 60 FPS", overlay.formatBadge(info));
+        assertFalse("Second steady ZRLE tick should be a no-op",
+                controller.syncEncodingLabelIfNeeded());
+    }
 }
