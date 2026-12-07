@@ -360,16 +360,37 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
                     ViewportAspectCalculator.calculate(width, height, vw, vh);
 
             if (frame.format() == DisplayChannel.FrameData.FORMAT_RGBA_8888) {
-                presenter.presentRgba(
-                        frame.asReadOnlyBuffer(),
-                        width,
-                        height,
-                        frame.stride(),
-                        dirtyX,
-                        dirtyY,
-                        dirtyW,
-                        dirtyH,
-                        mapping);
+                if (frame.hasSeqlock() && presenter instanceof NativeGlesSurfacePresenter glesPresenter) {
+                    int seqlockResult = glesPresenter.presentRgbaSubRectSeqlock(
+                            frame.asReadOnlyBuffer(),
+                            width,
+                            height,
+                            frame.stride(),
+                            dirtyX,
+                            dirtyY,
+                            dirtyW,
+                            dirtyH,
+                            mapping,
+                            frame.seqlockBaseAddress(),
+                            frame.seqlockSeqOffset(),
+                            frame.seqlockExpectedSeq());
+                    if (seqlockResult == NativeGlesSurfacePresenter.RESULT_RETRY_TORN) {
+                        forceFullFrameNext.set(true);
+                        droppedFramesCount.incrementAndGet();
+                        return;
+                    }
+                } else {
+                    presenter.presentRgba(
+                            frame.asReadOnlyBuffer(),
+                            width,
+                            height,
+                            frame.stride(),
+                            dirtyX,
+                            dirtyY,
+                            dirtyW,
+                            dirtyH,
+                            mapping);
+                }
             } else {
                 int requiredSize = width * height;
                 if (pixelBuffer == null || pixelBufferCapacity < requiredSize) {

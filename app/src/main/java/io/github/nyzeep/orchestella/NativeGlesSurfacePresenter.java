@@ -166,6 +166,14 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                 ViewportAspectCalculator.ViewportMapping mapping) {
             return presentRgba(handle, directRgba, offsetBytes, width, height, strideBytes, mapping);
         }
+        default int presentRgbaDirtySeqlock(long handle, ByteBuffer directRgba, int offsetBytes,
+                int width, int height, int strideBytes,
+                int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                ViewportAspectCalculator.ViewportMapping mapping,
+                long shmBaseAddress, int seqByteOffset, long expectedWriteSeq) {
+            return presentRgbaDirty(handle, directRgba, offsetBytes, width, height, strideBytes,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping) ? RESULT_PRESENTED : RESULT_FAILED;
+        }
         void clear(long handle, int color);
         float lastPresentTimeMs(long handle);
     }
@@ -199,9 +207,24 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                     mapping.destX(), mapping.destY(), mapping.destWidth(), mapping.destHeight(),
                     mapping.viewportWidth(), mapping.viewportHeight());
         }
+        @Override public int presentRgbaDirtySeqlock(long handle, ByteBuffer directRgba, int offsetBytes,
+                int width, int height, int strideBytes,
+                int dirtyX, int dirtyY, int dirtyWidth, int dirtyHeight,
+                ViewportAspectCalculator.ViewportMapping mapping,
+                long shmBaseAddress, int seqByteOffset, long expectedWriteSeq) {
+            return nativePresentRgbaDirtySeqlock(handle, directRgba, offsetBytes, width, height, strideBytes,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight,
+                    mapping.destX(), mapping.destY(), mapping.destWidth(), mapping.destHeight(),
+                    mapping.viewportWidth(), mapping.viewportHeight(),
+                    shmBaseAddress, seqByteOffset, expectedWriteSeq);
+        }
         @Override public void clear(long handle, int color) { nativeClear(handle, color); }
         @Override public float lastPresentTimeMs(long handle) { return nativeGetLastPresentTimeMs(handle); }
     };
+
+    public static final int RESULT_PRESENTED = 1;
+    public static final int RESULT_FAILED = 0;
+    public static final int RESULT_RETRY_TORN = -1;
 
     private final NativeAdapter nativeAdapter;
     private final RenderExecutor renderExecutor;
@@ -432,6 +455,81 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             int strideBytes,
             ViewportAspectCalculator.ViewportMapping mapping) {
         presentRgba(rgbaPixels, width, height, strideBytes, 0, 0, width, height, mapping);
+    }
+
+    /**
+     * Presents a dirty sub-rectangle of an RGBA_8888 buffer via dual-PBO {@code glTexSubImage2D}.
+     */
+    public void presentRgbaSubRect(
+            ByteBuffer rgbaPixels,
+            int width,
+            int height,
+            int strideBytes,
+            int dirtyX,
+            int dirtyY,
+            int dirtyWidth,
+            int dirtyHeight,
+            ViewportAspectCalculator.ViewportMapping mapping) {
+        presentRgba(rgbaPixels, width, height, strideBytes, dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping);
+    }
+
+    /**
+     * Presents a direct read-only SHM RGBA_8888 sub-rectangle with native pre- and post-PBO-copy
+     * seqlock verification. Returns {@link #RESULT_RETRY_TORN} without swapping torn pixels when
+     * the guest writer modified the slot concurrently.
+     */
+    public int presentRgbaSubRectSeqlock(
+            ByteBuffer directRgbaPixels,
+            int width,
+            int height,
+            int strideBytes,
+            int dirtyX,
+            int dirtyY,
+            int dirtyWidth,
+            int dirtyHeight,
+            ViewportAspectCalculator.ViewportMapping mapping,
+            long shmBaseAddress,
+            int seqByteOffset,
+            long expectedWriteSeq) {
+        if (directRgbaPixels == null || !directRgbaPixels.isDirect() || mapping == null
+                || !isWithinRenderBudget(width, height)
+                || strideBytes < width * 4 || (strideBytes & 3) != 0
+                || (long) strideBytes * height > DisplayViewportBudget.MAX_BYTES
+                || dirtyX < 0 || dirtyY < 0 || dirtyWidth <= 0 || dirtyHeight <= 0
+                || (long) dirtyX + dirtyWidth > width
+                || (long) dirtyY + dirtyHeight > height
+                || shmBaseAddress == 0L || seqByteOffset < 0 || (seqByteOffset & 7) != 0
+                || expectedWriteSeq <= 0L || (expectedWriteSeq & 1L) != 0L) {
+            lastSuccess = false;
+            return RESULT_FAILED;
+        }
+        final int[] resultHolder = { RESULT_FAILED };
+        renderExecutor.runSync(() -> {
+            lastSuccess = false;
+            int requiredBytes = strideBytes * height;
+            if (!isReady() || directRgbaPixels.remaining() < requiredBytes) {
+                resultHolder[0] = RESULT_FAILED;
+                return;
+            }
+            lastPresentTimeMs = Float.NaN;
+            try {
+                int outcome = nativeAdapter.presentRgbaDirtySeqlock(
+                        nativeHandle, directRgbaPixels, directRgbaPixels.position(),
+                        width, height, strideBytes,
+                        dirtyX, dirtyY, dirtyWidth, dirtyHeight,
+                        mapping, shmBaseAddress, seqByteOffset, expectedWriteSeq);
+                resultHolder[0] = outcome;
+                if (outcome == RESULT_PRESENTED) {
+                    recordSuccessfulPresent();
+                } else if (outcome == RESULT_FAILED) {
+                    markPresentationFailed();
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                resultHolder[0] = RESULT_FAILED;
+                markPresentationFailed();
+            }
+        });
+        return resultHolder[0];
     }
 
     @Override
@@ -707,6 +805,26 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             int destHeight,
             int viewportWidth,
             int viewportHeight);
+    private static native int nativePresentRgbaDirtySeqlock(
+            long handle,
+            ByteBuffer rgbaBuffer,
+            int offsetBytes,
+            int width,
+            int height,
+            int strideBytes,
+            int dirtyX,
+            int dirtyY,
+            int dirtyWidth,
+            int dirtyHeight,
+            int destX,
+            int destY,
+            int destWidth,
+            int destHeight,
+            int viewportWidth,
+            int viewportHeight,
+            long shmBaseAddress,
+            int seqByteOffset,
+            long expectedWriteSeq);
     private static native void nativeClear(long handle, int argbColor);
     private static native float nativeGetLastPresentTimeMs(long handle);
     private static native String nativeGetVersion();

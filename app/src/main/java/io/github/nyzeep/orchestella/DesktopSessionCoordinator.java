@@ -579,6 +579,7 @@ public final class DesktopSessionCoordinator {
         boolean changed = presentationGate.observe(guest.optString("generation"), guest.optString("capture_generation"),
                 guest.optInt("capture_width"), guest.optInt("capture_height"), System.nanoTime());
         if (changed) {
+            target.onDisplayGenerationObserved(guest.optString("generation"));
             org.json.JSONObject inputs = guest.optJSONObject("input");
             boolean keyboard = inputs != null && inputs.optBoolean("keyboard");
             boolean unicodeText = keyboard && (!inputs.has("unicodeText") || inputs.optBoolean("unicodeText"));

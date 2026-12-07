@@ -29,10 +29,12 @@ public final class UmlPersistentGuestScripts {
 
                 creds_dir=""
                 gpuhfs_dir=""
+                disphfs_dir=""
                 for word in $(cat /proc/cmdline 2>/dev/null); do
                     case "$word" in
                         um.creds=*) creds_dir=${word#*=} ;;
                         um.gpuhfs=*) gpuhfs_dir=${word#*=} ;;
+                        um.disphfs=*) disphfs_dir=${word#*=} ;;
                     esac
                 done
                 gpu_creds_installed=0
@@ -74,6 +76,13 @@ public final class UmlPersistentGuestScripts {
                                 mv -f /etc/orchestella/vulkan/orchestella_icd.json.next /etc/orchestella/vulkan/orchestella_icd.json 2>/dev/null || :
                             fi
                         fi
+                        if [ -r /run/orchestella-creds/orchestella-shm-capture ]; then
+                            mkdir -p /usr/local/lib/orchestella 2>/dev/null || :
+                            if cp /run/orchestella-creds/orchestella-shm-capture /usr/local/lib/orchestella/orchestella-shm-capture.next 2>/dev/null; then
+                                chmod 0755 /usr/local/lib/orchestella/orchestella-shm-capture.next 2>/dev/null || :
+                                mv -f /usr/local/lib/orchestella/orchestella-shm-capture.next /usr/local/lib/orchestella/orchestella-shm-capture 2>/dev/null || :
+                            fi
+                        fi
                         umount /run/orchestella-creds 2>/dev/null || :
                     fi
                 fi
@@ -85,6 +94,11 @@ public final class UmlPersistentGuestScripts {
                     if mount -t hostfs -o "$gpuhfs_dir" none /run/orchestella/gpu-hostfs 2>/dev/null; then
                         chmod 0777 /run/orchestella/gpu-hostfs 2>/dev/null || :
                     fi
+                fi
+                if [ -n "$disphfs_dir" ]; then
+                    mkdir -p /run/orchestella/display-hostfs 2>/dev/null || :
+                    chmod 0700 /run/orchestella/display-hostfs 2>/dev/null || :
+                    mount -t hostfs -o "$disphfs_dir" none /run/orchestella/display-hostfs 2>/dev/null || :
                 fi
 
                 /etc/orchestella/bridge-agent.sh &
@@ -103,6 +117,7 @@ public final class UmlPersistentGuestScripts {
                 shell_rc=$?
 
                 kill "$agent_pid" "$net_pid" 2>/dev/null || :
+                umount /run/orchestella/display-hostfs 2>/dev/null || :
                 umount /run/orchestella/gpu-hostfs 2>/dev/null || :
                 umount /etc/resolv.conf 2>/dev/null || :
                 sync 2>/dev/null || :
@@ -388,10 +403,12 @@ public final class UmlPersistentGuestScripts {
 
                 creds_dir=""
                 gpuhfs_dir=""
+                disphfs_dir=""
                 for word in $(cat /proc/cmdline 2>/dev/null); do
                     case "$word" in
                         um.creds=*) creds_dir=${word#*=} ;;
                         um.gpuhfs=*) gpuhfs_dir=${word#*=} ;;
+                        um.disphfs=*) disphfs_dir=${word#*=} ;;
                     esac
                 done
                 gpu_creds_installed=0
@@ -433,6 +450,13 @@ public final class UmlPersistentGuestScripts {
                                 "$BB" mv -f /etc/orchestella/vulkan/orchestella_icd.json.next /etc/orchestella/vulkan/orchestella_icd.json 2>/dev/null || :
                             fi
                         fi
+                        if [ -r /run/orchestella-creds/orchestella-shm-capture ]; then
+                            "$BB" mkdir -p /usr/local/lib/orchestella 2>/dev/null || :
+                            if "$BB" cp /run/orchestella-creds/orchestella-shm-capture /usr/local/lib/orchestella/orchestella-shm-capture.next 2>/dev/null; then
+                                "$BB" chmod 0755 /usr/local/lib/orchestella/orchestella-shm-capture.next 2>/dev/null || :
+                                "$BB" mv -f /usr/local/lib/orchestella/orchestella-shm-capture.next /usr/local/lib/orchestella/orchestella-shm-capture 2>/dev/null || :
+                            fi
+                        fi
                         "$BB" umount /run/orchestella-creds 2>/dev/null || :
                     fi
                 fi
@@ -444,6 +468,11 @@ public final class UmlPersistentGuestScripts {
                     if "$BB" mount -t hostfs -o "$gpuhfs_dir" none /run/orchestella/gpu-hostfs 2>/dev/null; then
                         "$BB" chmod 0777 /run/orchestella/gpu-hostfs 2>/dev/null || :
                     fi
+                fi
+                if [ -n "$disphfs_dir" ]; then
+                    "$BB" mkdir -p /run/orchestella/display-hostfs 2>/dev/null || :
+                    "$BB" chmod 0700 /run/orchestella/display-hostfs 2>/dev/null || :
+                    "$BB" mount -t hostfs -o "$disphfs_dir" none /run/orchestella/display-hostfs 2>/dev/null || :
                 fi
                 if [ -r /run/orchestella/hostname ]; then
                     target_host=$("$BB" tr -d '\\r\\n' </run/orchestella/hostname 2>/dev/null || :)
@@ -568,6 +597,7 @@ public final class UmlPersistentGuestScripts {
                 Type=oneshot
                 RemainAfterExit=yes
                 ExecStart=/usr/lib/orchestella/setup-creds.sh
+                ExecStop=-/usr/lib/orchestella/busybox umount /run/orchestella/display-hostfs
 
                 [Install]
                 WantedBy=multi-user.target

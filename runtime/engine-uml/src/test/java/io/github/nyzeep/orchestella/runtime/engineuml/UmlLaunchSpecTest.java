@@ -429,4 +429,32 @@ public class UmlLaunchSpecTest {
         assertEquals(gpuHostfs, withHostfs.gpuHostfsDir());
         assertTrue(withHostfs.argv().contains("um.gpuhfs=" + gpuHostfs.toAbsolutePath()));
     }
+
+    @Test
+    public void emitsDisplayHostfsArgOnlyWhenConfigured() {
+        Path runtimeDir = Paths.get("/data/user/0/app/files/runtime/qa-disphfs");
+        Path displayHostfs = runtimeDir.resolve("display-inst-gen1/hostfs");
+        UmlLaunchSpec withoutDisplayHostfs = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .build();
+        assertEquals(null, withoutDisplayHostfs.displayHostfsDir());
+        assertTrue(withoutDisplayHostfs.argv().stream().noneMatch(arg -> arg.startsWith("um.disphfs=")));
+
+        UmlLaunchSpec withDisplayHostfs = UmlLaunchSpec.builder()
+                .kernelPath("/data/app/lib/arm64/libuml_kernel_full.so")
+                .stubExePath("/data/app/lib/arm64/libuml_stub_full.so")
+                .vcpus(2)
+                .smpKernel(true)
+                .ephemeralRootDir(runtimeDir)
+                .runtimeDir(runtimeDir)
+                .displayHostfsDir(displayHostfs)
+                .build();
+        assertEquals(displayHostfs, withDisplayHostfs.displayHostfsDir());
+        assertTrue(withDisplayHostfs.argv().contains("um.disphfs=" + displayHostfs.toAbsolutePath()));
+    }
 }

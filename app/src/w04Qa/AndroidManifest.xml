@@ -9,4 +9,8 @@
         android:name="io.github.nyzeep.orchestella.W04GpuBlenderAcceptanceProbe"
         android:targetPackage="io.github.nyzeep.orchestella.qa.w04"
         android:label="Orchestella Wave 04.09 UML GPU and Blender acceptance probe" />
+    <instrumentation
+        android:name="io.github.nyzeep.orchestella.W04ShmAbBenchmarkProbe"
+        android:targetPackage="io.github.nyzeep.orchestella.qa.w04"
+        android:label="Orchestella Wave 04.10 UML SHM vs ZRLE paired AB/BA benchmark probe" />
 </manifest>

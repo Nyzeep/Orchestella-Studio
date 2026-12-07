@@ -9,6 +9,8 @@ The root supervisor reads the fixed 0600 token and authenticates the dedicated h
 It launches a NEW Python interpreter as the normal user with empty supplementary groups.
 Only display FDs cross exec; token/request memory, root environment and control FDs do not.
 That worker checks/connects the fixed private wayvnc Unix socket before sending READY.
+In uml-loopback mode, it also supports authenticated ORCHESTELLA/DISPLAY-SHM handoff to the
+root-verified orchestella-shm-capture binary with only the hostfs shm_fd and ctrl_fd inherited.
 A service manager should restart the virtio supervisor with a delay after a completed or
 failed RFB session; malformed/auth-rejected preambles recover on the same display FD.
 """
@@ -44,6 +46,9 @@ AUTH_TIMEOUT = 10.0
 WRITE_TIMEOUT = 10.0
 READY = b"ORCHESTELLA/DISPLAY READY 1\n"
 PREAMBLE = b"ORCHESTELLA/DISPLAY 1 "
+SHM_PREAMBLE = b"ORCHESTELLA/DISPLAY-SHM 1 "
+SHM_CAPTURE_BIN = "/usr/local/lib/orchestella/orchestella-shm-capture"
+SHM_MIN_SIZE = 4096
 MAX_KEYMAP_CODEPOINTS = 120
 
 
@@ -651,7 +656,7 @@ def write_all(fd, data, timeout=WRITE_TIMEOUT):
 
 
 def write_error(fd, code):
-    if code not in ("auth", "protocol", "timeout", "unavailable", "limit"):
+    if code not in ("auth", "protocol", "timeout", "unavailable", "shm-unavailable", "limit"):
         raise ValueError("unknown static display error")
     write_all(fd, b"ORCHESTELLA/DISPLAY ERROR " + code.encode("ascii") + b"\n")
 
@@ -680,30 +685,42 @@ def read_auth_line(fd, timeout=AUTH_TIMEOUT):
     raise Rejected("auth-framing")
 
 
-def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
+def authorize_mode(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS, allow_shm=False):
     if not re.fullmatch(b"[0-9a-f]{64}", token):
         raise Rejected("token-format")
+    preambles = ((PREAMBLE, "rfb"), (SHM_PREAMBLE, "shm")) if allow_shm else ((PREAMBLE, "rfb"),)
     for _ in range(max_attempts):
         try:
             line = read_auth_line(read_fd, timeout)
         except Rejected:
             write_error(write_fd, "timeout")
-            return False
+            return None
         if line is None:
-            return False
-        if len(line) != len(PREAMBLE) + 65 or not line.startswith(PREAMBLE) or not line.endswith(b"\n"):
+            return None
+        matched_mode = None
+        candidate = None
+        if line.endswith(b"\n"):
+            for prefix, mode in preambles:
+                if len(line) == len(prefix) + 65 and line.startswith(prefix):
+                    matched_mode = mode
+                    candidate = line[len(prefix):-1]
+                    break
+        if matched_mode is None:
             write_error(write_fd, "protocol")
             continue
-        candidate = line[len(PREAMBLE):-1]
         if not re.fullmatch(b"[0-9a-f]{64}", candidate):
             write_error(write_fd, "protocol")
             continue
         if not hmac.compare_digest(token, candidate):
             write_error(write_fd, "auth")
             continue
-        return True
+        return matched_mode
     write_error(write_fd, "limit")
-    return False
+    return None
+
+
+def authorize(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
+    return authorize_mode(read_fd, write_fd, token, timeout=timeout, max_attempts=max_attempts, allow_shm=False) == "rfb"
 
 
 @dataclass(frozen=True)
@@ -834,12 +851,24 @@ def serve_session(read_fd, write_fd, connect_backend, unicode_injector=None):
 
 
 def serve_host(read_fd, write_fd, token, start_session,
-               auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS):
-    """Root preamble loop. Callback performs isolated privilege drop/exec or a local test peer."""
-    while authorize(read_fd, write_fd, token, timeout=auth_timeout, max_attempts=max_attempts):
-        if start_session():
+               auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS,
+               start_shm_session=None):
+    """Root preamble loop. Callbacks perform isolated privilege drop/exec or a local test peer."""
+    allow_shm = start_shm_session is not None
+    while True:
+        mode = authorize_mode(
+            read_fd,
+            write_fd,
+            token,
+            timeout=auth_timeout,
+            max_attempts=max_attempts,
+            allow_shm=allow_shm,
+        )
+        if mode is None:
+            return False
+        starter = start_shm_session if mode == "shm" else start_session
+        if starter():
             return True
-    return False
 
 
 def _checked_directory(path, owner, mode=None, dir_fd=None):
@@ -1065,6 +1094,99 @@ def launch_worker(user, read_fd, write_fd):
                 child.wait()
 
 
+def _verify_shm_capture_binary(user):
+    parent = os.path.dirname(SHM_CAPTURE_BIN) or "/"
+    parent_info = os.stat(parent, follow_symlinks=False)
+    if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != 0 or (stat.S_IMODE(parent_info.st_mode) & 0o022):
+        raise Rejected("shm-binary-parent-permissions")
+    info = os.stat(SHM_CAPTURE_BIN, follow_symlinks=False)
+    mode = stat.S_IMODE(info.st_mode)
+    executable = bool(mode & stat.S_IXOTH) or (
+        getattr(info, "st_gid", -1) == user.pw_gid and bool(mode & stat.S_IXGRP)
+    )
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or (mode & 0o022) or not executable:
+        raise Rejected("shm-binary-permissions")
+    return SHM_CAPTURE_BIN
+
+
+def open_display_shm():
+    """Open the fixed UML hostfs display ring file as root without following symlinks."""
+    run_fd = None
+    orch_fd = None
+    hostfs_fd = None
+    shm_fd = None
+    try:
+        run_fd = _checked_directory("/run", 0)
+        orch_fd = _checked_directory("orchestella", 0, dir_fd=run_fd)
+        hostfs_fd = os.open(
+            "display-hostfs",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=orch_fd,
+        )
+        hostfs_info = os.fstat(hostfs_fd)
+        if not stat.S_ISDIR(hostfs_info.st_mode) or (stat.S_IMODE(hostfs_info.st_mode) & 0o022):
+            raise Rejected("shm-directory-permissions")
+        shm_fd = os.open(
+            "display.shm",
+            os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=hostfs_fd,
+        )
+        info = os.fstat(shm_fd)
+        if not stat.S_ISREG(info.st_mode) or (stat.S_IMODE(info.st_mode) & 0o077) or info.st_size < SHM_MIN_SIZE:
+            raise Rejected("shm-file-invalid")
+        opened = shm_fd
+        shm_fd = None
+        return opened
+    finally:
+        if shm_fd is not None:
+            os.close(shm_fd)
+        if hostfs_fd is not None:
+            os.close(hostfs_fd)
+        if orch_fd is not None:
+            os.close(orch_fd)
+        if run_fd is not None:
+            os.close(run_fd)
+
+
+def launch_shm_worker(user, read_fd, write_fd):
+    """Verify capture binary, open display.shm as root, and exec unprivileged SHM worker."""
+    if read_fd != write_fd:
+        raise Rejected("shm-ctrl-fd")
+    binary = _verify_shm_capture_binary(user)
+    shm_fd = open_display_shm()
+    runtime_dir = "/run/user/" + str(user.pw_uid)
+    try:
+        child = subprocess.Popen(
+            [binary, "--shm-fd", str(shm_fd), "--ctrl-fd", str(read_fd), "--runtime-dir", runtime_dir],
+            pass_fds=(shm_fd, read_fd),
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            user=user.pw_uid,
+            group=user.pw_gid,
+            extra_groups=(),
+            cwd="/",
+            env={
+                "LANG": "C.UTF-8",
+                "XDG_RUNTIME_DIR": runtime_dir,
+                "HOME": user.pw_dir,
+            },
+        )
+    finally:
+        os.close(shm_fd)
+    try:
+        return child.wait()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
 class _Arguments(argparse.ArgumentParser):
     def error(self, _message):
         raise Rejected("arguments")
@@ -1087,6 +1209,41 @@ def wait_virtio_host_ready(fd, poll_interval=0.05):
             time.sleep(poll_interval)
             continue
         return
+
+
+def create_supervisor(transport, user, token):
+    """Build the authenticated supervisor callback for a transport."""
+    def supervisor(read_fd, write_fd):
+        result = [0]
+        def start():
+            try:
+                result[0] = launch_worker(user, read_fd, write_fd)
+            except (OSError, Rejected):
+                write_error(write_fd, "unavailable")
+                return False
+            return result[0] != 2
+        start_shm = None
+        if transport == "uml-loopback":
+            def start_shm():
+                try:
+                    result[0] = launch_shm_worker(user, read_fd, write_fd)
+                except (OSError, Rejected):
+                    write_error(write_fd, "shm-unavailable")
+                    return False
+                return result[0] != 2
+        auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if transport == "uml-loopback" else AUTH_TIMEOUT
+        max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
+        serve_host(
+            read_fd,
+            write_fd,
+            token,
+            start,
+            auth_timeout=auth_timeout,
+            max_attempts=max_attempts,
+            start_shm_session=start_shm,
+        )
+        return result[0]
+    return supervisor
 
 
 def main(argv=None):
@@ -1112,20 +1269,7 @@ def main(argv=None):
         raise Rejected("supervisor-identity")
     user = normal_user(args.user)
     token = read_token_file(args.transport)
-
-    def supervisor(read_fd, write_fd):
-        result = [0]
-        def start():
-            try:
-                result[0] = launch_worker(user, read_fd, write_fd)
-            except (OSError, Rejected):
-                write_error(write_fd, "unavailable")
-                return False
-            return result[0] != 2
-        auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if args.transport == "uml-loopback" else AUTH_TIMEOUT
-        max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if args.transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
-        serve_host(read_fd, write_fd, token, start, auth_timeout=auth_timeout, max_attempts=max_attempts)
-        return result[0]
+    supervisor = create_supervisor(args.transport, user, token)
 
     if args.transport == "virtio":
         fd = open_display_device()

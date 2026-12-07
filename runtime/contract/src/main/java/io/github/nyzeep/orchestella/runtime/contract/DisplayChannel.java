@@ -132,6 +132,7 @@ public interface DisplayChannel extends AutoCloseable {
         private final int stride;
         private final int format;
         private final byte[] data;
+        private final ByteBuffer directBuffer;
         private final long frameId;
         private final long timestampNs;
         private final int dirtyX;
@@ -139,6 +140,9 @@ public interface DisplayChannel extends AutoCloseable {
         private final int dirtyWidth;
         private final int dirtyHeight;
         private final AtomicInteger readPin;
+        private final long seqlockBaseAddress;
+        private final int seqlockSeqOffset;
+        private final long seqlockExpectedSeq;
 
         public FrameData(
                 int width,
@@ -152,20 +156,15 @@ public interface DisplayChannel extends AutoCloseable {
                     0, 0, width, height, true, null);
         }
 
-        private FrameData(
+        private static int validateFrameMetadata(
                 int width,
                 int height,
                 int stride,
                 int format,
-                byte[] data,
-                long frameId,
-                long timestampNs,
                 int dirtyX,
                 int dirtyY,
                 int dirtyWidth,
-                int dirtyHeight,
-                boolean cloneData,
-                AtomicInteger readPin) {
+                int dirtyHeight) {
             if (width <= 0 || width > DisplayViewportBudget.MAX_EDGE
                     || height <= 0 || height > DisplayViewportBudget.MAX_EDGE
                     || (long) width * height > DisplayViewportBudget.MAX_PIXELS) {
@@ -183,8 +182,27 @@ public interface DisplayChannel extends AutoCloseable {
                     || (long) dirtyY + dirtyHeight > height) {
                 throw new IllegalArgumentException("dirty rectangle out of frame bounds");
             }
+            return stride * height;
+        }
+
+        private FrameData(
+                int width,
+                int height,
+                int stride,
+                int format,
+                byte[] data,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                boolean cloneData,
+                AtomicInteger readPin) {
+            int requiredBytes = validateFrameMetadata(
+                    width, height, stride, format, dirtyX, dirtyY, dirtyWidth, dirtyHeight);
             Objects.requireNonNull(data, "data");
-            if (data.length != (long) stride * height) {
+            if (data.length != requiredBytes) {
                 throw new IllegalArgumentException("frame payload does not match stride and height");
             }
             this.width = width;
@@ -192,6 +210,7 @@ public interface DisplayChannel extends AutoCloseable {
             this.stride = stride;
             this.format = format;
             this.data = cloneData ? data.clone() : data;
+            this.directBuffer = null;
             this.frameId = frameId;
             this.timestampNs = timestampNs;
             this.dirtyX = dirtyX;
@@ -199,6 +218,54 @@ public interface DisplayChannel extends AutoCloseable {
             this.dirtyWidth = dirtyWidth;
             this.dirtyHeight = dirtyHeight;
             this.readPin = readPin;
+            this.seqlockBaseAddress = 0L;
+            this.seqlockSeqOffset = 0;
+            this.seqlockExpectedSeq = 0L;
+        }
+
+        private FrameData(
+                int width,
+                int height,
+                int stride,
+                int format,
+                ByteBuffer directReadOnly,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                AtomicInteger readPin,
+                long seqlockBaseAddress,
+                int seqlockSeqOffset,
+                long seqlockExpectedSeq) {
+            int requiredBytes = validateFrameMetadata(
+                    width, height, stride, format, dirtyX, dirtyY, dirtyWidth, dirtyHeight);
+            Objects.requireNonNull(directReadOnly, "directReadOnly");
+            if (!directReadOnly.isDirect()) {
+                throw new IllegalArgumentException("directReadOnly must be a direct ByteBuffer");
+            }
+            if (directReadOnly.remaining() < requiredBytes) {
+                throw new IllegalArgumentException("direct frame payload shorter than stride * height");
+            }
+            ByteBuffer sliced = directReadOnly.slice();
+            sliced.limit(requiredBytes);
+            this.width = width;
+            this.height = height;
+            this.stride = stride;
+            this.format = format;
+            this.data = null;
+            this.directBuffer = sliced.asReadOnlyBuffer();
+            this.frameId = frameId;
+            this.timestampNs = timestampNs;
+            this.dirtyX = dirtyX;
+            this.dirtyY = dirtyY;
+            this.dirtyWidth = dirtyWidth;
+            this.dirtyHeight = dirtyHeight;
+            this.readPin = readPin;
+            this.seqlockBaseAddress = seqlockBaseAddress;
+            this.seqlockSeqOffset = seqlockSeqOffset;
+            this.seqlockExpectedSeq = seqlockExpectedSeq;
         }
 
         /**
@@ -258,6 +325,67 @@ public interface DisplayChannel extends AutoCloseable {
                     dirtyX, dirtyY, dirtyWidth, dirtyHeight, null);
         }
 
+        /**
+         * Wraps a direct read-only pixel {@link ByteBuffer} (e.g. a {@code MAP_SHARED} read-only
+         * SHM slot slice) without copying pixel bytes.
+         */
+        public static FrameData fromDirectReadOnly(
+                int width,
+                int height,
+                int stride,
+                int format,
+                ByteBuffer directReadOnly,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                AtomicInteger readPin) {
+            return fromDirectReadOnly(
+                    width, height, stride, format, directReadOnly, frameId, timestampNs,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, readPin, 0L, 0, 0L);
+        }
+
+        public static FrameData fromDirectReadOnly(
+                int width,
+                int height,
+                int stride,
+                int format,
+                ByteBuffer directReadOnly,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                AtomicInteger readPin,
+                long seqlockBaseAddress,
+                int seqlockSeqOffset,
+                long seqlockExpectedSeq) {
+            return new FrameData(
+                    width, height, stride, format, directReadOnly, frameId, timestampNs,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, readPin,
+                    seqlockBaseAddress, seqlockSeqOffset, seqlockExpectedSeq);
+        }
+
+        public static FrameData fromDirectReadOnly(
+                int width,
+                int height,
+                int stride,
+                int format,
+                ByteBuffer directReadOnly,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight) {
+            return fromDirectReadOnly(
+                    width, height, stride, format, directReadOnly, frameId, timestampNs,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, null);
+        }
+
         public int width() {
             return width;
         }
@@ -294,6 +422,26 @@ public interface DisplayChannel extends AutoCloseable {
             return dirtyX == 0 && dirtyY == 0 && dirtyWidth == width && dirtyHeight == height;
         }
 
+        public boolean hasSeqlock() {
+            return seqlockBaseAddress != 0L
+                    && seqlockSeqOffset >= 0
+                    && (seqlockSeqOffset & 7) == 0
+                    && seqlockExpectedSeq > 0L
+                    && (seqlockExpectedSeq & 1L) == 0L;
+        }
+
+        public long seqlockBaseAddress() {
+            return seqlockBaseAddress;
+        }
+
+        public int seqlockSeqOffset() {
+            return seqlockSeqOffset;
+        }
+
+        public long seqlockExpectedSeq() {
+            return seqlockExpectedSeq;
+        }
+
         /**
          * Pins the backing buffer slot while a consumer thread reads from {@link #asReadOnlyBuffer()}
          * or {@link #unpackArgbInto(int[])}. Must always be paired with {@link #releaseRead()}.
@@ -312,11 +460,22 @@ public interface DisplayChannel extends AutoCloseable {
         }
 
         public byte[] data() {
+            if (directBuffer != null) {
+                byte[] copy = new byte[directBuffer.remaining()];
+                directBuffer.duplicate().get(copy);
+                return copy;
+            }
             return data.clone();
         }
 
-        /** Returns an uncloned read-only {@link ByteBuffer} view over the internal pixel array. */
+        /**
+         * Returns an uncloned read-only {@link ByteBuffer} view over the internal pixel storage
+         * (direct when created via {@link #fromDirectReadOnly}, heap otherwise).
+         */
         public ByteBuffer asReadOnlyBuffer() {
+            if (directBuffer != null) {
+                return directBuffer.duplicate();
+            }
             return ByteBuffer.wrap(data).asReadOnlyBuffer();
         }
 
@@ -337,10 +496,21 @@ public interface DisplayChannel extends AutoCloseable {
                     int src = rowStart + (x * 4);
                     int dest = destRowStart + x;
 
-                    int b0 = data[src] & 0xFF;
-                    int b1 = data[src + 1] & 0xFF;
-                    int b2 = data[src + 2] & 0xFF;
-                    int b3 = data[src + 3] & 0xFF;
+                    int b0;
+                    int b1;
+                    int b2;
+                    int b3;
+                    if (directBuffer != null) {
+                        b0 = directBuffer.get(src) & 0xFF;
+                        b1 = directBuffer.get(src + 1) & 0xFF;
+                        b2 = directBuffer.get(src + 2) & 0xFF;
+                        b3 = directBuffer.get(src + 3) & 0xFF;
+                    } else {
+                        b0 = data[src] & 0xFF;
+                        b1 = data[src + 1] & 0xFF;
+                        b2 = data[src + 2] & 0xFF;
+                        b3 = data[src + 3] & 0xFF;
+                    }
 
                     int argb;
                     switch (format) {
@@ -373,6 +543,22 @@ public interface DisplayChannel extends AutoCloseable {
             return timestampNs;
         }
 
+        private int byteLength() {
+            return directBuffer != null ? directBuffer.remaining() : data.length;
+        }
+
+        private int pixelBytesHashCode() {
+            if (data != null) {
+                return Arrays.hashCode(data);
+            }
+            int len = directBuffer.remaining();
+            int h = 1;
+            for (int i = 0; i < len; i++) {
+                h = 31 * h + directBuffer.get(i);
+            }
+            return h;
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) {
@@ -388,13 +574,13 @@ public interface DisplayChannel extends AutoCloseable {
                     && format == that.format
                     && frameId == that.frameId
                     && timestampNs == that.timestampNs
-                    && Arrays.equals(data, that.data);
+                    && asReadOnlyBuffer().equals(that.asReadOnlyBuffer());
         }
 
         @Override
         public int hashCode() {
             int result = Objects.hash(width, height, stride, format, frameId, timestampNs);
-            result = 31 * result + Arrays.hashCode(data);
+            result = 31 * result + pixelBytesHashCode();
             return result;
         }
 
@@ -407,7 +593,7 @@ public interface DisplayChannel extends AutoCloseable {
                     + ", format=" + format
                     + ", frameId=" + frameId
                     + ", timestampNs=" + timestampNs
-                    + ", bytes=" + data.length
+                    + ", bytes=" + byteLength()
                     + '}';
         }
     }

@@ -243,6 +243,9 @@ public class DesktopActivity extends ComponentActivity
 
     private String resolveEncodingLabel() {
         DisplayChannel channel = session != null ? session.displayChannel() : null;
+        if (channel instanceof UmlDisplaySession umlDisplay) {
+            return umlDisplay.activeTransportLabel();
+        }
         if (channel instanceof RfbDisplaySession) {
             return ((RfbDisplaySession) channel).isExperimentalZrleEnabled() ? "ZRLE" : "Raw";
         }

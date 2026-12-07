@@ -444,6 +444,82 @@ class NativePrivilegeTests(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     os.close(fd)
 
+    def test_shm_launcher_really_execs_as_unprivileged_with_only_shm_and_ctrl_fds(self):
+        if os.geteuid() != 0:
+            self.skipTest("native privilege-drop probe requires the existing root sandbox entry")
+        unprivileged = relay.pwd.getpwnam("nobody")
+        ctrl_host, ctrl_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        control_read, control_write = os.pipe()
+        os.set_inheritable(control_read, True)
+        shm_fd = os.memfd_create("orchestella-display-shm-native", os.MFD_CLOEXEC)
+        os.ftruncate(shm_fd, 4096)
+        os.pwrite(shm_fd, b"SHM0", 0)
+        actual_popen = subprocess.Popen
+        captured = []
+
+        def native_probe(command, **kwargs):
+            captured.append((command, kwargs))
+            probe_shm_fd = int(command[command.index("--shm-fd") + 1])
+            probe_ctrl_fd = int(command[command.index("--ctrl-fd") + 1])
+            code = (
+                "import os,json; "
+                "closed=False\n"
+                f"try: os.fstat({control_read})\n"
+                "except OSError: closed=True\n"
+                f"magic=os.pread({probe_shm_fd},4,0).decode('ascii')\n"
+                f"os.pwrite({probe_shm_fd},b'OKAY',4)\n"
+                "payload=json.dumps(["
+                "os.geteuid(),os.getegid(),os.getgroups(),closed,"
+                "'DISPLAY_FAKE_SECRET' in os.environ,"
+                "os.environ.get('XDG_RUNTIME_DIR'),os.environ.get('HOME'),magic"
+                "]).encode()+b'\\n'\n"
+                f"os.write({probe_ctrl_fd},payload)\n"
+            )
+            return actual_popen([sys.executable, "-I", "-B", "-c", code], **kwargs)
+
+        trusted_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+        trusted_bin = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_gid=0)
+        # Keep a dup of shm_fd in the test so we can verify child write after parent closes shm_fd.
+        verify_shm_fd = os.dup(shm_fd)
+        try:
+            with patch.object(
+                relay.os,
+                "stat",
+                side_effect=lambda p, **kw: trusted_dir if p == "/usr/local/lib/orchestella" else trusted_bin,
+            ), \
+                 patch.object(relay, "open_display_shm", return_value=shm_fd), \
+                 patch.object(relay.subprocess, "Popen", side_effect=native_probe), \
+                 patch.dict(os.environ, {"DISPLAY_FAKE_SECRET": "synthetic-not-a-real-credential"}):
+                self.assertEqual(0, relay.launch_shm_worker(unprivileged, ctrl_child.fileno(), ctrl_child.fileno()))
+            # Parent copy of shm_fd must be closed.
+            with self.assertRaises(OSError):
+                os.fstat(shm_fd)
+            result = json.loads(read_line(ctrl_host.fileno()))
+            self.assertEqual(
+                [
+                    unprivileged.pw_uid,
+                    unprivileged.pw_gid,
+                    [],
+                    True,
+                    False,
+                    f"/run/user/{unprivileged.pw_uid}",
+                    unprivileged.pw_dir,
+                    "SHM0",
+                ],
+                result,
+            )
+            self.assertEqual(b"OKAY", os.pread(verify_shm_fd, 4, 4))
+            cmd, kwargs = captured[0]
+            self.assertEqual("/usr/local/lib/orchestella/orchestella-shm-capture", cmd[0])
+            self.assertEqual((shm_fd, ctrl_child.fileno()), kwargs["pass_fds"])
+            self.assertTrue(kwargs["close_fds"])
+        finally:
+            ctrl_host.close()
+            ctrl_child.close()
+            for fd in (control_read, control_write, shm_fd, verify_shm_fd):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     def test_wait_virtio_host_ready_waits_through_pollhup_until_pollin(self):
         class FakePoller:
             def __init__(self, responses):
@@ -1188,6 +1264,435 @@ class RelayUnicodeBridgeIntegrationTests(unittest.TestCase):
         self.assertIn("U597D", km_text)
         keys = [(item[1], item[2]) for item in recorded if item[0] == "key"]
         self.assertEqual([(1, 1), (1, 0), (2, 1), (2, 0)], keys)
+
+
+class ShmDisplayHandoffTests(unittest.TestCase):
+    def test_protocol_auth_supports_rfb_and_shm_when_enabled_and_rejects_shm_when_disabled(self):
+        # Without SHM enabled (virtio/vsock/default), DISPLAY-SHM is rejected with protocol error,
+        # while DISPLAY 1 continues to work unchanged.
+        host, server = socket.socketpair()
+        dispatched = []
+        try:
+            host.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+            host.sendall(b"ORCHESTELLA/DISPLAY 1 " + TOKEN + b"\n")
+            ok = relay.serve_host(
+                server.fileno(),
+                server.fileno(),
+                TOKEN,
+                lambda: (dispatched.append("rfb"), True)[1],
+                auth_timeout=2.0,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR protocol\n", read_line(host.fileno()))
+            self.assertEqual(["rfb"], dispatched)
+        finally:
+            host.close()
+            server.close()
+
+        # With SHM enabled (uml-loopback), bad token -> auth, malformed/uppercase/version -> protocol,
+        # valid DISPLAY-SHM -> dispatches to SHM callback without prefetching post-preamble bytes.
+        host, server = socket.socketpair()
+        dispatched = []
+        trailing = b"PING\n"
+        try:
+            host.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + b"f" * 64 + b"\n")
+            host.sendall(b"ORCHESTELLA/DISPLAY-SHM 2 " + TOKEN + b"\n")
+            host.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN.upper() + b"\n")
+            host.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN[:16] + b"\n")
+            host.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n" + trailing)
+            ok = relay.serve_host(
+                server.fileno(),
+                server.fileno(),
+                TOKEN,
+                lambda: (dispatched.append("rfb"), True)[1],
+                auth_timeout=2.0,
+                start_shm_session=lambda: (dispatched.append("shm"), True)[1],
+            )
+            self.assertTrue(ok)
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR auth\n", read_line(host.fileno()))
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR protocol\n", read_line(host.fileno()))
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR protocol\n", read_line(host.fileno()))
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR protocol\n", read_line(host.fileno()))
+            self.assertEqual(["shm"], dispatched)
+            self.assertEqual(trailing, os.read(server.fileno(), len(trailing)))
+        finally:
+            host.close()
+            server.close()
+
+        # With SHM enabled, DISPLAY 1 still dispatches to RFB callback unchanged.
+        host, server = socket.socketpair()
+        dispatched = []
+        try:
+            host.sendall(b"ORCHESTELLA/DISPLAY 1 " + TOKEN + b"\n")
+            ok = relay.serve_host(
+                server.fileno(),
+                server.fileno(),
+                TOKEN,
+                lambda: (dispatched.append("rfb"), True)[1],
+                auth_timeout=2.0,
+                start_shm_session=lambda: (dispatched.append("shm"), True)[1],
+            )
+            self.assertTrue(ok)
+            self.assertEqual(["rfb"], dispatched)
+        finally:
+            host.close()
+            server.close()
+
+    def test_open_display_shm_enforces_nofollow_regular_min_size_and_closes_fds_on_error(self):
+        cases = [
+            # Valid Android hostfs directory (non-root host UID 10345, mode 0700) + 0600 4096B file.
+            ({}, 4096, True),
+            ({"hostfs_uid": 0, "hostfs_mode": stat.S_IFDIR | 0o755}, 1024 * 1024, True),
+            # Too small (< 4096)
+            ({}, 0, False),
+            ({}, 4095, False),
+            # Non-regular shm file (symlink / fifo / dir)
+            ({"shm_mode": stat.S_IFLNK | 0o600}, 8192, False),
+            ({"shm_mode": stat.S_IFIFO | 0o600}, 8192, False),
+            ({"shm_mode": stat.S_IFDIR | 0o700}, 8192, False),
+            # World-writable hostfs dir or non-root /run/orchestella
+            ({"hostfs_mode": stat.S_IFDIR | 0o777}, 8192, False),
+            ({"orch_uid": 1000}, 8192, False),
+            ({"orch_mode": stat.S_IFDIR | 0o775}, 8192, False),
+        ]
+        for changes, shm_size, allowed in cases:
+            descriptors = []
+            paths = []
+            flags_by_path = {}
+            shm_fd = os.memfd_create("display-shm-fixture", os.MFD_CLOEXEC)
+
+            def opened(path, flags, **kwargs):
+                paths.append(path)
+                flags_by_path[path] = flags
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertTrue(flags & os.O_CLOEXEC)
+                if path == "display.shm":
+                    self.assertEqual(os.O_RDWR, flags & os.O_ACCMODE)
+                    descriptors.append(shm_fd)
+                    return shm_fd
+                self.assertTrue(flags & os.O_DIRECTORY)
+                fd = os.memfd_create("display-shm-dir-fixture", os.MFD_CLOEXEC)
+                descriptors.append(fd)
+                return fd
+
+            def metadata(fd):
+                if fd == shm_fd:
+                    return SimpleNamespace(
+                        st_mode=changes.get("shm_mode", stat.S_IFREG | 0o600),
+                        st_uid=changes.get("hostfs_uid", 10345),
+                        st_size=shm_size,
+                    )
+                idx = descriptors.index(fd)
+                if idx == 0:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+                if idx == 1:
+                    return SimpleNamespace(
+                        st_mode=changes.get("orch_mode", stat.S_IFDIR | 0o755),
+                        st_uid=changes.get("orch_uid", 0),
+                    )
+                return SimpleNamespace(
+                    st_mode=changes.get("hostfs_mode", stat.S_IFDIR | 0o700),
+                    st_uid=changes.get("hostfs_uid", 10345),
+                )
+
+            try:
+                result_fd = None
+                with patch.object(relay.os, "open", side_effect=opened), \
+                     patch.object(relay.os, "fstat", side_effect=metadata):
+                    if allowed:
+                        result_fd = relay.open_display_shm()
+                    else:
+                        with self.assertRaises(relay.Rejected):
+                            relay.open_display_shm()
+                if allowed:
+                    self.assertEqual(shm_fd, result_fd)
+                    self.assertEqual(["/run", "orchestella", "display-hostfs", "display.shm"], paths)
+                    # All directory FDs must already be closed; returned shm_fd stays open.
+                    for fd in descriptors:
+                        if fd != shm_fd:
+                            with self.assertRaises(OSError):
+                                os.fstat(fd)
+                    os.fstat(result_fd)
+                    os.close(result_fd)
+                else:
+                    # Every opened FD (including shm_fd if opened) must be closed on failure.
+                    for fd in descriptors:
+                        with self.assertRaises(OSError):
+                            os.fstat(fd)
+            finally:
+                for fd in set(descriptors + [shm_fd]):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+    def test_launch_shm_worker_validates_binary_drops_privileges_and_closes_shm_fd(self):
+        user = SimpleNamespace(pw_name="orchestella", pw_uid=1234, pw_gid=1234, pw_dir="/tmp/orchestella-home")
+        ctrl_a, ctrl_b = socket.socketpair()
+        try:
+            ctrl_fd = ctrl_a.fileno()
+            # Reject missing, symlink, wrong owner, writable, and non-executable binaries before opening shm.
+            bad_binaries = [
+                FileNotFoundError("missing"),
+                SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0, st_gid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=1000, st_gid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o775, st_uid=0, st_gid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o757, st_uid=0, st_gid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0),
+                SimpleNamespace(st_mode=stat.S_IFREG | 0o700, st_uid=0, st_gid=0),
+            ]
+            trusted_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0)
+            for stat_outcome in bad_binaries:
+                def _stat_side_effect(path, outcome=stat_outcome, **kw):
+                    if path == "/usr/local/lib/orchestella":
+                        return trusted_dir
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    return outcome
+                with patch.object(relay.os, "stat", side_effect=_stat_side_effect) as stat_mock, \
+                     patch.object(relay, "open_display_shm") as open_shm_mock, \
+                     patch.object(relay.subprocess, "Popen") as popen_mock:
+                    with self.assertRaises((OSError, relay.Rejected)):
+                        relay.launch_shm_worker(user, ctrl_fd, ctrl_fd)
+                    stat_mock.assert_any_call(
+                        "/usr/local/lib/orchestella/orchestella-shm-capture",
+                        follow_symlinks=False,
+                    )
+                    open_shm_mock.assert_not_called()
+                    popen_mock.assert_not_called()
+
+            # Happy path: exact argv, pass_fds=(shm_fd, ctrl_fd), dropped privileges, minimal clean env,
+            # and parent's shm_fd is closed BEFORE child.wait() returns.
+            shm_fd = os.memfd_create("shm-worker-ok", os.MFD_CLOEXEC)
+            captured = []
+            shm_closed_before_wait = []
+
+            class FakeChild:
+                def __init__(self):
+                    self._done = False
+
+                def wait(self, timeout=None):
+                    try:
+                        os.fstat(shm_fd)
+                        shm_closed_before_wait.append(False)
+                    except OSError:
+                        shm_closed_before_wait.append(True)
+                    self._done = True
+                    return 0
+
+                def poll(self):
+                    return 0 if self._done else None
+
+            def fake_popen(cmd, **kwargs):
+                captured.append((cmd, kwargs))
+                return FakeChild()
+
+            trusted_bin = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_gid=0)
+            with patch.object(
+                relay.os,
+                "stat",
+                side_effect=lambda p, **kw: trusted_dir if p == "/usr/local/lib/orchestella" else trusted_bin,
+            ), \
+                 patch.object(relay, "open_display_shm", return_value=shm_fd), \
+                 patch.object(relay.subprocess, "Popen", side_effect=fake_popen), \
+                 patch.dict(os.environ, {"ROOT_SECRET_TOKEN": TOKEN.decode("ascii")}):
+                rc = relay.launch_shm_worker(user, ctrl_fd, ctrl_fd)
+
+            self.assertEqual(0, rc)
+            self.assertEqual([True], shm_closed_before_wait)
+            cmd, kwargs = captured[0]
+            self.assertEqual(
+                [
+                    "/usr/local/lib/orchestella/orchestella-shm-capture",
+                    "--shm-fd", str(shm_fd),
+                    "--ctrl-fd", str(ctrl_fd),
+                    "--runtime-dir", "/run/user/1234",
+                ],
+                cmd,
+            )
+            self.assertEqual((shm_fd, ctrl_fd), kwargs["pass_fds"])
+            self.assertTrue(kwargs["close_fds"])
+            self.assertEqual(1234, kwargs["user"])
+            self.assertEqual(1234, kwargs["group"])
+            self.assertEqual((), kwargs["extra_groups"])
+            self.assertEqual("/", kwargs["cwd"])
+            self.assertEqual(subprocess.DEVNULL, kwargs["stdin"])
+            self.assertEqual(subprocess.DEVNULL, kwargs["stdout"])
+            self.assertEqual(subprocess.DEVNULL, kwargs["stderr"])
+            self.assertEqual(
+                {
+                    "LANG": "C.UTF-8",
+                    "XDG_RUNTIME_DIR": "/run/user/1234",
+                    "HOME": "/tmp/orchestella-home",
+                },
+                kwargs["env"],
+            )
+            self.assertNotIn("ROOT_SECRET_TOKEN", kwargs["env"])
+            self.assertNotIn(TOKEN.decode("ascii"), repr(cmd))
+
+            # Popen error still closes shm_fd cleanly.
+            shm_fd2 = os.memfd_create("shm-worker-popen-fail", os.MFD_CLOEXEC)
+            with patch.object(
+                relay.os,
+                "stat",
+                side_effect=lambda p, **kw: trusted_dir if p == "/usr/local/lib/orchestella" else trusted_bin,
+            ), \
+                 patch.object(relay, "open_display_shm", return_value=shm_fd2), \
+                 patch.object(relay.subprocess, "Popen", side_effect=OSError("exec-failed")):
+                with self.assertRaises(OSError):
+                    relay.launch_shm_worker(user, ctrl_fd, ctrl_fd)
+            with self.assertRaises(OSError):
+                os.fstat(shm_fd2)
+
+            # Exception during wait terminates/kills child cleanly with 0 residuals.
+            shm_fd3 = os.memfd_create("shm-worker-interrupt", os.MFD_CLOEXEC)
+            fake_hanging = Mock()
+            fake_hanging.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired("shm", 3), -9]
+            fake_hanging.poll.return_value = None
+            with patch.object(
+                relay.os,
+                "stat",
+                side_effect=lambda p, **kw: trusted_dir if p == "/usr/local/lib/orchestella" else trusted_bin,
+            ), \
+                 patch.object(relay, "open_display_shm", return_value=shm_fd3), \
+                 patch.object(relay.subprocess, "Popen", return_value=fake_hanging):
+                with self.assertRaises(KeyboardInterrupt):
+                    relay.launch_shm_worker(user, ctrl_fd, ctrl_fd)
+            fake_hanging.terminate.assert_called_once()
+            fake_hanging.kill.assert_called_once()
+            with self.assertRaises(OSError):
+                os.fstat(shm_fd3)
+        finally:
+            ctrl_a.close()
+            ctrl_b.close()
+
+    def test_non_uml_transports_reject_display_shm_and_keep_rfb_unchanged(self):
+        user = SimpleNamespace(pw_name="orchestella", pw_uid=1234, pw_gid=1234, pw_dir="/tmp/orchestella-home")
+        for transport in ("virtio", "vsock"):
+            host, server = socket.socketpair()
+            rfb_calls = []
+            try:
+                supervisor = relay.create_supervisor(transport, user, TOKEN)
+                host.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                host.sendall(b"ORCHESTELLA/DISPLAY 1 " + TOKEN + b"\n")
+
+                def fake_rfb(u, rfd, wfd):
+                    rfb_calls.append((u.pw_name, rfd, wfd))
+                    relay.write_all(wfd, relay.READY)
+                    return 0
+
+                with patch.object(relay, "launch_worker", side_effect=fake_rfb), \
+                     patch.object(relay, "launch_shm_worker") as shm_mock:
+                    code = supervisor(server.fileno(), server.fileno())
+                self.assertEqual(0, code)
+                self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR protocol\n", read_line(host.fileno()))
+                self.assertEqual(relay.READY, read_line(host.fileno()))
+                shm_mock.assert_not_called()
+                self.assertEqual([("orchestella", server.fileno(), server.fileno())], rfb_calls)
+            finally:
+                host.close()
+                server.close()
+
+    def test_uml_loopback_shm_unavailable_falls_back_cleanly_to_rfb(self):
+        user = SimpleNamespace(pw_name="orchestella", pw_uid=1234, pw_gid=1234, pw_dir="/tmp/orchestella-home")
+        listener = relay.create_uml_loopback_listener(port=0)
+        port = listener.getsockname()[1]
+        rfb_sessions = []
+
+        def fake_rfb(u, rfd, wfd):
+            rfb_sessions.append((u.pw_name, rfd, wfd))
+            relay.write_all(wfd, relay.READY)
+            return 0
+
+        # Connection 1: missing binary -> shm-unavailable, then client reconnects for RFB fallback.
+        # Connection 2: symlink/invalid display.shm -> shm-unavailable, then client falls back to RFB on same socket.
+        shm_outcomes = [FileNotFoundError("no binary"), relay.Rejected("shm-file-invalid")]
+
+        def fake_shm(_u, _rfd, _wfd):
+            raise shm_outcomes.pop(0)
+
+        supervisor = relay.create_supervisor("uml-loopback", user, TOKEN)
+        with patch.object(relay, "launch_worker", side_effect=fake_rfb), \
+             patch.object(relay, "launch_shm_worker", side_effect=fake_shm):
+            server_thread = threading.Thread(
+                target=relay.serve_uml_loopback,
+                args=(listener, supervisor),
+                kwargs={"max_connections": 3},
+                daemon=True,
+            )
+            server_thread.start()
+            try:
+                # Connection 1: missing binary -> shm-unavailable -> disconnect
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c1:
+                    c1.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                    self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR shm-unavailable\n", read_line(c1.fileno()))
+
+                # Connection 2: immediate RFB reconnect fallback
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c2:
+                    c2.sendall(b"ORCHESTELLA/DISPLAY 1 " + TOKEN + b"\n")
+                    self.assertEqual(relay.READY, read_line(c2.fileno()))
+
+                # Connection 3: invalid display.shm -> shm-unavailable -> same-connection RFB fallback
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c3:
+                    c3.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                    self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR shm-unavailable\n", read_line(c3.fileno()))
+                    c3.sendall(b"ORCHESTELLA/DISPLAY 1 " + TOKEN + b"\n")
+                    self.assertEqual(relay.READY, read_line(c3.fileno()))
+
+                server_thread.join(timeout=3)
+                self.assertFalse(server_thread.is_alive())
+                self.assertEqual(2, len(rfb_sessions))
+                self.assertEqual([], shm_outcomes)
+            finally:
+                listener.close()
+                server_thread.join(timeout=2)
+
+    def test_uml_loopback_seamless_switching_shm_to_rfb_and_rfb_to_shm(self):
+        user = SimpleNamespace(pw_name="orchestella", pw_uid=1234, pw_gid=1234, pw_dir="/tmp/orchestella-home")
+        listener = relay.create_uml_loopback_listener(port=0)
+        port = listener.getsockname()[1]
+        modes = []
+
+        def fake_shm(_u, rfd, wfd):
+            modes.append("shm")
+            relay.write_all(wfd, b"ORCHESTELLA/DISPLAY-SHM READY 1\n")
+            return 0
+
+        def fake_rfb(_u, rfd, wfd):
+            modes.append("rfb")
+            relay.write_all(wfd, relay.READY)
+            return 0
+
+        supervisor = relay.create_supervisor("uml-loopback", user, TOKEN)
+        with patch.object(relay, "launch_shm_worker", side_effect=fake_shm), \
+             patch.object(relay, "launch_worker", side_effect=fake_rfb):
+            server_thread = threading.Thread(
+                target=relay.serve_uml_loopback,
+                args=(listener, supervisor),
+                kwargs={"max_connections": 3},
+                daemon=True,
+            )
+            server_thread.start()
+            try:
+                # 1) SHM session
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c1:
+                    c1.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                    self.assertEqual(b"ORCHESTELLA/DISPLAY-SHM READY 1\n", read_line(c1.fileno()))
+
+                # 2) Switch SHM -> RFB
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c2:
+                    c2.sendall(b"ORCHESTELLA/DISPLAY 1 " + TOKEN + b"\n")
+                    self.assertEqual(relay.READY, read_line(c2.fileno()))
+
+                # 3) Switch RFB -> SHM
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c3:
+                    c3.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                    self.assertEqual(b"ORCHESTELLA/DISPLAY-SHM READY 1\n", read_line(c3.fileno()))
+
+                server_thread.join(timeout=3)
+                self.assertFalse(server_thread.is_alive())
+                self.assertEqual(["shm", "rfb", "shm"], modes)
+            finally:
+                listener.close()
+                server_thread.join(timeout=2)
 
 
 if __name__ == "__main__" and "--wire-peer" in sys.argv:

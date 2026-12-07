@@ -41,9 +41,18 @@ public:
                      int destX, int destY, int destWidth, int destHeight,
                      int viewportWidth, int viewportHeight);
 
+    static constexpr int RESULT_PRESENTED = 1;
+    static constexpr int RESULT_FAILED = 0;
+    static constexpr int RESULT_RETRY_TORN = -1;
+
     bool presentRgbaDirty(const uint8_t* pixels, int32_t width, int32_t height, int32_t strideBytes,
                           int32_t dirtyX, int32_t dirtyY, int32_t dirtyWidth, int32_t dirtyHeight,
                           const ViewportRect& viewport);
+
+    int presentRgbaDirtySeqlock(const uint8_t* pixels, int32_t width, int32_t height, int32_t strideBytes,
+                                int32_t dirtyX, int32_t dirtyY, int32_t dirtyWidth, int32_t dirtyHeight,
+                                const ViewportRect& viewport,
+                                const uint64_t* seqPtr, uint64_t expectedWriteSeq);
 
     void clear(int32_t argbColor);
 

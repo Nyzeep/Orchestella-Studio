@@ -109,4 +109,30 @@ public final class UmlPersistentGuestScriptsTest {
                     script.contains("mount -t hostfs -o \"$gpuhfs_dir\" none /run/orchestella/gpu-hostfs"));
         }
     }
+
+    @Test
+    public void credsScriptsMountDisplayHostfsPrivatelyInstallShmCaptureAndUnmountOnStop() {
+        for (String script : new String[] {
+                UmlPersistentGuestScripts.persistentUmCommandScript(),
+                UmlPersistentGuestScripts.debianCredsSetupScript()
+        }) {
+            assertTrue("must parse um.disphfs= from /proc/cmdline",
+                    script.contains("um.disphfs=*)"));
+            assertTrue("must atomically install orchestella-shm-capture with 0755",
+                    script.contains("/run/orchestella-creds/orchestella-shm-capture")
+                            && script.contains("/usr/local/lib/orchestella/orchestella-shm-capture.next")
+                            && script.contains("chmod 0755 /usr/local/lib/orchestella/orchestella-shm-capture.next")
+                            && script.contains("/usr/local/lib/orchestella/orchestella-shm-capture"));
+            assertTrue("must mount hostfs on /run/orchestella/display-hostfs",
+                    script.contains("mount -t hostfs -o \"$disphfs_dir\" none /run/orchestella/display-hostfs"));
+            assertFalse("must NOT chmod 0777 display-hostfs (display.shm stays private)",
+                    script.contains("chmod 0777 /run/orchestella/display-hostfs"));
+        }
+        assertTrue("persistent stop tail must unmount /run/orchestella/display-hostfs",
+                UmlPersistentGuestScripts.persistentUmCommandScript()
+                        .contains("umount /run/orchestella/display-hostfs"));
+        assertTrue("systemd creds unit must unmount /run/orchestella/display-hostfs on stop",
+                UmlPersistentGuestScripts.debianCredsUnit()
+                        .contains("umount /run/orchestella/display-hostfs"));
+    }
 }

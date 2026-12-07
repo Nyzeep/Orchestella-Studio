@@ -17,6 +17,15 @@ public final class DesktopHudTextPlane {
     /** Status suffix invariant head for the RFB display data plane. */
     static final String SUFFIX_HEAD = "\nRFB 显示通路 · ";
 
+    /** Honest status suffix head when streaming frames via UML dirty-rect SHM. */
+    static final String SUFFIX_HEAD_SHM = "\nSHM 共享内存显示通路 · ";
+
+    private static String suffixHeadFor(String displayStatus) {
+        return displayStatus != null && displayStatus.startsWith("display-shm")
+                ? SUFFIX_HEAD_SHM
+                : SUFFIX_HEAD;
+    }
+
     /** Honest 2D software-render disclosure (obsolete Unicode/touch disclaimers removed). */
     static final String SUFFIX_TAIL_2D = "\n2D 软件渲染 · 帧流连接不代表 GPU 加速";
 
@@ -38,7 +47,7 @@ public final class DesktopHudTextPlane {
 
     /** The status suffix composed with honest 2D vs GPU disclosure. */
     public static String composeStatusSuffix(String displayStatus, boolean gpuAccelerated) {
-        return SUFFIX_HEAD + displayStatus + (gpuAccelerated ? SUFFIX_TAIL_GPU : SUFFIX_TAIL_2D);
+        return suffixHeadFor(displayStatus) + displayStatus + (gpuAccelerated ? SUFFIX_TAIL_GPU : SUFFIX_TAIL_2D);
     }
 
     /**
@@ -70,7 +79,7 @@ public final class DesktopHudTextPlane {
             } else if (!vk.isEmpty()) {
                 tail.append(" · Vulkan ").append(vk);
             }
-            return SUFFIX_HEAD + displayStatus + tail;
+            return suffixHeadFor(displayStatus) + displayStatus + tail;
         }
         if (umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK
                 || umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED) {
@@ -80,9 +89,9 @@ public final class DesktopHudTextPlane {
             if (!localizedReason.isEmpty()) {
                 tail.append(" · ").append(localizedReason);
             }
-            return SUFFIX_HEAD + displayStatus + tail;
+            return suffixHeadFor(displayStatus) + displayStatus + tail;
         }
-        return SUFFIX_HEAD + displayStatus + SUFFIX_TAIL_2D;
+        return suffixHeadFor(displayStatus) + displayStatus + SUFFIX_TAIL_2D;
     }
 
     /**

@@ -1,0 +1,398 @@
+package io.github.nyzeep.orchestella;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.display.RfbDisplayChannel;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmDisplayChannel;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmRingFormat;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.Test;
+
+/**
+ * Pure-JVM tests for W04·10 {@link UmlDisplaySession} SHM/ZRLE transport selection, automatic
+ * seamless fallback, {@link DesktopPresentationGate} zero-change compatibility, clean unmap errno
+ * reporting, and {@link NativeGlesSurfacePresenter#presentRgbaSubRectSeqlock}.
+ */
+public final class UmlDisplaySessionTest {
+    private static final String TOKEN = "01234567".repeat(8);
+    private static final String GENERATION = "abcdef01".repeat(4);
+    private static final byte[] RFB_PIXEL_FORMAT = {
+        32, 24, 0, 1, 0, (byte) 255, 0, (byte) 255, 0, (byte) 255, 16, 8, 0, 0, 0, 0
+    };
+
+    @Test(timeout = 10_000)
+    public void shmSessionDeliversDirectFrameThroughUntouchedPresentationGateAndUnmapsCleanly()
+            throws Exception {
+        ByteBuffer ring = createTestRing(2, 2);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
+        UmlShmDisplayChannel.ByteBufferShmRegion region = new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0);
+
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockShmRelay = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    client.setSoTimeout(5_000);
+                    DataInputStream in = new DataInputStream(client.getInputStream());
+                    DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                    String preamble = readAsciiLine(in);
+                    if (!("ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + "\n").equals(preamble)) {
+                        return;
+                    }
+                    out.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    // Send 16-byte NOTIFY_FRAME for slot 0, frame_seq 1
+                    ByteBuffer notify = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+                    notify.put((byte) UmlShmDisplayChannel.NOTIFY_FRAME);
+                    notify.put((byte) 0);
+                    notify.putShort((short) 1);
+                    notify.putInt(0);
+                    notify.putLong(1L);
+                    out.write(notify.array());
+                    out.flush();
+                    Thread.sleep(2_000L);
+                } catch (Exception ignored) {
+                    // Closed by test teardown.
+                }
+            }, "mock-shm-relay");
+            mockShmRelay.setDaemon(true);
+            mockShmRelay.start();
+
+            RfbDisplayChannel.StreamConnector connector = () -> openLoopback(port);
+            UmlDisplaySession session = new UmlDisplaySession(
+                    connector, TOKEN, () -> null, () -> region, () -> true);
+            try {
+                session.onGenerationObserved(GENERATION);
+                BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                session.registerFrameListener(received::offer);
+
+                DesktopPresentationGate gate = new DesktopPresentationGate();
+                assertTrue(gate.observe(GENERATION, GENERATION, 2, 2, System.nanoTime()));
+
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertEquals(UmlDisplaySession.ActiveTransport.SHM, session.activeTransport());
+                assertTrue(session.isShmActive());
+                assertEquals("SHM", session.activeTransportLabel());
+
+                DisplayChannel.FrameData frame = received.poll(5, TimeUnit.SECONDS);
+                assertNotNull("expected SHM direct frame", frame);
+                assertTrue("fast path must stay direct ByteBuffer", frame.asReadOnlyBuffer().isDirect());
+                // DesktopPresentationGate.java (untouched) calls frame.data() and checks pixel variance.
+                DesktopPresentationGate.Confirmation ticket = gate.begin(frame);
+                assertNotNull("untouched DesktopPresentationGate must accept SHM frame", ticket);
+                assertEquals(GENERATION, ticket.generation());
+            } finally {
+                session.close();
+                mockShmRelay.interrupt();
+            }
+            assertEquals("clean munmap must report errno 0", 0, session.lastSharedUnmapErrno());
+            assertEquals(1, region.unmapCalls());
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void shmUnavailableAutomaticallyFallsBackToRfbZrle() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                for (int conn = 0; conn < 2; conn++) {
+                    try (Socket client = server.accept()) {
+                        client.setSoTimeout(5_000);
+                        DataInputStream in = new DataInputStream(client.getInputStream());
+                        DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                        String preamble = readAsciiLine(in);
+                        if (preamble.startsWith("ORCHESTELLA/DISPLAY-SHM 1 ")) {
+                            out.write("ORCHESTELLA/DISPLAY ERROR shm-unavailable\n".getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                            continue;
+                        }
+                        if (preamble.equals("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n")) {
+                            serveMinimalRfbOnce(in, out);
+                            Thread.sleep(2_000L);
+                        }
+                    } catch (Exception ignored) {
+                        // Test teardown.
+                    }
+                }
+            }, "mock-fallback-relay");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            AtomicBoolean preferShm = new AtomicBoolean(true);
+            RfbDisplayChannel.StreamConnector connector = () -> openLoopback(port);
+            UmlDisplaySession session = new UmlDisplaySession(
+                    new RfbDisplaySession(connector, TOKEN, () -> null, 0L, true, true, 60),
+                    gen -> new UmlShmDisplayChannel(
+                            connector,
+                            () -> new UmlShmDisplayChannel.ByteBufferShmRegion(createTestRing(2, 2), 0),
+                            TOKEN,
+                            gen),
+                    preferShm::get);
+            try {
+                BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                session.registerFrameListener(received::offer);
+
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertTrue("must record SHM fallback", session.wasShmFallbackTriggered());
+                assertEquals(UmlDisplaySession.ActiveTransport.RFB, session.activeTransport());
+                assertEquals("ZRLE", session.activeTransportLabel());
+
+                DisplayChannel.FrameData frame = received.poll(5, TimeUnit.SECONDS);
+                assertNotNull("fallback RFB ZRLE session must deliver frames", frame);
+                assertEquals(2, frame.width());
+                assertEquals(2, frame.height());
+            } finally {
+                session.close();
+                mockRelay.interrupt();
+            }
+            assertEquals(0, session.lastSharedUnmapErrno());
+        }
+    }
+
+    @Test
+    public void nativeGlesSurfacePresenterSubRectSeqlockHandlesPresentedTornAndInvalidBounds() {
+        AtomicInteger nextOutcome = new AtomicInteger(NativeGlesSurfacePresenter.RESULT_PRESENTED);
+        AtomicReference<int[]> lastDirtyRect = new AtomicReference<>();
+        NativeGlesSurfacePresenter.NativeAdapter fakeAdapter = new NativeGlesSurfacePresenter.NativeAdapter() {
+            @Override public boolean available() { return true; }
+            @Override public boolean isSurfaceValid(android.view.Surface surface) { return true; }
+            @Override public long create() { return 42L; }
+            @Override public void release(long handle) {}
+            @Override public boolean surfaceCreated(long handle, android.view.Surface surface) { return true; }
+            @Override public void surfaceChanged(long handle, int width, int height) {}
+            @Override public void surfaceDestroyed(long handle) {}
+            @Override public boolean present(long handle, int[] pixels, int w, int h,
+                    ViewportAspectCalculator.ViewportMapping mapping) { return true; }
+            @Override public boolean presentRgbaDirty(long handle, ByteBuffer directRgba, int off,
+                    int w, int h, int stride, int dx, int dy, int dw, int dh,
+                    ViewportAspectCalculator.ViewportMapping mapping) {
+                lastDirtyRect.set(new int[] { dx, dy, dw, dh });
+                return true;
+            }
+            @Override public int presentRgbaDirtySeqlock(long handle, ByteBuffer directRgba, int off,
+                    int w, int h, int stride, int dx, int dy, int dw, int dh,
+                    ViewportAspectCalculator.ViewportMapping mapping,
+                    long shmBaseAddress, int seqByteOffset, long expectedWriteSeq) {
+                lastDirtyRect.set(new int[] { dx, dy, dw, dh });
+                return nextOutcome.get();
+            }
+            @Override public void clear(long handle, int color) {}
+            @Override public float lastPresentTimeMs(long handle) { return 1.25f; }
+        };
+
+        NativeGlesSurfacePresenter presenter = new NativeGlesSurfacePresenter(fakeAdapter);
+        android.view.Surface fakeSurface = new android.view.Surface((android.graphics.SurfaceTexture) null);
+        presenter.onSurfaceCreated(fakeSurface);
+        ViewportAspectCalculator.ViewportMapping mapping =
+                ViewportAspectCalculator.calculate(8, 8, 8, 8);
+        ByteBuffer direct = ByteBuffer.allocateDirect(8 * 8 * 4);
+
+        // 1. Sub-rect present succeeds
+        presenter.presentRgbaSubRect(direct, 8, 8, 32, 2, 3, 4, 4, mapping);
+        assertTrue(presenter.lastPresentationSucceeded());
+        assertEquals(2, lastDirtyRect.get()[0]);
+        assertEquals(3, lastDirtyRect.get()[1]);
+        assertEquals(4, lastDirtyRect.get()[2]);
+        assertEquals(4, lastDirtyRect.get()[3]);
+
+        // 2. Seqlock RESULT_PRESENTED succeeds
+        assertEquals(NativeGlesSurfacePresenter.RESULT_PRESENTED,
+                presenter.presentRgbaSubRectSeqlock(direct, 8, 8, 32, 1, 1, 2, 2, mapping, 0x1000L, 128, 2L));
+        assertTrue(presenter.lastPresentationSucceeded());
+
+        // 3. Seqlock RESULT_RETRY_TORN does NOT tear down EGL readiness
+        nextOutcome.set(NativeGlesSurfacePresenter.RESULT_RETRY_TORN);
+        assertEquals(NativeGlesSurfacePresenter.RESULT_RETRY_TORN,
+                presenter.presentRgbaSubRectSeqlock(direct, 8, 8, 32, 1, 1, 2, 2, mapping, 0x1000L, 128, 2L));
+        assertTrue("torn seqlock retry must keep EGL presenter ready", presenter.isReady());
+
+        // 4. Rejects odd writeSeq, OOB dirty rect, and non-direct buffer
+        assertEquals(NativeGlesSurfacePresenter.RESULT_FAILED,
+                presenter.presentRgbaSubRectSeqlock(direct, 8, 8, 32, 1, 1, 2, 2, mapping, 0x1000L, 128, 3L));
+        assertEquals(NativeGlesSurfacePresenter.RESULT_FAILED,
+                presenter.presentRgbaSubRectSeqlock(direct, 8, 8, 32, 6, 1, 4, 2, mapping, 0x1000L, 128, 2L));
+        assertEquals(NativeGlesSurfacePresenter.RESULT_FAILED,
+                presenter.presentRgbaSubRectSeqlock(ByteBuffer.allocate(8 * 8 * 4), 8, 8, 32, 0, 0, 8, 8,
+                        mapping, 0x1000L, 128, 2L));
+
+        // 5. DoubleBufferedRenderer routes seqlock-bearing SHM frames to presentRgbaSubRectSeqlock
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(presenter);
+        renderer.setViewportSize(8, 8);
+        nextOutcome.set(NativeGlesSurfacePresenter.RESULT_PRESENTED);
+        AtomicInteger pin = new AtomicInteger(0);
+        DisplayChannel.FrameData seqlockFrame = DisplayChannel.FrameData.fromDirectReadOnly(
+                8, 8, 32, DisplayChannel.FrameData.FORMAT_RGBA_8888,
+                direct, 1L, System.nanoTime(), 1, 2, 3, 4, pin, 0x1000L, 128, 2L);
+        renderer.onFrameAvailable(seqlockFrame);
+        assertEquals(1, renderer.getRenderedFrameCount());
+        assertEquals("readPin must return to 0 after render completes", 0, pin.get());
+
+        // Torn seqlock during render increments droppedFrames without failing EGL readiness
+        nextOutcome.set(NativeGlesSurfacePresenter.RESULT_RETRY_TORN);
+        DisplayChannel.FrameData tornFrame = DisplayChannel.FrameData.fromDirectReadOnly(
+                8, 8, 32, DisplayChannel.FrameData.FORMAT_RGBA_8888,
+                direct, 2L, System.nanoTime(), 1, 2, 3, 4, pin, 0x1000L, 128, 4L);
+        renderer.onFrameAvailable(tornFrame);
+        assertEquals(1, renderer.getRenderedFrameCount());
+        assertEquals(1, renderer.getDroppedFrameCount());
+        assertEquals(0, pin.get());
+        assertTrue(presenter.isReady());
+
+        // 6. Honest HUD status suffix distinguishes SHM vs RFB
+        String shmSuffix = DesktopHudTextPlane.composeStatusSuffix("display-shm connected", false);
+        assertTrue(shmSuffix.contains("SHM 共享内存显示通路"));
+        assertFalse(shmSuffix.contains("RFB 显示通路"));
+        presenter.release();
+    }
+
+    private static RfbDisplayChannel.Streams openLoopback(int port) throws IOException {
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+        socket.setTcpNoDelay(true);
+        return new RfbDisplayChannel.Streams(socket.getInputStream(), socket.getOutputStream(), socket);
+    }
+
+    private static ByteBuffer createTestRing(int width, int height) {
+        int slotStride = Math.max(4096, width * height * 4);
+        int total = UmlShmRingFormat.SLOTS_BASE_OFFSET + 3 * slotStride;
+        ByteBuffer buf = ByteBuffer.allocateDirect(total).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(UmlShmRingFormat.OFF_GLOBAL_MAGIC, UmlShmRingFormat.MAGIC);
+        buf.putInt(UmlShmRingFormat.OFF_GLOBAL_VERSION, UmlShmRingFormat.VERSION);
+        buf.putInt(UmlShmRingFormat.OFF_GLOBAL_SLOT_COUNT, 3);
+        buf.putInt(UmlShmRingFormat.OFF_GLOBAL_SLOT_STRIDE_BYTES, slotStride);
+        buf.putInt(UmlShmRingFormat.OFF_GLOBAL_SLOTS_BASE_OFFSET, UmlShmRingFormat.SLOTS_BASE_OFFSET);
+        buf.putInt(UmlShmRingFormat.OFF_GLOBAL_MAX_DAMAGE_HISTORY, UmlShmRingFormat.MAX_DAMAGE_HISTORY);
+        return buf;
+    }
+
+    private static void writeCommittedFrame(
+            ByteBuffer ring, int slot, long writeSeq, long frameSeq, String generation,
+            int w, int h, int dx, int dy, int dw, int dh) {
+        int slotStride = ring.getInt(UmlShmRingFormat.OFF_GLOBAL_SLOT_STRIDE_BYTES);
+        int payloadOff = UmlShmRingFormat.SLOTS_BASE_OFFSET + slot * slotStride;
+        // Write varied non-solid RGBA pixels so DesktopPresentationGate accepts the frame.
+        byte[] pixels = {
+            (byte) 255, 0, 0, (byte) 255,
+            0, (byte) 255, 0, (byte) 255,
+            0, 0, (byte) 255, (byte) 255,
+            (byte) 255, (byte) 255, (byte) 255, (byte) 255
+        };
+        for (int i = 0; i < pixels.length; i++) {
+            ring.put(payloadOff + i, pixels[i]);
+        }
+        int slotHdr = UmlShmRingFormat.slotHeaderOffset(slot);
+        ring.putLong(slotHdr + UmlShmRingFormat.OFF_SLOT_WRITE_SEQ, writeSeq);
+        ring.putLong(slotHdr + UmlShmRingFormat.OFF_SLOT_FRAME_SEQ, frameSeq);
+        ring.putLong(slotHdr + UmlShmRingFormat.OFF_SLOT_PUBLISH_NS, System.nanoTime());
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_WIDTH, w);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_HEIGHT, h);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_STRIDE, w * 4);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_FORMAT, DisplayChannel.FrameData.FORMAT_RGBA_8888);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_DAMAGE_COUNT, 1);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_FLAGS, UmlShmRingFormat.SLOT_FLAG_FULL_FRAME);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_UNION_DIRTY_X, dx);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_UNION_DIRTY_Y, dy);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_UNION_DIRTY_W, dw);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_UNION_DIRTY_H, dh);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_RECTS, dx);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_RECTS + 4, dy);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_RECTS + 8, dw);
+        ring.putInt(slotHdr + UmlShmRingFormat.OFF_SLOT_RECTS + 12, dh);
+
+        int histOff = UmlShmRingFormat.damageHistoryEntryOffset(frameSeq);
+        ring.putLong(histOff + UmlShmRingFormat.OFF_HIST_FRAME_SEQ, frameSeq);
+        ring.putInt(histOff + UmlShmRingFormat.OFF_HIST_WIDTH, w);
+        ring.putInt(histOff + UmlShmRingFormat.OFF_HIST_HEIGHT, h);
+        ring.putInt(histOff + UmlShmRingFormat.OFF_HIST_DIRTY_X, dx);
+        ring.putInt(histOff + UmlShmRingFormat.OFF_HIST_DIRTY_Y, dy);
+        ring.putInt(histOff + UmlShmRingFormat.OFF_HIST_DIRTY_W, dw);
+        ring.putInt(histOff + UmlShmRingFormat.OFF_HIST_DIRTY_H, dh);
+
+        byte[] genBytes = generation.getBytes(StandardCharsets.US_ASCII);
+        for (int i = 0; i < 32; i++) {
+            ring.put(UmlShmRingFormat.OFF_GLOBAL_GENERATION + i, genBytes[i]);
+        }
+        ring.putLong(UmlShmRingFormat.OFF_GLOBAL_LATEST_FRAME_SEQ, frameSeq);
+        ring.putInt(UmlShmRingFormat.OFF_GLOBAL_LATEST_SLOT_INDEX, slot);
+        ring.putInt(UmlShmRingFormat.OFF_GLOBAL_ACTIVE_WIDTH, w);
+        ring.putInt(UmlShmRingFormat.OFF_GLOBAL_ACTIVE_HEIGHT, h);
+        ring.putInt(UmlShmRingFormat.OFF_GLOBAL_ACTIVE_STRIDE, w * 4);
+        ring.putInt(UmlShmRingFormat.OFF_GLOBAL_ACTIVE_FORMAT, DisplayChannel.FrameData.FORMAT_RGBA_8888);
+    }
+
+    private static void serveMinimalRfbOnce(DataInputStream in, DataOutputStream out) throws IOException {
+        out.write("ORCHESTELLA/DISPLAY READY 1\nRFB 003.008\n".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+        byte[] clientVersion = new byte[12];
+        in.readFully(clientVersion);
+        out.write(new byte[] {1, 1});
+        out.flush();
+        in.readUnsignedByte();
+        out.writeInt(0);
+        out.flush();
+        in.readUnsignedByte();
+        out.writeShort(2);
+        out.writeShort(2);
+        out.write(RFB_PIXEL_FORMAT);
+        out.writeInt(3);
+        out.write("uml".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+        byte[] setPixelFormat = new byte[20];
+        in.readFully(setPixelFormat);
+        in.readUnsignedByte();
+        in.readUnsignedByte();
+        int encCount = in.readUnsignedShort();
+        for (int i = 0; i < encCount; i++) {
+            in.readInt();
+        }
+        byte[] fbReq = new byte[10];
+        in.readFully(fbReq);
+        out.writeByte(0);
+        out.writeByte(0);
+        out.writeShort(1);
+        out.writeShort(0);
+        out.writeShort(0);
+        out.writeShort(2);
+        out.writeShort(2);
+        out.writeInt(0);
+        out.write(new byte[] {
+            0, 0, (byte) 255, 0,
+            0, (byte) 255, 0, 0,
+            (byte) 255, 0, 0, 0,
+            (byte) 255, (byte) 255, (byte) 255, 0
+        });
+        out.flush();
+    }
+
+    private static String readAsciiLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            buf.write(b);
+            if (b == '\n') {
+                return buf.toString(StandardCharsets.US_ASCII);
+            }
+        }
+        throw new IOException("unexpected EOF");
+    }
+}

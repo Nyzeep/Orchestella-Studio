@@ -59,6 +59,7 @@ public final class UmlLaunchSpec {
     private final Path ubd0Path;
     private final Path credsHostfsDir;
     private final Path gpuHostfsDir;
+    private final Path displayHostfsDir;
     private final String umInitPath;
     private final Path runtimeDir;
     private final int controlInFd;
@@ -100,6 +101,7 @@ public final class UmlLaunchSpec {
         this.ubd0Path = builder.ubd0Path;
         this.credsHostfsDir = builder.credsHostfsDir;
         this.gpuHostfsDir = builder.gpuHostfsDir;
+        this.displayHostfsDir = builder.displayHostfsDir;
         if (builder.umInitPath != null) {
             String trimmedInit = builder.umInitPath.trim();
             if (!trimmedInit.startsWith("/")
@@ -182,6 +184,11 @@ public final class UmlLaunchSpec {
     /** Optional hostfs directory shared with the isolated host Vulkan backend for bulk transfers. */
     public Path gpuHostfsDir() {
         return gpuHostfsDir;
+    }
+
+    /** Optional hostfs directory exposing {@code display.shm} to the guest display relay. */
+    public Path displayHostfsDir() {
+        return displayHostfsDir;
     }
 
     public String umInitPath() {
@@ -275,6 +282,9 @@ public final class UmlLaunchSpec {
         if (gpuHostfsDir != null) {
             args.add("um.gpuhfs=" + gpuHostfsDir.toAbsolutePath());
         }
+        if (displayHostfsDir != null) {
+            args.add("um.disphfs=" + displayHostfsDir.toAbsolutePath());
+        }
         if (umInitPath != null) {
             args.add("uminit=" + umInitPath);
         }
@@ -318,6 +328,7 @@ public final class UmlLaunchSpec {
         private Path ubd0Path;
         private Path credsHostfsDir;
         private Path gpuHostfsDir;
+        private Path displayHostfsDir;
         private String umInitPath;
         private Path runtimeDir;
         private int controlInFd = DEFAULT_CONTROL_IN_FD;
@@ -377,6 +388,12 @@ public final class UmlLaunchSpec {
         /** Optional hostfs bulk-transfer directory emitted as {@code um.gpuhfs=<absPath>}. */
         public Builder gpuHostfsDir(Path gpuHostfsDir) {
             this.gpuHostfsDir = gpuHostfsDir;
+            return this;
+        }
+
+        /** Optional hostfs SHM display directory emitted as {@code um.disphfs=<absPath>}. */
+        public Builder displayHostfsDir(Path displayHostfsDir) {
+            this.displayHostfsDir = displayHostfsDir;
             return this;
         }
 
