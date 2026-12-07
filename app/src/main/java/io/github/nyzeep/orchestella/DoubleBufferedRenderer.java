@@ -238,9 +238,10 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             return;
         }
 
-        // Pin the backing buffer slot BEFORE enqueueing so RfbProtocol's 3-slot ring cannot
-        // overwrite it while queued in pendingFrame or awaiting execution on the GLES thread.
-        frame.acquireRead();
+        // Pin the backing storage before enqueueing for the GLES thread.
+        if (!frame.acquireRead()) {
+            return;
+        }
         PendingFrame overwrittenFrame;
         while (true) {
             PendingFrame current = pendingFrame.get();

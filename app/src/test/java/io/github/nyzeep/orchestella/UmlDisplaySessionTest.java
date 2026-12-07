@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -115,6 +116,16 @@ public final class UmlDisplaySessionTest {
 
     @Test(timeout = 10_000)
     public void shmUnavailableAutomaticallyFallsBackToRfbZrle() throws Exception {
+        expectRfbFirstFrameAfterShmFailure(false);
+    }
+
+    @Test(timeout = 10_000)
+    public void establishedShmStreamEofAutomaticallyFallsBackToRfbZrle() throws Exception {
+        expectRfbFirstFrameAfterShmFailure(true);
+    }
+
+    private static void expectRfbFirstFrameAfterShmFailure(boolean connectShmFirst) throws Exception {
+        CountDownLatch closeShm = new CountDownLatch(1);
         try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
             int port = server.getLocalPort();
             Thread mockRelay = new Thread(() -> {
@@ -125,8 +136,13 @@ public final class UmlDisplaySessionTest {
                         DataOutputStream out = new DataOutputStream(client.getOutputStream());
                         String preamble = readAsciiLine(in);
                         if (preamble.startsWith("ORCHESTELLA/DISPLAY-SHM 1 ")) {
-                            out.write("ORCHESTELLA/DISPLAY ERROR shm-unavailable\n".getBytes(StandardCharsets.US_ASCII));
+                            String reply = connectShmFirst ? "ORCHESTELLA/DISPLAY-SHM READY 1\n"
+                                    : "ORCHESTELLA/DISPLAY ERROR shm-unavailable\n";
+                            out.write(reply.getBytes(StandardCharsets.US_ASCII));
                             out.flush();
+                            if (connectShmFirst) {
+                                closeShm.await(3, TimeUnit.SECONDS);
+                            }
                             continue;
                         }
                         if (preamble.equals("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n")) {
@@ -156,15 +172,20 @@ public final class UmlDisplaySessionTest {
                 session.registerFrameListener(received::offer);
 
                 assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                if (connectShmFirst) {
+                    assertEquals(UmlDisplaySession.ActiveTransport.SHM, session.activeTransport());
+                    closeShm.countDown();
+                }
+                DisplayChannel.FrameData frame = received.poll(5, TimeUnit.SECONDS);
+                assertNotNull("fallback RFB ZRLE session must deliver frames", frame);
                 assertTrue("must record SHM fallback", session.wasShmFallbackTriggered());
                 assertEquals(UmlDisplaySession.ActiveTransport.RFB, session.activeTransport());
                 assertEquals("ZRLE", session.activeTransportLabel());
 
-                DisplayChannel.FrameData frame = received.poll(5, TimeUnit.SECONDS);
-                assertNotNull("fallback RFB ZRLE session must deliver frames", frame);
                 assertEquals(2, frame.width());
                 assertEquals(2, frame.height());
             } finally {
+                closeShm.countDown();
                 session.close();
                 mockRelay.interrupt();
             }

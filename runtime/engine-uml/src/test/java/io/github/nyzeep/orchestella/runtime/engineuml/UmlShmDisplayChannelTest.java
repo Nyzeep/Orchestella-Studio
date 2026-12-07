@@ -377,7 +377,7 @@ public final class UmlShmDisplayChannelTest {
     }
 
     @Test(timeout = 5000)
-    public void unexpectedStreamEofDrainsActiveReadPinsBeforeUnmapping() throws Exception {
+    public void unexpectedStreamEofRetiresMappingUntilLastReadFinishes() throws Exception {
         ByteBuffer ring = allocateRing(GEN_1);
         byte[] pixels = solidRgba(4, 2, (byte) 0x10, (byte) 0x20, (byte) 0x30, (byte) 0xFF);
         publishFrame(ring, 0, 2L, 1L, 1000L, 4, 2, 16, 0, 0, 4, 2, true, pixels);
@@ -407,29 +407,22 @@ public final class UmlShmDisplayChannelTest {
             assertNotNull(received);
 
             // Simulate active GLES consumer reading the mapped SHM buffer when peer drops stream.
-            received.acquireRead();
+            assertTrue(received.acquireRead());
             try {
                 relay.guestToHost.close();
 
-                long stateDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-                while (channel.state() != DisplayChannel.ConnectionState.ERROR
-                        && System.nanoTime() < stateDeadline) {
-                    Thread.sleep(2);
-                }
+                assertTrue("EOF must be reported while the last read is still active",
+                        errorNotified.await(2, TimeUnit.SECONDS));
                 assertEquals(DisplayChannel.ConnectionState.ERROR, channel.state());
-
-                // Give reader thread ample time to prove it blocks on activeReadPin before unmap().
-                Thread.sleep(60);
                 assertTrue("SHM region must remain mapped while active read pin is held",
                         region.isMapped());
                 assertEquals("unmap must not run while active read pin is held",
                         0, region.unmapCalls());
+                assertFalse("retired mapping must reject new readers", received.acquireRead());
             } finally {
                 received.releaseRead();
             }
 
-            assertTrue("ERROR state listener must fire after read pin drains and unmaps",
-                    errorNotified.await(2, TimeUnit.SECONDS));
             assertFalse("SHM region must unmap once active read pin drains", region.isMapped());
             assertEquals(1, region.unmapCalls());
             assertEquals(0, channel.statistics().sharedUnmapErrno());

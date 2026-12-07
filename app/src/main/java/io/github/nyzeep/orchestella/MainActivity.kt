@@ -1073,6 +1073,7 @@ class MainActivity : AppCompatActivity() {
                         recommendation.reason,
                     )
                 }
+            refreshOe3ConfigState()
         }
     }
 
@@ -1140,6 +1141,9 @@ class MainActivity : AppCompatActivity() {
 
     /** 引擎与授权行的一句话判定（配置页与详情页共用同一套判定）。 */
     private fun engineSummaryLine(): String {
+        if (recommendedRuntime?.identity?.strategy == ExecutionStrategy.USER_MODE_KERNEL) {
+            return getString(R.string.config_engine_uml_recommended)
+        }
         val readiness = avfReadiness
             ?: AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(this)).also {
                 avfReadiness = it

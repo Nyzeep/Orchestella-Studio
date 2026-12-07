@@ -182,14 +182,53 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     private volatile ConnectionState state = ConnectionState.DISCONNECTED;
     private volatile String statusMessage = "display-shm disconnected";
     private volatile String expectedGeneration;
-    private volatile ShmRegion shmRegion;
+    private volatile MappedRegion mapping;
     private volatile RfbDisplayChannel.Streams streams;
     private volatile Thread readerThread;
     private volatile Thread writerThread;
     private final LinkedBlockingQueue<byte[]> writeQueue = new LinkedBlockingQueue<>(MAX_PENDING_WRITES);
     private volatile boolean closing;
-    private final AtomicBoolean regionUnmapped = new AtomicBoolean(false);
-    private final AtomicInteger activeReadPin = new AtomicInteger(0);
+
+    private final class MappedRegion implements DisplayChannel.FrameData.ReadAccess {
+        private final ShmRegion region;
+        private int readers;
+        private boolean retired;
+
+        MappedRegion(ShmRegion region) {
+            this.region = region;
+        }
+
+        @Override
+        public synchronized boolean tryAcquire() {
+            if (retired) {
+                return false;
+            }
+            readers++;
+            return true;
+        }
+
+        @Override
+        public synchronized void release() {
+            readers--;
+            if (retired && readers == 0) {
+                unmap();
+            }
+        }
+
+        synchronized void retire() {
+            retired = true;
+            if (readers == 0) {
+                unmap();
+            }
+        }
+
+        private void unmap() {
+            int errno = region.unmap();
+            synchronized (statsLock) {
+                statSharedUnmapErrno = errno;
+            }
+        }
+    }
 
     private long lastEmittedSeq;
     private volatile SlotSnapshot lastEmittedSnapshot;
@@ -243,7 +282,6 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 return false;
             }
             closing = false;
-            regionUnmapped.set(false);
             synchronized (pollLock) {
                 lastEmittedSeq = 0L;
                 lastEmittedSnapshot = null;
@@ -263,13 +301,14 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 transitionLocked(ConnectionState.ERROR, "SHM display mapping failed");
                 return false;
             }
-            this.shmRegion = mapped;
+            MappedRegion sessionMapping = new MappedRegion(mapped);
+            this.mapping = sessionMapping;
 
             RfbDisplayChannel.Streams opened;
             try {
                 opened = Objects.requireNonNull(connector.open(), "connector streams");
             } catch (IOException | RuntimeException failed) {
-                unmapRegionOnce();
+                retireMappingLocked();
                 transitionLocked(ConnectionState.ERROR, "SHM display stream connect failed");
                 return false;
             }
@@ -308,7 +347,8 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             writer.setDaemon(true);
             this.writerThread = writer;
             writer.start();
-            Thread reader = new Thread(() -> runReader(opened), "uml-shm-display-reader");
+            Thread reader = new Thread(
+                    () -> runReader(opened, sessionMapping), "uml-shm-display-reader");
             reader.setDaemon(true);
             this.readerThread = reader;
             reader.start();
@@ -348,18 +388,22 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
      * check for downstream zero-copy GPU upload consumers).
      */
     public boolean isSlotUnchanged(int slotIndex, long expectedWriteSeq) {
-        ShmRegion region = shmRegion;
-        if (region == null
-                || !region.isMapped()
+        MappedRegion current = mapping;
+        if (current == null
                 || slotIndex < 0
                 || slotIndex >= UmlShmRingFormat.MAX_SLOT_COUNT
                 || expectedWriteSeq <= 0L
-                || (expectedWriteSeq & 1L) != 0L) {
+                || (expectedWriteSeq & 1L) != 0L
+                || !current.tryAcquire()) {
             return false;
         }
-        int offset =
-                UmlShmRingFormat.slotHeaderOffset(slotIndex) + UmlShmRingFormat.OFF_SLOT_WRITE_SEQ;
-        return region.loadAcquireLong(offset) == expectedWriteSeq;
+        try {
+            int offset = UmlShmRingFormat.slotHeaderOffset(slotIndex)
+                    + UmlShmRingFormat.OFF_SLOT_WRITE_SEQ;
+            return current.region.loadAcquireLong(offset) == expectedWriteSeq;
+        } finally {
+            current.release();
+        }
     }
 
     /**
@@ -369,7 +413,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
      * @return {@code true} iff a new validated frame was emitted.
      */
     public boolean pollLatestFrame() {
-        return pollLatestFrameInternal(-1);
+        return pollLatestFrameInternal(mapping, -1);
     }
 
     /**
@@ -463,6 +507,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             readerThread = null;
             writerToJoin = writerThread;
             writerThread = null;
+            retireMappingLocked();
             notifyDisconnect = state != ConnectionState.DISCONNECTED;
             state = ConnectionState.DISCONNECTED;
             statusMessage = "display-shm closed";
@@ -489,22 +534,8 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 Thread.currentThread().interrupt();
             }
         }
-        awaitActiveReadersDrained(READER_JOIN_TIMEOUT_MS);
-        unmapRegionOnce();
         if (notifyDisconnect) {
             notifyStateListeners(ConnectionState.DISCONNECTED, "display-shm closed");
-        }
-    }
-
-    private void awaitActiveReadersDrained(long timeoutMs) {
-        long deadlineNs = System.nanoTime() + Math.max(0L, timeoutMs) * 1_000_000L;
-        while (activeReadPin.get() > 0 && System.nanoTime() < deadlineNs) {
-            try {
-                Thread.sleep(2L);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                break;
-            }
         }
     }
 
@@ -514,7 +545,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         if (current != null) {
             current.close();
         }
-        unmapRegionOnce();
+        retireMappingLocked();
         transitionLocked(ConnectionState.ERROR, detail);
     }
 
@@ -534,35 +565,29 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         }
     }
 
-    private void unmapRegionOnce() {
-        unmapRegionOnce(shmRegion);
-    }
-
-    private void unmapRegionOnce(ShmRegion target) {
-        if (target != null && shmRegion == target && regionUnmapped.compareAndSet(false, true)) {
-            int errno = target.unmap();
-            synchronized (statsLock) {
-                statSharedUnmapErrno = errno;
-            }
+    private void retireMappingLocked() {
+        MappedRegion current = mapping;
+        mapping = null;
+        if (current != null) {
+            current.retire();
         }
     }
 
-    private void runReader(RfbDisplayChannel.Streams sessionStreams) {
+    private void runReader(RfbDisplayChannel.Streams sessionStreams, MappedRegion sessionMapping) {
         byte[] notifyBuf = new byte[NOTIFY_FRAME_BYTES];
         InputStream in = sessionStreams.input();
         try {
-            while (!closing && state == ConnectionState.CONNECTED) {
+            while (!closing && streams == sessionStreams && state == ConnectionState.CONNECTED) {
                 readFully(in, notifyBuf, NOTIFY_FRAME_BYTES);
                 int type = notifyBuf[0] & 0xFF;
                 int slotIndex = notifyBuf[1] & 0xFF;
                 if (type == NOTIFY_FRAME) {
-                    pollLatestFrameInternal(slotIndex);
+                    pollLatestFrameInternal(sessionMapping, slotIndex);
                 }
             }
         } catch (IOException ended) {
             if (!closing) {
                 RfbDisplayChannel.Streams toClose = null;
-                ShmRegion regionToUnmap = null;
                 Thread writerToStop = null;
                 boolean shouldCleanup = false;
                 String msg =
@@ -570,28 +595,28 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                                 ? "display-shm stream ended"
                                 : "display-shm stream I/O error";
                 synchronized (lifecycleLock) {
-                    if (!closing && state == ConnectionState.CONNECTED) {
+                    if (!closing && streams == sessionStreams
+                            && state == ConnectionState.CONNECTED) {
                         toClose = streams;
                         streams = null;
+                        readerThread = null;
                         writerToStop = writerThread;
                         writerThread = null;
-                        regionToUnmap = shmRegion;
+                        retireMappingLocked();
+                        writeQueue.clear();
                         state = ConnectionState.ERROR;
                         statusMessage = msg;
                         shouldCleanup = true;
                     }
                 }
                 if (shouldCleanup) {
-                    writeQueue.clear();
                     if (writerToStop != null) {
                         writerToStop.interrupt();
                     }
                     if (toClose != null) {
                         toClose.close();
                     }
-                    awaitActiveReadersDrained(READER_JOIN_TIMEOUT_MS);
                     if (!closing) {
-                        unmapRegionOnce(regionToUnmap);
                         notifyStateListeners(ConnectionState.ERROR, msg);
                     }
                 }
@@ -616,20 +641,33 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 }
                 out.flush();
             }
-        } catch (InterruptedException | IOException ignored) {
-            // Teardown surfaces through close() or readerThread.
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } catch (IOException disconnected) {
+            // Wake the reader so it retires the mapping and reports the transport failure.
+            sessionStreams.close();
         } finally {
             writeQueue.clear();
         }
     }
 
-    private boolean pollLatestFrameInternal(int hintSlotIndex) {
+    private boolean pollLatestFrameInternal(MappedRegion current, int hintSlotIndex) {
+        if (current == null || current != mapping || closing || !current.tryAcquire()) {
+            return false;
+        }
+        try {
+            return readMappedFrame(current, hintSlotIndex);
+        } finally {
+            current.release();
+        }
+    }
+
+    private boolean readMappedFrame(MappedRegion current, int hintSlotIndex) {
         synchronized (pollLock) {
-            ShmRegion region = shmRegion;
-            if (region == null || !region.isMapped() || closing) {
+            if (current != mapping || closing) {
                 return false;
             }
-
+            ShmRegion region = current.region;
             UmlShmRingFormat.GlobalHeader global;
             try {
                 global = UmlShmRingFormat.parseAndValidateGlobalHeader(region, expectedGeneration);
@@ -645,7 +683,6 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             for (int attempt = 0; attempt < MAX_SEQLOCK_RETRIES; attempt++) {
                 CandidateSlot candidate = selectCandidateSlot(region, global, hintSlotIndex);
                 if (candidate == null) {
-                    Thread.onSpinWait();
                     continue;
                 }
 
@@ -663,7 +700,6 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                     long writeSeqCheck = region.loadAcquireLong(writeSeqOffset);
                     if (writeSeqCheck != writeSeqBefore) {
                         incrementTornRetries();
-                        Thread.onSpinWait();
                         continue;
                     }
                     incrementInvalidFrames();
@@ -672,7 +708,6 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
 
                 if (slotHeader.writeSeq() != writeSeqBefore) {
                     incrementTornRetries();
-                    Thread.onSpinWait();
                     continue;
                 }
 
@@ -686,7 +721,6 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 long writeSeqAfter = region.loadAcquireLong(writeSeqOffset);
                 if (writeSeqAfter != writeSeqBefore) {
                     incrementTornRetries();
-                    Thread.onSpinWait();
                     continue;
                 }
 
@@ -707,7 +741,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
 
                 long nowNs = System.nanoTime();
                 DisplayChannel.FrameData frame =
-                        DisplayChannel.FrameData.fromDirectReadOnly(
+                        DisplayChannel.FrameData.fromMappedReadOnly(
                                 slotHeader.width(),
                                 slotHeader.height(),
                                 slotHeader.stride(),
@@ -719,7 +753,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                                 mergedDirty.y(),
                                 mergedDirty.width(),
                                 mergedDirty.height(),
-                                activeReadPin,
+                                current,
                                 region.nativeAddress(),
                                 writeSeqOffset,
                                 writeSeqBefore);
@@ -744,7 +778,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                         new SlotSnapshot(slotIndex, writeSeqBefore, slotHeader.frameSeq());
 
                 for (FrameListener listener : frameListeners) {
-                    if (closing) {
+                    if (closing || current != mapping) {
                         break;
                     }
                     try {

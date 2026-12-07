@@ -20,7 +20,7 @@ MAX_CLIPBOARD_BYTES=262144
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/orchestella-clipboard"
 LAST_HOST_HASH_FILE="$STATE_DIR/last_host_hash"
 LAST_GUEST_HASH_FILE="$STATE_DIR/last_guest_hash"
-INBOUND_FIFO="$STATE_DIR/inbound.fifo"
+INBOUND_FIFO="${ORCHESTELLA_CLIPBOARD_FIFO:-$STATE_DIR/inbound.fifo}"
 BRIDGE_SOCK="${ORCHESTELLA_BRIDGE_SOCK:-${DROIDLAYER_BRIDGE_SOCK:-/run/orchestella/bridge.sock}}"
 BRIDGE_PORT="${ORCHESTELLA_BRIDGE_PORT:-9102}"
 BRIDGE_HOST="${ORCHESTELLA_BRIDGE_HOST:-127.0.0.1}"
@@ -209,35 +209,6 @@ case "${1:-run}" in
         ;;
 esac
 
-# --- Daemon Runtime Logic ---
-
-init_state
-
-# Background inbound FIFO listener
-if [[ ! -p "$INBOUND_FIFO" ]]; then
-    rm -f "$INBOUND_FIFO"
-    mkfifo "$INBOUND_FIFO" 2>/dev/null || true
-fi
-
-# Ensure /run/orchestella/clipboard-inbound.fifo links to INBOUND_FIFO
-if [[ -d "/run/orchestella" && ! -e "/run/orchestella/clipboard-inbound.fifo" ]]; then
-    ln -sf "$INBOUND_FIFO" "/run/orchestella/clipboard-inbound.fifo" 2>/dev/null || true
-fi
-
-if [[ -p "$INBOUND_FIFO" ]]; then
-    (
-        while true; do
-            if read -r line < "$INBOUND_FIFO"; then
-                if [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+PUT ]]; then
-                    apply_host_put "$line" >/dev/null 2>&1 || true
-                elif [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+GET ]]; then
-                    handle_get >/dev/null 2>&1 || true
-                fi
-            fi
-        done
-    ) &
-fi
-
 # Callback executed by wl-paste --watch whenever Guest clipboard changes
 on_guest_clipboard_change() {
     local text
@@ -303,6 +274,30 @@ export MAX_CLIPBOARD_BYTES STATE_DIR LAST_HOST_HASH_FILE LAST_GUEST_HASH_FILE IN
 if [[ "${1:-}" == "watch-handler" ]]; then
     on_guest_clipboard_change
     exit 0
+fi
+
+init_state
+if [[ -z "${ORCHESTELLA_CLIPBOARD_FIFO:-}" ]]; then
+    if [[ ! -p "$INBOUND_FIFO" ]]; then
+        rm -f "$INBOUND_FIFO"
+        mkfifo "$INBOUND_FIFO"
+    fi
+    if [[ -d "/run/orchestella" && ! -e "/run/orchestella/clipboard-inbound.fifo" ]]; then
+        ln -sf "$INBOUND_FIFO" "/run/orchestella/clipboard-inbound.fifo" 2>/dev/null || true
+    fi
+fi
+if [[ -p "$INBOUND_FIFO" ]]; then
+    (
+        while true; do
+            while IFS= read -r line; do
+                if [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+PUT ]]; then
+                    apply_host_put "$line" >/dev/null 2>&1 || true
+                elif [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+GET ]]; then
+                    handle_get >/dev/null 2>&1 || true
+                fi
+            done < "$INBOUND_FIFO"
+        done
+    ) &
 fi
 
 # In daemon mode: launch wl-paste --watch loop in foreground or subshell

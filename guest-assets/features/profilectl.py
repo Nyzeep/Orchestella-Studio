@@ -19,7 +19,7 @@ PACKAGES = {
     # DW-04: pulseaudio belongs to the desktop profile. Without it the audio-relay
     # unit restart-loops against a missing 127.0.0.1:9104 endpoint (PCM=0); the
     # Debian desktop lane (orchestella-desktop-setup.sh) installs the same pair.
-    "desktop-labwc": ("python3", "labwc", "wayvnc", "foot", "waybar", "fonts-dejavu-core", "fonts-noto-core", "dbus-user-session", "pulseaudio", "pulseaudio-utils", "xwayland", "wayland-utils", "grim", "wlr-randr"),
+    "desktop-labwc": ("python3", "labwc", "wayvnc", "foot", "waybar", "fonts-dejavu-core", "fonts-noto-core", "dbus-user-session", "pulseaudio", "pulseaudio-utils", "xwayland", "wayland-utils", "grim", "wlr-randr", "wl-clipboard"),
     "podman": ("python3", "podman", "uidmap", "fuse-overlayfs", "slirp4netns", "passt", "netavark", "aardvark-dns", "dbus-user-session", "libseccomp2", "util-linux"),
     "code-server": ("python3", "ca-certificates", "libc6", "libstdc++6", "dbus-user-session"),
     "docker-cli": ("python3", "docker-cli"),
@@ -1889,10 +1889,27 @@ class Controller:
         self.wait_socket("/run/user/%d/%s" % (uid, display), UNITS[self.profile][0])
         return display
 
+    def prepare_uml_clipboard(self, uid, gid):
+        # The root bridge writes here and the ordinary desktop user consumes it.
+        fifo = self.path("/run/orchestella/clipboard-inbound.fifo")
+        fifo.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        try:
+            os.mkfifo(fifo, 0o600)
+            if not self.testing:
+                os.chown(fifo, uid, gid)
+        except FileExistsError:
+            pass
+        info = fifo.lstat()
+        if not stat.S_ISFIFO(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 \
+                or (not self.testing and (info.st_uid, info.st_gid) != (uid, gid)):
+            raise Failure("unsafe-clipboard-fifo")
+
     def start_profile(self):
         if self.profile == "desktop-labwc":
             uid, gid = self.user()
             self._ensure_gpu_token_ownership(uid, gid)
+            if self.is_uml_runtime() and hasattr(os, "mkfifo"):
+                self.prepare_uml_clipboard(uid, gid)
             if not self.testing and not Path(PAYLOAD + "/display-relay.py").is_file():
                 raise Failure("display-relay-unavailable")
             graphics = self.probe_desktop_graphics()
@@ -2253,6 +2270,10 @@ class Controller:
             self.unit_ctl(["stop", DESKTOP_AUDIO_USER_UNIT], timeout=10, required=False, cancellable=False)
             for name in ("wayvnc.sock", "desktop-clients.json"):
                 self.path("/run/user/%d/orchestella/%s" % (uid, name)).unlink(missing_ok=True)
+            if self.is_uml_runtime():
+                fifo = self.path("/run/orchestella/clipboard-inbound.fifo")
+                if not fifo.is_symlink() and fifo.is_fifo():
+                    fifo.unlink(missing_ok=True)
             self.save(resize_width=0, resize_height=0, resize_scale=0.0)
         elif self.profile == "code-server":
             # Any remaining listener is reported; do not kill a foreign process.
