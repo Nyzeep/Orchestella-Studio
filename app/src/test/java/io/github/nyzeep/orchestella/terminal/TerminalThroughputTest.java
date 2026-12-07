@@ -119,4 +119,34 @@ public final class TerminalThroughputTest {
         assertTrue("last snapshot should end with the newest line", last.text().contains("line 31"));
         assertTrue("accumulated snapshot work must be observable", checksum > 0);
     }
+
+    @Test public void thousandDirtyScreenSnapshotsStayWithinBudget() {
+        TerminalScreenModel model = new TerminalScreenModel(80, 24);
+        for (int i = 0; i < 32; i++) model.append("\u001b[32mline " + i + "\u001b[0m\n");
+        assertTrue("model should hold a few scrollback rows", model.snapshot().historyRows > 0);
+
+        long checksum = 0;
+        for (int i = 0; i < 2000; i++) {
+            model.append("\r" + (i % 10));
+            checksum += model.snapshot().spans.size();
+        }
+        long buildsBefore = model.snapshotBuildProbe();
+        long started = System.nanoTime();
+        for (int i = 0; i < 1000; i++) {
+            model.append("\r" + (i % 10));
+            TerminalScreenModel.Snapshot snapshot = model.snapshot();
+            checksum += snapshot.spans.size() + snapshot.historyRows + snapshot.cursorOffset;
+        }
+        double ms = (System.nanoTime() - started) / 1_000_000.0;
+        long builds = model.snapshotBuildProbe() - buildsBefore;
+        System.out.println("[throughput] 1000 dirty screen snapshots (" + builds + " builds): " + ms + " ms");
+        assertEquals("each mutated snapshot must rebuild uncached", 1000L, builds);
+        assertTrue("1000 dirty snapshots took " + ms + " ms (budget " + SNAPSHOT_BUDGET_MS + " ms)",
+                ms < SNAPSHOT_BUDGET_MS);
+
+        TerminalScreenModel.Snapshot last = model.snapshot();
+        assertFalse("dirty snapshot must carry spans", last.spans.isEmpty());
+        assertTrue("last dirty snapshot should preserve newest line", last.text().contains("line 31"));
+        assertTrue("accumulated dirty snapshot work must be observable", checksum > 0);
+    }
 }

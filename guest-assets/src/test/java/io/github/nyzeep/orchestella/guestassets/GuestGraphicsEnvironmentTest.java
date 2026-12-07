@@ -62,18 +62,31 @@ final class GuestGraphicsEnvironmentTest {
     }
 
     @Test
-    void graphicsProfileExportsVirglAndVersionOverrides() throws IOException {
+    void graphicsProfileExportsHonestVulkanZinkAndVirglWithoutVersionOverrides() throws IOException {
         Path graphicsScript = getShellDir().resolve("10-orchestella-graphics.sh");
         String content = Files.readString(graphicsScript, StandardCharsets.UTF_8);
 
+        // Tier 1 Vulkan/Zink hardware acceleration path
+        assertTrue(content.contains("export GALLIUM_DRIVER=zink"),
+                "Must export GALLIUM_DRIVER=zink for Vulkan/Zink hardware acceleration");
+        assertTrue(content.contains("export ORCHESTELLA_GRAPHICS_BACKEND=vulkan-zink"),
+                "Must declare vulkan-zink graphics backend on Tier 1");
+
+        // Legacy VirGL DRM fallback path
         assertTrue(content.contains("export GALLIUM_DRIVER=virgl"),
-                "Must export GALLIUM_DRIVER=virgl for hardware 3D acceleration");
-        assertTrue(content.contains("export MESA_GL_VERSION_OVERRIDE=3.2"),
-                "Must export MESA_GL_VERSION_OVERRIDE=3.2");
-        assertTrue(content.contains("export MESA_GLES_VERSION_OVERRIDE=3.2"),
-                "Must export MESA_GLES_VERSION_OVERRIDE=3.2");
+                "Must export GALLIUM_DRIVER=virgl for legacy VirGL hardware 3D fallback");
         assertTrue(content.contains("export DROIDLAYER_GRAPHICS_BACKEND=virgl"),
-                "Must declare virgl graphics backend");
+                "Must declare virgl graphics backend on legacy VirGL path");
+
+        // W04-08 honesty invariants: NEVER spoof GL/GLES versions via Mesa overrides
+        assertFalse(content.contains("export MESA_GL_VERSION_OVERRIDE="),
+                "Must NEVER export MESA_GL_VERSION_OVERRIDE (W04-08 honesty invariant)");
+        assertFalse(content.contains("export MESA_GLES_VERSION_OVERRIDE="),
+                "Must NEVER export MESA_GLES_VERSION_OVERRIDE (W04-08 honesty invariant)");
+        assertTrue(content.contains("unset MESA_GL_VERSION_OVERRIDE"),
+                "Must explicitly unset MESA_GL_VERSION_OVERRIDE");
+        assertTrue(content.contains("unset MESA_GLES_VERSION_OVERRIDE"),
+                "Must explicitly unset MESA_GLES_VERSION_OVERRIDE");
     }
 
     @Test
@@ -88,13 +101,29 @@ final class GuestGraphicsEnvironmentTest {
                 "Must declare llvmpipe graphics backend on fallback");
         assertTrue(content.contains("unset MESA_GL_VERSION_OVERRIDE"),
                 "Must unset MESA_GL_VERSION_OVERRIDE on fallback");
+        assertTrue(content.contains("unset MESA_GLES_VERSION_OVERRIDE"),
+                "Must unset MESA_GLES_VERSION_OVERRIDE on fallback");
 
-        // Guards
+        // Escape-hatch guards and CPU Vulkan rejection (W04-08 honesty invariants)
+        assertTrue(content.contains("ORCHESTELLA_GPU_DISABLED"),
+                "Must support explicit disablement via ORCHESTELLA_GPU_DISABLED");
         assertTrue(content.contains("DROIDLAYER_GPU_DISABLED") || content.contains("VIRGL_FORCE_LLVMPIPE"),
                 "Must support explicit disablement via environment variable");
         assertTrue(content.contains("/proc/cmdline"),
                 "Must inspect kernel command line for gpu disable flags");
-        assertTrue(content.contains("/dev/dri/renderD128") || content.contains("/sys/class/drm/renderD128"),
+        assertTrue(content.contains("lavapipe") && content.contains("softpipe") && content.contains("swiftshader"),
+                "Must reject CPU/software Vulkan ICDs (lavapipe/softpipe/swiftshader)");
+        assertTrue(content.contains("cpu-vulkan-rejected"),
+                "Must record honest fallback reason when CPU Vulkan device is rejected");
+
+        // Parameterized DRM render node probe (defaults to /dev/dri and /sys/class/drm)
+        assertTrue(content.contains("${ORCHESTELLA_DRI_DIR:-/dev/dri}")
+                        && content.contains("${ORCHESTELLA_SYS_DRM_DIR:-/sys/class/drm}"),
+                "Must default DRM probe directories to /dev/dri and /sys/class/drm");
+        assertTrue(content.contains("${_or_gfx_dri_dir}/renderD128")
+                        || content.contains("${_or_gfx_sys_drm}/renderD128")
+                        || content.contains("/dev/dri/renderD128")
+                        || content.contains("/sys/class/drm/renderD128"),
                 "Must probe DRM render node for VirtIO-GPU 3D capability");
     }
 

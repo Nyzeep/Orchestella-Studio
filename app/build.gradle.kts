@@ -1028,6 +1028,13 @@ dependencies {
     debugImplementation(libs.compose.ui.test.manifest)
 }
 
+// W04-11: :app:testDebugUnitTest runs 3,300+ JVM, Compose, and Robolectric tests
+// in one worker JVM; raise the test heap above Gradle's 512 MB default so GC pauses
+// do not stall tight pure-JVM throughput guards on shared CI runners.
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "1536m"
+}
+
 // Robolectric downloads android-all-instrumented outside Gradle's repository
 // configuration. When the regional mirror is requested, point that resolver at
 // the same host instead of maven central (which rate-limits CI and this host).
