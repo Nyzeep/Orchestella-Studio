@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella;
 
 import android.content.Context;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayControl;
 import io.github.nyzeep.orchestella.runtime.contract.display.DisplayViewportBudget;
 import java.util.Objects;
 
@@ -69,6 +70,14 @@ public final class DesktopSurfaceController {
 
     public void onStop() {
         surfaceView.onStop();
+    }
+
+    /** Rebinds the live surface view when the active session swaps its display channel. */
+    public void rebind(DisplayControl displayControl, DisplayChannel waylandChannel) {
+        if (destroyed) {
+            return;
+        }
+        surfaceView.bind(displayControl, waylandChannel);
     }
 
     /** Clears the frame-confirmation observer (activity teardown step 1 of the surface path). */

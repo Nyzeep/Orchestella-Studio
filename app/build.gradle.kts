@@ -1932,6 +1932,11 @@ val verifyNoLegacyGpuBackendInMainSources = tasks.register("verifyNoLegacyGpuBac
             legacyShm.listFiles()?.isNotEmpty() == true) {
             offenders += legacyShm
         }
+        val legacyGuestGpu = file("src/main/assets/uml-gpu-guest")
+        if (legacyGuestGpu.isFile || Files.isSymbolicLink(legacyGuestGpu.toPath()) ||
+            legacyGuestGpu.listFiles()?.isNotEmpty() == true) {
+            offenders += legacyGuestGpu
+        }
         val legacyManifest = file("src/main/assets/uml-gpu-backend-v1.sha256")
         if (legacyManifest.exists() || Files.isSymbolicLink(legacyManifest.toPath())) {
             offenders += legacyManifest

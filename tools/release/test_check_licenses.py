@@ -189,6 +189,21 @@ class LicenseCheckTests(unittest.TestCase):
             )
         write(
             self.root,
+            "app/src/main/cpp/uml_shm_jni.cpp",
+            "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
+        )
+        for shm_src_name in (
+            "uml_shm_capture_core.c",
+            "uml_shm_capture_core.h",
+            "uml_shm_capture_main.c",
+        ):
+            write(
+                self.root,
+                f"tools/uml-shm-capture/src/{shm_src_name}",
+                "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
+            )
+        write(
+            self.root,
             "tools/release/release_bundle_manifest.json",
             json.dumps({"schema": 1, "files": MANIFEST_FILES}),
         )

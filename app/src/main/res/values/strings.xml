@@ -208,7 +208,7 @@
 
     <!-- G-04 双向入口：三档入口（instances sheet / 终端抽屉 / GuestFeatures）共用
          的禁用原因文案，资源键由 DesktopEntryPolicy 单源引用（UI-10 三档一致性）。 -->
-    <string name="desktop_entry_reason_channel_not_ready">图形桌面通道尚未就绪：真实 guest 图形帧与输入通道仍在 Phase 5 开发中（未真机验收）</string>
+    <string name="desktop_entry_reason_channel_not_ready">图形桌面公开入口尚未启用：当前仅在 4 KB 隔离 QA 通道验证，公开通道待维护者签认后放行</string>
     <string name="desktop_entry_reason_instance_not_running">实例未运行，请先启动实例再进入桌面模式</string>
     <string name="desktop_entry_token_missing">桌面通道凭据缺失，请从实例列表重新进入</string>
 

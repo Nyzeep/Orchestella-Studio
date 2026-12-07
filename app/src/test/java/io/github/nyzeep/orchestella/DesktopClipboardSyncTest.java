@@ -358,4 +358,60 @@ public final class DesktopClipboardSyncTest {
         settings.setDesktopClipboardSyncEnabled(true);
         assertTrue(settings.isDesktopClipboardSyncEnabled());
     }
+
+    @Test
+    public void failedRemoteFallbackRollsBackHashSoRetrySucceeds() {
+        displayChannel.acceptClipboardSend = false;
+        java.util.concurrent.atomic.AtomicBoolean acceptRemote = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.List<String> attempts = new ArrayList<>();
+        ClipboardBridgeManager retrying = new ClipboardBridgeManager(
+                systemClipboard,
+                text -> {
+                    attempts.add(text);
+                    return acceptRemote.get();
+                });
+        retrying.attachDisplayChannel(displayChannel);
+        retrying.onWindowFocusChanged(true);
+
+        systemClipboard.simulateUserCopy("retry-me-shm");
+        assertEquals(1, attempts.size());
+        assertEquals("Failed remote fallback must roll back syncCount", 0, retrying.getSyncCount());
+
+        acceptRemote.set(true);
+        systemClipboard.simulateUserCopy("retry-me-shm");
+        assertEquals("Rolled-back hash must allow retry of identical text", 2, attempts.size());
+        assertEquals(1, retrying.getSyncCount());
+    }
+
+    @Test
+    public void outboundExecutorDispatchesFallbackOffCallerThread() throws Exception {
+        displayChannel.acceptClipboardSend = false;
+        java.util.concurrent.ExecutorService bg = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "test-clipboard-bg");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<String> threadName = new java.util.concurrent.atomic.AtomicReference<>();
+            ClipboardBridgeManager asyncManager = new ClipboardBridgeManager(
+                    systemClipboard,
+                    text -> {
+                        threadName.set(Thread.currentThread().getName());
+                        latch.countDown();
+                        return true;
+                    },
+                    bg);
+            asyncManager.attachDisplayChannel(displayChannel);
+            asyncManager.onWindowFocusChanged(true);
+
+            String callerThread = Thread.currentThread().getName();
+            systemClipboard.simulateUserCopy("off-main-thread-payload");
+            assertTrue("Background fallback send must complete", latch.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals("test-clipboard-bg", threadName.get());
+            assertFalse("Fallback send must not execute on caller thread", callerThread.equals(threadName.get()));
+        } finally {
+            bg.shutdownNow();
+        }
+    }
 }

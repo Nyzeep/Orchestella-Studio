@@ -258,7 +258,7 @@ on_guest_clipboard_change() {
         elif command -v socat >/dev/null 2>&1; then
             printf '%s\n' "$command_wire" | socat - UNIX-CONNECT:"$BRIDGE_SOCK" 2>/dev/null || true
         elif command -v python3 >/dev/null 2>&1; then
-            python3 -c "import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect('$BRIDGE_SOCK'); s.sendall((sys.argv[1] + '\n').encode('utf-8')); s.close()" "$command_wire" 2>/dev/null || true
+            python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[2]); s.sendall((sys.argv[1] + "\n").encode("utf-8")); s.close()' "$command_wire" "$BRIDGE_SOCK" 2>/dev/null || true
         else
             printf '%s\n' "$command_wire" | nc -U "$BRIDGE_SOCK" 2>/dev/null || true
         fi
@@ -286,6 +286,18 @@ if [[ -z "${ORCHESTELLA_CLIPBOARD_FIFO:-}" ]]; then
         ln -sf "$INBOUND_FIFO" "/run/orchestella/clipboard-inbound.fifo" 2>/dev/null || true
     fi
 fi
+fifo_pid=""
+wl_pid=""
+cleanup_clipboard_children() {
+    if [[ -n "$fifo_pid" ]]; then
+        kill "$fifo_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$wl_pid" ]]; then
+        kill "$wl_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup_clipboard_children EXIT INT TERM
+
 if [[ -p "$INBOUND_FIFO" ]]; then
     (
         while true; do
@@ -298,12 +310,17 @@ if [[ -p "$INBOUND_FIFO" ]]; then
             done < "$INBOUND_FIFO"
         done
     ) &
+    fifo_pid=$!
 fi
 
-# In daemon mode: launch wl-paste --watch loop in foreground or subshell
+# In daemon mode: run wl-paste --watch as a supervised child so EXIT/INT/TERM reaps fifo_pid too
 if command -v wl-paste >/dev/null 2>&1; then
-    exec wl-paste --no-newline --watch "$0" watch-handler
+    wl-paste --no-newline --watch "$0" watch-handler &
+    wl_pid=$!
+    wait "$wl_pid"
 else
     printf 'Warning: wl-paste not available. Clipboard agent standing by.\n'
-    sleep infinity
+    sleep infinity &
+    wl_pid=$!
+    wait "$wl_pid"
 fi

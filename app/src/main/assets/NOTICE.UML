@@ -128,14 +128,20 @@ explicit TCP forwards. A private loopback transport authenticates the
 launch before relaying to the guest's local TCP service. This path does
 not use the compile lane's ports.
 
-UML host PTY and control-pipe JNI bridge
-----------------------------------------
+UML host PTY, SHM display, and control-pipe JNI bridges
+-------------------------------------------------------
 liborchestella_uml_pty.so is this project's own JNI PTY bridge, compiled
 from app/src/main/cpp/uml_pty_jni.cpp (via app/src/main/cpp/CMakeLists.txt
 with `-Wl,-z,max-page-size=16384`, 16 KB PT_LOAD aligned). It provides
 host-side PTY allocation, control-pipe wiring, process-group reaping, and
 passt frame-pumping for standalone UML launches, and is distributed under
 this project's root LICENSE (GPL-3.0-or-later).
+
+liborchestella_uml_shm.so is this project's own JNI read-only mmap/seqlock
+bridge for UML shared-memory display frames, compiled from
+app/src/main/cpp/uml_shm_jni.cpp (via app/src/main/cpp/CMakeLists.txt with
+`-Wl,-z,max-page-size=16384`, 16 KB PT_LOAD aligned), and is distributed
+under this project's root LICENSE (GPL-3.0-or-later).
 
 Corresponding source and written offer
 --------------------------------------

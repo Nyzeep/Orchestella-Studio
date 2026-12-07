@@ -209,8 +209,13 @@ class DesktopActivityHudLayoutTest {
                 controller.pause().resume()
                 shadowOf(Looper.getMainLooper()).idle()
 
-                val updated = activity.hudControllerForQa().runtimeContext()
-                assertTrue("onResume must pick up the active UML GPU verdict from replaced session",
+                assertEquals("onResume must recreate DesktopActivity when the bound ExecutionSession is replaced",
+                    1, activity.recreateRequestCountForQa())
+                controller.recreate()
+                shadowOf(Looper.getMainLooper()).idle()
+
+                val updated = controller.get().hudControllerForQa().runtimeContext()
+                assertTrue("recreated DesktopActivity must pick up the active UML GPU verdict from replaced session",
                     updated.gpuAccelerated())
                 assertEquals("Vulkan/Zink", updated.rendererLabel())
             }
@@ -219,6 +224,19 @@ class DesktopActivityHudLayoutTest {
             ExecutionSessionRegistry.unregister(instanceId, replacementSession)
             initialSession.close()
             replacementSession.close()
+        }
+    }
+
+    @Test
+    fun onResumeDoesNotRecreateLoopWhenSessionRemainsNull() {
+        val instanceId = "desktop-hud-null-session"
+        Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->
+            val activity = controller.get()
+            shadowOf(Looper.getMainLooper()).idle()
+            controller.pause().resume()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("null session staying null must not trigger recreate()",
+                0, activity.recreateRequestCountForQa())
         }
     }
 

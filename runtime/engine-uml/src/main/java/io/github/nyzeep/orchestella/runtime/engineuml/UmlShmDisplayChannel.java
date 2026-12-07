@@ -440,7 +440,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                     byte[] combined = new byte[genFrame.length + reqFrame.length];
                     System.arraycopy(genFrame, 0, combined, 0, genFrame.length);
                     System.arraycopy(reqFrame, 0, combined, genFrame.length, reqFrame.length);
-                    enqueueWrite(combined);
+                    enqueueWrite(combined, true);
                 }
             }
         }
@@ -475,19 +475,80 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             if (state != ConnectionState.CONNECTED || closing || streams == null) {
                 return false;
             }
-            byte[] frame = encodeInputFrameLocked(event);
+            int nextMask = pointerButtonMask;
+            if (event instanceof PointerEvent pointer) {
+                switch (pointer.action()) {
+                    case BUTTON_DOWN -> {
+                        int bit = mapPointerButtonBit(pointer.button());
+                        if (bit == 0) {
+                            return false;
+                        }
+                        nextMask |= bit;
+                    }
+                    case BUTTON_UP -> {
+                        int bit = mapPointerButtonBit(pointer.button());
+                        if (bit == 0) {
+                            return false;
+                        }
+                        nextMask &= ~bit;
+                    }
+                    case RELATIVE_MOVE -> {
+                        int mask = pointer.buttonMask();
+                        if ((mask & ~7) != 0) {
+                            return false;
+                        }
+                        nextMask = mask;
+                    }
+                    default -> {
+                        // MOVE / SCROLL preserve pointerButtonMask.
+                    }
+                }
+            }
+            byte[] frame = encodeInputFrameLocked(event, nextMask);
             if (frame == null) {
                 return false;
             }
-            return enqueueWrite(frame);
+            boolean highPriority = isHighPriorityInput(event);
+            if (!enqueueWrite(frame, highPriority)) {
+                return false;
+            }
+            pointerButtonMask = nextMask;
+            return true;
         }
     }
 
-    private boolean enqueueWrite(byte[] frame) {
+    private static boolean isHighPriorityInput(InputEvent event) {
+        if (event instanceof KeyEvent || event instanceof TextCommitEvent) {
+            return true;
+        }
+        if (event instanceof PointerEvent pointer) {
+            return pointer.action() == PointerEvent.Action.BUTTON_DOWN
+                    || pointer.action() == PointerEvent.Action.BUTTON_UP;
+        }
+        return false;
+    }
+
+    private boolean enqueueWrite(byte[] frame, boolean highPriority) {
         if (closing || state != ConnectionState.CONNECTED) {
             return false;
         }
-        return writeQueue.offer(frame);
+        if (writeQueue.offer(frame)) {
+            return true;
+        }
+        if (!highPriority) {
+            return false;
+        }
+        // Evict oldest queued entry to ensure control / button / key transitions are never dropped.
+        for (int attempt = 0; attempt < 4; attempt++) {
+            writeQueue.poll();
+            if (closing || state != ConnectionState.CONNECTED) {
+                return false;
+            }
+            if (writeQueue.offer(frame)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -853,7 +914,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         }
     }
 
-    private byte[] encodeInputFrameLocked(InputEvent event) {
+    private byte[] encodeInputFrameLocked(InputEvent event, int targetButtonMask) {
         if (event instanceof PointerEvent pointer) {
             if (!Double.isFinite(pointer.x())
                     || !Double.isFinite(pointer.y())
@@ -866,30 +927,27 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                     if (pointer.button() != PointerEvent.BUTTON_NONE) {
                         yield null;
                     }
-                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), pointerButtonMask);
+                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), targetButtonMask);
                 }
                 case BUTTON_DOWN -> {
                     int bit = mapPointerButtonBit(pointer.button());
                     if (bit == 0) {
                         yield null;
                     }
-                    pointerButtonMask |= bit;
-                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), pointerButtonMask);
+                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), targetButtonMask);
                 }
                 case BUTTON_UP -> {
                     int bit = mapPointerButtonBit(pointer.button());
                     if (bit == 0) {
                         yield null;
                     }
-                    pointerButtonMask &= ~bit;
-                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), pointerButtonMask);
+                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), targetButtonMask);
                 }
                 case RELATIVE_MOVE -> {
                     int mask = pointer.buttonMask();
                     if ((mask & ~7) != 0) {
                         yield null;
                     }
-                    pointerButtonMask = mask;
                     ByteBuffer payload = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
                     payload.putInt((int) Math.round(pointer.deltaX()));
                     payload.putInt((int) Math.round(pointer.deltaY()));

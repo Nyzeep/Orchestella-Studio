@@ -135,13 +135,21 @@ public final class DesktopPeripheralController {
     }
 
     // 2. ClipboardBridgeManager assembly plus the single serveSession thread.
+    private java.util.concurrent.ExecutorService fallbackClipboardExecutor;
+
     private void assembleClipboardAndServe() {
         if (bridgeClient != null) {
             clipboardManager = new ClipboardBridgeManager(activity, bridgeClient);
         } else {
+            fallbackClipboardExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread t = new Thread(runnable, "orchestella-clipboard-fallback-io");
+                t.setDaemon(true);
+                return t;
+            });
             clipboardManager = new ClipboardBridgeManager(
                     new ClipboardBridgeManager.AndroidSystemClipboard(activity),
-                    text -> sendClipboardThrough(session, controlClientResolver, text)
+                    text -> sendClipboardThrough(session, controlClientResolver, text),
+                    fallbackClipboardExecutor
             );
         }
         clipboardManager.setEnabled(readClipboardSyncPreference());
@@ -152,12 +160,13 @@ public final class DesktopPeripheralController {
             }
             session.registerClipboardBridge(clipboardManager);
             if (bridgeToken != null && session.markBridgeServing()) {
+                android.content.Context appContext = activity.getApplicationContext();
                 new Thread(() -> {
                     try {
                         AndroidNotificationAdapter notificationAdapter =
-                                new AndroidNotificationAdapter(activity);
+                                new AndroidNotificationAdapter(appContext);
                         AndroidUrlOpenerAdapter urlOpenerAdapter =
-                                new AndroidUrlOpenerAdapter(activity);
+                                new AndroidUrlOpenerAdapter(appContext);
                         new BridgeConnector().serveSession(
                                 session, bridgeToken,
                                 0, 0, new BridgeConnector.Events() {
@@ -264,6 +273,10 @@ public final class DesktopPeripheralController {
             clipboardManager.detachDisplayChannel();
             clipboardManager.detach();
             clipboardManager = null;
+        }
+        if (fallbackClipboardExecutor != null) {
+            fallbackClipboardExecutor.shutdownNow();
+            fallbackClipboardExecutor = null;
         }
     }
 
