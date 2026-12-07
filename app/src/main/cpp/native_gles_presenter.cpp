@@ -130,6 +130,48 @@ Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativePresentRgbaDi
     return presented ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jint JNICALL
+Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativePresentRgbaDirtySeqlock(
+    JNIEnv* env, jclass /*clazz*/, jlong handle, jobject rgbaBuffer, jint offsetBytes,
+    jint width, jint height, jint strideBytes,
+    jint dirtyX, jint dirtyY, jint dirtyWidth, jint dirtyHeight,
+    jint destX, jint destY, jint destWidth, jint destHeight,
+    jint viewportWidth, jint viewportHeight,
+    jlong shmBaseAddress, jint seqByteOffset, jlong expectedWriteSeq) {
+    if (handle == 0 || rgbaBuffer == nullptr || offsetBytes < 0
+        || shmBaseAddress == 0 || seqByteOffset < 0 || (seqByteOffset & 7) != 0
+        || seqByteOffset > 4096 - 8
+        || width <= 0 || height <= 0 || width > 4096 || height > 4096
+        || static_cast<int64_t>(width) * height > 4194304
+        || strideBytes < static_cast<int64_t>(width) * 4 || (strideBytes & 3) != 0
+        || static_cast<int64_t>(strideBytes) * height > 16777216
+        || dirtyX < 0 || dirtyY < 0 || dirtyWidth <= 0 || dirtyHeight <= 0
+        || static_cast<int64_t>(dirtyX) + dirtyWidth > width
+        || static_cast<int64_t>(dirtyY) + dirtyHeight > height) {
+        return orchestella::NativeGlesPresenter::RESULT_FAILED;
+    }
+    if (expectedWriteSeq == 0 || (expectedWriteSeq & 1) != 0) {
+        return orchestella::NativeGlesPresenter::RESULT_RETRY_TORN;
+    }
+    void* base = env->GetDirectBufferAddress(rgbaBuffer);
+    jlong capacity = env->GetDirectBufferCapacity(rgbaBuffer);
+    const int64_t requiredBytes = static_cast<int64_t>(strideBytes) * height;
+    if (base == nullptr || capacity < static_cast<int64_t>(offsetBytes) + requiredBytes) {
+        return orchestella::NativeGlesPresenter::RESULT_FAILED;
+    }
+    auto* presenter = reinterpret_cast<orchestella::NativeGlesPresenter*>(handle);
+    const auto* rgba = static_cast<const uint8_t*>(base) + offsetBytes;
+    const auto* seqPtr = reinterpret_cast<const uint64_t*>(
+        static_cast<uintptr_t>(shmBaseAddress) + static_cast<size_t>(seqByteOffset));
+    const orchestella::ViewportRect viewport{
+        destX, destY, destWidth, destHeight, viewportWidth, viewportHeight
+    };
+    return static_cast<jint>(presenter->presentRgbaDirtySeqlock(
+            rgba, width, height, strideBytes,
+            dirtyX, dirtyY, dirtyWidth, dirtyHeight, viewport,
+            seqPtr, static_cast<uint64_t>(expectedWriteSeq)));
+}
+
 JNIEXPORT void JNICALL
 Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativeClear(
     JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jint argbColor) {

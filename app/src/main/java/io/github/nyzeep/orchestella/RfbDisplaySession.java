@@ -271,6 +271,20 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
     @Override public boolean updateTargetFps(int fps) { return false; }
     @Override public void addDisplayListener(DisplayListener listener) { if (listener != null) displays.add(listener); }
     @Override public void removeDisplayListener(DisplayListener listener) { displays.remove(listener); }
+    /**
+     * Closes only the active RFB stream while keeping this session reusable for a later
+     * {@link #connect} call (used when {@link UmlDisplaySession} switches between SHM and RFB).
+     */
+    synchronized void disconnectStream() {
+        RfbDisplayChannel previous = stream;
+        stream = null;
+        latestFrame = null;
+        if (previous != null) {
+            logBenchmark(previous);
+            previous.close();
+        }
+    }
+
     @Override public synchronized void close() {
         closed = true;
         RfbDisplayChannel previous = stream;

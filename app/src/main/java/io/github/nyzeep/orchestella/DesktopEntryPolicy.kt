@@ -43,6 +43,9 @@ object DesktopEntryPolicy {
     @Volatile
     private var qaForceRawFallbackOverride: Boolean = false
 
+    @Volatile
+    private var qaUmlDisplayTransportOverride: String? = null
+
     /**
      * guest 图形帧/输入通道是否就绪——唯一判定处（当前恒 false：Phase 5 通道
      * 未真机验收）。三档入口的 enabled 全部经由此处或其派生重载。
@@ -97,6 +100,40 @@ object DesktopEntryPolicy {
 
     @JvmStatic
     fun isQaForceRawFallbackEnabled(): Boolean = BuildConfig.IS_ISOLATED_QA_BUILD && qaForceRawFallbackOverride
+
+    /**
+     * 仅隔离 QA 构建允许在运行期覆盖 UML 呈现传输模式（"shm" | "zrle" | null），
+     * 供 W04·10 真机同机 AB/BA 对照测试使用；非 QA 构建始终返回 null。
+     */
+    @JvmStatic
+    fun setQaUmlDisplayTransportOverride(mode: String?): String? {
+        if (!BuildConfig.IS_ISOLATED_QA_BUILD) {
+            qaUmlDisplayTransportOverride = null
+            return null
+        }
+        val normalized = when (mode?.trim()?.lowercase()) {
+            "shm" -> "shm"
+            "zrle", "rfb" -> "zrle"
+            else -> null
+        }
+        qaUmlDisplayTransportOverride = normalized
+        return normalized
+    }
+
+    @JvmStatic
+    fun getQaUmlDisplayTransportOverride(): String? =
+        if (BuildConfig.IS_ISOLATED_QA_BUILD) qaUmlDisplayTransportOverride else null
+
+    /** 解析 UML 当前是否优先使用共享内存呈现通道（QA 覆盖优先于用户诊断设置）。 */
+    @JvmStatic
+    fun shouldPreferUmlShmDisplay(userSettingEnabled: Boolean): Boolean {
+        val qaOverride = getQaUmlDisplayTransportOverride()
+        return when (qaOverride) {
+            "shm" -> true
+            "zrle" -> false
+            else -> userSettingEnabled
+        }
+    }
 
     /** 纯 JVM 可测的 QA 通道就绪判定：生产口径不变，QA 仅在开关与 RFB 能力均就绪时放行。 */
     @JvmStatic

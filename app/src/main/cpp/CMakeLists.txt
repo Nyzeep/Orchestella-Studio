@@ -63,3 +63,16 @@ target_link_libraries(orchestella_uml_pty
     log
 )
 
+# W04.10: Zero-copy UML host SHM mmap + acquire-ordered header reader JNI
+add_library(orchestella_uml_shm SHARED
+    uml_shm_jni.cpp
+)
+
+target_link_options(orchestella_uml_shm PRIVATE
+    "-Wl,-z,max-page-size=16384"
+)
+
+target_link_libraries(orchestella_uml_shm
+    log
+)
+

@@ -723,5 +723,12 @@ class SettingsSubActivity : AppCompatActivity() {
                 settingsManager.isDesktopClipboardSyncEnabled = checked
             }
         }
+        findViewById<MaterialSwitch>(R.id.switch_settings_uml_display_shm)?.apply {
+            setOnCheckedChangeListener(null)
+            isChecked = settingsManager.isUmlDisplayShmEnabled
+            setOnCheckedChangeListener { _, checked ->
+                settingsManager.isUmlDisplayShmEnabled = checked
+            }
+        }
     }
 }

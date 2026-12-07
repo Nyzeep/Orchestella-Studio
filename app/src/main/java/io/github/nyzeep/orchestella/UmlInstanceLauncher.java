@@ -44,6 +44,9 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessHandle;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlReadinessTracker;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlRuntimeSupervisor;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmDisplayChannel;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmDisplayLayout;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmRingFormat;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlVolumeInspector;
 import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotArbiter;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
@@ -211,6 +214,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     private static final String GPU_GUEST_ASSET_DIR = "uml-gpu-guest";
     private static final String GPU_GUEST_ICD_SO_NAME = "libvulkan_orchestella.so";
     private static final String GPU_GUEST_ICD_JSON_NAME = "orchestella_icd.json";
+    private static final String DISPLAY_SHM_GUEST_ASSET_DIR = "uml-display-guest";
+    private static final String DISPLAY_SHM_CAPTURE_BIN_NAME = "orchestella-shm-capture";
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final ConcurrentMap<String, UmlGpuPreflightResult> HOST_UML_GPU_PREFLIGHT_CACHE =
             new ConcurrentHashMap<>();
@@ -1142,6 +1147,30 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         }
     }
 
+    private static void stageOptionalGuestDisplayShmAssets(Context appContext, Path bootCredsDir) {
+        if (appContext == null || bootCredsDir == null) {
+            return;
+        }
+        String binAsset = DISPLAY_SHM_GUEST_ASSET_DIR + "/" + DISPLAY_SHM_CAPTURE_BIN_NAME;
+        try (InputStream binIn = appContext.getAssets().open(binAsset)) {
+            Path binTarget = bootCredsDir.resolve(DISPLAY_SHM_CAPTURE_BIN_NAME);
+            copyStreamToFile(binIn, binTarget, 0755);
+        } catch (IOException absent) {
+            // Optional guest SHM capturer absent: UmlDisplaySession falls back cleanly to ZRLE.
+        }
+    }
+
+    private static boolean isUserUmlDisplayShmEnabled(Context appContext) {
+        if (appContext == null) {
+            return true;
+        }
+        try {
+            return new SettingsManager(appContext).isUmlDisplayShmEnabled();
+        } catch (RuntimeException ignored) {
+            return true;
+        }
+    }
+
     private static void copyStreamToFile(InputStream in, Path target, int mode) throws IOException {
         try (OutputStream out = Files.newOutputStream(
                 target,
@@ -1262,6 +1291,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         Path ephemeralRootDir = null;
         Path bootCredsDir = null;
         Path ephemeralGpuBootCredsDir = null;
+        UmlShmDisplayLayout.LayoutPaths displayShmLayout = null;
         UmlProcessHandle spawnedHandle = null;
         ParcelFileDescriptor spawnedNetworkSocket = null;
         UmlPasstNetwork spawnedNetwork = null;
@@ -1439,7 +1469,17 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         parameters.bridgeToken,
                         binaries.hostname(),
                         gpuBootCreds,
-                        guestIcdAssetStager);
+                        guestIcdAssetStager,
+                        context);
+                try {
+                    displayShmLayout = UmlShmDisplayLayout.prepare(
+                            runtimeDir,
+                            parameters.instanceId,
+                            generation,
+                            UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES);
+                } catch (IOException | RuntimeException shmPrepFailure) {
+                    logWarnSafe("uml-display-shm-layout-skipped: " + shmPrepFailure.getMessage());
+                }
                 baseStageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_VERIFIED);
                 timeline.mark(LaunchTimeline.Stage.ASSETS_VERIFIED);
 
@@ -1454,6 +1494,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .umInitPath(binaries.runtimeProfile().nativeInitPath())
                         .credsHostfsDir(bootCredsDir)
                         .gpuHostfsDir(allowHostLoopbackForGpu ? startedGpu.hostfsDir() : null)
+                        .displayHostfsDir(displayShmLayout != null ? displayShmLayout.hostfsDir() : null)
                         .runtimeDir(runtimeDir)
                         .gpuAccelerationEnabled(enableGuestGpu)
                         .extraArgs(List.of("console=tty0"))
@@ -1535,7 +1576,17 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             parameters.bridgeToken,
                             binaries.hostname(),
                             gpuBootCreds,
-                            guestIcdAssetStager);
+                            guestIcdAssetStager,
+                            context);
+                }
+                try {
+                    displayShmLayout = UmlShmDisplayLayout.prepare(
+                            runtimeDir,
+                            parameters.instanceId,
+                            generation,
+                            UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES);
+                } catch (IOException | RuntimeException shmPrepFailure) {
+                    logWarnSafe("uml-display-shm-layout-skipped: " + shmPrepFailure.getMessage());
                 }
 
                 spec = UmlLaunchSpec.builder()
@@ -1547,6 +1598,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         .ephemeralRootDir(ephemeralRootDir)
                         .credsHostfsDir(ephemeralGpuBootCredsDir)
                         .gpuHostfsDir(allowHostLoopbackForGpu ? startedGpu.hostfsDir() : null)
+                        .displayHostfsDir(displayShmLayout != null ? displayShmLayout.hostfsDir() : null)
                         .runtimeDir(runtimeDir)
                         .gpuAccelerationEnabled(enableGuestGpu)
                         .extraArgs(List.of("console=tty0"))
@@ -1584,6 +1636,14 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     (sessionNetwork != null && parameters.bridgeToken != null)
                             ? () -> openUmlDisplayStreams(sessionNetwork)
                             : null;
+            final Context appContextForDisplay = context;
+            UmlShmDisplayChannel.ShmRegionMapper shmRegionMapper =
+                    (displayShmLayout != null && UmlShmNativeBridge.isNativeAvailable())
+                            ? UmlShmNativeBridge.mapperForFile(
+                                    displayShmLayout.shmFile(), UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES)
+                            : null;
+            BooleanSupplier preferShmSupplier = () -> DesktopEntryPolicy.shouldPreferUmlShmDisplay(
+                    isUserUmlDisplayShmEnabled(appContextForDisplay));
             Session session = new Session(
                     parameters.instanceId,
                     generation,
@@ -1591,6 +1651,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     network,
                     sessionTempDir,
                     ephemeralGpuBootCredsDir,
+                    displayShmLayout,
                     reservationRegistry,
                     reservation,
                     instanceBudget,
@@ -1606,6 +1667,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     kernelProfileId,
                     displayConnector,
                     parameters.bridgeToken,
+                    shmRegionMapper,
+                    preferShmSupplier,
                     DesktopEntryPolicy::isQaDesktopEntryEnabled,
                     umlGpuPreLaunch,
                     userGpuEnabled,
@@ -1747,6 +1810,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         deleteTempTree(ephemeralGpuBootCredsDir);
                     } catch (IOException | RuntimeException ignored) {
                     }
+                }
+                if (displayShmLayout != null) {
+                    UmlShmDisplayLayout.cleanup(displayShmLayout);
                 }
             }
             if (!LAST_FAILED_CLEANUP.containsKey(parameters.instanceId)) {
@@ -2068,7 +2134,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             String bridgeToken,
             String hostname,
             GpuBootCreds gpuBootCreds,
-            GuestIcdAssetStager guestIcdStager)
+            GuestIcdAssetStager guestIcdStager,
+            Context appContext)
             throws IOException {
         String safeGen = generation.replaceAll("[^A-Za-z0-9._-]", "_");
         if (safeGen.isEmpty() || ".".equals(safeGen) || "..".equals(safeGen)) {
@@ -2144,6 +2211,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 }
             }
         }
+        stageOptionalGuestDisplayShmAssets(appContext, credsDir);
         return credsDir;
     }
 
@@ -2345,7 +2413,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private final long terminateGraceMs;
         private final long closeGraceMs;
         private final UmlRuntimeSupervisor supervisor;
-        private final RfbDisplaySession displayChannel;
+        private final UmlDisplaySession displayChannel;
+        private final UmlShmDisplayLayout.LayoutPaths displayShmLayout;
         private final BooleanSupplier qaDesktopSwitchProvider;
 
         private final Object bridgeLock = new Object();
@@ -2537,6 +2606,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     network,
                     ephemeralRootDir,
                     null,
+                    null,
                     reservationRegistry,
                     reservation,
                     instanceBudget,
@@ -2552,6 +2622,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     kernelProfile,
                     displayConnector,
                     displayToken,
+                    null,
+                    null,
                     qaDesktopSwitchProvider,
                     umlGpuPreLaunchAssessment,
                     umlGpuUserEnabled,
@@ -2570,6 +2642,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 UmlPasstNetwork network,
                 Path ephemeralRootDir,
                 Path extraBootCredsDir,
+                UmlShmDisplayLayout.LayoutPaths displayShmLayout,
                 UmlRootReservationRegistry reservationRegistry,
                 UmlRootReservationRegistry.Reservation reservation,
                 UmlInstanceBudget instanceBudget,
@@ -2585,6 +2658,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 String kernelProfile,
                 RfbDisplayChannel.StreamConnector displayConnector,
                 String displayToken,
+                UmlShmDisplayChannel.ShmRegionMapper shmRegionMapper,
+                BooleanSupplier preferShmSupplier,
                 BooleanSupplier qaDesktopSwitchProvider,
                 UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunchAssessment,
                 boolean umlGpuUserEnabled,
@@ -2601,6 +2676,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             this.network = network;
             this.ephemeralRootDir = ephemeralRootDir;
             this.extraBootCredsDir = extraBootCredsDir;
+            this.displayShmLayout = displayShmLayout;
             this.readinessTracker = readinessTracker;
             this.umlGpuPreLaunchAssessment = umlGpuPreLaunchAssessment;
             this.umlGpuUserEnabled = umlGpuUserEnabled;
@@ -2632,7 +2708,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             : DesktopEntryPolicy::isQaDesktopEntryEnabled;
             this.displayChannel =
                     (displayConnector != null && BridgeHandshake.isCanonicalToken(displayToken))
-                            ? new RfbDisplaySession(displayConnector, displayToken, this::bridgeClient, true, true, 60)
+                            ? new UmlDisplaySession(
+                                    displayConnector,
+                                    displayToken,
+                                    this::bridgeClient,
+                                    shmRegionMapper,
+                                    preferShmSupplier)
                             : null;
             this.stageObserver = new GenerationAwareStageObserver(baseStageTrace);
             this.supervisor = new UmlRuntimeSupervisor(
@@ -2658,6 +2739,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             cleanupEphemeralRoot(ephemeralRootDir);
                             if (extraBootCredsDir != null && !extraBootCredsDir.equals(ephemeralRootDir)) {
                                 cleanupEphemeralRoot(extraBootCredsDir);
+                            }
+                            if (displayShmLayout != null) {
+                                UmlShmDisplayLayout.cleanup(displayShmLayout);
                             }
                         } catch (RuntimeException rootFailure) {
                             if (firstFailure == null) {
@@ -2831,6 +2915,23 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         @Override
         public boolean reconnectDisplay(boolean keyboard, boolean unicodeText, boolean pointer) {
             return connectDisplayInternal(keyboard, unicodeText, pointer, true);
+        }
+
+        @Override
+        public void onDisplayGenerationObserved(String generation) {
+            if (displayChannel != null && !closed.get()) {
+                displayChannel.onGenerationObserved(generation);
+            }
+        }
+
+        /** Last POSIX errno returned by SHM {@code munmap()} on teardown (0 == clean unmap). */
+        public int lastSharedUnmapErrno() {
+            return displayChannel != null ? displayChannel.lastSharedUnmapErrno() : 0;
+        }
+
+        /** Private SHM display layout prepared for this UML session, or null when unavailable. */
+        public UmlShmDisplayLayout.LayoutPaths displayShmLayout() {
+            return displayShmLayout;
         }
 
         private boolean connectDisplayInternal(

@@ -36,6 +36,8 @@ public final class SettingsManager {
     public static final String KEY_STAGE_TRACE_DIAGNOSTICS = "stage_trace_diagnostics_enabled";
     /** W04-04: Bidirectional Android <-> Linux desktop clipboard sync; enabled by default. */
     public static final String KEY_DESKTOP_CLIPBOARD_SYNC = "desktop_clipboard_sync";
+    /** W04-10: UML dirty-rect lock-free SHM display transport; falls back to 60 FPS ZRLE when disabled. */
+    public static final String KEY_UML_DISPLAY_SHM_ENABLED = "uml_display_shm_enabled";
 
     private final SharedPreferences preferences;
 
@@ -210,6 +212,15 @@ public final class SettingsManager {
 
     public void setDesktopClipboardSyncEnabled(boolean enabled) {
         preferences.edit().putBoolean(KEY_DESKTOP_CLIPBOARD_SYNC, enabled).apply();
+    }
+
+    /** W04-10: UML shared-memory dirty-rect display channel (false switches to 60 FPS ZRLE fallback). */
+    public boolean isUmlDisplayShmEnabled() {
+        return preferences.getBoolean(KEY_UML_DISPLAY_SHM_ENABLED, true);
+    }
+
+    public void setUmlDisplayShmEnabled(boolean enabled) {
+        preferences.edit().putBoolean(KEY_UML_DISPLAY_SHM_ENABLED, enabled).apply();
     }
 
     /** Keep the listener strongly referenced; register in onStart and remove in onStop. */

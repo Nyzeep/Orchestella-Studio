@@ -114,6 +114,9 @@ public interface ExecutionSession {
         return connectDisplay(keyboard, unicodeText, pointer);
     }
 
+    /** Notifies the display session of a verified 32-char lowercase hex guest generation. */
+    default void onDisplayGenerationObserved(String generation) {}
+
     default String displayStatus() { return "显示数据面不可用"; }
 
     /** Records whether the guest desktop feature profile is installed/ready for this session. */

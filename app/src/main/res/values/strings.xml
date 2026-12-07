@@ -547,6 +547,8 @@
     <string name="terminal_setting_canvas_renderer_desc">默认启用，滚动更流畅，字符按网格对齐。遇到显示或兼容问题时，关闭即可切回经典文本视图。</string>
     <string name="desktop_setting_clipboard_sync_title">桌面剪贴板双向同步</string>
     <string name="desktop_setting_clipboard_sync_desc">默认开启，允许 Android 与 Linux 图形桌面双向同步纯文本剪贴板（单次上限 256 KiB，不记录明文日志）</string>
+    <string name="desktop_setting_uml_shm_title">UML 共享内存低延迟呈现</string>
+    <string name="desktop_setting_uml_shm_desc">UML 独立内核策略下优先使用脏矩形无阻塞共享内存零拷贝呈现；关闭或异常时自动无缝回退至 60 FPS ZRLE</string>
 
     <!-- ZD-W2 Toast 全文化（gap 12 + wave4 P3 漂移）：MainActivity 硬编码中文
          Toast 全部进资源。拼异常串的失败提示改为中性文案（现象 + 下一步，
