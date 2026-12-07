@@ -230,6 +230,75 @@ class TerminalActivitySettingsTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-mdpi")
+    fun drawerRefreshesLiveUmlGpuVerdictTransitionsOnOpenAndResume() {
+        val instanceId = createUmlInstance("full-smp-arm64").id()
+        val umlDisplayMatrix = CapabilityMatrix.from(
+            io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.builder(
+                ExecutionStrategy.USER_MODE_KERNEL,
+            )
+                .terminal(true)
+                .bridge(true)
+                .display(io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.DisplayTransport.RFB)
+                .build(),
+        )
+        val preLaunch = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3",
+        )
+        val pendingVerdict = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluateRuntime(
+            preLaunch, true, null,
+        )
+        val activeVerdict = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluateRuntime(
+            preLaunch,
+            true,
+            io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt(
+                "vulkan-zink", "4.5", "1.3.275", true, "", true, true,
+            ),
+        )
+        val fallbackVerdict = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluateRuntime(
+            preLaunch,
+            true,
+            io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt(
+                "lavapipe", "4.5", "1.3.0", true, "NONE", true, true,
+            ),
+        )
+        val session = TestRuntime(umlDisplayMatrix, "full-smp-arm64", pendingVerdict)
+        ExecutionSessionRegistry.register(instanceId, session)
+        try {
+            Robolectric.buildActivity(TerminalActivity::class.java, terminalIntent(instanceId)).setup().use { controller ->
+                val drawer = controller.get().drawer()
+                drawer.measure(
+                    View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+                )
+                drawer.layout(0, 0, 360, 800)
+                drawer.openDrawer(GravityCompat.END, false)
+                shadowOf(Looper.getMainLooper()).idle()
+                val panel = drawer.getChildAt(1) as TerminalDrawerPanel
+                assertTrue(textViewsWith(panel, "UML 独立内核（完整档 SMP） · 纯终端").isNotEmpty())
+                assertTrue(textViewsWith(panel, "GPU 硬件加速").isEmpty())
+
+                // Guest GPU probe completes asynchronously -> reopening drawer must immediately show Vulkan/Zink.
+                drawer.closeDrawer(GravityCompat.END, false)
+                session.gpuVerdict = activeVerdict
+                drawer.openDrawer(GravityCompat.END, false)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(1, textViewsWith(panel, "GPU 硬件加速 (Vulkan/Zink)").size)
+
+                // Runtime falls back to software renderer -> onResume must immediately drop GPU claim.
+                session.gpuVerdict = fallbackVerdict
+                controller.pause().resume()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(1, textViewsWith(panel, "2D 回退 (llvmpipe)").size)
+                assertTrue(textViewsWith(panel, "GPU 硬件加速").isEmpty())
+            }
+        } finally {
+            ExecutionSessionRegistry.unregister(instanceId, session)
+            MultiTerminalSessionManager.getInstance().closeAllSessions(instanceId)
+        }
+    }
+
     private fun terminalIntent(instanceId: String?): Intent =
         Intent(ApplicationProvider.getApplicationContext(), TerminalActivity::class.java)
             .putExtra("instanceId", instanceId)
@@ -275,6 +344,7 @@ class TerminalActivitySettingsTest {
     private class TestRuntime(
         private val matrix: CapabilityMatrix,
         private val profile: String? = null,
+        @Volatile var gpuVerdict: io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
     ) : RuntimeOwnedSession {
         private val console = PipedInputStream()
         private val guestOutput = PipedOutputStream(console)
@@ -282,6 +352,7 @@ class TerminalActivitySettingsTest {
 
         override fun capabilityMatrix() = matrix
         override fun kernelProfile() = profile
+        override fun umlGpuRuntimeVerdict() = gpuVerdict
         override fun waitFor() = 0
         override fun terminalInput() = ByteArrayOutputStream()
         override fun terminalOutput() = console

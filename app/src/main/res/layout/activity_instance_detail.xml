@@ -19,6 +19,7 @@
             android:layout_width="match_parent"
             android:layout_height="@dimen/oe_top_bar"
             app:navigationIcon="?attr/homeAsUpIndicator"
+            app:navigationContentDescription="@string/wizard_back_desc"
             app:title="@string/instance_detail_title"
             app:titleTextColor="?attr/colorOnSurface" />
     </com.google.android.material.appbar.AppBarLayout>
@@ -99,7 +100,10 @@
                                 android:id="@+id/detail_instance_id"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
+                                android:minHeight="@dimen/oe_btn_h_secondary"
+                                android:gravity="center_vertical"
                                 android:layout_marginTop="@dimen/oe_space_xs"
+                                android:contentDescription="@string/detail_cd_instance_credentials"
                                 android:text="ID: instance-001 · root@orchestella"
                                 android:textAppearance="@style/TextAppearance.Orchestella.Meta"
                                 android:textColor="?attr/colorOutline" />
@@ -109,6 +113,8 @@
                             android:id="@+id/detail_status_badge"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:minHeight="@dimen/oe_btn_h_secondary"
+                            android:gravity="center_vertical"
                             android:background="@drawable/bg_status_badge"
                             android:paddingStart="@dimen/oe_space_md"
                             android:paddingTop="@dimen/oe_icon_inline_gap"
@@ -861,6 +867,7 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
+                                android:layout_marginEnd="@dimen/oe_space_sm"
                                 android:orientation="vertical">
 
                                 <TextView
@@ -906,6 +913,7 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
+                                android:layout_marginEnd="@dimen/oe_space_sm"
                                 android:orientation="vertical">
 
                                 <TextView
@@ -951,6 +959,7 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
+                                android:layout_marginEnd="@dimen/oe_space_sm"
                                 android:orientation="vertical">
 
                                 <TextView

@@ -423,4 +423,96 @@ class InstanceDetailViewModelTest {
         assertTrue(disabledState.unsupportedCapabilitiesSummary.contains("2D 回退 (llvmpipe)"))
         assertFalse(disabledState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速"))
     }
+
+    @Test
+    fun umlShmActiveGpuAndFallbackStatesAreOrthogonalAndNeverStaleWhenStopped() {
+        val rootVol = tempDir.resolve("debian-uml-shm-gpu.raw")
+        Files.createFile(rootVol)
+        val instance = controller.create(
+            InstanceLifecycle.DistroReference("debian", "13"),
+            rootVol,
+            VmHardwareConfig.defaultConfig(),
+            InstanceUserConfig.defaultRoot(),
+            ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                StorageContract.RootVolumeFormat.RAW_SPARSE,
+            ),
+            "full-smp-arm64",
+        )
+        controller.beginProvisioning(instance.id())
+        controller.completeProvisioning(instance.id())
+        controller.start(instance.id())
+
+        val umlDisplayMatrix = FullLinuxContract.CapabilityMatrix.from(
+            io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.builder(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            )
+                .terminal(true)
+                .bridge(true)
+                .display(io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.DisplayTransport.RFB)
+                .build(),
+        )
+        val preLaunch = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+            true, true, true, "vulkan-zink", true, "Adreno Vulkan 1.3",
+        )
+        val activeVerdict = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluateRuntime(
+            preLaunch,
+            true,
+            io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt(
+                "vulkan-zink", "4.5", "1.3.275", true, "", true, true,
+            ),
+        )
+        val shmGpuSession = PresentationSession(
+            umlDisplayMatrix,
+            "full-smp-arm64",
+            activeVerdict,
+            liveDisplayStatus = "display-shm-active",
+        )
+        val activeVm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeSessionProvider = { shmGpuSession },
+            isolatedQaFullProfileEnabled = true,
+        )
+        val activeState = activeVm.loadInstance(instance.id())!!
+        assertTrue(activeState.capabilitySummary.contains("GPU 加速"))
+        assertTrue(activeState.unsupportedCapabilitiesSummary.contains("SHM 共享内存显示"))
+        assertTrue(activeState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速 (Vulkan/Zink)"))
+        assertFalse(activeState.unsupportedCapabilitiesSummary.contains("RFB"))
+
+        val fallbackVerdict = io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator.evaluateRuntime(
+            preLaunch,
+            true,
+            io.github.nyzeep.orchestella.runtime.capability.UmlGpuRuntimeReceipt(
+                "lavapipe", "4.5", "1.3.0", true, "NONE", true, true,
+            ),
+        )
+        val rfbFallbackSession = PresentationSession(
+            umlDisplayMatrix,
+            "full-smp-arm64",
+            fallbackVerdict,
+            liveDisplayStatus = "已连接",
+        )
+        val fallbackVm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeSessionProvider = { rfbFallbackSession },
+            isolatedQaFullProfileEnabled = true,
+        )
+        val fallbackState = fallbackVm.loadInstance(instance.id())!!
+        assertFalse(fallbackState.capabilitySummary.contains("GPU 加速"))
+        assertTrue(fallbackState.unsupportedCapabilitiesSummary.contains("2D 回退 (llvmpipe)"))
+        assertFalse(fallbackState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速"))
+        assertFalse(fallbackState.unsupportedCapabilitiesSummary.contains("SHM"))
+
+        // Stopped instance must drop live SHM transport and GPU verdict.
+        controller.recordGracefulStop(instance.id())
+        val stoppedState = activeVm.loadInstance(instance.id())!!
+        assertFalse(stoppedState.unsupportedCapabilitiesSummary.contains("SHM 共享内存显示"))
+        assertFalse(stoppedState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速"))
+    }
 }

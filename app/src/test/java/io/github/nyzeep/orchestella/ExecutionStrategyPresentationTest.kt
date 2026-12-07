@@ -161,14 +161,16 @@ class ExecutionStrategyPresentationTest {
     }
 }
 
-internal class PresentationSession(
+internal class PresentationSession @JvmOverloads constructor(
     private val capabilities: CapabilityMatrix,
     private val profile: String? = null,
     private val umlGpuVerdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
+    private val liveDisplayStatus: String = "显示数据面不可用",
 ) : ExecutionSession {
     override fun capabilityMatrix(): CapabilityMatrix = capabilities
     override fun kernelProfile(): String? = profile
     override fun umlGpuRuntimeVerdict(): UmlGpuCapabilityEvaluator.RuntimeVerdict? = umlGpuVerdict
+    override fun displayStatus(): String = liveDisplayStatus
     override fun waitFor(): Int = error("presentation does not wait on a session")
     override fun terminalInput() = error("presentation does not use terminal streams")
     override fun terminalOutput() = error("presentation does not use terminal streams")

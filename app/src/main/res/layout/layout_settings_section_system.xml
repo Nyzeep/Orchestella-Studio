@@ -32,6 +32,7 @@
     </LinearLayout>
 
     <TextView
+        android:id="@+id/txt_settings_system_hint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginBottom="@dimen/oe_space_sm"
@@ -39,15 +40,14 @@
         android:textAppearance="@style/TextAppearance.Orchestella.Caption"
         android:textColor="?attr/colorOnSurfaceVariant" />
 
-    <!-- Flat tonal block, no stroke: spec §6 forbids legacy card containers
-         and strokes in new page files. The legacy settings shell is
-         square-cornered anyway. -->
+    <!-- Flat tonal rounded block, no stroke: spec §6 forbids legacy card containers
+         and strokes in new page files while keeping OE3 rounded corners. -->
     <LinearLayout
         android:id="@+id/card_settings_virtualization"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:background="?attr/colorSurfaceContainer"
+        android:background="@drawable/bg_oe_card_surface"
         android:padding="@dimen/oe_space_xl">
 
             <LinearLayout
@@ -69,6 +69,8 @@
                     android:id="@+id/txt_settings_avf_badge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:minHeight="@dimen/oe_btn_h_secondary"
+                    android:gravity="center_vertical"
                     android:background="@drawable/bg_status_badge"
                     android:paddingStart="@dimen/oe_space_sm"
                     android:paddingTop="@dimen/oe_space_xs"
@@ -85,7 +87,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/oe_space_sm"
-                android:background="?attr/colorSurfaceContainerLow"
+                android:background="@drawable/bg_oe_well"
                 android:padding="@dimen/oe_space_md"
                 android:text="@string/config_system_details_probing"
                 android:textAppearance="@style/TextAppearance.Orchestella.Caption"
@@ -114,6 +116,7 @@
                     android:id="@+id/layout_settings_fallback_header"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:minHeight="@dimen/oe_btn_h_secondary"
                     android:orientation="horizontal"
                     android:gravity="center_vertical"
                     android:clickable="true"
@@ -133,6 +136,7 @@
                         android:id="@+id/txt_settings_fallback_expand_indicator"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:importantForAccessibility="no"
                         android:text="▾"
                         android:textAppearance="@style/TextAppearance.Orchestella.Meta"
                         android:textColor="?attr/colorPrimary" />

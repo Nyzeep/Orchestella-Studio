@@ -372,7 +372,7 @@ private fun AboutScreen(
                             color = colors.onSurface.oe3Color(),
                         )
                         Text(
-                            text = "版本：v${BuildConfig.VERSION_NAME} · Phase 5.0",
+                            text = "版本：v${BuildConfig.VERSION_NAME}",
                             style = Oe3Typography.style(Oe3TextRole.Meta),
                             color = colors.onSurfaceVariant.oe3Color(),
                         )

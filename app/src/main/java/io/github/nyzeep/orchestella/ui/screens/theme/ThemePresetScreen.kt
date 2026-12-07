@@ -4,8 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -103,7 +105,9 @@ fun ThemePresetScreen(
             Column(verticalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap)) {
                 others.chunked(2).forEach { row ->
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap),
                     ) {
                         row.forEach { group ->
@@ -113,6 +117,7 @@ fun ThemePresetScreen(
                                 onClick = { onEvent(ThemeStudioEvent.SelectTheme(group.theme.id)) },
                                 modifier = Modifier
                                     .weight(1f)
+                                    .fillMaxHeight()
                                     .testTag("theme-preset:${group.familyId}"),
                             )
                         }
