@@ -219,6 +219,9 @@ jobs:
       - name: Verify 16 KB ELF segments and zipalign
         run: bash tools/ci/check-apk-16kb.sh app/build/outputs/apk/debug/app-debug.apk
 
+      - name: Verify standard APK excludes isolated QA payloads
+        run: python3 -B tools/release/check_uml_payload.py --apk app/build/outputs/apk/debug/app-debug.apk
+
       - name: Dual-package size comparison (W-A session 18)
         run: |
           # The main package above is the two-package-split shape (no pVM
@@ -254,6 +257,25 @@ jobs:
           MAIN_BYTES=$(wc -c < app/build/outputs/apk/debug/app-debug.apk)
           EXT_BYTES=$(wc -c < accel-extension/build/outputs/apk/debug/accel-extension-debug.apk)
           echo "DUAL-PACKAGE-SIZE main=${MAIN_BYTES} bytes ext=${EXT_BYTES} bytes"
+
+      - name: Verify the three W04 instrumentation registrations in the compiled APK
+        run: |
+          set -euo pipefail
+          apkanalyzer=$(find "$ANDROID_HOME/cmdline-tools" -type f -name apkanalyzer -print -quit)
+          test -x "$apkanalyzer"
+          "$apkanalyzer" dex packages --defined-only app/build/outputs/apk/debug/app-debug.apk > "$RUNNER_TEMP/standard-dex.txt"
+          if grep -Eq '^C d.*[[:space:]]io[.]github[.]nyzeep[.]orchestella[.]W04[^[:space:]]+$' "$RUNNER_TEMP/standard-dex.txt"; then
+            echo "::error::W04 instrumentation code leaked into the standard APK"
+            exit 1
+          fi
+          python3 -B -m unittest discover -s tools/ci -p 'test_check_w04_instrumentation.py'
+          # Assemble both APKs because the test manifest binds the app APK digest.
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest \
+            -Porchestella.buildChannel=qa -Porchestella.buildPurpose=w04 \
+            -Porchestella.assets.allowMissingPayload=true \
+            -Porchestella.repositories.useAliyunMirror=true --no-daemon
+          "$apkanalyzer" manifest print app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+            | python3 -B tools/ci/check_w04_instrumentation.py
 
   release-metadata:
     name: Release Metadata Gate
