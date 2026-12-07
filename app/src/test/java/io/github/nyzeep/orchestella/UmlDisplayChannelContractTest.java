@@ -169,8 +169,8 @@ public final class UmlDisplayChannelContractTest {
 
                 BlockingQueue<DisplayChannel.FrameData> frames = new LinkedBlockingQueue<>();
                 session.displayChannel().registerFrameListener(frames::offer);
-                String generationA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-                String generationB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+                String generationA = "a".repeat(32);
+                String generationB = "b".repeat(32);
                 session.onDisplayGenerationObserved(generationA);
                 assertTrue(session.requiresVerifiedCaptureGeneration());
                 assertTrue(session.connectDisplay(true, false, true));
