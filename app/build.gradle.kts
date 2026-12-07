@@ -342,6 +342,9 @@ android {
         manifestPlaceholders["accelExtensionPackage"] = accelExtensionPackageFor(null)
         manifestPlaceholders["w303GatewayProbeEnabled"] =
             (buildChannel == "qa" && buildPurpose == "w303").toString()
+        if (buildChannel == "qa" && buildPurpose == "w04") {
+            testInstrumentationRunner = "io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe"
+        }
 
         ndk {
             abiFilters += "arm64-v8a"

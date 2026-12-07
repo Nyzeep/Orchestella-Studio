@@ -649,16 +649,19 @@ public final class W04ShmAbBenchmarkProbe extends Instrumentation {
             boolean ok = session.reconnectDisplay(true, true, true);
             require(ok, "reconnect_display_failed_" + mode);
 
-            String actualLabel = displaySession.activeTransportLabel();
             if ("shm".equals(mode)) {
+                String actualLabel = displaySession.activeTransportLabel();
                 require(displaySession.isShmActive()
                                 && "SHM".equals(actualLabel)
                                 && !displaySession.wasShmFallbackTriggered(),
                         "shm_transport_fallback_or_mismatch_" + actualLabel
                                 + "_" + sanitizeText(displaySession.lastFallbackReason(), 64));
             } else {
-                require(!displaySession.isShmActive() && "ZRLE".equals(actualLabel),
-                        "zrle_transport_mismatch_" + actualLabel);
+                // RfbDisplayChannel.connect() handshakes asynchronously; verify RFB was selected
+                // immediately, then validate activeTransportLabel() == "ZRLE" after first frame.
+                require(displaySession.activeTransport() == UmlDisplaySession.ActiveTransport.RFB
+                                && !displaySession.isShmActive(),
+                        "zrle_transport_not_selected_" + displaySession.activeTransport());
             }
 
             long deadline = SystemClock.elapsedRealtime() + TRANSPORT_SWITCH_TIMEOUT_MS;
@@ -671,6 +674,20 @@ public final class W04ShmAbBenchmarkProbe extends Instrumentation {
                 SystemClock.sleep(15L);
             }
             require(firstFrameNs.get() > 0L, "switch_first_frame_timeout_" + expectedLabel);
+
+            String connectedLabel = displaySession.activeTransportLabel();
+            if ("shm".equals(mode)) {
+                require(displaySession.isShmActive()
+                                && "SHM".equals(connectedLabel)
+                                && !displaySession.wasShmFallbackTriggered(),
+                        "shm_transport_fallback_after_first_frame_" + connectedLabel
+                                + "_" + sanitizeText(displaySession.lastFallbackReason(), 64));
+            } else {
+                require(displaySession.isConnected()
+                                && !displaySession.isShmActive()
+                                && "ZRLE".equals(connectedLabel),
+                        "zrle_transport_mismatch_" + connectedLabel);
+            }
         } finally {
             displaySession.unregisterFrameListener(latch);
         }
