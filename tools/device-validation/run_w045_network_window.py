@@ -310,10 +310,19 @@ def main(argv=None):
         instr_output, _ = instr_proc.communicate(timeout=args.seconds + 240)
         (ev_dir / "instrument.log").write_text(instr_output, encoding="utf-8")
 
-        result_path = f"files/w04-probe-result-{run_token}.json"
-        raw_res = _adb_shell(args.adb, args.serial, f"run-as {QA_PACKAGE} cat {result_path}")
-        if raw_res.returncode == 0 and raw_res.stdout.strip():
-            probe_json = json.loads(raw_res.stdout)
+        probe_json = None
+        for line in instr_output.splitlines():
+            marker = "INSTRUMENTATION_RESULT: w04_desktop_result="
+            if marker in line:
+                raw_json = line.split(marker, 1)[1].strip()
+                if raw_json:
+                    probe_json = json.loads(raw_json)
+                    break
+        if probe_json is None:
+            raw_res = _adb_shell(args.adb, args.serial, f"run-as {QA_PACKAGE} cat files/w04-desktop-probe-result.json")
+            if raw_res.returncode == 0 and raw_res.stdout.strip():
+                probe_json = json.loads(raw_res.stdout)
+        if isinstance(probe_json, dict):
             receipt["probe_record"] = {
                 "phase": probe_json.get("phase"),
                 "status": probe_json.get("status"),
