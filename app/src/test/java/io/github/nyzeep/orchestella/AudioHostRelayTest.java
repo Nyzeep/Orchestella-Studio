@@ -9,12 +9,14 @@ import static org.junit.Assert.fail;
 
 import org.junit.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -490,6 +492,86 @@ public final class AudioHostRelayTest {
 
         source.close();
         relay.close();
+    }
+
+    @Test(timeout = 5_000)
+    public void routeDrivenAudioStopsRetryingAtRepeatedPrematureEof() throws Exception {
+        RecordingSink sink = new RecordingSink();
+        FakeAcceptor acceptor = new FakeAcceptor();
+        try (AudioHostRelay relay = AudioHostRelay.forTesting(acceptor, () -> new StreamConnection() {
+            private final ByteArrayInputStream input = new ByteArrayInputStream(
+                    "ORCHESTELLA/AUDIO READY 1\n".getBytes(StandardCharsets.US_ASCII));
+            @Override public InputStream inputStream() { return input; }
+            @Override public OutputStream outputStream() { return OutputStream.nullOutputStream(); }
+            @Override public void close() {}
+        }, TOKEN, sink, 10L, 200L, 0L)) {
+            relay.start();
+            assertTrue("successful authentication alone must not renew the retry budget",
+                    sink.awaitEvent("transport-standby", 1, 1_500L));
+            assertEquals(AudioHostRelay.MAX_TRANSPORT_ATTEMPTS, sink.count("transport-ended"));
+
+            relay.reconnectTransport();
+            assertTrue("an explicit transport-ready event opens one new retry window",
+                    sink.awaitEvent("transport-standby", 2, 1_500L));
+            assertEquals(2 * AudioHostRelay.MAX_TRANSPORT_ATTEMPTS, sink.count("transport-ended"));
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void verifiedGuestAudioWakesStandbyForOriginalConsumerWithoutDisruptingActiveStream() throws Exception {
+        RecordingSink sink = new RecordingSink();
+        FakeAcceptor acceptor = new FakeAcceptor();
+        PipedOutputStream consumerInPipe = new PipedOutputStream();
+        PipedInputStream consumerOutPipe = new PipedInputStream(consumerInPipe);
+        AtomicInteger openCount = new AtomicInteger(0);
+        AtomicBoolean guestAudioReady = new AtomicBoolean(false);
+        PipedOutputStream guestPcmWriter = new PipedOutputStream();
+        PipedInputStream guestPcmReader = new PipedInputStream(guestPcmWriter);
+
+        try (AudioHostRelay relay = AudioHostRelay.forTesting(acceptor, () -> {
+            openCount.incrementAndGet();
+            if (!guestAudioReady.get()) {
+                throw new IOException("guest-audio-starting");
+            }
+            return new StreamConnection() {
+                private final InputStream stream = new java.io.SequenceInputStream(
+                        new ByteArrayInputStream("ORCHESTELLA/AUDIO READY 1\n".getBytes(StandardCharsets.US_ASCII)),
+                        guestPcmReader);
+                @Override public InputStream inputStream() { return stream; }
+                @Override public OutputStream outputStream() { return OutputStream.nullOutputStream(); }
+                @Override public void close() {}
+            };
+        }, TOKEN, sink, 10L, 200L, 0L)) {
+            relay.start();
+            acceptor.offer(new StreamConnection() {
+                @Override public InputStream inputStream() { return new ByteArrayInputStream(new byte[0]); }
+                @Override public OutputStream outputStream() { return consumerInPipe; }
+                @Override public void close() {}
+            });
+            assertTrue("consumer attaches before guest audio finishes starting",
+                    sink.awaitEvent("consumer-attached", 1, 1_500L));
+            assertTrue("exhausted initial attempts park in standby",
+                    sink.awaitEvent("transport-standby", 1, 1_500L));
+
+            guestAudioReady.set(true);
+            relay.wakeForVerifiedGuestAudio();
+            assertTrue("verified guest audio wakes the original consumer",
+                    sink.awaitEvent("transport-ready", 1, 1_500L));
+
+            byte[] sample = new byte[] { 12, 34, 56, 78 };
+            guestPcmWriter.write(sample);
+            guestPcmWriter.flush();
+            byte[] received = new byte[4];
+            assertEquals(4, consumerOutPipe.read(received));
+            assertEquals(12, received[0]);
+            assertEquals(78, received[3]);
+
+            int opensWhilePumping = openCount.get();
+            relay.wakeForVerifiedGuestAudio();
+            Thread.sleep(60L);
+            assertEquals("verified wake while actively pumping must not disrupt stream",
+                    opensWhilePumping, openCount.get());
+        }
     }
 
     @Test(timeout = 10_000)

@@ -425,9 +425,11 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             throw new IllegalArgumentException(
                     "expectedGeneration must be 32 lowercase hex characters");
         }
-        this.expectedGeneration = generation;
         synchronized (pollLock) {
-            this.lastEmittedSeq = 0L;
+            if (!generation.equals(this.expectedGeneration)) {
+                this.expectedGeneration = generation;
+                lastEmittedSnapshot = null;
+            }
         }
         if (state == ConnectionState.CONNECTED) {
             synchronized (writeLock) {
@@ -775,6 +777,21 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 if (slotHeader.frameSeq() <= lastEmittedSeq) {
                     return false;
                 }
+                if (slotHeader.frameSeq() > global.latestFrameSeq()) {
+                    continue;
+                }
+
+                String captureGeneration = null;
+                if ((global.flags() & UmlShmRingFormat.GLOBAL_FLAG_SLOT_GENERATIONS) != 0) {
+                    byte[] tag = new byte[UmlShmRingFormat.GENERATION_LENGTH];
+                    region.copyBytes(UmlShmRingFormat.SLOT_GENERATION_BASE_OFFSET
+                            + slotIndex * tag.length, tag, 0, tag.length);
+                    if (!global.generation().equals(new String(tag, StandardCharsets.US_ASCII))) {
+                        incrementTornRetries();
+                        continue;
+                    }
+                    captureGeneration = global.generation();
+                }
 
                 UmlShmRingFormat.DirtyRect mergedDirty =
                         UmlShmRingFormat.mergeDirtyRects(region, lastEmittedSeq, slotHeader);
@@ -818,6 +835,9 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                                 region.nativeAddress(),
                                 writeSeqOffset,
                                 writeSeqBefore);
+                if (captureGeneration != null) {
+                    frame = frame.withCaptureGeneration(captureGeneration);
+                }
 
                 boolean isFull = frame.isFullFrameDirty();
                 synchronized (statsLock) {
@@ -862,7 +882,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             long ws = readWriteSeq(region, preferred);
             if (ws > 0L && (ws & 1L) == 0L) {
                 long fs = readFrameSeq(region, preferred);
-                if (fs > lastEmittedSeq) {
+                if (fs > lastEmittedSeq && fs <= global.latestFrameSeq()) {
                     return new CandidateSlot(preferred, ws);
                 }
             } else if ((ws & 1L) != 0L) {
@@ -870,7 +890,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             }
         }
 
-        // Fallback scan across all slots for highest committed frame_seq > lastEmittedSeq.
+        // A slot's even seqlock alone does not publish it to the global ring.
         int bestSlot = -1;
         long bestWriteSeq = 0L;
         long bestFrameSeq = lastEmittedSeq;
@@ -883,7 +903,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 continue;
             }
             long fs = readFrameSeq(region, candidate);
-            if (fs > bestFrameSeq) {
+            if (fs > bestFrameSeq && fs <= global.latestFrameSeq()) {
                 bestFrameSeq = fs;
                 bestSlot = candidate;
                 bestWriteSeq = ws;

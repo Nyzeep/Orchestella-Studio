@@ -30,6 +30,7 @@ public final class UmlShmRingFormat {
     public static final int MAX_SLOT_RECTS = 4;
     public static final int GENERATION_LENGTH = 32;
     public static final int FORMAT_RGBA_8888 = DisplayChannel.FrameData.FORMAT_RGBA_8888;
+    public static final int GLOBAL_FLAG_SLOT_GENERATIONS = 1;
     public static final int SLOT_FLAG_FULL_FRAME = 1;
 
     public static final int GLOBAL_HEADER_OFFSET = 0x000;
@@ -40,6 +41,7 @@ public final class UmlShmRingFormat {
     public static final int DAMAGE_HISTORY_ENTRY_SIZE_BYTES = 32;
     public static final int DAMAGE_HISTORY_END_OFFSET =
             DAMAGE_HISTORY_BASE_OFFSET + MAX_DAMAGE_HISTORY * DAMAGE_HISTORY_ENTRY_SIZE_BYTES;
+    public static final int SLOT_GENERATION_BASE_OFFSET = DAMAGE_HISTORY_END_OFFSET;
 
     // Global header offsets
     public static final int OFF_GLOBAL_MAGIC = 0x00;

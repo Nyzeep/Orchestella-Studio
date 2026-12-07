@@ -79,8 +79,12 @@ public final class DesktopSessionCoordinatorTest {
         DisplayChannel channel;
         BridgeClient client;
         boolean reconnectReturnValue = true;
+        boolean canUpdateCaptureOnLiveStream;
+        boolean requiresVerifiedCaptureGeneration;
+        long desktopTransportEpoch;
         final List<boolean[]> reconnectCalls = new ArrayList<>();
         final List<Boolean> desktopFeatureReadyCalls = new ArrayList<>();
+        final List<Boolean> desktopAudioReadyCalls = new ArrayList<>();
         final List<UmlGpuRuntimeReceipt> gpuReceipts = new ArrayList<>();
         UmlGpuCapabilityEvaluator.RuntimeVerdict gpuVerdict;
 
@@ -120,8 +124,24 @@ public final class DesktopSessionCoordinatorTest {
             return reconnectReturnValue;
         }
 
+        @Override public long desktopTransportEpoch() {
+            return desktopTransportEpoch;
+        }
+
+        @Override public boolean canUpdateCaptureOnLiveStream() {
+            return canUpdateCaptureOnLiveStream;
+        }
+
+        @Override public boolean requiresVerifiedCaptureGeneration() {
+            return requiresVerifiedCaptureGeneration;
+        }
+
         @Override public void markDesktopFeatureReady(boolean ready) {
             desktopFeatureReadyCalls.add(ready);
+        }
+
+        @Override public void observeDesktopAudioRelay(boolean ready) {
+            desktopAudioReadyCalls.add(ready);
         }
 
         @Override public void updateUmlGpuRuntimeReceipt(UmlGpuRuntimeReceipt receipt) {
@@ -610,6 +630,61 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void unchangedCaptureRecoversOnceAfterLoopbackReauthenticates() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        session.channel = channel;
+        String reply = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready");
+        ScriptedClient scripted = new ScriptedClient(reply, reply, reply, reply);
+        session.client = scripted.client;
+        assertTrue(session.client.handshake(TOKEN).accepted());
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+
+        coordinator.onForeground();
+        session.desktopTransportEpoch = 1L;
+        coordinator.pollOnce();
+        assertEquals(1, session.reconnectCalls.size());
+
+        channel.connected = false;
+        session.desktopTransportEpoch = 0L;
+        coordinator.pollOnce();
+        assertEquals("Wait for the authenticated replacement loopback", 1, session.reconnectCalls.size());
+
+        session.desktopTransportEpoch = 2L;
+        coordinator.pollOnce();
+        assertEquals("The original guest generation must recover after the relay restart",
+                2, session.reconnectCalls.size());
+        coordinator.pollOnce();
+        assertEquals("A failed reconnect must not start a retry loop", 2, session.reconnectCalls.size());
+        assertEquals(GENERATION_A, coordinator.observedGenerationForTest());
+    }
+
+    @Test
+    public void verifiedResizeKeepsTheLiveCaptureTransport() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        session.channel = channel;
+        ScriptedClient scripted = new ScriptedClient(
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready"),
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"));
+        session.client = scripted.client;
+        assertTrue(session.client.handshake(TOKEN).accepted());
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        coordinator.pollOnce();
+        assertEquals(1, session.reconnectCalls.size());
+
+        channel.connected = true;
+        session.canUpdateCaptureOnLiveStream = true;
+        coordinator.pollOnce();
+        assertEquals("In-band capture generation update leaves the authenticated stream open",
+                1, session.reconnectCalls.size());
+        assertEquals(GENERATION_B, coordinator.observedGenerationForTest());
+    }
+
+    @Test
     public void pollOnceSkipsUnreadyOrDisarmedClients() throws Exception {
         FakeSession session = registeredSession();
         FakeChannel channel = new FakeChannel();
@@ -771,6 +846,95 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     // ---------------------------------------------------------------- W04·04 three-stage resize telemetry
+
+    @Test
+    public void umlResizeRejectsSameSizeOldPixelsIndependentlyOfStatusArrival() throws Exception {
+        FakeSession session = registeredSession();
+        session.requiresVerifiedCaptureGeneration = true;
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "ready"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_A, "awaiting-frame")), session, control, 1L));
+
+        long resize = coordinator.enqueueResize(1920, 1080, 1.0);
+        assertTrue(coordinator.onResizeCompositorApplied(resize, true));
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_A));
+        assertFalse("An old capture cannot complete a resize even at the requested dimensions",
+                coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertFalse(client.requests().contains("CONFIRM-FRAME"));
+
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_B, "awaiting-frame")), session, control, 1L));
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_A));
+        assertFalse("New STATUS must not make a delayed old frame current",
+                coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertFalse(client.requests().contains("CONFIRM-FRAME"));
+
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        assertTrue(coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertEquals(GENERATION_B, coordinator.latestResizeTelemetry().confirmedCaptureGeneration());
+        assertTrue(client.requests().contains("CONFIRM-FRAME desktop-labwc " + GENERATION_B));
+    }
+
+    @Test
+    public void umlResizeDoesNotCompleteWhenConfirmFrameIsRejected() throws Exception {
+        FakeSession session = registeredSession();
+        session.requiresVerifiedCaptureGeneration = true;
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/ERROR stale-frame",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "ready"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_A, "awaiting-frame")), session, control, 1L));
+
+        long resize = coordinator.enqueueResize(1920, 1080, 1.0);
+        assertTrue(coordinator.onResizeCompositorApplied(resize, true));
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_B, "awaiting-frame")), session, control, 1L));
+
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        assertFalse("Rejected CONFIRM-FRAME must not mark resize presented",
+                coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertNull(coordinator.latestResizeTelemetry().confirmedCaptureGeneration());
+
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        assertTrue(coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertEquals(GENERATION_B, coordinator.latestResizeTelemetry().confirmedCaptureGeneration());
+    }
+
+    @Test
+    public void verifiedAudioEndpointEvidenceIsDeliveredWithoutARelayEpochChange() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        session.desktopTransportEpoch = 1L;
+        ScriptedClient client = new ScriptedClient();
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        org.json.JSONObject desktop = new org.json.JSONObject(evidencePayload(GENERATION_A, "ready"));
+        assertTrue(coordinator.applyDesktopEvidence(
+                desktop.put("audio_relay", "unverified"), session, control, 1L));
+        assertTrue(coordinator.applyDesktopEvidence(
+                desktop.put("audio_relay", "verified"), session, control, 1L));
+        assertEquals(List.of(false, true), session.desktopAudioReadyCalls);
+        assertEquals("Audio readiness alone does not reopen display", 1, session.reconnectCalls.size());
+    }
 
     @Test
     public void threeRapidRotationsDropOutOfOrderConfirmationsAndGuardStaleFrames() throws Exception {
