@@ -773,6 +773,7 @@ typedef struct CaptureApp {
     bool     has_published_first;
     bool     pending_full_frame;
     uint64_t retry_after_ns;
+    uint32_t consecutive_failures;
 
     ShmBuffer wl_buf;
     UmlShmRingWriter writer;
@@ -796,6 +797,14 @@ typedef struct CaptureApp {
 } CaptureApp;
 
 static void start_capture(CaptureApp *app);
+
+static void schedule_capture_retry(CaptureApp *app) {
+    if (app->consecutive_failures < UINT32_MAX) {
+        app->consecutive_failures++;
+    }
+    app->retry_after_ns = monotonic_ns()
+        + uml_shm_capture_retry_backoff_ns(app->consecutive_failures);
+}
 
 /* -------------------------------------------------------------------------
  * Non-blocking 16-byte notification framing (never stalls, never splits framing)
@@ -948,12 +957,12 @@ static void submit_frame_copy(CaptureApp *app) {
     if (!app->active_frame || app->active_frame_copy_sent) return;
     if (!app->frame_has_shm_info) {
         destroy_active_frame(app);
-        app->retry_after_ns = monotonic_ns() + 20000000ull;
+        schedule_capture_retry(app);
         return;
     }
     if (!shm_buffer_ensure(app, app->frame_fmt, app->frame_w, app->frame_h, app->frame_stride)) {
         destroy_active_frame(app);
-        app->retry_after_ns = monotonic_ns() + 20000000ull;
+        schedule_capture_retry(app);
         return;
     }
 
@@ -1050,6 +1059,7 @@ static void sc_frame_ready_cb(void *data, struct zwlr_screencopy_frame_v1 *frame
     if (ok) {
         app->has_published_first = true;
         app->pending_full_frame = false;
+        app->consecutive_failures = 0u;
         enqueue_notify(app, pub.slot_index, pub.flags, pub.frame_seq);
     }
 
@@ -1062,7 +1072,7 @@ static void sc_frame_failed_cb(void *data, struct zwlr_screencopy_frame_v1 *fram
     CaptureApp *app = (CaptureApp *)data;
     if (frame != app->active_frame) return;
     destroy_active_frame(app);
-    app->retry_after_ns = monotonic_ns() + 20000000ull; /* 20 ms backoff */
+    schedule_capture_retry(app);
 }
 
 typedef struct ScreencopyFrameListener {
@@ -1102,7 +1112,7 @@ static void start_capture(CaptureApp *app) {
         (int32_t)1, /* overlay_cursor = 1 */
         app->output);
     if (!fp) {
-        app->retry_after_ns = monotonic_ns() + 20000000ull;
+        schedule_capture_retry(app);
         return;
     }
     app->active_frame = (struct zwlr_screencopy_frame_v1 *)fp;
@@ -1683,6 +1693,12 @@ int main(int argc, char **argv) {
         app.vkbd = (struct zwp_virtual_keyboard_v1 *)g_wl.proxy_marshal_constructor(
             (struct wl_proxy *)app.vkbd_mgr, ZWP_VKBD_MGR_CREATE_OP,
             &g_zwp_virtual_keyboard_v1_interface, app.seat, NULL);
+        if (app.vkbd) {
+            /* Upload the default US XKB keymap eagerly at startup so the first
+             * keystroke never pays a cold libxkbcommon compilation latency spike. */
+            (void)ensure_us_keymap(&app);
+            (void)g_wl.display_flush(app.display);
+        }
     }
 
     if (!uml_shm_writer_init(&app.writer, app.shm_fd, UML_SHM_DEFAULT_SLOTS)) {

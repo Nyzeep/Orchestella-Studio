@@ -45,6 +45,13 @@ void uml_shm_encode_notify(uint8_t out_buf[UML_SHM_NOTIFY_WIRE_SIZE],
                            uint16_t flags,
                            uint64_t frame_seq);
 
+/* Capture retry backoff durations (ns): fast 2 ms retry on transient 1st failure
+ * (e.g. output resize cancelling parked copy_with_damage), 20 ms steady backoff thereafter. */
+#define UML_SHM_FIRST_RETRY_BACKOFF_NS  2000000ull
+#define UML_SHM_STEADY_RETRY_BACKOFF_NS 20000000ull
+
+uint64_t uml_shm_capture_retry_backoff_ns(uint32_t consecutive_failures);
+
 /* Per-slot ring writer with local RGBA shadow and pwrite() hostfs coherency. */
 typedef struct UmlShmRingWriter {
     int                shm_fd;

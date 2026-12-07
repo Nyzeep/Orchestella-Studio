@@ -385,12 +385,21 @@ static void test_notify_encode_and_ctrl_parser(void) {
     assert(uml_shm_ctrl_parse(bad_len, sizeof(bad_len), &msg, &consumed) == UML_CTRL_ERR);
 }
 
+static void test_capture_retry_backoff(void) {
+    assert(uml_shm_capture_retry_backoff_ns(0u) == UML_SHM_FIRST_RETRY_BACKOFF_NS);
+    assert(uml_shm_capture_retry_backoff_ns(1u) == UML_SHM_FIRST_RETRY_BACKOFF_NS);
+    assert(uml_shm_capture_retry_backoff_ns(2u) == UML_SHM_STEADY_RETRY_BACKOFF_NS);
+    assert(uml_shm_capture_retry_backoff_ns(10u) == UML_SHM_STEADY_RETRY_BACKOFF_NS);
+    assert(uml_shm_capture_retry_backoff_ns(UINT32_MAX) == UML_SHM_STEADY_RETRY_BACKOFF_NS);
+}
+
 int main(void) {
     test_abi_layout();
     test_pixel_conversion();
     test_dirty_rect_clamping();
     test_ring_writer_three_slot_damage_and_seqlock();
     test_notify_encode_and_ctrl_parser();
+    test_capture_retry_backoff();
     printf("PASS all uml_shm_capture unit tests\n");
     return 0;
 }

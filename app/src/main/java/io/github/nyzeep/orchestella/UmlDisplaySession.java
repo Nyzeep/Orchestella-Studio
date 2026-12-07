@@ -46,11 +46,13 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private final Set<StateListener> states = new CopyOnWriteArraySet<>();
     private final Set<FrameListener> frames = new CopyOnWriteArraySet<>();
     private final Set<ClipboardListener> clipboards = new CopyOnWriteArraySet<>();
+    private final Set<DisplayListener> displays = new CopyOnWriteArraySet<>();
 
     private final AtomicLong totalReceivedFrames = new AtomicLong(0L);
     private volatile ActiveTransport activeTransport = ActiveTransport.NONE;
     private volatile UmlShmDisplayChannel activeShm;
     private volatile FrameData latestFrame;
+    private volatile long shmDimensions;
     private volatile String expectedGeneration;
     private volatile String message = "显示尚未启动";
     private volatile boolean closed;
@@ -104,6 +106,44 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
                     break;
                 }
                 listener.onClipboardText(text);
+            }
+        });
+        this.rfbFallback.addDisplayListener(new DisplayListener() {
+            @Override
+            public void onModeChanged(DisplayMode mode) {
+                notifyDisplayListeners();
+            }
+
+            @Override
+            public void onDisplayResized(int width, int height) {
+                if (closed) {
+                    return;
+                }
+                long dims = shmDimensions;
+                int shW = unpackWidth(dims);
+                int shH = unpackHeight(dims);
+                boolean useShm = activeTransport == ActiveTransport.SHM && shW > 0 && shH > 0;
+                int w = useShm ? shW : width;
+                int h = useShm ? shH : height;
+                for (DisplayListener listener : displays) {
+                    if (closed) {
+                        break;
+                    }
+                    listener.onDisplayResized(w, h);
+                }
+            }
+
+            @Override
+            public void onFpsUpdated(int currentFps) {
+                if (closed) {
+                    return;
+                }
+                for (DisplayListener listener : displays) {
+                    if (closed) {
+                        break;
+                    }
+                    listener.onFpsUpdated(currentFps);
+                }
             }
         });
     }
@@ -165,6 +205,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
                 return;
             }
             latestFrame = frame;
+            if (frame.width() > 0 && frame.height() > 0) {
+                shmDimensions = packDimensions(frame.width(), frame.height());
+            }
             long total = totalReceivedFrames.incrementAndGet();
             if (BuildConfig.IS_ISOLATED_QA_BUILD && total % 60L == 0L) {
                 logShmBenchmark(candidate);
@@ -208,6 +251,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private void closeActiveShmLocked() {
         UmlShmDisplayChannel prev = activeShm;
         activeShm = null;
+        shmDimensions = 0L;
         if (prev != null) {
             logShmBenchmark(prev);
             prev.close();
@@ -366,7 +410,16 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
 
     @Override
     public DisplayMode currentMode() {
-        return rfbFallback.currentMode();
+        DisplayMode rfbMode = rfbFallback.currentMode();
+        if (activeTransport == ActiveTransport.SHM) {
+            long dims = shmDimensions;
+            int w = unpackWidth(dims);
+            int h = unpackHeight(dims);
+            if (hasValidModeDimensions(w, h)) {
+                return rfbMode.withDimensions(w, h);
+            }
+        }
+        return rfbMode;
     }
 
     @Override
@@ -381,6 +434,14 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
 
     @Override
     public boolean updateScale(double scale) {
+        if (activeTransport == ActiveTransport.SHM) {
+            long dims = shmDimensions;
+            int w = unpackWidth(dims);
+            int h = unpackHeight(dims);
+            if (hasValidModeDimensions(w, h)) {
+                return setMode(w, h, scale);
+            }
+        }
         return rfbFallback.updateScale(scale);
     }
 
@@ -391,12 +452,14 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
 
     @Override
     public void addDisplayListener(DisplayListener listener) {
-        rfbFallback.addDisplayListener(listener);
+        if (listener != null) {
+            displays.add(listener);
+        }
     }
 
     @Override
     public void removeDisplayListener(DisplayListener listener) {
-        rfbFallback.removeDisplayListener(listener);
+        displays.remove(listener);
     }
 
     @Override
@@ -412,6 +475,39 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         states.clear();
         frames.clear();
         clipboards.clear();
+        displays.clear();
+    }
+
+    private static long packDimensions(int width, int height) {
+        return (((long) width) << 32) | (height & 0xFFFF_FFFFL);
+    }
+
+    private static int unpackWidth(long packed) {
+        return (int) (packed >>> 32);
+    }
+
+    private static int unpackHeight(long packed) {
+        return (int) packed;
+    }
+
+    private static boolean hasValidModeDimensions(int width, int height) {
+        return width >= DisplayMode.MIN_DIMENSION
+                && width <= DisplayMode.MAX_DIMENSION
+                && height >= DisplayMode.MIN_DIMENSION
+                && height <= DisplayMode.MAX_DIMENSION;
+    }
+
+    private void notifyDisplayListeners() {
+        if (closed) {
+            return;
+        }
+        DisplayMode mode = currentMode();
+        for (DisplayListener listener : displays) {
+            if (closed) {
+                break;
+            }
+            listener.onModeChanged(mode);
+        }
     }
 
     private void notifyStateListeners(ConnectionState state, String detail) {

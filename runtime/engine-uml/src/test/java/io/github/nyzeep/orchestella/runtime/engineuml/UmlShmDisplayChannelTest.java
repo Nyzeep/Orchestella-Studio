@@ -376,6 +376,146 @@ public final class UmlShmDisplayChannelTest {
         }
     }
 
+    @Test(timeout = 5000)
+    public void unexpectedStreamEofDrainsActiveReadPinsBeforeUnmapping() throws Exception {
+        ByteBuffer ring = allocateRing(GEN_1);
+        byte[] pixels = solidRgba(4, 2, (byte) 0x10, (byte) 0x20, (byte) 0x30, (byte) 0xFF);
+        publishFrame(ring, 0, 2L, 1L, 1000L, 4, 2, 16, 0, 0, 4, 2, true, pixels);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring);
+
+        try (RelayHarness relay = new RelayHarness()) {
+            UmlShmDisplayChannel channel =
+                    new UmlShmDisplayChannel(relay.connector(), () -> region, TOKEN, GEN_1);
+            BlockingQueue<DisplayChannel.FrameData> frames = new LinkedBlockingQueue<>();
+            CountDownLatch errorNotified = new CountDownLatch(1);
+            channel.registerFrameListener(frames::add);
+            channel.addStateListener((state, detail) -> {
+                if (state == DisplayChannel.ConnectionState.ERROR) {
+                    errorNotified.countDown();
+                }
+            });
+
+            Thread server = relay.acceptReadyAsync();
+            assertTrue(channel.connect());
+            server.join(2000);
+            relay.readHostMessage(); // SET_GENERATION
+            relay.readHostMessage(); // REQUEST_FULL_FRAME
+
+            relay.sendFrameNotify(0, 0, 1L);
+            DisplayChannel.FrameData received = frames.poll(2, TimeUnit.SECONDS);
+            assertNotNull(received);
+
+            // Simulate active GLES consumer reading the mapped SHM buffer when peer drops stream.
+            received.acquireRead();
+            try {
+                relay.guestToHost.close();
+
+                long stateDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (channel.state() != DisplayChannel.ConnectionState.ERROR
+                        && System.nanoTime() < stateDeadline) {
+                    Thread.sleep(2);
+                }
+                assertEquals(DisplayChannel.ConnectionState.ERROR, channel.state());
+
+                // Give reader thread ample time to prove it blocks on activeReadPin before unmap().
+                Thread.sleep(60);
+                assertTrue("SHM region must remain mapped while active read pin is held",
+                        region.isMapped());
+                assertEquals("unmap must not run while active read pin is held",
+                        0, region.unmapCalls());
+            } finally {
+                received.releaseRead();
+            }
+
+            assertTrue("ERROR state listener must fire after read pin drains and unmaps",
+                    errorNotified.await(2, TimeUnit.SECONDS));
+            assertFalse("SHM region must unmap once active read pin drains", region.isMapped());
+            assertEquals(1, region.unmapCalls());
+            assertEquals(0, channel.statistics().sharedUnmapErrno());
+
+            channel.close();
+            assertEquals(1, region.unmapCalls());
+        }
+    }
+
+    @Test(timeout = 5000)
+    public void sendInputEventAndUpdateGenerationNeverPerformSocketIoOnCallerThread()
+            throws Exception {
+        ByteBuffer ring = allocateRing(GEN_1);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring);
+        Thread callerThread = Thread.currentThread();
+        AtomicBoolean postConnectWriteOnCaller = new AtomicBoolean(false);
+        AtomicBoolean armed = new AtomicBoolean(false);
+
+        try (RelayHarness relay = new RelayHarness()) {
+            RfbDisplayChannel.StreamConnector guardedConnector = () -> {
+                RfbDisplayChannel.Streams raw = relay.connector().open();
+                OutputStream guardedOut = new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        if (armed.get() && Thread.currentThread() == callerThread) {
+                            postConnectWriteOnCaller.set(true);
+                            throw new RuntimeException("NetworkOnMainThreadException simulation");
+                        }
+                        raw.output().write(b);
+                    }
+
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        if (armed.get() && Thread.currentThread() == callerThread) {
+                            postConnectWriteOnCaller.set(true);
+                            throw new RuntimeException("NetworkOnMainThreadException simulation");
+                        }
+                        raw.output().write(b, off, len);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        if (armed.get() && Thread.currentThread() == callerThread) {
+                            postConnectWriteOnCaller.set(true);
+                            throw new RuntimeException("NetworkOnMainThreadException simulation");
+                        }
+                        raw.output().flush();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        raw.output().close();
+                    }
+                };
+                return new RfbDisplayChannel.Streams(raw.input(), guardedOut, raw::close);
+            };
+
+            UmlShmDisplayChannel channel =
+                    new UmlShmDisplayChannel(guardedConnector, () -> region, TOKEN, GEN_1);
+            Thread server = relay.acceptReadyAsync();
+            assertTrue(channel.connect());
+            server.join(2000);
+            relay.readHostMessage(); // SET_GENERATION
+            relay.readHostMessage(); // REQUEST_FULL_FRAME
+
+            // Arm main-thread socket I/O guard after connect() finishes.
+            armed.set(true);
+            assertTrue(channel.sendInputEvent(KeyEvent.press(KeyEvent.KEY_ENTER, 0, 1L)));
+            assertTrue(channel.sendInputEvent(PointerEvent.buttonDown(12.0, 24.0, PointerEvent.BUTTON_LEFT, 2L)));
+            channel.updateExpectedGeneration(GEN_2);
+
+            RelayHarness.HostMsg keyMsg = relay.readHostMessage();
+            RelayHarness.HostMsg ptrMsg = relay.readHostMessage();
+            RelayHarness.HostMsg genMsg = relay.readHostMessage();
+            RelayHarness.HostMsg reqMsg = relay.readHostMessage();
+            assertEquals(UmlShmDisplayChannel.MSG_INPUT_KEY, keyMsg.type);
+            assertEquals(UmlShmDisplayChannel.MSG_INPUT_POINTER_ABS, ptrMsg.type);
+            assertEquals(UmlShmDisplayChannel.MSG_SET_GENERATION, genMsg.type);
+            assertEquals(UmlShmDisplayChannel.MSG_REQUEST_FULL_FRAME, reqMsg.type);
+            assertFalse("Post-connect socket I/O must run off caller thread", postConnectWriteOnCaller.get());
+
+            channel.close();
+        }
+    }
+
     private static ByteBuffer allocateRing(String generation) {
         ByteBuffer buf = ByteBuffer.allocateDirect(RING_BYTES).order(ByteOrder.LITTLE_ENDIAN);
         buf.putInt(UmlShmRingFormat.OFF_GLOBAL_MAGIC, UmlShmRingFormat.MAGIC);

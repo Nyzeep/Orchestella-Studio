@@ -187,6 +187,12 @@ void uml_shm_encode_notify(uint8_t out_buf[UML_SHM_NOTIFY_WIRE_SIZE],
     }
 }
 
+uint64_t uml_shm_capture_retry_backoff_ns(uint32_t consecutive_failures) {
+    return consecutive_failures <= 1u
+        ? UML_SHM_FIRST_RETRY_BACKOFF_NS
+        : UML_SHM_STEADY_RETRY_BACKOFF_NS;
+}
+
 bool uml_shm_writer_init(UmlShmRingWriter *w, int shm_fd, uint32_t slot_count) {
     if (!w || shm_fd < 0 || slot_count < UML_SHM_MIN_SLOTS || slot_count > UML_SHM_MAX_SLOTS) {
         return false;
