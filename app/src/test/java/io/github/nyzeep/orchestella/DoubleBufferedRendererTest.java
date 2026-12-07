@@ -475,4 +475,70 @@ public final class DoubleBufferedRendererTest {
         assertEquals(0.0f, glesRenderer.getLastPresentTimeMs(), 0.001f);
         glesRenderer.release();
     }
+
+    @Test
+    public void presentationRejectedOrCancelledOnShutdownReleasesFrameReadPin() {
+        java.util.concurrent.atomic.AtomicInteger acquires = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger releases = new java.util.concurrent.atomic.AtomicInteger();
+        DisplayChannel.FrameData.ReadAccess readAccess = new DisplayChannel.FrameData.ReadAccess() {
+            @Override public boolean tryAcquire() { acquires.incrementAndGet(); return true; }
+            @Override public void release() { releases.incrementAndGet(); }
+        };
+        java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(16);
+        DisplayChannel.FrameData frame = DisplayChannel.FrameData.fromMappedReadOnly(
+                2, 2, 8, DisplayChannel.FrameData.FORMAT_RGBA_8888,
+                direct, 1L, 100L, 0, 0, 2, 2, readAccess, 0L, 0, 0L);
+
+        java.util.List<Runnable> queued = new java.util.ArrayList<>();
+        NativeGlesSurfacePresenter.RenderExecutor queueingExecutor = new NativeGlesSurfacePresenter.RenderExecutor() {
+            boolean down = false;
+            @Override public boolean post(Runnable task) {
+                if (down) return false;
+                queued.add(task);
+                return true;
+            }
+            @Override public void runSync(Runnable task) { task.run(); }
+            @Override public boolean isOnRenderThread() { return true; }
+            @Override public void shutdown() {
+                down = true;
+                for (Runnable r : queued) {
+                    if (r instanceof NativeGlesSurfacePresenter.CancellablePresentationTask c) {
+                        c.onCancelled();
+                    }
+                }
+                queued.clear();
+            }
+        };
+        NativeGlesSurfacePresenter presenter = new NativeGlesSurfacePresenter(
+                new NativeGlesSurfacePresenter.NativeAdapter() {
+                    @Override public boolean available() { return true; }
+                    @Override public boolean isSurfaceValid(android.view.Surface surface) { return true; }
+                    @Override public long create() { return 7L; }
+                    @Override public void release(long handle) {}
+                    @Override public boolean surfaceCreated(long handle, android.view.Surface surface) { return true; }
+                    @Override public void surfaceChanged(long handle, int width, int height) {}
+                    @Override public void surfaceDestroyed(long handle) {}
+                    @Override public boolean present(long handle, int[] pixels, int width, int height,
+                            ViewportAspectCalculator.ViewportMapping mapping) { return true; }
+                    @Override public void clear(long handle, int color) {}
+                    @Override public float lastPresentTimeMs(long handle) { return 1.0f; }
+                },
+                queueingExecutor);
+
+        DoubleBufferedRenderer r = new DoubleBufferedRenderer(presenter, Runnable::run);
+        r.setActive(true);
+        r.onFrameAvailable(frame);
+        assertEquals("Frame read pin must be acquired when queued", 1, acquires.get());
+        assertEquals("Task is still queued before shutdown", 0, releases.get());
+
+        // Shutdown cancels queued task and must release the read pin cleanly without running GL.
+        presenter.release();
+        assertEquals("Drained presentation task must release SHM read pin", 1, releases.get());
+
+        // Late frame after shutdown: submitPresentation returns false, immediately releasing read pin.
+        r.onFrameAvailable(frame);
+        assertEquals(2, acquires.get());
+        assertEquals(2, releases.get());
+        r.release();
+    }
 }

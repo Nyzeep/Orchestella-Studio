@@ -195,12 +195,14 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         }
 
         AtomicBoolean established = new AtomicBoolean();
+        AtomicBoolean connectedNotified = new AtomicBoolean();
         candidate.addStateListener((state, detail) -> {
             if (closed || activeShm != candidate) {
                 return;
             }
             if (state == ConnectionState.CONNECTED) {
                 established.set(true);
+                connectedNotified.set(true);
             } else if (state == ConnectionState.ERROR && established.get()) {
                 onShmStreamFailure(candidate, capabilities, detail);
                 return;
@@ -227,7 +229,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         activeTransport = ActiveTransport.SHM;
         if (candidate.connect()) {
             message = candidate.statusMessage();
-            notifyStateListeners(ConnectionState.CONNECTED, message);
+            if (connectedNotified.compareAndSet(false, true)) {
+                notifyStateListeners(ConnectionState.CONNECTED, message);
+            }
             return true;
         }
 
@@ -484,19 +488,31 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
+    public void close() {
+        UmlShmDisplayChannel shmToClose;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            shmToClose = activeShm;
+            activeShm = null;
+            shmDimensions = 0L;
+            activeTransport = ActiveTransport.NONE;
+            latestFrame = null;
+            states.clear();
+            frames.clear();
+            clipboards.clear();
+            displays.clear();
         }
-        closed = true;
-        closeActiveShmLocked();
+        // Close outside monitor so reader EOF callbacks invoking onShmStreamFailure()
+        // see closed == true without waiting on this lock (prevents 500 ms join stall).
+        if (shmToClose != null) {
+            logShmBenchmark(shmToClose);
+            shmToClose.close();
+            lastSharedUnmapErrno = shmToClose.statistics().sharedUnmapErrno();
+        }
         rfbFallback.close();
-        activeTransport = ActiveTransport.NONE;
-        latestFrame = null;
-        states.clear();
-        frames.clear();
-        clipboards.clear();
-        displays.clear();
     }
 
     private static long packDimensions(int width, int height) {

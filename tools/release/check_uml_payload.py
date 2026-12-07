@@ -687,11 +687,29 @@ def _parse_gpu_backend_pin_from_source(pin_source: Path) -> str:
     raise ValueError(f"pin source {pin_source} is missing GPU backend pin for 'uml-vk-host'")
 
 
+def _is_w04_gpu_manifest(archive: zipfile.ZipFile, names: set[str]) -> bool:
+    if GPU_BACKEND_MANIFEST_ENTRY not in names:
+        return False
+    try:
+        text = archive.read(GPU_BACKEND_MANIFEST_ENTRY).decode("utf-8")
+    except (KeyError, UnicodeDecodeError):
+        return False
+    return any(line.strip() == "# qa_purpose=w04" for line in text.splitlines())
+
+
 def _check_shm_capture(
-    archive: zipfile.ZipFile, names: set[str], allow: bool,
+    archive: zipfile.ZipFile, names: set[str], allow: bool, *, require: bool = False,
 ) -> tuple[list[Problem], list[Verified]]:
     entries = {name for name in names if name.startswith(SHM_CAPTURE_PREFIX) and not name.endswith("/")}
     if not entries:
+        if require:
+            return [
+                Problem(
+                    SHM_CAPTURE_PREFIX + SHM_CAPTURE_NAME,
+                    "W04 QA APK requires the verified SHM capturer and its SHA-256",
+                    code="SHM_CAPTURE_MISSING",
+                )
+            ], []
         return [], []
     if not allow:
         return [
@@ -1206,7 +1224,10 @@ def _check_qa_full_profile(
         qa_full_only=True,
         include_gpu_backend=require_gpu_backend,
     ))
-    shm_problems, shm_verified = _check_shm_capture(archive, names, allow=require_gpu_backend)
+    w04_gpu = require_gpu_backend and _is_w04_gpu_manifest(archive, names)
+    shm_problems, shm_verified = _check_shm_capture(
+        archive, names, allow=require_gpu_backend, require=w04_gpu,
+    )
     problems.extend(shm_problems)
     verified.extend(shm_verified)
     notice_open_items = _read_notice_uml_open_items(archive)
@@ -1238,8 +1259,12 @@ def _check_qa_gpu_backend(
     )
     problems.extend(gpu_problems)
     verified.extend(gpu_verified)
-    shm_problems, _ = _check_shm_capture(archive, names, allow=False)
+    w04_gpu = _is_w04_gpu_manifest(archive, names)
+    shm_problems, shm_verified = _check_shm_capture(
+        archive, names, allow=w04_gpu, require=w04_gpu,
+    )
     problems.extend(shm_problems)
+    verified.extend(shm_verified)
     if not require_full_profile:
         problems.extend(_detect_forbidden_full_profile_entries(names))
     problems.extend(check_notice_uml_consistency(

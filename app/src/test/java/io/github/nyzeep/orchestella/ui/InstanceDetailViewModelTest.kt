@@ -515,4 +515,38 @@ class InstanceDetailViewModelTest {
         assertFalse(stoppedState.unsupportedCapabilitiesSummary.contains("SHM 共享内存显示"))
         assertFalse(stoppedState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速"))
     }
+
+    @Test
+    fun loadInstanceSkipsDuplicateEmissionWhenStateIsUnchangedAndComputesSshCommand() {
+        val rootVol = tempDir.resolve("dedup-test.raw")
+        Files.createFile(rootVol)
+        val instance = controller.create(InstanceLifecycle.DistroReference("debian", "13"), rootVol)
+        controller.beginProvisioning(instance.id())
+        controller.completeProvisioning(instance.id())
+
+        val rule = io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule.builder()
+            .id("ssh")
+            .protocol(io.github.nyzeep.orchestella.runtime.contract.Protocol.TCP)
+            .hostPort(2222)
+            .guestPort(22)
+            .bindAddress("127.0.0.1")
+            .allowLanExposure(false)
+            .build()
+        var emissions = 0
+        val vm = InstanceDetailViewModel(
+            instanceStore = store,
+            controller = controller,
+            hostProfile = hostProfile,
+            portForwardingRulesProvider = { listOf(rule) },
+        )
+        vm.onStateChanged = { emissions++ }
+
+        val first = vm.loadInstance(instance.id())!!
+        assertEquals(1, emissions)
+        assertEquals("ssh -p 2222 ${instance.defaultUser()}@127.0.0.1", first.sshCommand)
+
+        // Second identical poll must NOT re-emit onStateChanged (avoids 1 Hz UI layout churn).
+        vm.loadInstance(instance.id())
+        assertEquals(1, emissions)
+    }
 }

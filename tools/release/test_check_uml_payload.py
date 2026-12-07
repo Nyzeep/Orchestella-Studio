@@ -1434,6 +1434,36 @@ class GpuBackendPayloadGateTest(unittest.TestCase):
             self.assertEqual("fail", payload["status"], label)
             self.assertTrue(payload["problems"], label)
 
+    def test_w04_gpu_backend_requires_and_verifies_shm_capture(self) -> None:
+        w04_manifest = (
+            "# profile=uml-vk-host-arm64\n"
+            "# qa_purpose=w04\n"
+            "# vk_xml_tag=v1.4.309\n"
+            f"{_sha(self.vk_host)}  libuml_vk_host.so\n"
+        ).encode("utf-8")
+        entries_missing = self._qa_gpu_entries()
+        entries_missing["assets/uml-gpu-backend-v1.sha256"] = w04_manifest
+        apk_missing = self._apk("qa_w04_missing_shm.apk", entries_missing)
+        out_missing = self.root / "qa_w04_missing_shm.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code_missing = gate.main(["--apk", str(apk_missing), "--qa-gpu-backend", "--json", str(out_missing)])
+        self.assertEqual(1, code_missing)
+        self.assertIn("SHM_CAPTURE_MISSING", json.loads(out_missing.read_text(encoding="utf-8"))["failure_codes"])
+
+        shm_bin = _build_synthetic_aarch64_elf(pt_load_align=4096)
+        entries_ok = dict(entries_missing)
+        entries_ok["assets/uml-display-guest/orchestella-shm-capture"] = shm_bin
+        entries_ok["assets/uml-display-guest/orchestella-shm-capture.sha256"] = (
+            f"{_sha(shm_bin)}  orchestella-shm-capture\n".encode("ascii")
+        )
+        apk_ok = self._apk("qa_w04_with_shm.apk", entries_ok)
+        out_ok = self.root / "qa_w04_with_shm.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code_ok = gate.main(["--apk", str(apk_ok), "--qa-gpu-backend", "--json", str(out_ok)])
+        self.assertEqual(0, code_ok)
+        verified_entries = {item["entry"] for item in json.loads(out_ok.read_text(encoding="utf-8"))["verified"]}
+        self.assertIn("assets/uml-display-guest/orchestella-shm-capture", verified_entries)
+
 
 if __name__ == "__main__":
     unittest.main()

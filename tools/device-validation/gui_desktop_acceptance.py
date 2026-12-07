@@ -2733,6 +2733,9 @@ def check_uml(
             probe_payload, source = parse_w04_probe_result(out_inst, fallback_json_text=out_fb)
     report["probe_result_source"] = source
     report["instrumentation_exit_code"] = rc_inst
+    if probe_payload is None:
+        report["instrumentation_stdout_tail"] = sanitize_uml_text(out_inst[-1500:]) if out_inst else ""
+        report["instrumentation_stderr_tail"] = sanitize_uml_text(_err_inst[-1500:]) if _err_inst else ""
 
     if isinstance(probe_payload, dict) and probe_payload.get("instance_id"):
         report["instance_alias"] = "instance-" + str(probe_payload["instance_id"])[:8]

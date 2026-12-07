@@ -7,6 +7,7 @@ import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceActionSafety
+import io.github.nyzeep.orchestella.InstanceDetailActionRules
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.R
@@ -18,6 +19,7 @@ import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
 import java.io.IOException
 import java.nio.file.Files
 import java.time.Clock
@@ -40,6 +42,7 @@ class InstanceDetailViewModel(
     },
     private val isolatedQaFullProfileEnabled: Boolean =
         BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
+    val portForwardingRulesProvider: (String) -> List<PortForwardingRule> = { emptyList() },
 ) {
 
     sealed class UpdateHardwareResult {
@@ -91,7 +94,14 @@ class InstanceDetailViewModel(
         val launchDiagnostic: ExecutionPolicyContract.LaunchDiagnostic? = null,
         val recoveryGuidance: String? = null,
         val allowsFeatureControlPlaneEntry: Boolean = allowsDesktopEntry,
-    )
+        val sshCommand: String? = null,
+    ) {
+        /** Structural equality over all rendered fields, ignoring fresh [InstanceLifecycle.Instance] and [FullLinuxContract.CapabilityMatrix] identity. */
+        fun hasSamePresentationAs(other: InstanceDetailUiState?): Boolean =
+            other != null &&
+                capabilityMatrix.executionStrategy() == other.capabilityMatrix.executionStrategy() &&
+                this == other.copy(instance = this.instance, capabilityMatrix = this.capabilityMatrix)
+    }
 
     var uiState: InstanceDetailUiState? = null
         private set
@@ -104,9 +114,14 @@ class InstanceDetailViewModel(
         } catch (_: IOException) {
             null
         }
+        val previousState = uiState
         val newState = instance?.let { mapToUiState(it) }
         uiState = newState
-        onStateChanged?.invoke(newState)
+        val unchanged = (previousState == null && newState == null) ||
+            (previousState != null && previousState.hasSamePresentationAs(newState))
+        if (!unchanged) {
+            onStateChanged?.invoke(newState)
+        }
         return newState
     }
 
@@ -295,6 +310,11 @@ class InstanceDetailViewModel(
                 "最近启动已回退（$reasonLabel）$detail，实例记录策略未改写。"
             }
 
+        val sshCommand = try {
+            InstanceDetailActionRules.sshCommand(instance.defaultUser(), portForwardingRulesProvider(instance.id()))
+        } catch (_: Exception) {
+            null
+        }
         return InstanceDetailUiState(
             instance = instance,
             instanceId = instance.id(),
@@ -338,6 +358,7 @@ class InstanceDetailViewModel(
             launchDiagnostic = launchDiagnostic,
             recoveryGuidance = recoveryGuidance,
             allowsFeatureControlPlaneEntry = allowsFeatureControlPlaneEntry,
+            sshCommand = sshCommand,
         )
     }
 

@@ -115,6 +115,27 @@ final class ClipboardAgentScriptTest {
         }
     }
 
+    @Test
+    void clipboardAgentDuplicatesStaySyncedAndTrapChildCleanup() throws IOException {
+        Path canonical = getScriptsDir().getParent().resolve("agent").resolve("orchestella-clipboard-agent");
+        Path desktopCopy = getAgentScriptPath();
+        Path legacyCopy = getScriptsDir().resolve("desktop").resolve("clipboard").resolve("droidlayer-clipboard-agent");
+        byte[] canonicalBytes = Files.readAllBytes(canonical);
+        assertEquals(new String(canonicalBytes, StandardCharsets.UTF_8),
+                Files.readString(desktopCopy, StandardCharsets.UTF_8),
+                "scripts/desktop/clipboard/orchestella-clipboard-agent must match agent/orchestella-clipboard-agent");
+        assertEquals(new String(canonicalBytes, StandardCharsets.UTF_8),
+                Files.readString(legacyCopy, StandardCharsets.UTF_8),
+                "scripts/desktop/clipboard/droidlayer-clipboard-agent must match agent/orchestella-clipboard-agent");
+        String content = new String(canonicalBytes, StandardCharsets.UTF_8);
+        assertTrue(content.contains("trap cleanup_clipboard_children EXIT INT TERM"),
+                "clipboard agent must trap EXIT/INT/TERM to reap background FIFO reader");
+        assertFalse(content.contains("exec wl-paste"),
+                "clipboard agent must not exec wl-paste and orphan the background FIFO subshell");
+        assertTrue(content.contains("sys.argv[2]"),
+                "clipboard agent must pass BRIDGE_SOCK via sys.argv instead of interpolating into python");
+    }
+
     private static String findShellExecutable() {
         for (String candidate : List.of("bash", "sh", "C:\\Program Files\\Git\\bin\\bash.exe", "D:\\MSYS2\\usr\\bin\\bash.exe")) {
             try {

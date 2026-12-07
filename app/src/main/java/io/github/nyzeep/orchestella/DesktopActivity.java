@@ -62,6 +62,7 @@ public class DesktopActivity extends ComponentActivity
     private DisplayChannel observedDisplayChannel;
     private DisplayChannel.StateListener encodingStateListener;
     private Button btnSwitchTerminal;
+    private int recreateRequestCount;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -343,7 +344,10 @@ public class DesktopActivity extends ComponentActivity
                 || !Objects.equals(requestedToken, bridgeToken)
                 || ExecutionSessionRegistry.get(instanceId) != session) {
             // The session, display surface and input controllers are bound together in onCreate.
-            recreate();
+            if (!isFinishing() && !isDestroyed()) {
+                recreateRequestCount++;
+                recreate();
+            }
             return;
         }
         // Order preserved from the pre-split activity: guard re-arm first, then the
@@ -355,6 +359,7 @@ public class DesktopActivity extends ComponentActivity
         DisplayChannel activeChannel = session != null ? session.displayChannel() : null;
         if (activeChannel != observedDisplayChannel) {
             observeDisplayEncoding(activeChannel);
+            surfaceController.rebind(session != null ? session.displayControl() : null, activeChannel);
             inputController.setChannel(activeChannel);
             if (activeChannel != null) {
                 peripheralController.attachDisplayChannel(activeChannel);
@@ -435,5 +440,9 @@ public class DesktopActivity extends ComponentActivity
 
     DesktopHudController hudControllerForQa() {
         return hudController;
+    }
+
+    int recreateRequestCountForQa() {
+        return recreateRequestCount;
     }
 }

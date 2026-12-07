@@ -272,11 +272,13 @@ PROJECT_SPDX_FILES = (
     "guest-assets/display/display-relay.py",
     "guest-assets/initramfs/init",
     "tools/uml-vk-host/src/uml_vk_host.c",
+    "app/src/main/cpp/uml_shm_jni.cpp",
 )
 
 GPU_BACKEND_LOCK_REL = "tools/uml-vk-host/uml-vk-host.lock.json"
 GPU_BACKEND_SRC_DIR_REL = "tools/uml-vk-host/src"
 GPU_GUEST_ICD_SRC_DIR_REL = "tools/uml-vk-guest-icd/src"
+SHM_CAPTURE_SRC_DIR_REL = "tools/uml-shm-capture/src"
 GPU_BACKEND_SRC_SUFFIXES = (".c", ".h", ".inc")
 GPU_BACKEND_VK_XML_SHA256 = "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82"
 GPU_BACKEND_ATTRIBUTION_DOCS = (
@@ -373,6 +375,7 @@ def check_project_spdx(checker: Checker) -> None:
     for label, src_dir_rel in (
         ("GPU backend", GPU_BACKEND_SRC_DIR_REL),
         ("GPU guest ICD", GPU_GUEST_ICD_SRC_DIR_REL),
+        ("SHM capture", SHM_CAPTURE_SRC_DIR_REL),
     ):
         gpu_src_dir = checker.path(src_dir_rel)
         if checker.check(

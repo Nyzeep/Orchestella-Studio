@@ -104,9 +104,17 @@ uml_pty_jni_apk_entry=lib/arm64-v8a/liborchestella_uml_pty.so
 uml_pty_jni_source=app/src/main/cpp/uml_pty_jni.cpp
 uml_pty_jni_source_sha256=b3b979ceda06823761f89bb86085e8cb5ebccb990969051b6c33fb486e339169
 uml_pty_jni_cmake=app/src/main/cpp/CMakeLists.txt
-uml_pty_jni_cmake_sha256=1677efe8a0e98f2fe45228acef3ab87cfa8116ffaa1802658f4332e4921489cb
+uml_pty_jni_cmake_sha256=399a5fe0023d3f15c1fda3f7a2d9de41fcd0bf196743886276609481eed9fef2
 uml_pty_jni_ldflags=-Wl,-z,max-page-size=16384
 uml_pty_jni_license=GPL-3.0-or-later
+# Host JNI SHM display mmap/seqlock bridge (app CMake native library, 16 KB PT_LOAD aligned)
+uml_shm_jni_apk_entry=lib/arm64-v8a/liborchestella_uml_shm.so
+uml_shm_jni_source=app/src/main/cpp/uml_shm_jni.cpp
+uml_shm_jni_source_sha256=b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d
+uml_shm_jni_cmake=app/src/main/cpp/CMakeLists.txt
+uml_shm_jni_cmake_sha256=399a5fe0023d3f15c1fda3f7a2d9de41fcd0bf196743886276609481eed9fef2
+uml_shm_jni_ldflags=-Wl,-z,max-page-size=16384
+uml_shm_jni_license=GPL-3.0-or-later
 # APK packaging layout and corresponding-source companion records
 apk_abi=arm64-v8a
 apk_packaging_mode=extractNativeLibs:true
