@@ -1584,6 +1584,109 @@ class UmlStrategyEndToEndTest(unittest.TestCase):
             doc = json.loads((ev_dir / "w04-05-acceptance.json").read_text(encoding="utf-8"))
             self.assertEqual("fail", doc["sections"]["resize_three_stage"]["status"])
 
+    def test_w045_full_resize_requires_both_current_generation_groups_and_live_workload(self):
+        def rotations():
+            return [
+                {
+                    "orientation": orientation,
+                    "t_resize_enqueued_ms": i * 1000 + 1,
+                    "t_compositor_applied_ms": i * 1000 + 200,
+                    "t_generation_first_frame_presented_ms": i * 1000 + 300,
+                    "total_ms": 299,
+                    "timed_out": False,
+                    "current_capture_confirmed": True,
+                    "stale_confirmations_dropped": 0,
+                }
+                for i, orientation in enumerate(("landscape", "portrait", "landscape"))
+            ]
+
+        def evaluate():
+            probe = g08._normalize_w04_probe_payload({"phases": {"resize": fixture}})
+            return g08._eval_resize_three_stage(probe)
+
+        fixture = {
+            "requires_static_transitions": True,
+            "load_ready": True,
+            "load_cleanup_ok": True,
+            "max_stale_confirmations_dropped": 0,
+            "transitions": rotations(),
+            "static_transitions": rotations(),
+        }
+        self.assertEqual("pass", evaluate()["status"])
+        del fixture["static_transitions"][0]["stale_confirmations_dropped"]
+        self.assertEqual("fail", evaluate()["status"])
+        fixture["static_transitions"][0]["stale_confirmations_dropped"] = False
+        self.assertEqual("fail", evaluate()["status"])
+        fixture["static_transitions"] = rotations()
+        fixture["static_transitions"][0]["t_generation_first_frame_presented_ms"] = 3500
+        self.assertEqual("fail", evaluate()["status"])
+        fixture["static_transitions"] = rotations()
+        fixture["static_transitions"][1]["current_capture_confirmed"] = False
+        self.assertEqual("fail", evaluate()["status"])
+        fixture["static_transitions"] = rotations()[:2]
+        self.assertEqual("fail", evaluate()["status"])
+        fixture["static_transitions"] = rotations()
+        fixture["load_ready"] = False
+        self.assertEqual("fail", evaluate()["status"])
+
+    def test_w045_network_window_enforces_transport_route_events_cleanup_and_restore(self):
+        def base_receipt():
+            return {
+                "transport_requested": "shm",
+                "cycle_requested": True,
+                "diagnostic_only": False,
+                "probe_record": {"phase": "network", "status": "ok"},
+                "actions": [{"command": "disable"}, {"command": "enable"}],
+                "network": {
+                    "passed": True,
+                    "initial_transport": "SHM",
+                    "final_transport": "SHM",
+                    "guest_pid_before": 1234,
+                    "guest_pid_after": 1234,
+                    "keyboard_echo": "both",
+                    "fixture_cleanup_acknowledged": True,
+                    "gap_reporting_floor_ms": 500,
+                    "host_rendered_frames": {"delta": 100, "max_observed_gap_ms": 1100, "final_gap_ms": 0},
+                    "received_frames": {"delta": 100, "max_observed_gap_ms": 1100, "final_gap_ms": 0},
+                    "audio_track_bytes": {"delta": 500000, "max_observed_gap_ms": 2200, "final_gap_ms": 0},
+                    "default_network_events": [
+                        {"route": "wifi", "validated": True, "elapsed_ms": 1000},
+                        {"route": "lost", "validated": False, "elapsed_ms": 2000},
+                        {"route": "wifi", "validated": True, "elapsed_ms": 5000},
+                    ],
+                },
+                "stop": {"stopped": True, "forced": False},
+                "processes_after_probe": {},
+                "restored": {"global.wifi_on": True, "global.stay_on_while_plugged_in": True},
+            }
+
+        self.assertEqual("PASS", g08.evaluate_network_window(base_receipt())["status"])
+
+        # SHM requested but silently running on ZRLE must fail!
+        r = base_receipt()
+        r["network"]["initial_transport"] = "ZRLE"
+        r["network"]["final_transport"] = "ZRLE"
+        self.assertEqual("FAIL", g08.evaluate_network_window(r)["status"])
+
+        # Diagnostic-only audio mode must never pass formal acceptance!
+        r = base_receipt()
+        r["diagnostic_only"] = True
+        self.assertEqual("FAIL", g08.evaluate_network_window(r)["status"])
+
+        # Missing real default route lost->validated transition when cycle requested must fail!
+        r = base_receipt()
+        r["network"]["default_network_events"] = [{"route": "wifi", "validated": True, "elapsed_ms": 1000}]
+        self.assertEqual("FAIL", g08.evaluate_network_window(r)["status"])
+
+        # Unrestored device setting or residual process must fail!
+        r = base_receipt()
+        r["restored"]["global.wifi_on"] = False
+        self.assertEqual("FAIL", g08.evaluate_network_window(r)["status"])
+
+        r = base_receipt()
+        r["processes_after_probe"] = {"guest": [1234]}
+        self.assertEqual("FAIL", g08.evaluate_network_window(r)["status"])
+
     def test_uml_audio_zero_nonzero_bytes_returns_exit_1(self):
         pkg = "io.github.nyzeep.orchestella.qa.w04"
 

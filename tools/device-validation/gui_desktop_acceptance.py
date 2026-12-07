@@ -2026,12 +2026,18 @@ def _eval_resize_three_stage(payload):
     rotations = sec.get("rotations")
     if not isinstance(rotations, list):
         rotations = []
+    require_static = sec.get("requires_static_transitions") is True
+    static_rotations = sec.get("static_rotations")
+    if not isinstance(static_rotations, list):
+        static_rotations = []
     stale = sec.get("stale_confirmations_dropped")
     timeout_count = sec.get("timeout_count", 0)
     durations = []
+    static_durations = []
     stages_valid = True
     any_over_budget = False
-    for rot in rotations:
+    stale_on_w045_rotation = False
+    for index, rot in enumerate(rotations + static_rotations):
         if not isinstance(rot, dict):
             stages_valid = False
             continue
@@ -2040,32 +2046,54 @@ def _eval_resize_three_stage(payload):
         t_pre = rot.get("t_generation_first_frame_presented_ms", rot.get("t_generation_first_frame_presented"))
         if not (_is_finite_number(t_enq) and _is_finite_number(t_app) and _is_finite_number(t_pre)):
             stages_valid = False
+        elif require_static and not (0 < t_enq <= t_app <= t_pre):
+            stages_valid = False
+        if require_static:
+            if rot.get("current_capture_confirmed") is not True:
+                stages_valid = False
+            per_rotation_stale = rot.get("stale_confirmations_dropped")
+            if type(per_rotation_stale) is not int or per_rotation_stale != 0:
+                stale_on_w045_rotation = True
         total = rot.get("total_ms")
-        if total is None and _is_finite_number(t_pre) and _is_finite_number(t_enq):
+        if require_static and _is_finite_number(t_pre) and _is_finite_number(t_enq):
+            elapsed = t_pre - t_enq
+            if not _is_finite_number(total) or not math.isclose(total, elapsed, rel_tol=0, abs_tol=0.01):
+                stages_valid = False
+            total = elapsed
+        elif total is None and _is_finite_number(t_pre) and _is_finite_number(t_enq):
             total = t_pre - t_enq if t_pre >= t_enq else t_pre
         if not _is_finite_number(total) or total < 0:
             stages_valid = False
         else:
-            durations.append(float(total))
+            target_durations = durations if index < len(rotations) else static_durations
+            target_durations.append(float(total))
             if total >= 3000.0 or rot.get("timed_out") is True:
                 any_over_budget = True
 
     reasons = []
     if len(rotations) < 3:
         reasons.append("ROTATION_COUNT_LT_3")
+    if require_static and len(static_rotations) < 3:
+        reasons.append("STATIC_ROTATION_COUNT_LT_3")
+    if require_static and sec.get("load_ready") is not True:
+        reasons.append("RESIZE_LOAD_NOT_READY")
+    if require_static and sec.get("load_cleanup_ok") is not True:
+        reasons.append("RESIZE_LOAD_CLEANUP_FAILED")
     if not stages_valid:
         reasons.append("RESIZE_STAGES_INVALID")
     if any_over_budget or (isinstance(timeout_count, int) and timeout_count > 0):
         reasons.append("RESIZE_TIMEOUT_OR_OVER_3000MS")
-    if stale != 0 or isinstance(stale, bool):
+    if stale != 0 or isinstance(stale, bool) or stale_on_w045_rotation:
         reasons.append("STALE_CONFIRMATIONS_NONZERO")
     ok = not reasons
     return {
         "status": "pass" if ok else "fail",
         "reason": "RESIZE_THREE_STAGE_OK" if ok else ",".join(reasons),
         "rotation_count": len(rotations),
-        "max_total_ms": max(durations) if durations else None,
+        "max_total_ms": max(durations + static_durations, default=None),
         "durations_ms": durations,
+        "static_rotation_count": len(static_rotations),
+        "static_durations_ms": static_durations,
         "stale_confirmations_dropped": stale,
         "timeout_count": timeout_count,
     }
@@ -2272,7 +2300,18 @@ def _normalize_w04_probe_payload(probe_payload):
             "linux_to_android_sha256": w2a.get("actual_sha256") or w2a.get("expected_sha256"),
         }
 
-    # 3. High-load three-stage resize
+    # 3. Static and high-load three-stage resize, preserving historical W04 receipts.
+    if "resize_three_stage" not in normalized and isinstance(phases.get("resize"), dict):
+        rz = phases["resize"]
+        if rz.get("requires_static_transitions") is True:
+            normalized["resize_three_stage"] = {
+                "rotations": rz.get("transitions"),
+                "static_rotations": rz.get("static_transitions"),
+                "requires_static_transitions": True,
+                "stale_confirmations_dropped": rz.get("max_stale_confirmations_dropped"),
+                "load_ready": rz.get("load_ready"),
+                "load_cleanup_ok": rz.get("load_cleanup_ok"),
+            }
     if "resize_three_stage" not in normalized and isinstance(phases.get("resize"), dict):
         rz = phases["resize"]
         raw_transitions = rz.get("transitions") if isinstance(rz.get("transitions"), list) else []
@@ -2426,11 +2465,111 @@ def evaluate_uml_acceptance(probe_payload, logcat_info, residual_after, *, expec
         "clean_shutdown": _eval_clean_shutdown(eval_payload, logcat_info, residual_after),
     }
     failed = [name for name, item in sections.items() if item.get("status") != "pass"]
+    if probe_payload.get("status") == "error":
+        failed.append("instrumentation_error")
     return {
         "passed": len(failed) == 0,
         "failure_reason": None if not failed else ",".join(failed),
         "sections": sections,
     }
+
+
+def evaluate_network_window(receipt):
+    """Evaluate a W04.5 network stability window receipt against strict P0 acceptance rules."""
+    errors = []
+    if not isinstance(receipt, dict):
+        return {"status": "FAIL", "errors": ["RECEIPT_NOT_DICT"]}
+    if receipt.get("diagnostic_only") is True:
+        errors.append("DIAGNOSTIC_ONLY_NOT_ACCEPTANCE")
+
+    probe_record = receipt.get("probe_record")
+    if not isinstance(probe_record, dict) or probe_record.get("status") != "ok":
+        errors.append("PROBE_RECORD_NOT_OK")
+
+    net = receipt.get("network")
+    if not isinstance(net, dict):
+        return {"status": "FAIL", "errors": errors + ["NETWORK_SECTION_MISSING"]}
+
+    if net.get("passed") is not True:
+        errors.append("NETWORK_PROBE_NOT_PASSED")
+
+    req_transport = str(receipt.get("transport_requested", "")).strip().lower()
+    expected_label = {"shm": "SHM", "zrle": "ZRLE"}.get(req_transport)
+    initial_transport = net.get("initial_transport")
+    final_transport = net.get("final_transport")
+    if expected_label is None:
+        errors.append("TRANSPORT_REQUESTED_INVALID")
+    else:
+        if initial_transport != expected_label:
+            errors.append(f"INITIAL_TRANSPORT_MISMATCH:{initial_transport}!={expected_label}")
+        if final_transport != expected_label:
+            errors.append(f"FINAL_TRANSPORT_MISMATCH:{final_transport}!={expected_label}")
+
+    pid_before = net.get("guest_pid_before")
+    pid_after = net.get("guest_pid_after")
+    if not (isinstance(pid_before, int) and not isinstance(pid_before, bool) and pid_before > 0
+            and pid_before == pid_after):
+        errors.append("GUEST_PID_MISMATCH")
+
+    if net.get("keyboard_echo") != "both":
+        errors.append("KEYBOARD_ECHO_INCOMPLETE")
+
+    if net.get("fixture_cleanup_acknowledged") is not True:
+        errors.append("FIXTURE_CLEANUP_UNACKNOWLEDGED")
+
+    gap_floor = net.get("gap_reporting_floor_ms", 500)
+    for metric_key in ("host_rendered_frames", "received_frames", "audio_track_bytes"):
+        metric = net.get(metric_key)
+        if not isinstance(metric, dict):
+            errors.append(f"{metric_key.upper()}_MISSING")
+            continue
+        delta = metric.get("delta")
+        final_gap = metric.get("final_gap_ms")
+        if not _is_finite_number(delta) or delta <= 0:
+            errors.append(f"{metric_key.upper()}_NO_PROGRESS")
+        if not _is_finite_number(final_gap) or final_gap >= gap_floor:
+            errors.append(f"{metric_key.upper()}_NOT_RECOVERED")
+
+    if receipt.get("cycle_requested") is True:
+        actions = receipt.get("actions")
+        if not isinstance(actions, list) or len(actions) < 2:
+            errors.append("ROUTE_ACTIONS_MISSING")
+        events = net.get("default_network_events")
+        if not isinstance(events, list):
+            errors.append("DEFAULT_NETWORK_EVENTS_MISSING")
+        else:
+            saw_lost = False
+            saw_validated_after_lost = False
+            saw_route_change = False
+            prev_route = None
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                route = ev.get("route")
+                validated = ev.get("validated") is True
+                if route == "lost":
+                    saw_lost = True
+                elif saw_lost and validated:
+                    saw_validated_after_lost = True
+                if prev_route is not None and route != prev_route:
+                    saw_route_change = True
+                prev_route = route
+            if not (saw_lost and saw_validated_after_lost) and not saw_route_change:
+                errors.append("DEFAULT_ROUTE_TRANSITION_NOT_OBSERVED")
+
+    stop = receipt.get("stop")
+    if not isinstance(stop, dict) or stop.get("stopped") is not True or stop.get("forced") is not False:
+        errors.append("CLEAN_STOP_NOT_CONFIRMED")
+
+    procs_after = receipt.get("processes_after_probe")
+    if not isinstance(procs_after, dict) or len(procs_after) != 0:
+        errors.append("RESIDUAL_PROCESSES_PRESENT")
+
+    restored = receipt.get("restored")
+    if not isinstance(restored, dict) or not restored or not all(v is True for v in restored.values()):
+        errors.append("DEVICE_SETTINGS_NOT_RESTORED")
+
+    return {"status": "PASS" if not errors else "FAIL", "errors": errors}
 
 
 def _write_uml_outputs(
