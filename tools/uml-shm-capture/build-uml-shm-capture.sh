@@ -7,8 +7,7 @@ export LC_ALL=C
 export TZ=UTC
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ASSET_DIR="${1:-$REPO_ROOT/app/src/main/assets/uml-display-guest}"
+ASSET_DIR="${1:?pass the external QA staging directory}"
 
 HOST_CC="${HOST_CC:-gcc}"
 CC="${AARCH64_CC:-aarch64-linux-gnu-gcc}"

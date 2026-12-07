@@ -1767,6 +1767,8 @@ class ProfileContracts(unittest.TestCase):
                 installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
                 self.assertEqual("installed", installed["state"], installed)
 
+                self.assertIn("wl-clipboard", (self.root / "commands.jsonl").read_text())
+
                 display_unit = (self.root / "etc/systemd/system/orchestella-display-relay.service").read_text(encoding="utf-8")
                 audio_unit = (self.root / "etc/systemd/system/orchestella-audio-relay.service").read_text(encoding="utf-8")
                 self.assertIn("--transport uml-loopback", display_unit)
@@ -1782,6 +1784,9 @@ class ProfileContracts(unittest.TestCase):
                 generation = started["generation"]
                 awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
                 self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+                clipboard_fifo = self.root / "run/orchestella/clipboard-inbound.fifo"
+                if os.name == "posix":
+                    self.assertTrue(clipboard_fifo.is_fifo())
                 self.assertEqual("uml-loopback", awaiting["display_transport"])
                 self.assertEqual("verified", awaiting["capture"])
                 self.assertEqual("verified", awaiting["protocols"])
@@ -1800,6 +1805,7 @@ class ProfileContracts(unittest.TestCase):
                 self.assertEqual(0, rc)
                 stopped = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
                 self.assertEqual("installed", stopped["state"], stopped)
+                self.assertFalse(clipboard_fifo.exists())
 
                 state_file = self.root / "var/lib/orchestella/features/desktop-labwc.json"
                 broken = json.loads(state_file.read_text(encoding="utf-8"))

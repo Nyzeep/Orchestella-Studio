@@ -70,13 +70,20 @@ def desktop_apps(runtime):
         for name, arguments in (("foot", ["--config", home + "/.config/foot/foot.ini"]),
                                 ("waybar", ["--config", home + "/.config/waybar/config"])):
             children[name] = subprocess.Popen(["/usr/bin/" + name, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        clipboard_fifo = Path("/run/orchestella/clipboard-inbound.fifo")
+        clipboard_agent = Path("/usr/local/lib/orchestella/orchestella-clipboard-agent")
+        if not clipboard_fifo.is_symlink() and clipboard_fifo.is_fifo() and clipboard_agent.is_file():
+            children["clipboard"] = subprocess.Popen(
+                [str(clipboard_agent)], env={**os.environ, "ORCHESTELLA_CLIPBOARD_FIFO": str(clipboard_fifo)},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
         temporary = marker.with_suffix(".temporary")
         with temporary.open("w") as output:
             os.chmod(temporary, 0o600)
             json.dump({**{name: child.pid for name, child in children.items()}, "display": display}, output)
         os.replace(temporary, marker)
         while not stopped.wait(0.1):
-            if any(child.poll() is not None for child in children.values()):
+            if any(children[name].poll() is not None for name in ("foot", "waybar")):
                 return 1
         return 0
     finally:

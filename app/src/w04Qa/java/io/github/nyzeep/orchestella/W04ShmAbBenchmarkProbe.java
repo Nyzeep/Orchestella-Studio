@@ -1574,9 +1574,17 @@ public final class W04ShmAbBenchmarkProbe extends Instrumentation {
     }
 
     private static boolean saveFrameDataAsPng(DisplayChannel.FrameData frame, File dest) {
-        if (frame == null || frame.width() <= 0 || frame.height() <= 0) {
+        if (frame == null || !frame.acquireRead()) {
             return false;
         }
+        try {
+            return writeFramePng(frame, dest);
+        } finally {
+            frame.releaseRead();
+        }
+    }
+
+    private static boolean writeFramePng(DisplayChannel.FrameData frame, File dest) {
         int w = frame.width();
         int h = frame.height();
         int stride = frame.stride();

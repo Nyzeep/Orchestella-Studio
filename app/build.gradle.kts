@@ -1900,6 +1900,19 @@ abstract class StageUmlGpuBackendTask : DefaultTask() {
                 "stageUmlGpuBackend: staged optional guest Vulkan ICD assets into uml-gpu-guest/."
             )
         }
+        if (qaBuildPurpose.get() == "w04") {
+            val capture = File(backendRoot, "orchestella-shm-capture")
+            val digest = File(backendRoot, "${capture.name}.sha256")
+            if (!capture.isFile || Files.isSymbolicLink(capture.toPath()) ||
+                !digest.isFile || Files.isSymbolicLink(digest.toPath()) ||
+                digest.readText().trimEnd() != "${sha256Of(capture)}  ${capture.name}") {
+                throw GradleException("stageUmlGpuBackend: W04 requires a verified SHM capturer and its SHA-256")
+            }
+            val displayOut = File(assetsOut, "uml-display-guest")
+            displayOut.mkdirs()
+            capture.copyTo(File(displayOut, capture.name), overwrite = true)
+            digest.copyTo(File(displayOut, digest.name), overwrite = true)
+        }
         logger.lifecycle(
             "stageUmlGpuBackend: staged uml-vk-host-arm64 into variant generated directory " +
                 "(purpose=${qaBuildPurpose.get()})."
@@ -1914,6 +1927,11 @@ val verifyNoLegacyGpuBackendInMainSources = tasks.register("verifyNoLegacyGpuBac
         val repoRoot = rootProject.projectDir
         val relative: (File) -> String = { it.relativeToOrSelf(repoRoot).invariantSeparatorsPath }
         val offenders = mutableListOf<File>()
+        val legacyShm = file("src/main/assets/uml-display-guest")
+        if (legacyShm.isFile || Files.isSymbolicLink(legacyShm.toPath()) ||
+            legacyShm.listFiles()?.isNotEmpty() == true) {
+            offenders += legacyShm
+        }
         val legacyManifest = file("src/main/assets/uml-gpu-backend-v1.sha256")
         if (legacyManifest.exists() || Files.isSymbolicLink(legacyManifest.toPath())) {
             offenders += legacyManifest

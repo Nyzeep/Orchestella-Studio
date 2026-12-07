@@ -1212,6 +1212,14 @@ class GpuBackendPayloadGateTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("GPU_BACKEND_FORBIDDEN", json.loads(out_fp.read_text(encoding="utf-8"))["failure_codes"])
 
+    def test_standard_build_rejects_leaked_shm_capture_asset(self) -> None:
+        apk = self._apk("std_shm.apk", {
+            "assets/uml-display-guest/orchestella-shm-capture": self.vk_host,
+        })
+        result = gate.check_apk(apk, False, False)
+        self.assertEqual("fail", result.status)
+        self.assertIn("SHM_CAPTURE_FORBIDDEN", result.failure_codes)
+
     def test_qa_gpu_backend_passes_with_valid_16kb_elf_manifest_lock_and_notice(self) -> None:
         lock_file = self.root / "uml-vk-host.lock.json"
         lock_file.write_text(json.dumps({

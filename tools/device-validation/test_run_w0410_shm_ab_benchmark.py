@@ -94,6 +94,23 @@ class TestW0410ShmAbBenchmarkRunner(unittest.TestCase):
         self.assertFalse(summary["integrity_ok"])
         self.assertIn("drag:SHM_TRANSPORT_MISMATCH", summary["integrity_errors"])
 
+    def test_paired_summary_rejects_repeated_round(self) -> None:
+        pair = [
+            dict(scenario="drag", round=1, requested_mode="shm", actual_transport="SHM"),
+            dict(scenario="drag", round=1, requested_mode="zrle", actual_transport="ZRLE"),
+        ]
+        summary = runner.compute_paired_summary(pair * 3, ["drag"], expected_rounds=3)
+        self.assertFalse(summary["integrity_ok"])
+        self.assertEqual(0, summary["scenarios"]["drag"]["paired_rounds_completed"])
+
+    def test_benchmark_requires_explicit_cleanup_receipts(self) -> None:
+        result = runner.evaluate_benchmark(
+            {"status": "ok", "teardown": {"stopped": True}}, [],
+            {"integrity_ok": True}, {}, [],
+        )
+        self.assertIn("SHARED_UNMAP_ERRNO_None", result["failure_reason"])
+        self.assertIn("SHM_DIR_NOT_CLEANED", result["failure_reason"])
+
     def test_end_to_end_mock_run_and_stayon_restore(self) -> None:
         run_token = "01234567" * 4
         runs = [
@@ -101,6 +118,9 @@ class TestW0410ShmAbBenchmarkRunner(unittest.TestCase):
                 "scenario": "static",
                 "round": 1,
                 "pair_order": "AB",
+                "position_in_pair": 0,
+                "frame_width": 1280,
+                "frame_height": 720,
                 "requested_mode": "shm",
                 "actual_transport": "SHM",
                 "rx_frames": 40,
@@ -135,6 +155,9 @@ class TestW0410ShmAbBenchmarkRunner(unittest.TestCase):
                 "scenario": "static",
                 "round": 1,
                 "pair_order": "AB",
+                "position_in_pair": 1,
+                "frame_width": 1280,
+                "frame_height": 720,
                 "requested_mode": "zrle",
                 "actual_transport": "ZRLE",
                 "rx_frames": 20,

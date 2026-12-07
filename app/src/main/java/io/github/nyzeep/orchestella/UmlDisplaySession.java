@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -155,7 +156,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         boolean wantShm = shmChannelFactory != null && preferShmSupplier.getAsBoolean();
         if (!force && isConnected()) {
             if ((wantShm && activeTransport == ActiveTransport.SHM)
-                    || (!wantShm && activeTransport == ActiveTransport.RFB)) {
+                    || (activeTransport == ActiveTransport.RFB && (!wantShm || shmFallbackTriggered))) {
                 return true;
             }
         }
@@ -164,7 +165,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         lastFallbackReason = null;
 
         if (wantShm) {
-            if (connectShmLocked()) {
+            if (connectShmLocked(capabilities)) {
                 return true;
             }
             shmFallbackTriggered = true;
@@ -175,7 +176,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         return connectRfbLocked(capabilities, true);
     }
 
-    private boolean connectShmLocked() {
+    private boolean connectShmLocked(RfbDisplayChannel.InputCapabilities capabilities) {
         // Disconnect RFB first so wayvnc drops nr_clients to 0 and stops duplicate screencopy.
         disconnectRfbStreamLocked();
         closeActiveShmLocked();
@@ -193,8 +194,15 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             return false;
         }
 
+        AtomicBoolean established = new AtomicBoolean();
         candidate.addStateListener((state, detail) -> {
             if (closed || activeShm != candidate) {
+                return;
+            }
+            if (state == ConnectionState.CONNECTED) {
+                established.set(true);
+            } else if (state == ConnectionState.ERROR && established.get()) {
+                onShmStreamFailure(candidate, capabilities, detail);
                 return;
             }
             message = detail;
@@ -227,6 +235,16 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         closeActiveShmLocked();
         activeTransport = ActiveTransport.NONE;
         return false;
+    }
+
+    private synchronized void onShmStreamFailure(
+            UmlShmDisplayChannel failed, RfbDisplayChannel.InputCapabilities capabilities, String detail) {
+        if (closed || activeShm != failed) {
+            return;
+        }
+        shmFallbackTriggered = true;
+        lastFallbackReason = detail;
+        connectRfbLocked(capabilities, true);
     }
 
     private boolean connectRfbLocked(RfbDisplayChannel.InputCapabilities capabilities, boolean force) {
@@ -283,7 +301,10 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     public String activeTransportLabel() {
-        if (activeTransport == ActiveTransport.SHM) {
+        if (!isConnected()) {
+            return "—";
+        }
+        if (isShmActive()) {
             return "SHM";
         }
         return rfbFallback.isExperimentalZrleEnabled() ? "ZRLE" : "Raw";
