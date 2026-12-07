@@ -6,6 +6,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -76,6 +77,9 @@ public final class TerminalScreenModel {
     private long snapshotProbe;
     private long cachedDisplayVersion = -1;
     private Snapshot cachedDisplaySnapshot;
+    private long cachedRawVersion = -1;
+    private Snapshot cachedRawSnapshot;
+    private boolean appending;
 
     public synchronized long displayEpoch() { return displayEpoch; }
 
@@ -421,26 +425,36 @@ public final class TerminalScreenModel {
         graphemeClustering = true;
         cursorShape = CursorShape.DEFAULT; cursorStyleBlink = true;
         commandTranscript = shellIntegration ? new ShellCommandTranscript(columns, rows) : null;
+        cachedDisplayVersion = -1;
+        cachedDisplaySnapshot = null;
+        cachedRawVersion = -1;
+        cachedRawSnapshot = null;
     }
 
     public synchronized void append(String text) {
         if (text == null) return;
         if (!text.isEmpty()) snapshotVersion++;
-        for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (pendingHighSurrogate != 0) {
-                char high = pendingHighSurrogate;
-                pendingHighSurrogate = 0;
-                if (Character.isLowSurrogate(ch)) {
-                    accept(Character.toCodePoint(high, ch));
-                    continue;
+        boolean wasAppending = appending;
+        appending = true;
+        try {
+            for (int i = 0; i < text.length(); i++) {
+                char ch = text.charAt(i);
+                if (pendingHighSurrogate != 0) {
+                    char high = pendingHighSurrogate;
+                    pendingHighSurrogate = 0;
+                    if (Character.isLowSurrogate(ch)) {
+                        accept(Character.toCodePoint(high, ch));
+                        continue;
+                    }
+                    accept(0xfffd);
                 }
-                accept(0xfffd);
+                if (Character.isHighSurrogate(ch)) pendingHighSurrogate = ch;
+                else accept(Character.isLowSurrogate(ch) ? 0xfffd : ch);
             }
-            if (Character.isHighSurrogate(ch)) pendingHighSurrogate = ch;
-            else accept(Character.isLowSurrogate(ch) ? 0xfffd : ch);
+            if (commandTranscript != null) commandTranscript.flush();
+        } finally {
+            appending = wasAppending;
         }
-        if (commandTranscript != null) commandTranscript.flush();
     }
 
     private void accept(int codePoint) {
@@ -1059,31 +1073,37 @@ public final class TerminalScreenModel {
         return cachedDisplaySnapshot;
     }
 
-    public synchronized Snapshot snapshot() { return snapshot(false); }
+    public synchronized Snapshot snapshot() {
+        if (appending) return snapshot(false);
+        if (cachedRawVersion != snapshotVersion) {
+            cachedRawSnapshot = snapshot(false);
+            cachedRawVersion = snapshotVersion;
+        }
+        return cachedRawSnapshot;
+    }
 
     /** The transcript keeps printed spaces and needs to distinguish them from cursor/erase padding. */
     synchronized Snapshot snapshotCommandOutput() { return snapshot(true); }
 
     private Snapshot snapshot(boolean keepPrintedSpaces) {
         snapshotProbe++;
-        List<Cell[]> lines = new ArrayList<>();
-        if (screen == primary) lines.addAll(history);
-        int historyRows = lines.size();
+        int historyRows = screen == primary ? history.size() : 0;
         int last = screen == alternate ? rows - 1 : screen.row;
         for (int row = rows - 1; row > last; row--) {
             if (lineLength(screen.lines[row], keepPrintedSpaces) > 0) { last = row; break; }
         }
-        for (int row = 0; row <= last; row++) lines.add(screen.lines[row]);
-        List<TerminalSpan> spans = new ArrayList<>();
-        StringBuilder run = new StringBuilder();
+        int totalRows = historyRows + last + 1;
+        List<TerminalSpan> spans = new ArrayList<>(Math.max(16, totalRows * 2));
+        StringBuilder run = new StringBuilder(Math.max(64, totalRows * 16));
         TerminalSpan runStyle = null;
         int total = 0;
         int cursorOffset = 0;
         int logicalCursorOffset = 0;
         int printedTextEnd = 0;
         List<OutputPadding> outputPadding = null;
-        for (int row = 0; row < lines.size(); row++) {
-            Cell[] line = lines.get(row);
+        Iterator<Cell[]> historyIt = historyRows > 0 ? history.iterator() : null;
+        for (int row = 0; row < totalRows; row++) {
+            Cell[] line = row < historyRows ? historyIt.next() : screen.lines[row - historyRows];
             int rowStart = total;
             int length = lineLength(line, keepPrintedSpaces);
             int cursorColumn = -1;
@@ -1115,7 +1135,7 @@ public final class TerminalScreenModel {
                 run.append(value); total += value.length();
                 if (keepPrintedSpaces && cell != null && cell.printed) printedTextEnd = total;
             }
-            if (row + 1 < lines.size()) {
+            if (row + 1 < totalRows) {
                 int printedRowEnd = Math.max(rowStart, printedTextEnd);
                 if (keepPrintedSpaces && printedRowEnd < total) {
                     if (outputPadding == null) outputPadding = new ArrayList<>();
@@ -1137,12 +1157,22 @@ public final class TerminalScreenModel {
     private static int lineLength(Cell[] line, boolean keepPrintedSpaces) {
         for (int col = line.length - 1; col >= 0; col--) {
             Cell cell = line[col];
-            if (cell != null && ((keepPrintedSpaces && cell.printed) || !cell.text.trim().isEmpty()
+            if (cell != null && ((keepPrintedSpaces && cell.printed) || hasNonWhitespace(cell.text)
                     || cell.width == 0 || cell.style.getBackgroundColor() != null || cell.style.isInverse())) {
                 return col + 1;
             }
         }
         return 0;
+    }
+
+    /** Zero-allocation equivalent of {@code !text.trim().isEmpty()}. */
+    private static boolean hasNonWhitespace(String text) {
+        int length = text.length();
+        if (length == 1) return text.charAt(0) > ' ';
+        for (int i = 0; i < length; i++) {
+            if (text.charAt(i) > ' ') return true;
+        }
+        return false;
     }
 
     private static void flushRun(List<TerminalSpan> spans, StringBuilder run, TerminalSpan style) {
