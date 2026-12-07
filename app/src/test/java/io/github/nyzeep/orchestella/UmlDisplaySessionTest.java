@@ -5,7 +5,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayListener;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayMode;
 import io.github.nyzeep.orchestella.runtime.contract.display.RfbDisplayChannel;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmDisplayChannel;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmRingFormat;
@@ -167,6 +170,139 @@ public final class UmlDisplaySessionTest {
             }
             assertEquals(0, session.lastSharedUnmapErrno());
         }
+    }
+
+    @Test(timeout = 10_000)
+    public void shmResizeUpdatesCurrentModeAndUpdateScaleUsesLiveShmDimensions() throws Exception {
+        ByteBuffer ring = createTestRing(640, 360);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 320, 240, 0, 0, 320, 240);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0);
+
+        BlockingQueue<String> bridgeCommands = new LinkedBlockingQueue<>();
+        try (ServerSocket shmServer = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             ServerSocket bridgeServer = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            int shmPort = shmServer.getLocalPort();
+            int bridgePort = bridgeServer.getLocalPort();
+
+            Thread mockBridge = new Thread(() -> {
+                try (Socket client = bridgeServer.accept()) {
+                    client.setSoTimeout(5_000);
+                    InputStream in = client.getInputStream();
+                    DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                    while (true) {
+                        String line = readAsciiLine(in);
+                        bridgeCommands.offer(line);
+                        if (line.startsWith("ORCHESTELLA/HELLO ")) {
+                            out.write("ORCHESTELLA/READY 1\n".getBytes(StandardCharsets.US_ASCII));
+                        } else if (line.startsWith("ORCHESTELLA/DISPLAY ")) {
+                            out.write("ORCHESTELLA/OK display\n".getBytes(StandardCharsets.US_ASCII));
+                        } else {
+                            out.write("ORCHESTELLA/ERROR unsupported\n".getBytes(StandardCharsets.US_ASCII));
+                        }
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                    // Closed by test teardown.
+                }
+            }, "mock-bridge-resize");
+            mockBridge.setDaemon(true);
+            mockBridge.start();
+
+            AtomicReference<DataOutputStream> shmServerOutRef = new AtomicReference<>();
+            Thread mockShmRelay = new Thread(() -> {
+                try (Socket client = shmServer.accept()) {
+                    client.setSoTimeout(5_000);
+                    DataInputStream in = new DataInputStream(client.getInputStream());
+                    DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                    shmServerOutRef.set(out);
+                    String preamble = readAsciiLine(in);
+                    if (!("ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + "\n").equals(preamble)) {
+                        return;
+                    }
+                    out.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    sendShmNotify(out, 0, 1L);
+                    Thread.sleep(5_000L);
+                } catch (Exception ignored) {
+                    // Closed by test teardown.
+                }
+            }, "mock-shm-resize-relay");
+            mockShmRelay.setDaemon(true);
+            mockShmRelay.start();
+
+            try (Socket bridgeSocket = new Socket("127.0.0.1", bridgePort)) {
+                BridgeClient bridge = new BridgeClient(
+                        bridgeSocket.getInputStream(), bridgeSocket.getOutputStream());
+                assertTrue(bridge.handshake(TOKEN).accepted());
+                assertNotNull(bridgeCommands.poll(2, TimeUnit.SECONDS)); // HELLO
+
+                RfbDisplayChannel.StreamConnector connector = () -> openLoopback(shmPort);
+                UmlDisplaySession session = new UmlDisplaySession(
+                        connector, TOKEN, () -> bridge, () -> region, () -> true);
+                try {
+                    session.onGenerationObserved(GENERATION);
+                    BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                    BlockingQueue<DisplayMode> modeEvents = new LinkedBlockingQueue<>();
+                    session.registerFrameListener(received::offer);
+                    session.addDisplayListener(new DisplayListener() {
+                        @Override
+                        public void onModeChanged(DisplayMode mode) {
+                            modeEvents.offer(mode);
+                        }
+
+                        @Override
+                        public void onDisplayResized(int width, int height) {}
+
+                        @Override
+                        public void onFpsUpdated(int currentFps) {}
+                    });
+
+                    assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                    DisplayChannel.FrameData first = received.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(first);
+                    assertEquals(320, session.currentMode().width());
+                    assertEquals(240, session.currentMode().height());
+
+                    // Publish a resized 640x360 SHM frame in slot 1.
+                    writeCommittedFrame(ring, 1, 2L, 2L, GENERATION, 640, 360, 0, 0, 640, 360);
+                    sendShmNotify(shmServerOutRef.get(), 1, 2L);
+                    DisplayChannel.FrameData resized = received.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(resized);
+                    assertEquals(640, session.currentMode().width());
+                    assertEquals(360, session.currentMode().height());
+
+                    // updateScale must send the live SHM 640x360 dimensions, never stale RFB 1280x720.
+                    assertTrue(session.updateScale(2.0));
+                    String modeCmd = bridgeCommands.poll(5, TimeUnit.SECONDS);
+                    assertEquals("ORCHESTELLA/DISPLAY MODE 640 360 2.0\n", modeCmd);
+
+                    DisplayMode notified = modeEvents.poll(5, TimeUnit.SECONDS);
+                    assertNotNull(notified);
+                    assertEquals(640, notified.width());
+                    assertEquals(360, notified.height());
+                    assertEquals(2.0, notified.scale(), 0.001);
+                    assertEquals(640, session.currentMode().width());
+                    assertEquals(360, session.currentMode().height());
+                    assertEquals(2.0, session.currentMode().scale(), 0.001);
+                } finally {
+                    session.close();
+                    mockShmRelay.interrupt();
+                    mockBridge.interrupt();
+                }
+            }
+        }
+    }
+
+    private static void sendShmNotify(DataOutputStream out, int slot, long frameSeq) throws IOException {
+        ByteBuffer notify = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+        notify.put((byte) UmlShmDisplayChannel.NOTIFY_FRAME);
+        notify.put((byte) slot);
+        notify.putShort((short) 1);
+        notify.putInt(0);
+        notify.putLong(frameSeq);
+        out.write(notify.array());
+        out.flush();
     }
 
     @Test

@@ -16,6 +16,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -46,6 +47,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     private static final int MAX_HANDSHAKE_LINE_BYTES = 256;
     private static final int MAX_SEQLOCK_RETRIES = 3;
     private static final long READER_JOIN_TIMEOUT_MS = 500L;
+    private static final int MAX_PENDING_WRITES = 512;
 
     /** Read-only mapped SHM region seam (implemented by JNI mmap or JVM test region). */
     public interface ShmRegion extends UmlShmRingFormat.ShmMemoryView {
@@ -183,6 +185,8 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     private volatile ShmRegion shmRegion;
     private volatile RfbDisplayChannel.Streams streams;
     private volatile Thread readerThread;
+    private volatile Thread writerThread;
+    private final LinkedBlockingQueue<byte[]> writeQueue = new LinkedBlockingQueue<>(MAX_PENDING_WRITES);
     private volatile boolean closing;
     private final AtomicBoolean regionUnmapped = new AtomicBoolean(false);
     private final AtomicInteger activeReadPin = new AtomicInteger(0);
@@ -299,6 +303,11 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             }
 
             transitionLocked(ConnectionState.CONNECTED, "display-shm connected");
+            writeQueue.clear();
+            Thread writer = new Thread(() -> runWriter(opened), "uml-shm-display-writer");
+            writer.setDaemon(true);
+            this.writerThread = writer;
+            writer.start();
             Thread reader = new Thread(() -> runReader(opened), "uml-shm-display-reader");
             reader.setDaemon(true);
             this.readerThread = reader;
@@ -377,21 +386,17 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             this.lastEmittedSeq = 0L;
         }
         if (state == ConnectionState.CONNECTED) {
-            RfbDisplayChannel.Streams current = streams;
-            if (current != null) {
-                synchronized (writeLock) {
-                    if (state == ConnectionState.CONNECTED && !closing) {
-                        try {
-                            OutputStream out = current.output();
-                            writeFramedMessageLocked(
-                                    out,
+            synchronized (writeLock) {
+                if (state == ConnectionState.CONNECTED && !closing && streams != null) {
+                    byte[] genFrame =
+                            buildFramedMessage(
                                     MSG_SET_GENERATION,
                                     generation.getBytes(StandardCharsets.US_ASCII));
-                            writeFramedMessageLocked(out, MSG_REQUEST_FULL_FRAME, new byte[0]);
-                        } catch (IOException ignored) {
-                            // Stream teardown will surface through reader thread.
-                        }
-                    }
+                    byte[] reqFrame = buildFramedMessage(MSG_REQUEST_FULL_FRAME, new byte[0]);
+                    byte[] combined = new byte[genFrame.length + reqFrame.length];
+                    System.arraycopy(genFrame, 0, combined, 0, genFrame.length);
+                    System.arraycopy(reqFrame, 0, combined, genFrame.length, reqFrame.length);
+                    enqueueWrite(combined);
                 }
             }
         }
@@ -422,25 +427,29 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         if (event == null || state != ConnectionState.CONNECTED || closing) {
             return false;
         }
-        RfbDisplayChannel.Streams current = streams;
-        if (current == null) {
+        synchronized (writeLock) {
+            if (state != ConnectionState.CONNECTED || closing || streams == null) {
+                return false;
+            }
+            byte[] frame = encodeInputFrameLocked(event);
+            if (frame == null) {
+                return false;
+            }
+            return enqueueWrite(frame);
+        }
+    }
+
+    private boolean enqueueWrite(byte[] frame) {
+        if (closing || state != ConnectionState.CONNECTED) {
             return false;
         }
-        synchronized (writeLock) {
-            if (state != ConnectionState.CONNECTED || closing) {
-                return false;
-            }
-            try {
-                return encodeAndSendInputLocked(current.output(), event);
-            } catch (IOException failed) {
-                return false;
-            }
-        }
+        return writeQueue.offer(frame);
     }
 
     @Override
     public void close() {
         Thread readerToJoin;
+        Thread writerToJoin;
         RfbDisplayChannel.Streams streamsToClose;
         boolean notifyDisconnect;
         synchronized (lifecycleLock) {
@@ -452,12 +461,25 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             streams = null;
             readerToJoin = readerThread;
             readerThread = null;
+            writerToJoin = writerThread;
+            writerThread = null;
             notifyDisconnect = state != ConnectionState.DISCONNECTED;
             state = ConnectionState.DISCONNECTED;
             statusMessage = "display-shm closed";
         }
+        writeQueue.clear();
+        if (writerToJoin != null) {
+            writerToJoin.interrupt();
+        }
         if (streamsToClose != null) {
             streamsToClose.close();
+        }
+        if (writerToJoin != null && writerToJoin != Thread.currentThread()) {
+            try {
+                writerToJoin.join(READER_JOIN_TIMEOUT_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
         if (readerToJoin != null && readerToJoin != Thread.currentThread()) {
             readerToJoin.interrupt();
@@ -513,9 +535,12 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     }
 
     private void unmapRegionOnce() {
-        ShmRegion region = shmRegion;
-        if (region != null && regionUnmapped.compareAndSet(false, true)) {
-            int errno = region.unmap();
+        unmapRegionOnce(shmRegion);
+    }
+
+    private void unmapRegionOnce(ShmRegion target) {
+        if (target != null && shmRegion == target && regionUnmapped.compareAndSet(false, true)) {
+            int errno = target.unmap();
             synchronized (statsLock) {
                 statSharedUnmapErrno = errno;
             }
@@ -536,22 +561,65 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             }
         } catch (IOException ended) {
             if (!closing) {
+                RfbDisplayChannel.Streams toClose = null;
+                ShmRegion regionToUnmap = null;
+                Thread writerToStop = null;
+                boolean shouldCleanup = false;
+                String msg =
+                        ended instanceof EOFException
+                                ? "display-shm stream ended"
+                                : "display-shm stream I/O error";
                 synchronized (lifecycleLock) {
                     if (!closing && state == ConnectionState.CONNECTED) {
-                        RfbDisplayChannel.Streams current = streams;
+                        toClose = streams;
                         streams = null;
-                        if (current != null) {
-                            current.close();
-                        }
-                        unmapRegionOnce();
-                        String msg =
-                                ended instanceof EOFException
-                                        ? "display-shm stream ended"
-                                        : "display-shm stream I/O error";
-                        transitionLocked(ConnectionState.ERROR, msg);
+                        writerToStop = writerThread;
+                        writerThread = null;
+                        regionToUnmap = shmRegion;
+                        state = ConnectionState.ERROR;
+                        statusMessage = msg;
+                        shouldCleanup = true;
+                    }
+                }
+                if (shouldCleanup) {
+                    writeQueue.clear();
+                    if (writerToStop != null) {
+                        writerToStop.interrupt();
+                    }
+                    if (toClose != null) {
+                        toClose.close();
+                    }
+                    awaitActiveReadersDrained(READER_JOIN_TIMEOUT_MS);
+                    if (!closing) {
+                        unmapRegionOnce(regionToUnmap);
+                        notifyStateListeners(ConnectionState.ERROR, msg);
                     }
                 }
             }
+        }
+    }
+
+    private void runWriter(RfbDisplayChannel.Streams sessionStreams) {
+        OutputStream out = sessionStreams.output();
+        try {
+            while (!closing && state == ConnectionState.CONNECTED) {
+                byte[] frame = writeQueue.take();
+                if (closing || state != ConnectionState.CONNECTED) {
+                    break;
+                }
+                out.write(frame);
+                byte[] next;
+                while (!closing
+                        && state == ConnectionState.CONNECTED
+                        && (next = writeQueue.poll()) != null) {
+                    out.write(next);
+                }
+                out.flush();
+            }
+        } catch (InterruptedException | IOException ignored) {
+            // Teardown surfaces through close() or readerThread.
+        } finally {
+            writeQueue.clear();
         }
     }
 
@@ -751,60 +819,54 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         }
     }
 
-    private boolean encodeAndSendInputLocked(OutputStream out, InputEvent event)
-            throws IOException {
+    private byte[] encodeInputFrameLocked(InputEvent event) {
         if (event instanceof PointerEvent pointer) {
             if (!Double.isFinite(pointer.x())
                     || !Double.isFinite(pointer.y())
                     || !Double.isFinite(pointer.deltaX())
                     || !Double.isFinite(pointer.deltaY())) {
-                return false;
+                return null;
             }
             return switch (pointer.action()) {
                 case MOVE -> {
                     if (pointer.button() != PointerEvent.BUTTON_NONE) {
-                        yield false;
+                        yield null;
                     }
-                    sendPointerAbsLocked(out, pointer.x(), pointer.y(), pointerButtonMask);
-                    yield true;
+                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), pointerButtonMask);
                 }
                 case BUTTON_DOWN -> {
                     int bit = mapPointerButtonBit(pointer.button());
                     if (bit == 0) {
-                        yield false;
+                        yield null;
                     }
                     pointerButtonMask |= bit;
-                    sendPointerAbsLocked(out, pointer.x(), pointer.y(), pointerButtonMask);
-                    yield true;
+                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), pointerButtonMask);
                 }
                 case BUTTON_UP -> {
                     int bit = mapPointerButtonBit(pointer.button());
                     if (bit == 0) {
-                        yield false;
+                        yield null;
                     }
                     pointerButtonMask &= ~bit;
-                    sendPointerAbsLocked(out, pointer.x(), pointer.y(), pointerButtonMask);
-                    yield true;
+                    yield buildPointerAbsFrame(pointer.x(), pointer.y(), pointerButtonMask);
                 }
                 case RELATIVE_MOVE -> {
                     int mask = pointer.buttonMask();
                     if ((mask & ~7) != 0) {
-                        yield false;
+                        yield null;
                     }
                     pointerButtonMask = mask;
                     ByteBuffer payload = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
                     payload.putInt((int) Math.round(pointer.deltaX()));
                     payload.putInt((int) Math.round(pointer.deltaY()));
                     payload.putInt(mask);
-                    writeFramedMessageLocked(out, MSG_INPUT_POINTER_REL, payload.array());
-                    yield true;
+                    yield buildFramedMessage(MSG_INPUT_POINTER_REL, payload.array());
                 }
                 case SCROLL -> {
                     ByteBuffer payload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
                     payload.putInt((int) Math.round(pointer.deltaX()));
                     payload.putInt((int) Math.round(pointer.deltaY()));
-                    writeFramedMessageLocked(out, MSG_INPUT_SCROLL, payload.array());
-                    yield true;
+                    yield buildFramedMessage(MSG_INPUT_SCROLL, payload.array());
                 }
             };
         }
@@ -814,26 +876,23 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             payload.put((byte) (key.isPressed() ? 1 : 0));
             payload.put((byte) 1); // is_linux_keycode = 1
             payload.putShort((short) 0);
-            writeFramedMessageLocked(out, MSG_INPUT_KEY, payload.array());
-            return true;
+            return buildFramedMessage(MSG_INPUT_KEY, payload.array());
         }
         if (event instanceof TextCommitEvent textEvent) {
             String text = textEvent.text();
             if (text.isEmpty() || hasUnpairedSurrogates(text)) {
-                return false;
+                return null;
             }
             byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
             if (utf8.length == 0 || utf8.length > MAX_TEXT_UTF8_BYTES) {
-                return false;
+                return null;
             }
-            writeFramedMessageLocked(out, MSG_INPUT_TEXT_UTF8, utf8);
-            return true;
+            return buildFramedMessage(MSG_INPUT_TEXT_UTF8, utf8);
         }
-        return false;
+        return null;
     }
 
-    private void sendPointerAbsLocked(OutputStream out, double rawX, double rawY, int buttonMask)
-            throws IOException {
+    private byte[] buildPointerAbsFrame(double rawX, double rawY, int buttonMask) {
         int w = activeWidth;
         int h = activeHeight;
         int x = clampCoord(rawX, w);
@@ -844,7 +903,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         payload.putShort((short) Math.min(w, 65_535));
         payload.putShort((short) Math.min(h, 65_535));
         payload.putInt(buttonMask);
-        writeFramedMessageLocked(out, MSG_INPUT_POINTER_ABS, payload.array());
+        return buildFramedMessage(MSG_INPUT_POINTER_ABS, payload.array());
     }
 
     private static int clampCoord(double value, int limit) {
@@ -881,8 +940,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         return false;
     }
 
-    private static void writeFramedMessageLocked(OutputStream out, int type, byte[] payload)
-            throws IOException {
+    private static byte[] buildFramedMessage(int type, byte[] payload) {
         if (payload.length > 0xFFFF) {
             throw new IllegalArgumentException("framed payload exceeds uint16 max");
         }
@@ -892,7 +950,12 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         frame[2] = (byte) (payload.length & 0xFF);
         frame[3] = (byte) ((payload.length >>> 8) & 0xFF);
         System.arraycopy(payload, 0, frame, 4, payload.length);
-        out.write(frame);
+        return frame;
+    }
+
+    private static void writeFramedMessageLocked(OutputStream out, int type, byte[] payload)
+            throws IOException {
+        out.write(buildFramedMessage(type, payload));
         out.flush();
     }
 
