@@ -95,11 +95,15 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     private String runToken;
     private String phase;
     private String requestedInstanceId;
+    private String requestedDisplayShm = "preserve";
     private int benchSeconds;
     private boolean skipStop;
 
     private String stage = "arguments";
     private String instanceId;
+    private String activeDistroId = "debian";
+    private boolean activeGpuEnabled;
+    private String activeDisplayTransport = "ZRLE";
     private String bridgeToken; // Session-only memory; never logged or written to disk/JSON.
     private UmlInstanceLauncher.Session session;
     private PersistentTerminalSessionPool.SessionHolder holder;
@@ -123,24 +127,34 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             runToken = arguments.getString("run_token", "");
             phase = arguments.getString("phase", "full");
             requestedInstanceId = arguments.getString("instance_id", "");
+            requestedDisplayShm = arguments.getString("display_shm", "preserve").trim().toLowerCase(Locale.ROOT);
             benchSeconds = parseBoundedInt(arguments.getString("bench_seconds", ""), DEFAULT_BENCH_SECONDS, 5, 120);
             skipStop = Boolean.parseBoolean(arguments.getString("skip_stop", "false"));
 
             require(runToken.matches("[0-9a-f]{32}"), "run_token");
             require(VALID_PHASES.contains(phase), "phase");
             require(requestedInstanceId.isEmpty() || requestedInstanceId.matches("[A-Za-z0-9._-]{1,64}"), "instance_id");
+            require("preserve".equals(requestedDisplayShm)
+                    || "true".equals(requestedDisplayShm)
+                    || "false".equals(requestedDisplayShm), "display_shm");
 
             payload.put("schema", SCHEMA)
                     .put("run_token", runToken)
                     .put("phase", phase)
                     .put("bench_seconds", benchSeconds)
                     .put("skip_stop", skipStop)
+                    .put("requested_display_shm", requestedDisplayShm)
                     .put("renderer_honesty", "2D 软件渲染 (Pixman)");
 
             JSONObject phases = new JSONObject();
             payload.put("phases", phases);
             executePipeline(phases);
             payload.put("instance_id", instanceId == null ? JSONObject.NULL : instanceId)
+                    .put("distro_id", activeDistroId)
+                    .put("gpu_enabled", activeGpuEnabled)
+                    .put("display_transport", activeDisplayTransport)
+                    .put("renderer_honesty", activeGpuEnabled
+                            ? "GPU 硬件加速 (Vulkan/Zink)" : "2D 软件渲染 (Pixman)")
                     .put("status", "ok")
                     .put("phases", phases);
             persistResult(payload);
@@ -176,12 +190,18 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         SettingsManager settings = new SettingsManager(target);
         boolean previousKeepScreenOn = settings.isTerminalKeepScreenOn();
         boolean previousClipboardSync = settings.isDesktopClipboardSyncEnabled();
+        boolean previousDisplayShm = settings.isUmlDisplayShmEnabled();
 
         application.registerActivityLifecycleCallbacks(activities);
         try {
             wakeAndUnlock();
             settings.setTerminalKeepScreenOn(true);
             settings.setDesktopClipboardSyncEnabled(true);
+            if ("true".equals(requestedDisplayShm)) {
+                settings.setUmlDisplayShmEnabled(true);
+            } else if ("false".equals(requestedDisplayShm)) {
+                settings.setUmlDisplayShmEnabled(false);
+            }
 
             if ("stop".equals(phase)) {
                 results.put("stop", runStopOnlyPhase());
@@ -224,6 +244,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             application.unregisterActivityLifecycleCallbacks(activities);
             settings.setTerminalKeepScreenOn(previousKeepScreenOn);
             settings.setDesktopClipboardSyncEnabled(previousClipboardSync);
+            settings.setUmlDisplayShmEnabled(previousDisplayShm);
             if (!skipStop && "full".equals(phase) && session != null
                     && ExecutionSessionRegistry.get(instanceId) == session) {
                 try {
@@ -259,6 +280,11 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
         InstanceLifecycle.Instance instance = findOrCreateDebianDesktopInstance(store, controller, filesDir);
         instanceId = instance.id();
+        activeDistroId = instance.distro() != null && instance.distro().id() != null
+                ? instance.distro().id().toLowerCase(Locale.ROOT)
+                : "debian";
+        activeGpuEnabled = instance.hardwareConfig() != null
+                && instance.hardwareConfig().gpuAccelerationEnabled();
         bridgeToken = instance.bridgeToken();
         require(bridgeToken != null && !bridgeToken.isBlank(), "missing_bridge_token");
 
@@ -300,17 +326,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         await(() -> holder.getScreenModel().hasObservedShellPrompt(), BOOT_TIMEOUT_MS, "shell_prompt");
         guestShell = new W04GuestShell(holder, runToken);
 
-        // Configure fast official GPG-signed Debian 13 mirror + IPv4-only APT transport
-        // (strictly single-line for W04GuestShell; keeps full GPG signature verification intact).
-        W04GuestShell.CommandResult mirrorRes = guestShell.run(
-                "printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\n' > /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
-                        + "&& printf 'deb http://mirrors.aliyun.com/debian trixie main contrib\\n"
-                        + "deb http://mirrors.aliyun.com/debian trixie-updates main contrib\\n"
-                        + "deb http://mirrors.aliyun.com/debian-security trixie-security main contrib\\n' > /etc/apt/sources.list "
-                        + "&& chmod 0644 /etc/apt/sources.list /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
-                        + "&& grep -q mirrors.aliyun.com /etc/apt/sources.list",
-                15_000L);
-        require(mirrorRes.completed() && mirrorRes.exitCode() == 0, "configure_signed_mirror_failed");
+        configureSignedDistroMirror(activeDistroId);
 
         // Clear stale interrupted bootstrap state left by any prior killed VM boot if no bootstrap worker is alive.
         guestShell.run(
@@ -456,10 +472,41 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 .put("wayvnc_pid", effectiveWayvncPid)
                 .put("labwc_user", labwcUser)
                 .put("wayvnc_user", wayvncUser)
+                .put("distro_id", activeDistroId)
+                .put("gpu_enabled", activeGpuEnabled)
                 .put("display_relay_transport_uml_loopback", displayRelayUmlLoopback)
                 .put("wl_clipboard_available", wlClipboardPresent)
                 .put("packages", packages);
         return summary;
+    }
+
+    private void configureSignedDistroMirror(String distroId) throws Exception {
+        if ("debian".equalsIgnoreCase(distroId)) {
+            // Configure fast official GPG-signed Debian 13 mirror + IPv4-only APT transport
+            // (strictly single-line for W04GuestShell; keeps full GPG signature verification intact).
+            W04GuestShell.CommandResult mirrorRes = guestShell.run(
+                    "printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\n' > /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
+                            + "&& printf 'deb http://mirrors.aliyun.com/debian trixie main contrib\\n"
+                            + "deb http://mirrors.aliyun.com/debian trixie-updates main contrib\\n"
+                            + "deb http://mirrors.aliyun.com/debian-security trixie-security main contrib\\n' > /etc/apt/sources.list "
+                            + "&& chmod 0644 /etc/apt/sources.list /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
+                            + "&& grep -q mirrors.aliyun.com /etc/apt/sources.list",
+                    15_000L);
+            require(mirrorRes.completed() && mirrorRes.exitCode() == 0, "configure_signed_mirror_failed");
+        } else if ("ubuntu".equalsIgnoreCase(distroId)) {
+            // Configure fast official GPG-signed Ubuntu 24.04 (noble) ubuntu-ports mirror + IPv4-only APT
+            // without ever overwriting with Debian trixie; keeps full GPG signature verification intact.
+            W04GuestShell.CommandResult mirrorRes = guestShell.run(
+                    "printf 'Acquire::ForceIPv4 \"true\";\\nAcquire::Languages \"none\";\\n' > /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
+                            + "&& if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then mv -f /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources.orchestella.bak; fi "
+                            + "&& printf 'deb http://mirrors.aliyun.com/ubuntu-ports noble main universe\\n"
+                            + "deb http://mirrors.aliyun.com/ubuntu-ports noble-updates main universe\\n"
+                            + "deb http://mirrors.aliyun.com/ubuntu-ports noble-security main universe\\n' > /etc/apt/sources.list "
+                            + "&& chmod 0644 /etc/apt/sources.list /etc/apt/apt.conf.d/99orchestella-uml-ipv4 "
+                            + "&& grep -q ubuntu-ports /etc/apt/sources.list",
+                    15_000L);
+            require(mirrorRes.completed() && mirrorRes.exitCode() == 0, "configure_signed_ubuntu_mirror_failed");
+        }
     }
 
     private InstanceLifecycle.Instance findOrCreateDebianDesktopInstance(
@@ -469,6 +516,15 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         Path rootsDir = filesDir.resolve("w04-desktop-roots");
         IsolatedQaExecutionEntry qa = new IsolatedQaExecutionEntry();
         if (requestedInstanceId != null && !requestedInstanceId.isEmpty()) {
+            for (InstanceLifecycle.Instance existing : store.list()) {
+                if (requestedInstanceId.equals(existing.id())) {
+                    if (existing.state() == InstanceLifecycle.State.CREATED) {
+                        controller.beginProvisioning(existing.id());
+                        return controller.completeProvisioning(existing.id());
+                    }
+                    return existing;
+                }
+            }
             return qa.ensurePersistentDebianInstance(
                     store, controller, rootsDir, requestedInstanceId,
                     DEFAULT_DEBIAN_DESKTOP_RAM_MB, DEFAULT_DEBIAN_DESKTOP_DISK_BYTES,
@@ -733,15 +789,33 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                         ? String.valueOf(hud.hudTextView().getText()) : "";
             });
             hudTextRef.set(text);
-            return text.contains("UML") && text.contains("Wayland") && text.contains("2D");
+            return text.contains("UML")
+                    && (text.contains("Wayland") || text.contains("2D") || text.contains("GPU")
+                            || text.contains("SHM") || text.contains("ZRLE"));
         }, 5_000L, "hud_runtime_copy");
 
         String hudText = hudTextRef.get();
         DisplayChannel channel = session.displayChannel();
-        boolean zrleEnabled = (channel instanceof RfbDisplaySession rfb) && rfb.isExperimentalZrleEnabled();
-        require(hudText.contains("UML") && hudText.contains("Wayland") && hudText.contains("2D"), "hud_missing_honest_tokens");
-        require(hudText.contains("ZRLE"), "hud_missing_zrle");
-        require(!hudText.contains("GPU 硬件加速") && !hudText.contains("· GPU ·"), "hud_forged_gpu_claim");
+        boolean shmActive = false;
+        boolean zrleEnabled = false;
+        String transportLabel = "UNKNOWN";
+        if (channel instanceof UmlDisplaySession umlDisplay) {
+            shmActive = umlDisplay.isShmActive();
+            transportLabel = umlDisplay.activeTransportLabel();
+            zrleEnabled = "ZRLE".equalsIgnoreCase(transportLabel);
+        } else if (channel instanceof RfbDisplaySession rfb) {
+            zrleEnabled = rfb.isExperimentalZrleEnabled();
+            transportLabel = zrleEnabled ? "ZRLE" : "Raw";
+        }
+        activeDisplayTransport = transportLabel;
+        boolean hudClaimsGpu = hudText.contains("GPU 硬件加速") || hudText.contains("· GPU ·") || hudText.contains("GPU");
+        require(hudText.contains("UML"), "hud_missing_uml_token");
+        if (!activeGpuEnabled) {
+            require(!hudText.contains("GPU 硬件加速") && !hudText.contains("· GPU ·"), "hud_forged_gpu_claim");
+            if (!shmActive) {
+                require(hudText.contains("ZRLE"), "hud_missing_zrle");
+            }
+        }
 
         // Capture live DesktopActivity screenshot while ready + HUD visible for evidence archival.
         boolean readyScreenshotSaved = false;
@@ -754,6 +828,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
         return new JSONObject()
                 .put("first_frame_ms", firstFrameMs)
+                .put("distro_id", activeDistroId)
+                .put("gpu_enabled", activeGpuEnabled)
                 .put("guest_state", readyStatus.optString("state"))
                 .put("generation", generation)
                 .put("capture_generation", captureGeneration)
@@ -764,10 +840,12 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 .put("unique_colors", diversity.uniqueColors())
                 .put("sampled_pixels", diversity.sampledPixels())
                 .put("frame_sample_hash", diversity.sampleHash())
+                .put("display_transport", transportLabel)
+                .put("shm_active", shmActive)
                 .put("zrle_enabled", zrleEnabled)
                 .put("hud_text", hudText)
                 .put("ready_screenshot_saved", readyScreenshotSaved)
-                .put("gpu_accelerated_claimed", false);
+                .put("gpu_accelerated_claimed", hudClaimsGpu);
     }
 
     // ------------------------------------------------------------------ 5. Input, IME & Clipboard

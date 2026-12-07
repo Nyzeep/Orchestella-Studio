@@ -1907,6 +1907,101 @@ class ProfileContracts(unittest.TestCase):
         self.assertIn('"0.3.0"', commands)
         self.assertNotIn('"0.8.3"', commands)
 
+    def test_bootstrap_python_allows_ubuntu2404_desktop_only_on_uml(self):
+        runner = FEATURES / "tests/fake-runner.py"
+        os.chmod(runner, 0o755)
+
+        def run_bootstrap(action):
+            res = subprocess.run(
+                ["bash", str(FEATURES / "bootstrap-python.sh"),
+                 "--test-root", self.root.as_posix(),
+                 "--test-runner", runner.as_posix(),
+                 action, "desktop-labwc"],
+                capture_output=True, text=True, timeout=5,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+            self.assertEqual("", res.stderr)
+            return res.returncode, json.loads(res.stdout)
+
+        # Non-UML Ubuntu 24.04 desktop-labwc must still fail closed with unsupported-distro.
+        (self.root / "etc/os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8", newline="\n")
+        (self.root / "var/lib/orchestella/provision/state").write_text(
+            "version=2\nstatus=ready\n", encoding="utf-8", newline="\n"
+        )
+        rc, started = run_bootstrap("start")
+        self.assertEqual(0, rc, started)
+        deadline = time.monotonic() + 5
+        state = None
+        while time.monotonic() < deadline:
+            _, state = run_bootstrap("status")
+            if state["state"] == "failed":
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(state)
+        self.assertEqual("failed", state["state"], state)
+        self.assertEqual("unsupported-distro", state["reason"], state)
+        self.assertEqual("bootstrap", state["phase"], state)
+        self.assertFalse((self.root / "commands.jsonl").exists())
+
+        # UML Ubuntu 24.04 (runtime=uml in provision/state) must bootstrap python3 and hand off cleanly.
+        self.setUp()
+        self._configure_uml_baseline("ubuntu", "24.04")
+        rc, started = run_bootstrap("start")
+        self.assertEqual(0, rc, started)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text(encoding="utf-8").splitlines()]
+        bootstrap = next(cmd for cmd in commands if "install" in cmd and cmd[-1] == "python3")
+        self.assertIn("APT::Get::AllowUnauthenticated=false", bootstrap)
+
+    def test_desktop_compositor_unit_selects_labwc_startup_or_session_flag(self):
+        unit_rel = "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service"
+
+        # Ubuntu 24.04 (labwc 0.7.1) defaults to -s (--startup), never invalid -S.
+        self._configure_uml_baseline("ubuntu", "24.04")
+        rc, accepted = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, accepted)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        ubuntu_unit = (self.root / unit_rel).read_text(encoding="utf-8")
+        guest_home = "/" + "home" + "/orchestella"
+        self.assertIn(
+            f"/usr/bin/labwc -C {guest_home}/.config/labwc -s '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
+            ubuntu_unit,
+        )
+        self.assertNotIn(" -S ", ubuntu_unit)
+
+        # Explicit labwc_supports_session=True overrides fallback to -S on start rewrite.
+        self.fixture(labwc_supports_session=True)
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        rewritten_unit = (self.root / unit_rel).read_text(encoding="utf-8")
+        self.assertIn(" -S '", rewritten_unit)
+        self.assertNotIn(" -s '", rewritten_unit)
+
+        # Debian 13 (labwc 0.8.x) keeps -S by default.
+        self.setUp()
+        self._configure_uml_baseline("debian", "13")
+        rc, accepted = self.ctl("install", "desktop-labwc")
+        self.assertEqual(0, rc, accepted)
+        installed = self.wait("desktop-labwc", {"installed", "failed"}, require_inactive=True)
+        self.assertEqual("installed", installed["state"], installed)
+        debian_unit = (self.root / unit_rel).read_text(encoding="utf-8")
+        self.assertIn(" -S '", debian_unit)
+        self.assertNotIn(" -s '", debian_unit)
+
+        # Explicit labwc_supports_session=False on Debian 13 switches unit to -s.
+        self.fixture(labwc_supports_session=False)
+        rc, started = self.ctl("start", "desktop-labwc")
+        self.assertEqual(0, rc, started)
+        awaiting = self.wait("desktop-labwc", {"awaiting-frame", "failed"}, require_inactive=True)
+        self.assertEqual("awaiting-frame", awaiting["state"], awaiting)
+        debian_rewritten = (self.root / unit_rel).read_text(encoding="utf-8")
+        self.assertIn(" -s '", debian_rewritten)
+        self.assertNotIn(" -S '", debian_rewritten)
+
     def _plant_vulkan_icd(self, filename="orchestella_icd.json", libname="libvulkan_orchestella.so"):
         vk_dir = self.root / "etc/orchestella/vulkan"
         vk_dir.mkdir(parents=True, exist_ok=True)
