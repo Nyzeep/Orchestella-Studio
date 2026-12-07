@@ -87,6 +87,12 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     public synchronized boolean connect(RfbDisplayChannel.InputCapabilities capabilities, boolean force) {
+        return connect(capabilities, force, (String) null);
+    }
+
+    /** Connects an RFB stream bound to a STATUS-verified guest capture generation. */
+    public synchronized boolean connect(RfbDisplayChannel.InputCapabilities capabilities, boolean force,
+            String boundCaptureGeneration) {
         boolean forceRaw = BuildConfig.IS_ISOLATED_QA_BUILD && DesktopEntryPolicy.isQaForceRawFallbackEnabled();
         boolean useZrle = !forceRaw
                 && (defaultZrleEnabled
@@ -94,11 +100,16 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
         RfbDisplayChannel.Options options = (useZrle || defaultExtendedClipboardEnabled)
                 ? new RfbDisplayChannel.Options(64, 15_000, 30_000, useZrle, defaultExtendedClipboardEnabled)
                 : RfbDisplayChannel.Options.DEFAULT;
-        return connect(capabilities, force, options);
+        return connect(capabilities, force, options, boundCaptureGeneration);
     }
 
     public synchronized boolean connect(RfbDisplayChannel.InputCapabilities capabilities, boolean force,
             RfbDisplayChannel.Options options) {
+        return connect(capabilities, force, options, null);
+    }
+
+    public synchronized boolean connect(RfbDisplayChannel.InputCapabilities capabilities, boolean force,
+            RfbDisplayChannel.Options options, String boundCaptureGeneration) {
         if (closed) return false;
         if (!force && stream != null && stream.isConnected()) return true;
         latestFrame = null;
@@ -118,6 +129,7 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
         }
         RfbDisplayChannel.Options resolvedOptions =
                 options != null ? options : RfbDisplayChannel.Options.DEFAULT;
+        final String streamGeneration = boundCaptureGeneration;
         RfbDisplayChannel next = new RfbDisplayChannel(connector, token, capabilities, resolvedOptions);
         stream = next;
         next.addStateListener((state, detail) -> {
@@ -131,12 +143,15 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
             }
         });
         next.registerFrameListener(frame -> {
+            FrameData emitted = (streamGeneration != null && frame != null && frame.captureGeneration() == null)
+                    ? frame.withCaptureGeneration(streamGeneration)
+                    : frame;
             long frameCount = 0L;
             synchronized (this) {
                 if (stream != next || closed) return;
-                latestFrame = frame;
-                width = frame.width();
-                height = frame.height();
+                latestFrame = emitted;
+                width = emitted.width();
+                height = emitted.height();
                 totalReceivedFrames.incrementAndGet();
                 if (BuildConfig.IS_ISOLATED_QA_BUILD) {
                     frameCount = next.statistics().frames();
@@ -147,7 +162,7 @@ public final class RfbDisplaySession implements DisplayChannel, DisplayControl {
             }
             for (FrameListener listener : frames) {
                 if (stream != next || closed) break;
-                listener.onFrameAvailable(frame);
+                listener.onFrameAvailable(emitted);
             }
         });
         next.registerClipboardListener(text -> {

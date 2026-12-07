@@ -135,6 +135,7 @@ public interface DisplayChannel extends AutoCloseable {
         private final ByteBuffer directBuffer;
         private final long frameId;
         private final long timestampNs;
+        private final String captureGeneration;
         private final int dirtyX;
         private final int dirtyY;
         private final int dirtyWidth;
@@ -214,6 +215,7 @@ public interface DisplayChannel extends AutoCloseable {
             this.directBuffer = null;
             this.frameId = frameId;
             this.timestampNs = timestampNs;
+            this.captureGeneration = null;
             this.dirtyX = dirtyX;
             this.dirtyY = dirtyY;
             this.dirtyWidth = dirtyWidth;
@@ -261,6 +263,7 @@ public interface DisplayChannel extends AutoCloseable {
             this.directBuffer = sliced.asReadOnlyBuffer();
             this.frameId = frameId;
             this.timestampNs = timestampNs;
+            this.captureGeneration = null;
             this.dirtyX = dirtyX;
             this.dirtyY = dirtyY;
             this.dirtyWidth = dirtyWidth;
@@ -270,6 +273,44 @@ public interface DisplayChannel extends AutoCloseable {
             this.seqlockBaseAddress = seqlockBaseAddress;
             this.seqlockSeqOffset = seqlockSeqOffset;
             this.seqlockExpectedSeq = seqlockExpectedSeq;
+        }
+
+        private FrameData(FrameData frame, String captureGeneration) {
+            this.width = frame.width;
+            this.height = frame.height;
+            this.stride = frame.stride;
+            this.format = frame.format;
+            this.data = frame.data;
+            this.directBuffer = frame.directBuffer;
+            this.frameId = frame.frameId;
+            this.timestampNs = frame.timestampNs;
+            this.captureGeneration = captureGeneration;
+            this.dirtyX = frame.dirtyX;
+            this.dirtyY = frame.dirtyY;
+            this.dirtyWidth = frame.dirtyWidth;
+            this.dirtyHeight = frame.dirtyHeight;
+            this.readPin = frame.readPin;
+            this.mappedReadAccess = frame.mappedReadAccess;
+            this.seqlockBaseAddress = frame.seqlockBaseAddress;
+            this.seqlockSeqOffset = frame.seqlockSeqOffset;
+            this.seqlockExpectedSeq = frame.seqlockExpectedSeq;
+        }
+
+        /** Binds the producer's verified capture generation while retaining the pixel backing. */
+        public FrameData withCaptureGeneration(String generation) {
+            Objects.requireNonNull(generation, "generation");
+            if (captureGeneration == null) {
+                return new FrameData(this, generation);
+            }
+            if (!captureGeneration.equals(generation)) {
+                throw new IllegalStateException("a captured frame cannot change generation");
+            }
+            return this;
+        }
+
+        /** Capture generation supplied by the transport, or null for an untagged frame. */
+        public String captureGeneration() {
+            return captureGeneration;
         }
 
         /**
@@ -614,12 +655,14 @@ public interface DisplayChannel extends AutoCloseable {
                     && format == that.format
                     && frameId == that.frameId
                     && timestampNs == that.timestampNs
+                    && Objects.equals(captureGeneration, that.captureGeneration)
                     && asReadOnlyBuffer().equals(that.asReadOnlyBuffer());
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(width, height, stride, format, frameId, timestampNs);
+            int result = Objects.hash(width, height, stride, format, frameId, timestampNs,
+                    captureGeneration);
             result = 31 * result + pixelBytesHashCode();
             return result;
         }

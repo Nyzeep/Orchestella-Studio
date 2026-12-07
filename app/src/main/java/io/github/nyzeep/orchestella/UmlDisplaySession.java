@@ -255,7 +255,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         closeActiveShmLocked();
         latestFrame = null;
         activeTransport = ActiveTransport.RFB;
-        boolean ok = rfbFallback.connect(capabilities, force);
+        boolean ok = rfbFallback.connect(capabilities, force, expectedGeneration);
         message = rfbFallback.message();
         notifyStateListeners(rfbFallback.state(), message);
         return ok;
@@ -286,7 +286,10 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         if (!UmlShmRingFormat.isValidGeneration(generation)) {
             return;
         }
-        this.expectedGeneration = generation;
+        if (!generation.equals(this.expectedGeneration)) {
+            this.expectedGeneration = generation;
+            latestFrame = null;
+        }
         UmlShmDisplayChannel current = activeShm;
         if (current != null && activeTransport == ActiveTransport.SHM && !closed) {
             current.updateExpectedGeneration(generation);

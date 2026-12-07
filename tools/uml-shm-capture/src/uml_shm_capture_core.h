@@ -67,6 +67,7 @@ typedef struct UmlShmRingWriter {
     UmlRect            slot_accum_damage[UML_SHM_MAX_SLOTS];
     bool               slot_needs_full[UML_SHM_MAX_SLOTS];
     UmlShmGlobalHeader global_hdr;
+    bool               generation_pending;
     bool               initialized;
 } UmlShmRingWriter;
 

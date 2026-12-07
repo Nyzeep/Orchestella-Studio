@@ -117,10 +117,22 @@ public interface ExecutionSession {
     /** Notifies the display session of a verified 32-char lowercase hex guest generation. */
     default void onDisplayGenerationObserved(String generation) {}
 
+    /** True if the display can apply the verified capture generation on its current stream. */
+    default boolean canUpdateCaptureOnLiveStream() { return false; }
+
+    /** True if the transport binds each frame to trusted guest capture evidence. */
+    default boolean requiresVerifiedCaptureGeneration() { return false; }
+
+    /** Nonzero identity of the currently authenticated local transport, if available. */
+    default long desktopTransportEpoch() { return 0L; }
+
     default String displayStatus() { return "显示数据面不可用"; }
 
     /** Records whether the guest desktop feature profile is installed/ready for this session. */
     default void markDesktopFeatureReady(boolean ready) {}
+
+    /** Applies verified guest audio relay readiness to the per-instance relay. */
+    default void observeDesktopAudioRelay(boolean ready) {}
 
     interface ServiceForward extends AutoCloseable {
         int hostPort();
