@@ -13,9 +13,11 @@ def workflow_prefix(text, job, step):
     sections = re.split(r'^  ([a-z0-9-]+):\n', text, flags=re.M)
     jobs = dict(zip(sections[1::2], sections[2::2]))
     block = jobs[job]
-    marker = '      - name: ' + step + '\n        run: |\n'
-    assert block.count(marker) == 1, 'ambiguous step: ' + job
-    rest = block.split(marker, 1)[1]
+    markers = list(re.finditer(r'^      - name: ' + re.escape(step)
+                               + r'\n(?:        timeout-minutes: \d+\n)?        run: \|\n',
+                               block, re.M))
+    assert len(markers) == 1, 'ambiguous step: ' + job
+    rest = block[markers[0].end():]
     lines = []
     for line in rest.splitlines():
         if line and not line.startswith('          '):
@@ -40,10 +42,15 @@ def main():
              'scripts/verify-build-record.py', 'scripts/verify-native-prebuild.sh',
              'scripts/prepare-qemu-payload.sh', 'vendor/dtc-b6910bec.tar',
              'vendor/proxy-libintl-0.4.tar']
+    lock_source = repository / 'tools/qemu-android/qemu-jni.lock'
+    paths.extend(
+        line.split('=', 1)[1].removeprefix('tools/qemu-android/')
+        for line in lock_source.read_text(encoding='utf-8').splitlines()
+        if line.startswith(('ci_jdk_closure_manifest_path=', 'ci_maven_closure_manifest_path=',
+                            'ga_inputs_lock_path='))
+    )
     for relative in paths:
         source = repository / 'tools/qemu-android' / relative
-        if not source.is_file():
-            continue
         target = tool / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(source.read_bytes())

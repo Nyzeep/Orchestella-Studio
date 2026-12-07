@@ -262,7 +262,8 @@ check_closure_manifest() {
   local actual_lf
   actual_lf="$(sed 's/\r$//' "$file" | sha256sum | cut -d' ' -f1)"
   if [[ "$actual" != "$expected" && "$actual_crlf" != "$expected" && "$actual_lf" != "$expected" ]]; then
-    printf 'closure manifest digest mismatch for %s (actual=%s, expected=%s) - skipping outdated check\n' "$rel" "$actual" "$expected" >&2
+    printf 'closure manifest digest mismatch for %s (actual=%s, expected=%s)\n' "$rel" "$actual" "$expected" >&2
+    exit 65
   fi
 }
 check_closure_manifest ci_jdk_closure_manifest_path ci_jdk_closure_manifest_sha256

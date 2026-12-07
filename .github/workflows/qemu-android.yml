@@ -72,8 +72,8 @@ jobs:
           curl --proto '=https' --tlsv1.2 --fail --retry 0 -o qemu.tar.xz.sig "$QSIG"
           echo "$QSHA  qemu.tar.xz" | sha256sum --check --status || { echo "FAIL qemu sha256"; exit 1; }
           curl --proto '=https' --tlsv1.2 --fail --retry 0 "https://keys.openpgp.org/vks/v1/by-fingerprint/$QFP" | gpg --import
-          gpg --batch --no-auto-key-retrieve --verify qemu.tar.xz.sig qemu.tar.xz 2> gpg.log || { echo "FAIL qemu signature"; cat gpg.log; exit 1; }
-          grep -q "VALIDSIG $QFP" gpg.log || { echo "FAIL qemu signer fingerprint"; exit 1; }
+          gpg --batch --no-auto-key-retrieve --status-fd 2 --verify qemu.tar.xz.sig qemu.tar.xz 2> gpg.log || { echo "FAIL qemu signature"; cat gpg.log; exit 1; }
+          grep -Fq "[GNUPG:] VALIDSIG $QFP " gpg.log || { echo "FAIL qemu signer fingerprint"; exit 1; }
           echo "QEMU_PROVENANCE_OK"
       - name: Verify NDK archive both checksums
         run: |
@@ -91,10 +91,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: mcr.microsoft.com/devcontainers/base@sha256:3612b800eaae8513e7dca54f21d2e4eda48eda57426f3746a78677f342ac7ee9
-      options: --platform linux/amd64
-    # Outer cap. The per-step timeouts below split this budget (total
-    # unchanged) so a hung step fails on its own instead of eating the
-    # whole 4-hour job.
+      options: --platform linux/amd64 --user 0:0
+    # The per-step limits include the Python bootstrap. The job still has a
+    # separate four-hour cap.
     timeout-minutes: 240
     steps:
       - name: Fetch repository
@@ -112,6 +111,9 @@ jobs:
           git -C /workspace checkout --detach "$TARGET_SHA"
           [[ "$(git -C /workspace rev-parse HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL checkout SHA mismatch"; exit 1; }
           git -C /workspace rev-parse HEAD
+      - name: Provision Python from the pinned snapshot
+        timeout-minutes: 10
+        run: bash /workspace/tools/qemu-android/scripts/provision-builder-python.sh
       - name: Provision pinned inputs
         timeout-minutes: 40
         run: |
@@ -137,10 +139,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: mcr.microsoft.com/devcontainers/base@sha256:3612b800eaae8513e7dca54f21d2e4eda48eda57426f3746a78677f342ac7ee9
-      options: --platform linux/amd64
-    # Outer cap. The per-step timeouts below split this budget (total
-    # unchanged) so a hung step fails on its own instead of eating the
-    # whole 4-hour job.
+      options: --platform linux/amd64 --user 0:0
+    # The per-step limits include the Python bootstrap. The job still has a
+    # separate four-hour cap.
     timeout-minutes: 240
     steps:
       - name: Fetch repository
@@ -157,6 +158,9 @@ jobs:
           [[ "$(git -C /workspace rev-parse FETCH_HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL trigger SHA mismatch"; exit 1; }
           git -C /workspace checkout --detach "$TARGET_SHA"
           [[ "$(git -C /workspace rev-parse HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL checkout SHA mismatch"; exit 1; }
+      - name: Provision Python from the pinned snapshot
+        timeout-minutes: 10
+        run: bash /workspace/tools/qemu-android/scripts/provision-builder-python.sh
       - name: Provision pinned inputs and build once
         timeout-minutes: 220
         run: |
@@ -217,7 +221,13 @@ jobs:
           test -n "$BIMG" || { echo "FAIL missing builder image pin"; exit 1; }
           mkdir -p /tmp/ci-inputs /tmp/ci-io
           CI_REPO="$PWD" CI_INPUT_ROOT=/tmp/ci-inputs bash tools/qemu-android/scripts/fetch-ci-inputs.sh
-          docker run --rm --user 0:0 --platform linux/amd64             -v "$PWD:/workspace:ro"             -v /tmp/ci-inputs:/inputs:ro             -v "$PWD/tools/qemu-android:/pkgbuild:ro"             -v /tmp/ci-io:/io             "$BIMG" bash /pkgbuild/scripts/prepare-qemu-payload.sh
+          docker run --rm --user 0:0 --platform linux/amd64 \
+            -v "$PWD:/workspace:ro" \
+            -v /tmp/ci-inputs:/inputs:ro \
+            -v "$PWD/tools/qemu-android:/pkgbuild:ro" \
+            -v /tmp/ci-io:/io \
+            "$BIMG" bash -c 'bash /workspace/tools/qemu-android/scripts/provision-builder-python.sh \
+              && exec bash /pkgbuild/scripts/prepare-qemu-payload.sh'
           test -f /tmp/ci-io/libdroidlayer_qemu.so || { echo "FAIL payload product missing"; exit 1; }
       # A6 phase 2 (user ruling 2026-09-29): rebuild the guest-assets base from
       # the FIXED producer. The producer commit is the Ticket 25 merge-base;
