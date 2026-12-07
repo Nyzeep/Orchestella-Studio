@@ -64,6 +64,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -591,15 +592,12 @@ class WizardController(
         if (!model.tryBeginCreation()) return
         creationPreflight = umlPreflightFacts
         val creationHardware = model.hardwareConfig.withCpuCores(hardwareUi.cpuCores)
-        liveCreationPhase = CreationPhase.Fetching
+        liveCreationPhase = CreationPhase.CheckingInput
         liveCreationStatus = CreationStatusFacts(
-            statusLine = context.getString(
-                R.string.wizard_download_status_fetching,
-                manifest.id().replaceFirstChar { it.uppercase() },
-            ),
+            statusLine = context.getString(R.string.wizard_checking_cached_input),
             progressPercent = null,
-            speedEtaLine = context.getString(R.string.wizard_download_connecting),
-            mirrorLine = context.getString(R.string.wizard_download_mirror_pending),
+            speedEtaLine = null,
+            mirrorLine = null,
         )
         render()
         launchCreationPipeline(manifest, strategyUi, creationHardware, stagedUml)
@@ -626,20 +624,28 @@ class WizardController(
                         UmlKernelAssets.sha256Hex(targetPath.toFile())
                             .equals(manifest.sha256(), ignoreCase = true)
                 }
-                if (alreadyStagedVerified) {
-                    liveCreationStatus = liveCreationStatus?.copy(
-                        speedEtaLine = "已验证本地发行版镜像（SHA-256 命中）",
-                        mirrorLine = "镜像节点：本地已暂存种子",
+                if (!alreadyStagedVerified) {
+                    liveCreationPhase = CreationPhase.Fetching
+                    liveCreationStatus = CreationStatusFacts(
+                        statusLine = context.getString(
+                            R.string.wizard_download_status_fetching,
+                            manifest.id().replaceFirstChar { it.uppercase() },
+                        ),
+                        progressPercent = null,
+                        speedEtaLine = context.getString(R.string.wizard_download_connecting),
+                        mirrorLine = context.getString(R.string.wizard_download_mirror_pending),
                     )
                     render()
-                } else {
                     val mirrors = DistroMirrorCatalog.mirrorsFor(manifest)
                     val engine = ResilientDownloadEngine()
                     // 先排序后拉第一字节：目录是 CN-first，VPN 用户不该陪死节点耗时间。
                     val ranked = withContext(Dispatchers.IO) { MirrorHealthProbe.rankMirrors(mirrors) }
                     liveCreationStatus = liveCreationStatus?.copy(
                         speedEtaLine = context.getString(R.string.wizard_download_probing, mirrors.size),
-                        mirrorLine = "镜像节点：${ranked.firstOrNull() ?: "--"}",
+                        mirrorLine = context.getString(
+                            R.string.wizard_download_mirror_info,
+                            ranked.firstOrNull()?.let(::mirrorHost) ?: "--",
+                        ),
                     )
                     render()
                     withContext(Dispatchers.IO) {
@@ -647,9 +653,13 @@ class WizardController(
                     }
                 }
                 liveCreationPhase = CreationPhase.Provisioning
-                liveCreationStatus = liveCreationStatus?.copy(
+                liveCreationStatus = CreationStatusFacts(
                     statusLine = context.getString(R.string.wizard_provisioning_info),
                     progressPercent = null,
+                    speedEtaLine = if (alreadyStagedVerified) {
+                        context.getString(R.string.wizard_uses_verified_cache)
+                    } else null,
+                    mirrorLine = null,
                 )
                 render()
                 withContext(Dispatchers.IO) {
@@ -662,6 +672,8 @@ class WizardController(
                 liveCreationStatus = null
                 toast(context.getString(R.string.wizard_created_toast))
                 callbacks.onCreated()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Exception) {
                 android.util.Log.e("Orchestella", "Wizard initialization failed", failure)
                 model.setCreating(false)

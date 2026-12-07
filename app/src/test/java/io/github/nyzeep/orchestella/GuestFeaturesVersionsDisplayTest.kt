@@ -19,6 +19,20 @@ import org.robolectric.annotation.Config
 class GuestFeaturesVersionsDisplayTest {
 
     @Test
+    fun labwcReportsFirstFrameWaitSeparatelyFromAConfirmedFrame() {
+        val payload = org.json.JSONObject(
+            """{"profile":"desktop-labwc","state":"awaiting-frame","phase":"host-frame-confirmation",
+                "reason":"awaiting-host-frame"}""",
+        )
+        val waiting = GuestFeaturesRecoveryPolicy.formatStatus(payload).first
+        assertTrue(waiting.startsWith("状态：等待手机显示首帧"))
+        assertFalse(waiting.contains("首帧已确认"))
+
+        payload.put("state", "ready").put("phase", "host-frame-confirmed").put("reason", "none")
+        assertTrue(GuestFeaturesRecoveryPolicy.formatStatus(payload).first.startsWith("状态：首帧已确认"))
+    }
+
+    @Test
     fun formatStatus_rendersDeterministicVersionsLineFromPayload() {
         val payload = org.json.JSONObject(
             """{"version":1,"profile":"docker-engine","state":"ready","installed":true,

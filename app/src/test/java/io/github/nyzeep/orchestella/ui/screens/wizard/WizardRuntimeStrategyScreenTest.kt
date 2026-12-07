@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
@@ -44,13 +45,47 @@ class WizardRuntimeStrategyScreenTest {
         compose.onNodeWithTag("wizard:next").assertIsEnabled().performClick()
 
         compose.onNodeWithTag("wizard:strategy-option:USER_MODE_KERNEL").assertIsSelected()
+        compose.onNodeWithText("首次开机后安装 labwc 桌面", substring = true).assertExists()
         compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").performClick()
         compose.onNodeWithText("QEMU 软件模拟").assertIsDisplayed()
+        compose.onNodeWithText("首次开机后安装 labwc 桌面", substring = true).assertDoesNotExist()
         compose.onNodeWithTag("wizard:create").assertIsEnabled()
 
         compose.onNodeWithTag("wizard:prev").performClick()
         compose.onNodeWithTag("wizard:next").performClick()
         compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").assertIsSelected()
+    }
+
+    @Test
+    fun basicGpuPreflightIsDistinctFromRunningHardwareAcceleration() {
+        val assessment = UmlGpuCapabilityEvaluator.Assessment(
+            true, true, UmlGpuCapabilityEvaluator.Tier.BASIC_3D, false, "", "",
+        )
+        val controller = PreviewController(
+            WizardQualifiedQaFixture.model(),
+            WizardQualifiedQaFixture.facts.copy(umlGpuCapability = assessment),
+        )
+        compose.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                WizardScreen(controller = controller, onExit = {})
+            }
+        }
+
+        compose.onNodeWithText("Vulkan 宿主预检通过 · 基础 3D 待验证").assertIsDisplayed()
+        compose.onNodeWithText("GPU 硬件加速 (Vulkan/Zink 基础 3D)").assertDoesNotExist()
+    }
+
+    @Test
+    fun waitingForDownloadIsVisibleWithoutScrollingTheSetupForm() {
+        compose.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                WizardScreen(
+                    controller = WizardScreenModelStub(WizardPreviewStates.creating),
+                    onExit = {},
+                )
+            }
+        }
+        compose.onNodeWithText("正在下载发行版…").assertIsDisplayed()
     }
 
     @Test

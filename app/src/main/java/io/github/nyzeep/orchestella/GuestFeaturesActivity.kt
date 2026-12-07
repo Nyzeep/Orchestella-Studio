@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
@@ -83,9 +84,15 @@ class GuestFeaturesActivity : AppCompatActivity() {
         setOe3HostContent {
             val session = capabilityVersion.let { ExecutionSessionRegistry.get(id) }
             val desktopRunning = session != null
-            val supportsRfb = session?.capabilityMatrix()?.supportsRfbDisplay() == true
+            val matrix = session?.capabilityMatrix()
+            val supportsRfb = matrix?.supportsRfbDisplay() == true
             val desktopEnabled = DesktopEntryPolicy.effectiveCanLaunchDesktop(desktopRunning, supportsRfb)
-            val desktopDisabledReason = stringResource(DesktopEntryPolicy.disabledReasonRes(desktopRunning))
+            val isolatedUmlDesktop = isIsolatedUmlDesktop(matrix)
+            val canEnableQaDesktop = !desktopEnabled && canOfferQaDesktopOptIn(session)
+            val desktopDisabledReason = stringResource(
+                if (isolatedUmlDesktop && !canEnableQaDesktop) R.string.guest_features_install_desktop_first
+                else DesktopEntryPolicy.disabledReasonRes(desktopRunning),
+            )
 
             GuestFeaturesScreen(
                 toolchainCommand = toolchainCommand,
@@ -93,7 +100,11 @@ class GuestFeaturesActivity : AppCompatActivity() {
                 statusMap = statusMap,
                 recoveryRequiredMap = recoveryRequiredMap,
                 busy = busy,
-                desktopEnabled = desktopEnabled,
+                desktopEnabled = desktopEnabled || canEnableQaDesktop,
+                desktopActionLabel = stringResource(
+                    if (canEnableQaDesktop) R.string.guest_features_enable_qa_desktop
+                    else R.string.guest_features_open_desktop,
+                ),
                 desktopDisabledReason = desktopDisabledReason,
                 onBack = ::finish,
                 onInsertCommand = {
@@ -109,9 +120,7 @@ class GuestFeaturesActivity : AppCompatActivity() {
                     Toast.makeText(this, "命令已复制", Toast.LENGTH_SHORT).show()
                 },
                 onAction = { action, profile -> request(action, profile) },
-                onOpenDesktop = {
-                    startActivity(DesktopLaunchIntent.create(this, id, token, false))
-                },
+                onOpenDesktop = ::openDesktop,
                 onOpenLocalEditor = {
                     startActivity(
                         Intent(this, LocalEditorActivity::class.java)
@@ -123,6 +132,31 @@ class GuestFeaturesActivity : AppCompatActivity() {
                     DualModeNavigation.navigateToTerminal(this, id, token)
                 },
             )
+        }
+    }
+
+    private fun isIsolatedUmlDesktop(matrix: FullLinuxContract.CapabilityMatrix?): Boolean =
+        BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE &&
+            matrix?.executionStrategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+            "desktop-labwc" in visibleProfiles
+
+    private fun canOfferQaDesktopOptIn(session: ExecutionSession?): Boolean =
+        session is UmlInstanceLauncher.Session && isIsolatedUmlDesktop(session.capabilityMatrix()) &&
+            session.hasReadyDesktopTransport()
+
+    private fun openDesktop() {
+        val activeSession = ExecutionSessionRegistry.get(id)
+        val supportsRfb = activeSession?.capabilityMatrix()?.supportsRfbDisplay() == true
+        if (!DesktopEntryPolicy.effectiveCanLaunchDesktop(activeSession != null, supportsRfb) &&
+            canOfferQaDesktopOptIn(activeSession)
+        ) {
+            DesktopEntryPolicy.setQaDesktopEntryEnabled(true)
+            capabilityVersion++
+        }
+        if (activeSession != null && ExecutionSessionRegistry.get(id) === activeSession &&
+            DesktopEntryPolicy.effectiveCanLaunchDesktop(true, activeSession.capabilityMatrix().supportsRfbDisplay())
+        ) {
+            startActivity(DesktopLaunchIntent.create(this, id, token, false))
         }
     }
 
@@ -141,6 +175,9 @@ class GuestFeaturesActivity : AppCompatActivity() {
     private fun request(action: String, selected: String?) {
         if (busy || worker.isShutdown) return
         val generation = requestGeneration.get()
+        val requestedId = id
+        val requestedSession = ExecutionSessionRegistry.get(requestedId)
+        val targets = if (selected == null) statusMap.keys.toList() else listOf(selected)
         busy = true
         worker.execute {
             val result = mutableMapOf<String, String>()
@@ -148,14 +185,13 @@ class GuestFeaturesActivity : AppCompatActivity() {
             var desktopReadyUpdate: Boolean? = null
             val offline = isHostOffline()
             try {
-                val client = ExecutionSessionRegistry.get(id)?.bridgeClient()
+                val client = requestedSession?.bridgeClient()
                     ?: throw IllegalStateException("实例未运行，请先返回终端启动实例")
                 if (!client.isReady) throw IllegalStateException("控制连接尚未认证，请在终端等待启动完成")
-                val targets = if (selected == null) statusMap.keys.toList() else listOf(selected)
                 targets.forEach { profile ->
                     if (isDestroyed ||
                         requestGeneration.get() != generation ||
-                        ExecutionSessionRegistry.get(id)?.bridgeClient() !== client ||
+                        ExecutionSessionRegistry.get(requestedId) !== requestedSession ||
                         !client.isReady
                     ) {
                         throw IllegalStateException("会话已变更，请返回终端重新连接")
@@ -184,24 +220,25 @@ class GuestFeaturesActivity : AppCompatActivity() {
                 }
             } catch (failure: Exception) {
                 val offlineHint = if (offline && action == "INSTALL") "（宿主网络离线）" else ""
-                val failedTargets = if (selected == null) statusMap.keys else setOf(selected)
-                failedTargets.forEach {
+                targets.forEach {
                     result[it] = (failure.message ?: "连接失败") + offlineHint
                     recoveryUpdates[it] = false
                 }
-                if ("desktop-labwc" in failedTargets) {
+                if ("desktop-labwc" in targets) {
                     desktopReadyUpdate = false
                 }
             }
             main.post {
                 if (!isDestroyed && requestGeneration.get() == generation) {
-                    result.forEach { (profile, text) -> statusMap[profile] = text }
-                    recoveryUpdates.forEach { (profile, needsRecovery) ->
-                        recoveryRequiredMap[profile] = needsRecovery
-                    }
-                    desktopReadyUpdate?.let { ready ->
-                        ExecutionSessionRegistry.get(id)?.markDesktopFeatureReady(ready)
-                        capabilityVersion++
+                    if (ExecutionSessionRegistry.get(requestedId) === requestedSession) {
+                        result.forEach { (profile, text) -> statusMap[profile] = text }
+                        recoveryUpdates.forEach { (profile, needsRecovery) ->
+                            recoveryRequiredMap[profile] = needsRecovery
+                        }
+                        desktopReadyUpdate?.let { ready ->
+                            requestedSession?.markDesktopFeatureReady(ready)
+                            capabilityVersion++
+                        }
                     }
                     busy = false
                 }
@@ -318,7 +355,13 @@ internal object GuestFeaturesRecoveryPolicy {
     fun installButtonLabel(needsRecovery: Boolean): String =
         if (needsRecovery) "清理并重试安装" else "安装/重试"
 
-    fun formatStatus(state: String, phase: String, reason: String, versionsLine: String? = null): Pair<String, Boolean> {
+    fun formatStatus(
+        state: String,
+        phase: String,
+        reason: String,
+        versionsLine: String? = null,
+        desktopProfile: Boolean = false,
+    ): Pair<String, Boolean> {
         val identityHint = if (reason in IDENTITY_REASONS) {
             "\n需要操作：请使用创建时配置的普通 Linux 用户。旧 root 实例可返回终端配置普通用户并显式设置身份；不会使用 root 替代或重置密码。"
         } else {
@@ -333,7 +376,31 @@ internal object GuestFeaturesRecoveryPolicy {
         // W02·04: the card renders the exact guest package versions reported by the
         // feature session (persisted by profilectl on install/start verification).
         val versionSuffix = if (versionsLine.isNullOrBlank()) "" else "\n版本：$versionsLine"
-        val text = "状态：$state\n阶段：$phase\n原因：$reason" + versionSuffix + identityHint + recoveryHint
+        val stateLabel = if (desktopProfile) {
+            when (state) {
+                "planned" -> "等待安装"
+                "installing" -> "正在安装桌面组件"
+                "installed" -> "桌面已安装，可以打开"
+                "starting" -> "正在启动桌面"
+                "awaiting-frame" -> "等待手机显示首帧"
+                "ready" -> "首帧已确认"
+                "failed" -> "桌面任务失败"
+                "cancelled" -> if (phase == "cancelling") "正在取消任务" else "任务已取消"
+                else -> state
+            }
+        } else state
+        val phaseLabel = if (desktopProfile) {
+            when (phase) {
+                "waiting-for-base" -> "等待基础 Linux 环境就绪"
+                "package-index" -> "正在同步签名软件源"
+                "packages" -> "下载并安装软件包"
+                "guest-capture" -> "检查桌面捕获"
+                "host-frame-confirmation" -> "等待主机确认首帧"
+                "recovery-required" -> "需要重试安装"
+                else -> phase
+            }
+        } else phase
+        val text = "状态：$stateLabel\n阶段：$phaseLabel\n原因：$reason" + versionSuffix + identityHint + recoveryHint
         return text to recovery
     }
 
@@ -341,7 +408,7 @@ internal object GuestFeaturesRecoveryPolicy {
         val state = stateJson.optString("state", "unknown")
         val phase = stateJson.optString("phase", stateJson.optString("stage", "未提供"))
         val reason = stateJson.optString("reason", "未提供")
-        return formatStatus(state, phase, reason, versionsLine(stateJson))
+        return formatStatus(state, phase, reason, versionsLine(stateJson), stateJson.optString("profile") == "desktop-labwc")
     }
 
     /** Deterministic "pkg version" list from the feature status payload; absent on old disks. */
@@ -364,6 +431,7 @@ private fun GuestFeaturesScreen(
     recoveryRequiredMap: Map<String, Boolean> = emptyMap(),
     busy: Boolean,
     desktopEnabled: Boolean,
+    desktopActionLabel: String,
     desktopDisabledReason: String,
     onBack: () -> Unit,
     onInsertCommand: () -> Unit,
@@ -399,7 +467,10 @@ private fun GuestFeaturesScreen(
             verticalArrangement = Arrangement.spacedBy(Oe3Spacing.md),
         ) {
             Text(
-                text = "可选功能安装在当前 Linux 实例内，失败可重试。桌面与开发服务仍处于实验阶段，当前设备运行验证尚未完成。桌面使用 CPU 拷贝通路。功能以实例配置的普通用户运行；root 或缺失身份须先配置普通用户，sudo 未选不会自动授权。终端始终可返回。",
+                text = stringResource(
+                    if ("desktop-labwc" in profiles) R.string.guest_features_desktop_intro
+                    else R.string.guest_features_intro,
+                ),
                 style = Oe3Typography.style(Oe3TextRole.Body),
                 color = colors.onSurfaceVariant.oe3Color(),
             )
@@ -489,7 +560,7 @@ private fun GuestFeaturesScreen(
                             verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
                         ) {
                             Oe3Button(
-                                text = "查看真实桌面",
+                                text = desktopActionLabel,
                                 onClick = onOpenDesktop,
                                 enabled = desktopEnabled,
                                 style = Oe3ButtonStyle.Pill,

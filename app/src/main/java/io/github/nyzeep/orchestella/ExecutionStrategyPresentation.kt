@@ -81,7 +81,7 @@ object ExecutionStrategyPresentation {
                 profile == KernelProfile.FULL_SMP_ARM64 &&
                 umlGpuAssessment.available() &&
                 umlGpuAssessment.tier().isHardwareAccelerated ->
-                umlGpuAssessment.statusBadgeText()
+                umlGpuPreflightLabel(umlGpuAssessment)
             capabilities.supportsGpuAcceleration() -> "GPU 硬件加速"
             capabilities.supportsRfbDisplay() ||
                 capabilities.supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND) -> "2D 软件渲染"
@@ -92,6 +92,13 @@ object ExecutionStrategyPresentation {
             profile?.let { UmlKernelPayloadContract.descriptorFor(it).profileId() },
         )
     }
+
+    internal fun umlGpuPreflightLabel(assessment: UmlGpuCapabilityEvaluator.Assessment): String =
+        when (assessment.tier()) {
+            UmlGpuCapabilityEvaluator.Tier.VULKAN_ZINK -> "Vulkan 宿主预检通过 · 待实例验证"
+            UmlGpuCapabilityEvaluator.Tier.BASIC_3D -> "Vulkan 宿主预检通过 · 基础 3D 待验证"
+            else -> assessment.statusBadgeText()
+        }
 
     @JvmStatic
     fun forInstance(instance: InstanceLifecycle.Instance?, session: ExecutionSession?): RuntimeIdentity =
