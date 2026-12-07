@@ -149,7 +149,7 @@ class ExecutionStrategyPresentationTest {
             CapabilityMatrix.userModeKernelBaseline(),
             umlGpuAssessment = preLaunch,
         )
-        assertEquals("GPU 硬件加速 (Vulkan/Zink)", preLaunchIdentity.graphicsLabel)
+        assertEquals("Vulkan 宿主预检通过 · 待实例验证", preLaunchIdentity.graphicsLabel)
 
         val fastProfilePreLaunch = ExecutionStrategyPresentation.forStrategy(
             ExecutionStrategy.USER_MODE_KERNEL,

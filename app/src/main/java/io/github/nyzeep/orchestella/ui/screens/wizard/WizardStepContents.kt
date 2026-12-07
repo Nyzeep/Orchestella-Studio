@@ -40,7 +40,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -886,6 +888,7 @@ private fun StepperRow(
 
 @Composable
 fun StartupStepContent(state: WizardUiState, controller: WizardScreenModel) {
+    CreationProgressPanel(state = state)
     ExecutionStrategyCard(
         state = state,
         controller = controller,
@@ -893,8 +896,6 @@ fun StartupStepContent(state: WizardUiState, controller: WizardScreenModel) {
     )
     IdentityCard(state = state, controller = controller)
     OptionalFeaturesCard(state = state, controller = controller)
-    // 进行中的进度面板在摘要卡之前：创建中的用户先看活进度，再看静态摘要。
-    CreationProgressPanel(state = state)
     CreationSummaryCard(state = state)
 }
 
@@ -999,18 +1000,23 @@ private fun OptionalFeaturesCard(state: WizardUiState, controller: WizardScreenM
             color = colors.onSurface.oe3Color(),
         )
         Text(
-            text = stringResource(R.string.wizard_optional_section_desc),
+            text = stringResource(
+                if (state.startup.desktopAfterBoot) R.string.wizard_qa_desktop_after_boot
+                else R.string.wizard_optional_section_desc,
+            ),
             style = Oe3Typography.style(Oe3TextRole.Caption),
             color = colors.onSurfaceVariant.oe3Color(),
         )
         Spacer(Modifier.height(Oe3Spacing.xs))
-        Oe3SwitchRow(
-            title = stringResource(R.string.wizard_optional_desktop),
-            checked = state.startup.desktopSelected,
-            onCheckedChange = { controller.onOptionalProfileChange(it, state.startup.podmanSelected, state.startup.editorSelected) },
-            enabled = state.startup.desktopEnabled,
-        )
-        Oe3Divider()
+        if (!state.startup.desktopAfterBoot) {
+            Oe3SwitchRow(
+                title = stringResource(R.string.wizard_optional_desktop),
+                checked = state.startup.desktopSelected,
+                onCheckedChange = { controller.onOptionalProfileChange(it, state.startup.podmanSelected, state.startup.editorSelected) },
+                enabled = state.startup.desktopEnabled,
+            )
+            Oe3Divider()
+        }
         Oe3SwitchRow(
             title = stringResource(R.string.wizard_optional_podman),
             checked = state.startup.podmanSelected,
@@ -1120,7 +1126,7 @@ private fun SummaryLine(line: String) {
     )
 }
 
-/** 下载与装配进度面板：Fetching/Provisioning 有真实进度，KeptRunning 诚实无进度。 */
+/** 展示输入核验、下载及实例准备进度。 */
 @Composable
 private fun CreationProgressPanel(state: WizardUiState) {
     val phase = state.creation.phase
@@ -1140,8 +1146,9 @@ private fun CreationProgressPanel(state: WizardUiState) {
                 CreationPhase.Failed -> colorResource(R.color.status_crashed)
                 else -> colorResource(R.color.status_provisioning)
             },
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        if (phase == CreationPhase.Fetching || phase == CreationPhase.Provisioning) {
+        if (phase.isActive) {
             Spacer(Modifier.height(Oe3Spacing.xs))
             val percent = state.creation.progressPercent
             if (percent != null && percent in 1..99) {

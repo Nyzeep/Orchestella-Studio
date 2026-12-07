@@ -131,6 +131,7 @@ public final class DesktopInputController {
         Button btnLeft = keyBarButton(R.string.key_left, 48, 12);
         Button btnRight = keyBarButton(R.string.key_right, 48, 12);
         Button btnToggleIme = keyBarButton(R.string.key_ime, 48, 14);
+        btnToggleIme.setContentDescription(activity.getString(R.string.desktop_open_keyboard_desc));
         Button btnCtrlLocal = keyBarButton(R.string.key_ctrl, 56, 11);
         Button btnAltLocal = keyBarButton(R.string.key_alt, 56, 11);
         Button btnShiftLocal = keyBarButton(R.string.key_shift, 56, 11);
@@ -199,6 +200,7 @@ public final class DesktopInputController {
         });
         btnToggleIme.setOnClickListener(v -> virtualKeyBar.toggleSoftKeyboard());
 
+        row.addView(btnToggleIme);
         row.addView(btnEsc);
         row.addView(btnTab);
         row.addView(btnCtrl);
@@ -209,7 +211,6 @@ public final class DesktopInputController {
         row.addView(btnDown);
         row.addView(btnLeft);
         row.addView(btnRight);
-        row.addView(btnToggleIme);
         return scroll;
     }
 

@@ -530,7 +530,7 @@ class WizardUiStateContractTest {
         assertTrue(umlGpu.enabled)
         assertTrue(umlGpu.checked)
         assertEquals("UML GPU 硬件加速（Vulkan + Zink）", umlGpu.label)
-        assertTrue(umlGpu.subtitle.contains("GPU 硬件加速 (Vulkan/Zink)"))
+        assertEquals("Vulkan 宿主预检通过 · 待实例验证", umlGpu.subtitle)
 
         // 用户手动关闭：开关仍可切换，但状态为关且副文案诚实显示 2D 回退 (llvmpipe)。
         debian.setUmlGpuAccelerationEnabled(false)

@@ -57,6 +57,10 @@
 
     <!-- Ticket 43: Desktop Activity, Dual Mode Navigation, and Virtual Keys -->
     <string name="desktop_open_terminal">打开终端</string>
+    <string name="desktop_open_keyboard_desc">打开屏幕键盘</string>
+    <string name="desktop_connecting">正在连接桌面…</string>
+    <string name="desktop_waiting_first_frame">显示已连接，正在等待首帧…</string>
+    <string name="desktop_connection_interrupted">桌面连接中断。可打开终端，再从会话列表进入桌面。</string>
     <string name="instance_open_terminal">打开终端</string>
     <string name="key_esc">ESC</string>
     <string name="key_tab">TAB</string>
@@ -158,7 +162,7 @@
     <string name="wizard_download_mirror_info">镜像节点：%1$s</string>
     <string name="wizard_download_retry_info">正在从节点 %1$s 进行第 %2$d 次重试…</string>
     <string name="wizard_download_failover_info">节点故障，已自动故障转移至：%1$s</string>
-    <string name="wizard_provisioning_info">正在校验 SHA-256 完整性并装配根文件系统…</string>
+    <string name="wizard_provisioning_info">正在校验镜像并准备实例和虚拟磁盘…</string>
 
     <!-- Ticket 01: Instance Creation Wizard Strings -->
     <string name="wizard_creation_title">新建实例向导</string>
@@ -362,8 +366,8 @@
 
     <!-- Setup wizard exit confirmation while creation is still running. -->
     <string name="wizard_exit_while_creating_title">创建仍在进行中</string>
-    <string name="wizard_exit_while_creating_message">退出本页不会取消已开始的下载与装配，实例创建会在后台继续完成；可稍后在实例列表查看结果。</string>
-    <string name="wizard_exit_while_creating_leave">仍要退出</string>
+    <string name="wizard_exit_while_creating_message">离开此页后，下载与准备会继续。可重新打开向导查看进度，或稍后到实例列表查看结果。</string>
+    <string name="wizard_exit_while_creating_leave">离开此页</string>
     <string name="wizard_exit_while_creating_stay">留在本页</string>
 
     <!-- UI-12 Compose 向导（壳内二级页）。页面标题与返回语义（spec §1.2 单标题）。 -->
@@ -382,6 +386,12 @@
     <string name="wizard_created_toast">实例已创建。首次启动将安装并验证基础环境。</string>
     <string name="wizard_create_with_distro">立即创建 %1$s</string>
     <string name="wizard_create_retry">重试创建与部署</string>
+    <string name="wizard_checking_cached_input">正在查找并核验本地发行版镜像…</string>
+    <string name="wizard_uses_verified_cache">已使用通过 SHA-256 核验的本地镜像。</string>
+    <string name="wizard_creation_checking_input">正在核验本地镜像…</string>
+    <string name="wizard_creation_downloading">正在下载发行版…</string>
+    <string name="wizard_creation_provisioning">正在准备实例…</string>
+    <string name="wizard_creation_progress_unknown">创建进度待确认</string>
 
     <!-- 步骤 1 存储与挂载（共享目录通道现状说明沿用旧文案）。 -->
     <string name="wizard_shared_dir_disabled">共享目录通道尚未接通，可通过 SSH / SFTP 传输文件</string>
@@ -404,6 +414,7 @@
     <string name="wizard_identity_root_conflict">所选桌面和开发服务需要普通用户，请填写新的 Linux 用户名。</string>
     <string name="wizard_optional_section_title">图形与开发环境（默认仅终端）</string>
     <string name="wizard_optional_section_desc">可选功能在基础 Linux 启动后下载并安装，实际进度在实例的“桌面与开发工具”页查看。实验功能尚未取得本设备运行验收。</string>
+    <string name="wizard_qa_desktop_after_boot">首次开机后安装 labwc 桌面。请在此页设置普通 Linux 用户。开机后从实例详情进入「功能控制面」或「桌面与开发工具」，安装并打开桌面。</string>
     <string name="wizard_optional_desktop">labwc 轻量 Wayland · Debian 13 · 实验 CPU 拷贝通路\n需联网安装桌面、字体与会话组件；建议 2 GB 以上 guest RAM、至少 2 GB 额外磁盘预算。实际下载量由签名仓库计划确定。</string>
     <string name="wizard_optional_podman">Rootless Podman · 需普通用户与内核探针验证（另需下载容器镜像）</string>
     <string name="wizard_optional_editor">code-server 本机开发服务 · ARM64 固定包约 224 MiB，另需依赖和工作空间</string>
@@ -436,7 +447,7 @@
     <string name="wizard_speed_test_btn">镜像测速</string>
     <string name="wizard_config_ram_minimum">该镜像首次装配至少需要 %1$d MB。</string>
     <string name="wizard_config_ram_unavailable">宿主可用内存装不下该镜像的首次装配要求，请选择较小的镜像。</string>
-    <string name="wizard_kept_running_line">已保留创建中状态，不会重复下载或创建。请返回实例列表确认任务结果。</string>
+    <string name="wizard_kept_running_line">无法恢复这次创建的进度。请先到实例列表查看创建结果。</string>
 
     <!-- 下载流水线的连接段文案（旧硬编码的结构化迁移）。 -->
     <string name="wizard_download_connecting">正在连接就近镜像节点…</string>
@@ -533,7 +544,7 @@
     <string name="terminal_drawer_rename_title">重命名终端</string>
     <string name="terminal_drawer_close_title">关闭终端</string>
     <string name="terminal_drawer_desktop">桌面模式</string>
-    <string name="terminal_drawer_desktop_content_desc">切换到桌面模式（可用性由 DesktopEntryPolicy 单源判定）</string>
+    <string name="terminal_drawer_desktop_content_desc">打开图形桌面</string>
     <string name="terminal_drawer_advanced_settings">高级设置</string>
     <string name="terminal_power_force_message">强制断电会直接停止虚拟机，可能丢失未写入的数据。</string>
     <string name="terminal_power_force_confirm">确认断电</string>
@@ -591,6 +602,11 @@
     <string name="detail_volume_default_placeholder">• 根盘格式：稀疏原始盘（历史默认）</string>
     <string name="detail_btn_cli_only">仅 CLI 终端</string>
     <string name="detail_btn_desktop_tools">桌面与开发工具</string>
+    <string name="guest_features_intro">功能安装在当前 Linux 实例内，使用实例配置的普通用户。安装遇到问题时可重试，也可返回终端查看状态。</string>
+    <string name="guest_features_desktop_intro">首次使用 labwc 需联网安装桌面组件。安装完成后可以打开桌面，并等待手机显示首帧。功能使用实例配置的普通 Linux 用户。</string>
+    <string name="guest_features_install_desktop_first">请先安装 labwc，安装完成后即可打开桌面。</string>
+    <string name="guest_features_open_desktop">打开桌面</string>
+    <string name="guest_features_enable_qa_desktop">启用并打开 QA 桌面</string>
     <string name="detail_btn_feature_control">功能控制面</string>
     <string name="detail_cd_no_graphics">当前执行策略仅支持 CLI 终端与回环端口转发</string>
     <string name="detail_cd_desktop_tools">查看当前实例的可选功能安装、启动与真实状态</string>
