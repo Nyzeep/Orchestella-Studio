@@ -278,8 +278,10 @@ static void test_capture_generation_commits_only_a_fresh_full_frame(void) {
     unlink(path);
     UmlShmRingWriter writer;
     assert(uml_shm_writer_init(&writer, fd, UML_SHM_DEFAULT_SLOTS));
-    const char first[32] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const char second[32] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    char first[32];
+    char second[32];
+    memset(first, 'a', sizeof(first));
+    memset(second, 'b', sizeof(second));
     uint8_t pixels[16] = {0};
     UmlShmPublishResult frame;
     assert(uml_shm_writer_set_generation(&writer, first));
