@@ -1392,6 +1392,166 @@ public final class DesktopSessionCoordinatorTest {
         assertEquals(0, coordinator.latestResizeTelemetry().staleConfirmationsDropped());
     }
 
+    @Test
+    public void rejectedLiveResizeDoesNotPoisonSameViewportRetryOrStartupNegotiationOrPolling() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/ERROR desktop-not-running",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready"),
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/ERROR busy",
+                "ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1080, 2400, 2.0,
+                new FakeHost(), new RecordingFailureSink(), new DirectExecutor(),
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        // 1. Early requestLiveResize fails (e.g. desktop-not-running before startup completes).
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertFalse(coordinator.latestResizeTelemetry().isCompositorApplied());
+        assertEquals(1L, coordinator.latestResizeTelemetry().generation());
+
+        // 2. Scheduled poll must NOT defer for 2s on an already-rejected resize.
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+        coordinator.pollScheduledTick();
+        assertEquals("Rejected resize must not suppress STATUS polling", 1, session.reconnectCalls.size());
+
+        // 3. Startup negotiateOnce for the exact same viewport must NOT skip DISPLAY MODE after earlier rejection.
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+        assertEquals("negotiateOnce must issue a fresh generation after prior rejection",
+                2L, coordinator.latestResizeTelemetry().generation());
+        assertTrue("negotiateOnce DISPLAY MODE must succeed",
+                coordinator.latestResizeTelemetry().isCompositorApplied());
+
+        // 4. A later rejected live resize must NOT poison an immediate retry for the same viewport.
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 2.0));
+        assertEquals(3L, coordinator.latestResizeTelemetry().generation());
+        assertFalse(coordinator.latestResizeTelemetry().isCompositorApplied());
+
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 2.0));
+        assertEquals("Retry of rejected viewport must not be coalesced/dropped",
+                4L, coordinator.latestResizeTelemetry().generation());
+        assertTrue("Retry DISPLAY MODE must apply cleanly",
+                coordinator.latestResizeTelemetry().isCompositorApplied());
+    }
+
+    @Test
+    public void quiescedRfbRecoversOnNextScheduledPollWhenImmediatePostResizeStatusFails() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.canUpdateCaptureOnLiveStream = false;
+        session.quiesceReturnValue = true;
+        session.desktopTransportEpoch = 1L;
+
+        String payloadA = evidencePayload(GENERATION_A, "ready");
+        ScriptedClient client = new ScriptedClient(
+                // Initial steady-state STATUS
+                "ORCHESTELLA/OK features " + payloadA,
+                // Case A: rejected DISPLAY MODE + transient immediate STATUS error + next tick STATUS
+                "ORCHESTELLA/ERROR resize-unavailable",
+                "ORCHESTELLA/ERROR busy",
+                "ORCHESTELLA/OK features " + payloadA,
+                // Case B: accepted no-op same-size DISPLAY MODE + transient immediate STATUS error + next tick STATUS
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/ERROR busy",
+                "ORCHESTELLA/OK features " + payloadA);
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1920, 1080, 2.0,
+                new FakeHost(), new RecordingFailureSink(), new DirectExecutor(),
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+        coordinator.pollScheduledTick();
+        assertEquals(1, session.reconnectCalls.size());
+
+        // Case A: rejected resize after quiesce + immediate STATUS error -> next tick must restore RFB immediately.
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
+        assertTrue(coordinator.requestLiveResize(1080, 1920, 2.0));
+        assertEquals(1, session.quiesceCalls);
+        assertEquals("Immediate STATUS failed so RFB is still disconnected", 1, session.reconnectCalls.size());
+        channel.connected = false;
+
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+        coordinator.pollScheduledTick();
+        assertEquals("Next scheduled poll must restore quiesced RFB even when generation is unchanged",
+                2, session.reconnectCalls.size());
+
+        // Case B: accepted no-op same-size resize after quiesce + immediate STATUS error -> next tick restores RFB.
+        channel.connected = true;
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
+        assertTrue(coordinator.requestLiveResize(1920, 1080, 2.0));
+        assertEquals(2, session.quiesceCalls);
+        assertEquals(2, session.reconnectCalls.size());
+        channel.connected = false;
+
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+        coordinator.pollScheduledTick();
+        assertEquals("Next scheduled poll must restore quiesced RFB after no-op resize with transient STATUS failure",
+                3, session.reconnectCalls.size());
+    }
+
+    @Test
+    public void supersededZrleResizeKeepsRfbQuiescedUntilLatestDisplayModeCompletes() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.canUpdateCaptureOnLiveStream = false;
+        session.quiesceReturnValue = true;
+        session.desktopTransportEpoch = 1L;
+
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        DirectExecutor deferred = new DirectExecutor();
+        deferred.deferExecutions = true;
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(20));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1920, 1080, 2.0,
+                new FakeHost(), new RecordingFailureSink(), deferred,
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        // Enqueue gen 1 and gen 2 back-to-back before gen 1 finishes.
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 2.0));
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertEquals(2, deferred.deferredCommands.size());
+
+        // Gen 1 executes and is immediately superseded; gen 2 is still pending.
+        deferred.deferredCommands.remove(0).run();
+        // A scheduled tick while gen 2 is still pending must defer and not trigger STATUS/reconnect.
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+        coordinator.pollScheduledTick();
+        assertEquals(0, session.reconnectCalls.size());
+
+        // Gen 2 executes, quiesces RFB, applies DISPLAY MODE, and reconnects new generation.
+        deferred.deferredCommands.remove(0).run();
+        assertEquals(1, session.quiesceCalls);
+        assertEquals(1, session.reconnectCalls.size());
+        assertEquals(GENERATION_B, coordinator.observedGenerationForTest());
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private static DisplayChannel.FrameData frameOf(int width, int height) {
