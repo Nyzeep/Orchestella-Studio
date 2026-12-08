@@ -383,6 +383,9 @@ public final class UmlDisplaySessionTest {
                     assertEquals(640, session.currentMode().width());
                     assertEquals(360, session.currentMode().height());
                     assertEquals(2.0, session.currentMode().scale(), 0.001);
+                    assertFalse("SHM active session must never be quiesced by quiesceRfbForResize",
+                            session.quiesceRfbForResize());
+                    assertTrue(session.isShmActive());
                 } finally {
                     session.close();
                     mockShmRelay.interrupt();
@@ -628,5 +631,96 @@ public final class UmlDisplaySessionTest {
             }
         }
         throw new IOException("unexpected EOF");
+    }
+
+    @Test
+    public void rfbFallbackReconnectHasZeroSettleDelayAndQuiesceDropsActiveStreamCleanly() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try (Socket client = server.accept()) {
+                        client.setSoTimeout(5_000);
+                        DataInputStream in = new DataInputStream(client.getInputStream());
+                        DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                        String preamble = readAsciiLine(in);
+                        if (!("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n").equals(preamble)) {
+                            continue;
+                        }
+                        out.write("ORCHESTELLA/DISPLAY READY 1\nRFB 003.008\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        in.readFully(new byte[12]);
+                        out.write(new byte[] {1, 1});
+                        out.flush();
+                        in.readUnsignedByte();
+                        out.writeInt(0);
+                        out.flush();
+                        in.readUnsignedByte();
+                        out.writeShort(2);
+                        out.writeShort(2);
+                        out.write(RFB_PIXEL_FORMAT);
+                        out.writeInt(3);
+                        out.write("uml".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        in.readFully(new byte[20]);
+                        in.readUnsignedByte();
+                        in.readUnsignedByte();
+                        int encCount = in.readUnsignedShort();
+                        for (int i = 0; i < encCount; i++) {
+                            in.readInt();
+                        }
+                        in.readFully(new byte[10]);
+                        out.writeByte(0);
+                        out.writeByte(0);
+                        out.writeShort(1);
+                        out.writeShort(0);
+                        out.writeShort(0);
+                        out.writeShort(2);
+                        out.writeShort(2);
+                        out.writeInt(0);
+                        out.write(new byte[] {
+                            0, 0, (byte) 255, 0,
+                            0, (byte) 255, 0, 0,
+                            (byte) 255, 0, 0, 0,
+                            (byte) 255, (byte) 255, (byte) 255, 0
+                        });
+                        out.flush();
+                        while (in.read() >= 0) {
+                            // Keep stream open until host quiesces or reconnects.
+                        }
+                    } catch (IOException ignored) {
+                        if (server.isClosed()) {
+                            break;
+                        }
+                    }
+                }
+            }, "mock-uml-rfb-zero-settle");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            UmlDisplaySession session = new UmlDisplaySession(
+                    () -> openLoopback(port), TOKEN, () -> null, null, () -> false);
+            try {
+                BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                session.registerFrameListener(received::offer);
+                session.onGenerationObserved(GENERATION);
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                assertNotNull(received.poll(5, TimeUnit.SECONDS));
+                assertTrue(session.isConnected());
+
+                // Quiescing active RFB drops stream cleanly and reconnection has zero 350ms virtio settle sleep.
+                assertTrue(session.quiesceRfbForResize());
+                assertFalse(session.quiesceRfbForResize());
+                long beforeReconnectNs = System.nanoTime();
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                assertNotNull(received.poll(5, TimeUnit.SECONDS));
+                long reconnectElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beforeReconnectNs);
+                assertTrue("UML RFB reconnect should not incur 350ms settle sleep, took "
+                        + reconnectElapsedMs + "ms", reconnectElapsedMs < 300L);
+            } finally {
+                session.close();
+                mockRelay.interrupt();
+            }
+        }
     }
 }

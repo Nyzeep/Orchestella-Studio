@@ -102,6 +102,9 @@ public final class DesktopSessionCoordinator {
         }
     }
 
+    private static final long ACTIVE_RESIZE_POLL_DEFER_NS = TimeUnit.SECONDS.toNanos(2);
+    private static final long STEADY_STATE_POLL_INTERVAL_NS = TimeUnit.SECONDS.toNanos(4);
+
     private final ExecutionSession session;
     private final String instanceId;
     private final DisplayChannel waylandChannel;
@@ -133,6 +136,10 @@ public final class DesktopSessionCoordinator {
     private String activeResizeExpectedCaptureGeneration;
     private String activeResizeConfirmedCaptureGeneration;
     private volatile String lastConfirmedCaptureGeneration;
+    private volatile boolean rfbQuiescedForResize;
+    private volatile boolean lastEvidenceReady;
+    private volatile boolean lastEvidenceAudioVerified = true;
+    private volatile long lastEvidencePollNs;
     private int staleConfirmationsDropped;
 
     /** Production constructor: the control client is re-derived from the session at each entry point. */
@@ -185,6 +192,7 @@ public final class DesktopSessionCoordinator {
     public void onBackground() {
         displayForeground = false;
         displayGeneration++;
+        rfbQuiescedForResize = false;
         invalidateActiveResize();
         presentationGate.invalidate();
     }
@@ -192,6 +200,7 @@ public final class DesktopSessionCoordinator {
     /** Activity teardown: stops the shared evidence executor and invalidates the gate. */
     public void onActivityDestroyed() {
         displayForeground = false;
+        rfbQuiescedForResize = false;
         umlGpuVerdictListener = null;
         if (session instanceof UmlInstanceLauncher.Session umlSession) {
             umlSession.setUmlGpuVerdictChangeListener(null);
@@ -279,12 +288,22 @@ public final class DesktopSessionCoordinator {
         DisplayViewportBudget.FittedViewport fitted =
                 DisplayViewportBudget.fitWithinBudget(width, height, scale);
         long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
+        final long enqueuedAtNs = latestResizeTelemetry().tResizeEnqueuedNs();
         try {
             displayEvidence.execute(() -> {
                 if (!isCurrentDisplay(target, client, lifecycle) || !isActiveResizeGeneration(resizeGen)) {
                     onResizeCompositorApplied(resizeGen, false);
                     return;
                 }
+                long execStartNs = monotonicClockNs.getAsLong();
+                boolean quiescedNow = false;
+                if (target.requiresVerifiedCaptureGeneration() && !target.canUpdateCaptureOnLiveStream()) {
+                    quiescedNow = target.quiesceDisplayStreamForResize();
+                    if (quiescedNow) {
+                        rfbQuiescedForResize = true;
+                    }
+                }
+                long afterQuiesceNs = monotonicClockNs.getAsLong();
                 boolean applied = false;
                 try {
                     BridgeClient.Result result = client.displayMode(
@@ -293,12 +312,34 @@ public final class DesktopSessionCoordinator {
                 } catch (Exception ignored) {
                     applied = false;
                 }
+                long afterDisplayModeNs = monotonicClockNs.getAsLong();
                 onResizeCompositorApplied(resizeGen, applied);
-                if (applied && target.desktopTransportEpoch() > 0L && isActiveResizeGeneration(resizeGen)) {
+                boolean needsPostResizeStatus = (target.desktopTransportEpoch() > 0L
+                        || target.requiresVerifiedCaptureGeneration())
+                        && isActiveResizeGeneration(resizeGen);
+                long afterStatusNs = afterDisplayModeNs;
+                if (applied && needsPostResizeStatus) {
                     // STATUS binds the acknowledged mode to its guest capture generation.
-                    // Request it now so an idle SHM stream can produce a fresh full frame.
-                    pollOnceAfterResize();
+                    // Request it now so an idle SHM stream or quiesced RFB stream produces a fresh frame.
+                    pollOnceAfterResize(rfbQuiescedForResize);
+                    afterStatusNs = monotonicClockNs.getAsLong();
+                } else if (!applied && rfbQuiescedForResize
+                        && isCurrentDisplay(target, client, lifecycle)
+                        && isActiveResizeGeneration(resizeGen)) {
+                    // Resize was rejected after quiescing RFB: restore the live stream immediately.
+                    pollOnceAfterResize(true);
+                    afterStatusNs = monotonicClockNs.getAsLong();
                 }
+                logResizeSubstageTrace(
+                        resizeGen,
+                        fitted.width(),
+                        fitted.height(),
+                        quiescedNow,
+                        applied,
+                        Math.max(0L, execStartNs - enqueuedAtNs),
+                        Math.max(0L, afterQuiesceNs - execStartNs),
+                        Math.max(0L, afterDisplayModeNs - afterQuiesceNs),
+                        Math.max(0L, afterStatusNs - afterDisplayModeNs));
             });
             return true;
         } catch (java.util.concurrent.RejectedExecutionException stopped) {
@@ -349,6 +390,39 @@ public final class DesktopSessionCoordinator {
         }
         try {
             android.util.Log.i("OrchestellaResizeBench", formatResizeBenchLine(snapshot));
+        } catch (RuntimeException ignored) {
+            // Plain JVM unit tests use the unmocked android.jar stub.
+        }
+    }
+
+    private static void logResizeSubstageTrace(
+            long generation,
+            int width,
+            int height,
+            boolean quiescedRfb,
+            boolean applied,
+            long queueWaitNs,
+            long quiesceNs,
+            long displayModeNs,
+            long postStatusAndReconnectNs) {
+        if (!BuildConfig.IS_ISOLATED_QA_BUILD) {
+            return;
+        }
+        try {
+            android.util.Log.i(
+                    "OrchestellaResizeTrace",
+                    String.format(
+                            java.util.Locale.US,
+                            "gen=%d size=%dx%d quiescedRfb=%b applied=%b queueWaitMs=%d quiesceMs=%d displayModeMs=%d postStatusAndReconnectMs=%d",
+                            generation,
+                            width,
+                            height,
+                            quiescedRfb,
+                            applied,
+                            TimeUnit.NANOSECONDS.toMillis(queueWaitNs),
+                            TimeUnit.NANOSECONDS.toMillis(quiesceNs),
+                            TimeUnit.NANOSECONDS.toMillis(displayModeNs),
+                            TimeUnit.NANOSECONDS.toMillis(postStatusAndReconnectNs)));
         } catch (RuntimeException ignored) {
             // Plain JVM unit tests use the unmocked android.jar stub.
         }
@@ -537,19 +611,51 @@ public final class DesktopSessionCoordinator {
 
     /** Starts the 1 s STATUS evidence polling loop on the shared evidence executor. */
     public void startEvidencePolling() {
-        displayEvidence.scheduleWithFixedDelay(this::pollOnce, 1, 1, TimeUnit.SECONDS);
+        displayEvidence.scheduleWithFixedDelay(this::pollScheduledTick, 1, 1, TimeUnit.SECONDS);
+    }
+
+    /** Periodic tick: avoids contending with active resizes and throttles steady-state healthy RPCs. */
+    void pollScheduledTick() {
+        ExecutionSession target = session;
+        if (!displayForeground || target == null) {
+            return;
+        }
+        long nowNs = monotonicClockNs.getAsLong();
+        boolean activeResizeInFlight;
+        synchronized (resizeTelemetryLock) {
+            activeResizeInFlight = activeResizeGeneration > 0L
+                    && tGenerationFirstFramePresentedNs == 0L
+                    && (nowNs - tResizeEnqueuedNs) < ACTIVE_RESIZE_POLL_DEFER_NS;
+        }
+        if (activeResizeInFlight) {
+            return;
+        }
+        long epoch = target.desktopTransportEpoch();
+        boolean relayReplaced = epoch > 0L && lastAttemptedTransportEpoch >= 0L
+                && epoch > lastAttemptedTransportEpoch;
+        boolean steadyHealthy = lastEvidenceReady
+                && lastEvidenceAudioVerified
+                && !rfbQuiescedForResize
+                && !relayReplaced
+                && waylandChannel != null
+                && waylandChannel.isConnected();
+        if (steadyHealthy && lastEvidencePollNs != 0L
+                && (nowNs - lastEvidencePollNs) < STEADY_STATE_POLL_INTERVAL_NS) {
+            return;
+        }
+        pollOnceInternal(false, false);
     }
 
     /** One polling round; also the test seam for the scheduled loop body. */
     void pollOnce() {
-        pollOnceInternal(false);
+        pollOnceInternal(false, false);
     }
 
-    private void pollOnceAfterResize() {
-        pollOnceInternal(true);
+    private void pollOnceAfterResize(boolean forceReconnect) {
+        pollOnceInternal(true, forceReconnect);
     }
 
-    private void pollOnceInternal(boolean postResizeStatus) {
+    private void pollOnceInternal(boolean postResizeStatus, boolean forceReconnect) {
         ExecutionSession target = session;
         DesktopControlClient client = target != null ? controlClientResolver.apply(target) : null;
         long lifecycle = displayGeneration;
@@ -557,7 +663,13 @@ public final class DesktopSessionCoordinator {
         try {
             BridgeClient.Result state = client.feature("STATUS", "desktop-labwc");
             if (state.accepted())
-                applyDesktopEvidence(new org.json.JSONObject(state.payload()), target, client, lifecycle, postResizeStatus);
+                applyDesktopEvidence(
+                        new org.json.JSONObject(state.payload()),
+                        target,
+                        client,
+                        lifecycle,
+                        postResizeStatus,
+                        forceReconnect);
         } catch (Exception ignored) {
             // Polling probe: a failed round only skips one evidence refresh and the
             // next tick retries, so no error path or state reset belongs here.
@@ -711,12 +823,18 @@ public final class DesktopSessionCoordinator {
      */
     synchronized boolean applyDesktopEvidence(org.json.JSONObject guest, ExecutionSession target,
             DesktopControlClient client, long lifecycle) {
-        return applyDesktopEvidence(guest, target, client, lifecycle, false);
+        return applyDesktopEvidence(guest, target, client, lifecycle, false, false);
     }
 
     synchronized boolean applyDesktopEvidence(org.json.JSONObject guest, ExecutionSession target,
             DesktopControlClient client, long lifecycle, boolean postResizeStatus) {
+        return applyDesktopEvidence(guest, target, client, lifecycle, postResizeStatus, false);
+    }
+
+    synchronized boolean applyDesktopEvidence(org.json.JSONObject guest, ExecutionSession target,
+            DesktopControlClient client, long lifecycle, boolean postResizeStatus, boolean forceReconnect) {
         if (!isCurrentDisplay(target, client, lifecycle)) return false;
+        lastEvidencePollNs = monotonicClockNs.getAsLong();
         UmlGpuRuntimeReceipt gpuReceipt = parseUmlGpuRuntimeReceipt(guest);
         if (gpuReceipt != null) {
             target.updateUmlGpuRuntimeReceipt(gpuReceipt);
@@ -727,16 +845,22 @@ public final class DesktopSessionCoordinator {
         }
         String state = guest.optString("state");
         if (!"awaiting-frame".equals(state) && !"ready".equals(state)) {
+            lastEvidenceReady = false;
+            rfbQuiescedForResize = false;
             target.markDesktopFeatureReady(GuestFeatureSessionPolicy.isDesktopFeatureReadyState(state));
             if (guest.has("audio_relay")) {
+                lastEvidenceAudioVerified = false;
                 target.observeDesktopAudioRelay(false);
             }
             presentationGate.invalidate();
             return false;
         }
+        lastEvidenceReady = "ready".equals(state);
         target.markDesktopFeatureReady(true);
         if (guest.has("audio_relay")) {
-            target.observeDesktopAudioRelay("verified".equals(guest.optString("audio_relay")));
+            boolean audioVerified = "verified".equals(guest.optString("audio_relay"));
+            lastEvidenceAudioVerified = audioVerified;
+            target.observeDesktopAudioRelay(audioVerified);
         }
         String generation = guest.optString("generation");
         String captureGeneration = guest.optString("capture_generation");
@@ -764,14 +888,15 @@ public final class DesktopSessionCoordinator {
         long epoch = target.desktopTransportEpoch();
         boolean relayReplaced = epoch > 0L && lastAttemptedTransportEpoch >= 0L
                 && epoch > lastAttemptedTransportEpoch;
-        if (!changed && !relayReplaced) return target.displayChannel() != null;
+        boolean restoreQuiesced = forceReconnect || (postResizeStatus && rfbQuiescedForResize);
+        if (!changed && !relayReplaced && !restoreQuiesced) return target.displayChannel() != null;
 
-        if (relayReplaced && !changed) {
+        if ((relayReplaced || restoreQuiesced) && !changed) {
             presentationGate.invalidate();
             presentationGate.observe(generation, captureGeneration, width, height, System.nanoTime());
         }
         target.onDisplayGenerationObserved(generation);
-        if (changed && !relayReplaced && target.canUpdateCaptureOnLiveStream()) {
+        if (changed && !relayReplaced && !restoreQuiesced && target.canUpdateCaptureOnLiveStream()) {
             if (epoch != 0L) lastAttemptedTransportEpoch = epoch;
             return true;
         }
@@ -783,6 +908,7 @@ public final class DesktopSessionCoordinator {
         // Reauthentication of a replacement relay admits one attempt even with an unchanged
         // guest capture generation. Polling does not repeatedly reopen a failed stream.
         lastAttemptedTransportEpoch = epoch;
+        rfbQuiescedForResize = false;
         boolean connected = target.reconnectDisplay(keyboard, unicodeText, pointer);
         if (connected && epoch == 0L) lastAttemptedTransportEpoch = target.desktopTransportEpoch();
         return connected;

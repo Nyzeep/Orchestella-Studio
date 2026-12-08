@@ -120,6 +120,13 @@ public interface ExecutionSession {
     /** True if the display can apply the verified capture generation on its current stream. */
     default boolean canUpdateCaptureOnLiveStream() { return false; }
 
+    /**
+     * Stops a live non-SHM display stream before sending a resize request so the guest
+     * compositor/encoder stops spending CPU on pre-resize frames during the resize.
+     * Returns true when an active stream was disconnected and must be reconnected after resize.
+     */
+    default boolean quiesceDisplayStreamForResize() { return false; }
+
     /** True if the transport binds each frame to trusted guest capture evidence. */
     default boolean requiresVerifiedCaptureGeneration() { return false; }
 
