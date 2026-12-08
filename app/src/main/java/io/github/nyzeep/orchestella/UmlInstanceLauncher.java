@@ -2933,6 +2933,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         }
 
         @Override
+        public boolean quiesceDisplayStreamForResize() {
+            return displayChannel != null && !closed.get() && displayChannel.quiesceRfbForResize();
+        }
+
+        @Override
         public boolean requiresVerifiedCaptureGeneration() {
             return displayChannel != null && !closed.get();
         }

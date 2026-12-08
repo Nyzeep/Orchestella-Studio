@@ -68,7 +68,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             UmlShmDisplayChannel.ShmRegionMapper shmRegionMapper,
             BooleanSupplier preferShmSupplier) {
         this(
-                new RfbDisplaySession(connector, token, control, true, true, 60),
+                // UML display uses TCP loopback (listen backlog), not QEMU's single-FD virtio-serial,
+                // so a 350 ms virtio settle sleep adds pure resize latency without preventing races.
+                new RfbDisplaySession(connector, token, control, 0L, true, true, 60),
                 shmRegionMapper != null
                         ? gen -> new UmlShmDisplayChannel(connector, shmRegionMapper, token, gen)
                         : null,
@@ -268,6 +270,20 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         // Instead, when RFB was never connected, nothing is open; if RFB WAS connected,
         // disconnect its live stream via RfbDisplaySession.disconnectStream()!
         rfbFallback.disconnectStream();
+    }
+
+    /**
+     * Disconnects an active RFB fallback stream right before a live resize so guest wayvnc
+     * drops its client count to 0 and stops encoding doomed pre-resize frames on UML CPU.
+     * Never disconnects an active SHM stream.
+     */
+    public synchronized boolean quiesceRfbForResize() {
+        if (closed || activeTransport != ActiveTransport.RFB || !rfbFallback.isConnected()) {
+            return false;
+        }
+        latestFrame = null;
+        rfbFallback.disconnectStream();
+        return true;
     }
 
     private void closeActiveShmLocked() {
