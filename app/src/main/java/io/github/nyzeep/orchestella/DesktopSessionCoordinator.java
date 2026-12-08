@@ -105,6 +105,8 @@ public final class DesktopSessionCoordinator {
     private static final long ACTIVE_RESIZE_POLL_DEFER_NS = TimeUnit.SECONDS.toNanos(2);
     private static final long STEADY_STATE_POLL_INTERVAL_NS = TimeUnit.SECONDS.toNanos(4);
 
+    private record EnqueuedResize(long generation, long enqueuedAtNs) {}
+
     private final ExecutionSession session;
     private final String instanceId;
     private final DisplayChannel waylandChannel;
@@ -135,6 +137,7 @@ public final class DesktopSessionCoordinator {
     private String activeResizePriorCaptureGeneration;
     private String activeResizeExpectedCaptureGeneration;
     private String activeResizeConfirmedCaptureGeneration;
+    private boolean activeResizeRejected;
     private volatile String lastConfirmedCaptureGeneration;
     private volatile boolean rfbQuiescedForResize;
     private volatile boolean lastEvidenceReady;
@@ -218,22 +221,27 @@ public final class DesktopSessionCoordinator {
         DisplayViewportBudget.FittedViewport fitted =
                 DisplayViewportBudget.fitWithinBudget(rawWidth, rawHeight, scale);
         synchronized (resizeTelemetryLock) {
-            long nowNs = monotonicClockNs.getAsLong();
-            long generation = ++resizeGenerationSeq;
-            activeResizeGeneration = generation;
-            activeResizeWidth = fitted.width();
-            activeResizeHeight = fitted.height();
-            activeResizeScale = fitted.displayScale();
-            tResizeEnqueuedNs = nowNs;
-            tCompositorAppliedNs = 0L;
-            tGenerationFirstFramePresentedNs = 0L;
-            pendingFirstFramePresentedNs = 0L;
-            pendingFirstFrameCaptureGeneration = null;
-            activeResizePriorCaptureGeneration = presentationGate.observedGenerationForTest();
-            activeResizeExpectedCaptureGeneration = null;
-            activeResizeConfirmedCaptureGeneration = null;
-            return generation;
+            return enqueueResizeLocked(fitted).generation();
         }
+    }
+
+    private EnqueuedResize enqueueResizeLocked(DisplayViewportBudget.FittedViewport fitted) {
+        long nowNs = monotonicClockNs.getAsLong();
+        long generation = ++resizeGenerationSeq;
+        activeResizeGeneration = generation;
+        activeResizeWidth = fitted.width();
+        activeResizeHeight = fitted.height();
+        activeResizeScale = fitted.displayScale();
+        tResizeEnqueuedNs = nowNs;
+        tCompositorAppliedNs = 0L;
+        tGenerationFirstFramePresentedNs = 0L;
+        pendingFirstFramePresentedNs = 0L;
+        pendingFirstFrameCaptureGeneration = null;
+        activeResizePriorCaptureGeneration = presentationGate.observedGenerationForTest();
+        activeResizeExpectedCaptureGeneration = null;
+        activeResizeConfirmedCaptureGeneration = null;
+        activeResizeRejected = false;
+        return new EnqueuedResize(generation, nowNs);
     }
 
     /**
@@ -251,9 +259,16 @@ public final class DesktopSessionCoordinator {
                 }
                 return false;
             }
-            if (!accepted || tCompositorAppliedNs != 0L) {
+            if (!accepted) {
+                if (tCompositorAppliedNs == 0L) {
+                    activeResizeRejected = true;
+                }
                 return false;
             }
+            if (tCompositorAppliedNs != 0L) {
+                return false;
+            }
+            activeResizeRejected = false;
             long nowNs = monotonicClockNs.getAsLong();
             tCompositorAppliedNs = Math.max(nowNs, tResizeEnqueuedNs);
             if (pendingFirstFramePresentedNs != 0L && tGenerationFirstFramePresentedNs == 0L) {
@@ -287,20 +302,23 @@ public final class DesktopSessionCoordinator {
         }
         DisplayViewportBudget.FittedViewport fitted =
                 DisplayViewportBudget.fitWithinBudget(width, height, scale);
+        final EnqueuedResize enqueued;
         synchronized (resizeTelemetryLock) {
-            // Avoid clobbering an identical in-flight startup/negotiation DISPLAY MODE
-            // for the exact same viewport, which would otherwise drop its own completion as stale.
+            // Atomically avoid clobbering an identical in-flight startup/negotiation DISPLAY MODE
+            // for the exact same viewport, while never swallowing a retry after rejection.
             if (displayForeground
                     && activeResizeGeneration > 0L
+                    && !activeResizeRejected
                     && tCompositorAppliedNs == 0L
                     && activeResizeWidth == fitted.width()
                     && activeResizeHeight == fitted.height()
                     && Double.compare(activeResizeScale, fitted.displayScale()) == 0) {
                 return true;
             }
+            enqueued = enqueueResizeLocked(fitted);
         }
-        long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
-        final long enqueuedAtNs = latestResizeTelemetry().tResizeEnqueuedNs();
+        final long resizeGen = enqueued.generation();
+        final long enqueuedAtNs = enqueued.enqueuedAtNs();
         try {
             displayEvidence.execute(() -> {
                 if (!isCurrentDisplay(target, client, lifecycle) || !isActiveResizeGeneration(resizeGen)) {
@@ -453,6 +471,7 @@ public final class DesktopSessionCoordinator {
             activeResizePriorCaptureGeneration = null;
             activeResizeExpectedCaptureGeneration = null;
             activeResizeConfirmedCaptureGeneration = null;
+            activeResizeRejected = false;
         }
     }
 
@@ -633,13 +652,19 @@ public final class DesktopSessionCoordinator {
             return;
         }
         long nowNs = monotonicClockNs.getAsLong();
+        boolean displayModePending;
         boolean activeResizeInFlight;
         synchronized (resizeTelemetryLock) {
+            displayModePending = activeResizeGeneration > 0L
+                    && !activeResizeRejected
+                    && tCompositorAppliedNs == 0L;
             activeResizeInFlight = activeResizeGeneration > 0L
+                    && !activeResizeRejected
                     && tGenerationFirstFramePresentedNs == 0L
                     && (nowNs - tResizeEnqueuedNs) < ACTIVE_RESIZE_POLL_DEFER_NS;
         }
-        if (activeResizeInFlight) {
+        boolean needsQuiescedRestore = rfbQuiescedForResize && !displayModePending;
+        if (activeResizeInFlight && !needsQuiescedRestore) {
             return;
         }
         long epoch = target.desktopTransportEpoch();
@@ -655,7 +680,11 @@ public final class DesktopSessionCoordinator {
                 && (nowNs - lastEvidencePollNs) < STEADY_STATE_POLL_INTERVAL_NS) {
             return;
         }
-        pollOnceInternal(false, false);
+        if (needsQuiescedRestore) {
+            pollOnceInternal(true, true);
+        } else {
+            pollOnceInternal(false, false);
+        }
     }
 
     /** One polling round; also the test seam for the scheduled loop body. */
@@ -735,19 +764,21 @@ public final class DesktopSessionCoordinator {
             if (!isCurrentDisplay(target, client, lifecycle)) return;
             DisplayViewportBudget.FittedViewport fitted =
                     DesktopSurfaceController.negotiateViewport(screenWidth, screenHeight, targetScale);
+            final long resizeGen;
             synchronized (resizeTelemetryLock) {
-                // If onSurfaceChanged already enqueued or completed the exact same initial viewport
-                // during this foreground lifecycle, do not issue a duplicate DISPLAY MODE that would
-                // supersede it and record a spurious stale confirmation.
+                // Atomically skip duplicate DISPLAY MODE if onSurfaceChanged already enqueued or
+                // completed the exact same initial viewport during this foreground lifecycle,
+                // while never skipping if the prior attempt was rejected.
                 if (displayForeground
                         && activeResizeGeneration > 0L
+                        && !activeResizeRejected
                         && activeResizeWidth == fitted.width()
                         && activeResizeHeight == fitted.height()
                         && Double.compare(activeResizeScale, fitted.displayScale()) == 0) {
                     return;
                 }
+                resizeGen = enqueueResizeLocked(fitted).generation();
             }
-            long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
             BridgeClient.Result mode = client.displayMode(
                     fitted.width(), fitted.height(), fitted.displayScale());
             boolean modeApplied = mode.accepted() && isCurrentDisplay(target, client, lifecycle);
@@ -912,7 +943,14 @@ public final class DesktopSessionCoordinator {
         long epoch = target.desktopTransportEpoch();
         boolean relayReplaced = epoch > 0L && lastAttemptedTransportEpoch >= 0L
                 && epoch > lastAttemptedTransportEpoch;
-        boolean restoreQuiesced = forceReconnect || (postResizeStatus && rfbQuiescedForResize);
+        boolean displayModePending;
+        synchronized (resizeTelemetryLock) {
+            displayModePending = activeResizeGeneration > 0L
+                    && !activeResizeRejected
+                    && tCompositorAppliedNs == 0L;
+        }
+        boolean restoreQuiesced = forceReconnect
+                || (rfbQuiescedForResize && (postResizeStatus || !displayModePending));
         if (!changed && !relayReplaced && !restoreQuiesced) return target.displayChannel() != null;
 
         if ((relayReplaced || restoreQuiesced) && !changed) {
