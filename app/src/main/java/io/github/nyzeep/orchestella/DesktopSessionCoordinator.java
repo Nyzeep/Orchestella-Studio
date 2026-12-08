@@ -287,6 +287,18 @@ public final class DesktopSessionCoordinator {
         }
         DisplayViewportBudget.FittedViewport fitted =
                 DisplayViewportBudget.fitWithinBudget(width, height, scale);
+        synchronized (resizeTelemetryLock) {
+            // Avoid clobbering an identical in-flight startup/negotiation DISPLAY MODE
+            // for the exact same viewport, which would otherwise drop its own completion as stale.
+            if (displayForeground
+                    && activeResizeGeneration > 0L
+                    && tCompositorAppliedNs == 0L
+                    && activeResizeWidth == fitted.width()
+                    && activeResizeHeight == fitted.height()
+                    && Double.compare(activeResizeScale, fitted.displayScale()) == 0) {
+                return true;
+            }
+        }
         long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
         final long enqueuedAtNs = latestResizeTelemetry().tResizeEnqueuedNs();
         try {
@@ -723,6 +735,18 @@ public final class DesktopSessionCoordinator {
             if (!isCurrentDisplay(target, client, lifecycle)) return;
             DisplayViewportBudget.FittedViewport fitted =
                     DesktopSurfaceController.negotiateViewport(screenWidth, screenHeight, targetScale);
+            synchronized (resizeTelemetryLock) {
+                // If onSurfaceChanged already enqueued or completed the exact same initial viewport
+                // during this foreground lifecycle, do not issue a duplicate DISPLAY MODE that would
+                // supersede it and record a spurious stale confirmation.
+                if (displayForeground
+                        && activeResizeGeneration > 0L
+                        && activeResizeWidth == fitted.width()
+                        && activeResizeHeight == fitted.height()
+                        && Double.compare(activeResizeScale, fitted.displayScale()) == 0) {
+                    return;
+                }
+            }
             long resizeGen = enqueueResize(fitted.width(), fitted.height(), fitted.displayScale());
             BridgeClient.Result mode = client.displayMode(
                     fitted.width(), fitted.height(), fitted.displayScale());

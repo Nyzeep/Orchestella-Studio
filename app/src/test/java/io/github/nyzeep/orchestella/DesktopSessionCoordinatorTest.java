@@ -214,6 +214,8 @@ public final class DesktopSessionCoordinatorTest {
      */
     private static final class DirectExecutor implements java.util.concurrent.ScheduledExecutorService {
         boolean rejectSubmissions;
+        boolean deferExecutions;
+        final List<Runnable> deferredCommands = new ArrayList<>();
 
         private void checkReject() {
             if (rejectSubmissions) throw new RejectedExecutionException("executor already shut down");
@@ -221,7 +223,11 @@ public final class DesktopSessionCoordinatorTest {
 
         @Override public void execute(Runnable command) {
             checkReject();
-            command.run();
+            if (deferExecutions) {
+                deferredCommands.add(command);
+            } else {
+                command.run();
+            }
         }
 
         @Override public java.util.concurrent.ScheduledFuture<?> schedule(Runnable command, long delay,
@@ -1347,6 +1353,43 @@ public final class DesktopSessionCoordinatorTest {
         coordinator.pollScheduledTick();
         assertTrue(client.requests().length() > reqsBeforeThrottle);
         assertEquals(2, session.reconnectCalls.size());
+    }
+
+    @Test
+    public void duplicateIdenticalStartupResizeBetweenSurfaceAndNegotiationDoesNotDropStaleConfirmation() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient("ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        // Defer live resize execution so it stays in-flight while negotiateOnce runs.
+        DirectExecutor deferredExecutor = new DirectExecutor();
+        deferredExecutor.deferExecutions = true;
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1080, 2400, 2.0,
+                new FakeHost(), new RecordingFailureSink(), deferredExecutor);
+        coordinator.onForeground();
+
+        // 1. SurfaceChanged debounced resize enqueues 1080x2400@2.0 (in-flight, not yet applied).
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertEquals(1, deferredExecutor.deferredCommands.size());
+
+        // 2. Concurrent duplicate requestLiveResize for same in-flight dimensions is coalesced.
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertEquals(1, deferredExecutor.deferredCommands.size());
+
+        // 3. Concurrent negotiateOnce for same initial 1080x2400@2.0 skips duplicate DISPLAY MODE.
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+        assertEquals(1L, coordinator.latestResizeTelemetry().generation());
+        assertEquals(0, coordinator.latestResizeTelemetry().staleConfirmationsDropped());
+
+        // 4. Original in-flight resize completes cleanly with 0 stale confirmations dropped.
+        deferredExecutor.deferredCommands.remove(0).run();
+        assertTrue(coordinator.latestResizeTelemetry().isCompositorApplied());
+        assertEquals(0, coordinator.latestResizeTelemetry().staleConfirmationsDropped());
     }
 
     // ---------------------------------------------------------------- helpers
