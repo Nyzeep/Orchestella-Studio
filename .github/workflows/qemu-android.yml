@@ -571,21 +571,25 @@ jobs:
           python3 tools/qemu-android/scripts/record-apk-postbuild.py emit \
             --apk app/build/outputs/apk/debug/app-debug.apk \
             --lock tools/qemu-android/qemu-jni.lock \
+            --source-commit "$(git rev-parse HEAD)" \
             --signing-cert-sha256 "$CERT_SHA" \
             --signature-verified true \
             --signing-identity-kind ephemeral-debug \
-            --out /tmp/androidci-io/apk-postbuild-record.json \
+            --out /tmp/androidci-io/apk-postbuild-record.json --public-errors \
             || { echo "FAIL post-build record emission"; exit 1; }
           test -s /tmp/androidci-io/apk-postbuild-record.json || { echo "FAIL post-build record empty"; exit 1; }
-          cat /tmp/androidci-io/apk-postbuild-record.json
+          # Keep detailed local records private. Emit logs only the computed digest and count.
           echo "APK_POSTBUILD_RECORD_EMITTED"
+          python3 -B tools/qemu-android/scripts/test-w05-approval-binding.py
+          # This job has no independent approval channel. Do not synthesize a binding here.
           python3 tools/qemu-android/scripts/record-apk-postbuild.py verify \
+            --candidate-commit "${{ github.event.pull_request.head.sha || github.sha }}" \
             --record /tmp/androidci-io/apk-postbuild-record.json \
             --expectations tools/qemu-android/ci/apk-postbuild-baseline-v2.json \
             --require-lock-sha256 \
-            --require-signing-baseline \
+            --require-signing-baseline --public-errors \
             || { echo "APK_POSTBUILD_RECONCILIATION_BLOCKED: ephemeral debug signing and unapproved 167-key baseline fail closed (pending pinned signing baseline and maintainer-approved artifact expectations)"; exit 65; }
-          echo "APK_POSTBUILD_RECORD_VERIFIED"
+          # A comparison success is not release authorization; no publication occurs here.
 
   gpl-delivery:
     name: GPL records, notices and corresponding-source binding
