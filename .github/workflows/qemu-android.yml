@@ -134,7 +134,7 @@ jobs:
           mkdir -p /inputs /ndk /io
           CI_REPO=/workspace CI_INPUT_ROOT=/inputs bash /workspace/tools/qemu-android/scripts/fetch-ci-inputs.sh
           CI_REPO=/workspace CI_INPUT_ROOT=/inputs bash /workspace/tools/qemu-android/scripts/verify-ci-inputs.sh --extract-qemu
-          python3 -c "import zipfile; zipfile.ZipFile('/inputs/ndk.zip').extractall('/ndk')"
+          unzip -q /inputs/ndk.zip -d /ndk
           test -d /ndk/android-ndk-r28c || { echo "FAIL NDK extraction"; exit 1; }
           echo "INPUTS_PROVISIONED"
       - name: Two clean builds in the pinned builder (this container)
@@ -199,7 +199,7 @@ jobs:
           mkdir -p /inputs /ndk /io
           CI_REPO=/workspace CI_INPUT_ROOT=/inputs bash /workspace/tools/qemu-android/scripts/fetch-ci-inputs.sh
           CI_REPO=/workspace CI_INPUT_ROOT=/inputs bash /workspace/tools/qemu-android/scripts/verify-ci-inputs.sh --extract-qemu
-          python3 -c "import zipfile; zipfile.ZipFile('/inputs/ndk.zip').extractall('/ndk')"
+          unzip -q /inputs/ndk.zip -d /ndk
           test -d /ndk/android-ndk-r28c || { echo "FAIL NDK extraction"; exit 1; }
           cd /workspace
           export QOS_RUN=elf
@@ -269,7 +269,9 @@ jobs:
           test -n "$BIMG" || { echo "FAIL missing builder image pin"; exit 1; }
           mkdir -p /tmp/ci-inputs /tmp/ci-io
           CI_REPO="$PWD" CI_INPUT_ROOT=/tmp/ci-inputs bash tools/qemu-android/scripts/fetch-ci-inputs.sh
+          COMMIT_SHA="$(git rev-parse HEAD)"
           docker run --rm --user 0:0 --platform linux/amd64 \
+            -e "CI_COMMIT_SHA=$COMMIT_SHA" \
             -v "$PWD:/workspace:ro" \
             -v /tmp/ci-inputs:/inputs:ro \
             -v "$PWD/tools/qemu-android:/pkgbuild:ro" \
