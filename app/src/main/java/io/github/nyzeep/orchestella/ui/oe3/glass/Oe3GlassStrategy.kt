@@ -1,6 +1,8 @@
 package io.github.nyzeep.orchestella.ui.oe3.glass
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.unit.Dp
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MaterialRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassTokens
 
@@ -54,6 +56,16 @@ enum class GlassTier {
     ;
 
     internal val samplesBackdrop: Boolean get() = this == L1 || this == L2
+}
+
+/** Host-owned context, never a stored theme preference. */
+@Immutable
+data class Oe3GlassContextGuard(
+    val reduceTransparency: Boolean = false,
+    val highContrast: Boolean = false,
+    val overDynamicCanvas: Boolean = false,
+) {
+    val requiresSolid: Boolean get() = reduceTransparency || highContrast || overDynamicCanvas
 }
 
 /**
@@ -176,7 +188,22 @@ object Oe3GlassStrategy {
         isLowRamDevice: Boolean,
         deviceCap: GlassDeviceCap,
         reducedMotion: Boolean = false,
+    ): GlassTier = resolveTier(level, enabled, apiLevel, isLowRamDevice, deviceCap, reducedMotion,
+        Oe3MaterialRole.ControlChrome)
+
+    fun resolveTier(
+        level: Oe3GlassLevel,
+        enabled: Boolean,
+        apiLevel: Int,
+        isLowRamDevice: Boolean,
+        deviceCap: GlassDeviceCap,
+        reducedMotion: Boolean = false,
+        role: Oe3MaterialRole = Oe3MaterialRole.ControlChrome,
+        reduceTransparency: Boolean = false,
+        highContrast: Boolean = false,
+        overDynamicCanvas: Boolean = false,
     ): GlassTier = when {
+        role == Oe3MaterialRole.ContentPlane || reduceTransparency || highContrast || overDynamicCanvas -> GlassTier.Solid
         // 全局开关：显式关闭与基线像素一致，不进任何玻璃配方。
         level == Oe3GlassLevel.None -> GlassTier.Solid
         // 省电/减少动态/缺 haze 源：降为假玻璃配方，不开模糊。

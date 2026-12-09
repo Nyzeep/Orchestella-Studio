@@ -87,6 +87,7 @@ import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageTopPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MaterialRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
@@ -275,6 +276,7 @@ fun DashboardScreen(
                 ),
                 onClick = { edit.setEditing(!edit.isEditing) },
                 testTag = "dashboard:edit-toggle",
+                materialRole = Oe3MaterialRole.ControlChrome,
             ),
         ),
         scrollOffsetPx = { listState.oeScrollOffsetPx() },

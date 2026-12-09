@@ -94,6 +94,7 @@ internal class Oe3LiquidGlass private constructor(
                 shader.setFloatUniform("rim", Oe3Glass.rimWidth.toPx())
             }
             shader.setFloatUniform("highlight", highlight * Oe3Glass.REFRACTION_HIGHLIGHT_GAIN)
+            shader.setFloatUniform("shade", if (isDark) 0f else Oe3Glass.LIGHT_RIM_SHADE_ALPHA)
             shader.setFloatUniform("luminanceRollOff", rollOff)
             shader.setFloatUniform("maxLuma", maxLuma)
             shader.setFloatUniform("aberration", if (EDGE_DISPERSION) 1f else 0f)
@@ -139,9 +140,8 @@ private inline fun <T> shaderOrNull(block: () -> T): T? = try {
  *    maxLuma 顶棚把残余过曝的亮度压回上限。**恒等口径（审查轴二 P2-1 收窄）**：
  *    「亮色像素不变」只对 rollOff/maxLuma 两个子特性成立（亮色取值 rollOff=0、
  *    maxLuma=1：gain 分支不进入，顶棚分支对 luma≤1 恒不触发）；第 1 条的圆弧
- *    位移剖面是双主题共享路径——亮/暗 L2 的 bezel 边缘带像素都会变。当前金样
- *    仅暗色 L2（已随真实光学更新），亮色 L2 尚无金样钉定，后续补钉时以新
- *    剖面为准。
+ *    位移剖面是双主题共享路径。W05·02 新增亮色背光缘衰减（不改变暗色参数），
+ *    明暗 L2 与弱背景的对照见 oe3/materials/w05-02-matrix-L2.png。
  * 3. **7-tap 色散开关**（uniform `aberration`，默认 0f 关闭保持单次
  *    `backdrop.eval`）：开启时沿法线方向错位采样 7 次，R/G/B 各自按三角形
  *    核权重（中心分别在 +1/0/−1 偏移处）取色后归一——光谱端通道的空间偏移
@@ -156,6 +156,7 @@ private const val LENS_PROGRAM = """
     uniform float shift;
     uniform float rim;
     uniform float highlight;
+    uniform float shade;
     uniform float luminanceRollOff;
     uniform float maxLuma;
     uniform float aberration;
@@ -213,7 +214,10 @@ private const val LENS_PROGRAM = """
         half4 graded = half4(half3(rgb), sampleColor.a);
         float incidence = max(0.0, dot(normal, float2(-0.6, -0.8)));
         half gloss = half(highlight * incidence * (1.0 - smoothstep(0.0, rim, depth)));
-        return half4(mix(graded.rgb, half3(sampleColor.a), gloss), sampleColor.a);
+        // Optical edge only: on near-white backdrops a white glint alone disappears.
+        float opposing = max(0.0, dot(normal, float2(0.6, 0.8)));
+        half shadeAlpha = half(shade * opposing * (1.0 - smoothstep(0.0, rim, depth)));
+        return half4(mix(graded.rgb * (half(1.0) - shadeAlpha), half3(sampleColor.a), gloss), sampleColor.a);
     }
 """
 

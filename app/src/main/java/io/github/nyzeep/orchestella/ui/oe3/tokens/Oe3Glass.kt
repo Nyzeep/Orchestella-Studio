@@ -8,6 +8,9 @@ import io.github.nyzeep.orchestella.ui.theme.AppTheme
 /** Liquid-glass tiers; glass is only allowed on floating chrome. */
 enum class Oe3GlassLevel { None, Standard, Ultra }
 
+/** Spatial meaning, deliberately orthogonal to the persisted user intensity. */
+enum class Oe3MaterialRole { ContentPlane, ControlChrome, EmphasizedOverlay }
+
 /**
  * Resolved glass parameters. [tint] is always opaque; apply [tintAlpha] at the
  * draw site so the stored palette alpha cannot be multiplied twice.

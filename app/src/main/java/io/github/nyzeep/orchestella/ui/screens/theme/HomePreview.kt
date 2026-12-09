@@ -37,6 +37,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawWithCache
+import io.github.nyzeep.orchestella.ui.oe3.glass.rememberOe3GlassGuard
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Glass
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
@@ -78,7 +82,9 @@ fun HomePreview(
     modifier: Modifier = Modifier,
 ) {
     val effectiveReduceMotion = reduceMotion || LocalOe3Motion.current.themeTween.durationMillis <= 0
-    val target = homePreviewColors(theme, pureBlack, surfaceOpacityPercent, glass)
+    // The miniature is a color proof, not a second backdrop scene. Accessibility wins here too.
+    val previewGlass = if (glass != GlassOption.None && rememberOe3GlassGuard().requiresSolid) GlassOption.None else glass
+    val target = homePreviewColors(theme, pureBlack, surfaceOpacityPercent, previewGlass)
     val colors = animatedColors(target, effectiveReduceMotion)
     val cardRadius by animateDpAsState(
         targetValue = min(cornerDp, 24).dp,
@@ -124,7 +130,7 @@ fun HomePreview(
             }
         }
         AnimatedContent(
-            targetState = navStyle to glass,
+            targetState = navStyle to previewGlass,
             modifier = Modifier.align(Alignment.BottomCenter),
             transitionSpec = {
                 if (effectiveReduceMotion) {
@@ -135,15 +141,15 @@ fun HomePreview(
                 }
             },
             label = "previewNavStyle",
-        ) { (style, _) ->
+        ) { (style, level) ->
             Box(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 if (style == NavStyleOption.Floating) {
-                    FloatingNav(colors, Modifier.padding(bottom = 7.dp))
+                    FloatingNav(colors, Modifier.padding(bottom = 7.dp), level, theme.isDark)
                 } else {
-                    FixedNav(colors)
+                    FixedNav(colors, glass = level, dark = theme.isDark)
                 }
             }
         }
@@ -457,14 +463,14 @@ private fun PreviewRecentRow(
 }
 
 @Composable
-private fun FloatingNav(colors: HomePreviewColors, modifier: Modifier = Modifier) {
+private fun FloatingNav(colors: HomePreviewColors, modifier: Modifier = Modifier, glass: GlassOption, dark: Boolean) {
     Row(
         modifier = modifier
             .testTag("theme-preview:nav-floating")
             .width(146.dp)
             .height(22.dp)
             .clip(RoundedCornerShape(50))
-            .background(Color(colors.navFill))
+            .previewChrome(colors, glass, dark)
             .padding(horizontal = 4.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
@@ -475,18 +481,28 @@ private fun FloatingNav(colors: HomePreviewColors, modifier: Modifier = Modifier
 
 /** Fixed bar: full width, flush to the bottom edge, no floating margin. */
 @Composable
-private fun FixedNav(colors: HomePreviewColors, modifier: Modifier = Modifier) {
+private fun FixedNav(colors: HomePreviewColors, modifier: Modifier = Modifier, glass: GlassOption, dark: Boolean) {
     Row(
         modifier = modifier
             .testTag("theme-preview:nav-fixed")
             .fillMaxWidth()
             .height(28.dp)
-            .background(Color(colors.navFill))
+            .previewChrome(colors, glass, dark)
             .padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         NavItems(colors)
+    }
+}
+
+private fun Modifier.previewChrome(colors: HomePreviewColors, glass: GlassOption, dark: Boolean): Modifier {
+    val fill = background(Color(colors.navFill))
+    if (glass == GlassOption.None) return fill
+    return fill.drawWithCache {
+        val peak = if (dark) Oe3Glass.DARK_RIM_HIGHLIGHT_ALPHA else Oe3Glass.LIGHT_RIM_HIGHLIGHT_ALPHA
+        val rim = Brush.horizontalGradient(listOf(Color.Transparent, Color.White.copy(alpha = peak), Color.Transparent))
+        onDrawBehind { drawRect(rim, size = androidx.compose.ui.geometry.Size(size.width, 1.dp.toPx())) }
     }
 }
 
