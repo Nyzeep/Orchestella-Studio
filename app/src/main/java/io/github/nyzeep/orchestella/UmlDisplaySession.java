@@ -50,6 +50,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private final Set<DisplayListener> displays = new CopyOnWriteArraySet<>();
 
     private final AtomicLong totalReceivedFrames = new AtomicLong(0L);
+    private final AtomicLong acceptedInputs = new AtomicLong();
     private volatile ActiveTransport activeTransport = ActiveTransport.NONE;
     private volatile UmlShmDisplayChannel activeShm;
     private volatile FrameData latestFrame;
@@ -429,15 +430,18 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         if (closed || event == null) {
             return false;
         }
+        boolean sent;
         if (activeTransport == ActiveTransport.SHM) {
             UmlShmDisplayChannel current = activeShm;
-            return current != null && current.sendInputEvent(event);
+            sent = current != null && current.sendInputEvent(event);
+        } else {
+            sent = activeTransport == ActiveTransport.RFB && rfbFallback.sendInputEvent(event);
         }
-        if (activeTransport == ActiveTransport.RFB) {
-            return rfbFallback.sendInputEvent(event);
-        }
-        return false;
+        if (sent) acceptedInputs.incrementAndGet();
+        return sent;
     }
+
+    long acceptedInputCount() { return acceptedInputs.get(); }
 
     @Override
     public boolean sendClipboardText(String text) {
@@ -519,6 +523,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             shmDimensions = 0L;
             activeTransport = ActiveTransport.NONE;
             latestFrame = null;
+            message = "显示通道已关闭";
+            shmFallbackTriggered = false;
+            lastFallbackReason = null;
             states.clear();
             frames.clear();
             clipboards.clear();

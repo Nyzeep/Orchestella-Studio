@@ -17,6 +17,8 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeApplier;
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
+import static io.github.nyzeep.orchestella.DesktopHudFormatter.Recovery;
 
 /**
  * HUD text-plane controller split out of DesktopActivity (G-03): builds the badge
@@ -80,6 +82,118 @@ public final class DesktopHudController {
     private boolean hasPresentedFrame;
     private String negotiationFailure;
     private String lastConnectionGuidance;
+    record Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
+            boolean fallback, String reason, long inputs, boolean resizing, String errorCode) {}
+    private Supplier<Signals> signals;
+    private Consumer<Boolean> stableLayer;
+    private final RecoveryTracker tracker = new RecoveryTracker();
+    private boolean collapsed, narrow;
+    private String lastCopy, detail = "";
+    private Recovery recovery = Recovery.CONNECTING;
+    private long phaseStarted = -1;
+
+    void bindRecovery(Supplier<Signals> source, Consumer<Boolean> material) {
+        signals = source;
+        stableLayer = material;
+    }
+
+    void setPillCollapsed(boolean value) {
+        collapsed = value;
+        hudOverlay.setCollapsed(value);
+        if (signals != null && surfaceView != null) renderRecovery(surfaceView.getHudBadgeInfo());
+    }
+
+    String recoveryDetail() { return detail; }
+    void setNarrow(boolean value) {
+        if (narrow == value) return;
+        narrow = value;
+        if (hudTextView != null) hudTextView.setText(narrow ? (collapsed ? "▴" : "▾") : lastCopy);
+    }
+    boolean needsRecovery() { return recovery != Recovery.LIVE && recovery != Recovery.FALLBACK; }
+
+    static final class RecoveryTracker {
+        private long lastEpoch, reconnectSince = -1, unansweredSince = -1, previousInputs, previousFrames;
+        private boolean wasVerified;
+
+        void reset() {
+            lastEpoch = previousInputs = previousFrames = 0;
+            reconnectSince = unansweredSince = -1;
+            wasVerified = false;
+        }
+
+        Recovery observe(Signals s, WaylandSurfaceController.HudBadgeInfo info, long now, boolean failed) {
+        if ("DISPLAY_CHANNEL_REPLACED".equals(s.errorCode())) return Recovery.DISCONNECTED;
+        boolean lostRelay = lastEpoch > 0 && (s.epoch() == 0 || lastEpoch != s.epoch());
+        String network = s.diagnostic();
+        boolean transientNetwork = "uml-network-starting".equals(network) || "uml-network-offline".equals(network)
+                || "uml-network-helper_exited".equals(network) || "uml-network-no_ipv4_dns".equals(network);
+        boolean displayDown = info.connectionState() != DisplayChannel.ConnectionState.CONNECTED;
+        boolean networkFailed = displayDown && network != null && !transientNetwork && lastEpoch > 0;
+        // The offline NAT can still carry a healthy authenticated local desktop.
+        if (lastEpoch > 0 && (lostRelay || (transientNetwork && displayDown)) && reconnectSince < 0)
+            reconnectSince = now;
+        if (s.epoch() > 0) lastEpoch = s.epoch();
+        if (reconnectSince >= 0 && s.epoch() > 0 && s.confirmed() && !displayDown && !lostRelay)
+            reconnectSince = -1;
+        boolean fresh = s.confirmed() && !s.resizing();
+        if (!fresh || info.renderedFrames() != previousFrames || s.inputs() < previousInputs) {
+            unansweredSince = -1;
+        } else if (s.inputs() > previousInputs && unansweredSince < 0) {
+            unansweredSince = now;
+        }
+        previousInputs = s.inputs();
+        previousFrames = info.renderedFrames();
+        Recovery result = DesktopHudFormatter.project(info.connectionState(), fresh, wasVerified,
+                reconnectSince < 0 ? -1 : now - reconnectSince, unansweredSince < 0 ? -1 : now - unansweredSince,
+                s.fallback(), failed || networkFailed);
+        wasVerified |= fresh;
+        return result;
+        }
+    }
+
+    private void renderRecovery(WaylandSurfaceController.HudBadgeInfo info) {
+        Signals s = signals.get();
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (s.confirmed() && info.renderedFrames() > framesAtNegotiationFailure) negotiationFailure = null;
+        Recovery previous = recovery;
+        recovery = tracker.observe(s, info, now, negotiationFailure != null);
+        if (previous != recovery || phaseStarted < 0) phaseStarted = now;
+        String status = switch (recovery) {
+            case CONNECTING -> s.resizing() ? "◷ 分辨率协商中，等待新尺寸首帧" :
+                    info.connectionState() == DisplayChannel.ConnectionState.CONNECTED
+                    ? "◷ 等待已确认的桌面首帧" : "◷ 正在连接桌面";
+            case LIVE -> "● 已呈现";
+            case FALLBACK -> "▽ 已切换至兼容传输";
+            case STALE -> "△ 输入后画面暂未更新";
+            case RECONNECTING -> String.format(java.util.Locale.ROOT, "↻ 网络通道重连中（%.1f 秒）",
+                    (now - tracker.reconnectSince) / 1000.0);
+            case DISCONNECTED -> "× 桌面连接中断";
+        };
+        if (recovery == Recovery.CONNECTING) status += String.format(java.util.Locale.ROOT,
+                "（%.1f 秒）", (now - phaseStarted) / 1000.0);
+        String reason = switch (recovery) {
+            case FALLBACK -> s.reason();
+            case DISCONNECTED -> "DISPLAY_CHANNEL_REPLACED".equals(s.errorCode())
+                    ? "显示通道已更换，请先安全离开旧桌面，再从终端重新打开" : negotiationFailure != null ? negotiationFailure :
+                    s.diagnostic() != null ? s.diagnostic() : s.errorCode();
+            case RECONNECTING -> s.alive() ? "Guest 会话仍在后台运行" : "等待通道恢复";
+            case STALE -> "可请求刷新或返回终端检查会话";
+            default -> "";
+        };
+        detail = reason == null ? status : status + (reason.isBlank() ? "" : "\n" + reason);
+        DesktopHudFormatter.RuntimeContext c = runtimeContext();
+        String dims = c == null ? "未知引擎 · — · 未验证" : c.engineLabel() + " · "
+                + (info.connectionState() == DisplayChannel.ConnectionState.CONNECTED ? c.controlTransportLabel() : "—")
+                + " · " + c.controlRendererLabel();
+        String copy = collapsed ? status + "  " + dims + "  ▴" : detail + "\n" + dims + "  ▾";
+        if (!copy.equals(lastCopy)) {
+            hudTextView.setText(narrow ? (collapsed ? "▴" : "▾") : copy);
+            hudContainer.setContentDescription(copy + (collapsed ? "，展开桌面控制" : "，收拢桌面控制"));
+            if (previous != recovery && hudContainer.isShown()) hudContainer.announceForAccessibility(status);
+            lastCopy = copy;
+        }
+        stableLayer.accept(s.resizing());
+    }
 
     /** Production constructor: builds the OE3 pill capsule container and monospace HUD text. */
     public DesktopHudController(Context context, Host host, Supplier<String> displayStatusSupplier,
@@ -189,10 +303,7 @@ public final class DesktopHudController {
             return false;
         }
         String liveEncoding = encodingLabelSupplier.get();
-        if (liveEncoding == null || liveEncoding.trim().isEmpty()) {
-            return false;
-        }
-        String trimmed = liveEncoding.trim();
+        String trimmed = liveEncoding == null || liveEncoding.isBlank() ? "—" : liveEncoding.trim();
         DesktopHudFormatter.RuntimeContext current = hudOverlay.getRuntimeContext();
         if (current != null && trimmed.equals(current.encodingLabel())) {
             return false;
@@ -242,6 +353,8 @@ public final class DesktopHudController {
         text.setTextSize(12f);
         text.setTypeface(OeLegacyViewStyle.monoTypeface(context));
         text.setHorizontallyScrolling(false);
+        text.setMaxLines(3);
+        text.setEllipsize(android.text.TextUtils.TruncateAt.END);
         text.setText("等待显示");
         return text;
     }
@@ -283,6 +396,8 @@ public final class DesktopHudController {
     /** Stops the refresh loop and drops pending ticks. */
     public void stop() {
         isHudUpdating = false;
+        tracker.reset();
+        phaseStarted = -1;
         scheduler.removeCallbacks(hudUpdater);
     }
 
@@ -325,6 +440,11 @@ public final class DesktopHudController {
                 // 跳过 setText，保持既有刷新节拍。
                 syncEncodingLabelIfNeeded();
                 WaylandSurfaceController.HudBadgeInfo info = surfaceView.getHudBadgeInfo();
+                if (signals != null) {
+                    renderRecovery(info);
+                    scheduler.postDelayed(this, REFRESH_INTERVAL_MS);
+                    return;
+                }
                 String guidance = hudContainer != null ? connectionGuidance(info) : null;
                 if (hudContainer != null && !Objects.equals(guidance, lastConnectionGuidance)) {
                     String description = hudContainer.getContext().getString(R.string.desktop_hud_toggle_content_desc);

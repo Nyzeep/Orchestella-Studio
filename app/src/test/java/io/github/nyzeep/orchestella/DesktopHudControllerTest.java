@@ -23,6 +23,30 @@ import org.junit.Test;
  */
 public final class DesktopHudControllerTest {
 
+    @Test
+    public void relayAndAcceptedInputAreDifferentFromOfflineInternetAndAnIdleStaticFrame() {
+        var tracker = new DesktopHudController.RecoveryTracker();
+        var connected = io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.ConnectionState.CONNECTED;
+        var lost = io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.ConnectionState.DISCONNECTED;
+        var frame = new WaylandSurfaceController.HudBadgeInfo(0, connected, 10, 10, 10, 10, 5, 0);
+        var dis = new WaylandSurfaceController.HudBadgeInfo(0, lost, 10, 10, 10, 10, 5, 0);
+        var noInput = new DesktopHudController.Signals(true, true, 5, "uml-network-offline", false, null, 0, false, null);
+        var input = new DesktopHudController.Signals(true, true, 5, null, false, null, 1, false, null);
+        assertEquals("LIVE", tracker.observe(noInput, frame, 0, false).name());
+        assertEquals("LIVE", tracker.observe(noInput, frame, 9000, false).name());
+        assertEquals("LIVE", tracker.observe(input, frame, 9001, false).name());
+        assertEquals("STALE", tracker.observe(input, frame, 12001, false).name());
+        var next = new WaylandSurfaceController.HudBadgeInfo(0, connected, 10, 10, 10, 10, 6, 0);
+        assertEquals("LIVE", tracker.observe(input, next, 12002, false).name());
+        var offline = new DesktopHudController.Signals(false, true, 0, "uml-network-starting", false, null, 1, false, null);
+        assertEquals("RECONNECTING", tracker.observe(offline, dis, 12003, false).name());
+        assertEquals("DISCONNECTED", tracker.observe(offline, dis, 28000, false).name());
+        var newEpoch = new DesktopHudController.Signals(false, true, 6, null, false, null, 1, false, null);
+        assertFalse(tracker.observe(newEpoch, next, 28001, false).name().equals("LIVE"));
+        var proved = new DesktopHudController.Signals(true, true, 6, null, false, null, 1, false, null);
+        assertEquals("LIVE", tracker.observe(proved, next, 28002, false).name());
+    }
+
     /** Records scheduling calls without touching the Android Handler. */
     private static final class RecordingScheduler implements DesktopHudController.UiScheduler {
         final List<Runnable> posted = new ArrayList<>();
