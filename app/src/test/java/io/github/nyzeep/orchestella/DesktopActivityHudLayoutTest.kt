@@ -6,6 +6,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Looper
 import android.util.TypedValue
 import android.view.View
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -209,8 +210,13 @@ class DesktopActivityHudLayoutTest {
                 controller.pause().resume()
                 shadowOf(Looper.getMainLooper()).idle()
 
-                val updated = activity.hudControllerForQa().runtimeContext()
-                assertTrue("onResume must pick up the active UML GPU verdict from replaced session",
+                assertEquals("onResume must recreate DesktopActivity when the bound ExecutionSession is replaced",
+                    1, activity.recreateRequestCountForQa())
+                controller.recreate()
+                shadowOf(Looper.getMainLooper()).idle()
+
+                val updated = controller.get().hudControllerForQa().runtimeContext()
+                assertTrue("recreated DesktopActivity must pick up the active UML GPU verdict from replaced session",
                     updated.gpuAccelerated())
                 assertEquals("Vulkan/Zink", updated.rendererLabel())
             }
@@ -219,6 +225,51 @@ class DesktopActivityHudLayoutTest {
             ExecutionSessionRegistry.unregister(instanceId, replacementSession)
             initialSession.close()
             replacementSession.close()
+        }
+    }
+
+    @Test
+    fun onResumeDoesNotRecreateLoopWhenSessionRemainsNull() {
+        val instanceId = "desktop-hud-null-session"
+        Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->
+            val activity = controller.get()
+            shadowOf(Looper.getMainLooper()).idle()
+            controller.pause().resume()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("null session staying null must not trigger recreate()",
+                0, activity.recreateRequestCountForQa())
+        }
+    }
+
+    @Test
+    fun keyboardHasAnAccessibleEntryBeforeTheScrollableGuestKeys() {
+        val instanceId = "desktop-keyboard-entry"
+        Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->
+            val content = controller.get().findViewById<FrameLayout>(android.R.id.content).getChildAt(0) as FrameLayout
+            val keyBar = content.getChildAt(2) as HorizontalScrollView
+            val keys = keyBar.getChildAt(0) as LinearLayout
+            val firstKey = keys.getChildAt(0) as Button
+
+            assertEquals("打开屏幕键盘", firstKey.contentDescription)
+            assertEquals(controller.get().getString(R.string.key_ime), firstKey.text)
+            assertTrue(firstKey.layoutParams.width >= 48)
+        }
+    }
+
+    @Test
+    fun initialDesktopConnectionExplainsWhatTheUserIsWaitingFor() {
+        val instanceId = "desktop-initial-wait"
+        val session = TestDesktopSession(umlDisplayMatrix(), "full-smp-arm64")
+        ExecutionSessionRegistry.register(instanceId, session)
+        try {
+            Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->
+                shadowOf(Looper.getMainLooper()).idle()
+                val text = controller.get().hudControllerForQa().hudTextView().text
+                assertTrue(text.toString(), text.contains("正在连接桌面"))
+            }
+        } finally {
+            ExecutionSessionRegistry.unregister(instanceId, session)
+            session.close()
         }
     }
 

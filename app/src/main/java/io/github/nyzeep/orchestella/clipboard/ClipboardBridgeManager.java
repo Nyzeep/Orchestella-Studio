@@ -11,6 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Android host bi-directional clipboard synchronization bridge with echo suppression state machine.
@@ -45,6 +48,8 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
 
     private SystemClipboardSeam systemClipboard;
     private final RemoteClipboardSender remoteSender;
+    private final ExecutorService outboundExecutor;
+    private final boolean ownsOutboundExecutor;
     private DisplayChannel displayChannel;
     private final DisplayChannel.ClipboardListener displayChannelListener = this::onDisplayChannelClipboardText;
 
@@ -62,28 +67,61 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
     private int droppedPayloadCount = 0;
 
     /**
-     * Constructs a manager with explicitly injected seams (pure JVM test friendly).
+     * Constructs a manager with explicitly injected seams (pure JVM test friendly, synchronous dispatch).
      */
     public ClipboardBridgeManager(SystemClipboardSeam systemClipboard, RemoteClipboardSender remoteSender) {
+        this(systemClipboard, remoteSender, null, false);
+    }
+
+    /**
+     * Constructs a manager with explicitly injected seams and an executor for off-main-thread
+     * outbound bridge delivery.
+     */
+    public ClipboardBridgeManager(
+            SystemClipboardSeam systemClipboard,
+            RemoteClipboardSender remoteSender,
+            ExecutorService outboundExecutor) {
+        this(systemClipboard, remoteSender, outboundExecutor, false);
+    }
+
+    private ClipboardBridgeManager(
+            SystemClipboardSeam systemClipboard,
+            RemoteClipboardSender remoteSender,
+            ExecutorService outboundExecutor,
+            boolean ownsOutboundExecutor) {
         this.systemClipboard = systemClipboard;
         this.remoteSender = Objects.requireNonNull(remoteSender, "remoteSender");
+        this.outboundExecutor = outboundExecutor;
+        this.ownsOutboundExecutor = ownsOutboundExecutor;
+    }
+
+    static ExecutorService createDefaultOutboundExecutor() {
+        return Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "orchestella-clipboard-io");
+            thread.setDaemon(true);
+            return thread;
+        });
     }
 
     /**
      * Constructs a manager with an Android Context and strategy-neutral BridgeClient.
+     * Outbound bridge socket I/O runs on an internal daemon executor so UI focus/clip callbacks
+     * never perform blocking network I/O on the Android main thread.
      */
     public ClipboardBridgeManager(Context context, BridgeClient bridgeClient) {
-        Objects.requireNonNull(context, "context");
-        Objects.requireNonNull(bridgeClient, "bridgeClient");
-        this.systemClipboard = new AndroidSystemClipboard(context);
-        this.remoteSender = text -> {
-            try {
-                BridgeClient.Result res = bridgeClient.clipboardPut(text);
-                return res != null && res.accepted();
-            } catch (IOException e) {
-                return false;
-            }
-        };
+        this(
+                new AndroidSystemClipboard(Objects.requireNonNull(context, "context")),
+                text -> {
+                    try {
+                        BridgeClient.Result res = Objects.requireNonNull(bridgeClient, "bridgeClient")
+                                .clipboardPut(text);
+                        return res != null && res.accepted();
+                    } catch (IOException e) {
+                        return false;
+                    }
+                },
+                createDefaultOutboundExecutor(),
+                true);
     }
 
     /**
@@ -142,6 +180,9 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
     public synchronized void detach() {
         unregisterListenerInternal();
         detachDisplayChannel();
+        if (ownsOutboundExecutor && outboundExecutor != null) {
+            outboundExecutor.shutdownNow();
+        }
     }
 
     /**
@@ -229,24 +270,45 @@ public class ClipboardBridgeManager implements BridgeControl.Clipboard {
         }
         // Dispatch outbound outside the lock to prevent lock-inversion with remote echo callbacks.
         boolean sent = false;
+        boolean asyncPending = false;
         try {
             if (channelSnapshot != null && channelSnapshot.isConnected()) {
                 sent = channelSnapshot.sendClipboardText(localText);
             }
             if (!sent && remoteSender != null) {
-                remoteSender.sendClipboardPut(localText);
-                sent = true;
-            }
-        } finally {
-            if (!sent) {
-                synchronized (this) {
-                    if (hash.equals(lastSyncedHash)) {
-                        lastHostHash = previousHostHash;
-                        lastSyncedHash = previousSyncedHash;
-                        syncCount = Math.max(0, syncCount - 1);
+                if (outboundExecutor != null) {
+                    try {
+                        outboundExecutor.execute(() -> {
+                            boolean remoteSent = false;
+                            try {
+                                remoteSent = remoteSender.sendClipboardPut(localText);
+                            } finally {
+                                if (!remoteSent) {
+                                    rollbackOptimisticSync(hash, previousHostHash, previousSyncedHash);
+                                }
+                            }
+                        });
+                        asyncPending = true;
+                    } catch (RejectedExecutionException rejected) {
+                        sent = false;
                     }
+                } else {
+                    sent = remoteSender.sendClipboardPut(localText);
                 }
             }
+        } finally {
+            if (!sent && !asyncPending) {
+                rollbackOptimisticSync(hash, previousHostHash, previousSyncedHash);
+            }
+        }
+    }
+
+    private synchronized void rollbackOptimisticSync(
+            String hash, String previousHostHash, String previousSyncedHash) {
+        if (hash.equals(lastSyncedHash)) {
+            lastHostHash = previousHostHash;
+            lastSyncedHash = previousSyncedHash;
+            syncCount = Math.max(0, syncCount - 1);
         }
     }
 

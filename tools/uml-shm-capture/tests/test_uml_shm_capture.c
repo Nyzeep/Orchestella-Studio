@@ -271,6 +271,55 @@ static void put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static void test_capture_generation_commits_only_a_fresh_full_frame(void) {
+    char path[] = "/tmp/uml_shm_generation_XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    unlink(path);
+    UmlShmRingWriter writer;
+    assert(uml_shm_writer_init(&writer, fd, UML_SHM_DEFAULT_SLOTS));
+    char first[32];
+    char second[32];
+    memset(first, 'a', sizeof(first));
+    memset(second, 'b', sizeof(second));
+    uint8_t pixels[16] = {0};
+    UmlShmPublishResult frame;
+    assert(uml_shm_writer_set_generation(&writer, first));
+    assert(uml_shm_writer_publish_frame(&writer, pixels, 2, 2, 8, UML_WL_SHM_FORMAT_XRGB8888,
+                                        false, false, NULL, 0, 100, &frame));
+    const uint32_t old_slot = frame.slot_index;
+
+    assert(uml_shm_writer_set_generation(&writer, second));
+    UmlShmGlobalHeader header;
+    assert(pread(fd, &header, sizeof(header), UML_SHM_GLOBAL_HDR_OFFSET) == sizeof(header));
+    assert(memcmp(header.generation, first, sizeof(first)) == 0);
+    assert(header.latest_frame_seq == 1);
+
+    const UmlRect damage = {0, 0, 1, 1};
+    assert(uml_shm_writer_publish_frame(&writer, pixels, 2, 2, 8, UML_WL_SHM_FORMAT_XRGB8888,
+                                        false, false, &damage, 1, 200, &frame));
+    assert((frame.flags & UML_SHM_SLOT_FLAG_FULL_FRAME) != 0);
+    assert(pread(fd, &header, sizeof(header), UML_SHM_GLOBAL_HDR_OFFSET) == sizeof(header));
+    assert(memcmp(header.generation, second, sizeof(second)) == 0);
+    assert(header.latest_frame_seq == 2 && header.latest_slot_index == frame.slot_index);
+    assert((header.flags & UML_SHM_GLOBAL_FLAG_SLOT_GENERATIONS) != 0);
+    char slot_generation[32];
+    assert(pread(fd, slot_generation, sizeof(slot_generation),
+                 UML_SHM_SLOT_GENERATION_BASE
+                     + frame.slot_index * sizeof(slot_generation)) == sizeof(slot_generation));
+    assert(memcmp(slot_generation, second, sizeof(second)) == 0);
+    assert(pread(fd, slot_generation, sizeof(slot_generation),
+                 UML_SHM_SLOT_GENERATION_BASE
+                     + old_slot * sizeof(slot_generation)) == sizeof(slot_generation));
+    assert(memcmp(slot_generation, first, sizeof(first)) == 0);
+    UmlShmSlotHeader old;
+    const off_t old_slot_offset = UML_SHM_SLOT_HDR_BASE + old_slot * UML_SHM_SLOT_HDR_STRIDE;
+    assert(pread(fd, &old, sizeof(old), old_slot_offset) == sizeof(old));
+    assert((old.write_seq & 1u) != 0u);
+    uml_shm_writer_destroy(&writer);
+    close(fd);
+}
+
 static void test_notify_encode_and_ctrl_parser(void) {
     /* 1. Notify encoder: 16 bytes LE */
     uint8_t notify[16];
@@ -398,6 +447,7 @@ int main(void) {
     test_pixel_conversion();
     test_dirty_rect_clamping();
     test_ring_writer_three_slot_damage_and_seqlock();
+    test_capture_generation_commits_only_a_fresh_full_frame();
     test_notify_encode_and_ctrl_parser();
     test_capture_retry_backoff();
     printf("PASS all uml_shm_capture unit tests\n");

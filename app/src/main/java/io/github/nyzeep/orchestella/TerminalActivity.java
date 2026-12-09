@@ -270,6 +270,15 @@ public class TerminalActivity extends ComponentActivity {
         chipLp.topMargin = dpToPx(8);
         chipLp.rightMargin = dpToPx(8);
         contentArea.addView(floatingSessionChip, chipLp);
+        final int minTouchTargetPx = dpToPx(48);
+        floatingSessionChip.addOnLayoutChangeListener((v, left, top, right, bottom, ol, ot, or, ob) -> {
+            android.graphics.Rect hitRect = new android.graphics.Rect();
+            v.getHitRect(hitRect);
+            int padX = Math.max(0, (minTouchTargetPx - hitRect.width() + 1) / 2);
+            int padY = Math.max(0, (minTouchTargetPx - hitRect.height() + 1) / 2);
+            hitRect.inset(-padX, -padY);
+            contentArea.setTouchDelegate(new android.view.TouchDelegate(hitRect, v));
+        });
 
         rootLayout.addView(contentArea, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));

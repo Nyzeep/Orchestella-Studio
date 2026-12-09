@@ -7,6 +7,7 @@ import android.view.Gravity;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens;
@@ -14,6 +15,7 @@ import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors;
 import io.github.nyzeep.orchestella.ui.theme.AppTheme;
 import io.github.nyzeep.orchestella.ui.theme.ThemeApplier;
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -23,8 +25,7 @@ import java.util.function.Supplier;
  * <p>G-10: the per-tick {@code setText(badge) + append(suffix)} pair became one
  * diff-gated {@code setText} over the full text ({@link DesktopHudTextPlane}):
  * the suffix's invariant segments are pre-assembled and cached, and a tick whose
- * badge and status are both unchanged skips the view write entirely. The copy and
- * the {@link #REFRESH_INTERVAL_MS} beat stay unchanged.
+ * badge and status are both unchanged skips the view write entirely.
  */
 public final class DesktopHudController {
 
@@ -74,6 +75,11 @@ public final class DesktopHudController {
     private final TextView hudTextView;
     private WaylandSurfaceView surfaceView;
     private boolean isHudUpdating;
+    private long framesBeforeReconnect;
+    private long framesAtNegotiationFailure;
+    private boolean hasPresentedFrame;
+    private String negotiationFailure;
+    private String lastConnectionGuidance;
 
     /** Production constructor: builds the OE3 pill capsule container and monospace HUD text. */
     public DesktopHudController(Context context, Host host, Supplier<String> displayStatusSupplier,
@@ -268,6 +274,7 @@ public final class DesktopHudController {
     /** Starts the 500 ms refresh loop exactly once. */
     public void start() {
         if (!isHudUpdating) {
+            negotiationFailure = null;
             isHudUpdating = true;
             scheduler.post(hudUpdater);
         }
@@ -279,12 +286,35 @@ public final class DesktopHudController {
         scheduler.removeCallbacks(hudUpdater);
     }
 
-    /** Negotiation-failure line: replaces the HUD copy outright (next tick re-applies badge+suffix). */
+    /** Keep the failure visible until the next foreground entry or a successfully presented frame. */
     public void showNegotiationFailure(String message) {
+        negotiationFailure = message;
+        framesAtNegotiationFailure = surfaceView != null ? surfaceView.getHudBadgeInfo().renderedFrames() : 0L;
         textPlane.invalidate();
         if (hudTextView != null) {
             hudTextView.setText(message);
         }
+    }
+
+    private String connectionGuidance(WaylandSurfaceController.HudBadgeInfo info) {
+        if (info.connectionState() == DisplayChannel.ConnectionState.CONNECTED) {
+            if (info.renderedFrames() > framesBeforeReconnect
+                    && (negotiationFailure == null || info.renderedFrames() > framesAtNegotiationFailure)) {
+                hasPresentedFrame = true;
+                negotiationFailure = null;
+                return null;
+            }
+        } else {
+            framesBeforeReconnect = info.renderedFrames();
+        }
+
+        Context context = hudContainer.getContext();
+        if (negotiationFailure != null || info.connectionState() == DisplayChannel.ConnectionState.ERROR
+                || (hasPresentedFrame && info.connectionState() != DisplayChannel.ConnectionState.CONNECTED)) {
+            return context.getString(R.string.desktop_connection_interrupted);
+        }
+        return context.getString(info.connectionState() == DisplayChannel.ConnectionState.CONNECTED
+                ? R.string.desktop_waiting_first_frame : R.string.desktop_connecting);
     }
 
     private final Runnable hudUpdater = new Runnable() {
@@ -292,9 +322,22 @@ public final class DesktopHudController {
         public void run() {
             if (isHudUpdating && surfaceView != null && !host.isFinishing()) {
                 // G-10：文案预组装 + diff 门控——状态串不变时复用缓存后缀，全文不变时
-                // 跳过 setText；节拍与最终文案内容与 pre-G-10 逐字节一致。
+                // 跳过 setText，保持既有刷新节拍。
                 syncEncodingLabelIfNeeded();
-                String badgeText = hudOverlay.formatBadge(surfaceView.getHudBadgeInfo());
+                WaylandSurfaceController.HudBadgeInfo info = surfaceView.getHudBadgeInfo();
+                String guidance = hudContainer != null ? connectionGuidance(info) : null;
+                if (hudContainer != null && !Objects.equals(guidance, lastConnectionGuidance)) {
+                    String description = hudContainer.getContext().getString(R.string.desktop_hud_toggle_content_desc);
+                    hudContainer.setContentDescription(guidance == null ? description : guidance + " " + description);
+                    lastConnectionGuidance = guidance;
+                }
+                String badgeText = hudOverlay.formatBadge(info);
+                if (guidance != null) {
+                    badgeText = guidance + "\n" + badgeText;
+                }
+                if (negotiationFailure != null) {
+                    badgeText += "\n" + negotiationFailure;
+                }
                 String fullText = textPlane.composeTickText(badgeText, displayStatusSupplier.get());
                 if (fullText != null && hudTextView != null) {
                     hudTextView.setText(fullText);

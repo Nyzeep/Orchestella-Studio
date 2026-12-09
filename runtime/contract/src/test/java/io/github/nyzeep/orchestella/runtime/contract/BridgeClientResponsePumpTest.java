@@ -58,6 +58,7 @@ public final class BridgeClientResponsePumpTest {
         droppedReauthHelloRetriesWithinTheOrdinaryDeadline();
         reauthSilenceUsesTheOrdinaryDeadlineAndNeverSendsTheRealCommand();
         staleReadyCannotBypassNativeAgentAuthentication();
+        oneWayGuestClipboardPushWritesNoWireReplyAndPreservesControl();
         allControlOperationsRefreshAuthenticationOnTheSameClient();
         diagnosticsDistinguishControlStagesWithoutForeignMessages();
         failedReaderMustRetireBeforeTransportRecovery();
@@ -682,6 +683,34 @@ public final class BridgeClientResponsePumpTest {
             require(!pair.client.confirmDesktopFrame("b".repeat(32)).accepted(), "rejected frame was accepted");
             require(pair.client.ping().accepted(), "rejected extension prevented PING");
             require(pair.readers.size() == 1, "extension introduced a second control reader");
+            join(guest, failed);
+        }
+    }
+
+    private static void oneWayGuestClipboardPushWritesNoWireReplyAndPreservesControl() throws Exception {
+        try (Pair pair = new Pair()) {
+            CountDownLatch pushed = new CountDownLatch(1);
+            pair.client.startResponsePump(line -> {
+                if (line.startsWith("ORCHESTELLA/CLIPBOARD PUT ")) {
+                    pushed.countDown();
+                    return "";
+                }
+                return "ORCHESTELLA/ERROR unsupported-command\n";
+            }, 500L);
+            AtomicReference<Throwable> failed = new AtomicReference<>();
+            Thread guest = guest(failed, () -> {
+                pair.requests.readLine();
+                pair.reply("ORCHESTELLA/READY 1\n");
+                pair.reply("ORCHESTELLA/CLIPBOARD PUT base64:c2FmZQ==\n");
+                // The next line read by guest-agent must be the host's next command, NEVER an unsolicited OK reply.
+                require("ORCHESTELLA/DISPLAY MODE 2400 1080 1.0".equals(readAuthenticatedCommand(pair)),
+                        "one-way guest push must not write a reply onto the host-to-guest command stream");
+                pair.reply("ORCHESTELLA/OK display\n");
+            });
+            require(pair.client.handshake(TOKEN).accepted(), "handshake rejected");
+            require(pushed.await(2, TimeUnit.SECONDS), "guest clipboard push not observed");
+            require(pair.client.isReady(), "bridge client must stay ready after one-way guest push");
+            require(pair.client.displayMode(2400, 1080, 1.0).accepted(), "displayMode after clipboard push failed");
             join(guest, failed);
         }
     }

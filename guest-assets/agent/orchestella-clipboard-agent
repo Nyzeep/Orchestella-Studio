@@ -20,7 +20,7 @@ MAX_CLIPBOARD_BYTES=262144
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/orchestella-clipboard"
 LAST_HOST_HASH_FILE="$STATE_DIR/last_host_hash"
 LAST_GUEST_HASH_FILE="$STATE_DIR/last_guest_hash"
-INBOUND_FIFO="$STATE_DIR/inbound.fifo"
+INBOUND_FIFO="${ORCHESTELLA_CLIPBOARD_FIFO:-$STATE_DIR/inbound.fifo}"
 BRIDGE_SOCK="${ORCHESTELLA_BRIDGE_SOCK:-${DROIDLAYER_BRIDGE_SOCK:-/run/orchestella/bridge.sock}}"
 BRIDGE_PORT="${ORCHESTELLA_BRIDGE_PORT:-9102}"
 BRIDGE_HOST="${ORCHESTELLA_BRIDGE_HOST:-127.0.0.1}"
@@ -209,35 +209,6 @@ case "${1:-run}" in
         ;;
 esac
 
-# --- Daemon Runtime Logic ---
-
-init_state
-
-# Background inbound FIFO listener
-if [[ ! -p "$INBOUND_FIFO" ]]; then
-    rm -f "$INBOUND_FIFO"
-    mkfifo "$INBOUND_FIFO" 2>/dev/null || true
-fi
-
-# Ensure /run/orchestella/clipboard-inbound.fifo links to INBOUND_FIFO
-if [[ -d "/run/orchestella" && ! -e "/run/orchestella/clipboard-inbound.fifo" ]]; then
-    ln -sf "$INBOUND_FIFO" "/run/orchestella/clipboard-inbound.fifo" 2>/dev/null || true
-fi
-
-if [[ -p "$INBOUND_FIFO" ]]; then
-    (
-        while true; do
-            if read -r line < "$INBOUND_FIFO"; then
-                if [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+PUT ]]; then
-                    apply_host_put "$line" >/dev/null 2>&1 || true
-                elif [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+GET ]]; then
-                    handle_get >/dev/null 2>&1 || true
-                fi
-            fi
-        done
-    ) &
-fi
-
 # Callback executed by wl-paste --watch whenever Guest clipboard changes
 on_guest_clipboard_change() {
     local text
@@ -287,7 +258,7 @@ on_guest_clipboard_change() {
         elif command -v socat >/dev/null 2>&1; then
             printf '%s\n' "$command_wire" | socat - UNIX-CONNECT:"$BRIDGE_SOCK" 2>/dev/null || true
         elif command -v python3 >/dev/null 2>&1; then
-            python3 -c "import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect('$BRIDGE_SOCK'); s.sendall((sys.argv[1] + '\n').encode('utf-8')); s.close()" "$command_wire" 2>/dev/null || true
+            python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[2]); s.sendall((sys.argv[1] + "\n").encode("utf-8")); s.close()' "$command_wire" "$BRIDGE_SOCK" 2>/dev/null || true
         else
             printf '%s\n' "$command_wire" | nc -U "$BRIDGE_SOCK" 2>/dev/null || true
         fi
@@ -305,10 +276,51 @@ if [[ "${1:-}" == "watch-handler" ]]; then
     exit 0
 fi
 
-# In daemon mode: launch wl-paste --watch loop in foreground or subshell
+init_state
+if [[ -z "${ORCHESTELLA_CLIPBOARD_FIFO:-}" ]]; then
+    if [[ ! -p "$INBOUND_FIFO" ]]; then
+        rm -f "$INBOUND_FIFO"
+        mkfifo "$INBOUND_FIFO"
+    fi
+    if [[ -d "/run/orchestella" && ! -e "/run/orchestella/clipboard-inbound.fifo" ]]; then
+        ln -sf "$INBOUND_FIFO" "/run/orchestella/clipboard-inbound.fifo" 2>/dev/null || true
+    fi
+fi
+fifo_pid=""
+wl_pid=""
+cleanup_clipboard_children() {
+    if [[ -n "$fifo_pid" ]]; then
+        kill "$fifo_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$wl_pid" ]]; then
+        kill "$wl_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup_clipboard_children EXIT INT TERM
+
+if [[ -p "$INBOUND_FIFO" ]]; then
+    (
+        while true; do
+            while IFS= read -r line; do
+                if [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+PUT ]]; then
+                    apply_host_put "$line" >/dev/null 2>&1 || true
+                elif [[ "$line" =~ ^(ORCHESTELLA|DROIDLAYER)/CLIPBOARD[[:space:]]+GET ]]; then
+                    handle_get >/dev/null 2>&1 || true
+                fi
+            done < "$INBOUND_FIFO"
+        done
+    ) &
+    fifo_pid=$!
+fi
+
+# In daemon mode: run wl-paste --watch as a supervised child so EXIT/INT/TERM reaps fifo_pid too
 if command -v wl-paste >/dev/null 2>&1; then
-    exec wl-paste --no-newline --watch "$0" watch-handler
+    wl-paste --no-newline --watch "$0" watch-handler &
+    wl_pid=$!
+    wait "$wl_pid"
 else
     printf 'Warning: wl-paste not available. Clipboard agent standing by.\n'
-    sleep infinity
+    sleep infinity &
+    wl_pid=$!
+    wait "$wl_pid"
 fi

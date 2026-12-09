@@ -169,12 +169,21 @@ public final class UmlDisplayChannelContractTest {
 
                 BlockingQueue<DisplayChannel.FrameData> frames = new LinkedBlockingQueue<>();
                 session.displayChannel().registerFrameListener(frames::offer);
+                String generationA = "a".repeat(32);
+                String generationB = "b".repeat(32);
+                session.onDisplayGenerationObserved(generationA);
+                assertTrue(session.requiresVerifiedCaptureGeneration());
                 assertTrue(session.connectDisplay(true, false, true));
 
                 DisplayChannel.FrameData frame = frames.poll(5, TimeUnit.SECONDS);
                 assertNotNull("expected decoded RFB frame: " + session.displayStatus(), frame);
                 assertEquals(2, frame.width());
                 assertEquals(2, frame.height());
+                assertEquals("RFB frames bind to the connection's STATUS-verified generation",
+                        generationA, frame.captureGeneration());
+                session.onDisplayGenerationObserved(generationB);
+                assertEquals("Updating expected generation must not relabel existing RFB frames",
+                        generationA, frame.captureGeneration());
                 assertEquals(DisplayChannel.ConnectionState.CONNECTED, session.displayChannel().state());
                 assertEquals("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n", observedPreamble.get());
                 assertNull("mock display relay failed: " + serverFailure.get(), serverFailure.get());
@@ -195,12 +204,14 @@ public final class UmlDisplayChannelContractTest {
                 "inst-truth", "gen-truth", unusedConnector, TOKEN, qaSwitch::get);
         try {
             // qa=false, ready=false -> false
+            assertFalse(session.hasReadyDesktopTransport());
             assertFalse(session.capabilityMatrix().supportsRfbDisplay());
             assertFalse(session.capabilityMatrix().supports(FullLinuxContract.Capability.GRAPHICS_WAYLAND));
             assertEquals("无图形通道", session.capabilityMatrix().graphicsBadge());
 
             // qa=false, ready=true -> false
             session.markDesktopFeatureReady(true);
+            assertTrue("ready to offer opt-in before capability is advertised", session.hasReadyDesktopTransport());
             assertFalse(session.capabilityMatrix().supportsRfbDisplay());
             assertEquals("无图形通道", session.capabilityMatrix().graphicsBadge());
 
@@ -229,6 +240,7 @@ public final class UmlDisplayChannelContractTest {
         UmlInstanceLauncher.Session headless = newSession("inst-headless", "gen-headless", null, null, () -> true);
         try {
             headless.markDesktopFeatureReady(true);
+            assertFalse(headless.hasReadyDesktopTransport());
             assertNull(headless.displayChannel());
             assertNull(headless.displayControl());
             assertFalse(headless.connectDisplay(true, false, true));
@@ -292,6 +304,7 @@ public final class UmlDisplayChannelContractTest {
         assertTrue("audio relay threads must terminate cleanly", relay.awaitTerminationForTest(2_000L));
         assertNull("audioConsumerSocketName must clear on teardown", session.audioConsumerSocketName());
         assertEquals(DisplayChannel.ConnectionState.DISCONNECTED, session.displayChannel().state());
+        assertFalse(session.hasReadyDesktopTransport());
         assertFalse("desktop readiness must reset on teardown", session.capabilityMatrix().supportsRfbDisplay());
     }
 

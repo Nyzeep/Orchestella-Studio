@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -67,7 +68,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             UmlShmDisplayChannel.ShmRegionMapper shmRegionMapper,
             BooleanSupplier preferShmSupplier) {
         this(
-                new RfbDisplaySession(connector, token, control, true, true, 60),
+                // UML display uses TCP loopback (listen backlog), not QEMU's single-FD virtio-serial,
+                // so a 350 ms virtio settle sleep adds pure resize latency without preventing races.
+                new RfbDisplaySession(connector, token, control, 0L, true, true, 60),
                 shmRegionMapper != null
                         ? gen -> new UmlShmDisplayChannel(connector, shmRegionMapper, token, gen)
                         : null,
@@ -155,7 +158,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         boolean wantShm = shmChannelFactory != null && preferShmSupplier.getAsBoolean();
         if (!force && isConnected()) {
             if ((wantShm && activeTransport == ActiveTransport.SHM)
-                    || (!wantShm && activeTransport == ActiveTransport.RFB)) {
+                    || (activeTransport == ActiveTransport.RFB && (!wantShm || shmFallbackTriggered))) {
                 return true;
             }
         }
@@ -164,7 +167,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         lastFallbackReason = null;
 
         if (wantShm) {
-            if (connectShmLocked()) {
+            if (connectShmLocked(capabilities)) {
                 return true;
             }
             shmFallbackTriggered = true;
@@ -175,7 +178,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         return connectRfbLocked(capabilities, true);
     }
 
-    private boolean connectShmLocked() {
+    private boolean connectShmLocked(RfbDisplayChannel.InputCapabilities capabilities) {
         // Disconnect RFB first so wayvnc drops nr_clients to 0 and stops duplicate screencopy.
         disconnectRfbStreamLocked();
         closeActiveShmLocked();
@@ -193,8 +196,17 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             return false;
         }
 
+        AtomicBoolean established = new AtomicBoolean();
+        AtomicBoolean connectedNotified = new AtomicBoolean();
         candidate.addStateListener((state, detail) -> {
             if (closed || activeShm != candidate) {
+                return;
+            }
+            if (state == ConnectionState.CONNECTED) {
+                established.set(true);
+                connectedNotified.set(true);
+            } else if (state == ConnectionState.ERROR && established.get()) {
+                onShmStreamFailure(candidate, capabilities, detail);
                 return;
             }
             message = detail;
@@ -219,7 +231,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         activeTransport = ActiveTransport.SHM;
         if (candidate.connect()) {
             message = candidate.statusMessage();
-            notifyStateListeners(ConnectionState.CONNECTED, message);
+            if (connectedNotified.compareAndSet(false, true)) {
+                notifyStateListeners(ConnectionState.CONNECTED, message);
+            }
             return true;
         }
 
@@ -229,11 +243,21 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         return false;
     }
 
+    private synchronized void onShmStreamFailure(
+            UmlShmDisplayChannel failed, RfbDisplayChannel.InputCapabilities capabilities, String detail) {
+        if (closed || activeShm != failed) {
+            return;
+        }
+        shmFallbackTriggered = true;
+        lastFallbackReason = detail;
+        connectRfbLocked(capabilities, true);
+    }
+
     private boolean connectRfbLocked(RfbDisplayChannel.InputCapabilities capabilities, boolean force) {
         closeActiveShmLocked();
         latestFrame = null;
         activeTransport = ActiveTransport.RFB;
-        boolean ok = rfbFallback.connect(capabilities, force);
+        boolean ok = rfbFallback.connect(capabilities, force, expectedGeneration);
         message = rfbFallback.message();
         notifyStateListeners(rfbFallback.state(), message);
         return ok;
@@ -246,6 +270,20 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         // Instead, when RFB was never connected, nothing is open; if RFB WAS connected,
         // disconnect its live stream via RfbDisplaySession.disconnectStream()!
         rfbFallback.disconnectStream();
+    }
+
+    /**
+     * Disconnects an active RFB fallback stream right before a live resize so guest wayvnc
+     * drops its client count to 0 and stops encoding doomed pre-resize frames on UML CPU.
+     * Never disconnects an active SHM stream.
+     */
+    public synchronized boolean quiesceRfbForResize() {
+        if (closed || activeTransport != ActiveTransport.RFB || !rfbFallback.isConnected()) {
+            return false;
+        }
+        latestFrame = null;
+        rfbFallback.disconnectStream();
+        return true;
     }
 
     private void closeActiveShmLocked() {
@@ -264,7 +302,10 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         if (!UmlShmRingFormat.isValidGeneration(generation)) {
             return;
         }
-        this.expectedGeneration = generation;
+        if (!generation.equals(this.expectedGeneration)) {
+            this.expectedGeneration = generation;
+            latestFrame = null;
+        }
         UmlShmDisplayChannel current = activeShm;
         if (current != null && activeTransport == ActiveTransport.SHM && !closed) {
             current.updateExpectedGeneration(generation);
@@ -283,7 +324,10 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     public String activeTransportLabel() {
-        if (activeTransport == ActiveTransport.SHM) {
+        if (!isConnected()) {
+            return "—";
+        }
+        if (isShmActive()) {
             return "SHM";
         }
         return rfbFallback.isExperimentalZrleEnabled() ? "ZRLE" : "Raw";
@@ -463,19 +507,31 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
+    public void close() {
+        UmlShmDisplayChannel shmToClose;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            shmToClose = activeShm;
+            activeShm = null;
+            shmDimensions = 0L;
+            activeTransport = ActiveTransport.NONE;
+            latestFrame = null;
+            states.clear();
+            frames.clear();
+            clipboards.clear();
+            displays.clear();
         }
-        closed = true;
-        closeActiveShmLocked();
+        // Close outside monitor so reader EOF callbacks invoking onShmStreamFailure()
+        // see closed == true without waiting on this lock (prevents 500 ms join stall).
+        if (shmToClose != null) {
+            logShmBenchmark(shmToClose);
+            shmToClose.close();
+            lastSharedUnmapErrno = shmToClose.statistics().sharedUnmapErrno();
+        }
         rfbFallback.close();
-        activeTransport = ActiveTransport.NONE;
-        latestFrame = null;
-        states.clear();
-        frames.clear();
-        clipboards.clear();
-        displays.clear();
     }
 
     private static long packDimensions(int width, int height) {

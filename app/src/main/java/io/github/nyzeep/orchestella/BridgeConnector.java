@@ -121,7 +121,15 @@ public final class BridgeConnector {
         BridgeControl.Seams seams = createSeams(events, notification, urlOpener, clipboard);
         client.startResponsePump(line -> {
             if (!client.isReady()) return "ORCHESTELLA/ERROR unauthenticated\n";
-            return BridgeControl.dispatch(line, seams).wireResponse();
+            BridgeControl.Result dispatched = BridgeControl.dispatch(line, seams);
+            // Guest-to-host clipboard pushes forwarded by guest-agent's IPC socket are one-way;
+            // writing ORCHESTELLA/OK back causes guest-agent to reply unsupported-command and
+            // tear down the shared control channel with unsolicited_response.
+            if (BridgeControl.isClipboardCommand(line)
+                    && line.toUpperCase(java.util.Locale.ROOT).contains("CLIPBOARD PUT")) {
+                return "";
+            }
+            return dispatched.wireResponse();
         });
         boolean authenticated;
         try {

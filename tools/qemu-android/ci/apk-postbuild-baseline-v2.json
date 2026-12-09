@@ -1,0 +1,22 @@
+{
+  "allowed_unpackaged_dt_needed": [
+    "libc.so",
+    "libdl.so",
+    "libm.so"
+  ],
+  "approval_status": "pending_maintainer_approval",
+  "expected_abi": "arm64-v8a",
+  "expected_apk_entry": "lib/arm64-v8a/libdroidlayer_qemu.so",
+  "expected_apk_output_path": "app/build/outputs/apk/debug/app-debug.apk",
+  "expected_apk_sha256": "PENDING",
+  "expected_manifest_entries": [],
+  "expected_manifest_name": "assets/runtime-artifacts-v1.sha256",
+  "expected_native_entries": [],
+  "expected_packaging_mode": "extractNativeLibs:true",
+  "expected_prebuild_lock_sha256": "47c0d4311e09dbf9efda47f803016008a9a002661c1a34670909fa55749fd631",
+  "expected_signing_cert_sha256": "PENDING",
+  "require_pinned_signing_baseline": true,
+  "require_signature_verified": true,
+  "schema_version": "apk-postbuild-v1",
+  "signing_baseline_policy": "pinned-keystore-only-no-ephemeral-debug"
+}

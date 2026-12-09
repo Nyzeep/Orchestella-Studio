@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -119,6 +120,14 @@ fun WizardScreen(
     val launchPicker: () -> Unit = { pickSharedDir.launch(null) }
     val stepScrollStates = InstanceCreationWizardModel.CreationStep.entries.associateWith {
         rememberScrollState()
+    }
+    val focusManager = LocalFocusManager.current
+    val showCreationFailure = state.creation.phase == CreationPhase.Failed
+    LaunchedEffect(state.isCreating, showCreationFailure) {
+        if (state.isCreating || showCreationFailure) {
+            focusManager.clearFocus()
+            stepScrollStates.getValue(InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS).scrollTo(0)
+        }
     }
 
     OeScaffold(
@@ -249,9 +258,16 @@ fun WizardScreen(
 
     // 旧 :742 confirmExitWhileCreating。
     if (showExitWhileCreating.value) {
+        val needsConfirmation = state.creation.phase == CreationPhase.KeptRunning
         WizardAlertDialog(
-            title = stringResource(R.string.wizard_exit_while_creating_title),
-            text = stringResource(R.string.wizard_exit_while_creating_message),
+            title = stringResource(
+                if (needsConfirmation) R.string.wizard_creation_progress_unknown
+                else R.string.wizard_exit_while_creating_title,
+            ),
+            text = stringResource(
+                if (needsConfirmation) R.string.wizard_kept_running_line
+                else R.string.wizard_exit_while_creating_message,
+            ),
             confirmLabel = stringResource(R.string.wizard_exit_while_creating_leave),
             dismissLabel = stringResource(R.string.wizard_exit_while_creating_stay),
             onConfirm = {
@@ -406,8 +422,12 @@ private fun WizardBottomBar(
     val creating = state.isCreating
     val creationPhase = state.creation.phase
     val createLabel = when (creationPhase) {
+        CreationPhase.CheckingInput -> stringResource(R.string.wizard_creation_checking_input)
+        CreationPhase.Fetching -> stringResource(R.string.wizard_creation_downloading)
+        CreationPhase.Provisioning -> stringResource(R.string.wizard_creation_provisioning)
         CreationPhase.Failed -> stringResource(R.string.wizard_create_retry)
-        else -> stringResource(R.string.wizard_create_with_distro, creationDistroName(state))
+        CreationPhase.KeptRunning -> stringResource(R.string.wizard_creation_progress_unknown)
+        CreationPhase.Idle -> stringResource(R.string.wizard_create_with_distro, creationDistroName(state))
     }
     Row(
         modifier = modifier
@@ -430,12 +450,7 @@ private fun WizardBottomBar(
             )
         }
         val primaryLabel = if (isLastStep) createLabel else stringResource(R.string.wizard_btn_next)
-        val primaryEnabled = if (isLastStep) {
-            state.canProceed && creationPhase != CreationPhase.Fetching &&
-                creationPhase != CreationPhase.Provisioning
-        } else {
-            state.canProceed
-        }
+        val primaryEnabled = state.canProceed && (!isLastStep || !creationPhase.isActive)
         val primaryAction = if (isLastStep) onCreate else onNext
         Oe3Button(
             text = primaryLabel,

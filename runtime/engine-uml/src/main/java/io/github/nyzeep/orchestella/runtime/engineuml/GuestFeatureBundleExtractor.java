@@ -41,6 +41,7 @@ public final class GuestFeatureBundleExtractor {
             "inputs.json",
             "bootstrap-python.sh",
             "feature-session.py",
+            "orchestella-clipboard-agent",
             "rootless-probe.py",
             "display-relay.py",
             "audio-relay.py",

@@ -1048,7 +1048,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshRuntimeRecommendations() {
         runtimeRecommendationRefresh?.cancel()
-        distroRuntimeRecommendations = emptyMap()
         runtimeRecommendationRefresh = lifecycleScope.launch {
             val distroIds = DistroCatalogRegistry.getInstance().listAll().map { it.id() }
             val umlGpuAssessment = withContext(Dispatchers.IO) {
@@ -1073,6 +1072,7 @@ class MainActivity : AppCompatActivity() {
                         recommendation.reason,
                     )
                 }
+            refreshOe3ConfigState()
         }
     }
 
@@ -1140,6 +1140,9 @@ class MainActivity : AppCompatActivity() {
 
     /** 引擎与授权行的一句话判定（配置页与详情页共用同一套判定）。 */
     private fun engineSummaryLine(): String {
+        if (recommendedRuntime?.identity?.strategy == ExecutionStrategy.USER_MODE_KERNEL) {
+            return getString(R.string.config_engine_uml_recommended)
+        }
         val readiness = avfReadiness
             ?: AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(this)).also {
                 avfReadiness = it
@@ -1652,8 +1655,8 @@ class MainActivity : AppCompatActivity() {
     private fun showHeadlessDesktopDialog(instance: InstanceLifecycle.Instance) {
         OeDialogHost.attach(this).show(
             OeDialogSpec(
-                title = "图形桌面通道尚未就绪",
-                message = "当前基础 Linux 环境可在终端使用。App 的真实 guest 图形帧与输入通道仍在独立 Phase 5 开发中，安装桌面软件包后也需要该通道才能在 App 内交互。",
+                title = "图形桌面公开入口尚未启用",
+                message = "当前基础 Linux 环境可在终端使用。图形桌面公开入口尚未启用（仅在 4 KB 隔离 QA 通道验证），安装桌面软件包后需待公开入口放行方可在 App 内交互。",
                 positive = OeDialogAction(getString(R.string.instance_open_terminal)) {
                     openTerminal(instance)
                 },

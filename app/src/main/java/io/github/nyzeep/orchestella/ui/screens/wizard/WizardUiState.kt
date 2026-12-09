@@ -5,6 +5,7 @@ import io.github.nyzeep.orchestella.DistroMirrorProvisioner
 import io.github.nyzeep.orchestella.DistroResourceRequirements
 import io.github.nyzeep.orchestella.ErrorCopy
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
@@ -94,7 +95,7 @@ data class WizardUiState(
                 storage = storageUi,
                 network = networkUi(model, facts),
                 hardware = hardwareUi,
-                startup = startupUi(model, strategyProjection.strategyUi),
+                startup = startupUi(model, strategyProjection.strategyUi, facts.isolatedQaFullProfileEnabled),
                 creation = creationUi(model, facts),
                 avf = avfUi,
                 isCreating = model.isCreating,
@@ -307,7 +308,7 @@ data class WizardUiState(
             if (isFullProfile && assessment != null && assessment.available()) {
                 val checked = model.umlGpuAccelerationOverride ?: assessment.defaultEnabled()
                 val subtitle = if (checked) {
-                    assessment.statusBadgeText()
+                    ExecutionStrategyPresentation.umlGpuPreflightLabel(assessment)
                 } else {
                     "${UmlGpuCapabilityEvaluator.BADGE_LLVMPIPE_FALLBACK}（已手动关闭）"
                 }
@@ -615,11 +616,21 @@ data class WizardUiState(
 
         // ---------- 启动任务步 ----------
 
-        private fun startupUi(model: InstanceCreationWizardModel, strategyUi: ExecutionStrategyUi?): StartupUi {
+        private fun startupUi(
+            model: InstanceCreationWizardModel,
+            strategyUi: ExecutionStrategyUi?,
+            isolatedQaFullProfileEnabled: Boolean,
+        ): StartupUi {
             val debianOnly = model.distroId == "debian"
             val aptFamily = model.distroId in setOf("debian", "ubuntu")
             val umlSelected = strategyUi?.selectedStrategy ==
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+            val desktopAfterBoot = umlSelected && "desktop-labwc" in GuestFeatureSessionPolicy.supportedProfilesFor(
+                strategyUi?.selectedStrategy,
+                model.distroId,
+                strategyUi?.let { it.kernelProfileFor(it.selectedStrategy) },
+                isolatedQaFullProfileEnabled,
+            )
             val sudoUnavailable = when {
                 umlSelected && model.distroId == "arch" -> SudoUnavailableReason.ARCH_SNAPSHOT
                 umlSelected && UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null ->
@@ -633,8 +644,9 @@ data class WizardUiState(
                 sudo = !sudoBlocked && model.guestSudoDraft,
                 sudoSupported = !sudoBlocked,
                 sudoUnavailableReason = sudoUnavailable,
-                desktopEnabled = debianOnly && !model.isCreating,
+                desktopEnabled = debianOnly && !desktopAfterBoot && !model.isCreating,
                 desktopSelected = model.desktopSelected,
+                desktopAfterBoot = desktopAfterBoot,
                 podmanEnabled = aptFamily && !model.isCreating,
                 podmanSelected = model.podmanSelected,
                 editorEnabled = aptFamily && !model.isCreating,
@@ -708,7 +720,12 @@ data class WizardUiState(
 enum class AvfSeverity { Green, Yellow, Red, Neutral }
 
 /** 创建过程的诚实相位；`KeptRunning` 是进程恢复后「状态已保留、无活进度」的显式形态。 */
-enum class CreationPhase { Idle, Fetching, Provisioning, Failed, KeptRunning }
+enum class CreationPhase {
+    Idle, CheckingInput, Fetching, Provisioning, Failed, KeptRunning;
+
+    val isActive: Boolean
+        get() = this == CheckingInput || this == Fetching || this == Provisioning
+}
 
 /** 网络连通性自检按钮的结果相位（按钮文案与颜色由视图层映射）。 */
 enum class NetworkTestResult { Idle, Testing, Ok, Failed }
@@ -988,6 +1005,7 @@ data class StartupUi(
     val editorSelected: Boolean,
     val autoUpdate: Boolean,
     val updateCommand: String,
+    val desktopAfterBoot: Boolean = false,
 )
 
 /** sudo 开关被禁用的发行版原因（UI 只按原因选文案，不做发行版判断）。 */

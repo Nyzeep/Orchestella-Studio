@@ -116,9 +116,17 @@ final class W04ProcSampler {
     }
 
     static FrameDiversity inspectFrameDiversity(DisplayChannel.FrameData frame) {
-        if (frame == null || frame.width() <= 0 || frame.height() <= 0) {
+        if (frame == null || !frame.acquireRead()) {
             return new FrameDiversity(0, 0, "");
         }
+        try {
+            return inspectMappedPixels(frame);
+        } finally {
+            frame.releaseRead();
+        }
+    }
+
+    private static FrameDiversity inspectMappedPixels(DisplayChannel.FrameData frame) {
         ByteBuffer buffer = frame.asReadOnlyBuffer();
         int width = frame.width();
         int height = frame.height();

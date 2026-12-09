@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import android.annotation.SuppressLint;
+import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.os.Build;
@@ -29,6 +30,7 @@ import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogs;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
 import io.github.nyzeep.orchestella.ui.theme.ThemeApplier;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -60,6 +62,7 @@ public class DesktopActivity extends ComponentActivity
     private DisplayChannel observedDisplayChannel;
     private DisplayChannel.StateListener encodingStateListener;
     private Button btnSwitchTerminal;
+    private int recreateRequestCount;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -235,13 +238,15 @@ public class DesktopActivity extends ComponentActivity
     }
 
     private FullLinuxContract.CapabilityMatrix resolveCapabilityMatrix() {
-        return session != null ? session.capabilityMatrix()
-                : FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline();
+        return session != null ? session.capabilityMatrix() : null;
     }
 
     private ExecutionStrategyPresentation.RuntimeIdentity resolveRuntimeIdentity(
             FullLinuxContract.CapabilityMatrix matrix,
             UmlGpuCapabilityEvaluator.RuntimeVerdict umlGpuVerdict) {
+        if (matrix == null) {
+            return null;
+        }
         return ExecutionStrategyPresentation.forStrategy(
                 matrix.executionStrategy(),
                 session != null ? session.kernelProfile() : null,
@@ -259,12 +264,15 @@ public class DesktopActivity extends ComponentActivity
         hudController.setRuntimeContext(
                 resolveRuntimeIdentity(matrix, umlGpuVerdict),
                 resolveEncodingLabel(),
-                matrix.supportsGpuAcceleration(),
+                matrix != null && matrix.supportsGpuAcceleration(),
                 umlGpuVerdict);
     }
 
     private String resolveEncodingLabel() {
         DisplayChannel channel = session != null ? session.displayChannel() : null;
+        if (channel == null || !channel.isConnected()) {
+            return "—";
+        }
         if (channel instanceof UmlDisplaySession umlDisplay) {
             return umlDisplay.activeTransportLabel();
         }
@@ -320,23 +328,38 @@ public class DesktopActivity extends ComponentActivity
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        String requestedInstance = getIntent() != null
+                ? getIntent().getStringExtra(DesktopLaunchIntent.EXTRA_INSTANCE_ID) : null;
+        String requestedToken = getIntent() != null
+                ? getIntent().getStringExtra(DesktopLaunchIntent.EXTRA_BRIDGE_TOKEN) : null;
+        if (!Objects.equals(requestedInstance, instanceId)
+                || !Objects.equals(requestedToken, bridgeToken)
+                || ExecutionSessionRegistry.get(instanceId) != session) {
+            // The session, display surface and input controllers are bound together in onCreate.
+            if (!isFinishing() && !isDestroyed()) {
+                recreateRequestCount++;
+                recreate();
+            }
+            return;
+        }
         // Order preserved from the pre-split activity: guard re-arm first, then the
         // per-foreground-entry negotiation thread.
         sessionCoordinator.onForeground();
         sessionCoordinator.runStartupNegotiation();
         enableImmersiveMode();
         surfaceController.onResume();
-        if (instanceId != null) {
-            ExecutionSession latestSession = ExecutionSessionRegistry.get(instanceId);
-            if (latestSession != session) {
-                session = latestSession;
-            }
-        }
         DisplayChannel activeChannel = session != null ? session.displayChannel() : null;
         if (activeChannel != observedDisplayChannel) {
             observeDisplayEncoding(activeChannel);
+            surfaceController.rebind(session != null ? session.displayControl() : null, activeChannel);
             inputController.setChannel(activeChannel);
             if (activeChannel != null) {
                 peripheralController.attachDisplayChannel(activeChannel);
@@ -417,5 +440,9 @@ public class DesktopActivity extends ComponentActivity
 
     DesktopHudController hudControllerForQa() {
         return hudController;
+    }
+
+    int recreateRequestCountForQa() {
+        return recreateRequestCount;
     }
 }

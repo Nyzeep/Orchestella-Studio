@@ -98,6 +98,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         boolean cancelled;
         boolean intentionalCancel;
         boolean ready;
+        long authenticationEpoch;
 
         Attempt(int pid, int relayPort, PasstProcess process, HostRoute route) {
             this.pid = pid;
@@ -130,6 +131,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private HostRoute route;
     private int attemptCount;
     private int relayLeaseSeq;
+    private long authenticationEpoch;
+    private Runnable loopbackReadyListener;
     private Thread worker;
     private Attempt attempt;
     private boolean closed;
@@ -291,6 +294,19 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     Status status() {
         return status;
+    }
+
+    /** Offline NAT can still authenticate the guest loopback relay. */
+    long loopbackEpoch() {
+        synchronized (lock) {
+            return !closed && attempt != null && !attempt.cancelled ? attempt.authenticationEpoch : 0L;
+        }
+    }
+
+    void setLoopbackReadyListener(Runnable listener) {
+        synchronized (lock) {
+            loopbackReadyListener = listener;
+        }
     }
 
     private void run() {
@@ -513,12 +529,16 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 if (String.valueOf(candidate.pid).equals(owner)) {
                     sawHelper = true;
                     try (Socket probe = authenticate(candidate.relayPort, null)) {
+                        Runnable readyListener;
                         synchronized (lock) {
                             if (candidate.cancelled) return;
                             candidate.ready = true;
+                            candidate.authenticationEpoch = ++authenticationEpoch;
                             setStatus(candidate.route.status());
+                            readyListener = loopbackReadyListener;
                             lock.notifyAll();
                         }
+                        if (readyListener != null) readyListener.run();
                         return;
                     }
                 }
@@ -695,6 +715,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     private void finishClose() {
+        loopbackReadyListener = null;
         forwarding.close();
         for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
             endpointRegistry.release(lease);

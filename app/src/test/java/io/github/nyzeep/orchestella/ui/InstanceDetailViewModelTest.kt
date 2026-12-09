@@ -515,4 +515,99 @@ class InstanceDetailViewModelTest {
         assertFalse(stoppedState.unsupportedCapabilitiesSummary.contains("SHM 共享内存显示"))
         assertFalse(stoppedState.unsupportedCapabilitiesSummary.contains("GPU 硬件加速"))
     }
+
+    @Test
+    fun loadInstanceSkipsDuplicateEmissionWhenStateIsUnchangedAndComputesSshCommand() {
+        val rootVol = tempDir.resolve("dedup-test.raw")
+        Files.createFile(rootVol)
+        val instance = controller.create(InstanceLifecycle.DistroReference("debian", "13"), rootVol)
+        controller.beginProvisioning(instance.id())
+        controller.completeProvisioning(instance.id())
+
+        val rule = io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule.builder()
+            .id("ssh")
+            .protocol(io.github.nyzeep.orchestella.runtime.contract.Protocol.TCP)
+            .hostPort(2222)
+            .guestPort(22)
+            .bindAddress("127.0.0.1")
+            .allowLanExposure(false)
+            .build()
+        var emissions = 0
+        val vm = InstanceDetailViewModel(
+            instanceStore = store,
+            controller = controller,
+            hostProfile = hostProfile,
+            portForwardingRulesProvider = { listOf(rule) },
+        )
+        vm.onStateChanged = { emissions++ }
+
+        val first = vm.loadInstance(instance.id())!!
+        assertEquals(1, emissions)
+        assertEquals("ssh -p 2222 ${instance.defaultUser()}@127.0.0.1", first.sshCommand)
+
+        // Second identical poll must NOT re-emit onStateChanged (avoids 1 Hz UI layout churn).
+        vm.loadInstance(instance.id())
+        assertEquals(1, emissions)
+    }
+
+    @Test
+    fun disconnectedUmlDisplaySessionDoesNotMisreportRawRfbTransport() {
+        val rootVol = tempDir.resolve("debian-uml-disconnected-channel.raw")
+        Files.createFile(rootVol)
+        val instance = controller.create(
+            InstanceLifecycle.DistroReference("debian", "13"),
+            rootVol,
+            VmHardwareConfig.defaultConfig(),
+            InstanceUserConfig.defaultRoot(),
+            ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                StorageContract.RootVolumeFormat.RAW_SPARSE,
+            ),
+            "full-smp-arm64",
+        )
+        controller.beginProvisioning(instance.id())
+        controller.completeProvisioning(instance.id())
+        controller.start(instance.id())
+
+        val umlDisplayMatrix = FullLinuxContract.CapabilityMatrix.from(
+            io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.builder(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            )
+                .terminal(true)
+                .bridge(true)
+                .display(io.github.nyzeep.orchestella.runtime.contract.SessionCapabilities.DisplayTransport.RFB)
+                .build(),
+        )
+        val disconnectedUmlChannel = io.github.nyzeep.orchestella.UmlDisplaySession(
+            { throw IOException("not connected") },
+            "0".repeat(64),
+            { null },
+            null,
+            { true },
+        )
+        assertEquals("—", disconnectedUmlChannel.activeTransportLabel())
+        val runningSession = object : io.github.nyzeep.orchestella.ExecutionSession {
+            override fun waitFor(): Int = 0
+            override fun terminalInput(): java.io.OutputStream = java.io.ByteArrayOutputStream()
+            override fun terminalOutput(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun controlInput(): java.io.OutputStream = java.io.ByteArrayOutputStream()
+            override fun controlOutput(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun capabilityMatrix(): FullLinuxContract.CapabilityMatrix = umlDisplayMatrix
+            override fun kernelProfile(): String = "full-smp-arm64"
+            override fun displayChannel(): io.github.nyzeep.orchestella.runtime.contract.DisplayChannel =
+                disconnectedUmlChannel
+            override fun close() {}
+        }
+        val vm = InstanceDetailViewModel(
+            store,
+            controller,
+            hostProfile,
+            supportsDesktop = true,
+            activeSessionProvider = { runningSession },
+            isolatedQaFullProfileEnabled = true,
+        )
+        val state = vm.loadInstance(instance.id())!!
+        assertFalse(state.unsupportedCapabilitiesSummary.contains("RFB 显示（Raw）"))
+        assertFalse(state.unsupportedCapabilitiesSummary.contains("SHM 共享内存显示"))
+    }
 }

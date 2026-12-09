@@ -172,7 +172,7 @@ static void test_handles_type_safety_aba_freelist_cap_and_children(void) {
 
     /* Invalid / zero handle MUST fail */
     CHECK(!uml_vk_ht_lookup(&ht, 0u, UML_VK_HT_BUFFER, NULL, NULL));
-    CHECK(!uml_vk_ht_lookup(&ht, 0xFFFFFFFFFFFFFFFFULL, UML_VK_HT_BUFFER, NULL, NULL));
+    CHECK(!uml_vk_ht_lookup(&ht, UINT64_MAX, UML_VK_HT_BUFFER, NULL, NULL));
 
     /* Remove & ABA generation rejection after freelist slot reuse */
     uint64_t removed_native = 0u;

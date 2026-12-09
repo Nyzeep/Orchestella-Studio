@@ -123,7 +123,10 @@ def build_apk(path, so_bytes, image_bytes, initramfs_bytes, manifest_bytes,
 def write_expectations(path, record, **overrides):
     exp = {
         'schema_version': 'apk-postbuild-v1',
+        'approval_status': 'approved',
+        'expected_prebuild_lock_sha256': record['prebuild_lock_sha256'],
         'expected_apk_output_path': record['apk_output_path'],
+        'expected_apk_bytes': record['apk_bytes'],
         'expected_apk_sha256': record['apk_sha256'],
         'expected_abi': 'arm64-v8a',
         'expected_apk_entry': ENTRY,
@@ -136,6 +139,10 @@ def write_expectations(path, record, **overrides):
         'expected_manifest_entries': record['manifest_entries'],
         'allowed_unpackaged_dt_needed': ['libc.so', 'libm.so', 'libdl.so'],
     }
+    if 'signing_cert_sha256' in record:
+        exp['expected_signing_cert_sha256'] = record['signing_cert_sha256']
+        exp['require_signature_verified'] = True
+        exp['require_pinned_signing_baseline'] = True
     exp.update(overrides)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(exp, f, indent=1)
@@ -168,8 +175,12 @@ def main():
     build_apk(apk_path, so_bytes, image_bytes, initramfs_bytes, manifest)
 
     print('== PHASE EMIT: record from actual bytes ==')
+    cert_sha = 'a' * 64
     record_path = os.path.join(work, 'record.json')
     rc, out, err = run(['emit', '--apk', apk_path, '--lock', lock_path,
+                        '--signing-cert-sha256', cert_sha,
+                        '--signature-verified', 'true',
+                        '--signing-identity-kind', 'pinned-baseline',
                         '--out', record_path])
     check('emit-positive', rc == 0 and 'APK_POSTBUILD_RECORD_EMITTED' in out,
           err or out)
@@ -190,7 +201,9 @@ def main():
     exp_path = os.path.join(work, 'expectations.json')
     write_expectations(exp_path, record)
     rc, out, err = run(['verify', '--record', record_path,
-                        '--expectations', exp_path])
+                        '--expectations', exp_path,
+                        '--require-lock-sha256',
+                        '--require-signing-baseline'])
     check('verify-positive', rc == 0 and 'APK_POSTBUILD_RECORD_VERIFIED' in out,
           err or out)
 
@@ -259,6 +272,75 @@ def main():
     verify_negative('record-schema',
                     record_mut=lambda r: r.update(schema_version='other-v9'),
                     expect='record-schema-unknown')
+    verify_negative('old-lock-sha256-mismatch',
+                    exp_mut=lambda e: e.update(expected_prebuild_lock_sha256='0' * 64),
+                    expect='prebuild-lock-sha256-mismatch')
+    verify_negative('apk-bytes-mismatch',
+                    exp_mut=lambda e: e.update(expected_apk_bytes=123),
+                    expect='apk-bytes-mismatch')
+    verify_negative('apk-entry-mismatch',
+                    exp_mut=lambda e: e.update(expected_apk_entry='lib/arm64-v8a/libother.so'),
+                    expect='apk-entry-mismatch')
+    verify_negative('native-entry-sha256-mismatch',
+                    exp_mut=lambda e: e['expected_native_entries'][0].update(sha256='b' * 64),
+                    expect='native-entry-sha256-mismatch')
+    verify_negative('manifest-entry-sha256-mismatch',
+                    exp_mut=lambda e: e['expected_manifest_entries'][0].update(sha256='c' * 64),
+                    expect='manifest-entry-sha256-mismatch:Image')
+    verify_negative('signing-cert-mismatch',
+                    exp_mut=lambda e: e.update(expected_signing_cert_sha256='d' * 64),
+                    expect='signing-cert-sha256-mismatch')
+    verify_negative('signature-unverified',
+                    record_mut=lambda r: r.update(signature_verified=False),
+                    expect='apk-signature-not-verified')
+    verify_negative('unapproved-expectations',
+                    exp_mut=lambda e: e.update(approval_status='pending_maintainer_approval'),
+                    expect='expectations-not-approved')
+    verify_negative('placeholder-digest',
+                    exp_mut=lambda e: e.update(expected_apk_sha256='TBD'),
+                    expect='unapproved-or-placeholder')
+    verify_negative('ephemeral-debug-not-pinned-baseline',
+                    record_mut=lambda r: r.update(signing_identity_kind='ephemeral-debug'),
+                    expect='ephemeral-debug-signing-not-pinned-baseline')
+    verify_negative('missing-signing-identity-kind',
+                    record_mut=lambda r: r.pop('signing_identity_kind', None),
+                    expect='signing-identity-kind-not-pinned-baseline')
+    verify_negative('missing-expected-signing-cert',
+                    exp_mut=lambda e: e.pop('expected_signing_cert_sha256', None),
+                    expect='missing-expected-value:expected_signing_cert_sha256')
+    verify_negative('missing-approval-status-pinned',
+                    exp_mut=lambda e: e.pop('approval_status', None),
+                    expect='expectations-not-approved')
+
+    # Real in-repo baseline-v2 must fail closed (RC 65) until independently approved.
+    repo_baseline_v2 = os.path.normpath(os.path.join(HERE, '..', 'ci', 'apk-postbuild-baseline-v2.json'))
+    rc, out, err = run(['verify', '--record', record_path,
+                        '--expectations', repo_baseline_v2,
+                        '--require-lock-sha256',
+                        '--require-signing-baseline'])
+    check('neg:repo-baseline-v2-pending',
+          rc == 65 and 'expectations-not-approved' in err,
+          'rc=%d stderr=%r' % (rc, err.strip()))
+
+    # Self-generated record passed directly as --expectations must be rejected.
+    rc, out, err = run(['verify', '--record', record_path, '--expectations', record_path])
+    check('neg:self-record-as-expectations',
+          rc == 65 and 'expectations-must-be-independent-not-raw-record' in err,
+          'rc=%d stderr=%r' % (rc, err.strip()))
+
+    # --require-lock-sha256 rejects expectations missing expected_prebuild_lock_sha256.
+    exp_nolock = os.path.join(work, 'neg-exp-nolock.json')
+    write_expectations(exp_nolock, record)
+    with open(exp_nolock, 'r', encoding='utf-8') as f:
+        exp_data = json.load(f)
+    exp_data.pop('expected_prebuild_lock_sha256')
+    with open(exp_nolock, 'w', encoding='utf-8') as f:
+        json.dump(exp_data, f, indent=1)
+    rc, out, err = run(['verify', '--record', record_path, '--expectations', exp_nolock,
+                        '--require-lock-sha256'])
+    check('neg:require-lock-sha256-missing',
+          rc == 65 and 'missing-expected-value:expected_prebuild_lock_sha256' in err,
+          'rc=%d stderr=%r' % (rc, err.strip()))
 
     print('== NEGATIVES: fail-closed emit cases ==')
     def emit_negative(label, apk=None, lock=None, expect=None, fixture=None):
@@ -335,6 +417,28 @@ def main():
                         '--out', os.path.join(work, 'neg-rec-nomanifest.json')])
     check('neg:manifest-missing',
           rc == 65 and 'runtime-artifacts-manifest-missing' in err,
+          'rc=%d stderr=%r' % (rc, err.strip()))
+
+    # Tampered packaged member (Image modified after manifest creation)
+    emit_negative('tampered-apk-member',
+                  fixture=dict(so_bytes=so_bytes,
+                               image_bytes=image_bytes + b'-TAMPERED',
+                               initramfs_bytes=initramfs_bytes,
+                               manifest_bytes=manifest),
+                  expect='manifest-entry-digest-mismatch:Image')
+
+    # Mixed native entry storage (stored + deflated in the same APK)
+    apk_mixed = os.path.join(work, 'neg-apk-mixed-storage.apk')
+    with zipfile.ZipFile(apk_mixed, 'w') as z:
+        z.writestr(zipfile.ZipInfo(ENTRY), so_bytes, zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo('lib/arm64-v8a/libextra.so'), so_bytes, zipfile.ZIP_STORED)
+        z.writestr(zipfile.ZipInfo('Image'), image_bytes, zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo('initramfs.cpio.gz'), initramfs_bytes, zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo('runtime-artifacts-v1.sha256'), manifest, zipfile.ZIP_DEFLATED)
+    rc, out, err = run(['emit', '--apk', apk_mixed, '--lock', lock_path,
+                        '--out', os.path.join(work, 'neg-rec-mixed.json')])
+    check('neg:mixed-native-storage',
+          rc == 65 and 'mixed-native-entry-storage' in err,
           'rc=%d stderr=%r' % (rc, err.strip()))
 
     return finish()
