@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Emit a prospective 167-key QEMU build receipt & GPL source record after two clean builds.
 
-Never overwrites the immutable historical 2026-09-25 records unde
+Never overwrites the immutable historical 2026-09-25 records under
 tools/qemu-android/gpl/. Emits paired QEMU-BUILD-INPUTS, QEMU-GPL-SOURCES.md,
 and prospective-receipt-summary.json into an explicit output directory, then
 requires verify-build-record.py to validate the emitted pair.
@@ -180,7 +180,7 @@ def _render_gpl_sources(lock, ordered, lock_hash, build_hash, products,
 <!--
 CI pin verification anchors:
 qemu_archive_sha256 android_ndk_archive_sha256 glib_source_sha256 pixman_source_sha256 zlib_source_sha256 pcre2_source_sha256 libffi_source_sha256 libiconv_source_sha256 proxy_libintl_git_commit dtc_git_revision android_shim_source_sha256 libfdt_build qemu_archive_excluded_entry
-lgpl-2.1-or-late
+lgpl-2.1-or-later
 -->
 """
 

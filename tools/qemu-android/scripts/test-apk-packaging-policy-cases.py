@@ -33,7 +33,7 @@ def build_minimal_axml(extract_native_libs):
     res_map_chunk = struct.pack('<HHIIII', 0x0180, 8, 20, 0, 0, 0x010104EA)
     attr_val = -1 if extract_native_libs else 0
     attr = struct.pack('<iiiHBBi', 0, 2, -1, 8, 0, 0x12, attr_val)
-    elem_body = struct.pack('<iiHHHHHH', -1, 1, 20, 20, 1, 0, 0, 0) + att
+    elem_body = struct.pack('<iiHHHHHH', -1, 1, 20, 20, 1, 0, 0, 0) + attr
     elem_hdr = struct.pack('<HHIIii', 0x0102, 16, 16 + len(elem_body), 1, -1, 0)[:16]
     elem_chunk = elem_hdr + elem_body
     total = 8 + len(sp_chunk) + len(res_map_chunk) + len(elem_chunk)
@@ -83,7 +83,7 @@ def main():
 
         # Positive 1: real repository
         res = run_policy(repo, ['--apk', str(good_apk), '--require-apk', '--merged-manifest', str(good_merged)])
-        assert res.returncode == 0 and 'DROIDLAYER_QEMU_APK_PACKAGING_POLICY_OK' in res.stdout, res.stdout + res.stde
+        assert res.returncode == 0 and 'DROIDLAYER_QEMU_APK_PACKAGING_POLICY_OK' in res.stdout, res.stdout + res.stderr
 
         # Negative 1: Gradle flips orcExtractNativeLibs to false
         gb = fixture / 'app/build.gradle.kts'
@@ -91,32 +91,32 @@ def main():
         gb.write_text(orig_gb.replace('manifestPlaceholders["orcExtractNativeLibs"] = "true"',
                                       'manifestPlaceholders["orcExtractNativeLibs"] = "false"'), encoding='utf-8')
         res = run_policy(fixture)
-        assert res.returncode != 0 and 'orcExtractNativeLibs' in res.stderr, res.stdout + res.stde
+        assert res.returncode != 0 and 'orcExtractNativeLibs' in res.stderr, res.stdout + res.stderr
         gb.write_text(orig_gb, encoding='utf-8')
 
         # Negative 2: merged manifest leaves placeholder unresolved
         bad_merged = work / 'merged-bad.xml'
         bad_merged.write_text('<manifest><application android:extractNativeLibs="${orcExtractNativeLibs}"/></manifest>\n', encoding='utf-8')
         res = run_policy(fixture, ['--merged-manifest', str(bad_merged)])
-        assert res.returncode != 0 and 'unresolved placeholder' in res.stderr, res.stdout + res.stde
+        assert res.returncode != 0 and 'unresolved placeholder' in res.stderr, res.stdout + res.stderr
 
         # Negative 3: APK compiled manifest has extractNativeLibs=false
         bad_apk = work / 'bad.apk'
         make_synthetic_apk(bad_apk, False)
         res = run_policy(fixture, ['--apk', str(bad_apk), '--require-apk'])
-        assert res.returncode != 0 and 'extractNativeLibs' in res.stderr, res.stdout + res.stde
+        assert res.returncode != 0 and 'extractNativeLibs' in res.stderr, res.stdout + res.stderr
 
         # Negative 4: APK has stored libdroidlayer_qemu.so under extractNativeLibs:true
         stored_apk = work / 'stored.apk'
         make_synthetic_apk(stored_apk, True, qemu_compress=zipfile.ZIP_STORED)
         res = run_policy(fixture, ['--apk', str(stored_apk), '--require-apk'])
-        assert res.returncode != 0 and 'ZIP_DEFLATED' in res.stderr, res.stdout + res.stde
+        assert res.returncode != 0 and 'ZIP_DEFLATED' in res.stderr, res.stdout + res.stderr
 
-        # Negative 5: unreviewed file introduces ProcessBuilde
+        # Negative 5: unreviewed file introduces ProcessBuilder
         rogue = fixture / 'app/src/main/java/io/github/nyzeep/orchestella/RogueExec.java'
         rogue.write_text('package io.github.nyzeep.orchestella;\nclass RogueExec { void f() throws Exception { new ProcessBuilder("id").start(); } }\n', encoding='utf-8')
         res = run_policy(fixture)
-        assert res.returncode != 0 and 'RogueExec.java' in res.stderr, res.stdout + res.stde
+        assert res.returncode != 0 and 'RogueExec.java' in res.stderr, res.stdout + res.stderr
         rogue.unlink()
 
         # Negative 6: reviewed site introduces /bin/sh
@@ -124,12 +124,12 @@ def main():
         orig_lv = lv.read_text(encoding='utf-8')
         lv.write_text(orig_lv.replace('"logcat", "-c"', '"/bin/sh", "-c"'), encoding='utf-8')
         res = run_policy(fixture)
-        assert res.returncode != 0, res.stdout + res.stde
+        assert res.returncode != 0, res.stdout + res.stderr
         lv.write_text(orig_lv, encoding='utf-8')
 
         # Negative 7: --require-apk without --apk fails closed
         res = run_policy(fixture, ['--require-apk'])
-        assert res.returncode != 0 and '--require-apk' in res.stderr, res.stdout + res.stde
+        assert res.returncode != 0 and '--require-apk' in res.stderr, res.stdout + res.stderr
 
         print('APK_PACKAGING_POLICY_TEST_OK positives=1 negatives=7')
 
