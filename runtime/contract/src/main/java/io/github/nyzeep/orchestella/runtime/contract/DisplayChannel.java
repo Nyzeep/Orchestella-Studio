@@ -135,11 +135,13 @@ public interface DisplayChannel extends AutoCloseable {
         private final ByteBuffer directBuffer;
         private final long frameId;
         private final long timestampNs;
+        private final String captureGeneration;
         private final int dirtyX;
         private final int dirtyY;
         private final int dirtyWidth;
         private final int dirtyHeight;
         private final AtomicInteger readPin;
+        private final ReadAccess mappedReadAccess;
         private final long seqlockBaseAddress;
         private final int seqlockSeqOffset;
         private final long seqlockExpectedSeq;
@@ -213,11 +215,13 @@ public interface DisplayChannel extends AutoCloseable {
             this.directBuffer = null;
             this.frameId = frameId;
             this.timestampNs = timestampNs;
+            this.captureGeneration = null;
             this.dirtyX = dirtyX;
             this.dirtyY = dirtyY;
             this.dirtyWidth = dirtyWidth;
             this.dirtyHeight = dirtyHeight;
             this.readPin = readPin;
+            this.mappedReadAccess = null;
             this.seqlockBaseAddress = 0L;
             this.seqlockSeqOffset = 0;
             this.seqlockExpectedSeq = 0L;
@@ -236,6 +240,7 @@ public interface DisplayChannel extends AutoCloseable {
                 int dirtyWidth,
                 int dirtyHeight,
                 AtomicInteger readPin,
+                ReadAccess mappedReadAccess,
                 long seqlockBaseAddress,
                 int seqlockSeqOffset,
                 long seqlockExpectedSeq) {
@@ -258,14 +263,54 @@ public interface DisplayChannel extends AutoCloseable {
             this.directBuffer = sliced.asReadOnlyBuffer();
             this.frameId = frameId;
             this.timestampNs = timestampNs;
+            this.captureGeneration = null;
             this.dirtyX = dirtyX;
             this.dirtyY = dirtyY;
             this.dirtyWidth = dirtyWidth;
             this.dirtyHeight = dirtyHeight;
             this.readPin = readPin;
+            this.mappedReadAccess = mappedReadAccess;
             this.seqlockBaseAddress = seqlockBaseAddress;
             this.seqlockSeqOffset = seqlockSeqOffset;
             this.seqlockExpectedSeq = seqlockExpectedSeq;
+        }
+
+        private FrameData(FrameData frame, String captureGeneration) {
+            this.width = frame.width;
+            this.height = frame.height;
+            this.stride = frame.stride;
+            this.format = frame.format;
+            this.data = frame.data;
+            this.directBuffer = frame.directBuffer;
+            this.frameId = frame.frameId;
+            this.timestampNs = frame.timestampNs;
+            this.captureGeneration = captureGeneration;
+            this.dirtyX = frame.dirtyX;
+            this.dirtyY = frame.dirtyY;
+            this.dirtyWidth = frame.dirtyWidth;
+            this.dirtyHeight = frame.dirtyHeight;
+            this.readPin = frame.readPin;
+            this.mappedReadAccess = frame.mappedReadAccess;
+            this.seqlockBaseAddress = frame.seqlockBaseAddress;
+            this.seqlockSeqOffset = frame.seqlockSeqOffset;
+            this.seqlockExpectedSeq = frame.seqlockExpectedSeq;
+        }
+
+        /** Binds the producer's verified capture generation while retaining the pixel backing. */
+        public FrameData withCaptureGeneration(String generation) {
+            Objects.requireNonNull(generation, "generation");
+            if (captureGeneration == null) {
+                return new FrameData(this, generation);
+            }
+            if (!captureGeneration.equals(generation)) {
+                throw new IllegalStateException("a captured frame cannot change generation");
+            }
+            return this;
+        }
+
+        /** Capture generation supplied by the transport, or null for an untagged frame. */
+        public String captureGeneration() {
+            return captureGeneration;
         }
 
         /**
@@ -365,7 +410,36 @@ public interface DisplayChannel extends AutoCloseable {
                 long seqlockExpectedSeq) {
             return new FrameData(
                     width, height, stride, format, directReadOnly, frameId, timestampNs,
-                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, readPin,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, readPin, null,
+                    seqlockBaseAddress, seqlockSeqOffset, seqlockExpectedSeq);
+        }
+
+        /** Owns the read lifetime of an externally mapped pixel buffer. */
+        public interface ReadAccess {
+            boolean tryAcquire();
+            void release();
+        }
+
+        public static FrameData fromMappedReadOnly(
+                int width,
+                int height,
+                int stride,
+                int format,
+                ByteBuffer directReadOnly,
+                long frameId,
+                long timestampNs,
+                int dirtyX,
+                int dirtyY,
+                int dirtyWidth,
+                int dirtyHeight,
+                ReadAccess readAccess,
+                long seqlockBaseAddress,
+                int seqlockSeqOffset,
+                long seqlockExpectedSeq) {
+            return new FrameData(
+                    width, height, stride, format, directReadOnly, frameId, timestampNs,
+                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, null,
+                    Objects.requireNonNull(readAccess, "readAccess"),
                     seqlockBaseAddress, seqlockSeqOffset, seqlockExpectedSeq);
         }
 
@@ -444,17 +518,24 @@ public interface DisplayChannel extends AutoCloseable {
 
         /**
          * Pins the backing buffer slot while a consumer thread reads from {@link #asReadOnlyBuffer()}
-         * or {@link #unpackArgbInto(int[])}. Must always be paired with {@link #releaseRead()}.
+         * or {@link #unpackArgbInto(int[])}. On success, pair with {@link #releaseRead()}.
+         * A retired backing mapping rejects new reads.
          */
-        public void acquireRead() {
+        public boolean acquireRead() {
+            if (mappedReadAccess != null) {
+                return mappedReadAccess.tryAcquire();
+            }
             if (readPin != null) {
                 readPin.incrementAndGet();
             }
+            return true;
         }
 
         /** Releases a read pin previously acquired via {@link #acquireRead()}. */
         public void releaseRead() {
-            if (readPin != null) {
+            if (mappedReadAccess != null) {
+                mappedReadAccess.release();
+            } else if (readPin != null) {
                 readPin.decrementAndGet();
             }
         }
@@ -574,12 +655,14 @@ public interface DisplayChannel extends AutoCloseable {
                     && format == that.format
                     && frameId == that.frameId
                     && timestampNs == that.timestampNs
+                    && Objects.equals(captureGeneration, that.captureGeneration)
                     && asReadOnlyBuffer().equals(that.asReadOnlyBuffer());
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(width, height, stride, format, frameId, timestampNs);
+            int result = Objects.hash(width, height, stride, format, frameId, timestampNs,
+                    captureGeneration);
             result = 31 * result + pixelBytesHashCode();
             return result;
         }

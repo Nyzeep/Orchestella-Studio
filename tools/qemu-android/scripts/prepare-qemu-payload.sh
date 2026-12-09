@@ -78,6 +78,17 @@ bash "$BUILD_ENTRYPOINT" all
 
 # --- stage the product under its APK entry name ------------------------------
 product="$(select_product /io/out "$QOS_RUN")"
+products_dir="$(dirname -- "$product")"
+diff_file="/io/out/two-clean-build-diff-$QOS_RUN-20260925.txt"
+commit_sha="${CI_COMMIT_SHA:-$(git -c safe.directory="${CI_REPO:-/workspace}" -C "${CI_REPO:-/workspace}" rev-parse HEAD 2>/dev/null || printf 'unknown')}"
+python3 /pkgbuild/scripts/emit-build-record.py \
+  --repo "${CI_REPO:-/workspace}" \
+  --products-sha256 "$products_dir/PRODUCTS.sha256" \
+  --qemu-binary "$product" \
+  --two-clean-diff "$diff_file" \
+  --commit-sha "$commit_sha" \
+  --out-dir /io/prospective-receipt \
+  || die "prospective build receipt emission or verification failed"
 cp -- "$product" /io/libdroidlayer_qemu.so
 ( cd /io && sha256sum libdroidlayer_qemu.so ) > /io/PAYLOAD-QEMU.sha256
 log "payload product staged: $(cat /io/PAYLOAD-QEMU.sha256)"

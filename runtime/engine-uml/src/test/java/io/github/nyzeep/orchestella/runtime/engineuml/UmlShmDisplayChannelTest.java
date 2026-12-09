@@ -377,7 +377,7 @@ public final class UmlShmDisplayChannelTest {
     }
 
     @Test(timeout = 5000)
-    public void unexpectedStreamEofDrainsActiveReadPinsBeforeUnmapping() throws Exception {
+    public void unexpectedStreamEofRetiresMappingUntilLastReadFinishes() throws Exception {
         ByteBuffer ring = allocateRing(GEN_1);
         byte[] pixels = solidRgba(4, 2, (byte) 0x10, (byte) 0x20, (byte) 0x30, (byte) 0xFF);
         publishFrame(ring, 0, 2L, 1L, 1000L, 4, 2, 16, 0, 0, 4, 2, true, pixels);
@@ -407,29 +407,22 @@ public final class UmlShmDisplayChannelTest {
             assertNotNull(received);
 
             // Simulate active GLES consumer reading the mapped SHM buffer when peer drops stream.
-            received.acquireRead();
+            assertTrue(received.acquireRead());
             try {
                 relay.guestToHost.close();
 
-                long stateDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-                while (channel.state() != DisplayChannel.ConnectionState.ERROR
-                        && System.nanoTime() < stateDeadline) {
-                    Thread.sleep(2);
-                }
+                assertTrue("EOF must be reported while the last read is still active",
+                        errorNotified.await(2, TimeUnit.SECONDS));
                 assertEquals(DisplayChannel.ConnectionState.ERROR, channel.state());
-
-                // Give reader thread ample time to prove it blocks on activeReadPin before unmap().
-                Thread.sleep(60);
                 assertTrue("SHM region must remain mapped while active read pin is held",
                         region.isMapped());
                 assertEquals("unmap must not run while active read pin is held",
                         0, region.unmapCalls());
+                assertFalse("retired mapping must reject new readers", received.acquireRead());
             } finally {
                 received.releaseRead();
             }
 
-            assertTrue("ERROR state listener must fire after read pin drains and unmaps",
-                    errorNotified.await(2, TimeUnit.SECONDS));
             assertFalse("SHM region must unmap once active read pin drains", region.isMapped());
             assertEquals(1, region.unmapCalls());
             assertEquals(0, channel.statistics().sharedUnmapErrno());
@@ -781,6 +774,109 @@ public final class UmlShmDisplayChannelTest {
                 closed = true;
                 queue.notifyAll();
             }
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void highPriorityControlAndButtonUpSurviveFullWriteQueue() throws Exception {
+        ByteBuffer ring = allocateRing(GEN_1);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring);
+        CountDownLatch releaseWriter = new CountDownLatch(1);
+        CountDownLatch writerBlocked = new CountDownLatch(1);
+        java.util.List<byte[]> written = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        BytePipe guestToHost = new BytePipe();
+
+        // After handshake + initial connect frames, block writer on the very first input write so the 512-entry writeQueue fills.
+        OutputStream blockingHostToGuest = new OutputStream() {
+            private final java.io.ByteArrayOutputStream handshakeBuf = new java.io.ByteArrayOutputStream();
+            private boolean handshakeDone = false;
+            private int postHandshakeWrites = 0;
+
+            @Override
+            public void write(int b) throws IOException {
+                write(new byte[] {(byte) b}, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                if (!handshakeDone) {
+                    handshakeBuf.write(b, off, len);
+                    if (handshakeBuf.toString(StandardCharsets.US_ASCII).contains("\n")) {
+                        handshakeDone = true;
+                        guestToHost.output().write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
+                        guestToHost.output().flush();
+                    }
+                    return;
+                }
+                postHandshakeWrites++;
+                // Skip initial SET_GENERATION + REQUEST_FULL_FRAME sent synchronously inside connect().
+                if (postHandshakeWrites >= 3 && writerBlocked.getCount() > 0) {
+                    writerBlocked.countDown();
+                    try {
+                        releaseWriter.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted", interrupted);
+                    }
+                }
+                byte[] copy = new byte[len];
+                System.arraycopy(b, off, copy, 0, len);
+                written.add(copy);
+            }
+        };
+
+        UmlShmDisplayChannel channel = new UmlShmDisplayChannel(
+                () -> new RfbDisplayChannel.Streams(
+                        guestToHost.input(), blockingHostToGuest, guestToHost::close),
+                () -> region,
+                TOKEN,
+                GEN_1);
+        try {
+            assertTrue(channel.connect());
+            // First input event blocks writer thread so subsequent events fill the 512-entry writeQueue.
+            assertTrue(channel.sendInputEvent(new PointerEvent(
+                    PointerEvent.Action.BUTTON_DOWN, 10, 10, 0, 0, PointerEvent.BUTTON_LEFT, 0L)));
+            assertTrue(writerBlocked.await(3, TimeUnit.SECONDS));
+
+            for (int i = 0; i < 600; i++) {
+                channel.sendInputEvent(new PointerEvent(
+                        PointerEvent.Action.MOVE, i, i, 0, 0, PointerEvent.BUTTON_NONE, 0L));
+            }
+            // High-priority generation update and BUTTON_UP must evict stale moves and survive.
+            channel.updateExpectedGeneration(GEN_2);
+            assertTrue(channel.sendInputEvent(new PointerEvent(
+                    PointerEvent.Action.BUTTON_UP, 10, 10, 0, 0, PointerEvent.BUTTON_LEFT, 0L)));
+
+            releaseWriter.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            boolean sawGen2 = false;
+            boolean sawZeroMask = false;
+            while (System.nanoTime() < deadline && (!sawGen2 || !sawZeroMask)) {
+                synchronized (written) {
+                    for (byte[] chunk : written) {
+                        if (chunk.length >= 36 && (chunk[0] & 0xFF) == UmlShmDisplayChannel.MSG_SET_GENERATION) {
+                            String gen = new String(chunk, 4, 32, StandardCharsets.US_ASCII);
+                            if (GEN_2.equals(gen)) {
+                                sawGen2 = true;
+                            }
+                        }
+                        if (chunk.length == 16 && (chunk[0] & 0xFF) == UmlShmDisplayChannel.MSG_INPUT_POINTER_ABS) {
+                            int mask = ByteBuffer.wrap(chunk, 12, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                            if (mask == 0) {
+                                sawZeroMask = true;
+                            }
+                        }
+                    }
+                }
+                Thread.sleep(10);
+            }
+            assertTrue("SET_GENERATION(GEN_2) must not be dropped when writeQueue is full", sawGen2);
+            assertTrue("BUTTON_UP (mask=0) must not be dropped when writeQueue is full", sawZeroMask);
+        } finally {
+            releaseWriter.countDown();
+            channel.close();
+            guestToHost.close();
         }
     }
 }

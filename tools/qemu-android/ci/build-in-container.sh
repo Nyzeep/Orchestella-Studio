@@ -319,7 +319,8 @@ stage_qos() {
   build_qemu_once build2 "$run"
   log "compare products"
   diff "$OUT/qemu-android-build1-$run-20260925/PRODUCTS.sha256" "$OUT/qemu-android-build2-$run-20260925/PRODUCTS.sha256" >"$OUT/two-clean-build-diff-$run-20260925.txt" 2>&1 \
-    && log "TWO_CLEAN_BUILD_IDENTICAL" || { log "TWO_CLEAN_BUILD_DIFFERENT (see two-clean-build-diff-$run-20260925.txt)"; }
+    && log "TWO_CLEAN_BUILD_IDENTICAL" \
+    || die "TWO_CLEAN_BUILD_DIFFERENT (see two-clean-build-diff-$run-20260925.txt)"
   diff "$OUT/qemu-build-tree-build1-$run-20260925.txt" "$OUT/qemu-build-tree-build2-$run-20260925.txt" \
     > "$OUT/qemu-build-tree-diff-$run-20260925.txt" 2>&1 \
     && log "BUILD_TREES_IDENTICAL" || log "BUILD_TREES_DIFFER (see qemu-build-tree-diff-$run-20260925.txt)"

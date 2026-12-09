@@ -28,6 +28,11 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 
+/** Fixed 22.dp radius keeps multi-line runtime identity badges from clipping corners. */
+private object RuntimeIdentityBadgeSpec {
+    val shape = RoundedCornerShape(22.dp)
+}
+
 /** Passive badge. The containing screen or strategy control owns any interaction. */
 @Composable
 fun Oe3RuntimeIdentityBadge(
@@ -40,7 +45,7 @@ fun Oe3RuntimeIdentityBadge(
     val ink = ThemeColors.onColor(fill).oe3Color()
     Column(
         modifier = modifier
-            .background(fill.oe3Color(), RoundedCornerShape(22.dp))
+            .background(fill.oe3Color(), RuntimeIdentityBadgeSpec.shape)
             .heightIn(min = Oe3Sizes.sectionActionVisual)
             .padding(horizontal = Oe3Spacing.md, vertical = Oe3Spacing.xs),
         verticalArrangement = Arrangement.Center,

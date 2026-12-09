@@ -22,10 +22,16 @@ import argparse
 import hashlib
 import json
 import posixpath
+import re
 import sys
 import zipfile
 
 SCHEMA = 'apk-postbuild-v1'
+HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+PLACEHOLDER_TOKENS = {'TBD', 'PENDING', 'UNAPPROVED', 'TODO', 'PLACEHOLDER'}
+SIGNING_IDENTITY_KINDS = ('pinned-baseline', 'ephemeral-debug')
+RAW_RECORD_ONLY_KEYS = ('apk_sha256', 'native_entries', 'prebuild_lock_sha256',
+                        'manifest_entries', 'dt_needed_closure')
 RECORD_KEYS = ('schema_version', 'apk_output_path', 'apk_bytes', 'apk_sha256',
                'prebuild_lock_path', 'prebuild_lock_sha256', 'lock_pins',
                'abi', 'native_entries', 'packaging_mode_observed',
@@ -110,12 +116,28 @@ def read_lock_pins(text):
     return pins
 
 
-def emit(apk_path, lock_path):
+def _validate_hex64(value, reason):
+    if not isinstance(value, str):
+        raise Rejected(reason)
+    upper = value.strip().upper()
+    if upper in PLACEHOLDER_TOKENS or upper.startswith('<'):
+        raise Rejected('unapproved-or-placeholder:' + reason)
+    if not HEX64_RE.match(value):
+        raise Rejected('invalid-sha256:' + reason)
+    return value
+
+
+def emit(apk_path, lock_path, signing_cert_sha256=None, signature_verified=None,
+         signing_identity_kind=None):
     import os
     if os.path.islink(apk_path) or not os.path.isfile(apk_path):
         raise Rejected('missing-or-indirect-apk:' + apk_path)
     if os.path.islink(lock_path) or not os.path.isfile(lock_path):
         raise Rejected('missing-or-indirect-lock:' + lock_path)
+    if signing_cert_sha256 is not None:
+        signing_cert_sha256 = _validate_hex64(signing_cert_sha256.lower(), 'signing_cert_sha256')
+    if signing_identity_kind is not None and signing_identity_kind not in SIGNING_IDENTITY_KINDS:
+        raise Rejected('invalid-signing-identity-kind:' + str(signing_identity_kind))
     lock_bytes = open(lock_path, 'rb').read()
     pins = read_lock_pins(lock_bytes.decode('utf-8'))
     with open(apk_path, 'rb') as f:
@@ -130,6 +152,12 @@ def emit(apk_path, lock_path):
         'lock_pins': {k: pins[k] for k in
                       ('apk_abi', 'apk_entry', 'apk_packaging_mode', 'runtime_data')},
     }
+    if signing_cert_sha256 is not None:
+        record['signing_cert_sha256'] = signing_cert_sha256
+    if signature_verified is not None:
+        record['signature_verified'] = bool(signature_verified)
+    if signing_identity_kind is not None:
+        record['signing_identity_kind'] = signing_identity_kind
     entries = {}
     manifest_name = None
     manifest_lines = []
@@ -208,9 +236,21 @@ def require(mapping, key, why):
     return mapping[key]
 
 
-def verify(record, expectations):
+def verify(record, expectations, require_lock_sha256=False, require_signing_baseline=False):
+    if any(k in expectations for k in RAW_RECORD_ONLY_KEYS):
+        raise Rejected('expectations-must-be-independent-not-raw-record')
+    enforce_signing_baseline = bool(
+        require_signing_baseline or expectations.get('require_pinned_signing_baseline')
+    )
+    if enforce_signing_baseline:
+        if expectations.get('approval_status') != 'approved':
+            raise Rejected('expectations-not-approved:' + str(expectations.get('approval_status')))
+    elif 'approval_status' in expectations and expectations['approval_status'] != 'approved':
+        raise Rejected('expectations-not-approved:' + str(expectations['approval_status']))
     if require(record, 'schema_version', 'record-incomplete') != SCHEMA:
         raise Rejected('record-schema-unknown')
+    if expectations.get('schema_version') not in (None, SCHEMA):
+        raise Rejected('expectations-schema-unknown')
     for key in RECORD_KEYS:
         if key != 'schema_version':
             require(record, key, 'record-incomplete')
@@ -224,26 +264,65 @@ def verify(record, expectations):
     for key in list_keys:
         if key not in expectations:
             raise Rejected('missing-expected-value:' + key)
+    expected_apk_sha = _validate_hex64(expectations['expected_apk_sha256'], 'expected_apk_sha256')
+    if require_lock_sha256 or 'expected_prebuild_lock_sha256' in expectations:
+        expected_lock_sha = _validate_hex64(
+            require(expectations, 'expected_prebuild_lock_sha256', 'missing-expected-value'),
+            'expected_prebuild_lock_sha256',
+        )
+        if record['prebuild_lock_sha256'] != expected_lock_sha:
+            raise Rejected('prebuild-lock-sha256-mismatch')
     if record['apk_output_path'] != expectations['expected_apk_output_path']:
         raise Rejected('apk-path-drift')
-    if record['apk_sha256'] != expectations['expected_apk_sha256']:
+    if record['apk_sha256'] != expected_apk_sha:
         raise Rejected('apk-sha256-mismatch')
-    if record['apk_bytes'] != expectations.get('expected_apk_bytes',
-                                               record['apk_bytes']):
+    if 'expected_apk_bytes' in expectations and record['apk_bytes'] != expectations['expected_apk_bytes']:
         raise Rejected('apk-bytes-mismatch')
     if record['abi'] != expectations['expected_abi']:
         raise Rejected('abi-mismatch')
+    if record['lock_pins'].get('apk_entry') != expectations['expected_apk_entry']:
+        raise Rejected('apk-entry-mismatch')
     if record['packaging_mode_observed'] != expectations['expected_packaging_mode']:
         raise Rejected('packaging-mode-mismatch')
+    if enforce_signing_baseline or expectations.get('require_signature_verified') or 'expected_signing_cert_sha256' in expectations:
+        if record.get('signature_verified') is not True:
+            raise Rejected('apk-signature-not-verified')
+    if enforce_signing_baseline:
+        if expectations.get('require_signature_verified') is not True:
+            raise Rejected('missing-expected-value:require_signature_verified')
+        if record.get('signing_identity_kind') == 'ephemeral-debug':
+            raise Rejected('ephemeral-debug-signing-not-pinned-baseline')
+        if record.get('signing_identity_kind') != 'pinned-baseline':
+            raise Rejected('signing-identity-kind-not-pinned-baseline')
+        expected_cert = _validate_hex64(
+            require(expectations, 'expected_signing_cert_sha256', 'missing-expected-value').lower(),
+            'expected_signing_cert_sha256',
+        )
+        actual_cert = record.get('signing_cert_sha256')
+        if not actual_cert or actual_cert.lower() != expected_cert:
+            raise Rejected('signing-cert-sha256-mismatch')
+    elif 'expected_signing_cert_sha256' in expectations:
+        if record.get('signing_identity_kind') == 'ephemeral-debug':
+            raise Rejected('ephemeral-debug-signing-not-pinned-baseline')
+        expected_cert = _validate_hex64(
+            expectations['expected_signing_cert_sha256'].lower(),
+            'expected_signing_cert_sha256',
+        )
+        actual_cert = record.get('signing_cert_sha256')
+        if not actual_cert or actual_cert.lower() != expected_cert:
+            raise Rejected('signing-cert-sha256-mismatch')
     expected_entries = {e['path']: e for e in expectations['expected_native_entries']}
     actual_entries = {e['path']: e for e in record['native_entries']}
+    if expectations['expected_apk_entry'] not in actual_entries:
+        raise Rejected('apk-entry-mismatch')
     for path in sorted(set(expected_entries) - set(actual_entries)):
         raise Rejected('expected-native-entry-missing:' + path)
     for path in sorted(set(actual_entries) - set(expected_entries)):
         raise Rejected('unexpected-native-entry:' + path)
     for path, expected in sorted(expected_entries.items()):
         actual = actual_entries[path]
-        if actual['sha256'] != expected['sha256']:
+        expected_entry_sha = _validate_hex64(expected['sha256'], 'expected_native_entry:' + path)
+        if actual['sha256'] != expected_entry_sha:
             raise Rejected('native-entry-sha256-mismatch:' + path)
         require(expected, 'dt_needed', 'missing-expected-value')
         if sorted(actual['elf']['dt_needed']) != sorted(expected['dt_needed']):
@@ -258,10 +337,25 @@ def verify(record, expectations):
     expected_manifest = expectations['expected_manifest_entries']
     if len(record['manifest_entries']) != len(expected_manifest):
         raise Rejected('manifest-entry-count-mismatch')
-    expected_names = sorted(e['name'] for e in expected_manifest)
-    actual_names = sorted(e['name'] for e in record['manifest_entries'])
-    if expected_names != actual_names:
+    expected_by_name = {}
+    for entry in expected_manifest:
+        name = require(entry, 'name', 'missing-expected-value')
+        digest = _validate_hex64(require(entry, 'sha256', 'missing-expected-value'), 'manifest:' + name)
+        if name in expected_by_name:
+            raise Rejected('duplicate-expected-manifest-entry:' + name)
+        expected_by_name[name] = digest
+    actual_by_name = {}
+    for entry in record['manifest_entries']:
+        name = require(entry, 'name', 'record-incomplete')
+        digest = _validate_hex64(require(entry, 'sha256', 'record-incomplete'), 'record-manifest:' + name)
+        if name in actual_by_name:
+            raise Rejected('duplicate-record-manifest-entry:' + name)
+        actual_by_name[name] = digest
+    if sorted(expected_by_name) != sorted(actual_by_name):
         raise Rejected('manifest-entry-set-mismatch')
+    for name, expected_digest in sorted(expected_by_name.items()):
+        if actual_by_name[name] != expected_digest:
+            raise Rejected('manifest-entry-sha256-mismatch:' + name)
     return True
 
 
@@ -274,13 +368,22 @@ def main():
     p_emit.add_argument('--apk', required=True)
     p_emit.add_argument('--lock', required=True)
     p_emit.add_argument('--out', required=True)
+    p_emit.add_argument('--signing-cert-sha256', default=None)
+    p_emit.add_argument('--signature-verified', choices=('true', 'false'), default=None)
+    p_emit.add_argument('--signing-identity-kind', choices=SIGNING_IDENTITY_KINDS, default=None)
     p_verify = sub.add_parser('verify')
     p_verify.add_argument('--record', required=True)
     p_verify.add_argument('--expectations', required=True)
+    p_verify.add_argument('--require-lock-sha256', action='store_true')
+    p_verify.add_argument('--require-signing-baseline', action='store_true')
     args = parser.parse_args()
     try:
         if args.command == 'emit':
-            record = emit(args.apk, args.lock)
+            sig_verified = None if args.signature_verified is None else (args.signature_verified == 'true')
+            record = emit(args.apk, args.lock,
+                          signing_cert_sha256=args.signing_cert_sha256,
+                          signature_verified=sig_verified,
+                          signing_identity_kind=args.signing_identity_kind)
             with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
                 json.dump(record, f, sort_keys=True, indent=1)
                 f.write('\n')
@@ -291,7 +394,9 @@ def main():
                 record = json.load(f)
             with open(args.expectations, 'r', encoding='utf-8') as f:
                 expectations = json.load(f)
-            verify(record, expectations)
+            verify(record, expectations,
+                   require_lock_sha256=args.require_lock_sha256,
+                   require_signing_baseline=args.require_signing_baseline)
             print('APK_POSTBUILD_RECORD_VERIFIED')
     except (Rejected, OSError, UnicodeError, zipfile.BadZipFile,
             KeyError, ValueError) as error:

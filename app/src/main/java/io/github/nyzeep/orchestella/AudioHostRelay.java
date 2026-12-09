@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -74,6 +75,7 @@ public final class AudioHostRelay implements AutoCloseable {
     static final int MAX_TRANSPORT_ATTEMPTS = 5;
     private static final long TRANSPORT_RETRY_DELAY_MS = 2_000L;
     private static final long STANDBY_RETRY_DELAY_MS = 5_000L;
+    private static final long HEALTHY_UML_AUDIO_NS = TimeUnit.SECONDS.toNanos(10);
     private static final long HANDSHAKE_TIMEOUT_MS = 15_000L;
     private static final long HANDSHAKE_POLL_MS = 50L;
 
@@ -104,7 +106,7 @@ public final class AudioHostRelay implements AutoCloseable {
         this.sink = sink;
         this.retryDelayMs = Math.max(1L, retryDelayMs);
         this.handshakeTimeoutMs = Math.max(50L, handshakeTimeoutMs);
-        this.standbyRetryDelayMs = Math.max(10L, standbyRetryDelayMs);
+        this.standbyRetryDelayMs = standbyRetryDelayMs == 0L ? 0L : Math.max(10L, standbyRetryDelayMs);
     }
 
     /** Full-shape relay for tests: inject any acceptor/transport/sink. */
@@ -141,7 +143,7 @@ public final class AudioHostRelay implements AutoCloseable {
             TransportFactory transportFactory, String bridgeToken, EventSink sink) {
         return new AudioHostRelay(new LocalSocketAcceptor(consumerSocketName, sink),
                 transportFactory, bridgeToken, sink,
-                TRANSPORT_RETRY_DELAY_MS, HANDSHAKE_TIMEOUT_MS, STANDBY_RETRY_DELAY_MS);
+                TRANSPORT_RETRY_DELAY_MS, HANDSHAKE_TIMEOUT_MS, 0L);
     }
 
     /** Spawns the accept and transport daemon threads; does no blocking work on the caller. */
@@ -167,6 +169,25 @@ public final class AudioHostRelay implements AutoCloseable {
         }
         emit("transport-reconnect-requested", "explicit");
         requestReconnect();
+    }
+
+    /**
+     * Bounded wakeup when guest audio transitions to verified after slow desktop startup:
+     * wakes standby or backoff without disrupting an already streaming transport.
+     */
+    public void wakeForVerifiedGuestAudio() {
+        if (closed.get() || failed.get()) {
+            return;
+        }
+        synchronized (wakeLock) {
+            State current = state;
+            if (current == State.PUMPING || current == State.DRAINING) {
+                return;
+            }
+            emit("transport-reconnect-requested", "guest-audio-verified");
+            reconnectRequested = true;
+            wakeLock.notifyAll();
+        }
     }
 
     private void requestReconnect() {
@@ -224,7 +245,7 @@ public final class AudioHostRelay implements AutoCloseable {
                 }
                 attempt++;
                 StreamConnection transport = null;
-                boolean completedSession = false;
+                long pumpingSinceNs = 0L;
                 try {
                     state = State.CONNECTING;
                     transport = transportFactory.open();
@@ -235,9 +256,9 @@ public final class AudioHostRelay implements AutoCloseable {
                     state = State.HANDSHAKING;
                     handshake(transport);
                     emit("transport-ready", "attempt=" + attempt);
-                    attempt = 0;
+                    pumpingSinceNs = System.nanoTime();
+                    if (standbyRetryDelayMs > 0L) attempt = 0;
                     pump(transport);
-                    completedSession = true;
                     emit("transport-ended", "guest-side EOF");
                 } catch (IOException | RuntimeException | Error failure) {
                     if (!closed.get() && !failed.get()) {
@@ -248,11 +269,14 @@ public final class AudioHostRelay implements AutoCloseable {
                         activeTransport.compareAndSet(transport, null);
                         closeQuietly(transport);
                     }
+                    if (pumpingSinceNs != 0L && System.nanoTime() - pumpingSinceNs >= HEALTHY_UML_AUDIO_NS) {
+                        attempt = 0;
+                    }
                 }
                 if (closed.get() || failed.get() || Thread.currentThread().isInterrupted()) {
                     return;
                 }
-                if (completedSession || attempt < MAX_TRANSPORT_ATTEMPTS) {
+                if (attempt < MAX_TRANSPORT_ATTEMPTS) {
                     if (awaitRetryOrWake(retryDelayMs)) {
                         attempt = 0;
                     }
@@ -302,7 +326,7 @@ public final class AudioHostRelay implements AutoCloseable {
         long deadlineNs = System.nanoTime() + standbyRetryDelayMs * 1_000_000L;
         synchronized (wakeLock) {
             while (!closed.get() && !failed.get() && !reconnectRequested) {
-                if (consumer.get() == null) {
+                if (standbyRetryDelayMs == 0L || consumer.get() == null) {
                     try {
                         wakeLock.wait();
                     } catch (InterruptedException interrupted) {

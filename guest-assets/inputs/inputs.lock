@@ -9,7 +9,9 @@ LINUX_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.3.tar.xz
 LINUX_SHA256=8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03
 
 BUSYBOX_VERSION=1.37.0
-BUSYBOX_URL=https://busybox.net/downloads/busybox-1.37.0.tar.bz2
+# Buildroot mirrors the upstream archive byte-for-byte. Hosted runners timed out
+# reaching busybox.net; the SHA-256 remains the upstream pin.
+BUSYBOX_URL=https://sources.buildroot.net/busybox/busybox-1.37.0.tar.bz2
 BUSYBOX_SHA256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
 
 MUSL_VERSION=1.2.5

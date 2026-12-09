@@ -13,9 +13,11 @@ def workflow_prefix(text, job, step):
     sections = re.split(r'^  ([a-z0-9-]+):\n', text, flags=re.M)
     jobs = dict(zip(sections[1::2], sections[2::2]))
     block = jobs[job]
-    marker = '      - name: ' + step + '\n        run: |\n'
-    assert block.count(marker) == 1, 'ambiguous step: ' + job
-    rest = block.split(marker, 1)[1]
+    markers = list(re.finditer(r'^      - name: ' + re.escape(step)
+                               + r'\n(?:        timeout-minutes: \d+\n)?        run: \|\n',
+                               block, re.M))
+    assert len(markers) == 1, 'ambiguous step: ' + job
+    rest = block[markers[0].end():]
     lines = []
     for line in rest.splitlines():
         if line and not line.startswith('          '):
@@ -40,30 +42,24 @@ def main():
              'scripts/verify-build-record.py', 'scripts/verify-native-prebuild.sh',
              'scripts/prepare-qemu-payload.sh', 'vendor/dtc-b6910bec.tar',
              'vendor/proxy-libintl-0.4.tar']
+    lock_source = repository / 'tools/qemu-android/qemu-jni.lock'
+    paths.extend(
+        line.split('=', 1)[1].removeprefix('tools/qemu-android/')
+        for line in lock_source.read_text(encoding='utf-8').splitlines()
+        if line.startswith(('ci_jdk_closure_manifest_path=', 'ci_maven_closure_manifest_path=',
+                            'ga_inputs_lock_path='))
+    )
     for relative in paths:
         source = repository / 'tools/qemu-android' / relative
-        if not source.is_file():
-            continue
         target = tool / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(source.read_bytes())
     lock_path = tool / 'qemu-jni.lock'
     lock_text = lock_path.read_text(encoding='utf-8')
-    lock_hash = hashlib.sha256(lock_path.read_bytes()).hexdigest()
-    count = sum(bool(line and not line.startswith('#')) for line in lock_text.splitlines())
-    args = next(line.split('=', 1)[1] for line in lock_text.splitlines() if line.startswith('configure_args='))
-    builder_hash = hashlib.sha256((tool / 'ci/build-in-container.sh').read_bytes()).hexdigest()
+    build_path = tool / 'ci/build-in-container.sh'
+    original_build = build_path.read_text(encoding='utf-8')
     record_path = tool / 'gpl/QEMU-BUILD-INPUTS'
     old_record = record_path.read_text(encoding='utf-8')
-    consistent = re.sub(r'\(125 keys,\n# sha256 [0-9a-f]{64}\)', f'({count} keys,\n# sha256 {lock_hash})', old_record)
-    consistent = re.sub(r'^configure_args=.*$', 'configure_args=' + args, consistent, flags=re.M)
-    consistent = re.sub(r'^build_entrypoint=.*$', 'build_entrypoint=tools/qemu-android/ci/build-in-container.sh', consistent, flags=re.M)
-    consistent = re.sub(r'^build_entrypoint_sha256=.*$', 'build_entrypoint_sha256=' + builder_hash, consistent, flags=re.M)
-    gpl_path = tool / 'gpl/QEMU-GPL-SOURCES.md'
-    gpl = gpl_path.read_text(encoding='utf-8').replace('R/evidence/c-android-incontainer-20260925.sh', 'tools/qemu-android/ci/build-in-container.sh')
-    gpl = gpl.replace('f4b27d2289c642de6805fede1814dd2063d1e07e33fdbb74d0f6cf7b9337c338', builder_hash)
-    record_path.write_text(consistent, encoding='utf-8')
-    gpl_path.write_text(gpl, encoding='utf-8')
     workflow = repository / '.github/workflows/qemu-android.yml'
     text = workflow.read_text(encoding='utf-8')
     entries = {
@@ -93,34 +89,51 @@ def main():
         output = (result.stdout + result.stderr).decode('utf-8')
         assert result.returncode == expected, f'{name}: RC {result.returncode}: {output}'
         assert reason in output, f'{name}: missing {reason}: {output}'
-        if case == 'consistent':
-            markers = ['DROIDLAYER_QEMU_JNI_LOCK_OK', 'BUILD_RECORD_READY', 'NATIVE_PREBUILD_READY', 'NEXT_ACQUISITION_SENTINEL']
+        if case == 'prebuild-ready':
+            markers = ['DROIDLAYER_QEMU_JNI_LOCK_OK', 'PREBUILD_INPUTS_READY', 'NATIVE_PREBUILD_READY', 'NEXT_ACQUISITION_SENTINEL']
             assert all(marker in output for marker in markers), f'{name}: real verifier calls absent: {output}'
             assert [output.index(marker) for marker in markers] == sorted(output.index(marker) for marker in markers), name
         else:
             assert 'NEXT_ACQUISITION_SENTINEL' not in output, name + ': rejected input reached acquisition'
             if case in ('missing-field', 'wrong-source-hash'):
-                assert 'BUILD_RECORD_READY' not in output and '"lock_sha256"' not in output, name + ': lock failure did not stop before P5'
+                assert 'PREBUILD_INPUTS_READY' not in output and '"lock_sha256"' not in output, name + ': lock failure did not stop before P5'
         outcomes.append({'entry': entry, 'case': case, 'rc': result.returncode})
 
     for entry, prefix in entries.items():
         lock_path.write_text(lock_text, encoding='utf-8')
-        record_path.write_text(consistent, encoding='utf-8')
-        execute(entry, prefix, 'consistent', 73, 'NEXT_ACQUISITION_SENTINEL')
+        build_path.write_text(original_build, encoding='utf-8')
+        # Historical 125-key record remains untouched; prebuild validates 167-key lock + build script alignment.
         record_path.write_text(old_record, encoding='utf-8')
-        execute(entry, prefix, 'historical-record', 65, 'lock-reference-mismatch')
-        record_path.write_text(consistent.replace(lock_hash, '0' * 64), encoding='utf-8')
-        execute(entry, prefix, 'wrong-record-hash', 65, 'lock-reference-mismatch')
-        record_path.write_text(consistent, encoding='utf-8')
+        execute(entry, prefix, 'prebuild-ready', 73, 'NEXT_ACQUISITION_SENTINEL')
+        build_path.write_text(original_build.replace('--cpu=aarch64', '--cpu=wrongcpu'), encoding='utf-8')
+        execute(entry, prefix, 'build-configure-drift', 65, 'build-configure-drift')
+        build_path.write_text(original_build.replace("QEMU_ARCHIVE_SHA='079ffbff", "QEMU_ARCHIVE_SHA='179ffbff"), encoding='utf-8')
+        execute(entry, prefix, 'build-pin-drift', 65, 'build-pin-drift:qemu_archive_sha256')
+        build_path.write_text(original_build, encoding='utf-8')
         lock_path.write_text(re.sub(r'^qemu_archive_sha256=.*\n', '', lock_text, flags=re.M), encoding='utf-8')
         execute(entry, prefix, 'missing-field', 65, 'missing required key: qemu_archive_sha256')
         lock_path.write_text(lock_text.replace('qemu_archive_sha256=079ffbff', 'qemu_archive_sha256=179ffbff'), encoding='utf-8')
         execute(entry, prefix, 'wrong-source-hash', 65, 'unexpected value for: qemu_archive_sha256')
+
+    # Historical 2026-09-25 125-key shipped record MUST still fail closed under --require-shipped-record and --verify-build-record.
+    lock_path.write_text(lock_text, encoding='utf-8')
+    build_path.write_text(original_build, encoding='utf-8')
+    record_path.write_text(old_record, encoding='utf-8')
+    for case_name, cmd in (
+        ('shipped-historical-rejected', ['bash', str(tool / 'scripts/verify-native-prebuild.sh'), '--require-shipped-record']),
+        ('prepare-verify-build-record-historical', ['bash', str(tool / 'scripts/prepare-qemu-payload.sh'), '--verify-build-record']),
+    ):
+        res = subprocess.run(cmd, cwd=fixture, capture_output=True,
+                             env={**os.environ, 'CI_REPO': str(fixture), 'PYTHONDONTWRITEBYTECODE': '1'})
+        out = (res.stdout + res.stderr).decode('utf-8')
+        assert res.returncode == 65 and 'lock-reference-mismatch' in out, f'{case_name}: rc={res.returncode}: {out}'
+        outcomes.append({'entry': case_name, 'case': 'historical-125key-rejected', 'rc': res.returncode})
+
     prepare = tool / 'scripts/prepare-qemu-payload.sh'
-    for case, record_bytes, expected_fragment in (
-        ('consistent', consistent.encode(), 'PREPARE_PAYLOAD_DIE: lock missing at /pkgbuild/qemu-jni.lock'),
-        ('historical-record', old_record.encode(), 'lock-reference-mismatch')):
-        record_path.write_bytes(record_bytes)
+    for case, build_bytes, expected_fragment in (
+        ('prebuild-ready', original_build.encode(), 'PREPARE_PAYLOAD_DIE: lock missing at /pkgbuild/qemu-jni.lock'),
+        ('build-configure-drift', original_build.replace('--cpu=aarch64', '--cpu=wrongcpu').encode(), 'build-configure-drift')):
+        build_path.write_bytes(build_bytes)
         lock_path.write_text(lock_text, encoding='utf-8')
         name = 'prepare-default-' + case
         command = ['bash', str(prepare)]
@@ -134,12 +147,12 @@ def main():
         output = (result.stdout + result.stderr).decode('utf-8')
         assert result.returncode == 1 and expected_fragment in output, name + ': ' + output
         assert 'DROIDLAYER_QEMU_JNI_LOCK_OK' in output, name
-        if case == 'consistent':
-            assert 'BUILD_RECORD_READY' in output and 'NATIVE_PREBUILD_READY' in output, name
+        if case == 'prebuild-ready':
+            assert 'PREBUILD_INPUTS_READY' in output and 'NATIVE_PREBUILD_READY' in output, name
         else:
-            assert 'BUILD_RECORD_READY' not in output and 'NATIVE_PREBUILD_READY' not in output, name
+            assert 'PREBUILD_INPUTS_READY' not in output and 'NATIVE_PREBUILD_READY' not in output, name
         outcomes.append({'entry': 'prepare-default', 'case': case, 'rc': result.returncode})
-    print(json.dumps({'fixture': str(fixture), 'scope': 'actual workflow prefetch prefixes and actual prepare default branch; no fetch/build/postprocess', 'results': outcomes}))
+    print(json.dumps({'fixture': str(fixture), 'scope': 'actual workflow prefetch prefixes, historical shipped rejection, and prepare default branch; no fetch/build/postprocess', 'results': outcomes}))
 
 
 if __name__ == '__main__':

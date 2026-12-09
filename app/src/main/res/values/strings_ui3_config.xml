@@ -101,6 +101,7 @@
     <string name="config_system_fallback_body">当前仅检查 AVF 平台声明与应用权限。custom VM 在实例启动时验证创建与运行；预检不满足或启动失败时自动回退至 QEMU。</string>
 
     <string name="config_engine_ready">AVF 预检满足 · QEMU 回退</string>
+    <string name="config_engine_uml_recommended">推荐 UML 独立内核 · 可选 QEMU</string>
     <string name="config_engine_needs_authorization">AVF 未授权 · QEMU 回退</string>
     <string name="config_engine_mode_unsupported">AVF 模式不支持 · QEMU</string>
     <string name="config_engine_mode_unknown">AVF 模式未验证 · QEMU</string>

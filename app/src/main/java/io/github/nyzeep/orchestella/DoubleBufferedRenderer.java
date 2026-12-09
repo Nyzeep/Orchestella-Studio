@@ -238,9 +238,10 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             return;
         }
 
-        // Pin the backing buffer slot BEFORE enqueueing so RfbProtocol's 3-slot ring cannot
-        // overwrite it while queued in pendingFrame or awaiting execution on the GLES thread.
-        frame.acquireRead();
+        // Pin the backing storage before enqueueing for the GLES thread.
+        if (!frame.acquireRead()) {
+            return;
+        }
         PendingFrame overwrittenFrame;
         while (true) {
             PendingFrame current = pendingFrame.get();
@@ -290,24 +291,38 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             return;
         }
 
-        Runnable task = () -> {
-            try {
-                presentConsumedFrame(pending);
-            } finally {
-                pending.frame.releaseRead();
-                presentInFlight.set(false);
-                schedulePendingIfNeeded();
-            }
-        };
+        final AtomicBoolean finalized = new AtomicBoolean(false);
+        NativeGlesSurfacePresenter.CancellablePresentationTask task =
+                new NativeGlesSurfacePresenter.CancellablePresentationTask() {
+                    @Override
+                    public void run() {
+                        try {
+                            presentConsumedFrame(pending);
+                        } finally {
+                            if (finalized.compareAndSet(false, true)) {
+                                pending.frame.releaseRead();
+                                presentInFlight.set(false);
+                                schedulePendingIfNeeded();
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onCancelled() {
+                        if (finalized.compareAndSet(false, true)) {
+                            pending.frame.releaseRead();
+                            forceFullFrameNext.set(true);
+                            presentInFlight.set(false);
+                        }
+                    }
+                };
 
         boolean submitted = false;
         try {
             submitted = presenter.submitPresentation(task);
         } finally {
             if (!submitted) {
-                pending.frame.releaseRead();
-                forceFullFrameNext.set(true);
-                presentInFlight.set(false);
+                task.onCancelled();
             }
         }
     }

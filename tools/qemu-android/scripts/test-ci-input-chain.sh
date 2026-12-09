@@ -21,7 +21,7 @@ for job in ('native-build-two-clean', 'elf-closure-16kb', 'apk-packaging-signatu
     assert 'verify-ci-inputs.sh' in section or 'prepare-qemu-payload.sh' in section, f'{job}: no verifier'
     assert 'github.event.pull_request.head.sha || github.sha' in section, f'{job}: no event head'
     assert 'rev-parse FETCH_HEAD' in section and 'rev-parse HEAD' in section and 'checkout --detach "$TARGET_SHA"' in section, f'{job}: checkout not pinned'
-assert text.count('rev-parse FETCH_HEAD') == 5, 'not all checkouts pin the fetched commit'
+assert text.count('rev-parse FETCH_HEAD)" == "$TARGET_SHA"') == 5, 'not all checkouts pin the fetched commit'
 assert 'Provisioning identical' not in text
 print('CI_INPUT_WIRING_OK jobs=3 checkout_pins=5')
 PY
@@ -51,7 +51,9 @@ unexpected = '2' * 40
 for job in ('provenance-lock', 'native-build-two-clean', 'elf-closure-16kb',
             'apk-packaging-signature-tamper', 'gpl-delivery'):
     section = re.split(r'\n  [a-z][a-z0-9-]*:\s*\n', text.split('\n  ' + job + ':', 1)[1], maxsplit=1)[0]
-    checkout = section.split('- name: Fetch repository\n        run: |\n', 1)[1].split('\n      - name:', 1)[0]
+    m = re.search(r'- name: Fetch repository\n(?:        timeout-minutes: \d+\n)?        run: \|\n', section)
+    assert m is not None, f'{job}: Fetch repository step missing'
+    checkout = section[m.end():].split('\n      - name:', 1)[0]
     script = textwrap.dedent(checkout)
     for phrase, replacement in {
         '${{ github.token }}': 'synthetic', '${{ github.repository }}': 'synthetic/project',

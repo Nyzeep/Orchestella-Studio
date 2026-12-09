@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Bundle;
@@ -87,7 +88,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     private static final int DEFAULT_DEBIAN_DESKTOP_RAM_MB = 2048;
     private static final long DEFAULT_DEBIAN_DESKTOP_DISK_BYTES = 6L * 1024L * 1024L * 1024L;
     private static final Set<String> VALID_PHASES = Set.of(
-            "full", "boot_desktop", "interactive", "resize", "dual_hop", "audio", "bench", "stop");
+            "full", "boot_desktop", "interactive", "resize", "static_resize",
+            "dual_hop", "audio", "bench", "network", "stop");
 
     private Bundle arguments;
     private Context target;
@@ -97,6 +99,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     private String requestedInstanceId;
     private String requestedDisplayShm = "preserve";
     private int benchSeconds;
+    private int networkSeconds;
+    private long desktopOpenedAtMs;
     private boolean skipStop;
 
     private String stage = "arguments";
@@ -129,6 +133,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             requestedInstanceId = arguments.getString("instance_id", "");
             requestedDisplayShm = arguments.getString("display_shm", "preserve").trim().toLowerCase(Locale.ROOT);
             benchSeconds = parseBoundedInt(arguments.getString("bench_seconds", ""), DEFAULT_BENCH_SECONDS, 5, 120);
+            networkSeconds = parseBoundedInt(arguments.getString("network_seconds", ""), 900, 5, 1200);
             skipStop = Boolean.parseBoolean(arguments.getString("skip_stop", "false"));
 
             require(runToken.matches("[0-9a-f]{32}"), "run_token");
@@ -149,12 +154,13 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             JSONObject phases = new JSONObject();
             payload.put("phases", phases);
             executePipeline(phases);
+            var gpuVerdict = session == null ? null : session.umlGpuRuntimeVerdict();
             payload.put("instance_id", instanceId == null ? JSONObject.NULL : instanceId)
                     .put("distro_id", activeDistroId)
                     .put("gpu_enabled", activeGpuEnabled)
                     .put("display_transport", activeDisplayTransport)
-                    .put("renderer_honesty", activeGpuEnabled
-                            ? "GPU 硬件加速 (Vulkan/Zink)" : "2D 软件渲染 (Pixman)")
+                    .put("renderer_honesty", gpuVerdict != null ? gpuVerdict.statusBadgeText()
+                            : activeGpuEnabled ? "GPU 待实例实测" : "2D 软件渲染 (Pixman)")
                     .put("status", "ok")
                     .put("phases", phases);
             persistResult(payload);
@@ -209,19 +215,29 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             }
 
             boolean runAll = "full".equals(phase);
+            boolean runResize = runAll || "resize".equals(phase) || "static_resize".equals(phase);
+            boolean runNetwork = "network".equals(phase);
             results.put("boot_and_desktop", ensureDesktopReady());
 
-            if (runAll || "boot_desktop".equals(phase)) {
+            if (runAll || "boot_desktop".equals(phase) || runResize || runNetwork) {
                 results.put("first_frame", verifyFirstFrameGate());
             } else {
                 ensureDesktopForegroundAndConnected();
             }
 
+            JSONObject resize = new JSONObject().put("requires_static_transitions", true);
+            if (runResize) {
+                results.put("resize", resize);
+                stage = "static_resize";
+                JSONArray staticTransitions = new JSONArray();
+                resize.put("static_transitions", staticTransitions);
+                runResizeTransitions(staticTransitions);
+            }
             if (runAll || "interactive".equals(phase)) {
                 results.put("interactive", runInteractiveAndClipboardChecks());
             }
             if (runAll || "resize".equals(phase)) {
-                results.put("resize", runHighLoadResizeChecks());
+                runLoadedResizeChecks(resize);
             }
             if (runAll || "dual_hop".equals(phase)) {
                 results.put("dual_hop", runDualHopAndBackgroundReconnect());
@@ -232,8 +248,15 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             if (runAll || "bench".equals(phase)) {
                 results.put("bench", runPerformanceBenchmarks());
             }
+            if (runNetwork) {
+                stage = "network_stability";
+                JSONObject network = new JSONObject();
+                results.put("network", network);
+                W04NetworkStabilityProbe.run(target, session, instanceId, guestShell, requireDesktop(), network,
+                        runToken, networkSeconds, requestedDisplayShm);
+            }
 
-            boolean shouldStop = !skipStop && (runAll || "stop".equals(phase));
+            boolean shouldStop = !skipStop && (runAll || runNetwork || "static_resize".equals(phase));
             results.put("stop", shouldStop ? stopInstanceCleanly() : new JSONObject().put("skipped", true));
         } finally {
             try {
@@ -245,12 +268,16 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             settings.setTerminalKeepScreenOn(previousKeepScreenOn);
             settings.setDesktopClipboardSyncEnabled(previousClipboardSync);
             settings.setUmlDisplayShmEnabled(previousDisplayShm);
-            if (!skipStop && "full".equals(phase) && session != null
+            if (!skipStop && ("full".equals(phase) || "network".equals(phase) || "static_resize".equals(phase))
+                    && session != null
                     && ExecutionSessionRegistry.get(instanceId) == session) {
+                String failedStage = stage;
                 try {
-                    stopInstanceCleanly();
+                    results.put("stop", stopInstanceCleanly());
                 } catch (Exception ignored) {
-                    // Best-effort cleanup after unexpected failure.
+                    Log.w(TAG, "probe cleanup failed after stage=" + failedStage);
+                } finally {
+                    stage = failedStage;
                 }
             }
         }
@@ -324,6 +351,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         await(() -> (holder = PersistentTerminalSessionPool.getInstance().getHolder(instanceId)) != null,
                 UI_TIMEOUT_MS, "terminal_holder");
         await(() -> holder.getScreenModel().hasObservedShellPrompt(), BOOT_TIMEOUT_MS, "shell_prompt");
+        long guestReadyMs = SystemClock.elapsedRealtime() - bootStartMs;
         guestShell = new W04GuestShell(holder, runToken);
 
         configureSignedDistroMirror(activeDistroId);
@@ -463,6 +491,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 .put("was_already_installed", wasAlreadyInstalled)
                 .put("install_elapsed_ms", installElapsedMs)
                 .put("desktop_start_ms", desktopStartMs)
+                .put("guest_ready_ms", guestReadyMs)
                 .put("boot_and_ready_ms", SystemClock.elapsedRealtime() - bootStartMs)
                 .put("guest_state_before_activity", currentState)
                 .put("generation", statusJson.optString("generation"))
@@ -712,6 +741,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     private void launchDesktopActivity() throws ProbeFailure {
         Intent desktopIntent = DesktopLaunchIntent.create(target, instanceId, bridgeToken, false)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        desktopOpenedAtMs = SystemClock.elapsedRealtime();
         target.startActivity(desktopIntent);
         await(() -> activities.desktop != null && !activities.desktopPaused
                 && !activities.desktop.isFinishing() && !activities.desktop.isDestroyed(),
@@ -735,7 +765,6 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
     private JSONObject verifyFirstFrameGate() throws Exception {
         stage = "first_frame_gate";
-        long startMs = SystemClock.elapsedRealtime();
         await(() -> {
             DesktopActivity act = activities.desktop;
             if (act == null || activities.desktopPaused || act.isFinishing() || act.isDestroyed()) return false;
@@ -744,7 +773,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             return sc.view().getController().getRenderer().getRenderedFrameCount() > 0;
         }, FIRST_FRAME_TIMEOUT_MS, "first_frame_rendered");
 
-        long firstFrameMs = SystemClock.elapsedRealtime() - startMs;
+        long firstRendererOutputMs = SystemClock.elapsedRealtime() - desktopOpenedAtMs;
 
         // Wait for guest STATUS desktop-labwc to confirm state="ready" via DesktopPresentationGate.
         BridgeClient bridge = session.bridgeClient();
@@ -779,6 +808,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         require(front != null && front.width() > 0 && front.height() > 0, "front_buffer_missing");
         W04ProcSampler.FrameDiversity diversity = W04ProcSampler.inspectFrameDiversity(front);
         require(diversity.uniqueColors() > 1, "uniform_solid_first_frame");
+        long confirmedFrameMs = SystemClock.elapsedRealtime() - desktopOpenedAtMs;
 
         // Wait for HUD tick (500ms interval) to render runtime context copy.
         AtomicReference<String> hudTextRef = new AtomicReference<>("");
@@ -808,7 +838,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             transportLabel = zrleEnabled ? "ZRLE" : "Raw";
         }
         activeDisplayTransport = transportLabel;
-        boolean hudClaimsGpu = hudText.contains("GPU 硬件加速") || hudText.contains("· GPU ·") || hudText.contains("GPU");
+        boolean hudClaimsGpu = hudText.contains("GPU 硬件加速") || hudText.contains("· GPU ·");
         require(hudText.contains("UML"), "hud_missing_uml_token");
         if (!activeGpuEnabled) {
             require(!hudText.contains("GPU 硬件加速") && !hudText.contains("· GPU ·"), "hud_forged_gpu_claim");
@@ -827,7 +857,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         }
 
         return new JSONObject()
-                .put("first_frame_ms", firstFrameMs)
+                .put("first_frame_ms", confirmedFrameMs)
+                .put("first_renderer_output_ms", firstRendererOutputMs)
                 .put("distro_id", activeDistroId)
                 .put("gpu_enabled", activeGpuEnabled)
                 .put("guest_state", readyStatus.optString("state"))
@@ -1124,114 +1155,134 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                         .put("actual_sha256", observedG2hShaRef.get()));
     }
 
-    // ------------------------------------------------------------------ 6. High-load 3-stage Resize
+    // ------------------------------------------------------------------ 6. Static and loaded 3-stage Resize
 
-    private JSONObject runHighLoadResizeChecks() throws Exception {
-        stage = "high_load_resize";
-        DesktopActivity desktop = requireDesktop();
-        int originalOrientation = onUi(desktop::getRequestedOrientation);
-
-        // Start a continuous high-output foot window in guest during orientation switches.
-        guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
-        guestShell.run(W04GuestShell.asDesktopUser(
-                "setsid -f foot --app-id w04-probe-foot -e sh -c 'i=0; while [ \"$i\" -lt 3500 ]; do "
-                        + "printf \"W04_RESIZE_LOAD_%05d \\033[36mstream\\033[0m\\n\" \"$i\"; "
-                        + "i=$((i+1)); sleep 0.005; done' </dev/null >/dev/null 2>&1"), 8_000L);
-        SystemClock.sleep(600L);
-
-        JSONArray transitions = new JSONArray();
-        boolean allUnderBudget = true;
-        int maxStaleDropped = 0;
-
+    private void runLoadedResizeChecks(JSONObject result) throws Exception {
+        String windowId = "w045-resize-" + runToken;
+        String readyFile = "/tmp/" + windowId + ".ready";
+        stage = "resize_load_start";
+        DoubleBufferedRenderer renderer = rendererOf(requireDesktop());
+        int framesBeforeLoad = renderer.getRenderedFrameCount();
         try {
-            // 3 orientation transitions: Portrait -> Landscape -> Portrait -> Landscape, then restore Portrait.
-            int[] targetOrientations = new int[] {
-                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            };
-            for (int step = 0; step < targetOrientations.length; step++) {
-                DesktopActivity current = requireDesktop();
-                DesktopSessionCoordinator coord = current.sessionCoordinatorForQa();
-                long prevGen = coord.latestResizeTelemetry().generation();
-                int targetOri = targetOrientations[step];
+            String workload = "umask 077; printf '%s\\n' \"$$\" > " + readyFile
+                    + "; i=0; while [ \"$i\" -lt 3500 ]; do "
+                    + "printf 'W04_RESIZE_LOAD_%05d \\033[36mstream\\033[0m\\n' \"$i\"; "
+                    + "i=$((i+1)); sleep 0.005; done";
+            W04GuestShell.CommandResult launch = guestShell.run(W04GuestShell.asDesktopUser(
+                    "setsid -f foot --app-id " + windowId + " -e sh -c "
+                            + W04GuestShell.shellQuote(workload) + " </dev/null >/dev/null 2>&1"), 8_000L);
+            require(launch.completed() && launch.exitCode() == 0, "resize_load_launch_failed");
+            W04GuestShell.CommandResult ready = guestShell.run(
+                    "timeout 8 sh -c 'until test -s " + readyFile + "; do sleep 0.05; done'"
+                            + " && kill -0 \"$(cat " + readyFile + ")\"", 9_000L);
+            require(ready.completed() && ready.exitCode() == 0, "resize_load_not_running");
+            await(() -> renderer.getRenderedFrameCount() > framesBeforeLoad,
+                    UI_TIMEOUT_MS, "resize_load_not_rendered");
+            result.put("load_ready", true);
 
-                if (targetOri == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
-                    device.setOrientationLeft();
-                } else {
-                    device.setOrientationNatural();
-                }
-                // Ensure orientation takes effect even if system auto-rotate ignores UiDevice.
-                SystemClock.sleep(300L);
-                onUi(() -> {
-                    DesktopActivity act = activities.desktop;
-                    if (act != null && !act.isDestroyed()) {
-                        act.setRequestedOrientation(targetOri);
-                    }
-                });
+            stage = "high_load_resize";
+            JSONArray transitions = new JSONArray();
+            result.put("transitions", transitions);
+            runResizeTransitions(transitions);
+            W04GuestShell.CommandResult stillRunning = guestShell.run(
+                    "test -s " + readyFile + " && kill -0 \"$(cat " + readyFile + ")\"", 5_000L);
+            require(stillRunning.completed() && stillRunning.exitCode() == 0, "resize_load_ended_early");
+        } finally {
+            try {
+                W04GuestShell.CommandResult cleanup = guestShell.run(
+                        "pkill -f '^([[:graph:]]*/)?foot --app-id " + windowId + " ' 2>/dev/null || true; "
+                                + "rm -f " + readyFile, 5_000L);
+                result.put("load_cleanup_ok", cleanup.completed() && cleanup.exitCode() == 0);
+            } catch (IOException cleanupFailed) {
+                result.put("load_cleanup_ok", false);
+            }
+        }
+        require(result.optBoolean("load_cleanup_ok"), "resize_load_cleanup_failed");
+        result.put("all_under_3000ms", true).put("max_stale_confirmations_dropped", 0);
+    }
 
-                AtomicReference<DesktopSessionCoordinator.ResizeTelemetrySnapshot> snapRef = new AtomicReference<>();
-                boolean completed = until(() -> {
-                    DesktopActivity act = activities.desktop;
-                    if (act == null || act.isFinishing() || act.isDestroyed()) return false;
-                    DesktopSessionCoordinator c = act.sessionCoordinatorForQa();
-                    if (c == null) return false;
-                    DesktopSessionCoordinator.ResizeTelemetrySnapshot snap = c.latestResizeTelemetry();
-                    if (snap.generation() > prevGen && snap.isFirstFramePresented()) {
-                        snapRef.set(snap);
-                        return true;
-                    }
-                    return false;
-                }, RESIZE_TIMEOUT_MS);
-
-                require(completed && snapRef.get() != null, "resize_stage_timeout_step_" + (step + 1));
-                DesktopSessionCoordinator.ResizeTelemetrySnapshot snap = snapRef.get();
-                long enqueueToCompositorMs = snap.enqueueToAppliedNanos() / 1_000_000L;
-                long compositorToFirstFrameMs = snap.appliedToPresentedNanos() / 1_000_000L;
-                long totalMs = snap.totalNanos() / 1_000_000L;
-                int staleDropped = snap.staleConfirmationsDropped();
-
-                if (totalMs >= RESIZE_BUDGET_MS) {
-                    allUnderBudget = false;
-                }
-                maxStaleDropped = Math.max(maxStaleDropped, staleDropped);
-
-                transitions.put(new JSONObject()
+    private void runResizeTransitions(JSONArray transitions) throws Exception {
+        DesktopActivity desktop = requireDesktop();
+        DesktopSessionCoordinator coordinator = desktop.sessionCoordinatorForQa();
+        int originalRequest = onUi(desktop::getRequestedOrientation);
+        boolean originalLandscape = onUi(() -> desktop.getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE);
+        boolean restored = false;
+        try {
+            for (int step = 0; step < 3; step++) {
+                boolean landscape = (step % 2 == 0) != originalLandscape;
+                int requested = landscape ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                long previousResize = coordinator.latestResizeTelemetry().generation();
+                String previousCapture = coordinator.observedGenerationForTest();
+                JSONObject transition = new JSONObject()
                         .put("step", step + 1)
-                        .put("orientation", targetOri == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ? "landscape" : "portrait")
-                        .put("generation", snap.generation())
-                        .put("width", snap.width())
-                        .put("height", snap.height())
-                        .put("t_resize_enqueued_ms", W04ProcSampler.round2(snap.tResizeEnqueuedNs() / 1_000_000.0))
-                        .put("t_compositor_applied_ms", W04ProcSampler.round2(snap.tCompositorAppliedNs() / 1_000_000.0))
+                        .put("orientation", landscape ? "landscape" : "portrait");
+                transitions.put(transition);
+                onUi(() -> desktop.setRequestedOrientation(requested));
+
+                boolean presented = until(() -> {
+                    DesktopSessionCoordinator.ResizeTelemetrySnapshot snapshot = coordinator.latestResizeTelemetry();
+                    String confirmedGen = snapshot.confirmedCaptureGeneration();
+                    return snapshot.generation() > previousResize && snapshot.isFirstFramePresented()
+                            && confirmedGen != null && confirmedGen.matches("[0-9a-f]{32}")
+                            && !confirmedGen.equals(previousCapture)
+                            && (snapshot.width() > snapshot.height()) == landscape;
+                }, RESIZE_TIMEOUT_MS);
+                DesktopSessionCoordinator.ResizeTelemetrySnapshot snapshot = coordinator.latestResizeTelemetry();
+                String confirmedCaptureGen = snapshot.confirmedCaptureGeneration();
+                transition.put("generation", snapshot.generation())
+                        .put("confirmed_capture_generation",
+                                confirmedCaptureGen == null ? JSONObject.NULL : confirmedCaptureGen)
+                        .put("width", snapshot.width())
+                        .put("height", snapshot.height())
+                        .put("timed_out", !presented)
+                        .put("enqueue_observed", snapshot.generation() > previousResize)
+                        .put("compositor_applied", snapshot.isCompositorApplied())
+                        .put("first_frame_presented", presented)
+                        .put("t_resize_enqueued_ms", snapshot.tResizeEnqueuedNs() / 1_000_000.0)
+                        .put("t_compositor_applied_ms", snapshot.tCompositorAppliedNs() / 1_000_000.0)
                         .put("t_generation_first_frame_presented_ms",
-                                W04ProcSampler.round2(snap.tGenerationFirstFramePresentedNs() / 1_000_000.0))
-                        .put("enqueue_to_compositor_ms", enqueueToCompositorMs)
-                        .put("compositor_to_first_frame_ms", compositorToFirstFrameMs)
-                        .put("total_ms", totalMs)
-                        .put("stale_confirmations_dropped", staleDropped));
-                SystemClock.sleep(400L);
+                                snapshot.tGenerationFirstFramePresentedNs() / 1_000_000.0)
+                        .put("enqueue_to_compositor_ms", snapshot.enqueueToAppliedNanos() / 1_000_000.0)
+                        .put("compositor_to_first_frame_ms", snapshot.appliedToPresentedNanos() / 1_000_000.0)
+                        .put("total_ms", snapshot.totalNanos() / 1_000_000.0)
+                        .put("stale_confirmations_dropped", snapshot.staleConfirmationsDropped());
+                require(presented && confirmedCaptureGen != null, "resize_stage_timeout_step_" + (step + 1));
+                require(snapshot.totalNanos() < RESIZE_BUDGET_MS * 1_000_000L,
+                        "resize_exceeded_3000ms_budget_step_" + (step + 1));
+                require(snapshot.staleConfirmationsDropped() == 0,
+                        "resize_stale_confirmations_dropped_" + snapshot.staleConfirmationsDropped());
+                await(() -> {
+                    try {
+                        JSONObject status = queryDesktopStatus(session.bridgeClient());
+                        String capture = status.optString("capture_generation");
+                        return "ready".equals(status.optString("state"))
+                                && confirmedCaptureGen.equals(capture)
+                                && confirmedCaptureGen.equals(status.optString("generation"))
+                                && confirmedCaptureGen.equals(coordinator.observedGenerationForTest())
+                                && status.optInt("capture_width") == snapshot.width()
+                                && status.optInt("capture_height") == snapshot.height();
+                    } catch (IOException | JSONException unavailable) {
+                        return false;
+                    } catch (ProbeFailure rejected) {
+                        return false;
+                    }
+                }, RESIZE_TIMEOUT_MS, "resize_current_capture_not_confirmed_step_" + (step + 1));
+                transition.put("current_capture_confirmed", true);
             }
         } finally {
-            device.setOrientationNatural();
-            device.unfreezeRotation();
-            onUi(() -> {
-                DesktopActivity act = activities.desktop;
-                if (act != null && !act.isDestroyed()) {
-                    act.setRequestedOrientation(originalOrientation);
-                }
-            });
-            SystemClock.sleep(800L);
-            guestShell.run("pkill -f 'w04-probe-foot' 2>/dev/null || true", 5_000L);
+            long generationBeforeRestore = coordinator.latestResizeTelemetry().generation();
+            boolean lastLandscape = onUi(() -> desktop.getResources().getConfiguration().orientation
+                    == Configuration.ORIENTATION_LANDSCAPE);
+            onUi(() -> desktop.setRequestedOrientation(originalRequest));
+            restored = lastLandscape == originalLandscape || until(() -> {
+                DesktopSessionCoordinator.ResizeTelemetrySnapshot snapshot = coordinator.latestResizeTelemetry();
+                return snapshot.generation() > generationBeforeRestore && snapshot.isFirstFramePresented()
+                        && (snapshot.width() > snapshot.height()) == originalLandscape;
+            }, RESIZE_TIMEOUT_MS);
         }
-
-        require(allUnderBudget, "resize_exceeded_3000ms_budget");
-        require(maxStaleDropped == 0, "resize_stale_confirmations_dropped_" + maxStaleDropped);
-
-        return new JSONObject()
-                .put("transitions", transitions)
-                .put("all_under_3000ms", allUnderBudget)
-                .put("max_stale_confirmations_dropped", maxStaleDropped);
+        require(restored, "resize_original_orientation_not_restored");
     }
 
     // ------------------------------------------------------------------ 7. Dual-Hop & 15s Background

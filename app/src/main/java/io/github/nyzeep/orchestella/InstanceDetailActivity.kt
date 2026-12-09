@@ -73,7 +73,19 @@ class InstanceDetailActivity : AppCompatActivity() {
 
     private lateinit var viewModel: InstanceDetailViewModel
     private var hostProfile: HostHardwareProfile? = null
+    private var lastRenderedRenderKey: RenderSnapshotKey? = null
+    private var lastRenderedDistroIconRes: Int = 0
+    private var lastRenderedIdentity: ExecutionStrategyPresentation.RuntimeIdentity? = null
     private val operations = Executors.newSingleThreadScheduledExecutor()
+
+    private data class RenderSnapshotKey(
+        val state: InstanceDetailUiState,
+        val hasSession: Boolean,
+        val launching: Boolean,
+        val powerPending: Boolean,
+        val exportBusy: Boolean,
+        val pendingExportInstanceId: String?,
+    )
     private var refreshTask: ScheduledFuture<*>? = null
     private var powerExitTask: ScheduledFuture<*>? = null
     private val powerOperationPending = AtomicBoolean(false)
@@ -270,6 +282,7 @@ class InstanceDetailActivity : AppCompatActivity() {
                 }
             },
             activeSessionProvider = ExecutionSessionRegistry::get,
+            portForwardingRulesProvider = { id -> sshRules(id) },
         )
 
         viewModel.onStateChanged = { state ->
@@ -478,12 +491,35 @@ class InstanceDetailActivity : AppCompatActivity() {
         attachDevToolchainCard(state)
         val hasSession = ExecutionSessionRegistry.get(state.instanceId) != null
         val launching = InstanceLaunchGuard.isInFlight(state.instanceId)
-        val busy = powerOperationPending.get() || exportInProgress.get()
+        val powerPending = powerOperationPending.get()
+        val exportBusy = exportInProgress.get()
+        val busy = powerPending || exportBusy
+        val renderKey = RenderSnapshotKey(
+            state = state,
+            hasSession = hasSession,
+            launching = launching,
+            powerPending = powerPending,
+            exportBusy = exportBusy,
+            pendingExportInstanceId = pendingExportInstanceId,
+        )
+        val prevKey = lastRenderedRenderKey
+        if (prevKey != null &&
+            prevKey.state.hasSamePresentationAs(state) &&
+            prevKey.hasSession == hasSession &&
+            prevKey.launching == launching &&
+            prevKey.powerPending == powerPending &&
+            prevKey.exportBusy == exportBusy &&
+            prevKey.pendingExportInstanceId == pendingExportInstanceId) {
+            return
+        }
+        lastRenderedRenderKey = renderKey
         val inactive = !hasSession && !launching && !busy
         // Section 1: Header
-        distroIcon.setImageResource(
-            DistroIconHelper.getIconRes(state.distroId)
-        )
+        val iconRes = DistroIconHelper.getIconRes(state.distroId)
+        if (iconRes != lastRenderedDistroIconRes) {
+            distroIcon.setImageResource(iconRes)
+            lastRenderedDistroIconRes = iconRes
+        }
         instanceTitle.text = "${state.distroDisplayName} Linux ${state.distroVersion}"
         instanceIdText.text = "ID: ${state.instanceId} · ${state.defaultUser}@${state.hostname}"
         instanceIdText.contentDescription = getString(
@@ -495,7 +531,10 @@ class InstanceDetailActivity : AppCompatActivity() {
         instanceIdText.setOnClickListener { showCredentialsDialog(state.instance) }
         statusBadge.text = state.stateBadgeText
         statusBadge.setTextColor(getColor(state.stateBadgeColorRes))
-        Oe3RuntimeIdentityView.bind(runtimeBadge, state.runtimeIdentity, state.runtimeIdentity.labelWithGraphics)
+        if (state.runtimeIdentity != lastRenderedIdentity) {
+            Oe3RuntimeIdentityView.bind(runtimeBadge, state.runtimeIdentity, state.runtimeIdentity.labelWithGraphics)
+            lastRenderedIdentity = state.runtimeIdentity
+        }
 
         if (state.hasCrashDiagnostic) {
             statusBadge.contentDescription = getString(R.string.detail_cd_crash_diagnostic, state.stateBadgeText)
@@ -536,9 +575,10 @@ class InstanceDetailActivity : AppCompatActivity() {
 
         if (hasSession) {
             btnPower.text = getString(R.string.console_btn_power)
-            btnPower.setIconResource(R.drawable.ic_sym_power_settings_new)
         } else {
             btnPower.text = getString(R.string.console_btn_start)
+        }
+        if (btnPower.icon == null) {
             btnPower.setIconResource(R.drawable.ic_sym_power_settings_new)
         }
 
@@ -547,7 +587,7 @@ class InstanceDetailActivity : AppCompatActivity() {
             hwLockedHint.visibility = View.GONE
             vcpuSlider.isEnabled = true
             ramSlider.isEnabled = true
-            val profile = hostProfile ?: HostHardwareDetector.detect(this)
+            val profile = hostProfile ?: HostHardwareDetector.detect(this).also { hostProfile = it }
             val zone = profile.evaluateRamZone(selectedRamMb)
             btnSaveHardware.isEnabled = zone != HostHardwareProfile.SafetyZone.RED
         } else {
@@ -613,11 +653,7 @@ class InstanceDetailActivity : AppCompatActivity() {
         FilePortForwardingStore(filesDir.toPath().resolve("network")).loadRules(instanceId)
 
     private fun renderSshConnection(state: InstanceDetailUiState) {
-        val command = try {
-            InstanceDetailActionRules.sshCommand(state.defaultUser, sshRules(state.instanceId))
-        } catch (_: Exception) {
-            null
-        }
+        val command = state.sshCommand
         tvDetailSshCmd.text = command ?: "SSH 端口转发未配置，请先配置 TCP → 22 映射"
         btnDetailSshCopy.isEnabled = command != null
         btnDetailSshCopy.setOnClickListener {

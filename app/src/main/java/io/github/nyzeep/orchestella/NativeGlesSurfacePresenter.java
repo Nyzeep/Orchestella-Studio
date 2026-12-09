@@ -60,15 +60,20 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         return "GLES presenter unavailable";
     }
 
+    /** Optional hook allowing queued presentation tasks to release read pins if drained on shutdown. */
+    interface CancellablePresentationTask extends Runnable {
+        void onCancelled();
+    }
+
     /** Execution seam pinning all native EGL/GLES calls to a single owning thread. */
     interface RenderExecutor {
-        void post(Runnable task);
+        boolean post(Runnable task);
         void runSync(Runnable task);
         boolean isOnRenderThread();
         void shutdown();
 
         RenderExecutor DIRECT = new RenderExecutor() {
-            @Override public void post(Runnable task) { task.run(); }
+            @Override public boolean post(Runnable task) { task.run(); return true; }
             @Override public void runSync(Runnable task) { task.run(); }
             @Override public boolean isOnRenderThread() { return true; }
             @Override public void shutdown() {}
@@ -90,14 +95,16 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         }
 
         @Override
-        public void post(Runnable task) {
+        public boolean post(Runnable task) {
             if (shutdown.get()) {
-                return;
+                return false;
             }
             try {
                 executor.execute(task);
+                return true;
             } catch (RejectedExecutionException ignored) {
-                // Shutdown race: late render work is discarded safely.
+                // Shutdown race: caller releases any acquired frame read pins.
+                return false;
             }
         }
 
@@ -134,11 +141,19 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             if (!isOnRenderThread()) {
                 try {
                     if (!executor.awaitTermination(500, TimeUnit.MILLISECONDS)) {
-                        executor.shutdownNow();
+                        cancelDrainedTasks(executor.shutdownNow());
                     }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    executor.shutdownNow();
+                    cancelDrainedTasks(executor.shutdownNow());
+                }
+            }
+        }
+
+        private static void cancelDrainedTasks(java.util.List<Runnable> drained) {
+            for (Runnable task : drained) {
+                if (task instanceof CancellablePresentationTask cancellable) {
+                    cancellable.onCancelled();
                 }
             }
         }
@@ -414,8 +429,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         if (released) {
             return false;
         }
-        renderExecutor.post(task);
-        return true;
+        return renderExecutor.post(task);
     }
 
     @Override

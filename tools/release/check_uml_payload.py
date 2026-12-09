@@ -83,6 +83,8 @@ FAST_MANIFEST_ENTRY = "assets/uml-fast-profile-v1.sha256"
 FULL_MANIFEST_ENTRY = "assets/uml-full-profile-v1.sha256"
 GPU_BACKEND_MANIFEST_ENTRY = "assets/uml-gpu-backend-v1.sha256"
 GPU_GUEST_ASSETS_PREFIX = "assets/uml-gpu-guest/"
+SHM_CAPTURE_PREFIX = "assets/uml-display-guest/"
+SHM_CAPTURE_NAME = "orchestella-shm-capture"
 GPU_GUEST_ICD_SO_ENTRY = GPU_GUEST_ASSETS_PREFIX + "libvulkan_orchestella.so"
 GPU_GUEST_ICD_JSON_ENTRY = GPU_GUEST_ASSETS_PREFIX + "orchestella_icd.json"
 GPU_GUEST_ALLOWED_ENTRIES: frozenset[str] = frozenset({
@@ -685,6 +687,50 @@ def _parse_gpu_backend_pin_from_source(pin_source: Path) -> str:
     raise ValueError(f"pin source {pin_source} is missing GPU backend pin for 'uml-vk-host'")
 
 
+def _is_w04_gpu_manifest(archive: zipfile.ZipFile, names: set[str]) -> bool:
+    if GPU_BACKEND_MANIFEST_ENTRY not in names:
+        return False
+    try:
+        text = archive.read(GPU_BACKEND_MANIFEST_ENTRY).decode("utf-8")
+    except (KeyError, UnicodeDecodeError):
+        return False
+    return any(line.strip() == "# qa_purpose=w04" for line in text.splitlines())
+
+
+def _check_shm_capture(
+    archive: zipfile.ZipFile, names: set[str], allow: bool, *, require: bool = False,
+) -> tuple[list[Problem], list[Verified]]:
+    entries = {name for name in names if name.startswith(SHM_CAPTURE_PREFIX) and not name.endswith("/")}
+    if not entries:
+        if require:
+            return [
+                Problem(
+                    SHM_CAPTURE_PREFIX + SHM_CAPTURE_NAME,
+                    "W04 QA APK requires the verified SHM capturer and its SHA-256",
+                    code="SHM_CAPTURE_MISSING",
+                )
+            ], []
+        return [], []
+    if not allow:
+        return [
+            Problem(entry, "SHM capturer is restricted to isolated W04 QA builds",
+                    code="SHM_CAPTURE_FORBIDDEN")
+            for entry in sorted(entries)
+        ], []
+    capture_entry = SHM_CAPTURE_PREFIX + SHM_CAPTURE_NAME
+    manifest = capture_entry + ".sha256"
+    if entries != {capture_entry, manifest}:
+        return [Problem(capture_entry, "expected the SHM capturer and its digest",
+                        code="MANIFEST_APK_MISMATCH")], []
+    binary = archive.read(capture_entry)
+    sha = hashlib.sha256(binary).hexdigest()
+    if archive.read(manifest).rstrip() != f"{sha}  {SHM_CAPTURE_NAME}".encode("ascii"):
+        return [Problem(capture_entry, "SHM capturer does not match its digest",
+                        code="SHA256_MISMATCH")], []
+    problems = check_elf64_aarch64_guest_binary(binary, capture_entry)
+    return problems, [] if problems else [Verified(capture_entry, sha)]
+
+
 def _parse_gpu_backend_pin_from_lock(gpu_lock: Path) -> str:
     data = json.loads(gpu_lock.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -877,16 +923,16 @@ def check_elf64_gpu_backend_binary(data: bytes, entry: str) -> list[Problem]:
     return problems
 
 
-def check_elf64_aarch64_guest_icd_binary(data: bytes, entry: str) -> list[Problem]:
-    """Fail-closed ELF64 little-endian EM_AARCH64 check for optional QA guest Vulkan ICD."""
+def check_elf64_aarch64_guest_binary(data: bytes, entry: str) -> list[Problem]:
+    """Fail-closed ELF64 little-endian EM_AARCH64 check for QA guest binaries."""
     if len(data) < 64 or data[0:4] != b"\x7fELF":
-        return [Problem(entry, "guest Vulkan ICD is not a valid ELF binary", code="MANIFEST_APK_MISMATCH")]
+        return [Problem(entry, "guest payload is not a valid ELF binary", code="MANIFEST_APK_MISMATCH")]
     ei_class = data[4]
     ei_data = data[5]
     if ei_class != 2 or ei_data != 1:
         return [Problem(
             entry,
-            f"expected 64-bit little-endian ELF for guest Vulkan ICD (class=2, data=1), "
+            f"expected 64-bit little-endian guest ELF (class=2, data=1), "
             f"got class={ei_class} data={ei_data}",
             code="MANIFEST_APK_MISMATCH",
         )]
@@ -898,7 +944,7 @@ def check_elf64_aarch64_guest_icd_binary(data: bytes, entry: str) -> list[Proble
     if e_machine != 183:
         return [Problem(
             entry,
-            f"expected EM_AARCH64 (183) for guest Vulkan ICD, got e_machine={e_machine}",
+            f"expected EM_AARCH64 (183) for guest ELF, got e_machine={e_machine}",
             code="MANIFEST_APK_MISMATCH",
         )]
     return []
@@ -941,7 +987,7 @@ def _check_optional_gpu_guest_icd_assets(
                 code="MANIFEST_APK_MISMATCH",
             ))
         else:
-            elf_problems = check_elf64_aarch64_guest_icd_binary(so_bytes, GPU_GUEST_ICD_SO_ENTRY)
+            elf_problems = check_elf64_aarch64_guest_binary(so_bytes, GPU_GUEST_ICD_SO_ENTRY)
             problems.extend(elf_problems)
             if not elf_problems:
                 verified.append(Verified(GPU_GUEST_ICD_SO_ENTRY, hashlib.sha256(so_bytes).hexdigest()))
@@ -1178,6 +1224,12 @@ def _check_qa_full_profile(
         qa_full_only=True,
         include_gpu_backend=require_gpu_backend,
     ))
+    w04_gpu = require_gpu_backend and _is_w04_gpu_manifest(archive, names)
+    shm_problems, shm_verified = _check_shm_capture(
+        archive, names, allow=require_gpu_backend, require=w04_gpu,
+    )
+    problems.extend(shm_problems)
+    verified.extend(shm_verified)
     notice_open_items = _read_notice_uml_open_items(archive)
     if require_attribution_closed:
         problems.extend(check_release_attribution_closed(
@@ -1207,6 +1259,12 @@ def _check_qa_gpu_backend(
     )
     problems.extend(gpu_problems)
     verified.extend(gpu_verified)
+    w04_gpu = _is_w04_gpu_manifest(archive, names)
+    shm_problems, shm_verified = _check_shm_capture(
+        archive, names, allow=w04_gpu, require=w04_gpu,
+    )
+    problems.extend(shm_problems)
+    verified.extend(shm_verified)
     if not require_full_profile:
         problems.extend(_detect_forbidden_full_profile_entries(names))
     problems.extend(check_notice_uml_consistency(
@@ -1292,6 +1350,9 @@ def check_apk(
             verified.extend(gpu_verified)
         else:
             problems.extend(_detect_forbidden_gpu_backend_entries(names))
+
+        shm_problems, _ = _check_shm_capture(archive, names, allow=False)
+        problems.extend(shm_problems)
 
         if fullpkg:
             pvm_problems, pvm_verified = check_pvm_manifest(archive)

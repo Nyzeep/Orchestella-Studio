@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -115,6 +116,22 @@ public final class UmlDisplaySessionTest {
 
     @Test(timeout = 10_000)
     public void shmUnavailableAutomaticallyFallsBackToRfbZrle() throws Exception {
+        expectRfbFirstFrameAfterShmFailure(false);
+    }
+
+    @Test(timeout = 10_000)
+    public void establishedShmStreamEofAutomaticallyFallsBackToRfbZrle() throws Exception {
+        expectRfbFirstFrameAfterShmFailure(true);
+    }
+
+    @Test(timeout = 10_000)
+    public void activeTransportLabelReportsDashWhenDisconnectedAndSwitchesShmToZrleAsynchronously()
+            throws Exception {
+        ByteBuffer ring = createTestRing(2, 2);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0);
+
         try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
             int port = server.getLocalPort();
             Thread mockRelay = new Thread(() -> {
@@ -125,8 +142,84 @@ public final class UmlDisplaySessionTest {
                         DataOutputStream out = new DataOutputStream(client.getOutputStream());
                         String preamble = readAsciiLine(in);
                         if (preamble.startsWith("ORCHESTELLA/DISPLAY-SHM 1 ")) {
-                            out.write("ORCHESTELLA/DISPLAY ERROR shm-unavailable\n".getBytes(StandardCharsets.US_ASCII));
+                            out.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
                             out.flush();
+                            sendShmNotify(out, 0, 1L);
+                            // Wait until client disconnects on switch to ZRLE.
+                            while (in.read() != -1) {
+                                // Drain input events if any.
+                            }
+                            continue;
+                        }
+                        if (preamble.equals("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n")) {
+                            serveMinimalRfbOnce(in, out);
+                            Thread.sleep(2_000L);
+                        }
+                    } catch (Exception ignored) {
+                        // Test teardown.
+                    }
+                }
+            }, "mock-shm-to-zrle-relay");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            AtomicBoolean preferShm = new AtomicBoolean(true);
+            RfbDisplayChannel.StreamConnector connector = () -> openLoopback(port);
+            UmlDisplaySession session = new UmlDisplaySession(
+                    new RfbDisplaySession(connector, TOKEN, () -> null, 0L, true, true, 60),
+                    gen -> new UmlShmDisplayChannel(connector, () -> region, TOKEN, gen),
+                    preferShm::get);
+            session.onGenerationObserved(GENERATION);
+            try {
+                // Disconnected session must report "—" so HUD never shows stale transport.
+                assertEquals("—", session.activeTransportLabel());
+
+                BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                session.registerFrameListener(received::offer);
+
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertTrue(session.isShmActive());
+                assertEquals("SHM", session.activeTransportLabel());
+                assertNotNull("expected initial SHM frame", received.poll(5, TimeUnit.SECONDS));
+
+                // Explicit switch from SHM -> ZRLE: RFB handshakes asynchronously.
+                received.clear();
+                preferShm.set(false);
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertEquals(UmlDisplaySession.ActiveTransport.RFB, session.activeTransport());
+                assertFalse(session.isShmActive());
+                assertFalse("explicit ZRLE switch must not mark SHM fallback", session.wasShmFallbackTriggered());
+
+                DisplayChannel.FrameData zrleFrame = received.poll(5, TimeUnit.SECONDS);
+                assertNotNull("expected ZRLE frame after switch", zrleFrame);
+                assertTrue(session.isConnected());
+                assertEquals("ZRLE", session.activeTransportLabel());
+            } finally {
+                session.close();
+                mockRelay.interrupt();
+            }
+        }
+    }
+
+    private static void expectRfbFirstFrameAfterShmFailure(boolean connectShmFirst) throws Exception {
+        CountDownLatch closeShm = new CountDownLatch(1);
+        try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                for (int conn = 0; conn < 2; conn++) {
+                    try (Socket client = server.accept()) {
+                        client.setSoTimeout(5_000);
+                        DataInputStream in = new DataInputStream(client.getInputStream());
+                        DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                        String preamble = readAsciiLine(in);
+                        if (preamble.startsWith("ORCHESTELLA/DISPLAY-SHM 1 ")) {
+                            String reply = connectShmFirst ? "ORCHESTELLA/DISPLAY-SHM READY 1\n"
+                                    : "ORCHESTELLA/DISPLAY ERROR shm-unavailable\n";
+                            out.write(reply.getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                            if (connectShmFirst) {
+                                closeShm.await(3, TimeUnit.SECONDS);
+                            }
                             continue;
                         }
                         if (preamble.equals("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n")) {
@@ -156,15 +249,20 @@ public final class UmlDisplaySessionTest {
                 session.registerFrameListener(received::offer);
 
                 assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                if (connectShmFirst) {
+                    assertEquals(UmlDisplaySession.ActiveTransport.SHM, session.activeTransport());
+                    closeShm.countDown();
+                }
+                DisplayChannel.FrameData frame = received.poll(5, TimeUnit.SECONDS);
+                assertNotNull("fallback RFB ZRLE session must deliver frames", frame);
                 assertTrue("must record SHM fallback", session.wasShmFallbackTriggered());
                 assertEquals(UmlDisplaySession.ActiveTransport.RFB, session.activeTransport());
                 assertEquals("ZRLE", session.activeTransportLabel());
 
-                DisplayChannel.FrameData frame = received.poll(5, TimeUnit.SECONDS);
-                assertNotNull("fallback RFB ZRLE session must deliver frames", frame);
                 assertEquals(2, frame.width());
                 assertEquals(2, frame.height());
             } finally {
+                closeShm.countDown();
                 session.close();
                 mockRelay.interrupt();
             }
@@ -285,6 +383,9 @@ public final class UmlDisplaySessionTest {
                     assertEquals(640, session.currentMode().width());
                     assertEquals(360, session.currentMode().height());
                     assertEquals(2.0, session.currentMode().scale(), 0.001);
+                    assertFalse("SHM active session must never be quiesced by quiesceRfbForResize",
+                            session.quiesceRfbForResize());
+                    assertTrue(session.isShmActive());
                 } finally {
                     session.close();
                     mockShmRelay.interrupt();
@@ -530,5 +631,96 @@ public final class UmlDisplaySessionTest {
             }
         }
         throw new IOException("unexpected EOF");
+    }
+
+    @Test
+    public void rfbFallbackReconnectHasZeroSettleDelayAndQuiesceDropsActiveStreamCleanly() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                while (!Thread.currentThread().isInterrupted()) {
+                    try (Socket client = server.accept()) {
+                        client.setSoTimeout(5_000);
+                        DataInputStream in = new DataInputStream(client.getInputStream());
+                        DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                        String preamble = readAsciiLine(in);
+                        if (!("ORCHESTELLA/DISPLAY 1 " + TOKEN + "\n").equals(preamble)) {
+                            continue;
+                        }
+                        out.write("ORCHESTELLA/DISPLAY READY 1\nRFB 003.008\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        in.readFully(new byte[12]);
+                        out.write(new byte[] {1, 1});
+                        out.flush();
+                        in.readUnsignedByte();
+                        out.writeInt(0);
+                        out.flush();
+                        in.readUnsignedByte();
+                        out.writeShort(2);
+                        out.writeShort(2);
+                        out.write(RFB_PIXEL_FORMAT);
+                        out.writeInt(3);
+                        out.write("uml".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                        in.readFully(new byte[20]);
+                        in.readUnsignedByte();
+                        in.readUnsignedByte();
+                        int encCount = in.readUnsignedShort();
+                        for (int i = 0; i < encCount; i++) {
+                            in.readInt();
+                        }
+                        in.readFully(new byte[10]);
+                        out.writeByte(0);
+                        out.writeByte(0);
+                        out.writeShort(1);
+                        out.writeShort(0);
+                        out.writeShort(0);
+                        out.writeShort(2);
+                        out.writeShort(2);
+                        out.writeInt(0);
+                        out.write(new byte[] {
+                            0, 0, (byte) 255, 0,
+                            0, (byte) 255, 0, 0,
+                            (byte) 255, 0, 0, 0,
+                            (byte) 255, (byte) 255, (byte) 255, 0
+                        });
+                        out.flush();
+                        while (in.read() >= 0) {
+                            // Keep stream open until host quiesces or reconnects.
+                        }
+                    } catch (IOException ignored) {
+                        if (server.isClosed()) {
+                            break;
+                        }
+                    }
+                }
+            }, "mock-uml-rfb-zero-settle");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            UmlDisplaySession session = new UmlDisplaySession(
+                    () -> openLoopback(port), TOKEN, () -> null, null, () -> false);
+            try {
+                BlockingQueue<DisplayChannel.FrameData> received = new LinkedBlockingQueue<>();
+                session.registerFrameListener(received::offer);
+                session.onGenerationObserved(GENERATION);
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                assertNotNull(received.poll(5, TimeUnit.SECONDS));
+                assertTrue(session.isConnected());
+
+                // Quiescing active RFB drops stream cleanly and reconnection has zero 350ms virtio settle sleep.
+                assertTrue(session.quiesceRfbForResize());
+                assertFalse(session.quiesceRfbForResize());
+                long beforeReconnectNs = System.nanoTime();
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                assertNotNull(received.poll(5, TimeUnit.SECONDS));
+                long reconnectElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beforeReconnectNs);
+                assertTrue("UML RFB reconnect should not incur 350ms settle sleep, took "
+                        + reconnectElapsedMs + "ms", reconnectElapsedMs < 300L);
+            } finally {
+                session.close();
+                mockRelay.interrupt();
+            }
+        }
     }
 }

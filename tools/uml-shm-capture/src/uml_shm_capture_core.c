@@ -219,6 +219,7 @@ bool uml_shm_writer_init(UmlShmRingWriter *w, int shm_fd, uint32_t slot_count) {
     w->global_hdr.slots_base_offset = UML_SHM_SLOTS_BASE_OFFSET;
     w->global_hdr.max_damage_history = UML_SHM_MAX_DAMAGE_HISTORY;
     w->global_hdr.active_format = UML_SHM_FORMAT_RGBA_8888;
+    w->global_hdr.flags = UML_SHM_GLOBAL_FLAG_SLOT_GENERATIONS;
     memset(w->global_hdr.generation, '0', UML_SHM_GENERATION_LEN);
 
     uint8_t hdr_page[UML_SHM_SLOTS_BASE_OFFSET];
@@ -248,8 +249,11 @@ bool uml_shm_writer_set_generation(UmlShmRingWriter *w, const char generation[UM
     if (!w || !w->initialized || !uml_shm_is_valid_generation(generation, UML_SHM_GENERATION_LEN)) {
         return false;
     }
-    memcpy(w->global_hdr.generation, generation, UML_SHM_GENERATION_LEN);
-    return pwrite_all(w->shm_fd, &w->global_hdr, sizeof(w->global_hdr), UML_SHM_GLOBAL_HDR_OFFSET);
+    if (memcmp(w->global_hdr.generation, generation, UML_SHM_GENERATION_LEN) != 0) {
+        memcpy(w->global_hdr.generation, generation, UML_SHM_GENERATION_LEN);
+        w->generation_pending = true;
+    }
+    return true;
 }
 
 static bool is_supported_wl_format(uint32_t fmt) {
@@ -289,7 +293,7 @@ bool uml_shm_writer_publish_frame(UmlShmRingWriter *w,
     }
 
     const size_t frame_bytes = (size_t)dst_stride * (size_t)height;
-    bool is_full_frame = force_full_frame;
+    bool is_full_frame = force_full_frame || w->generation_pending;
     if (w->width != width || w->height != height || !w->shadow_rgba) {
         if (w->shadow_capacity < frame_bytes) {
             uint8_t *new_shadow = (uint8_t *)malloc(frame_bytes);
@@ -420,6 +424,14 @@ bool uml_shm_writer_publish_frame(UmlShmRingWriter *w,
         return false;
     }
 
+    /* The capture token and pixels belong to the same slot seqlock transaction. */
+    const off_t slot_generation_off = (off_t)UML_SHM_SLOT_GENERATION_BASE
+                                   + (off_t)slot * UML_SHM_GENERATION_LEN;
+    if (!pwrite_all(w->shm_fd, w->global_hdr.generation, UML_SHM_GENERATION_LEN,
+                    slot_generation_off)) {
+        return false;
+    }
+
     /* Step 3: Commit seqlock (even write_seq) */
     sh.write_seq = even_seq;
     if (!pwrite_all(w->shm_fd, &sh, sizeof(sh), slot_hdr_off)) {
@@ -441,7 +453,18 @@ bool uml_shm_writer_publish_frame(UmlShmRingWriter *w,
         return false;
     }
 
-    /* Step 5: Publish Global Ring Header @ 0x000 */
+    /* Retire the other generation's slots before allowing the new generation to be read.
+     * This also prevents the reader's fallback scan from choosing an old, even slot. */
+    if (w->generation_pending) {
+        for (uint32_t s = 0u; s < w->slot_count; ++s) {
+            if (s == slot || w->slot_write_seq[s] == 0u) continue;
+            const uint64_t invalid = w->slot_write_seq[s] + 1u;
+            const off_t old_off = (off_t)UML_SHM_SLOT_HDR_BASE + (off_t)s * UML_SHM_SLOT_HDR_STRIDE;
+            if (!pwrite_all(w->shm_fd, &invalid, sizeof(invalid), old_off)) return false;
+        }
+    }
+
+    /* Step 5: Publish the freshly committed slot and its generation together. */
     w->global_hdr.latest_frame_seq = next_frame_seq;
     w->global_hdr.latest_slot_index = slot;
     w->global_hdr.active_width = width;
@@ -452,6 +475,7 @@ bool uml_shm_writer_publish_frame(UmlShmRingWriter *w,
     if (!pwrite_all(w->shm_fd, &w->global_hdr, sizeof(w->global_hdr), UML_SHM_GLOBAL_HDR_OFFSET)) {
         return false;
     }
+    w->generation_pending = false;
 
     /* Commit writer state only after all pwrite_all steps succeeded */
     w->slot_needs_full[slot] = false;

@@ -118,13 +118,15 @@ repository.
   - `lib/arm64-v8a/libuml_passt.so` (`passt_bionic`):
     `f42171416bc1e0d78029fd16cf3ec3cff53b642a62246b4507c1464fabf6f9f9`
 
-## 4. Host JNI PTY and Control-Pipe Bridge (GPL-3.0-or-later)
+## 4. Host JNI PTY, SHM Display, and Control-Pipe Bridges (GPL-3.0-or-later)
 
-- Shipped library: `lib/arm64-v8a/liborchestella_uml_pty.so`
-- Source: `app/src/main/cpp/uml_pty_jni.cpp`
-  (SHA-256 `b3b979ceda06823761f89bb86085e8cb5ebccb990969051b6c33fb486e339169`)
+- Shipped libraries:
+  - `lib/arm64-v8a/liborchestella_uml_pty.so` — source `app/src/main/cpp/uml_pty_jni.cpp`
+    (SHA-256 `b3b979ceda06823761f89bb86085e8cb5ebccb990969051b6c33fb486e339169`)
+  - `lib/arm64-v8a/liborchestella_uml_shm.so` — source `app/src/main/cpp/uml_shm_jni.cpp`
+    (SHA-256 `b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d`)
 - Build control: `app/src/main/cpp/CMakeLists.txt`
-  (SHA-256 `1677efe8a0e98f2fe45228acef3ab87cfa8116ffaa1802658f4332e4921489cb`),
+  (SHA-256 `399a5fe0023d3f15c1fda3f7a2d9de41fcd0bf196743886276609481eed9fef2`),
   linked with `-Wl,-z,max-page-size=16384` (16 KB PT_LOAD aligned).
 - License: GPL-3.0-or-later (project root `LICENSE`).
 

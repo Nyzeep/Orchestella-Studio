@@ -1701,6 +1701,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                 parameters.bridgeToken,
                                 (event, detail) -> Log.i(TAG, formatAudioRelayEvent(event, detail)));
                         if (audioRelay.isListening()) {
+                            network.setLoopbackReadyListener(audioRelay::reconnectTransport);
                             audioRelay.start();
                             session.attachAudioRelay(audioRelay, audioSocketName);
                             attached = true;
@@ -2429,6 +2430,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private volatile BridgeControl.Clipboard clipboardBridge;
         private volatile AudioHostRelay audioRelay;
         private volatile String audioConsumerSocketName;
+        private final AtomicBoolean desktopAudioRelayReady = new AtomicBoolean(false);
         private volatile boolean desktopFeatureReady;
         private final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunchAssessment;
         private final boolean umlGpuUserEnabled;
@@ -2808,6 +2810,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private void closeChannelsQuietly() {
             closed.set(true);
             desktopFeatureReady = false;
+            desktopAudioRelayReady.set(false);
             synchronized (umlGpuLock) {
                 umlGpuVerdictChangeListener = null;
                 umlGpuRuntimeVerdict.set(null);
@@ -2924,6 +2927,43 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             }
         }
 
+        @Override
+        public boolean canUpdateCaptureOnLiveStream() {
+            return displayChannel != null && !closed.get() && displayChannel.isShmActive();
+        }
+
+        @Override
+        public boolean quiesceDisplayStreamForResize() {
+            return displayChannel != null && !closed.get() && displayChannel.quiesceRfbForResize();
+        }
+
+        @Override
+        public boolean requiresVerifiedCaptureGeneration() {
+            return displayChannel != null && !closed.get();
+        }
+
+        @Override
+        public long desktopTransportEpoch() {
+            return network == null ? 0L : network.loopbackEpoch();
+        }
+
+        @Override
+        public void observeDesktopAudioRelay(boolean ready) {
+            if (closed.get()) {
+                return;
+            }
+            if (!ready) {
+                desktopAudioRelayReady.set(false);
+                return;
+            }
+            if (desktopAudioRelayReady.compareAndSet(false, true)) {
+                AudioHostRelay relay = this.audioRelay;
+                if (relay != null) {
+                    relay.wakeForVerifiedGuestAudio();
+                }
+            }
+        }
+
         /** Last POSIX errno returned by SHM {@code munmap()} on teardown (0 == clean unmap). */
         public int lastSharedUnmapErrno() {
             return displayChannel != null ? displayChannel.lastSharedUnmapErrno() : 0;
@@ -2954,6 +2994,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         @Override
         public void markDesktopFeatureReady(boolean ready) {
             this.desktopFeatureReady = ready;
+        }
+
+        /** Transport and installed feature readiness before opt-in to the isolated QA desktop. */
+        boolean hasReadyDesktopTransport() {
+            return displayChannel != null && !closed.get() && desktopFeatureReady;
         }
 
         @Override
@@ -3029,9 +3074,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         @Override
         public FullLinuxContract.CapabilityMatrix capabilityMatrix() {
-            boolean rfbReady = displayChannel != null
-                    && qaDesktopSwitchProvider.getAsBoolean()
-                    && desktopFeatureReady;
+            boolean rfbReady = qaDesktopSwitchProvider.getAsBoolean() && hasReadyDesktopTransport();
             SessionCapabilities declaration =
                     SessionCapabilities.builder(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
                             .ownership(SessionCapabilities.Ownership.RUNTIME_OWNED)

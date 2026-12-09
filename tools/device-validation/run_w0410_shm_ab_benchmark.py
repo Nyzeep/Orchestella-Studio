@@ -674,6 +674,8 @@ def compute_paired_summary(
     runs: list[dict[str, Any]],
     scenarios: list[str],
     expected_rounds: int,
+    *,
+    target_size: tuple[int, int] = (1280, 720),
 ) -> dict[str, Any]:
     by_scenario: dict[str, Any] = {}
     integrity_errors: list[str] = []
@@ -690,10 +692,24 @@ def compute_paired_summary(
             integrity_errors.append(f"{scenario}:SHM_TRANSPORT_MISMATCH")
         if zrle_mismatches:
             integrity_errors.append(f"{scenario}:ZRLE_TRANSPORT_MISMATCH")
-        if len(shm_runs) < expected_rounds or len(zrle_runs) < expected_rounds:
+        if len(sc_runs) != expected_rounds * 2:
             integrity_errors.append(
                 f"{scenario}:INCOMPLETE_PAIRS(shm={len(shm_runs)},zrle={len(zrle_runs)},expected={expected_rounds})"
             )
+        paired_rounds_completed = 0
+        for round_number in range(1, expected_rounds + 1):
+            pair = [run for run in sc_runs if run.get("round") == round_number]
+            pair_order = "AB" if round_number % 2 else "BA"
+            modes = ("shm", "zrle") if pair_order == "AB" else ("zrle", "shm")
+            if len(pair) != 2 or any(
+                run.get("requested_mode") != mode or run.get("pair_order") != pair_order
+                or run.get("position_in_pair") != position
+                or (run.get("frame_width"), run.get("frame_height")) != target_size
+                for position, (run, mode) in enumerate(zip(pair, modes))
+            ):
+                integrity_errors.append(f"{scenario}:INVALID_PAIR(round={round_number})")
+                continue
+            paired_rounds_completed += 1
 
         shm_agg: dict[str, Any] = {
             "runs": len(shm_runs),
@@ -738,7 +754,7 @@ def compute_paired_summary(
             }
 
         by_scenario[scenario] = {
-            "paired_rounds_completed": min(len(shm_runs), len(zrle_runs)),
+            "paired_rounds_completed": paired_rounds_completed,
             "shm": shm_agg,
             "zrle": zrle_agg,
             "comparison": comparison,
@@ -775,9 +791,10 @@ def evaluate_benchmark(
         if not skip_stop:
             if teardown.get("stopped") is not True:
                 reasons.append("STOP_NOT_CONFIRMED")
-            if teardown.get("shared_unmap_errno", 0) not in (0, None):
-                reasons.append(f"SHARED_UNMAP_ERRNO_{teardown.get('shared_unmap_errno')}")
-            if teardown.get("shm_dir_cleaned") is False:
+            errno = teardown.get("shared_unmap_errno")
+            if type(errno) is not int or errno != 0:
+                reasons.append(f"SHARED_UNMAP_ERRNO_{errno}")
+            if teardown.get("shm_dir_cleaned") is not True:
                 reasons.append("SHM_DIR_NOT_CLEANED")
 
     if not paired_summary.get("integrity_ok", False):
@@ -1126,7 +1143,9 @@ def run_benchmark(
                     summary["residual_processes"] = residuals_after
 
                     # 12. Compute paired SHM vs ZRLE aggregate table & evaluate pass/fail
-                    paired_summary = compute_paired_summary(jsonl_records, scenarios, rounds)
+                    paired_summary = compute_paired_summary(
+                        jsonl_records, scenarios, rounds, target_size=(target_width, target_height),
+                    )
                     summary["paired_summary"] = paired_summary
                     evaluation = evaluate_benchmark(
                         probe_payload,

@@ -79,8 +79,14 @@ public final class DesktopSessionCoordinatorTest {
         DisplayChannel channel;
         BridgeClient client;
         boolean reconnectReturnValue = true;
+        boolean canUpdateCaptureOnLiveStream;
+        boolean requiresVerifiedCaptureGeneration;
+        boolean quiesceReturnValue;
+        int quiesceCalls;
+        long desktopTransportEpoch;
         final List<boolean[]> reconnectCalls = new ArrayList<>();
         final List<Boolean> desktopFeatureReadyCalls = new ArrayList<>();
+        final List<Boolean> desktopAudioReadyCalls = new ArrayList<>();
         final List<UmlGpuRuntimeReceipt> gpuReceipts = new ArrayList<>();
         UmlGpuCapabilityEvaluator.RuntimeVerdict gpuVerdict;
 
@@ -120,8 +126,32 @@ public final class DesktopSessionCoordinatorTest {
             return reconnectReturnValue;
         }
 
+        @Override public long desktopTransportEpoch() {
+            return desktopTransportEpoch;
+        }
+
+        @Override public boolean canUpdateCaptureOnLiveStream() {
+            return canUpdateCaptureOnLiveStream;
+        }
+
+        @Override public boolean quiesceDisplayStreamForResize() {
+            quiesceCalls++;
+            if (quiesceReturnValue && channel instanceof FakeChannel fake) {
+                fake.connected = false;
+            }
+            return quiesceReturnValue;
+        }
+
+        @Override public boolean requiresVerifiedCaptureGeneration() {
+            return requiresVerifiedCaptureGeneration;
+        }
+
         @Override public void markDesktopFeatureReady(boolean ready) {
             desktopFeatureReadyCalls.add(ready);
+        }
+
+        @Override public void observeDesktopAudioRelay(boolean ready) {
+            desktopAudioReadyCalls.add(ready);
         }
 
         @Override public void updateUmlGpuRuntimeReceipt(UmlGpuRuntimeReceipt receipt) {
@@ -184,6 +214,8 @@ public final class DesktopSessionCoordinatorTest {
      */
     private static final class DirectExecutor implements java.util.concurrent.ScheduledExecutorService {
         boolean rejectSubmissions;
+        boolean deferExecutions;
+        final List<Runnable> deferredCommands = new ArrayList<>();
 
         private void checkReject() {
             if (rejectSubmissions) throw new RejectedExecutionException("executor already shut down");
@@ -191,7 +223,11 @@ public final class DesktopSessionCoordinatorTest {
 
         @Override public void execute(Runnable command) {
             checkReject();
-            command.run();
+            if (deferExecutions) {
+                deferredCommands.add(command);
+            } else {
+                command.run();
+            }
         }
 
         @Override public java.util.concurrent.ScheduledFuture<?> schedule(Runnable command, long delay,
@@ -610,6 +646,61 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void unchangedCaptureRecoversOnceAfterLoopbackReauthenticates() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        session.channel = channel;
+        String reply = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready");
+        ScriptedClient scripted = new ScriptedClient(reply, reply, reply, reply);
+        session.client = scripted.client;
+        assertTrue(session.client.handshake(TOKEN).accepted());
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+
+        coordinator.onForeground();
+        session.desktopTransportEpoch = 1L;
+        coordinator.pollOnce();
+        assertEquals(1, session.reconnectCalls.size());
+
+        channel.connected = false;
+        session.desktopTransportEpoch = 0L;
+        coordinator.pollOnce();
+        assertEquals("Wait for the authenticated replacement loopback", 1, session.reconnectCalls.size());
+
+        session.desktopTransportEpoch = 2L;
+        coordinator.pollOnce();
+        assertEquals("The original guest generation must recover after the relay restart",
+                2, session.reconnectCalls.size());
+        coordinator.pollOnce();
+        assertEquals("A failed reconnect must not start a retry loop", 2, session.reconnectCalls.size());
+        assertEquals(GENERATION_A, coordinator.observedGenerationForTest());
+    }
+
+    @Test
+    public void verifiedResizeKeepsTheLiveCaptureTransport() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        session.channel = channel;
+        ScriptedClient scripted = new ScriptedClient(
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready"),
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"));
+        session.client = scripted.client;
+        assertTrue(session.client.handshake(TOKEN).accepted());
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        coordinator.pollOnce();
+        assertEquals(1, session.reconnectCalls.size());
+
+        channel.connected = true;
+        session.canUpdateCaptureOnLiveStream = true;
+        coordinator.pollOnce();
+        assertEquals("In-band capture generation update leaves the authenticated stream open",
+                1, session.reconnectCalls.size());
+        assertEquals(GENERATION_B, coordinator.observedGenerationForTest());
+    }
+
+    @Test
     public void pollOnceSkipsUnreadyOrDisarmedClients() throws Exception {
         FakeSession session = registeredSession();
         FakeChannel channel = new FakeChannel();
@@ -771,6 +862,95 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     // ---------------------------------------------------------------- W04·04 three-stage resize telemetry
+
+    @Test
+    public void umlResizeRejectsSameSizeOldPixelsIndependentlyOfStatusArrival() throws Exception {
+        FakeSession session = registeredSession();
+        session.requiresVerifiedCaptureGeneration = true;
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "ready"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_A, "awaiting-frame")), session, control, 1L));
+
+        long resize = coordinator.enqueueResize(1920, 1080, 1.0);
+        assertTrue(coordinator.onResizeCompositorApplied(resize, true));
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_A));
+        assertFalse("An old capture cannot complete a resize even at the requested dimensions",
+                coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertFalse(client.requests().contains("CONFIRM-FRAME"));
+
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_B, "awaiting-frame")), session, control, 1L));
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_A));
+        assertFalse("New STATUS must not make a delayed old frame current",
+                coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertFalse(client.requests().contains("CONFIRM-FRAME"));
+
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        assertTrue(coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertEquals(GENERATION_B, coordinator.latestResizeTelemetry().confirmedCaptureGeneration());
+        assertTrue(client.requests().contains("CONFIRM-FRAME desktop-labwc " + GENERATION_B));
+    }
+
+    @Test
+    public void umlResizeDoesNotCompleteWhenConfirmFrameIsRejected() throws Exception {
+        FakeSession session = registeredSession();
+        session.requiresVerifiedCaptureGeneration = true;
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/ERROR stale-frame",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "ready"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_A, "awaiting-frame")), session, control, 1L));
+
+        long resize = coordinator.enqueueResize(1920, 1080, 1.0);
+        assertTrue(coordinator.onResizeCompositorApplied(resize, true));
+        assertTrue(coordinator.applyDesktopEvidence(new org.json.JSONObject(
+                evidencePayload(GENERATION_B, "awaiting-frame")), session, control, 1L));
+
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        assertFalse("Rejected CONFIRM-FRAME must not mark resize presented",
+                coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertNull(coordinator.latestResizeTelemetry().confirmedCaptureGeneration());
+
+        coordinator.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        assertTrue(coordinator.latestResizeTelemetry().isFirstFramePresented());
+        assertEquals(GENERATION_B, coordinator.latestResizeTelemetry().confirmedCaptureGeneration());
+    }
+
+    @Test
+    public void verifiedAudioEndpointEvidenceIsDeliveredWithoutARelayEpochChange() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        session.desktopTransportEpoch = 1L;
+        ScriptedClient client = new ScriptedClient();
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DesktopControlClient control = DesktopControlClient.of(client.client);
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+        org.json.JSONObject desktop = new org.json.JSONObject(evidencePayload(GENERATION_A, "ready"));
+        assertTrue(coordinator.applyDesktopEvidence(
+                desktop.put("audio_relay", "unverified"), session, control, 1L));
+        assertTrue(coordinator.applyDesktopEvidence(
+                desktop.put("audio_relay", "verified"), session, control, 1L));
+        assertEquals(List.of(false, true), session.desktopAudioReadyCalls);
+        assertEquals("Audio readiness alone does not reopen display", 1, session.reconnectCalls.size());
+    }
 
     @Test
     public void threeRapidRotationsDropOutOfOrderConfirmationsAndGuardStaleFrames() throws Exception {
@@ -1056,6 +1236,320 @@ public final class DesktopSessionCoordinatorTest {
                 "{\"state\":\"ready\",\"renderer\":\"vulkan-zink\",\"hardware_accelerated\":true}");
         assertFalse(coordinator.applyDesktopEvidence(stalePayload, session, control, 999L));
         assertEquals(2, session.gpuReceipts.size());
+    }
+
+    @Test
+    public void zrleLiveResizeQuiescesRfbBeforeDisplayModeAndReconnectsOnNewAndNoOpAndRejected() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.canUpdateCaptureOnLiveStream = false;
+        session.quiesceReturnValue = true;
+        session.desktopTransportEpoch = 1L;
+
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"),
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"),
+                "ORCHESTELLA/ERROR resize-unavailable",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "ready"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+
+        // 1. Normal ZRLE resize: quiesces old RFB before DISPLAY MODE, then STATUS reconnects new gen.
+        assertTrue(coordinator.requestLiveResize(1920, 1080, 2.0));
+        assertEquals(1, session.quiesceCalls);
+        assertEquals(1, session.reconnectCalls.size());
+        assertEquals(GENERATION_B, coordinator.observedGenerationForTest());
+
+        // 2. No-op same-size resize (same generation returned by STATUS): still restores quiesced RFB.
+        channel.connected = true;
+        assertTrue(coordinator.requestLiveResize(1920, 1080, 2.0));
+        assertEquals(2, session.quiesceCalls);
+        assertEquals(2, session.reconnectCalls.size());
+
+        // 3. Rejected DISPLAY MODE after quiesce: immediately restores RFB instead of leaving blank screen.
+        channel.connected = true;
+        assertTrue(coordinator.requestLiveResize(1080, 1920, 2.0));
+        assertEquals(3, session.quiesceCalls);
+        assertEquals(3, session.reconnectCalls.size());
+    }
+
+    @Test
+    public void shmLiveResizeNeverQuiescesActiveStream() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.canUpdateCaptureOnLiveStream = true;
+        session.quiesceReturnValue = true;
+        session.desktopTransportEpoch = 1L;
+
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        DesktopSessionCoordinator coordinator = coordinator(
+                session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        coordinator.onForeground();
+
+        assertTrue(coordinator.requestLiveResize(1920, 1080, 2.0));
+        assertEquals("SHM live stream must not be quiesced on resize", 0, session.quiesceCalls);
+        assertEquals("SHM generation update stays in-band without reconnect", 0, session.reconnectCalls.size());
+        assertTrue(channel.connected);
+    }
+
+    @Test
+    public void scheduledPollSkipsDuringActiveResizeThrottlesSteadyReadyAndWakesOnRelayEpoch() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.desktopTransportEpoch = 1L;
+        String readyPayload = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready");
+        ScriptedClient client = new ScriptedClient(readyPayload, readyPayload, readyPayload);
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1920, 1080, 1.0,
+                new FakeHost(), new RecordingFailureSink(), new DirectExecutor(),
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        // First scheduled tick runs immediately and records steady-state healthy ready.
+        coordinator.pollScheduledTick();
+        assertEquals(1, session.reconnectCalls.size());
+
+        // 1 s later while healthy steady-state: throttled (no second STATUS RPC yet).
+        clockNs.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        int reqsBeforeThrottle = client.requests().length();
+        coordinator.pollScheduledTick();
+        assertEquals(reqsBeforeThrottle, client.requests().length());
+
+        // Active resize in flight (<2s): scheduled tick defers even after 4s steady window.
+        clockNs.addAndGet(TimeUnit.SECONDS.toNanos(5));
+        coordinator.enqueueResize(1080, 1920, 2.0);
+        coordinator.pollScheduledTick();
+        assertEquals(reqsBeforeThrottle, client.requests().length());
+
+        // Complete resize, then bump relay epoch (network switch): wakes immediately without waiting 4s.
+        coordinator.onResizeCompositorApplied(1L, true);
+        coordinator.confirmFrame(frameOf(1080, 1920));
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
+        session.desktopTransportEpoch = 2L;
+        coordinator.pollScheduledTick();
+        assertTrue(client.requests().length() > reqsBeforeThrottle);
+        assertEquals(2, session.reconnectCalls.size());
+    }
+
+    @Test
+    public void duplicateIdenticalStartupResizeBetweenSurfaceAndNegotiationDoesNotDropStaleConfirmation() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient("ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        // Defer live resize execution so it stays in-flight while negotiateOnce runs.
+        DirectExecutor deferredExecutor = new DirectExecutor();
+        deferredExecutor.deferExecutions = true;
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1080, 2400, 2.0,
+                new FakeHost(), new RecordingFailureSink(), deferredExecutor);
+        coordinator.onForeground();
+
+        // 1. SurfaceChanged debounced resize enqueues 1080x2400@2.0 (in-flight, not yet applied).
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertEquals(1, deferredExecutor.deferredCommands.size());
+
+        // 2. Concurrent duplicate requestLiveResize for same in-flight dimensions is coalesced.
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertEquals(1, deferredExecutor.deferredCommands.size());
+
+        // 3. Concurrent negotiateOnce for same initial 1080x2400@2.0 skips duplicate DISPLAY MODE.
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+        assertEquals(1L, coordinator.latestResizeTelemetry().generation());
+        assertEquals(0, coordinator.latestResizeTelemetry().staleConfirmationsDropped());
+
+        // 4. Original in-flight resize completes cleanly with 0 stale confirmations dropped.
+        deferredExecutor.deferredCommands.remove(0).run();
+        assertTrue(coordinator.latestResizeTelemetry().isCompositorApplied());
+        assertEquals(0, coordinator.latestResizeTelemetry().staleConfirmationsDropped());
+    }
+
+    @Test
+    public void rejectedLiveResizeDoesNotPoisonSameViewportRetryOrStartupNegotiationOrPolling() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/ERROR desktop-not-running",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready"),
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/ERROR busy",
+                "ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1080, 2400, 2.0,
+                new FakeHost(), new RecordingFailureSink(), new DirectExecutor(),
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        // 1. Early requestLiveResize fails (e.g. desktop-not-running before startup completes).
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertFalse(coordinator.latestResizeTelemetry().isCompositorApplied());
+        assertEquals(1L, coordinator.latestResizeTelemetry().generation());
+
+        // 2. Scheduled poll must NOT defer for 2s on an already-rejected resize.
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+        coordinator.pollScheduledTick();
+        assertEquals("Rejected resize must not suppress STATUS polling", 1, session.reconnectCalls.size());
+
+        // 3. Startup negotiateOnce for the exact same viewport must NOT skip DISPLAY MODE after earlier rejection.
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+        assertEquals("negotiateOnce must issue a fresh generation after prior rejection",
+                2L, coordinator.latestResizeTelemetry().generation());
+        assertTrue("negotiateOnce DISPLAY MODE must succeed",
+                coordinator.latestResizeTelemetry().isCompositorApplied());
+
+        // 4. A later rejected live resize must NOT poison an immediate retry for the same viewport.
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 2.0));
+        assertEquals(3L, coordinator.latestResizeTelemetry().generation());
+        assertFalse(coordinator.latestResizeTelemetry().isCompositorApplied());
+
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 2.0));
+        assertEquals("Retry of rejected viewport must not be coalesced/dropped",
+                4L, coordinator.latestResizeTelemetry().generation());
+        assertTrue("Retry DISPLAY MODE must apply cleanly",
+                coordinator.latestResizeTelemetry().isCompositorApplied());
+    }
+
+    @Test
+    public void quiescedRfbRecoversOnNextScheduledPollWhenImmediatePostResizeStatusFails() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.canUpdateCaptureOnLiveStream = false;
+        session.quiesceReturnValue = true;
+        session.desktopTransportEpoch = 1L;
+
+        String payloadA = evidencePayload(GENERATION_A, "ready");
+        ScriptedClient client = new ScriptedClient(
+                // Initial steady-state STATUS
+                "ORCHESTELLA/OK features " + payloadA,
+                // Case A: rejected DISPLAY MODE + transient immediate STATUS error + next tick STATUS
+                "ORCHESTELLA/ERROR resize-unavailable",
+                "ORCHESTELLA/ERROR busy",
+                "ORCHESTELLA/OK features " + payloadA,
+                // Case B: accepted no-op same-size DISPLAY MODE + transient immediate STATUS error + next tick STATUS
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/ERROR busy",
+                "ORCHESTELLA/OK features " + payloadA);
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1920, 1080, 2.0,
+                new FakeHost(), new RecordingFailureSink(), new DirectExecutor(),
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+        coordinator.pollScheduledTick();
+        assertEquals(1, session.reconnectCalls.size());
+
+        // Case A: rejected resize after quiesce + immediate STATUS error -> next tick must restore RFB immediately.
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
+        assertTrue(coordinator.requestLiveResize(1080, 1920, 2.0));
+        assertEquals(1, session.quiesceCalls);
+        assertEquals("Immediate STATUS failed so RFB is still disconnected", 1, session.reconnectCalls.size());
+        channel.connected = false;
+
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+        coordinator.pollScheduledTick();
+        assertEquals("Next scheduled poll must restore quiesced RFB even when generation is unchanged",
+                2, session.reconnectCalls.size());
+
+        // Case B: accepted no-op same-size resize after quiesce + immediate STATUS error -> next tick restores RFB.
+        channel.connected = true;
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
+        assertTrue(coordinator.requestLiveResize(1920, 1080, 2.0));
+        assertEquals(2, session.quiesceCalls);
+        assertEquals(2, session.reconnectCalls.size());
+        channel.connected = false;
+
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+        coordinator.pollScheduledTick();
+        assertEquals("Next scheduled poll must restore quiesced RFB after no-op resize with transient STATUS failure",
+                3, session.reconnectCalls.size());
+    }
+
+    @Test
+    public void supersededZrleResizeKeepsRfbQuiescedUntilLatestDisplayModeCompletes() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.canUpdateCaptureOnLiveStream = false;
+        session.quiesceReturnValue = true;
+        session.desktopTransportEpoch = 1L;
+
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_B, "awaiting-frame"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        DirectExecutor deferred = new DirectExecutor();
+        deferred.deferExecutions = true;
+        AtomicLong clockNs = new AtomicLong(TimeUnit.SECONDS.toNanos(20));
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1920, 1080, 2.0,
+                new FakeHost(), new RecordingFailureSink(), deferred,
+                target -> DesktopControlClient.of(target.bridgeClient()),
+                clockNs::get);
+        coordinator.onForeground();
+
+        // Enqueue gen 1 and gen 2 back-to-back before gen 1 finishes.
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 2.0));
+        assertTrue(coordinator.requestLiveResize(1080, 2400, 2.0));
+        assertEquals(2, deferred.deferredCommands.size());
+
+        // Gen 1 executes and is immediately superseded; gen 2 is still pending.
+        deferred.deferredCommands.remove(0).run();
+        // A scheduled tick while gen 2 is still pending must defer and not trigger STATUS/reconnect.
+        clockNs.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+        coordinator.pollScheduledTick();
+        assertEquals(0, session.reconnectCalls.size());
+
+        // Gen 2 executes, quiesces RFB, applies DISPLAY MODE, and reconnects new generation.
+        deferred.deferredCommands.remove(0).run();
+        assertEquals(1, session.quiesceCalls);
+        assertEquals(1, session.reconnectCalls.size());
+        assertEquals(GENERATION_B, coordinator.observedGenerationForTest());
     }
 
     // ---------------------------------------------------------------- helpers

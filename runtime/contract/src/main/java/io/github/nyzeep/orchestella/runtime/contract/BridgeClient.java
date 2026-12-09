@@ -180,7 +180,9 @@ public final class BridgeClient {
                         String response = normalized.length() <= 2048 && guestRequestHandler != null
                                 ? guestRequestHandler.apply(normalized) : "ORCHESTELLA/ERROR malformed-request\n";
                         if (response == null) response = "ORCHESTELLA/ERROR unsupported-command\n";
-                        write(response);
+                        if (!response.isEmpty()) {
+                            write(response);
+                        }
                     }
                 }
             } catch (Exception failure) {

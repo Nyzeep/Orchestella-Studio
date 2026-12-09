@@ -927,6 +927,7 @@ static bool shm_buffer_ensure(CaptureApp *app, uint32_t fmt, uint32_t w, uint32_
     app->wl_buf.width = w;
     app->wl_buf.height = h;
     app->wl_buf.stride = stride;
+    app->pending_full_frame = true;
     return true;
 }
 
@@ -1071,6 +1072,7 @@ static void sc_frame_ready_cb(void *data, struct zwlr_screencopy_frame_v1 *frame
 static void sc_frame_failed_cb(void *data, struct zwlr_screencopy_frame_v1 *frame) {
     CaptureApp *app = (CaptureApp *)data;
     if (frame != app->active_frame) return;
+    app->pending_full_frame = true;
     destroy_active_frame(app);
     schedule_capture_retry(app);
 }
@@ -1484,7 +1486,13 @@ static void handle_ctrl_message(CaptureApp *app, const UmlCtrlMessage *msg) {
             break;
 
         case UML_CTRL_SET_GENERATION:
-            (void)uml_shm_writer_set_generation(&app->writer, msg->u.set_generation.generation);
+            if (uml_shm_writer_set_generation(&app->writer, msg->u.set_generation.generation)
+                    && app->writer.generation_pending) {
+                // Capture the new output mode. A queued copy may still target the old mode.
+                app->pending_full_frame = true;
+                destroy_active_frame(app);
+                start_capture(app);
+            }
             break;
 
         case UML_CTRL_REQUEST_FULL_FRAME:

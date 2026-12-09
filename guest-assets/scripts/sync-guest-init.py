@@ -40,6 +40,7 @@ feature_inputs = [("features/" + name, name, "0755" if name != "inputs.json" els
                   for name in ("profilectl", "profilectl.py", "inputs.json", "bootstrap-python.sh", "feature-session.py", "rootless-probe.py")]
 feature_inputs.append(("display/display-relay.py", "display-relay.py", "0755"))
 feature_inputs.append(("audio/audio-relay.py", "audio-relay.py", "0755"))
+feature_inputs.append(("agent/orchestella-clipboard-agent", "orchestella-clipboard-agent", "0755"))
 feature_inputs.extend([
     ("scripts/desktop/labwc/rc.xml", "desktop-labwc-rc.xml", "0644"),
     ("scripts/desktop/labwc/menu.xml", "desktop-labwc-menu.xml", "0644"),
