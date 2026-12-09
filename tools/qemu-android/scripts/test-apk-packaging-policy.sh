@@ -190,7 +190,7 @@ def verify_apk_manifest_and_layout(apk_path):
         )
         if res.returncode != 0:
             fail(f'aapt2 dump xmltree failed for {apk_path}: {res.stderr.strip()}')
-        m = re.search(r'A:\s+http://schemas\.android\.com/apk/res/android:extractNativeLibs\(0x010104ea\)=\(type 0x12\)0x([0-9a-fA-F]+)', res.stdout)
+        m = re.search(r'A:[ \t]+http://schemas\.android\.com/apk/res/android:extractNativeLibs\(0x010104ea\)=\(type 0x12\)0x([0-9a-fA-F]+)', res.stdout)
         if not m:
             fail(f'APK {apk_path} manifest does not declare android:extractNativeLibs')
         if int(m.group(1), 16) == 0:
