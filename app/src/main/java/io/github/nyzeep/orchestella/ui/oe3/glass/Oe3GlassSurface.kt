@@ -214,25 +214,31 @@ fun Oe3GlassSurface(
         // 无动画（初始组合不触发、金样安全）。Solid 留在外面：显式关闭玻璃的
         // 像素与引入玻璃前的基线一致，不过渡。
         Oe3GlassRender.Fallback, is Oe3GlassRender.Blurred -> Box(modifier.clip(shape)) {
-            Crossfade(
-                targetState = render,
-                animationSpec = if (info.reducedMotion) snap() else tween(OeMotion.DURATION_SHORT_MS),
-                label = "oe3-glass-tier-crossfade",
-            ) { target ->
-                when (target) {
-                    is Oe3GlassRender.Blurred -> GlassBlurBacking(
-                        render = target,
-                        tokens = tokens,
-                        state = state,
-                        shape = shape,
-                        l2Refraction = resolvedTier == GlassTier.L2,
-                        isDark = info.isDark,
-                    )
+            if (state == null && render == Oe3GlassRender.Fallback) {
+                // Bounded controls inside the shell source never sample a live backdrop;
+                // skip the extra Crossfade subcomposition on permanent L0 surfaces.
+                FallbackBacking(tokens, info.isDark)
+            } else {
+                Crossfade(
+                    targetState = render,
+                    animationSpec = if (info.reducedMotion) snap() else tween(OeMotion.DURATION_SHORT_MS),
+                    label = "oe3-glass-tier-crossfade",
+                ) { target ->
+                    when (target) {
+                        is Oe3GlassRender.Blurred -> GlassBlurBacking(
+                            render = target,
+                            tokens = tokens,
+                            state = state,
+                            shape = shape,
+                            l2Refraction = resolvedTier == GlassTier.L2,
+                            isDark = info.isDark,
+                        )
 
-                    Oe3GlassRender.Fallback -> FallbackBacking(tokens)
+                        Oe3GlassRender.Fallback -> FallbackBacking(tokens, info.isDark)
 
-                    // 不可达：Solid 在外层分流（Crossfade 键集只有 Blurred/Fallback）。
-                    Oe3GlassRender.Solid -> Unit
+                        // 不可达：Solid 在外层分流（Crossfade 键集只有 Blurred/Fallback）。
+                        Oe3GlassRender.Solid -> Unit
+                    }
                 }
             }
             if (role == Oe3MaterialRole.EmphasizedOverlay) {
@@ -240,7 +246,10 @@ fun Oe3GlassSurface(
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
                     Color(tokens.tint).copy(alpha = style.rimHighlightAlpha), Color.Transparent,
                 ))))
-                TopRim(style)
+                // FallbackBacking already paints TopRim; only add the extra rim over blurred tiers.
+                if (render is Oe3GlassRender.Blurred) {
+                    TopRim(style, info.isDark)
+                }
             }
             content()
         }
@@ -265,7 +274,7 @@ private fun GlassBlurBacking(
     val usableRadius = rememberGlassBlurRadius(render.blurRadius)
     if (usableRadius == null || state == null) {
         // 全部档位失败 / 非 IAE 异常 / 无源：放弃模糊，落到共享 token 的 L0 背板
-        FallbackBacking(tokens)
+        FallbackBacking(tokens, isDark)
         return
     }
     val blurred = if (usableRadius == render.blurRadius) {
@@ -294,7 +303,7 @@ private fun GlassBlurBacking(
  * 的 content 在背板之上恒单实例（交叉层之外）。
  */
 @Composable
-private fun FallbackBacking(tokens: Oe3GlassTokens) {
+private fun FallbackBacking(tokens: Oe3GlassTokens, isDark: Boolean = true) {
     val style = remember(tokens) { GlassStyle.of(tokens) }
     Box(
         Modifier
@@ -303,7 +312,7 @@ private fun FallbackBacking(tokens: Oe3GlassTokens) {
     ) {
         NoiseOverlay()
         Scrim(tokens = tokens)
-        TopRim(style = style)
+        TopRim(style = style, isDark = isDark)
     }
 }
 
@@ -331,13 +340,15 @@ private fun Scrim(tokens: Oe3GlassTokens) {
  * 「看到质感但抢不过内容」的强度。Brush 按 style 记忆，无每帧重建。
  */
 @Composable
-private fun TopRim(style: GlassStyle) {
-    val brush = remember(style) {
+private fun TopRim(style: GlassStyle, isDark: Boolean = true) {
+    val brush = remember(style, isDark) {
         val peak = style.rimHighlightAlpha
+        val rimTint = if (isDark) Color.White else Color.Black
+        val adjustedPeak = if (isDark) peak else (peak * 0.42f)
         Brush.horizontalGradient(
-            0f to Color.White.copy(alpha = peak * 0.25f),
-            0.4f to Color.White.copy(alpha = peak),
-            1f to Color.White.copy(alpha = peak * 0.35f),
+            0f to rimTint.copy(alpha = adjustedPeak * 0.25f),
+            0.4f to rimTint.copy(alpha = adjustedPeak),
+            1f to rimTint.copy(alpha = adjustedPeak * 0.35f),
         )
     }
     Box(

@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.hardware
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.Immutable
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
@@ -23,8 +24,10 @@ import kotlin.math.roundToInt
  * 不在本类型的任何输入字段里，页面源码也不允许出现平台 Build 类读取或
  * 设备服务调用。
  */
+@Immutable
 sealed interface HardwareUiState {
 
+    @Immutable
     data class Ready(
         val summary: HardwareSummaryUi,
         val rings: HardwareRingsUi,
@@ -33,6 +36,7 @@ sealed interface HardwareUiState {
     ) : HardwareUiState
 
     /** 探针不可用：只有失败说明，没有任何可被误读为真实读数的字段。 */
+    @Immutable
     data class Failed(@StringRes val reasonRes: Int) : HardwareUiState
 
     companion object {

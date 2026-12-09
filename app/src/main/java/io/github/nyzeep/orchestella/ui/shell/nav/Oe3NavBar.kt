@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
@@ -58,6 +59,11 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
@@ -280,6 +286,17 @@ fun Oe3NavBar(
     val shadowRect = remember { RectF() }
     val fixedCornerPx = with(density) { Oe3Shapes.md.toPx() }
 
+    val navHeight = Oe3Sizes.navBar + if (info.fontScale > 1.35f) {
+        ((info.fontScale - 1.35f) * 14f).dp
+    } else {
+        0.dp
+    }
+    val pillHeight = Oe3Sizes.navPill + if (info.fontScale > 1.35f) {
+        ((info.fontScale - 1.35f) * 12f).dp
+    } else {
+        0.dp
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
@@ -303,7 +320,7 @@ fun Oe3NavBar(
                     }
                 }
             }
-            .height(if (fixed) Oe3Sizes.navBar + systemBottom else Oe3Sizes.navBar),
+            .height(if (fixed) navHeight + systemBottom else navHeight),
     ) {
         val tabs = Oe3Tab.entries
         val cellWidth = (maxWidth - Oe3Sizes.navPadding * 2) / tabs.size
@@ -387,10 +404,22 @@ fun Oe3NavBar(
             Row(
                 modifier = Modifier
                     .then(scrubModifier)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        val step = when (event.key) {
+                            Key.DirectionLeft -> if (sign > 0f) -1 else 1
+                            Key.DirectionRight -> if (sign > 0f) 1 else -1
+                            else -> 0
+                        }
+                        if (step == 0) return@onPreviewKeyEvent false
+                        val next = (selectedIndex + step).coerceIn(tabs.indices)
+                        if (next != selectedIndex) onSelect(tabs[next])
+                        true
+                    }
                     .then(
                         if (fixed) {
                             Modifier
-                                .height(Oe3Sizes.navBar)
+                                .heightIn(min = navHeight)
                                 .padding(horizontal = Oe3Sizes.navPadding)
                         } else {
                             Modifier
@@ -449,7 +478,7 @@ fun Oe3NavBar(
                                     // overflow inside the chrome.
                                     .testTag("shell:nav-pill")
                                     .requiredWidth(Oe3NavPillSpec.width(cellWidth))
-                                    .height(Oe3Sizes.navPill)
+                                    .height(pillHeight)
                                     .clip(Oe3Shapes.pill)
                                     .background(Color(selectionFill)),
                             )
