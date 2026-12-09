@@ -1,8 +1,10 @@
 package io.github.nyzeep.orchestella.ui.shell
 
-import android.animation.ValueAnimator
+import android.app.ActivityManager
+import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
@@ -21,8 +23,16 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassDeviceCap
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassMode
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassDeviceCap
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassEnabled
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassLowRam
+import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassStrategy
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3ReducedMotion
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 
@@ -31,7 +41,9 @@ private data class HostAppearance(
     val pureBlack: Boolean,
     val monoBody: Boolean,
     val textScale: Float,
-    val reduceMotion: Boolean,
+    val glassLevel: Oe3GlassLevel,
+    val glassMode: GlassMode,
+    val deviceCap: GlassDeviceCap,
     val cornerRadiusDp: Int?,
     val surfaceAlpha: Float,
     val backgroundUri: String?,
@@ -39,12 +51,15 @@ private data class HostAppearance(
 
 private fun readAppearance(store: ThemeStore): HostAppearance {
     val theme = store.resolve()
+    val glassMode = GlassMode.fromKey(store.uiGlassMode())
     return HostAppearance(
         theme = theme,
         pureBlack = theme.isDark && store.uiPureBlack(),
         monoBody = store.uiFontChoice() == "mono",
         textScale = store.textScaleFactor(),
-        reduceMotion = !ValueAnimator.areAnimatorsEnabled(),
+        glassLevel = Oe3GlassStrategy.resolveLevel(glassMode, store.uiGlassLevelKeyOrNull()),
+        glassMode = glassMode,
+        deviceCap = GlassDeviceCap.fromKey(store.uiGlassDeviceCap()),
         cornerRadiusDp = store.cornerRadiusDpOrNull(),
         surfaceAlpha = OeAppBackgroundSpec.surfaceAlpha(store.uiSurfaceOpacityPercent()),
         backgroundUri = store.backgroundUri(),
@@ -91,12 +106,21 @@ internal fun ComponentActivity.setOe3HostContent(
         }
 
         val current = appearance
+        val reducedMotion = rememberOe3ReducedMotion()
+        val powerSave = remember(current) {
+            (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode == true
+        }
+        val lowRam = remember {
+            (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        }
+        val effectiveCap = if (current.glassMode == GlassMode.Always) GlassDeviceCap.Unlimited else current.deviceCap
         Oe3Theme(
             theme = current.theme,
             pureBlack = current.pureBlack,
             monoBody = current.monoBody,
             textScale = current.textScale,
-            reduceMotion = current.reduceMotion,
+            reduceMotion = reducedMotion,
+            glassLevel = current.glassLevel,
             cornerRadiusDp = current.cornerRadiusDp,
         ) {
             val isDark = current.theme.isDark
@@ -109,6 +133,9 @@ internal fun ComponentActivity.setOe3HostContent(
             CompositionLocalProvider(
                 LocalOe3PageBottomPadding provides 0.dp,
                 LocalOeSurfaceAlpha provides current.surfaceAlpha,
+                LocalOe3GlassEnabled provides (!reducedMotion && !powerSave),
+                LocalOe3GlassLowRam provides lowRam,
+                LocalOe3GlassDeviceCap provides effectiveCap,
             ) {
                 Box(Modifier.fillMaxSize()) {
                     OeAppBackground(
