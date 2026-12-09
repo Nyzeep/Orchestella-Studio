@@ -12,6 +12,7 @@ Exit status is 0 only when every check passes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -102,6 +103,86 @@ class Checker:
 
     def read(self, rel: str) -> str:
         return self.path(rel).read_text(encoding="utf-8", errors="replace")
+
+
+UML_SOURCE_FIELDS = {'build_entrypoint': 'research/uml-fastboot/build-fast.sh', 'stub_16k_recipe': 'research/uml-kernel-build/build-stub-16k.sh', 'base_defconfig': 'research/uml-kernel-build/defconfigs/linux-bionic.config', 'fast_defconfig': 'research/uml-fastboot/defconfig-fast', 'fast_defconfig_fragment': 'research/uml-fastboot/defconfig-fast.fragment', 'elf_16kb_check_script': 'research/uml-kernel-build/check-16kb-kernel.sh', 'initramfs_init_script': 'research/uml-fastboot/initramfs/init', 'initramfs_launcher_script': 'research/uml-fastboot/initramfs/um-command.sh', 'uml_pty_jni_source': 'app/src/main/cpp/uml_pty_jni.cpp', 'uml_pty_jni_cmake': 'app/src/main/cpp/CMakeLists.txt', 'uml_shm_jni_source': 'app/src/main/cpp/uml_shm_jni.cpp', 'uml_shm_jni_cmake': 'app/src/main/cpp/CMakeLists.txt'}
+
+
+# In the pinned notice/Java registry these SHA-256 fields occur in stable order.
+# A new manifest shape requires review instead of silently skipping an unknown pin.
+NOTICE_PIN_SEQUENCE = (
+    "uml_kernel_source_tarball", "uml_kernel", "uml_kernel_noinitrd", "uml_stub", "uml_initramfs",
+    "rootfs", "uml_net", "uml_passt", "busybox_static_aarch64_bin", "full_profile_kernel",
+    "full_profile_stub", "full_profile_initramfs", "gpu_backend_vk_xml", "gpu_backend_host",
+)
+JAVA_PIN_SEQUENCE = (
+    "uml_kernel", "uml_kernel_noinitrd", "uml_stub", "uml_initramfs", "rootfs",
+    "full_profile_kernel", "full_profile_kernel_noinitrd", "full_profile_stub",
+    "full_profile_initramfs", "full_config_from_manifest", "gpu_backend_vk_xml", "gpu_backend_host",
+)
+JAVA_REGISTRY = "app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java"
+
+
+def reviewed_path(root: Path, relative: str) -> Path:
+    current=root
+    for part in Path(relative).parts:
+        current=current/part
+        if current.is_symlink() or getattr(current.lstat(),"st_file_attributes",0)&0x400:
+            raise ValueError("link/reparse point in reviewed source path")
+    if not current.is_file():
+        raise ValueError("not a regular file")
+    return current
+
+
+def check_uml_registry_digests(checker, fields):
+    hex64 = r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])"
+    for path, sequence in (("app/src/main/assets/NOTICE.UML", NOTICE_PIN_SEQUENCE),
+                           (JAVA_REGISTRY, JAVA_PIN_SEQUENCE)):
+        try:
+            expected=[fields.get(k+"_sha256") for k in sequence]
+            if sequence == JAVA_PIN_SEQUENCE:
+                manifest=reviewed_path(checker.root,"research/uml-full/manifest.md").read_text(encoding="utf8")
+                lines=[v for v in manifest.splitlines() if v.startswith("| " + chr(96) + "kernel-full.config" + chr(96) + " |")]
+                if len(lines)!=1:raise ValueError("ambiguous or missing full config row")
+                digests=re.findall(hex64,lines[0])
+                if len(digests)!=2 or digests[0]!=digests[1]:raise ValueError("full config evidence differs")
+                expected[sequence.index("full_config_from_manifest")]=digests[0]
+            text=reviewed_path(checker.root,path).read_text(encoding="utf8")
+            observed=re.findall(hex64,text)
+            ok=all(isinstance(v,str) and re.fullmatch("[0-9a-f]{64}",v) for v in expected) and observed==expected
+            checker.check("UML registry digests "+path,ok)
+        except (ValueError,OSError,UnicodeError) as exc:
+            checker.check("UML registry digests "+path,False,str(exc))
+
+def check_uml_source_receipt(checker: Checker) -> None:
+    """Bind declared source paths AND raw bytes. This is not a source-bundle or licence ruling."""
+    fields = {}
+    try:
+        path = reviewed_path(checker.root,"app/src/main/assets/UML-BUILD-INPUTS")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep or not key or key in fields:
+                raise ValueError("duplicate or malformed key: " + key)
+            fields[key] = value
+    except (OSError, UnicodeError, ValueError) as exc:
+        checker.check("UML source receipt is readable and unambiguous", False, str(exc))
+        return
+    check_uml_registry_digests(checker,fields)
+    for key, canonical in UML_SOURCE_FIELDS.items():
+        label = "UML source receipt " + key
+        if not checker.check(label+" matches the required path", fields.get(key) == canonical, canonical):
+            continue
+        if not checker.check(label+" has a SHA-256", bool(re.fullmatch("[0-9a-f]{64}", fields.get(key+"_sha256","")))):
+            continue
+        try:
+            target=reviewed_path(checker.root,canonical)
+            digest=hashlib.sha256(target.read_bytes()).hexdigest()
+        except (OSError, ValueError) as exc:
+            checker.check(label+" matches raw source bytes",False,str(exc))
+            continue
+        checker.check(label+" matches raw source bytes",digest==fields[key+"_sha256"],"observed="+digest)
 
 
 def split_version(value: str) -> tuple[str, str | None] | None:
@@ -483,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"License consistency check: {checker.root}")
     check_root_license(checker)
     check_required_files(checker)
+    check_uml_source_receipt(checker)
     check_notice_musl(checker)
     check_gpl_sources_musl(checker)
     check_project_spdx(checker)
