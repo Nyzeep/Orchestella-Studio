@@ -1082,6 +1082,7 @@ class MainActivity : AppCompatActivity() {
                             },
                         ),
                         recommendation.reason,
+                        recommendation.availability,
                     )
                 }
             refreshOe3ConfigState()

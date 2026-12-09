@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
@@ -38,22 +39,24 @@ class WizardRuntimeStrategyScreenTest {
                 WizardScreen(controller = controller, onExit = {})
             }
         }
-        compose.onNodeWithText("UML 独立内核（完整档 SMP）").assertIsDisplayed()
-        compose.onNodeWithText("纯终端").assertIsDisplayed()
-        repeat(2) { compose.onNodeWithTag("wizard:next").performClick() }
-        compose.onNodeWithText(compose.activity.getString(R.string.wizard_config_vcpu_info, 2)).assertIsDisplayed()
+        compose.onNodeWithText("UML 独立内核（完整档 SMP）").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("纯终端").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("wizard:next").performClick()
+        compose.onNodeWithText(compose.activity.getString(R.string.wizard_config_vcpu_info, 2)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("wizard:next").performClick()
+        compose.onNodeWithTag("wizard:disk-input").assertExists()
         compose.onNodeWithTag("wizard:next").assertIsEnabled().performClick()
 
-        compose.onNodeWithTag("wizard:strategy-option:USER_MODE_KERNEL").assertIsSelected()
+        compose.onNodeWithText("UML", substring = false).assertIsSelected()
         compose.onNodeWithText("首次开机后安装 labwc 桌面", substring = true).assertExists()
-        compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").performClick()
-        compose.onNodeWithText("QEMU 软件模拟").assertIsDisplayed()
+        compose.onNodeWithText("QEMU", substring = false).performScrollTo().performClick()
+        compose.onNodeWithText("QEMU 软件模拟").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("首次开机后安装 labwc 桌面", substring = true).assertDoesNotExist()
         compose.onNodeWithTag("wizard:create").assertIsEnabled()
 
         compose.onNodeWithTag("wizard:prev").performClick()
         compose.onNodeWithTag("wizard:next").performClick()
-        compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").assertIsSelected()
+        compose.onNodeWithText("QEMU", substring = false).assertIsSelected()
     }
 
     @Test
@@ -71,7 +74,7 @@ class WizardRuntimeStrategyScreenTest {
             }
         }
 
-        compose.onNodeWithText("Vulkan 宿主预检通过 · 基础 3D 待验证").assertIsDisplayed()
+        compose.onNodeWithText("Vulkan 宿主预检通过 · 基础 3D 待验证").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("GPU 硬件加速 (Vulkan/Zink 基础 3D)").assertDoesNotExist()
     }
 
@@ -102,7 +105,7 @@ class WizardRuntimeStrategyScreenTest {
 
         val create = compose.onNodeWithTag("wizard:create")
         create.assertIsNotEnabled()
-        compose.onNodeWithText("正在检查 UML 完整档", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("wizard:execution-strategy-notice").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("wizard:strategy-option:SOFTWARE_VIRTUALIZATION").performClick()
         create.assertIsEnabled()
 
@@ -114,7 +117,7 @@ class WizardRuntimeStrategyScreenTest {
             controller.updateFacts(WizardQualifiedQaFixture.facts)
         }
         create.assertIsEnabled()
-        compose.onNodeWithTag("wizard:strategy-option:USER_MODE_KERNEL").assertIsSelected()
+        compose.onNodeWithText("UML", substring = false).assertIsSelected()
     }
 
     private class PreviewController(
@@ -125,12 +128,12 @@ class WizardRuntimeStrategyScreenTest {
         override val state: State<WizardUiState> get() = projected
 
         override fun goNext() {
-            model.nextStep()
+            model.goToStep(WizardDecisionFlow.steps[WizardDecisionFlow.steps.indexOf(model.currentStep) + 1])
             projected.value = WizardUiState.of(model, facts)
         }
 
         override fun goBack() {
-            model.previousStep()
+            model.goToStep(WizardDecisionFlow.steps[WizardDecisionFlow.steps.indexOf(model.currentStep) - 1])
             projected.value = WizardUiState.of(model, facts)
         }
 

@@ -6,6 +6,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
@@ -35,7 +38,13 @@ class WizardScreenshotTest {
 
     @Test
     fun step1StorageDark() {
-        capture(name = "step1-storage-dark", state = WizardPreviewStates.storage)
+        val storage = WizardPreviewStates.storage.storage.copy(diskSizeGb = 16, selectedPresetGb = 16)
+        capture(name = "step1-storage-dark", state = WizardPreviewStates.network.copy(storage = storage)) {
+            compose.onNodeWithTag("wizard:storage-card").assertIsDisplayed()
+            compose.onNodeWithTag("wizard:storage-warning").assertDoesNotExist()
+            compose.onNodeWithTag("wizard:disk-input").assertIsDisplayed()
+            compose.onNodeWithText("16 GB").assertIsDisplayed()
+        }
     }
 
     @Test
@@ -48,12 +57,21 @@ class WizardScreenshotTest {
 
     @Test
     fun step1StorageInsufficientDark() {
-        capture(name = "step1-storage-insufficient-dark", state = WizardPreviewStates.storageInsufficient)
+        val blocked = WizardPreviewStates.storageInsufficient.storage.copy(availableGb = 4.2)
+        capture(name = "step1-storage-insufficient-dark", state = WizardPreviewStates.network.copy(storage = blocked)) {
+            compose.onNodeWithTag("wizard:storage-card").assertIsDisplayed()
+            compose.onNodeWithTag("wizard:storage-warning").assertIsDisplayed()
+            compose.onNodeWithText("还差 5.80 GiB", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("重新检查可用空间").assertIsDisplayed().assertIsEnabled()
+        }
     }
 
     @Test
     fun step2NetworkDark() {
-        capture(name = "step2-network-dark", state = WizardPreviewStates.network)
+        capture(name = "step2-network-dark", state = WizardPreviewStates.network) {
+            compose.onNodeWithTag("wizard:network-card").assertIsDisplayed()
+            compose.onNodeWithTag("wizard:mirror-card").assertIsDisplayed()
+        }
     }
 
     @Test
@@ -84,7 +102,7 @@ class WizardScreenshotTest {
         capture(name = "kept-running-dark", state = WizardPreviewStates.keptRunning)
     }
 
-    private fun capture(name: String, state: WizardUiState) {
+    private fun capture(name: String, state: WizardUiState, guard: () -> Unit = {}) {
         compose.setContent {
             Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
                 Box(
@@ -95,12 +113,13 @@ class WizardScreenshotTest {
                         .testTag("wizard-shot"),
                 ) {
                     WizardScreen(
-                        controller = WizardScreenModelStub(state),
+                        controller = WizardScreenModelStub(state, diskInputText = state.storage.diskSizeGb.toString()),
                         onExit = {},
                     )
                 }
             }
         }
+        guard()
         compose.onNodeWithTag("wizard-shot").captureRoboImage(
             "src/test/screenshots/ui3/wizard/$name.png",
         )

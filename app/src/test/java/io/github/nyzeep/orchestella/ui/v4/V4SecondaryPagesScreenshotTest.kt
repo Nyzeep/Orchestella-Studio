@@ -31,6 +31,7 @@ import io.github.nyzeep.orchestella.ui.screens.theme.ThemeTerminalScreen
 import io.github.nyzeep.orchestella.ui.screens.theme.themeStudioScreenshotState
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardPreviewStates
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardScreen
+import io.github.nyzeep.orchestella.ui.screens.wizard.WizardScreenModel
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardScreenModelStub
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardUiState
 import io.github.nyzeep.orchestella.ui.shell.Oe3App
@@ -112,22 +113,45 @@ class V4SecondaryPagesScreenshotTest {
     }
 
     @Test
-    fun wizard_dark_storage() = captureWizard(WizardPreviewStates.storage, "wizard:storage-card")
+    fun wizard_dark_storage() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        org.robolectric.Shadows.shadowOf(am).setMemoryInfo(android.app.ActivityManager.MemoryInfo().apply {
+            totalMem = 12L shl 30; availMem = 8L shl 30; threshold = 512L shl 20
+        })
+        org.robolectric.shadows.ShadowStatFs.registerStats(context.filesDir.path, 16_000_000, 16_000_000, 16_000_000)
+        val wizard = compose.runOnIdle {
+            io.github.nyzeep.orchestella.ui.screens.wizard.WizardController(context, "ubuntu",
+                io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.Callbacks({}, {}))
+        }
+        try {
+            compose.runOnIdle {
+                wizard.goNext() // Distro -> strategy and resources
+                wizard.goNext() // Verified hardware budget -> storage and mirrors
+                org.junit.Assert.assertEquals(3,
+                    io.github.nyzeep.orchestella.ui.screens.wizard.WizardDecisionFlow.steps.indexOf(wizard.state.value.step) + 1)
+            }
+            // Keep real navigation, commands and storage facts. Do not render the host's actual interfaces.
+            val screenshotController = object : WizardScreenModel by wizard {
+                override val state = androidx.compose.runtime.derivedStateOf {
+                    wizard.state.value.withScreenshotNetwork()
+                }
+            }
+            capturePushedPage(Oe3Tab.Distros, R.string.wizard_page_title, "wizard:storage-card") { back ->
+                WizardScreen(controller = screenshotController, onExit = back)
+            }
+        } finally { compose.runOnIdle { wizard.dispose() } }
+    }
+
+    private fun WizardUiState.withScreenshotNetwork() = copy(network = network.copy(
+        modeLine = WizardPreviewStates.network.network.modeLine,
+        ipLine = "宿主 IP：192.0.2.24",
+        gatewayLine = "默认网关：192.0.2.1",
+        dnsLine = "DNS 服务器：192.0.2.53",
+    ))
 
     @Test
-    fun wizard_dark_network() {
-        val state = WizardPreviewStates.network
-        captureWizard(
-            state.copy(
-                network = state.network.copy(
-                    ipLine = "宿主 IP：192.0.2.24",
-                    gatewayLine = "默认网关：192.0.2.1",
-                    dnsLine = "DNS 服务器：192.0.2.53",
-                ),
-            ),
-            "wizard:network-card",
-        )
-    }
+    fun wizard_dark_network() = captureWizard(WizardPreviewStates.network.withScreenshotNetwork(), "wizard:network-card")
 
     @Test
     fun wizard_dark_hardware() = captureWizard(WizardPreviewStates.hardware, "wizard:hardware-card")

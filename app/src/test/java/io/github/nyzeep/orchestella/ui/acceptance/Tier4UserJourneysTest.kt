@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -316,11 +317,21 @@ class Tier4UserJourneysTest {
             compose.onNodeWithTag("distro-install-ubuntu").performClick()
             compose.waitForIdle()
 
-            // Step 1: test invalid disk input -> canProceed == false & storage-warning
+            // Follow the public route, not the model's legacy enum ordinals.
+            compose.onNodeWithTag("wizard:distro-card").assertExists()
+            compose.onNodeWithTag("wizard:next").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("wizard:hardware-card").assertExists()
+            compose.onNodeWithTag("wizard:next").performClick()
+            compose.waitForIdle()
+            // Step 3: invalid storage remains actionable but cannot advance.
             compose.onNodeWithTag("wizard:disk-input").performScrollTo().performTextReplacement("0")
             compose.waitForIdle()
             compose.onNodeWithTag("wizard:storage-warning").assertExists()
-            compose.onNodeWithTag("wizard:next").assertIsNotEnabled()
+            compose.onNodeWithTag("wizard:next").assertIsEnabled().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("wizard:disk-input").assertIsFocused()
+            compose.onNodeWithTag("wizard:create").assertDoesNotExist()
 
             // Select valid preset 16 GB -> next enabled
             compose.onNodeWithText("16 GB").performScrollTo().performClick()
@@ -334,10 +345,14 @@ class Tier4UserJourneysTest {
                 "wizard:next",
             )
 
-            // Step 1 -> 2 -> 3 -> 4
+            // Corrected storage permits confirmation; Back retains the chosen preset.
             compose.onNodeWithTag("wizard:next").performClick()
             compose.waitForIdle()
-            compose.onNodeWithTag("wizard:next").performClick()
+            compose.onNodeWithTag("wizard:create").assertExists()
+            compose.onNodeWithTag("wizard:prev").performClick()
+            compose.waitForIdle()
+            org.junit.Assert.assertEquals(16, wizardController.state.value.storage.diskSizeGb)
+            compose.onNodeWithTag("wizard:disk-input").assertIsFocused()
             compose.waitForIdle()
             compose.onNodeWithTag("wizard:next").performClick()
             compose.waitForIdle()

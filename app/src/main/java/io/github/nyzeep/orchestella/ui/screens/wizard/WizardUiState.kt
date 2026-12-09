@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.ui.screens.wizard
 
+import io.github.nyzeep.orchestella.DistroCreatabilityProjection.VerificationState
 import androidx.annotation.DrawableRes
 import io.github.nyzeep.orchestella.DistroMirrorProvisioner
 import io.github.nyzeep.orchestella.DistroResourceRequirements
@@ -54,6 +55,10 @@ data class WizardUiState(
     val storageCheckPending: Boolean,
     /** 设备低于 Full Linux 最低支持地板时的显式拒绝说明（W3-05 / R-05）。 */
     val deviceFloorRefusal: String? = null,
+    val distroVersion: String = "",
+    val availability: DecisionAvailability = DecisionAvailability.unknown(),
+    val sharedDirNotice: String? = null,
+    val submissionNotice: String? = null,
 ) {
 
     /**
@@ -84,14 +89,18 @@ data class WizardUiState(
             model: InstanceCreationWizardModel,
             facts: WizardFacts,
         ): WizardUiState {
-            val storageUi = storageUi(model, facts)
             val avfUi = avfUi(model, facts)
             val strategyProjection = executionStrategyProjection(model, facts, avfUi)
+            val storageUi = storageUi(model, facts, strategyProjection.strategyUi)
             val hardwareUi = hardwareUi(model, facts, avfUi, strategyProjection.strategyUi)
             return WizardUiState(
                 step = model.currentStep,
                 stepIndex = model.stepIndex,
                 totalSteps = model.totalSteps,
+                distroVersion = manifestOrNull(model, strategyProjection.strategyUi)?.version() ?: model.distroVersion,
+                availability = availability(model, facts, strategyProjection, storageUi, hardwareUi),
+                sharedDirNotice = facts.sharedDirNotice,
+                submissionNotice = facts.submissionNotice,
                 storage = storageUi,
                 network = networkUi(model, facts),
                 hardware = hardwareUi,
@@ -106,24 +115,63 @@ data class WizardUiState(
             )
         }
 
+        private fun availability(model: InstanceCreationWizardModel, facts: WizardFacts,
+            decision: StrategyProjection, storage: StorageUi, hardware: HardwareUi): DecisionAvailability {
+            val ui = decision.strategyUi
+            val admitted = ui?.takeIf { facts.deviceFloor?.canCreateFullLinuxInstance() == true &&
+                it.shouldShowCard && !it.awaitingDefaultPreflight }
+            val chosen = admitted?.selectedStrategy
+            val manifest = manifestOrNull(model, ui)
+            val input = manifest?.rootfsFileName()?.let { facts.inputs[it] }
+            val gap = (storage.gate as? StorageGate.InsufficientSpace)?.let {
+                java.lang.String.format(java.util.Locale.US, "还差 %.2f GiB 可用空间。", it.requiredGb - it.availableGb)
+            }
+            val hardwareError = (hardware.badge as? HardwareBadge.Error)?.message
+            val explanation = decision.deviceFloorRefusal ?: (if (facts.storageKnown) gap else null) ?: hardwareError ?: ui?.notice
+            return availabilityFor(chosen, chosen != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL ||
+                (admitted?.preflightCode == ExecutionPolicyContract.PreflightCode.READY &&
+                    facts.umlPreflight?.hostPageSizeBytes() == QA_HOST_PAGE_SIZE_BYTES &&
+                    (admitted.offerMode == ExecutionStrategyAdmissionEvaluator.OfferMode.CONDITIONAL_RECOMMENDED ||
+                        decision.recommendation?.strategy == chosen)),
+                input, if (!facts.storageKnown || facts.storageCheckPending) null else
+                    (storage.gate == StorageGate.Ready && storage.diskSizeGb >= storage.minimumDiskGb && hardwareError == null), explanation)
+        }
+
         // ---------- 存储步 ----------
 
         private fun storageUi(
             model: InstanceCreationWizardModel,
             facts: WizardFacts,
+            strategy: ExecutionStrategyUi?,
         ): StorageUi {
-            val gate = storageGate(model, facts)
+            val image = manifestOrNull(model, strategy)
+            val rootMinimum = if (strategy?.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+                WizardUmlRootVolumePolicy.minimumBytes(model.distroId) ?: 0L else 0L
+            // The model reserves 2 GiB; final creation also requires the archive plus its staging allowance.
+            // Pass only the excess reserve, never count both in full.
+            val extraBytes = ((image?.sizeBytes() ?: 0L) + (128L shl 20) - InstanceCreationWizardModel.RESERVED_HOST_BYTES).coerceAtLeast(0L)
+            val gate = storageGate(model, facts, extraBytes)
             val options = WizardDistroCatalog.official
             return StorageUi(
                 distroOptions = options,
                 selectedDistroId = model.distroId,
                 selectedDistro = options.firstOrNull { it.id == model.distroId },
-                availableGb = facts.availableBytes / BYTES_PER_GB,
+                availableGb = facts.availableBytes.coerceAtLeast(0) / BYTES_PER_GB,
+                budgetKnown = facts.storageKnown,
                 diskSizeGb = model.diskSizeGb,
                 presets = InstanceCreationWizardModel.DISK_PRESET_GBS,
                 selectedPresetGb = InstanceCreationWizardModel.DISK_PRESET_GBS
                     .firstOrNull { it == model.diskSizeGb },
                 gate = gate,
+                recoveryDiskGb = if (gate is StorageGate.InsufficientSpace) {
+                    InstanceCreationWizardModel.DISK_PRESET_GBS.lastOrNull { size ->
+                        val bytes = size.toLong() shl 30
+                        size < model.diskSizeGb && bytes >= rootMinimum &&
+                            model.validateStorage(facts.availableBytes, bytes + extraBytes, facts.existingCommittedBytes) is
+                                InstanceCreationWizardModel.StorageValidationResult.Valid
+                    }
+                } else null,
+                minimumDiskGb = (rootMinimum ushr 30).toInt(),
                 mountSharedDir = model.mountHostSharedDirectory,
                 sharedDirPath = model.hostSharedDirectoryPath,
             )
@@ -132,13 +180,14 @@ data class WizardUiState(
         private fun storageGate(
             model: InstanceCreationWizardModel,
             facts: WizardFacts,
+            extraBytes: Long,
         ): StorageGate {
             // 输入非正数/空：模型保持不动，通行门显式关闭（旧 afterTextChanged 语义）。
             if (facts.diskInputInvalid) return StorageGate.InvalidInput
             return when (
                 val result = model.validateStorage(
                     facts.availableBytes,
-                    model.requestedDiskBytes,
+                    model.requestedDiskBytes + extraBytes,
                     facts.existingCommittedBytes,
                 )
             ) {
@@ -280,6 +329,8 @@ data class WizardUiState(
                 cpuCores = cpuCores,
                 cpuMax = model.hardwareProfile.totalCores().coerceAtLeast(1),
                 ramMb = model.hardwareConfig.ramMegabytes(),
+                hostAvailableRamMb = model.hardwareProfile.availRamMb(),
+                hostSafeRamMb = model.hardwareProfile.rawRecommendedRamMb(),
                 ramMinMb = ram.minMb,
                 ramMaxMb = ram.maxMb,
                 ramStepMb = ram.stepMb,
@@ -721,7 +772,7 @@ enum class AvfSeverity { Green, Yellow, Red, Neutral }
 
 /** 创建过程的诚实相位；`KeptRunning` 是进程恢复后「状态已保留、无活进度」的显式形态。 */
 enum class CreationPhase {
-    Idle, CheckingInput, Fetching, Provisioning, Failed, KeptRunning;
+    Idle, CheckingInput, Fetching, Provisioning, Failed, KeptRunning, Ready;
 
     val isActive: Boolean
         get() = this == CheckingInput || this == Fetching || this == Provisioning
@@ -824,8 +875,12 @@ data class CreationStatusFacts(
  * Android 侧事实的注入包；全部字段带默认值，纯 JVM 测试只填需要的腿。
  */
 data class WizardFacts(
+    val inputs: Map<String, VerificationState> = emptyMap(),
+    val sharedDirNotice: String? = null,
+    val submissionNotice: String? = null,
     val availableBytes: Long = 0L,
     val existingCommittedBytes: Long = 0L,
+    val storageKnown: Boolean = availableBytes > 0L && existingCommittedBytes >= 0L,
     /** 自定义容量输入非法（空/非正数）；模型保持不动，门显式关闭。 */
     val diskInputInvalid: Boolean = false,
     /** 键入防抖预检未落：上次判定留在屏上，通行门关闭。 */
@@ -862,6 +917,9 @@ data class StorageUi(
     val gate: StorageGate,
     val mountSharedDir: Boolean,
     val sharedDirPath: String?,
+    val budgetKnown: Boolean = true,
+    val recoveryDiskGb: Int? = null,
+    val minimumDiskGb: Int = 0,
 )
 
 data class NetworkUi(
@@ -899,6 +957,8 @@ data class HardwareUi(
     val executionStrategy: ExecutionStrategyUi? = null,
     /** W04-08：仅选中 USER_MODE_KERNEL 策略时投影的 UML GPU 硬件加速开关；QEMU/AVF 为 null。 */
     val umlGpu: UmlGpuToggleUi? = null,
+    val hostAvailableRamMb: Int? = null,
+    val hostSafeRamMb: Int? = null,
 )
 
 /** W04-08：向导硬件步 UML GPU 硬件加速开关的只读投影。 */
@@ -988,6 +1048,7 @@ data class WizardStrategyRecommendation(
     val kernelProfile: String?,
     val matrix: FullLinuxContract.CapabilityMatrix?,
     val reason: String,
+    val availability: DecisionAvailability = DecisionAvailability.unknown(),
 )
 
 data class StartupUi(
@@ -1144,4 +1205,39 @@ object WizardDistroCatalog {
             iconRes = io.github.nyzeep.orchestella.R.drawable.ic_distro_rocky,
         ),
     )
+}
+
+/** Display order only; the model still serializes its original named steps. */
+internal object WizardDecisionFlow {
+    val steps = listOf(InstanceCreationWizardModel.CreationStep.STEP_STORAGE,
+            InstanceCreationWizardModel.CreationStep.STEP_HARDWARE,
+            InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR,
+            InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS)
+    val labels = listOf("发行版", "策略与资源", "存储与镜像", "确认与部署")
+}
+
+enum class AvailabilityTier(val title: String) {
+    Verified("✓ 推荐可用"), Compatibility("⑂ 仅兼容路径"), Missing("⚠ 缺少资源或前置条件"), Unavailable("ⓘ 不可用或未实测")
+}
+data class DecisionAvailability(val tier: AvailabilityTier, val reason: String) {
+    companion object { fun unknown() = DecisionAvailability(AvailabilityTier.Unavailable, "尚未取得本机准入与输入核验结果。") }
+}
+
+internal fun availabilityFor(strategy: FullLinuxContract.ExecutionStrategy?, verified: Boolean,
+    seed: VerificationState?, space: Boolean?, detail: String?): DecisionAvailability {
+    fun answer(tier: AvailabilityTier, message: String) =
+        DecisionAvailability(tier, listOfNotNull(message, detail?.takeIf { it.isNotBlank() }).joinToString(" "))
+    return when {
+        strategy == null || !verified -> answer(AvailabilityTier.Unavailable, "此路径尚未通过本机或当前通道验证。")
+        space == false -> answer(AvailabilityTier.Missing, "请调整硬件或存储预算后重新检查。")
+        seed == null || space == null -> answer(AvailabilityTier.Unavailable, "本地输入或资源尚未核实。")
+        seed != VerificationState.VERIFIED_READY -> answer(AvailabilityTier.Missing,
+            if (seed == VerificationState.NOT_STAGED) "尚无本地种子；可在向导检查联网，提交后下载并校验。"
+            else "本地输入未通过校验；请在向导检查镜像与联网。")
+        strategy == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION ->
+            answer(AvailabilityTier.Compatibility, "QEMU 软件模拟；速度可能低于原生执行。")
+        strategy == FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION ->
+            answer(AvailabilityTier.Unavailable, "AVF 仅完成预检；启动时需再次核验，不代表真机签收。")
+        else -> answer(AvailabilityTier.Verified, "本机准入与本地镜像校验均已通过。")
+    }
 }
