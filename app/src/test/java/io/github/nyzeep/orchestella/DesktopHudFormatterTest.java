@@ -20,6 +20,30 @@ import org.junit.Test;
 public final class DesktopHudFormatterTest {
 
     @Test
+    public void unknownTransportIsNotRawAndWaitingIsNotConnected() {
+        var ctx = new DesktopHudFormatter.RuntimeContext("UML", "Wayland", " ", false);
+        assertEquals("—", ctx.encodingLabel());
+        var info = new WaylandSurfaceController.HudBadgeInfo(42,
+                DisplayChannel.ConnectionState.DISCONNECTED, 480, 800, 480, 800, 8, 0);
+        var stale = new DesktopHudFormatter.RuntimeContext("UML", "Wayland", "SHM", false);
+        assertFalse(DesktopHudFormatter.formatUnifiedCollapsed(info, stale).contains("SHM"));
+    }
+
+    @Test
+    public void lifecycleProjectionRequiresFreshProofAndDistinguishesAllSixStates() {
+        var connected = DisplayChannel.ConnectionState.CONNECTED;
+        var lost = DisplayChannel.ConnectionState.DISCONNECTED;
+        assertEquals("CONNECTING", DesktopHudFormatter.project(connected, false, false, -1, -1, false, false).name());
+        assertEquals("LIVE", DesktopHudFormatter.project(connected, true, true, -1, -1, false, false).name());
+        assertEquals("FALLBACK", DesktopHudFormatter.project(connected, true, true, -1, -1, true, false).name());
+        assertEquals("CONNECTING", DesktopHudFormatter.project(connected, false, true, -1, -1, true, false).name());
+        assertEquals("STALE", DesktopHudFormatter.project(connected, true, true, -1, 3500, true, false).name());
+        assertEquals("RECONNECTING", DesktopHudFormatter.project(lost, false, true, 2400, -1, false, false).name());
+        assertEquals("DISCONNECTED", DesktopHudFormatter.project(lost, false, true, 18000, -1, false, false).name());
+        assertEquals("DISCONNECTED", DesktopHudFormatter.project(connected, true, true, -1, -1, false, true).name());
+    }
+
+    @Test
     public void testFormatFpsNormalAndClamped() {
         assertEquals("60 FPS", DesktopHudFormatter.formatFps(60));
         assertEquals("120 FPS", DesktopHudFormatter.formatFps(120));
