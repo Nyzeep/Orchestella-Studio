@@ -43,7 +43,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-approval-prerequisite:
+    name: Release approval prerequisite
+    if: inputs.confirm == 'yes'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      # Temporary policy stop: no authority source has been validated. Neither
+      # a dispatch input nor a locally generated receipt can approve real signing.
+      - name: Refuse formal release while independent approval is unavailable
+        if: ${{ inputs.dry_run != 'yes' || inputs.publish != 'no' }}
+        run: |
+          echo "::error::RELEASE_AUTHORITY_NOT_CONFIGURED"
+          exit 65
+      - name: Permit unsigned readiness only
+        if: ${{ inputs.dry_run == 'yes' && inputs.publish == 'no' }}
+        run: echo 'UNSIGNED_READINESS_ONLY_NOT_RELEASE_AUTHORIZED'
+
   build-release:
+    needs: release-approval-prerequisite
     name: Build and verify release APK
     if: inputs.confirm == 'yes'
     runs-on: ubuntu-24.04
@@ -156,7 +175,7 @@ jobs:
             :app:testDebugUnitTest
 
       - name: Upload Gradle gate log and failed-task summary
-        if: always()
+        if: ${{ always() && inputs.dry_run != 'yes' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-gradle-gate-${{ github.run_id }}
@@ -282,7 +301,7 @@ jobs:
           retention-days: 14
 
       - name: Remove signing material
-        if: always()
+        if: ${{ always() && inputs.dry_run != 'yes' }}
         run: |
           rm -f "$RUNNER_TEMP/release.keystore" "$HOME/.gradle/gradle.properties"
 
