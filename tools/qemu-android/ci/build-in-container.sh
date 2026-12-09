@@ -7,7 +7,7 @@
 
 #    LDFLAGS so meson cc.has_function('shm_open') links and the librt fallback
 #    is never taken (user ruling 2026-09-25 option 1);
-#  - recorded config fix: QEMU 11.1.1 forces fdt to 'disabled' unde
+#  - recorded config fix: QEMU 11.1.1 forces fdt to 'disabled' under
 #    --wrap-mode=nodownload (meson.build:2043-2064 skips the internal dtc
 #    subproject route), so aarch64-softmmu dies at meson.build:3445. Fix: build
 #    libfdt from the SAME lock-pinned frozen dtc archive into $PREFIX so the
@@ -92,7 +92,7 @@ stage_apt() {
   local want install=()
   for spec in "${pins[@]}"; do
     want="${spec#*=}"
-    local cu
+    local cur
     cur=$(dpkg-query -W -f='${Version}' "${spec%%=*}" 2>/dev/null) || cur=""
     if [ -z "$cur" ]; then
       install+=("$spec")

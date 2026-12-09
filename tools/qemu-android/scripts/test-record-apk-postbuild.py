@@ -2,7 +2,7 @@
 """Synthetic-fixture tests for record-apk-postbuild.py (policy section 3).
 
 Builds a synthetic prebuild lock, synthetic AArch64 ELF64 members and a
-synthetic APK in the given work root, then drives the fixed orde
+synthetic APK in the given work root, then drives the fixed order
 PREBUILD -> BUILD -> EMIT -> APPROVE -> VERIFY with positive paths and
 fail-closed negatives. Every negative must exit RC 65 with the expected
 rejection reason. All fixtures are synthetic; nothing here pins or produces a
@@ -222,7 +222,7 @@ def main():
                 json.dump(exp, f, indent=1)
         rc, out, err = run(['verify', '--record', rec_path,
                             '--expectations', exp2_path])
-        ok = rc == 65 and expect in e
+        ok = rc == 65 and expect in err
         check('neg:%s' % label, ok, 'rc=%d stderr=%r' % (rc, err.strip()))
 
     print('== NEGATIVES: fail-closed verify cases ==')
@@ -328,7 +328,7 @@ def main():
         rc, out, err = run(['emit', '--apk', apk_path2_arg,
                             '--lock', lock_path2,
                             '--out', os.path.join(work, 'neg-rec-%s.json' % label)])
-        ok = rc == 65 and expect in e
+        ok = rc == 65 and expect in err
         check('neg:%s' % label, ok, 'rc=%d stderr=%r' % (rc, err.strip()))
 
     emit_negative('apk-missing', apk=os.path.join(work, 'no-such.apk'),

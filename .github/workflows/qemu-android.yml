@@ -235,7 +235,7 @@ jobs:
     runs-on: ubuntu-24.04
     # A6 (user ruling 2026-09-29): the job now also rebuilds the guest-assets
     # base from the fixed producer (three kernel-class builds total) and runs
-    # the four-member consumer twice; disk budget ~5-8 GB in the runne
+    # the four-member consumer twice; disk budget ~5-8 GB in the runner
     # workspace, hence the raised timeout.
     # Outer cap. The per-step timeouts below split this budget (total
     # unchanged) so a hung step fails on its own instead of eating the
@@ -256,7 +256,7 @@ jobs:
           [[ "$(git -C repo rev-parse FETCH_HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL trigger SHA mismatch"; exit 1; }
           git -C repo checkout --detach "$TARGET_SHA"
           [[ "$(git -C repo rev-parse HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL checkout SHA mismatch"; exit 1; }
-      - name: Build QEMU payload in the pinned builder containe
+      - name: Build QEMU payload in the pinned builder container
         timeout-minutes: 110
         run: |
           set -euo pipefail
