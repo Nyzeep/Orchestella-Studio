@@ -112,7 +112,7 @@ public class TerminalActivity extends ComponentActivity {
     private InstanceSessionReconciler sessionReconciler;
     private InstanceLifecycle.FileStore instanceStore;
     private InstanceLifecycle.Controller instanceController;
-    private DrawerLayout drawerLayout;
+    private WorkspaceDrawer drawerLayout;
     private LinearLayout rootLayout;
     private TerminalDrawerPanel drawerPanel;
     private Button drawerSettingsButton;
@@ -130,9 +130,19 @@ public class TerminalActivity extends ComponentActivity {
      * overlay that costs zero layout height and dims itself when idle.
      */
     private TextView floatingSessionChip;
+    private LinearLayout workspaceDock;
+    private Button sideSessionButton;
+    private enum DockPlacement { BOTTOM, SIDE, INPUT_ONLY }
+    private DockPlacement dockPlacement;
+    private int tinyWindowAction = View.NO_ID;
+    private boolean compactWorkspace;
+    private boolean railPinned;
+    private boolean drawerOpening;
+    private Button railPinButton;
+    private Button chromeModeButton;
     private ExecutionStrategyPresentation.RuntimeIdentity sessionRuntimeIdentity;
     private final Runnable dimSessionChip = () -> {
-        if (floatingSessionChip != null) floatingSessionChip.setAlpha(0.38f);
+        if (!compactWorkspace && floatingSessionChip != null) floatingSessionChip.setAlpha(0.38f);
     };
     private MultiTerminalSessionManager multiManager;
     private final java.util.concurrent.atomic.AtomicBoolean sessionDeathHandled =
@@ -185,6 +195,7 @@ public class TerminalActivity extends ComponentActivity {
 
         themeStore = new ThemeStore(this);
         settingsManager = new SettingsManager(this);
+        compactWorkspace = getSharedPreferences("terminal_workspace", MODE_PRIVATE).getBoolean("compact", true);
         // The guest shell owns prompts, history and completion. All input streams to it.
         io.github.nyzeep.orchestella.ui.theme.ThemeApplier.prepare(this);
 
@@ -239,11 +250,8 @@ public class TerminalActivity extends ComponentActivity {
         contentArea.addView(offlineCardView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Reserve header height above the VT viewport; controls must never cover output.
-        // 2026-11-14 terminal round: the header row is gone. The session entry is a
-        // floating chip laid over the top-right corner of the viewport, so the VT grid
-        // gets the whole height instead of losing 40dp to chrome.
-        floatingSessionChip = new TextView(this);
+        // The compact slot shares the keyboard dock; classic mode retains the floating overlay.
+        floatingSessionChip = new SessionChip();
         OeLegacyViewStyle.text(floatingSessionChip, OeTypeRole.Caption);
         floatingSessionChip.setSingleLine(true);
         floatingSessionChip.setEllipsize(TextUtils.TruncateAt.END);
@@ -251,17 +259,28 @@ public class TerminalActivity extends ComponentActivity {
         floatingSessionChip.setGravity(Gravity.CENTER);
         floatingSessionChip.setPadding(dpToPx(10), dpToPx(4), dpToPx(10), dpToPx(4));
         applyChromeColors(themeStore.resolve());
-        floatingSessionChip.setOnClickListener(v -> {
-            if (drawerLayout != null) {
-                if (drawerLayout.isDrawerOpen(GravityCompat.END)) {
-                    drawerLayout.closeDrawer(GravityCompat.END);
-                } else {
-                    refreshLiveRuntimeIdentity();
-                    if (drawerPanel != null) {
-                        drawerPanel.refresh();
-                    }
-                    drawerLayout.openDrawer(GravityCompat.END);
+        floatingSessionChip.setOnClickListener(v -> setDrawerOpen(!drawerOpening));
+        floatingSessionChip.setFocusable(true);
+        floatingSessionChip.setFocusableInTouchMode(false);
+        ViewCompat.setAccessibilityDelegate(floatingSessionChip, new androidx.core.view.AccessibilityDelegateCompat() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host,
+                    androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Button.class.getName());
+                if (adjacentSession(-1) != null) info.addAction(
+                        new androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                                R.id.terminal_previous_session, getString(R.string.terminal_previous_session)));
+                if (adjacentSession(1) != null) info.addAction(
+                        new androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                                R.id.terminal_next_session, getString(R.string.terminal_next_session)));
+            }
+            @Override public boolean performAccessibilityAction(View host, int action, Bundle args) {
+                if (action == R.id.terminal_previous_session || action == R.id.terminal_next_session) {
+                    TerminalSessionInstance target = adjacentSession(action == R.id.terminal_previous_session ? -1 : 1);
+                    if (target == null) return false;
+                    selectSession(target); return true;
                 }
+                return super.performAccessibilityAction(host, action, args);
             }
         });
         FrameLayout.LayoutParams chipLp = new FrameLayout.LayoutParams(
@@ -277,7 +296,9 @@ public class TerminalActivity extends ComponentActivity {
             int padX = Math.max(0, (minTouchTargetPx - hitRect.width() + 1) / 2);
             int padY = Math.max(0, (minTouchTargetPx - hitRect.height() + 1) / 2);
             hitRect.inset(-padX, -padY);
-            contentArea.setTouchDelegate(new android.view.TouchDelegate(hitRect, v));
+            if (v.getParent() == contentArea) {
+                contentArea.setTouchDelegate(new android.view.TouchDelegate(hitRect, v));
+            } // Dock chip has its own non-overlapping 48dp target.
         });
 
         rootLayout.addView(contentArea, new LinearLayout.LayoutParams(
@@ -294,7 +315,7 @@ public class TerminalActivity extends ComponentActivity {
 
         // 3. Multi-terminal right slide-out drawer layout container
         multiManager = MultiTerminalSessionManager.getInstance();
-        drawerLayout = new DrawerLayout(this);
+        drawerLayout = new WorkspaceDrawer(this);
         // Session 19 (T-E): the drawer scrim follows the terminal background's RGB so a
         // light theme no longer dims through a hard-coded black veil; the alpha stays
         // the same 0x88 the platform default used, so contrast does not change.
@@ -311,14 +332,7 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onSessionSelected(TerminalSessionInstance targetSession) {
-                if (!targetSession.getInstanceId().equals(instanceId)
-                        || !multiManager.switchActiveSession(instanceId, targetSession.getSessionId())) {
-                    return;
-                }
-                if (drawerLayout != null) {
-                    drawerLayout.closeDrawer(GravityCompat.END);
-                }
-                switchToSessionUi(targetSession);
+                selectSession(targetSession);
             }
 
             @Override
@@ -327,10 +341,8 @@ public class TerminalActivity extends ComponentActivity {
                     try {
                         TerminalSessionInstance newSession = multiManager.createSession(instanceId, null);
                         multiManager.switchActiveSession(instanceId, newSession.getSessionId());
-                        if (drawerLayout != null) {
-                            drawerLayout.closeDrawer(GravityCompat.END);
-                        }
                         switchToSessionUi(newSession);
+                        setDrawerOpen(false);
                         android.widget.Toast.makeText(TerminalActivity.this,
                                 getString(R.string.terminal_new_session_toast), android.widget.Toast.LENGTH_SHORT).show();
                     } catch (Exception e) {
@@ -382,9 +394,7 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onCloseDrawerRequested() {
-                if (drawerLayout != null) {
-                    drawerLayout.closeDrawer(GravityCompat.END);
-                }
+                setDrawerOpen(false);
             }
         });
 
@@ -421,6 +431,27 @@ public class TerminalActivity extends ComponentActivity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         topActionsLp.bottomMargin = dpToPx(4);
         drawerPanel.addView(drawerTopActions, 0, topActionsLp);
+        LinearLayout formatRow = new LinearLayout(this);
+        railPinButton = new Button(this);
+        chromeModeButton = new Button(this);
+        for (Button button : new Button[]{railPinButton, chromeModeButton}) {
+            OeLegacyViewStyle.action(button, ButtonSize.COMPACT);
+            button.setFocusableInTouchMode(false);
+            formatRow.addView(button, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        drawerPanel.addView(formatRow);
+        railPinButton.setOnClickListener(v -> {
+            railPinned = !railPinned;
+            railPinButton.setText(railPinned ? R.string.terminal_rail_unpin : R.string.terminal_rail_pin);
+            ViewCompat.requestApplyInsets(rootLayout);
+            setDrawerOpen(false);
+        });
+        chromeModeButton.setOnClickListener(v -> {
+            compactWorkspace = !compactWorkspace;
+            getSharedPreferences("terminal_workspace", MODE_PRIVATE).edit().putBoolean("compact", compactWorkspace).apply();
+            layoutWorkspaceChrome();
+            setDrawerOpen(false);
+        });
         int drawerTopPadding = drawerPanel.getPaddingTop();
         int drawerBottomPadding = drawerPanel.getPaddingBottom();
         int drawerRightPadding = drawerPanel.getPaddingRight();
@@ -435,7 +466,28 @@ public class TerminalActivity extends ComponentActivity {
         refreshDrawerPower();
         drawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
             @Override
+            public void onDrawerClosed(View drawerView) {
+                drawerOpening = false;
+                drawerLayout.closing = false;
+                drawerPanel.cancelPendingClose();
+                if (compactWorkspace) drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED, GravityCompat.END);
+            }
+
+            private float previousOffset;
+            private int state;
+            @Override public void onDrawerStateChanged(int newState) { state = newState; }
+            @Override public void onDrawerSlide(View drawerView, float offset) {
+                if (compactWorkspace && state == DrawerLayout.STATE_SETTLING && offset != previousOffset) {
+                    drawerLayout.closing = offset < previousOffset && offset > 0;
+                }
+                previousOffset = offset;
+                if (offset == 0f) drawerPanel.cancelPendingClose();
+            }
+
+            @Override
             public void onDrawerOpened(View drawerView) {
+                drawerOpening = true;
+                drawerLayout.closing = false;
                 refreshDrawerPower();
                 refreshLiveRuntimeIdentity();
             }
@@ -446,7 +498,9 @@ public class TerminalActivity extends ComponentActivity {
                 drawerWidth,
                 DrawerLayout.LayoutParams.MATCH_PARENT,
                 GravityCompat.END);
+        drawerPanel.wrapControlsForShortWindows();
         drawerLayout.addView(drawerPanel, drawerLp);
+        layoutWorkspaceChrome();
 
         setContentView(drawerLayout);
 
@@ -463,8 +517,7 @@ public class TerminalActivity extends ComponentActivity {
             int targetBottomPadding = MobileAuxiliaryKeyBar.calculateTargetBottomPadding(
                     imeInsets.bottom, navBars.bottom);
             int displayHeight = getResources().getDisplayMetrics().heightPixels;
-            int availableRootHeight = isInMultiWindowMode() && v.getHeight() > 0
-                    ? v.getHeight() : displayHeight;
+            int availableRootHeight = v.getHeight() > 0 ? v.getHeight() : displayHeight;
             boolean collapseAuxBar = shouldCollapseAuxiliaryBarForViewport(
                     availableRootHeight,
                     statusBarAndCutoutInsets.top,
@@ -472,16 +525,20 @@ public class TerminalActivity extends ComponentActivity {
                     dpToPx(64),
                     dpToPx(96));
             boolean terminalActive = terminalView != null && terminalView.getVisibility() == View.VISIBLE;
-            boolean showAuxBar = terminalActive && !collapseAuxBar;
+            int safeHeight = availableRootHeight - statusBarAndCutoutInsets.top - targetBottomPadding;
+            int measuredWidth = v.getWidth() > 0 ? v.getWidth() : getResources().getDisplayMetrics().widthPixels;
+            if (compactWorkspace) updateDockForSafeViewport(terminalActive, safeHeight, measuredWidth-leftInset-rightInset);
+            boolean showAuxBar = showWorkspaceRail(terminalActive, insets.isVisible(WindowInsetsCompat.Type.ime()),
+                    railPinned, collapseAuxBar || (compactWorkspace && dockPlacement != DockPlacement.BOTTOM), compactWorkspace);
             auxiliaryKeyBar.setVisibility(showAuxBar ? View.VISIBLE : View.GONE);
             v.setPadding(leftInset, statusBarAndCutoutInsets.top, rightInset,
-                    showAuxBar ? 0 : targetBottomPadding);
+                    compactWorkspace || !showAuxBar ? targetBottomPadding : 0);
             if (showAuxBar) {
                 auxiliaryKeyBar.setPadding(
                         auxiliaryKeyBar.getPaddingLeft(),
                         auxiliaryKeyBar.getPaddingTop(),
                         auxiliaryKeyBar.getPaddingRight(),
-                        targetBottomPadding);
+                        compactWorkspace ? 0 : targetBottomPadding);
             }
             if (terminalView != null) terminalView.scrollToBottomIfFollowing();
             return insets;
@@ -807,6 +864,214 @@ public class TerminalActivity extends ComponentActivity {
         recoverControlOnForeground();
     }
 
+    static boolean showWorkspaceRail(boolean active, boolean ime, boolean pinned, boolean crowded, boolean compact) {
+        return active && !crowded && (!compact || ime || pinned);
+    }
+
+    private void layoutWorkspaceChrome() {
+        if (workspaceDock == null) {
+            workspaceDock = new LinearLayout(this);
+            workspaceDock.setOrientation(LinearLayout.HORIZONTAL);
+            workspaceDock.setBaselineAligned(false);
+            workspaceDock.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            sideSessionButton = new Button(this);
+            OeLegacyViewStyle.action(sideSessionButton, ButtonSize.COMPACT);
+            sideSessionButton.setText("≡");
+            sideSessionButton.setFocusableInTouchMode(false);
+            sideSessionButton.setOnClickListener(v -> setDrawerOpen(!drawerOpening));
+            workspaceDock.addOnLayoutChangeListener((view,l,t,r,b,ol,ot,oright,ob) -> {
+                if (r - l != oright - ol && r > l && compactWorkspace && dockPlacement == DockPlacement.BOTTOM) {
+                    // A long custom title must not consume the last reachable key at 200% text.
+                    floatingSessionChip.setMaxWidth(Math.max(dpToPx(48), Math.min(dpToPx(180), (r-l)/2)));
+                }
+            });
+        }
+        if (tinyWindowAction != View.NO_ID) {
+            ViewCompat.removeAccessibilityAction(terminalView, tinyWindowAction);
+            tinyWindowAction = View.NO_ID;
+        }
+        dockPlacement = null;
+        rootLayout.setOrientation(LinearLayout.VERTICAL);
+        contentArea.setLayoutParams(new LinearLayout.LayoutParams(-1,0,1f));
+        workspaceDock.setVisibility(View.VISIBLE);
+        for (View view : new View[]{floatingSessionChip, auxiliaryKeyBar, sideSessionButton, workspaceDock}) {
+            if (view.getParent() instanceof android.view.ViewGroup parent) parent.removeView(view);
+        }
+        contentArea.setTouchDelegate(null);
+        auxiliaryKeyBar.setWorkspaceRailEnabled(compactWorkspace);
+        auxiliaryKeyBar.setPadding(0, 0, 0, 0);
+        floatingSessionChip.setMaxWidth(dpToPx(180));
+        floatingSessionChip.setMinHeight(compactWorkspace ? dpToPx(48) : 0);
+        floatingSessionChip.setMinWidth(compactWorkspace ? dpToPx(48) : 0);
+        if (compactWorkspace) {
+            // Rightmost safe-area slot, outside the VT grid. Never covers the prompt or cursor.
+            workspaceDock.addView(auxiliaryKeyBar, new LinearLayout.LayoutParams(0, -2, 1f));
+            workspaceDock.addView(floatingSessionChip, new LinearLayout.LayoutParams(-2, -2));
+            sideSessionButton.setVisibility(View.GONE);
+            workspaceDock.addView(sideSessionButton, new LinearLayout.LayoutParams(dpToPx(48),dpToPx(48)));
+            rootLayout.addView(workspaceDock, new LinearLayout.LayoutParams(-1, -2));
+            floatingSessionChip.setAlpha(1f);
+        } else {
+            FrameLayout.LayoutParams chip = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+            chip.topMargin = dpToPx(8); chip.setMarginEnd(dpToPx(8));
+            contentArea.addView(floatingSessionChip, chip);
+            rootLayout.addView(auxiliaryKeyBar, new LinearLayout.LayoutParams(-1, -2));
+        }
+        railPinButton.setVisibility(compactWorkspace ? View.VISIBLE : View.GONE);
+        railPinButton.setText(railPinned ? R.string.terminal_rail_unpin : R.string.terminal_rail_pin);
+        chromeModeButton.setText(compactWorkspace ? R.string.terminal_workspace_classic : R.string.terminal_workspace_modern);
+        drawerPanel.setWorkspaceChrome(compactWorkspace);
+        drawerLayout.setDrawerLockMode(compactWorkspace && !drawerOpening ? DrawerLayout.LOCK_MODE_LOCKED_CLOSED
+                : DrawerLayout.LOCK_MODE_UNLOCKED, GravityCompat.END);
+        updateSessionChip(multiManager == null || instanceId == null ? null : multiManager.getActiveSession(instanceId));
+        ViewCompat.requestApplyInsets(rootLayout);
+    }
+
+    /** Reflow only across geometry boundaries; the body keeps every safe pixel of height in
+     * a compressed window. If even a side target cannot fit, the system Menu key, accessibility
+     * action and dismissing the IME remain available. Do not invent a sub-48dp touch target. */
+    private void updateDockForSafeViewport(boolean active, int safeHeight, int safeWidth) {
+        DockPlacement next = safeHeight >= dpToPx(144) ? DockPlacement.BOTTOM
+                : safeHeight >= dpToPx(48) && safeWidth >= dpToPx(96) ? DockPlacement.SIDE : DockPlacement.INPUT_ONLY;
+        if (next != dockPlacement) {
+            dockPlacement = next;
+            boolean side = next == DockPlacement.SIDE;
+            rootLayout.setOrientation(side ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            contentArea.setLayoutParams(side ? new LinearLayout.LayoutParams(0,-1,1f)
+                    : new LinearLayout.LayoutParams(-1,0,1f));
+            workspaceDock.setLayoutParams(side ? new LinearLayout.LayoutParams(dpToPx(48),-1)
+                    : new LinearLayout.LayoutParams(-1,-2));
+            workspaceDock.setGravity(side ? Gravity.TOP | Gravity.END : Gravity.END | Gravity.CENTER_VERTICAL);
+        }
+        workspaceDock.setVisibility(active && next != DockPlacement.INPUT_ONLY ? View.VISIBLE : View.GONE);
+        sideSessionButton.setVisibility(active && next == DockPlacement.SIDE ? View.VISIBLE : View.GONE);
+        floatingSessionChip.setVisibility(active && next == DockPlacement.BOTTOM ? View.VISIBLE : View.GONE);
+        boolean needAction = active && next == DockPlacement.INPUT_ONLY;
+        if (needAction && tinyWindowAction == View.NO_ID) {
+            tinyWindowAction = ViewCompat.addAccessibilityAction(terminalView, getString(R.string.terminal_tiny_open),
+                    (view,args) -> { openFromTinyWindow(); return true; });
+        } else if (!needAction && tinyWindowAction != View.NO_ID) {
+            ViewCompat.removeAccessibilityAction(terminalView,tinyWindowAction);
+            tinyWindowAction = View.NO_ID;
+        }
+    }
+
+    private void openFromTinyWindow() {
+        // Only this explicit menu action dismisses IME. Resizing the window never dismisses it here.
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && terminalView.getWindowToken() != null) imm.hideSoftInputFromWindow(terminalView.getWindowToken(),0);
+        setDrawerOpen(true);
+    }
+
+    @Override public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_MENU && compactWorkspace
+                && dockPlacement == DockPlacement.INPUT_ONLY && terminalView.getVisibility() == View.VISIBLE
+                && !event.isCanceled() && event.hasNoModifiers()) {
+            openFromTinyWindow();
+            return true;
+        }
+        return super.onKeyUp(keyCode,event);
+    }
+
+    /** A named native click target: touch, keyboard and accessibility all enter performClick. */
+    private final class SessionChip extends androidx.appcompat.widget.AppCompatTextView {
+        SessionChip() { super(TerminalActivity.this); }
+        @Override public boolean performClick() { return super.performClick(); }
+        private float x, y;
+        private boolean tracking;
+        @Override public boolean onTouchEvent(android.view.MotionEvent e) {
+            if (!compactWorkspace) return super.onTouchEvent(e);
+            switch (e.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    x = e.getX(); y = e.getY(); tracking = true; setPressed(true); return true;
+                case android.view.MotionEvent.ACTION_UP:
+                    setPressed(false);
+                    if (!tracking) return true;
+                    tracking = false;
+                    float dx = e.getX() - x, dy = e.getY() - y;
+                    int slop = android.view.ViewConfiguration.get(TerminalActivity.this).getScaledTouchSlop();
+                    if (Math.abs(dx) > 2 * slop && Math.abs(dx) > Math.abs(dy)) {
+                        int direction = dx < 0 ? 1 : -1;
+                        selectAdjacent(getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -direction : direction);
+                    } else if (Math.max(Math.abs(dx), Math.abs(dy)) <= slop) performClick();
+                    return true;
+                case android.view.MotionEvent.ACTION_POINTER_DOWN:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    tracking = false; setPressed(false); return true;
+                default: return true;
+            }
+        }
+    }
+
+    /** During close the revealed workspace handles new touches immediately. A gesture already
+     * owned by the drawer, or starting on the visible panel, still belongs to DrawerLayout. */
+    static final class WorkspaceDrawer extends DrawerLayout {
+        boolean closing;
+        private boolean passThrough;
+        WorkspaceDrawer(android.content.Context context) { super(context); }
+
+        @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                passThrough = false;
+                if (closing && getChildCount() == 2) {
+                    View panel = getChildAt(1);
+                    float x = event.getX(), y = event.getY();
+                    passThrough = x < panel.getLeft() || x >= panel.getRight()
+                            || y < panel.getTop() || y >= panel.getBottom();
+                }
+            }
+            if (!passThrough) return super.dispatchTouchEvent(event);
+            View workspace = getChildAt(0);
+            android.view.MotionEvent local = android.view.MotionEvent.obtain(event);
+            try {
+                local.offsetLocation(-workspace.getLeft(), -workspace.getTop());
+                return workspace.dispatchTouchEvent(local);
+            } finally {
+                local.recycle();
+                if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                    passThrough = false;
+                }
+            }
+        }
+    }
+
+    private void setDrawerOpen(boolean open) {
+        if (drawerLayout == null) return;
+        drawerOpening = open;
+        drawerLayout.closing = !open && compactWorkspace && drawerLayout.isDrawerVisible(GravityCompat.END);
+        boolean animate = !io.github.nyzeep.orchestella.ui.oe3.motion.Oe3MotionSystem.INSTANCE.isReducedMotion(this);
+        if (open) {
+            drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED, GravityCompat.END);
+            refreshLiveRuntimeIdentity();
+            drawerPanel.refresh();
+            drawerLayout.openDrawer(GravityCompat.END, animate);
+        } else {
+            drawerPanel.cancelPendingClose();
+            drawerLayout.closeDrawer(GravityCompat.END, animate);
+        }
+    }
+
+    private TerminalSessionInstance adjacentSession(int delta) {
+        if (!compactWorkspace || multiManager == null || instanceId == null) return null;
+        var list = multiManager.listSessions(instanceId);
+        int from = list.indexOf(multiManager.getActiveSession(instanceId));
+        int to = from + delta;
+        return from >= 0 && to >= 0 && to < list.size() ? list.get(to) : null;
+    }
+
+    private void selectAdjacent(int delta) {
+        TerminalSessionInstance target = adjacentSession(delta);
+        if (target != null) selectSession(target);
+    }
+
+    private void selectSession(TerminalSessionInstance target) {
+        if (!target.getInstanceId().equals(instanceId)
+                || !multiManager.switchActiveSession(instanceId, target.getSessionId())) return;
+        switchToSessionUi(target);
+        setDrawerOpen(false);
+    }
+
     static boolean shouldCollapseAuxiliaryBarForViewport(
             int rootHeightPx,
             int topInsetPx,
@@ -858,6 +1123,7 @@ public class TerminalActivity extends ComponentActivity {
     @Override
     protected void onPause() {
         terminalResumed = false;
+        if (drawerPanel != null) drawerPanel.cancelPendingClose();
         if (terminalView != null) terminalView.setBellForeground(false);
         if (pasteConfirmation != null) pasteConfirmation.dismiss();
         super.onPause();
@@ -906,6 +1172,7 @@ public class TerminalActivity extends ComponentActivity {
                 session = null;
                 sessionRuntimeIdentity = null;
                 floatingSessionChip.setVisibility(View.GONE);
+                if (compactWorkspace && workspaceDock != null) workspaceDock.setVisibility(View.GONE);
                 stickyStateMachine.reset();
                 if (terminalView != null) {
                     terminalView.setTerminalInputEnabled(false);
@@ -1024,6 +1291,7 @@ public class TerminalActivity extends ComponentActivity {
 
     private void updateRuntimeIdentity(InstanceLifecycle.Instance instance,
             PersistentTerminalSessionPool.SessionHolder holder, boolean consoleConnected) {
+        drawerPanel.setDistroId(instance != null && instance.distro() != null ? instance.distro().id() : null);
         ExecutionSession owner = holder != null && holder.hasOwner() ? holder.rawSession() : null;
         ExecutionStrategyPresentation.RuntimeIdentity identity = ExecutionStrategyPresentation.forInstance(instance, owner);
         String label = identity.getLabel();
@@ -1086,13 +1354,19 @@ public class TerminalActivity extends ComponentActivity {
             terminalView.setVisibility(View.VISIBLE);
         }
         if (auxiliaryKeyBar != null) {
-            auxiliaryKeyBar.setVisibility(View.VISIBLE);
+            if (!compactWorkspace) auxiliaryKeyBar.setVisibility(View.VISIBLE);
         }
         if (rootLayout != null) {
             ViewCompat.requestApplyInsets(rootLayout);
         }
         if (floatingSessionChip != null) {
-            floatingSessionChip.setVisibility(View.VISIBLE);
+            floatingSessionChip.setVisibility(!compactWorkspace || dockPlacement == null || dockPlacement == DockPlacement.BOTTOM
+                    ? View.VISIBLE : View.GONE);
+            if (compactWorkspace && workspaceDock != null) {
+                // Rebinding a live instance must not wait one frame for another inset dispatch.
+                workspaceDock.setVisibility(dockPlacement == DockPlacement.INPUT_ONLY ? View.GONE : View.VISIBLE);
+                sideSessionButton.setVisibility(dockPlacement == DockPlacement.SIDE ? View.VISIBLE : View.GONE);
+            }
         }
 
         TerminalSessionInstance selected = null;
@@ -1241,6 +1515,7 @@ public class TerminalActivity extends ComponentActivity {
         }
         if (floatingSessionChip != null) {
             floatingSessionChip.setVisibility(View.GONE);
+            if (compactWorkspace && workspaceDock != null) workspaceDock.setVisibility(View.GONE);
         }
 
         btnOfflineAction.setVisibility(View.VISIBLE);
@@ -1304,6 +1579,7 @@ public class TerminalActivity extends ComponentActivity {
         }
         if (floatingSessionChip != null) {
             floatingSessionChip.setVisibility(View.GONE);
+            if (compactWorkspace && workspaceDock != null) workspaceDock.setVisibility(View.GONE);
         }
         tvOfflineTitle.setText(title);
         tvOfflineMessage.setText(message);
@@ -1833,24 +2109,46 @@ public class TerminalActivity extends ComponentActivity {
                 terminalView.replaceTranscript(targetSession.getTranscript());
             }
         }
-        terminalView.post(() -> {
-            terminalView.scrollToBottom();
-            terminalView.requestTerminalFocus();
-        });
+        terminalView.requestTerminalFocus();
+        terminalView.post(terminalView::scrollToBottom);
         if (drawerPanel != null) {
             drawerPanel.refresh();
         }
+    }
+
+    /** Not an extra touch target: the whole chip remains a single named button. */
+    private static final class SessionOrdinal extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint paint;
+        private final String label;
+        SessionOrdinal(TextView chip, String label) {
+            this.label = "  " + label;
+            paint = new android.graphics.Paint(chip.getPaint());
+            paint.setColor(chip.getCurrentTextColor());
+            setBounds(0, 0, (int) Math.ceil(paint.measureText(this.label)),
+                    (int) Math.ceil(paint.descent() - paint.ascent()));
+        }
+        @Override public void draw(android.graphics.Canvas canvas) {
+            canvas.drawText(label, getBounds().left, getBounds().top - paint.ascent(), paint);
+        }
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(android.graphics.ColorFilter filter) { paint.setColorFilter(filter); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
     }
 
     private void updateSessionChip(TerminalSessionInstance selected) {
         if (floatingSessionChip == null) {
             return;
         }
-        int count = 1;
+        int count = 1, position = -1;
         if (multiManager != null && instanceId != null) {
-            count = multiManager.listSessions(instanceId).size();
+            var sessions = multiManager.listSessions(instanceId);
+            count = sessions.size();
+            position = selected == null ? -1 : sessions.indexOf(selected);
         }
         String title = selected != null ? selected.getTitle() : getString(R.string.terminal_chip_label, count);
+        // Keep the custom name stable; ordinal is a trailing visual badge, not a second touch target.
+        String ordinal = position < 0 || !compactWorkspace ? null :
+                getString(R.string.terminal_workspace_number, position + 1, count);
         String status = terminalConnected ? bridgeStatus : getString(R.string.terminal_connection_disconnected);
         String action = status.isEmpty()
                 ? getString(R.string.terminal_chip_content_desc, count)
@@ -1864,10 +2162,21 @@ public class TerminalActivity extends ComponentActivity {
             floatingSessionChip.setContentDescription(getString(R.string.terminal_chip_runtime_content_desc,
                     sessionRuntimeIdentity.getLabel(), title, action));
         }
-        floatingSessionChip.setAlpha(0.92f);
+        if (compactWorkspace) {
+            if (ordinal != null) floatingSessionChip.setContentDescription(
+                    floatingSessionChip.getContentDescription() + "，" + ordinal);
+            if (floatingSessionChip.getBackground() instanceof android.graphics.drawable.GradientDrawable face) {
+                face.setStroke(dpToPx(1), themeStore.resolve().getGlow());
+            }
+        }
+        floatingSessionChip.setCompoundDrawablesRelative(null, null, ordinal == null ? null :
+                new SessionOrdinal(floatingSessionChip, ordinal), null);
+        if (sideSessionButton != null) sideSessionButton.setContentDescription(
+                getString(R.string.terminal_side_session, floatingSessionChip.getContentDescription()));
+        floatingSessionChip.setAlpha(compactWorkspace ? 1f : 0.92f);
         if (ui != null) {
             ui.removeCallbacks(dimSessionChip);
-            ui.postDelayed(dimSessionChip, 3000L);
+            if (!compactWorkspace) ui.postDelayed(dimSessionChip, 3000L);
         }
     }
 }

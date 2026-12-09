@@ -299,6 +299,122 @@ class TerminalActivitySettingsTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-mdpi")
+    fun selectingViewBindsBeforeCloseAnimationAndFirstImeCommitGoesToLivePty() {
+        val id = createUmlInstance("full-smp-arm64").id()
+        val manager = MultiTerminalSessionManager.getInstance()
+        manager.createSession(id, "主视图")
+        val target = manager.createSession(id, "合成测试视图")
+        val runtime = TestRuntime(CapabilityMatrix.userModeKernelBaseline())
+        ExecutionSessionRegistry.register(id, runtime)
+        try {
+            Robolectric.buildActivity(TerminalActivity::class.java, terminalIntent(id)).setup().use { controller ->
+                val host = controller.get()
+                val drawer = host.drawer()
+                val width = View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY)
+                val height = View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY)
+                drawer.openDrawer(GravityCompat.END, false)
+                drawer.measure(width, height)
+                drawer.layout(0, 0, 360, 800)
+                shadowOf(Looper.getMainLooper()).idle()
+                val rows = ArrayList<View>()
+                drawer.getChildAt(1).findViewsWithText(rows, "切换到会话 " + target.title, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                val holder = requireNotNull(PersistentTerminalSessionPool.getInstance().getHolder(id))
+                val editor = requireNotNull(host.attachedTerminalView(holder))
+                val before = runtime.acceptedInput.size()
+                assertTrue(rows.single().performClick())
+                // Deliberately do not advance the main looper/settling drawer.
+                assertEquals(target.sessionId, manager.getActiveSession(id).sessionId)
+                assertTrue(target.screenModel === holder.screenModel)
+                assertTrue("IME target should be focused before drawer settles", editor.isFocused)
+                assertTrue(editor.onCreateInputConnection(android.view.inputmethod.EditorInfo())!!.commitText("界", 1))
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                val first = "界".toByteArray(Charsets.UTF_8)
+                while (runtime.acceptedInput.size() < before + first.size && System.nanoTime() < deadline) Thread.sleep(1)
+                assertTrue(runtime.acceptedInput.toByteArray().drop(before).toByteArray().contentEquals(first))
+            }
+        } finally {
+            ExecutionSessionRegistry.unregister(id,runtime)
+            manager.closeAllSessions(id)
+            runtime.close()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h320dp-mdpi")
+    fun extremeImeHeightReclaimsDockRowAndKeepsInputAndAnHonestSessionEntry() {
+        val id = createUmlInstance("full-smp-arm64").id()
+        val runtime = TestRuntime(CapabilityMatrix.userModeKernelBaseline())
+        ExecutionSessionRegistry.register(id,runtime)
+        try {
+            Robolectric.buildActivity(TerminalActivity::class.java,terminalIntent(id)).setup().use { c ->
+                val host=c.get()
+                val drawer=host.drawer()
+                val root=drawer.getChildAt(0) as android.widget.LinearLayout
+                val editor=requireNotNull(host.attachedTerminalView(PersistentTerminalSessionPool.getInstance().getHolder(id)))
+                val w=View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY)
+                val h=View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY)
+                fun size(ime: Int) {
+                    drawer.measure(w,h);drawer.layout(0,0,360,320)
+                    val insets=WindowInsetsCompat.Builder().setInsets(WindowInsetsCompat.Type.statusBars(),Insets.of(0,20,0,0))
+                        .setInsets(WindowInsetsCompat.Type.ime(),Insets.of(0,0,0,ime))
+                        .setVisible(WindowInsetsCompat.Type.ime(),ime>0).build()
+                    ViewCompat.dispatchApplyWindowInsets(root,insets)
+                    drawer.measure(w,h);drawer.layout(0,0,360,320)
+                }
+                // Canvas and the hidden classic TextView use different real font metrics.
+                // Observe the selected renderer's own row metric; do not infer it from a hidden view.
+                val rowHeight=ModernTerminalView::class.java.getDeclaredMethod("activeLineHeight").apply {
+                    isAccessible=true
+                }.invoke(editor) as Int
+                size(220) // 80dp safe: share width, not the last 48dp of height.
+                assertEquals(80,editor.height)
+                assertTrue("visible height="+editor.height+" selected glyph row="+rowHeight,editor.height>=rowHeight)
+                val matches=ArrayList<View>()
+                root.findViewsWithText(matches,"紧凑会话入口",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                val handle=matches.single()
+                val hr=Rect();val tr=Rect()
+                assertTrue(handle.getGlobalVisibleRect(hr) && editor.getGlobalVisibleRect(tr))
+                assertTrue(hr.width()>=48 && hr.height()>=48 && !Rect.intersects(hr,tr))
+                size(266) // only 34dp: do not claim a fictitious 48dp physical target.
+                assertEquals(34,editor.height)
+                assertTrue("visible height="+editor.height+" selected glyph row="+rowHeight,editor.height>=rowHeight)
+                assertEquals(360,editor.width)
+                assertFalse("side handle is not on screen",handle.isShown)
+                val connection=editor.onCreateInputConnection(android.view.inputmethod.EditorInfo())!!
+                val before=runtime.acceptedInput.size()
+                assertTrue(connection.commitText("a",1))
+                val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(2)
+                while(runtime.acceptedInput.size()==before && System.nanoTime()<deadline) Thread.sleep(1)
+                assertEquals(listOf('a'.code.toByte()),runtime.acceptedInput.toByteArray().drop(before))
+                val openAction=editor.createAccessibilityNodeInfo().actionList.single {
+                    it.label?.toString()=="收起键盘并打开会话列表"
+                }
+                assertTrue(editor.performAccessibilityAction(openAction.id,null))
+                drawer.closeDrawer(GravityCompat.END,false)
+                assertTrue(host.onKeyUp(android.view.KeyEvent.KEYCODE_MENU,
+                    android.view.KeyEvent(android.view.KeyEvent.ACTION_UP,android.view.KeyEvent.KEYCODE_MENU)))
+                drawer.closeDrawer(GravityCompat.END,false)
+                size(60) // roomy IME: return to a contiguous one-row dock.
+                val dock=handle.parent as android.widget.LinearLayout
+                val rail=(0 until dock.childCount).map { dock.getChildAt(it) }.filterIsInstance<MobileAuxiliaryKeyBar>().single()
+                val chip=(0 until dock.childCount).map { dock.getChildAt(it) }.single { it!==rail && it!==handle }
+                // The real chip may measure taller than 48 (font padding); the sibling row is not additive.
+                assertTrue(rail.isShown && chip.isShown)
+                assertEquals(48,rail.height)
+                assertEquals(maxOf(chip.height,rail.height),dock.height)
+                assertEquals(240,editor.height+dock.height)
+                assertEquals(editor.bottom+root.paddingTop,dock.top)
+                assertFalse("side handle is not on screen",handle.isShown)
+            }
+        } finally {
+            ExecutionSessionRegistry.unregister(id,runtime)
+            MultiTerminalSessionManager.getInstance().closeAllSessions(id)
+            runtime.close()
+        }
+    }
+
     private fun terminalIntent(instanceId: String?): Intent =
         Intent(ApplicationProvider.getApplicationContext(), TerminalActivity::class.java)
             .putExtra("instanceId", instanceId)
@@ -354,7 +470,8 @@ class TerminalActivitySettingsTest {
         override fun kernelProfile() = profile
         override fun umlGpuRuntimeVerdict() = gpuVerdict
         override fun waitFor() = 0
-        override fun terminalInput() = ByteArrayOutputStream()
+        val acceptedInput = ByteArrayOutputStream()
+        override fun terminalInput() = acceptedInput
         override fun terminalOutput() = console
         override fun controlInput() = ByteArrayOutputStream()
         override fun controlOutput() = InputStream.nullInputStream()

@@ -105,6 +105,16 @@ public final class TerminalScreenModel {
     }
 
     /** True after this stream's first complete integrated prompt. */
+    /** Read on explicit chrome refresh, never during a render pass. */
+    public record ReportedShellStatus(boolean executing, Integer exitCode) {
+        static final ReportedShellStatus UNKNOWN = new ReportedShellStatus(false, null);
+    }
+
+    public synchronized ReportedShellStatus reportedShellStatus() {
+        return screen != primary || commandTranscript == null || !commandTranscript.enabled()
+                ? ReportedShellStatus.UNKNOWN : commandTranscript.reportedShellStatus();
+    }
+
     public synchronized boolean hasObservedShellPrompt() { return shellPromptObserved; }
 
     /** Local visible-history action; no cursor reset, process input or shell history mutation. */
