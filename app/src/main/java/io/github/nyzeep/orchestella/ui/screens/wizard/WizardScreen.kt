@@ -195,6 +195,7 @@ fun WizardScreen(
                 locked = state.isCreating,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .testTag("wizard:step-strip")
                     .padding(
                         start = Oe3Spacing.pageInset,
                         end = Oe3Spacing.pageInset,
@@ -203,7 +204,7 @@ fun WizardScreen(
             )
 
             BoxWithConstraints(
-                modifier = Modifier
+                modifier = Modifier.testTag("wizard:viewport")
                     .fillMaxWidth()
                     .weight(1f),
             ) {
@@ -332,7 +333,7 @@ fun WizardScreen(
                         else -> controller.startCreation()
                     }
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag("wizard:footer"),
             )
         }
     }
@@ -447,41 +448,43 @@ fun WizardStepIndicator(
     locked: Boolean = false,
 ) {
     val colors = Oe3ThemeValues.colors
-    OeWorkspaceControlCapsule(modifier = modifier) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = Oe3Spacing.lg, vertical = Oe3Spacing.xs)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
-            repeat(totalSteps) { index ->
-                val position = index + 1
-                val fill = when {
-                    position == stepIndex -> colors.primary.oe3Color()
-                    position < stepIndex -> colors.primaryContainer.oe3Color()
-                    else -> colors.surfaceHigh.oe3Color()
-                }
-                Column(Modifier.weight(1f).heightIn(min = 48.dp)
-                    .then(if (position < stepIndex && !locked) Modifier.clickable(role = Role.Button) { onReturn(index) } else Modifier)
-                    .semantics { contentDescription = "$position/4 " + WizardDecisionFlow.labels[index] },
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                Text(if (LocalDensity.current.fontScale > 1.35f) position.toString()
-                    else listOf("发行版", "资源", "存储", "确认")[index], style = Oe3Typography.style(Oe3TextRole.Caption),
-                    color = colors.onSurface.oe3Color())
-                Spacer(Modifier.height(Oe3Spacing.xxs))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(Oe3Shapes.pill)
-                        .background(fill),
-                )
+    // Foreground alone measures the strip. The L0 fillMaxSize backplate cannot claim the page.
+    Box(modifier) {
+        OeWorkspaceControlCapsule(Modifier.matchParentSize()) {}
+        Column(Modifier.fillMaxWidth().padding(horizontal = Oe3Spacing.lg, vertical = Oe3Spacing.xs)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
+                repeat(totalSteps) { index ->
+                    val position = index + 1
+                    val fill = when {
+                        position == stepIndex -> colors.primary.oe3Color()
+                        position < stepIndex -> colors.primaryContainer.oe3Color()
+                        else -> colors.surfaceHigh.oe3Color()
+                    }
+                    Column(Modifier.weight(1f).heightIn(min = 48.dp)
+                        .then(if (position < stepIndex && !locked) Modifier.clickable(role = Role.Button) { onReturn(index) } else Modifier)
+                        .semantics { contentDescription = "$position/4 " + WizardDecisionFlow.labels[index] },
+                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                        Text(if (LocalDensity.current.fontScale > 1.35f) position.toString()
+                            else listOf("发行版", "资源", "存储", "确认")[index], style = Oe3Typography.style(Oe3TextRole.Caption),
+                            color = colors.onSurface.oe3Color())
+                        Spacer(Modifier.height(Oe3Spacing.xxs))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(Oe3Shapes.pill)
+                                .background(fill),
+                        )
+                    }
                 }
             }
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Text(
+                text = stringResource(R.string.wizard_step_indicator, stepIndex, totalSteps, stepName),
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.onSurfaceVariant.oe3Color(),
+            )
         }
-        Spacer(Modifier.height(Oe3Spacing.xs))
-        Text(
-            text = stringResource(R.string.wizard_step_indicator, stepIndex, totalSteps, stepName),
-            style = Oe3Typography.style(Oe3TextRole.Caption),
-            color = colors.onSurfaceVariant.oe3Color(),
-        )
-    }
     }
 }
 
