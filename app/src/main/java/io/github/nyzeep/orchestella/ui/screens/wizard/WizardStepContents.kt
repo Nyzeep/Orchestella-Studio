@@ -1,5 +1,12 @@
 package io.github.nyzeep.orchestella.ui.screens.wizard
 
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.heightIn
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GlassTabs
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -98,18 +105,13 @@ fun StorageStepContent(
     controller: WizardScreenModel,
     onPickSharedDir: () -> Unit,
 ) {
-    ExecutionStrategyCard(state = state, controller = controller)
-    WizardAvfCard(state = state, controller = controller)
-
     DistroSelectionCard(
         options = state.storage.distroOptions,
         selectedId = state.storage.selectedDistroId,
         onSelect = controller::selectDistro,
     )
-
-    StorageQuotaCard(state = state, controller = controller)
-
-    SharedDirectoryCard(state = state, onPickSharedDir = onPickSharedDir)
+    CapabilityIntersectionCard(state)
+    ExecutionStrategyCard(state = state, controller = controller)
 }
 
 /** 步骤 1 顶部：AVF 平台预检卡（结论行默认收起，详情可展开）。 */
@@ -195,7 +197,7 @@ private fun WizardAvfCard(state: WizardUiState, controller: WizardScreenModel) {
                     Text(
                         text = "启动验证与回退",
                         style = Oe3Typography.style(Oe3TextRole.Caption),
-                        color = colors.primary.oe3Color(),
+                        color = colors.onSurface.oe3Color(),
                     )
                     Spacer(Modifier.height(Oe3Spacing.xxs))
                     Text(
@@ -217,6 +219,7 @@ private fun DistroSelectionCard(
     onSelect: (String) -> Unit,
 ) {
     val colors = Oe3ThemeValues.colors
+    var choosing by rememberSaveable { mutableStateOf(false) }
     Oe3Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -229,7 +232,8 @@ private fun DistroSelectionCard(
         )
         Spacer(Modifier.height(Oe3Spacing.sm))
         val tileShape = RoundedCornerShape(Oe3Shapes.sm)
-        options.forEachIndexed { index, option ->
+        val visible = if (choosing) options else options.filter { it.id == selectedId }
+        visible.forEachIndexed { index, option ->
             val selected = option.id == selectedId
             Row(
                 modifier = Modifier
@@ -242,7 +246,11 @@ private fun DistroSelectionCard(
                             colors.surfaceHigh.oe3Color()
                         },
                     )
-                    .clickable(role = Role.Button) { onSelect(option.id) }
+                    .heightIn(min = 48.dp)
+                    .clickable(role = Role.Button) {
+                        if (choosing) onSelect(option.id)
+                        choosing = !choosing
+                    }
                     .padding(Oe3Spacing.sm)
                     .semantics { this.selected = selected },
                 verticalAlignment = Alignment.CenterVertically,
@@ -258,15 +266,11 @@ private fun DistroSelectionCard(
                         text = option.name,
                         style = Oe3Typography.style(Oe3TextRole.BodyStrong),
                         color = colors.onSurface.oe3Color(),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = option.tag,
                         style = Oe3Typography.style(Oe3TextRole.Caption),
                         color = colors.onSurfaceVariant.oe3Color(),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (selected) {
@@ -278,10 +282,12 @@ private fun DistroSelectionCard(
                     )
                 }
             }
-            if (index != options.lastIndex) {
+            if (index != visible.lastIndex) {
                 Spacer(Modifier.height(Oe3Spacing.xs))
             }
         }
+        Oe3Button(text = if (choosing) "收起发行版列表" else "更换发行版", onClick = { choosing = !choosing },
+            style = Oe3ButtonStyle.Text, modifier = Modifier.testTag("wizard:change-distro"))
         val selectedOption = options.firstOrNull { it.id == selectedId }
         if (selectedOption != null) {
             Spacer(Modifier.height(Oe3Spacing.sm))
@@ -297,6 +303,9 @@ private fun DistroSelectionCard(
 /** 存储配额卡：可用空间读数、预设胶囊、自定义输入、预检结论、共享目录开关。 */
 @Composable
 private fun StorageQuotaCard(state: WizardUiState, controller: WizardScreenModel) {
+    val fieldFocus = remember { FocusRequester() }
+    val attempts = LocalWizardValidationAttempt.current
+    LaunchedEffect(attempts) { if (attempts > 0 && state.storage.gate == StorageGate.InvalidInput) fieldFocus.requestFocus() }
     val colors = Oe3ThemeValues.colors
     Oe3Card(
         modifier = Modifier
@@ -317,7 +326,7 @@ private fun StorageQuotaCard(state: WizardUiState, controller: WizardScreenModel
         Text(
             text = stringResource(
                 R.string.wizard_storage_available,
-                String.format(Locale.US, "%.1f GB", state.storage.availableGb),
+                if (state.storage.budgetKnown) String.format(Locale.US, "%.1f GiB", state.storage.availableGb) else "未知",
             ),
             style = Oe3Typography.style(Oe3TextRole.Body),
             color = colors.onSurface.oe3Color(),
@@ -349,9 +358,23 @@ private fun StorageQuotaCard(state: WizardUiState, controller: WizardScreenModel
             enabled = !state.isCreating,
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("wizard:disk-input"),
+                .wizardEditingFocus("disk", fieldFocus).testTag("wizard:disk-input"),
         )
-        StorageWarning(state = state)
+        if (state.storage.budgetKnown) StorageWarning(state = state)
+        else Oe3Button(text = "重新检查存储预算", onClick = controller::revalidateStorage)
+        if (state.storage.diskSizeGb < state.storage.minimumDiskGb) {
+            val min = state.storage.minimumDiskGb
+            Oe3Button(text = "调整为最低 ${min} GiB", onClick = { controller.selectDiskPreset(min) })
+        }
+        val gate = state.storage.gate
+        if (gate == StorageGate.InvalidInput) SummaryLine("支持范围：2 至 64 GiB 整数。")
+        if (state.storage.budgetKnown && gate is StorageGate.InsufficientSpace) {
+            val smaller = state.storage.recoveryDiskGb
+            val gap = String.format(Locale.US, "%.2f GiB", gate.requiredGb - gate.availableGb)
+            SummaryLine("还差 $gap。" + if (smaller == null) "请清理宿主空间后重新检查。" else "")
+            if (smaller != null) Oe3Button(text = "调整为 ${smaller} GiB", onClick = { controller.selectDiskPreset(smaller) })
+            Oe3Button(text = "重新检查可用空间", onClick = controller::revalidateStorage)
+        }
     }
 }
 
@@ -415,6 +438,9 @@ private fun SharedDirectoryCard(state: WizardUiState, onPickSharedDir: () -> Uni
             subtitle = stringResource(R.string.wizard_shared_dir_disabled),
             enabled = false,
         )
+        state.sharedDirNotice?.let { SummaryLine(it) }
+        if (state.sharedDirNotice != null && state.storage.sharedDirPath == null)
+            Oe3Button(text = "重新选择目录", onClick = onPickSharedDir)
         if (state.storage.sharedDirPath != null) {
             Spacer(Modifier.height(Oe3Spacing.xs))
             Text(
@@ -436,7 +462,13 @@ private fun SharedDirectoryCard(state: WizardUiState, onPickSharedDir: () -> Uni
 // ---------------------------------------------------------------------------
 
 @Composable
-fun NetworkStepContent(state: WizardUiState, controller: WizardScreenModel) {
+fun NetworkStepContent(state: WizardUiState, controller: WizardScreenModel, onPickSharedDir: () -> Unit = {}) {
+    StorageQuotaCard(state, controller)
+    SharedDirectoryCard(state, onPickSharedDir)
+    SummaryLine(state.availability.reason)
+    SummaryLine("部署输入在提交时核验 SHA-256，已有且校验通过时跳过下载。这里选择的是系统软件包镜像，不会改变根盘下载来源。")
+    if (state.network.testResult == NetworkTestResult.Failed)
+        Oe3Button(text = "联网后重试", onClick = controller::testNetworkConnectivity)
     NetworkDiagnosisCard(state = state, controller = controller)
     MirrorSourceCard(state = state, controller = controller)
 }
@@ -521,19 +553,26 @@ private fun MirrorSourceCard(state: WizardUiState, controller: WizardScreenModel
             color = colors.onSurface.oe3Color(),
         )
         Spacer(Modifier.height(Oe3Spacing.sm))
-        // 镜像源选择：chip 流式换行（宽度自适应，无硬编码断点）。
-        FlowRow(
+        // Exact mirror ordinal remains the model value; entering manual selects the first manual option.
+        val auto = state.network.selectedMirrorOrdinal == 0
+        Oe3GlassTabs(listOf("自动回退", "指定镜像"), if (auto) 0 else 1, { index ->
+            if (index == 0) controller.selectMirror(0) else if (auto) controller.selectMirror(1)
+        })
+        SummaryLine(state.network.mirrorOptions.getOrNull(state.network.selectedMirrorOrdinal).orEmpty())
+        if (!auto) {
+            FlowRow(
             horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
             verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
         ) {
             state.network.mirrorOptions.forEachIndexed { index, name ->
-                Oe3Chip(
+                if (index > 0) Oe3Chip(
                     label = name,
                     selected = index == state.network.selectedMirrorOrdinal,
                     onClick = { controller.selectMirror(index) },
                     enabled = !state.isCreating,
                 )
             }
+        }
         }
         Spacer(Modifier.height(Oe3Spacing.sm))
         Oe3Button(
@@ -593,6 +632,8 @@ internal fun wizardGpuNoteRes(assessment: GpuCapabilityEvaluator.Assessment): In
 
 @Composable
 fun HardwareStepContent(state: WizardUiState, controller: WizardScreenModel) {
+    CapabilityIntersectionCard(state)
+    WizardAvfCard(state, controller)
     val colors = Oe3ThemeValues.colors
     Oe3Card(
         modifier = Modifier
@@ -729,6 +770,16 @@ fun HardwareStepContent(state: WizardUiState, controller: WizardScreenModel) {
             modifier = Modifier.testTag("wizard:zone-badge"),
         )
 
+        state.hardware.hostAvailableRamMb?.let { SummaryLine("宿主探测时可用：$it MiB；建议分配上限：${state.hardware.hostSafeRamMb} MiB。") }
+        if (state.hardware.badge != HardwareBadge.Green) {
+            Oe3Button(text = "恢复建议内存", onClick = controller::recoverRam)
+        }
+        StepperRow(
+            onMinus = { controller.onRamMbChange((state.hardware.ramMb - 256).coerceAtLeast(state.hardware.ramMinMb)) },
+            onPlus = { controller.onRamMbChange((state.hardware.ramMb + 256).coerceAtMost(state.hardware.ramMaxMb)) },
+            enabled = state.hardware.ramEnabled && !state.isCreating,
+            valueLabel = "${state.hardware.ramMb} MiB",
+        )
         if (state.hardware.needsAuthEntry) {
             Spacer(Modifier.height(Oe3Spacing.xs))
             Oe3Button(
@@ -826,6 +877,17 @@ private fun ExecutionStrategyCard(
         }
         if (strategyUi.selectableStrategies.size > 1 || strategyUi.awaitingDefaultPreflight) {
             Spacer(Modifier.height(Oe3Spacing.xs))
+            val choices = strategyUi.selectableStrategies
+            val selected = choices.indexOf(strategyUi.selectedStrategy)
+            BoxWithConstraints {
+            if (choices.size in 2..3 && selected >= 0 && !strategyUi.awaitingDefaultPreflight &&
+                maxWidth / LocalDensity.current.fontScale >= 230.dp && !state.isCreating) {
+                Oe3GlassTabs(labels = choices.map { when (it) {
+                    FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL -> "UML"
+                    FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION -> "AVF"
+                    FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION -> "QEMU"
+                } }, selectedIndex = selected, onSelect = { controller.selectExecutionStrategy(choices[it]) })
+            } else
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
@@ -847,6 +909,7 @@ private fun ExecutionStrategyCard(
                     )
                 }
             }
+        }
         }
         if (hardwareError != null) {
             Spacer(Modifier.height(Oe3Spacing.xs))
@@ -887,8 +950,20 @@ private fun StepperRow(
 // ---------------------------------------------------------------------------
 
 @Composable
-fun StartupStepContent(state: WizardUiState, controller: WizardScreenModel) {
+fun StartupStepContent(state: WizardUiState, controller: WizardScreenModel, showSummary: Boolean = true) {
     CreationProgressPanel(state = state)
+    state.submissionNotice?.let { SummaryLine(it) }
+    if (state.isCreating) {
+        if (state.creation.phase == CreationPhase.CheckingInput) {
+            Oe3Button(text = "取消准备并保留配置", onClick = controller::cancelPreparation)
+        } else if (state.creation.phase == CreationPhase.Fetching || state.creation.phase == CreationPhase.Provisioning) {
+            SummaryLine("此阶段无法主动中止；离开不代表任务已取消。")
+        }
+        return
+    }
+    if (state.creation.phase == CreationPhase.Failed) {
+        Oe3Button(text = "返回修改后重试", onClick = controller::goBack)
+    }
     ExecutionStrategyCard(
         state = state,
         controller = controller,
@@ -896,13 +971,22 @@ fun StartupStepContent(state: WizardUiState, controller: WizardScreenModel) {
     )
     IdentityCard(state = state, controller = controller)
     OptionalFeaturesCard(state = state, controller = controller)
-    CreationSummaryCard(state = state)
+    if (showSummary) CreationSummaryCard(state = state)
 }
 
 @Composable
 private fun IdentityCard(state: WizardUiState, controller: WizardScreenModel) {
     val colors = Oe3ThemeValues.colors
     val error = controller.identityError.value
+    val userFocus = remember { FocusRequester() }
+    val hostFocus = remember { FocusRequester() }
+    LaunchedEffect(error) {
+        when(error) {
+            WizardController.IdentityError.HostnameBlank, WizardController.IdentityError.HostnameInvalid -> hostFocus.requestFocus()
+            WizardController.IdentityError.Username, WizardController.IdentityError.RootConflict -> userFocus.requestFocus()
+            null -> Unit
+        }
+    }
     Oe3Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -942,7 +1026,7 @@ private fun IdentityCard(state: WizardUiState, controller: WizardScreenModel) {
             enabled = !state.isCreating,
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("wizard:username-input"),
+                .wizardEditingFocus("user", userFocus).testTag("wizard:username-input"),
         )
         Spacer(Modifier.height(Oe3Spacing.xs))
         OutlinedTextField(
@@ -968,7 +1052,7 @@ private fun IdentityCard(state: WizardUiState, controller: WizardScreenModel) {
             enabled = !state.isCreating,
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("wizard:hostname-input"),
+                .wizardEditingFocus("host", hostFocus).testTag("wizard:hostname-input"),
         )
         Oe3SwitchRow(
             title = stringResource(
@@ -1056,7 +1140,7 @@ private fun OptionalFeaturesCard(state: WizardUiState, controller: WizardScreenM
 
 /** 创建确认摘要：结构化字段 → 逐行组装（旧 bullet 列表）。 */
 @Composable
-private fun CreationSummaryCard(state: WizardUiState) {
+internal fun CreationSummaryCard(state: WizardUiState) {
     val colors = Oe3ThemeValues.colors
     val sudoLabel = stringResource(
         if (state.startup.sudo) R.string.wizard_summary_sudo_on else R.string.wizard_summary_sudo_off,
@@ -1093,7 +1177,10 @@ private fun CreationSummaryCard(state: WizardUiState) {
             color = colors.onSurface.oe3Color(),
         )
         Spacer(Modifier.height(Oe3Spacing.xs))
-        SummaryLine(stringResource(R.string.wizard_summary_distro, summaryDistroName(state)))
+        SummaryLine(stringResource(R.string.wizard_summary_distro, summaryDistroName(state) + " " + state.distroVersion))
+        val strategy = state.hardware.executionStrategy
+        SummaryLine(strategy?.let { ExecutionStrategyPresentation.forStrategy(it.selectedStrategy, it.kernelProfileFor(it.selectedStrategy)).label + "：" + it.notice } ?: "执行策略：尚未核实")
+        SummaryLine("根卷格式：RAW 稀疏磁盘")
         SummaryLine(stringResource(R.string.wizard_summary_disk, state.storage.diskSizeGb))
         SummaryLine(stringResource(R.string.wizard_summary_shared, sharedLabel))
         SummaryLine(
@@ -1108,7 +1195,7 @@ private fun CreationSummaryCard(state: WizardUiState) {
         SummaryLine(stringResource(R.string.wizard_summary_sudo, sudoLabel))
         SummaryLine(stringResource(R.string.wizard_summary_features, features))
         SummaryLine(stringResource(R.string.wizard_summary_first_boot, firstBootLabel))
-        SummaryLine(stringResource(R.string.wizard_summary_retriable))
+        if (state.creation.phase == CreationPhase.Failed) SummaryLine("本次在装配前失败，可修改后重试。")
     }
 }
 
@@ -1138,29 +1225,19 @@ private fun CreationProgressPanel(state: WizardUiState) {
             .testTag("wizard:progress-card"),
     ) {
         val statusLine = state.creation.statusLine
-            ?: stringResource(R.string.wizard_kept_running_line)
+            ?: if (phase == CreationPhase.KeptRunning) "无法确认上次提交是否完成，未重新提交。请返回实例列表核对。" else stringResource(R.string.wizard_kept_running_line)
         Text(
             text = statusLine,
             style = Oe3Typography.style(Oe3TextRole.Body),
-            color = when (phase) {
-                CreationPhase.Failed -> colorResource(R.color.status_crashed)
-                else -> colorResource(R.color.status_provisioning)
-            },
+            color = colors.onSurface.oe3Color(),
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        if (phase.isActive) {
+        if (phase.isActive && state.creation.progressPercent != null) {
             Spacer(Modifier.height(Oe3Spacing.xs))
             val percent = state.creation.progressPercent
-            if (percent != null && percent in 1..99) {
+            if (percent != null && percent in 0..100) {
                 LinearProgressIndicator(
                     progress = { percent / 100f },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(Oe3Shapes.pill),
-                )
-            } else {
-                LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(4.dp)
@@ -1183,5 +1260,16 @@ private fun CreationProgressPanel(state: WizardUiState) {
                 color = colors.onSurfaceVariant.oe3Color(),
             )
         }
+    }
+}
+
+@Composable
+private fun CapabilityIntersectionCard(state: WizardUiState) {
+    Oe3Card(modifier = Modifier.fillMaxWidth().testTag("wizard:availability")) {
+        val name = state.storage.selectedDistro?.name ?: state.storage.selectedDistroId
+        Text("$name ${state.distroVersion} · ${state.availability.tier.title}", style = oeCardTitleStyle(),
+            color = Oe3ThemeValues.colors.onSurface.oe3Color())
+        SummaryLine(state.availability.reason)
+        state.hardware.minimumBootRamMb?.let { SummaryLine("最低启动内存：$it MiB") }
     }
 }

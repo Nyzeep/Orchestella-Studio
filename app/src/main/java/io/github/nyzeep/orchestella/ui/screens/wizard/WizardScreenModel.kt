@@ -54,10 +54,17 @@ interface WizardScreenModel {
     fun onOptionalProfileChange(desktop: Boolean, podman: Boolean, editor: Boolean)
     fun onAutoUpdateChange(enabled: Boolean)
     fun clearIdentityError()
+    fun cancelPreparation() = Unit
+    fun leaveUnknown() = Unit
     fun startCreation()
 
     // ---- 步进 ----
 
+    fun goBackTo(step: io.github.nyzeep.orchestella.InstanceCreationWizardModel.CreationStep) {
+        val count = WizardDecisionFlow.steps.indexOf(state.value.step) - WizardDecisionFlow.steps.indexOf(step)
+        if (!state.value.isCreating && count > 0) repeat(count) { goBack() }
+    }
+    fun recoverRam() = Unit
     fun goBack()
     fun goNext()
 

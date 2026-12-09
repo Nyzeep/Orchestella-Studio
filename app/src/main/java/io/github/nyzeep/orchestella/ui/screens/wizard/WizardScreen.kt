@@ -1,5 +1,21 @@
 package io.github.nyzeep.orchestella.ui.screens.wizard
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import io.github.nyzeep.orchestella.ui.shell.OeWorkspaceControlCapsule
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -66,11 +82,23 @@ import io.github.nyzeep.orchestella.ui.shell.Oe3PageTransitionSpec
 import io.github.nyzeep.orchestella.ui.shell.OeScaffold
 import io.github.nyzeep.orchestella.ui.shell.oeScrollOffsetPx
 
+internal val LocalWizardValidationAttempt = compositionLocalOf { 0 }
+
+// Save logical field keys only; a FocusRequester belongs to the current composition.
+internal class WizardEditingFocus(val restored: String?, val rememberKey: (String) -> Unit)
+private val LocalWizardEditingFocus = compositionLocalOf { WizardEditingFocus(null) {} }
+
+@Composable
+internal fun Modifier.wizardEditingFocus(key: String, requester: FocusRequester): Modifier {
+    val memory = LocalWizardEditingFocus.current
+    LaunchedEffect(Unit) { if (memory.restored == key) requester.requestFocus() }
+    return focusRequester(requester).onFocusChanged { if (it.isFocused) memory.rememberKey(key) }
+}
+
 /**
  * 新建实例向导（UI-12）：壳内二级页，`OeScaffold` 单标题「新建实例」+ 返回。
  *
- * 四步（与模型 `CreationStep` 一一对应，投影不改步序）：
- * 存储与挂载 → 网络与镜像源 → 硬件配额分配 → 启动任务与部署。
+ * 展示顺序由 WizardDecisionFlow 决定；沿用模型的持久化枚举，不改旧草稿协议。
  *
  * 返回键语义（工单验收）：步骤内逐级回退；退出向导的返回需确认
  * （Compose AlertDialog，[OeShape.alert] 32dp）；创建进行中的退出沿用
@@ -121,7 +149,23 @@ fun WizardScreen(
     val stepScrollStates = InstanceCreationWizardModel.CreationStep.entries.associateWith {
         rememberScrollState()
     }
+    var diskEditorFocused by rememberSaveable { mutableStateOf(false) }
+    var identityEditorKey by rememberSaveable { mutableStateOf<String?>(null) }
     val focusManager = LocalFocusManager.current
+    var validation by remember(state.step) { mutableStateOf(0) }
+    val blocking = when (state.step) {
+        InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR -> when {
+            !state.storage.budgetKnown -> "未能读取宿主存储预算；请重新检查。"
+            state.storageCheckPending -> "正在检查磁盘容量，请稍后再试。"
+            state.storage.diskSizeGb < state.storage.minimumDiskGb -> "所选策略的根卷至少需要 ${state.storage.minimumDiskGb} GiB。"
+            state.storage.gate == StorageGate.InvalidInput -> "请输入 2 至 64 GiB 的整数容量。"
+            state.storage.gate is StorageGate.InsufficientSpace -> "可用空间不足，请减少磁盘容量或清理空间。"
+            else -> null
+        }
+        InstanceCreationWizardModel.CreationStep.STEP_HARDWARE -> (state.hardware.badge as? HardwareBadge.Error)?.message
+        InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS -> state.deviceFloorRefusal ?: (state.hardware.badge as? HardwareBadge.Error)?.message
+        else -> null
+    }
     val showCreationFailure = state.creation.phase == CreationPhase.Failed
     LaunchedEffect(state.isCreating, showCreationFailure) {
         if (state.isCreating || showCreationFailure) {
@@ -144,9 +188,11 @@ fun WizardScreen(
     ) {
         Column(Modifier.fillMaxSize()) {
             WizardStepIndicator(
-                stepIndex = state.stepIndex,
+                stepIndex = WizardDecisionFlow.steps.indexOf(state.step) + 1,
                 totalSteps = state.totalSteps,
-                stepName = stepName(state.step),
+                stepName = WizardDecisionFlow.labels[WizardDecisionFlow.steps.indexOf(state.step)],
+                onReturn = { i -> if (!state.isCreating) controller.goBackTo(WizardDecisionFlow.steps[i]) },
+                locked = state.isCreating,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(
@@ -156,7 +202,7 @@ fun WizardScreen(
                     ),
             )
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -167,6 +213,8 @@ fun WizardScreen(
                 // 220ms 对称交叉淡化里的双页叠化。淡入同时遮蔽了滑动的延迟
                 // 驻留窗（驻留期 alpha 为 0）。滚动状态提升在 stepScrollStates，
                 // 步骤往返各自保留滚动位置；减动效下时长与延迟一并归零。
+                val wide = maxWidth / LocalDensity.current.fontScale >= 720.dp
+                Row(Modifier.fillMaxSize()) {
                 val motion = Oe3ThemeValues.motion
                 val enterSlideSpec = Oe3PageTransitionSpec.enterSlide(motion)
                 val exitSlideSpec = Oe3PageTransitionSpec.exitSlide(motion)
@@ -176,7 +224,7 @@ fun WizardScreen(
                     targetState = state.step,
                     transitionSpec = {
                         val direction =
-                            if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                            if (WizardDecisionFlow.steps.indexOf(targetState) >= WizardDecisionFlow.steps.indexOf(initialState)) 1 else -1
                         (
                             slideInHorizontally(enterSlideSpec) { fullWidth ->
                                 Oe3PageTransitionSpec.slideOffsetX(fullWidth, direction)
@@ -190,7 +238,7 @@ fun WizardScreen(
                             )
                     },
                     label = "wizard-step",
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.weight(1f).fillMaxSize(),
                 ) { step ->
                     Column(
                         modifier = Modifier
@@ -203,6 +251,24 @@ fun WizardScreen(
                             ),
                         verticalArrangement = Arrangement.spacedBy(Oe3Spacing.md),
                     ) {
+                        val titleFocus = remember { FocusRequester() }
+                        val errorFocus = remember { FocusRequester() }
+                        val active = step == state.step && !state.isCreating
+                        val lastEditor = if (!active) null else when (step) {
+                            InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR -> "disk".takeIf { diskEditorFocused }
+                            InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS -> identityEditorKey
+                            else -> null
+                        }
+                        val title = WizardDecisionFlow.labels[WizardDecisionFlow.steps.indexOf(step)]
+                        Text(title, modifier = Modifier.focusRequester(titleFocus).focusable().semantics { heading() }
+                            .testTag("wizard:step-heading"), style = Oe3Typography.style(Oe3TextRole.Section),
+                            color = Oe3ThemeValues.colors.onSurface.oe3Color())
+                        LaunchedEffect(step, state.step) { if (active && lastEditor == null) titleFocus.requestFocus() }
+                        if (blocking != null && step == state.step) {
+                            Text(blocking, color = Oe3ThemeValues.colors.error.oe3Color(), modifier = Modifier.focusRequester(errorFocus).focusable()
+                                .semantics { liveRegion = LiveRegionMode.Polite }.testTag("wizard:decision-error"))
+                            LaunchedEffect(validation) { if (validation > 0 && state.storage.gate != StorageGate.InvalidInput) errorFocus.requestFocus() }
+                        }
                         state.deviceFloorRefusal?.let { refusal ->
                             Oe3Card(
                                 modifier = Modifier
@@ -212,7 +278,7 @@ fun WizardScreen(
                                 Text(
                                     text = stringResource(R.string.error_device_floor_unsupported),
                                     style = Oe3Typography.style(Oe3TextRole.BodyStrong),
-                                    color = androidx.compose.ui.res.colorResource(R.color.zone_red),
+                                    color = Oe3ThemeValues.colors.error.oe3Color(),
                                 )
                                 Spacer(Modifier.height(Oe3Spacing.xxs))
                                 Text(
@@ -222,6 +288,15 @@ fun WizardScreen(
                                 )
                             }
                         }
+                        val editingFocus = WizardEditingFocus(lastEditor) { key ->
+                            if (active) when (key) {
+                                "disk" -> diskEditorFocused = true
+                                "user", "host" -> identityEditorKey = key
+                                else -> Unit
+                            }
+                        }
+                        CompositionLocalProvider(LocalWizardValidationAttempt provides validation,
+                            LocalWizardEditingFocus provides editingFocus) {
                         when (step) {
                             InstanceCreationWizardModel.CreationStep.STEP_STORAGE ->
                                 StorageStepContent(
@@ -230,23 +305,33 @@ fun WizardScreen(
                                     onPickSharedDir = launchPicker,
                                 )
                             InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR ->
-                                NetworkStepContent(state = state, controller = controller)
+                                NetworkStepContent(state = state, controller = controller, onPickSharedDir = launchPicker)
                             InstanceCreationWizardModel.CreationStep.STEP_HARDWARE ->
                                 HardwareStepContent(state = state, controller = controller)
                             InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS ->
-                                StartupStepContent(state = state, controller = controller)
+                                StartupStepContent(state = state, controller = controller, showSummary = !wide)
+                        }
                         }
                         // 滚动内容底部避让（坞保留 + 操作条已在避让区之上）。
                         Spacer(Modifier.height(Oe3Spacing.sm))
                     }
+                }
+                if (wide) Column(Modifier.weight(0.60f).verticalScroll(rememberScrollState())
+                    .padding(Oe3Spacing.sm).testTag("wizard:summary-pane")) { CreationSummaryCard(state) }
                 }
             }
 
             WizardBottomBar(
                 state = state,
                 onPrev = controller::goBack,
-                onNext = controller::goNext,
-                onCreate = controller::startCreation,
+                onNext = { if (blocking == null) controller.goNext() else validation++ },
+                onCreate = {
+                    when {
+                        state.hardware.badge is HardwareBadge.Error -> controller.goBackTo(InstanceCreationWizardModel.CreationStep.STEP_HARDWARE)
+                        blocking != null -> validation++
+                        else -> controller.startCreation()
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -258,20 +343,20 @@ fun WizardScreen(
 
     // 旧 :742 confirmExitWhileCreating。
     if (showExitWhileCreating.value) {
-        val needsConfirmation = state.creation.phase == CreationPhase.KeptRunning
+        val completed = state.creation.phase == CreationPhase.Ready
+        val needsConfirmation = completed || state.creation.phase == CreationPhase.KeptRunning
         WizardAlertDialog(
-            title = stringResource(
+            title = if (completed) "原提交已完成" else stringResource(
                 if (needsConfirmation) R.string.wizard_creation_progress_unknown
                 else R.string.wizard_exit_while_creating_title,
             ),
-            text = stringResource(
-                if (needsConfirmation) R.string.wizard_kept_running_line
-                else R.string.wizard_exit_while_creating_message,
-            ),
+            text = if (needsConfirmation) state.creation.statusLine ?: stringResource(R.string.wizard_kept_running_line)
+                else "离开不等于取消。进程重建后可能无法恢复进度，请到实例列表核对结果。",
             confirmLabel = stringResource(R.string.wizard_exit_while_creating_leave),
             dismissLabel = stringResource(R.string.wizard_exit_while_creating_stay),
             onConfirm = {
                 showExitWhileCreating.value = false
+                if (needsConfirmation) controller.leaveUnknown()
                 onExit()
             },
             onDismiss = { showExitWhileCreating.value = false },
@@ -358,9 +443,12 @@ fun WizardStepIndicator(
     totalSteps: Int,
     stepName: String,
     modifier: Modifier = Modifier,
+    onReturn: (Int) -> Unit = {},
+    locked: Boolean = false,
 ) {
     val colors = Oe3ThemeValues.colors
-    Column(modifier = modifier) {
+    OeWorkspaceControlCapsule(modifier = modifier) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Oe3Spacing.lg, vertical = Oe3Spacing.xs)) {
         Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
             repeat(totalSteps) { index ->
                 val position = index + 1
@@ -369,16 +457,22 @@ fun WizardStepIndicator(
                     position < stepIndex -> colors.primaryContainer.oe3Color()
                     else -> colors.surfaceHigh.oe3Color()
                 }
+                Column(Modifier.weight(1f).heightIn(min = 48.dp)
+                    .then(if (position < stepIndex && !locked) Modifier.clickable(role = Role.Button) { onReturn(index) } else Modifier)
+                    .semantics { contentDescription = "$position/4 " + WizardDecisionFlow.labels[index] },
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                Text(if (LocalDensity.current.fontScale > 1.35f) position.toString()
+                    else listOf("发行版", "资源", "存储", "确认")[index], style = Oe3Typography.style(Oe3TextRole.Caption),
+                    color = colors.onSurface.oe3Color())
+                Spacer(Modifier.height(Oe3Spacing.xxs))
                 Box(
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .height(6.dp)
                         .clip(Oe3Shapes.pill)
-                        .background(fill)
-                        .semantics {
-                            contentDescription = "step $position of $totalSteps"
-                        },
+                        .background(fill),
                 )
+                }
             }
         }
         Spacer(Modifier.height(Oe3Spacing.xs))
@@ -386,18 +480,9 @@ fun WizardStepIndicator(
             text = stringResource(R.string.wizard_step_indicator, stepIndex, totalSteps, stepName),
             style = Oe3Typography.style(Oe3TextRole.Caption),
             color = colors.onSurfaceVariant.oe3Color(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-private fun stepName(step: InstanceCreationWizardModel.CreationStep): String = when (step) {
-    InstanceCreationWizardModel.CreationStep.STEP_STORAGE -> stringResource(R.string.wizard_step_storage_name)
-    InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR -> stringResource(R.string.wizard_step_network_name)
-    InstanceCreationWizardModel.CreationStep.STEP_HARDWARE -> stringResource(R.string.wizard_step_hardware_name)
-    InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS -> stringResource(R.string.wizard_step_startup_name)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +511,7 @@ private fun WizardBottomBar(
         CreationPhase.Fetching -> stringResource(R.string.wizard_creation_downloading)
         CreationPhase.Provisioning -> stringResource(R.string.wizard_creation_provisioning)
         CreationPhase.Failed -> stringResource(R.string.wizard_create_retry)
+        CreationPhase.Ready -> "已完成"
         CreationPhase.KeptRunning -> stringResource(R.string.wizard_creation_progress_unknown)
         CreationPhase.Idle -> stringResource(R.string.wizard_create_with_distro, creationDistroName(state))
     }
@@ -450,7 +536,8 @@ private fun WizardBottomBar(
             )
         }
         val primaryLabel = if (isLastStep) createLabel else stringResource(R.string.wizard_btn_next)
-        val primaryEnabled = state.canProceed && (!isLastStep || !creationPhase.isActive)
+        val primaryEnabled = !creating && (!isLastStep || (!creationPhase.isActive &&
+            state.hardware.executionStrategy?.awaitingDefaultPreflight != true))
         val primaryAction = if (isLastStep) onCreate else onNext
         Oe3Button(
             text = primaryLabel,

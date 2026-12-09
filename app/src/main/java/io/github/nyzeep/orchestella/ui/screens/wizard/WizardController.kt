@@ -1,5 +1,8 @@
 package io.github.nyzeep.orchestella.ui.screens.wizard
 
+import io.github.nyzeep.orchestella.DistroCreatabilityProjection
+import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
+import java.util.UUID
 import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -92,12 +95,15 @@ import kotlinx.coroutines.withContext
  * 旧代码的既有文案字面量原样保留（防文案漂移）；新增界面文案走 strings.xml。
  * 事实变量一律走 Compose 快照状态：下载回调在引擎线程写入，重组在主线程读取。
  */
-class WizardController(
+class WizardController internal constructor(
     private val context: Context,
     targetDistroId: String,
     private val callbacks: Callbacks,
-    savedDraft: Map<String, String>? = null,
+    savedDraft: Map<String, String>?,
+    private val receipts: WizardReceiptStore,
 ) : WizardScreenModel {
+    constructor(context: Context, targetDistroId: String, callbacks: Callbacks, savedDraft: Map<String, String>? = null) :
+        this(context, targetDistroId, callbacks, savedDraft, AndroidWizardReceipts(context))
 
     /** 宿主接线点：由 MainActivity 提供（壳内导航回跳与既有系统对话框复用）。 */
     data class Callbacks(
@@ -119,6 +125,17 @@ class WizardController(
     /** 创建门禁的身份校验结论（旧 editGuestUser.error / editGuestHostname.error）。 */
     enum class IdentityError { Username, HostnameBlank, HostnameInvalid, RootConflict }
 
+    private val restoredId = savedDraft?.get(DRAFT_ID)?.let { value ->
+        runCatching { UUID.fromString(value).toString() }.getOrNull()?.takeIf { it.equals(value, ignoreCase = true) }
+    }
+    private val untraceableDraft = savedDraft != null && restoredId == null
+    private val draftId = restoredId ?: UUID.randomUUID().toString()
+    private val receipt = WizardSubmissionReceipt()
+    private var inputFacts = emptyMap<String, DistroCreatabilityProjection.VerificationState>()
+    private var sharedNotice: String? = null
+    private var submissionNotice: String? = null
+    private var cancelBeforeTransfer = false
+    private val owner = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val settingsManager = SettingsManager(context)
@@ -128,7 +145,7 @@ class WizardController(
 
     // ---------------- 事实（快照状态；下载回调线程可写） ----------------
 
-    private var lastAvailableBytes by mutableStateOf(0L)
+    private var lastAvailableBytes by mutableStateOf(-1L)
     private var lastCommittedBytes by mutableStateOf(0L)
     private var storageCheckPending by mutableStateOf(false)
     private var diskInputInvalid by mutableStateOf(false)
@@ -179,10 +196,26 @@ class WizardController(
     override val authDialog: State<AuthDialog> = _authDialog
 
     init {
+        WizardSubmissionReceipt.attach(draftId, owner)
         if (savedDraft != null) {
             restoreFromDraft(savedDraft)
         }
-        diskInputText = model.diskSizeGb.toString()
+        diskInputText = savedDraft?.get(DRAFT_DISK_TEXT) ?: model.diskSizeGb.toString()
+        diskInputInvalid = WizardDraftFields.diskSizeGb.parse(diskInputText)?.let { it in 2..64 } != true
+        if (untraceableDraft) markSubmissionUnknown("旧草稿没有可核对的提交身份。请核对实例列表后，从发行版页重新新建。")
+        else if (savedDraft != null) scope.launch {
+            val saved = withContext(Dispatchers.IO) { WizardSubmissionReceipt.inspect(draftId, receipts) }
+            if (receipt.token == null) when (saved) {
+                ReceiptState.Unknown, ReceiptState.Pending -> markSubmissionUnknown()
+                ReceiptState.Complete -> markSubmissionUnknown("原提交已完成。", confirmed = true)
+                ReceiptState.Absent -> if (model.isCreating) markSubmissionUnknown()
+                ReceiptState.Safe -> {
+                    model.setCreating(false)
+                    submissionNotice = "上次操作已在装配前结束；可修改草稿后再提交。"
+                    render()
+                }
+            }
+        }
         refreshAvfCard()
         probeNetwork()
         probeStandaloneUmlPreflight()
@@ -191,6 +224,7 @@ class WizardController(
     }
 
     fun dispose() {
+        WizardSubmissionReceipt.detach(draftId, owner)
         scope.cancel()
     }
 
@@ -211,6 +245,10 @@ class WizardController(
     }
 
     private fun currentFacts(): WizardFacts = WizardFacts(
+        inputs = inputFacts,
+        sharedDirNotice = sharedNotice,
+        submissionNotice = submissionNotice,
+        storageKnown = lastAvailableBytes >= 0 && lastCommittedBytes >= 0L,
         availableBytes = lastAvailableBytes,
         existingCommittedBytes = lastCommittedBytes,
         diskInputInvalid = diskInputInvalid,
@@ -267,7 +305,7 @@ class WizardController(
     override fun onCustomDiskInput(raw: String) {
         if (model.isCreating) return
         diskInputText = raw
-        val gb = WizardDraftFields.diskSizeGb.parse(raw)
+        val gb = WizardDraftFields.diskSizeGb.parse(raw)?.takeIf { it in 2..64 }
         if (gb != null) {
             diskInputInvalid = false
             model.setCustomDiskSizeGb(gb)
@@ -294,6 +332,8 @@ class WizardController(
 
     /** 旧 OpenDocumentTree 回调（含取消腿与 takePersistableUriPermission 尽力语义）。 */
     override fun onSharedDirPicked(uri: Uri?) {
+        if (model.isCreating) return
+        sharedNotice = null
         if (uri != null) {
             try {
                 context.contentResolver.takePersistableUriPermission(
@@ -301,7 +341,9 @@ class WizardController(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             } catch (_: Exception) {
-                // 授权持久化尽力而为；授权丢失在挂载期暴露，可重新选择。
+                sharedNotice = "目录授权未保存。可重新授权，或不使用共享目录。"
+                render()
+                return
             }
             val displayPath = uri.lastPathSegment ?: uri.path ?: uri.toString()
             model.setMountHostSharedDirectory(true)
@@ -309,6 +351,7 @@ class WizardController(
         } else if (model.hostSharedDirectoryPath == null) {
             // 无既往路径的取消：勾选框与模型重新对齐。
             model.setMountHostSharedDirectory(false)
+            sharedNotice = "已取消目录选择，其他设置保留。"
         }
         render(suggestRam = true)
     }
@@ -339,7 +382,7 @@ class WizardController(
                     val winner = MirrorSpeedTester.selectFastest(results, candidates.first())
                     if (winner != null) {
                         val winnerResult = results.firstOrNull { it.candidate() == winner && it.isSuccess }
-                        winner.name() to winnerResult?.latencyMs()
+                        winnerResult?.let { winner.name() to it.latencyMs() }
                     } else {
                         null
                     }
@@ -352,7 +395,7 @@ class WizardController(
                 speedTestSummary = "测速完成！最优推荐节点：${fastest.first}$latency\n已优先锁定多层级容灾回退架构。"
                 model.selectMirror(DistroMirrorProvisioner.MirrorSource.MULTI_TIER)
             } else {
-                speedTestSummary = "测速超时，已默认选用多层级容灾回退架构。"
+                speedTestSummary = "未测得可用镜像；保留当前选择。请联网后重试。"
             }
             networkFacts = networkFacts.copy(testResult = NetworkTestResult.Idle)
             render()
@@ -442,10 +485,21 @@ class WizardController(
 
     /** 上一步（底部操作条；返回键的逐级回退同路）。 */
     override fun goBack() {
-        if (model.canGoBack()) {
-            model.previousStep()
-            render()
+        if (!model.canGoBack()) return
+        WizardDecisionFlow.steps.getOrNull(WizardDecisionFlow.steps.indexOf(model.currentStep) - 1)?.let {
+            model.goToStep(it)
+            onStepChanged()
         }
+    }
+
+    override fun recoverRam() {
+        if (model.isCreating) return
+        ramMegabytesEdited = false
+        val manifest = manifest() ?: return
+        val budget = hostProfile.rawRecommendedRamMb().coerceIn(0, VmHardwareConfig.MAX_RAM_MEGABYTES)
+        val suggested = DistroResourceRequirements.suggestedWizardRamMb(manifest.sizeBytes(), 0, budget)
+        if (suggested <= VmHardwareConfig.MAX_RAM_MEGABYTES) model.updateRamMegabytes(suggested)
+        render()
     }
 
     /**
@@ -469,7 +523,10 @@ class WizardController(
             else -> Unit
         }
         if (model.canGoNext()) {
-            model.nextStep()
+            if (model.currentStep == InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR &&
+                (state.value.storage.gate != StorageGate.Ready || storageCheckPending ||
+                    !state.value.storage.budgetKnown || state.value.storage.diskSizeGb < state.value.storage.minimumDiskGb)) return
+            model.goToStep(WizardDecisionFlow.steps[WizardDecisionFlow.steps.indexOf(model.currentStep) + 1])
             onStepChanged()
         }
     }
@@ -481,7 +538,7 @@ class WizardController(
     }
 
     private fun onStepChanged() {
-        if (model.currentStep == InstanceCreationWizardModel.CreationStep.STEP_STORAGE) {
+        if (model.currentStep == InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR) {
             revalidateStorage()
         }
         render()
@@ -492,8 +549,24 @@ class WizardController(
      * root 冲突 → 硬件门 → 最终存储门（含已承诺占用）→ tryBeginCreation →
      * 后台下载与装配。
      */
+    override fun cancelPreparation() {
+        if (!model.isCreating || liveCreationPhase != CreationPhase.CheckingInput) return
+        cancelBeforeTransfer = true
+        liveCreationStatus = liveCreationStatus?.copy(statusLine = "已请求取消；输入检查结束后返回草稿，不启动下载或装配。")
+        render()
+    }
+
+    override fun leaveUnknown() {
+        if (state.value.creation.phase !in setOf(CreationPhase.KeptRunning, CreationPhase.Ready)) return
+        // The shell reuses a creating controller. Explicit exit detaches this draft;
+        // its durable receipt still prevents replay of an older Bundle.
+        model.setCreating(false)
+        render()
+    }
+
     override fun startCreation() {
-        if (model.isCreating) return
+        if (untraceableDraft) { markSubmissionUnknown("旧草稿身份不明，请核对后另行新建。"); return }
+        if (model.isCreating || model.currentStep != InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS) return
         state.value.hardware.executionStrategy?.takeIf { it.awaitingDefaultPreflight }?.let {
             toast(it.notice)
             return
@@ -558,7 +631,7 @@ class WizardController(
         // 容量受限的 UML 种子装配时直接读取已校验的暂存文件。
         val stagedUml = umlSelected && WizardUmlRootVolumePolicy.defaultBytes(manifest.id()) != null
         if (umlRootMinimum != null && model.requestedDiskBytes < umlRootMinimum) {
-            model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_STORAGE)
+            model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR)
             render()
             toast(
                 context.getString(
@@ -571,11 +644,19 @@ class WizardController(
             )
             return
         }
-        val availableBytes = StatFs(context.filesDir.path).availableBytes
-        val existingCommittedBytes = existingCommittedCapacityBytes()
+        revalidateStorage()
+        if (!state.value.storage.budgetKnown || state.value.storage.gate != StorageGate.Ready) {
+            model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR)
+            render()
+            return
+        }
+        val availableBytes = lastAvailableBytes
+        val existingCommittedBytes = lastCommittedBytes
         val requiredBytes = model.requestedDiskBytes + manifest.sizeBytes() +
             128L * 1024L * 1024L + existingCommittedBytes
         if (availableBytes < requiredBytes) {
+            model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR)
+            revalidateStorage()
             if (existingCommittedBytes > 0L) {
                 val detail = ErrorCopy.detailMessage(
                     context,
@@ -589,7 +670,9 @@ class WizardController(
             }
             return
         }
-        if (!model.tryBeginCreation()) return
+        if (!receipt.tryAcquire(draftId) || !model.tryBeginCreation()) return
+        cancelBeforeTransfer = false
+        submissionNotice = null
         creationPreflight = umlPreflightFacts
         val creationHardware = model.hardwareConfig.withCpuCores(hardwareUi.cpuCores)
         liveCreationPhase = CreationPhase.CheckingInput
@@ -615,7 +698,11 @@ class WizardController(
             if (model.editorSelected) add("code-server")
         }
         scope.launch {
+            var mayHaveCreated = false
+            var acquired = false
             try {
+                if (!reserveBeforeDeployment()) return@launch
+                acquired = true
                 val targetPath = context.filesDir.toPath().resolve("distro-inputs")
                     .resolve(manifest.rootfsFileName())
                 val alreadyStagedVerified = withContext(Dispatchers.IO) {
@@ -623,6 +710,16 @@ class WizardController(
                         Files.size(targetPath) == manifest.sizeBytes() &&
                         UmlKernelAssets.sha256Hex(targetPath.toFile())
                             .equals(manifest.sha256(), ignoreCase = true)
+                }
+                if (cancelBeforeTransfer) {
+                    if (!releaseBeforeMutation()) return@launch
+                    receipt.release()
+                    model.setCreating(false)
+                    liveCreationPhase = null
+                    liveCreationStatus = null
+                    submissionNotice = "已取消准备，未开始下载或装配。配置已保留。"
+                    render()
+                    return@launch
                 }
                 if (!alreadyStagedVerified) {
                     liveCreationPhase = CreationPhase.Fetching
@@ -662,20 +759,24 @@ class WizardController(
                     mirrorLine = null,
                 )
                 render()
+                mayHaveCreated = true
                 withContext(Dispatchers.IO) {
                     provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, creationHardware, stagedUml)
                 }
                 if (!settingsManager.isOnboardingCompleted()) {
                     settingsManager.setOnboardingCompleted(true)
                 }
-                liveCreationPhase = null
-                liveCreationStatus = null
-                toast(context.getString(R.string.wizard_created_toast))
-                callbacks.onCreated()
+                finishKnownDeployment()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 android.util.Log.e("Orchestella", "Wizard initialization failed", failure)
+                val retrySafe = !mayHaveCreated && acquired && releaseBeforeMutation()
+                if (!retrySafe) {
+                    markSubmissionUnknown(ErrorCopy.detailMessage(context, failure))
+                    return@launch
+                }
+                receipt.release()
                 model.setCreating(false)
                 liveCreationPhase = CreationPhase.Failed
                 val detail = ErrorCopy.detailMessage(context, failure)
@@ -689,6 +790,45 @@ class WizardController(
                 render()
             }
         }
+    }
+
+    internal suspend fun reserveBeforeDeployment(): Boolean {
+        val claim = if (untraceableDraft) ClaimResult.Unknown else
+            withContext(Dispatchers.IO) { WizardSubmissionReceipt.reserve(draftId, receipts) }
+        if (claim == ClaimResult.Acquired) return true
+        if (claim == ClaimResult.Complete) markSubmissionUnknown("原提交已完成。", confirmed = true)
+        else markSubmissionUnknown("未能取得唯一提交收据，没有启动新的部署。")
+        return false
+    }
+
+    /** A failed SAFE write must never reopen this draft. */
+    internal suspend fun releaseBeforeMutation(): Boolean {
+        val released = withContext(Dispatchers.IO) { WizardSubmissionReceipt.finish(draftId, receipts, "safe") }
+        if (!released) markSubmissionUnknown("无法持久化安全重试收据。")
+        return released
+    }
+
+    /** Called only after the existing provisioning pipeline actually returned success. */
+    internal suspend fun finishKnownDeployment() {
+        val recorded = withContext(Dispatchers.IO) { WizardSubmissionReceipt.finish(draftId, receipts, "complete") }
+        if (!recorded) {
+            markSubmissionUnknown("本次装配已完成，但完成收据未能持久化。", confirmed = true)
+            return
+        }
+        markSubmissionUnknown("原提交已完成。", confirmed = true)
+        if (WizardSubmissionReceipt.isOwner(draftId, owner)) {
+            toast(context.getString(R.string.wizard_created_toast))
+            callbacks.onCreated()
+        }
+    }
+
+    private fun markSubmissionUnknown(detail: String? = null, confirmed: Boolean = false) {
+        if (!model.isCreating) model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS)
+        model.setCreating(true)
+        liveCreationPhase = if (confirmed) CreationPhase.Ready else CreationPhase.KeptRunning
+        liveCreationStatus = CreationStatusFacts(statusLine = listOfNotNull(detail,
+            if (confirmed) "未重新提交，请到实例列表查看。" else "无法确认上次提交是否完成，未重新提交。请返回实例列表核对。").joinToString(" "))
+        render()
     }
 
     private fun progressCallback(): DownloadProgressCallback = object : DownloadProgressCallback {
@@ -893,16 +1033,12 @@ class WizardController(
             store.list().map { instance -> instance.hardwareConfig()?.diskCapacityBytes() ?: 0L },
         )
     } catch (_: Exception) {
-        0L
+        -1L // Unknown for display, never verified. The legacy creation budget still clamps at zero.
     }
 
     /** 同步预检（预设点击 / 步骤重入）。 */
     override fun revalidateStorage() {
-        lastAvailableBytes = try {
-            StatFs(context.filesDir.path).availableBytes
-        } catch (_: Exception) {
-            0L
-        }
+        lastAvailableBytes = hostStorage(context)?.freeBytes ?: -1L
         lastCommittedBytes = existingCommittedCapacityBytes()
         render()
     }
@@ -918,13 +1054,7 @@ class WizardController(
         render()
         storageCheckJob = scope.launch {
             delay(STORAGE_CHECK_DEBOUNCE_MS)
-            val available = withContext(Dispatchers.IO) {
-                try {
-                    StatFs(context.filesDir.path).availableBytes
-                } catch (_: Exception) {
-                    0L
-                }
-            }
+            val available = withContext(Dispatchers.IO) { hostStorage(context)?.freeBytes ?: -1L }
             val committed = withContext(Dispatchers.IO) { existingCommittedCapacityBytes() }
             lastAvailableBytes = available
             lastCommittedBytes = committed
@@ -940,7 +1070,9 @@ class WizardController(
     private fun probeStandaloneUmlPreflight() {
         umlPreflightJob?.cancel()
         umlPreflightFacts = null
-        val target = fullProfileProbeDistro(model.distroId)
+        val id = model.distroId
+        val target = fullProfileProbeDistro(id)
+        inputFacts = emptyMap()
         umlPreflightJob = scope.launch {
             val (preflight, gpuAssessment) = withContext(Dispatchers.IO) {
                 Pair(
@@ -951,6 +1083,7 @@ class WizardController(
                     ),
                 )
             }
+            inputFacts = withContext(Dispatchers.IO) { inspectInputs(context, id) }
             umlPreflightFacts = preflight
             umlGpuCapabilityFacts = gpuAssessment
             render(suggestRam = true)
@@ -1180,6 +1313,8 @@ class WizardController(
     // ------------------------------------------------------------------
 
     fun saveDraft(): Map<String, String> = model.saveDraft() + mapOf(
+        DRAFT_ID to if (untraceableDraft) "" else draftId,
+        DRAFT_DISK_TEXT to diskInputText,
         DRAFT_CPU_CORES_EDITED to cpuCoresEdited.toString(),
         DRAFT_RAM_EDITED to ramMegabytesEdited.toString(),
     )
@@ -1195,7 +1330,7 @@ class WizardController(
             val versions = WizardDistroCatalog.official.mapNotNull { item ->
                 DistroCatalogRegistry.getInstance().get(item.id)?.let { item.id to it.version() }
             }.toMap()
-            val modelDraft = draft - DRAFT_CPU_CORES_EDITED - DRAFT_RAM_EDITED
+            val modelDraft = draft - DRAFT_CPU_CORES_EDITED - DRAFT_RAM_EDITED - DRAFT_ID - DRAFT_DISK_TEXT
             model = InstanceCreationWizardModel.restoreDraft(modelDraft, hostProfile, versions) { id ->
                 DistroResourceRequirements.minimumBootRamMb(
                     requireNotNull(DistroCatalogRegistry.getInstance().get(id)).sizeBytes(),
@@ -1234,6 +1369,8 @@ class WizardController(
     companion object {
         /** grand-optimization-20261109 §8 risk 4：键入防抖窗宽（原样迁移）。 */
         const val STORAGE_CHECK_DEBOUNCE_MS = 300L
+        private const val DRAFT_ID = "wizardSubmissionId"
+        private const val DRAFT_DISK_TEXT = "wizardDiskInput"
         private const val DRAFT_CPU_CORES_EDITED = "wizardCpuCoresEdited"
         private const val DRAFT_RAM_EDITED = "wizardRamEdited"
         private val isolatedQaFullProfileEnabled =
@@ -1251,7 +1388,14 @@ class WizardController(
                 context,
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
             )
+            val free = hostStorage(context)?.freeBytes
+            val committed = runCatching {
+                val store = InstanceLifecycle.FileStore(context.filesDir.toPath().resolve("instances"))
+                InstanceCreationWizardModel.committedCapacityBytes(store.list().map { it.hardwareConfig()?.diskCapacityBytes() ?: 0L })
+            }.getOrNull()
             val hostFacts = WizardFacts(
+                availableBytes = free ?: 0L, existingCommittedBytes = committed ?: 0L,
+                storageKnown = free != null && committed != null,
                 deviceFloor = assessDeviceFloor(context, host),
                 avf = WizardAvfFacts(avfStatus, "", "", ""),
                 promotionEvidence = UmlReleaseEvidenceCatalog.current(),
@@ -1267,11 +1411,27 @@ class WizardController(
                     val model = InstanceCreationWizardModel(manifest.id(), manifest.version(), host)
                     val target = fullProfileProbeDistro(manifest.id())
                     val facts = hostFacts.copy(
+                        inputs = inspectInputs(context, manifest.id()),
                         umlPreflight = preflights.getOrPut(target) { probeStandaloneUml(context, target) },
                         distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(manifest.id()),
                     )
-                    requireNotNull(WizardUiState.recommendExecutionStrategy(model, facts))
+                    requireNotNull(WizardUiState.recommendExecutionStrategy(model, facts)).copy(
+                        availability = WizardUiState.of(model, facts).availability)
                 }
+            }
+        }
+
+        private fun hostStorage(context: Context): StorageFacts? = try {
+            val volume = StatFs(context.filesDir.path)
+            StorageFacts(volume.totalBytes, volume.availableBytes)
+        } catch (_: Exception) { null }
+
+        private fun inspectInputs(context: Context, id: String): Map<String, DistroCreatabilityProjection.VerificationState> {
+            val candidates = listOfNotNull(DistroCatalogRegistry.getInstance().get(id),
+                if (id == "ubuntu") OfficialUbuntuCatalog.ubuntuUmlFull() else UmlDistroCapabilityCatalog.rpmFullProfileManifest(id))
+            return candidates.distinctBy { it.rootfsFileName() }.associate { m ->
+                m.rootfsFileName() to DistroCreatabilityProjection.verifyInputFile(
+                    context.filesDir.toPath().resolve("distro-inputs").resolve(m.rootfsFileName()), m.sizeBytes(), m.sha256())
             }
         }
 
@@ -1348,4 +1508,67 @@ class WizardController(
             return DistroCatalogRegistry.getInstance().get(distroId)
         }
     }
+}
+
+/** Main-thread tap reservation + process-wide serialization of the durable claim on IO. */
+internal class WizardSubmissionReceipt(var token: String? = null) {
+    @Synchronized fun tryAcquire(id: String = UUID.randomUUID().toString()): Boolean {
+        if (token != null) return false
+        token = id
+        return true
+    }
+    @Synchronized fun release() { token = null }
+
+    companion object {
+        private val owners = java.util.WeakHashMap<String, java.lang.ref.WeakReference<Any>>()
+        @Synchronized fun attach(id: String, owner: Any) {
+            owners.remove(id)
+            owners[id] = java.lang.ref.WeakReference(owner)
+        }
+        @Synchronized fun isOwner(id: String, owner: Any): Boolean = owners[id]?.get() === owner
+        @Synchronized fun detach(id: String, owner: Any) { if (isOwner(id, owner)) owners.remove(id) }
+        // SharedPreferences can expose an edit in memory even when disk commit fails. Quarantine
+        // only that UUID in this process. A successful initial PENDING stays on disk before any IO.
+        private val uncertain = mutableSetOf<String>()
+        @Synchronized fun inspect(id: String, store: WizardReceiptStore): ReceiptState {
+            if (id in uncertain) return ReceiptState.Unknown
+            return try {
+                when (store.read(id)) {
+                    null -> ReceiptState.Absent
+                    "safe" -> ReceiptState.Safe
+                    "pending" -> ReceiptState.Pending
+                    "complete" -> ReceiptState.Complete
+                    else -> { uncertain.add(id); ReceiptState.Unknown }
+                }
+            } catch (_: Exception) { uncertain.add(id); ReceiptState.Unknown }
+        }
+        @Synchronized fun reserve(id: String, store: WizardReceiptStore): ClaimResult =
+            when (inspect(id, store)) {
+                ReceiptState.Absent, ReceiptState.Safe ->
+                    if (write(id, store, "pending")) ClaimResult.Acquired else ClaimResult.Unknown
+                ReceiptState.Complete -> ClaimResult.Complete
+                ReceiptState.Pending, ReceiptState.Unknown -> ClaimResult.Unknown
+            }
+
+        @Synchronized fun finish(id: String, store: WizardReceiptStore, state: String): Boolean =
+            state in setOf("safe", "complete") && inspect(id, store) == ReceiptState.Pending && write(id, store, state)
+
+        private fun write(id: String, store: WizardReceiptStore, state: String): Boolean {
+            val saved = try { store.write(id, state) } catch (_: Exception) { false }
+            if (!saved) uncertain.add(id)
+            return saved
+        }
+    }
+}
+
+internal enum class ReceiptState { Absent, Safe, Pending, Complete, Unknown }
+internal enum class ClaimResult { Acquired, Complete, Unknown }
+internal interface WizardReceiptStore {
+    fun read(id: String): String?
+    fun write(id: String, phase: String): Boolean
+}
+internal class AndroidWizardReceipts(private val context: Context) : WizardReceiptStore {
+    private fun prefs() = context.getSharedPreferences("wizardSubmissionReceipts", Context.MODE_PRIVATE)
+    override fun read(id: String): String? = prefs().getString(id, null)
+    override fun write(id: String, phase: String): Boolean = prefs().edit().putString(id, phase).commit()
 }
