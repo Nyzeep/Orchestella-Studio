@@ -4,6 +4,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import android.view.MotionEvent
+import android.widget.FrameLayout
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
@@ -30,6 +35,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +54,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,7 +63,9 @@ import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
-import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3DialogSpringEnterMotion
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3Transition
+import io.github.nyzeep.orchestella.ui.oe3.tokens.OeSpring
+import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3MotionSystem
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
@@ -92,7 +103,15 @@ class OeDialogHost private constructor(activity: Activity) {
     private val activityRef = WeakReference(activity)
 
     private val current = mutableStateOf<OeDialogSpec?>(null)
-    private var overlay: ComposeView? = null
+    private var overlay: DialogLayer? = null
+    private val displayed = mutableStateOf<OeDialogSpec?>(null)
+    private var returnFocus: WeakReference<View>? = null
+
+    // A fading ComposeView can still consume Android touch events. Reject them at the
+    // host boundary, before Compose hit testing, so the sibling below receives DOWN.
+    private class DialogLayer(context: Context, val accepts: () -> Boolean) : FrameLayout(context) {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean = accepts() && super.dispatchTouchEvent(event)
+    }
     private var blockedSiblings = emptyList<SiblingState>()
 
     private val reducedMotion = mutableStateOf(Oe3MotionSystem.isReducedMotion(activity))
@@ -106,8 +125,14 @@ class OeDialogHost private constructor(activity: Activity) {
                 return@runOnUiThread
             }
             val previous = current.value
+            if (previous == null) returnFocus = host.window.decorView.findFocus()?.let(::WeakReference)
             current.value = spec
+            displayed.value = spec
             ensureOverlay()
+            overlay?.apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            }
             updateModalSiblings(spec.modal)
             if (previous !== spec) previous?.onDismissed?.invoke(false)
         }
@@ -116,15 +141,30 @@ class OeDialogHost private constructor(activity: Activity) {
     fun dismiss() = dismiss(userInitiated = false)
 
     private fun dismiss(userInitiated: Boolean) {
-        val dismissed = current.value
+        val dismissed = current.value ?: return
         current.value = null
         updateModalSiblings(false)
-        val view = overlay
-        overlay = null
-        // 摘除延后一帧：点击事件仍在 Compose 分发栈里时移除自己的宿主会撕裂
-        // 手势流；post 让事件先完成，再拆 view。期间内容已为空，不可见。
-        view?.post { (view.parent as? ViewGroup)?.removeView(view) }
-        dismissed?.onDismissed?.invoke(userInitiated)
+        overlay?.apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            clearFocus()
+        }
+        returnFocus?.get()?.takeIf { it.isAttachedToWindow }?.requestFocus()
+        returnFocus = null
+        if (reducedMotion.value || overlay?.findViewTreeLifecycleOwner()?.lifecycle?.currentState
+            ?.isAtLeast(Lifecycle.State.STARTED) == false) removeAfterEvent()
+        dismissed.onDismissed?.invoke(userInitiated)
+    }
+
+    private fun removeAfterEvent() {
+        val old = overlay ?: return
+        old.post {
+            if (current.value == null && overlay === old) {
+                overlay = null
+                displayed.value = null
+                (old.parent as? ViewGroup)?.removeView(old)
+            }
+        }
     }
 
     private fun dismissIfShowing(spec: OeDialogSpec, userInitiated: Boolean): Boolean {
@@ -185,7 +225,8 @@ class OeDialogHost private constructor(activity: Activity) {
         val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
         reducedMotion.value = Oe3MotionSystem.isReducedMotion(activity)
         val themeStore = ThemeStore(activity)
-        val view = ComposeView(activity).apply {
+        val view = DialogLayer(activity) { current.value != null }
+        val compose = ComposeView(activity).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             setContent {
                 val theme = remember { themeStore.resolve() }
@@ -195,16 +236,36 @@ class OeDialogHost private constructor(activity: Activity) {
                     textScale = textScale,
                     reduceMotion = reducedMotion.value,
                 ) {
-                    val spec = current.value
-                    if (spec != null) {
-                        OeDialogOverlay(spec = spec, onDismiss = { dismissIfShowing(spec, userInitiated = true) })
+                    val spec = displayed.value
+                    val open = current.value != null
+                    val instant = reducedMotion.value
+                    val transition = rememberOe3Transition(if (instant && open) 1f else 0f, OeSpring.SheetSettle)
+                    LaunchedEffect(open, instant) {
+                        transition.moveTo(if (open) 1f else 0f, instant)
+                        if (!open) {
+                            snapshotFlow { transition.value }.first { it == 0f }
+                            removeAfterEvent()
+                        }
                     }
+                    if (spec != null) OeDialogOverlay(spec, open,
+                        progress = { if (instant) (if (open) 1f else 0f) else transition.value.coerceIn(0f, 1f) },
+                        onDismiss = { dismissIfShowing(spec, userInitiated = true) })
+
                 }
             }
         }
+        view.addView(compose, FrameLayout.LayoutParams(-1, -1))
         var stopAnimatorScaleObserver: (() -> Unit)? = null
+        var stopLifecycleObserver: (() -> Unit)? = null
         view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
+                v.findViewTreeLifecycleOwner()?.lifecycle?.let { lifecycle ->
+                    val listener = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_STOP && current.value == null) removeAfterEvent()
+                    }
+                    lifecycle.addObserver(listener)
+                    stopLifecycleObserver = { lifecycle.removeObserver(listener) }
+                }
                 stopAnimatorScaleObserver = Oe3MotionSystem.observeAnimatorScale(v.context) {
                     if (v.isAttachedToWindow) reducedMotion.value = Oe3MotionSystem.isReducedMotion(v.context)
                 }
@@ -214,8 +275,14 @@ class OeDialogHost private constructor(activity: Activity) {
             override fun onViewDetachedFromWindow(v: View) {
                 stopAnimatorScaleObserver?.invoke()
                 stopAnimatorScaleObserver = null
+                stopLifecycleObserver?.invoke()
+                stopLifecycleObserver = null
                 // Window or content replacement can remove the current overlay directly.
-                if (overlay === v) dismiss()
+                if (overlay === v) {
+                    overlay = null
+                    displayed.value = null
+                    dismiss()
+                }
             }
         })
         root.addView(
@@ -279,22 +346,24 @@ class OeDialogAction(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OeDialogOverlay(spec: OeDialogSpec, onDismiss: () -> Boolean) {
+private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> Float, onDismiss: () -> Boolean) {
     val colors = Oe3ThemeValues.colors
     var input by remember(spec) { mutableStateOf(spec.input?.initial.orEmpty()) }
     val cancelFocus = remember(spec) { if (spec.modal && spec.negative != null) FocusRequester() else null }
-    LaunchedEffect(cancelFocus) { cancelFocus?.requestFocus() }
+    LaunchedEffect(cancelFocus, open) { if (open) cancelFocus?.requestFocus() }
 
     fun actionFocus(action: OeDialogAction): Modifier =
         if (action === spec.negative && cancelFocus != null) {
             Modifier.focusRequester(cancelFocus).focusProperties { canFocus = true }
         } else Modifier
 
-    BackHandler(enabled = true) { if (spec.cancelable) onDismiss() }
+    BackHandler(enabled = open) { if (spec.cancelable) onDismiss() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .then(if (open) Modifier else Modifier.clearAndSetSemantics { })
+            .graphicsLayer { alpha = progress() }
             .background(Color.Black.copy(alpha = 0.32f))
             .pointerInput(spec) {
                 detectTapGestures { if (spec.cancelable) onDismiss() }
@@ -302,7 +371,11 @@ private fun OeDialogOverlay(spec: OeDialogSpec, onDismiss: () -> Boolean) {
             .then(if (spec.modal) Modifier.imePadding() else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Oe3DialogSpringEnterMotion {
+        Box(Modifier.graphicsLayer {
+            val p = progress()
+            scaleX = OeMotion.DIALOG_SPRING_SCALE_FROM + (1f - OeMotion.DIALOG_SPRING_SCALE_FROM) * p
+            scaleY = scaleX
+        }) {
             Column(
                 modifier = Modifier
                     .padding(horizontal = Oe3Spacing.xl)
@@ -360,7 +433,7 @@ private fun OeDialogOverlay(spec: OeDialogSpec, onDismiss: () -> Boolean) {
 
                 spec.input?.let { inputSpec ->
                     val focusRequester = remember(spec) { FocusRequester() }
-                    LaunchedEffect(spec) { focusRequester.requestFocus() }
+                    LaunchedEffect(spec, open) { if (open) focusRequester.requestFocus() }
                     inputSpec.label?.let { label ->
                         Text(
                             text = label,

@@ -4,13 +4,10 @@ import android.graphics.BlurMaskFilter
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.Build
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -44,7 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,17 +61,20 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
 import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassSurface
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icon
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icons
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3Transition
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Glass
@@ -88,7 +88,7 @@ import io.github.nyzeep.orchestella.ui.shell.Oe3NavStyle
 import io.github.nyzeep.orchestella.ui.shell.Oe3Tab
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 import kotlin.math.abs
-import kotlinx.coroutines.launch
+
 
 /**
  * Selected-pill geometry and motion (spec §2.5, ticket UI3-10).
@@ -308,53 +308,19 @@ fun Oe3NavBar(
         val tabs = Oe3Tab.entries
         val cellWidth = (maxWidth - Oe3Sizes.navPadding * 2) / tabs.size
         val cellWidthPx = with(density) { cellWidth.toPx() }
-        val navPaddingPx = with(density) { Oe3Sizes.navPadding.toPx() }
-        fun cellCenterPx(index: Int): Float = navPaddingPx + (index + 0.5f) * cellWidthPx
-
-        // The selection travel: when the pill re-homes to the new cell it
-        // starts translated back to the previous cell and springs to rest.
+        // Store absolute cell coordinates. Re-homing the pill no longer restarts it from the
+        // previously selected cell while another selection or fling is still moving.
         val selectedIndex = selected.ordinal
-        val previousIndex = remember { mutableIntStateOf(selectedIndex) }
-        val pillTravel = remember { Animatable(0f) }
-        val scope = rememberCoroutineScope()
-        var dragOffsetPx by remember { mutableStateOf<Float?>(null) }
-        var pendingReleaseTarget by remember { mutableStateOf<Oe3Tab?>(null) }
-        var pendingReleaseOffsetPx by remember { mutableStateOf<Float?>(null) }
-        var pendingReleaseVelocityPx by remember { mutableStateOf(0f) }
-
-        suspend fun settlePillTravel(startPx: Float, initialVelocityPxPerSec: Float = 0f) {
-            val spring = Oe3NavPillSpec.selectionSpring(motion)
-            if (spring == null) {
-                pillTravel.snapTo(0f)
-            } else {
-                pillTravel.snapTo(startPx)
-                // W2-04: the release velocity survives into the settle, so a
-                // flung pill keeps its momentum instead of a dead stop.
-                pillTravel.animateTo(
-                    0f,
-                    spring,
-                    initialVelocity = Oe3NavPillSpec.clampSettleVelocity(initialVelocityPxPerSec),
-                )
-            }
-        }
-
-        LaunchedEffect(selectedIndex, cellWidth, motion) {
-            val from = previousIndex.intValue
-            val releaseApplies = pendingReleaseTarget == selected
-            val releaseOffset = if (releaseApplies) pendingReleaseOffsetPx else null
-            val releaseVelocity = if (releaseApplies) pendingReleaseVelocityPx else 0f
-            pendingReleaseTarget = null
-            pendingReleaseOffsetPx = null
-            pendingReleaseVelocityPx = 0f
-            if (from != selectedIndex) {
-                previousIndex.intValue = selectedIndex
-                val startPx = releaseOffset ?: with(density) {
-                    Oe3NavPillSpec.travel(cellWidth, from, selectedIndex).toPx()
-                }
-                settlePillTravel(startPx, releaseVelocity)
-            } else if (pillTravel.value != 0f || info.reducedMotion) {
-                settlePillTravel(pillTravel.value, pillTravel.velocity)
-            }
+        val sign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
+        val pill = rememberOe3Transition(selectedIndex.toFloat(), OeSpring.LensTravel)
+        var draggingPill by remember { mutableStateOf(false) }
+        val instant = motion.navSelectionSpring == null
+        val latestSelect by rememberUpdatedState(onSelect)
+        val latestSelected by rememberUpdatedState(selectedIndex)
+        val latestInstant by rememberUpdatedState(instant)
+        var releaseCount by remember { mutableIntStateOf(0) }
+        LaunchedEffect(selectedIndex, instant, cellWidthPx, releaseCount, draggingPill) {
+            if (!draggingPill) pill.moveTo(selectedIndex.toFloat(), instant)
         }
 
         Oe3GlassSurface(
@@ -370,79 +336,49 @@ fun Oe3NavBar(
             val scrubModifier = if (cellWidthPx <= 0f) {
                 Modifier
             } else {
-                val minCenterPx = cellCenterPx(0)
-                val maxCenterPx = cellCenterPx(tabs.lastIndex)
-                val selectedCenterPx = cellCenterPx(selectedIndex)
-                Modifier.pointerInput(tabs.size, cellWidthPx, navPaddingPx, selectedIndex, motion) {
+                Modifier.pointerInput(tabs.size, cellWidthPx, selectedIndex, instant, sign) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        pendingReleaseTarget = null
-                        pendingReleaseOffsetPx = null
-                        pendingReleaseVelocityPx = 0f
+                        val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
                         var dragging = false
-                        var lastCenterPx = selectedCenterPx
-                        val touchSlop = viewConfiguration.touchSlop
-                        // Fresh per gesture: the release velocity belongs to
-                        // this scrub only (W2-04).
-                        val velocityTracker = VelocityTracker()
+                        var released = false
+                        var origin = pill.value
                         try {
                             while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id }
-                                    ?: event.changes.firstOrNull()
-                                    ?: break
-                                if (change.isConsumed) {
-                                    if (dragging) {
-                                        val snapFrom = dragOffsetPx ?: 0f
-                                        dragOffsetPx = null
-                                        // A steal cancels the gesture: settle
-                                        // calmly, without the pointer's speed.
-                                        scope.launch { settlePillTravel(snapFrom) }
-                                    }
-                                    break
-                                }
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                tracker.addPosition(change.uptimeMillis, change.position)
                                 if (!change.pressed) {
                                     if (dragging) {
                                         change.consume()
-                                        val releaseVelocity = velocityTracker.calculateVelocity().x
-                                        val targetIndex = ((lastCenterPx - navPaddingPx) / cellWidthPx)
-                                            .toInt()
-                                            .coerceIn(0, tabs.lastIndex)
-                                        val targetTab = tabs[targetIndex]
-                                        val remainingDelta = lastCenterPx - cellCenterPx(targetIndex)
-                                        if (targetTab != tabs[selectedIndex]) {
-                                            pendingReleaseTarget = targetTab
-                                            pendingReleaseOffsetPx = remainingDelta
-                                            pendingReleaseVelocityPx = releaseVelocity
-                                            dragOffsetPx = null
-                                            onSelect(targetTab)
-                                        } else {
-                                            val snapFrom = dragOffsetPx ?: 0f
-                                            dragOffsetPx = null
-                                            scope.launch { settlePillTravel(snapFrom, releaseVelocity) }
-                                        }
+                                        val target = kotlin.math.floor(pill.value + .5f).toInt().coerceIn(tabs.indices)
+                                        val velocity = Oe3NavPillSpec.clampSettleVelocity(tracker.calculateVelocity().x)
+                                        draggingPill = false
+                                        released = true
+                                        pill.moveTo(target.toFloat(), instant, sign * velocity / cellWidthPx)
+                                        releaseCount++ // A controlled parent may legitimately decline a selection.
+                                        if (target != selectedIndex) latestSelect(tabs[target])
                                     }
                                     break
                                 }
-                                if (!dragging) {
-                                    val dx = change.position.x - down.position.x
-                                    val dy = change.position.y - down.position.y
-                                    if (abs(dx) > touchSlop && abs(dx) >= abs(dy)) {
-                                        dragging = true
-                                    } else if (abs(dy) > touchSlop) {
-                                        break
-                                    }
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (!dragging && abs(dy) > viewConfiguration.touchSlop && abs(dy) > abs(dx)) break
+                                if (!dragging && abs(dx) > viewConfiguration.touchSlop && abs(dx) >= abs(dy)) {
+                                    dragging = true
+                                    draggingPill = true
+                                    origin = pill.value
+                                    pill.grab()
                                 }
                                 if (dragging) {
                                     change.consume()
-                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                    lastCenterPx = change.position.x.coerceIn(minCenterPx, maxCenterPx)
-                                    dragOffsetPx = lastCenterPx - selectedCenterPx
+                                    pill.grab((origin + sign * dx / cellWidthPx).coerceIn(0f, tabs.lastIndex.toFloat()))
                                 }
                             }
                         } finally {
-                            if (dragging && dragOffsetPx != null) {
-                                dragOffsetPx = null
+                            if (dragging && !released) {
+                                draggingPill = false
+                                pill.moveTo(latestSelected.toFloat(), latestInstant)
                             }
                         }
                     }
@@ -503,7 +439,7 @@ fun Oe3NavBar(
                                         // W2-04: the pill stretches horizontally in
                                         // proportion to its cross-cell travel and
                                         // relaxes back to 1.0 as the travel settles.
-                                        val travelPx = dragOffsetPx ?: if (info.reducedMotion) 0f else pillTravel.value
+                                        val travelPx = if (instant && !draggingPill) 0f else sign * (pill.value - selectedIndex) * cellWidthPx
                                         translationX = travelPx
                                         scaleX = Oe3NavPillSpec.stretchFor(travelPx, cellWidthPx, motion)
                                     }
@@ -511,6 +447,7 @@ fun Oe3NavBar(
                                     // slot, so plain width() would clamp away the 8dp
                                     // overhang. The bar's capsule clip keeps the
                                     // overflow inside the chrome.
+                                    .testTag("shell:nav-pill")
                                     .requiredWidth(Oe3NavPillSpec.width(cellWidth))
                                     .height(Oe3Sizes.navPill)
                                     .clip(Oe3Shapes.pill)
@@ -554,7 +491,7 @@ private fun Oe3NavItemContent(
 
     Column(
         modifier = Modifier.graphicsLayer {
-            val s = pressScale.value
+            val s = if (motion.press.durationMillis == 0) 1f else pressScale.value
             scaleX = s
             scaleY = s
         },
