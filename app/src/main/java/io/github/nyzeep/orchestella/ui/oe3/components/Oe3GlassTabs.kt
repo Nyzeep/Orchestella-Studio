@@ -1,7 +1,7 @@
 package io.github.nyzeep.orchestella.ui.oe3.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import kotlin.math.roundToInt
+
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3Transition
 import androidx.compose.foundation.background
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -41,6 +41,7 @@ import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.*
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Optical rim for the selected lens or keyboard focus only, never a generic card outline. */
 private fun Modifier.lensEdge(width: Dp, ink: Brush) = drawWithCache {
@@ -74,8 +75,9 @@ fun Oe3GlassTabs(
     val info = Oe3ThemeValues.info
     val motion = Oe3ThemeValues.motion.navSelectionSpring
     val target = selectedIndex.toFloat()
-    val position = if (motion == null || info.reducedMotion) rememberUpdatedState(target)
-        else animateFloatAsState(target, motion, label = "oe3-tabs-lens")
+    val position = rememberOe3Transition(target, OeSpring.LensTravel)
+    val instant = motion == null || info.reducedMotion
+    SideEffect { position.moveTo(target, instant) }
     val focus = remember(labels.size) { List(labels.size) { FocusRequester() } }
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
     val trackInk = remember(colors) { Color(ThemeColors.readable(colors.onSurface, colors.surfaceRaised)) }
@@ -97,10 +99,14 @@ fun Oe3GlassTabs(
             Box(Modifier.fillMaxWidth().height(size.visual).clip(CircleShape).background(Color(colors.surfaceRaised)))
             Oe3GlassSurface(
                 role = Oe3MaterialRole.ControlChrome, level = info.glassLevel, state = backdrop, shape = CircleShape,
-                modifier = Modifier.offset { IntOffset((cell.toPx() * position.value).roundToInt(), 0) }
-                    .width(cell).height(size.visual).padding(2.dp)
+                // Only a selection/size change places the lens. Keep the original integer-pixel
+                // resting bounds (including RTL); remaining spring travel is draw-only.
+                modifier = Modifier.offset { IntOffset((cell.toPx() * target).roundToInt(), 0) }
                     .graphicsLayer {
-                        scaleX = 1f + OeMotion.NAV_PILL_STRETCH_MAX * abs(target - position.value).coerceAtMost(1f)
+                        translationX = if (instant) 0f else direction * cell.toPx() * (position.value - target)
+                    }.width(cell).height(size.visual).padding(2.dp)
+                    .graphicsLayer {
+                        scaleX = if (instant) 1f else 1f + OeMotion.NAV_PILL_STRETCH_MAX * abs(target - position.value).coerceAtMost(1f)
                     }.testTag("oe3:tabs-lens").lensEdge(Oe3Glass.rimWidth, edge),
             ) {
                 Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(

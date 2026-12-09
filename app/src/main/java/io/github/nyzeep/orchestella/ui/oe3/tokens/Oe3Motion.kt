@@ -138,6 +138,11 @@ object OeSpring {
         stiffness = OeMotion.NAV_SELECTION_STIFFNESS,
     )
 
+    /** Travel/merge deform only the moving lens, never its touch target. */
+    val LensTravel: SpringSpec<Float> = SpringSpec(OeMotion.SPRING_DAMPING, OeMotion.LENS_TRAVEL_STIFFNESS)
+    val SheetSettle: SpringSpec<Float> get() = Expressive
+    val HeroMorph: SpringSpec<Float> get() = Expressive
+
     /** Effects-style land-in-place settle: pill stiffness, zero rebound. */
     val Settle: SpringSpec<Float> = SpringSpec(
         dampingRatio = OeMotion.SETTLE_DAMPING,
