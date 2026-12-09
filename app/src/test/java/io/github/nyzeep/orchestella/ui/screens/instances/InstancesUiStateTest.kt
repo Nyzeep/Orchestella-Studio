@@ -120,6 +120,28 @@ class InstancesUiStateTest {
     )
 
     @Test
+    fun workspaceFiltersAreStableAcrossSizesDuplicatesAndPolicyRefusals() {
+        val base = card(stopped("debian"))
+        for (n in listOf(0, 1, 20, 100)) {
+            val cards = List(n) { base.copy(instanceId = "vm-$it") }
+            val state = InstancesUiState.from(cards + cards.take(1), blockedIds = setOf("vm-0"))
+            assertEquals(n, state.totalCount)
+            assertEquals(if (n == 0) 0 else 1, state.filtered(WorkspaceFilter.Attention).sumOf { it.count })
+            assertTrue(state.filtered(WorkspaceFilter.Running).isEmpty())
+            if (n != 0) {
+                val denied = state.filtered(WorkspaceFilter.Attention).single().items.single()
+                assertEquals("vm-0", denied.id)
+                assertFalse(denied.canLaunch)
+                assertTrue(denied.canExport)
+            }
+        }
+        val all = oneCardPerState()
+        val projected = InstancesUiState.from(all, liveIds = all.map { it.instanceId }.toSet())
+        assertEquals(5, projected.groups.flatMap { it.items }.map { it.workspace }.distinct().size)
+        assertEquals(1, projected.filtered(WorkspaceFilter.Running).sumOf { it.count })
+    }
+
+    @Test
     fun emptyCardListHasNoGroupsAndNoItems() {
         val state = InstancesUiState.from(emptyList())
 
@@ -134,7 +156,7 @@ class InstancesUiStateTest {
 
     @Test
     fun fourGroupsCoverEveryLifecycleStateInFixedOrder() {
-        val state = InstancesUiState.from(oneCardPerState())
+        val state = oneCardPerState().let { cards -> InstancesUiState.from(cards, liveIds = cards.map { it.instanceId }.toSet()) }
 
         assertEquals(
             listOf(
@@ -178,7 +200,7 @@ class InstancesUiStateTest {
 
     @Test
     fun runningCardOffersTerminalButDisablesLaunch() {
-        val row = InstancesUiState.from(listOf(card(running("ubuntu")))).groups.single().items.single()
+        val row = card(running("ubuntu")).let { InstancesUiState.from(listOf(it), liveIds = setOf(it.instanceId)) }.groups.single().items.single()
 
         assertEquals(InstanceStatus.Running, row.status)
         assertTrue(row.canOpenTerminal)
@@ -207,13 +229,14 @@ class InstancesUiStateTest {
     }
 
     @Test
-    fun provisioningCardDisablesBothPrimaryActions() {
+    fun provisioningCardOnlyOpensDetailsAndCanCancel() {
         val row = InstancesUiState.from(listOf(card(provisioning("fedora")))).groups.single().items.single()
 
         assertEquals(InstanceStatus.Provisioning, row.status)
         assertFalse(row.canOpenTerminal)
         assertFalse(row.canLaunch)
-        assertFalse(row.primaryEnabled)
+        assertEquals(InstancePrimaryAction.Details, row.primaryAction)
+        assertTrue(row.primaryEnabled)
         // PROVISIONING→STOPPED 是合法转移，电源可作为取消卡住的装配。
         assertTrue(row.canPowerOff)
         assertFalse(row.canExport)
@@ -245,7 +268,7 @@ class InstancesUiStateTest {
         assertEquals(InstanceGroup.Error, row.status.group)
         assertFalse(row.canOpenTerminal)
         assertTrue(row.canLaunch)
-        assertEquals(InstancePrimaryAction.Launch, row.primaryAction)
+        assertEquals(InstancePrimaryAction.Logs, row.primaryAction)
         assertTrue(row.primaryEnabled)
         assertFalse(row.canLaunchDesktop)
         // CRASHED→STOPPED 是合法转移，电源用于复位。
@@ -274,7 +297,7 @@ class InstancesUiStateTest {
         val runningCard = card(running("ubuntu"))
         val stoppedCard = card(stopped("debian"))
 
-        val state = InstancesUiState.from(listOf(runningCard, runningCard, stoppedCard, stoppedCard))
+        val state = InstancesUiState.from(listOf(runningCard, runningCard, stoppedCard, stoppedCard), liveIds = setOf(runningCard.instanceId))
 
         assertEquals(2, state.totalCount)
         assertEquals(1, state.runningCount)
@@ -289,7 +312,7 @@ class InstancesUiStateTest {
 
     @Test
     fun listKeysCoverEveryGroupAndItemExactlyOnce() {
-        val state = InstancesUiState.from(oneCardPerState())
+        val state = oneCardPerState().let { cards -> InstancesUiState.from(cards, liveIds = cards.map { it.instanceId }.toSet()) }
         val keys = keysOf(state)
 
         assertEquals(4 + 7, keys.size)

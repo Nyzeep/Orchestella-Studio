@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.ui.screens.instances
 
+import io.github.nyzeep.orchestella.ui.screens.dashboard.WorkspaceInstanceStatus
 import androidx.annotation.StringRes
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.InstanceCardUiModel
@@ -20,8 +21,24 @@ data class InstancesUiState(
     val runningCount: Int,
     val progress: InstancesProgressUi? = null,
     val isRefreshing: Boolean = false,
+    val listFailed: Boolean = false,
 ) {
     val hasInstances: Boolean get() = totalCount > 0
+
+    val attentionCount: Int get() = groups.sumOf { group -> group.items.count { it.workspace.needsReview } }
+
+    fun filtered(filter: WorkspaceFilter, query: String = ""): List<InstanceGroupUi> {
+        if (filter == WorkspaceFilter.All && query.isBlank()) return groups
+        val term = query.trim()
+        return groups.mapNotNull { group ->
+            val visible = group.items.filter { row ->
+                (filter == WorkspaceFilter.All || filter == WorkspaceFilter.Running && row.workspace == WorkspaceInstanceStatus.Running ||
+                    filter == WorkspaceFilter.Attention && row.workspace.needsReview) &&
+                    (term.isEmpty() || row.name.contains(term, true) || row.id.contains(term, true))
+            }
+            group.copy(items = visible).takeIf { visible.isNotEmpty() }
+        }
+    }
 
     companion object {
         /** 固定组序：运行中 → 装配中 → 已停止 → 异常。 */
@@ -29,28 +46,34 @@ data class InstancesUiState(
             cards: List<InstanceCardUiModel>,
             progress: InstancesProgressUi? = null,
             isRefreshing: Boolean = false,
+            liveIds: Set<String> = emptySet(),
+            blockedIds: Set<String> = emptySet(),
+            listFailed: Boolean = false,
         ): InstancesUiState {
             // 同一实例在快照切换期间可能重复出现；卡片模型不带时间戳，无法
             // 判断哪份更新，按调用方给的快照顺序保留第一份，key 才唯一。
             val rows = cards
                 .distinctBy { it.instanceId }
-                .map { it.toRow() }
-            val byGroup = rows.groupBy { it.status.group }
+                .map { it.toRow(it.instanceId in liveIds, it.instanceId in blockedIds) }
+            val byGroup = rows.groupBy { if (it.workspace.needsReview) InstanceGroup.Error else it.status.group }
             val groups = InstanceGroup.entries.mapNotNull { kind ->
                 byGroup[kind]?.let { items -> InstanceGroupUi(kind = kind, items = items) }
             }
             return InstancesUiState(
                 groups = groups,
                 totalCount = rows.size,
-                runningCount = rows.count { it.status == InstanceStatus.Running },
+                runningCount = rows.count { it.workspace == WorkspaceInstanceStatus.Running },
+                listFailed = listFailed,
                 progress = progress,
                 isRefreshing = isRefreshing,
             )
         }
 
-        private fun InstanceCardUiModel.toRow(): InstanceRowUi {
+        private fun InstanceCardUiModel.toRow(live: Boolean, blocked: Boolean): InstanceRowUi {
             val status = InstanceStatus.of(state)
+            val workspace = WorkspaceInstanceStatus.of(state, live && canOpenTerminal, blocked)
             return InstanceRowUi(
+                workspace = workspace,
                 id = instanceId,
                 shortId = shortId,
                 distroId = distroId,
@@ -59,13 +82,13 @@ data class InstancesUiState(
                 runtimeIdentity = runtimeIdentity,
                 specsText = hardwareSpecsText,
                 ipAddress = realIpOrNull(ipAddress),
-                canOpenTerminal = canOpenTerminal,
-                canLaunch = canLaunch,
-                canLaunchDesktop = canLaunchDesktop,
+                canOpenTerminal = workspace == WorkspaceInstanceStatus.Running,
+                canLaunch = canLaunch && !blocked,
+                canLaunchDesktop = canLaunchDesktop && workspace == WorkspaceInstanceStatus.Running,
                 // InstanceLifecycle 的合法转移允许从 RUNNING/PROVISIONING/
                 // SUSPENDED/CRASHED/INTERRUPTED 直接落到 STOPPED；STOPPED
                 // 再关机是空操作，CREATED 不能直接关机。
-                canPowerOff = when (state) {
+                canPowerOff = workspace != WorkspaceInstanceStatus.Unavailable && when (state) {
                     InstanceLifecycle.State.STOPPED,
                     InstanceLifecycle.State.CREATED,
                     -> false
@@ -90,7 +113,7 @@ data class InstancesUiState(
                     InstanceLifecycle.State.INTERRUPTED,
                     -> true
                 },
-                canDelete = canDelete,
+                canDelete = canDelete && workspace != WorkspaceInstanceStatus.Unavailable,
             )
         }
 
@@ -171,6 +194,8 @@ enum class InstanceStatus(
 
 /** 卡片主操作：运行中进终端，已挂起继续，其余状态尝试启动。 */
 enum class InstancePrimaryAction(@StringRes val labelRes: Int) {
+    Details(R.string.ui3_instances_action_details),
+    Logs(R.string.ui3_instances_action_logs),
     Terminal(R.string.ui3_instances_action_terminal),
     Launch(R.string.ui3_instances_action_launch),
     Resume(R.string.ui3_instances_action_resume),
@@ -196,20 +221,35 @@ data class InstanceRowUi(
     val canShowLogs: Boolean,
     val canExport: Boolean,
     val canDelete: Boolean,
+    val workspace: WorkspaceInstanceStatus = when (status) {
+        InstanceStatus.Running -> if (canOpenTerminal) WorkspaceInstanceStatus.Running else WorkspaceInstanceStatus.NeedsAttention
+        InstanceStatus.Provisioning -> WorkspaceInstanceStatus.Starting
+        InstanceStatus.Suspended -> WorkspaceInstanceStatus.Paused
+        InstanceStatus.Crashed, InstanceStatus.Interrupted -> WorkspaceInstanceStatus.NeedsAttention
+        InstanceStatus.Stopped, InstanceStatus.Created -> WorkspaceInstanceStatus.Offline
+    },
 ) {
+    val workspaceLabel: Int get() = when {
+        workspace == WorkspaceInstanceStatus.Unavailable -> R.string.workspace_unavailable
+        workspace == WorkspaceInstanceStatus.NeedsAttention && status == InstanceStatus.Running -> R.string.workspace_session_missing
+        else -> status.labelRes
+    }
+
     val primaryAction: InstancePrimaryAction
-        get() = when (status) {
-            InstanceStatus.Running -> InstancePrimaryAction.Terminal
-            InstanceStatus.Suspended -> InstancePrimaryAction.Resume
-            else -> InstancePrimaryAction.Launch
+        get() = when (workspace) {
+            WorkspaceInstanceStatus.Running -> InstancePrimaryAction.Terminal
+            WorkspaceInstanceStatus.Paused -> InstancePrimaryAction.Resume
+            WorkspaceInstanceStatus.Offline -> InstancePrimaryAction.Launch
+            WorkspaceInstanceStatus.NeedsAttention -> if (canShowLogs) InstancePrimaryAction.Logs else InstancePrimaryAction.Details
+            WorkspaceInstanceStatus.Unavailable, WorkspaceInstanceStatus.Starting -> InstancePrimaryAction.Details
         }
 
     val primaryEnabled: Boolean
         get() = when (primaryAction) {
             InstancePrimaryAction.Terminal -> canOpenTerminal
             InstancePrimaryAction.Launch -> canLaunch
-            // 挂起是唯一可直接恢复的状态；控制器提供 resume。
-            InstancePrimaryAction.Resume -> true
+            // 挂起的既有回调只进入详情，不表示已恢复客体。
+            InstancePrimaryAction.Resume, InstancePrimaryAction.Logs, InstancePrimaryAction.Details -> true
         }
 }
 
@@ -242,3 +282,8 @@ data class InstancesProgressUi(
         }
     }
 }
+
+enum class WorkspaceFilter { All, Running, Attention }
+
+private val WorkspaceInstanceStatus.needsReview: Boolean get() =
+    this == WorkspaceInstanceStatus.NeedsAttention || this == WorkspaceInstanceStatus.Unavailable

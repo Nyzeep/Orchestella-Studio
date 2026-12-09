@@ -15,4 +15,9 @@ data class DashboardActions(
     val openInstance: (String) -> Unit = {},
     /** 打开存储设置。 */
     val openStorageSettings: () -> Unit = {},
+    val openAll: () -> Unit = {},
+    val refresh: () -> Unit = {},
+    val openDesktop: (String) -> Unit = {},
+    /** Coordinator receipt belongs to this tap; null means dispatched/attached, never a timer. */
+    val launchWithReceipt: ((String, (String?) -> Unit) -> Unit)? = null,
 )
