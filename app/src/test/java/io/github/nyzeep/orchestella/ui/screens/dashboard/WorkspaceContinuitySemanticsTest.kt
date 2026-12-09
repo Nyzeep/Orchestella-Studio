@@ -1,13 +1,18 @@
 package io.github.nyzeep.orchestella.ui.screens.dashboard
 
 import androidx.core.view.drawToBitmap
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.Density
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -88,6 +93,35 @@ class WorkspaceContinuitySemanticsTest {
         }
         compose.onNodeWithTag("dashboard:two-pane").assertExists()
         compose.onNodeWithTag("dashboard:primary").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-rCN-w320dp-h820dp-mdpi")
+    fun compactResourceTilesStackAtLargeFontScale() {
+        val scale = mutableFloatStateOf(1f)
+        val edit = DashboardEditState().apply {
+            setEditing(true)
+            hide(DashboardCardId.Primary)
+            hide(DashboardCardId.Storage)
+            hide(DashboardCardId.Recent)
+            setEditing(false)
+        }
+        compose.setContent {
+            val density = LocalDensity.current.density
+            CompositionLocalProvider(LocalDensity provides Density(density, scale.floatValue)) {
+                Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                    DashboardScreen(dashboardOverviewScreenshotState(), DashboardActions(), edit = edit)
+                }
+            }
+        }
+        val cpu = compose.onNodeWithText("CPU")
+        val memory = compose.onNodeWithText("内存")
+        assertTrue(cpu.fetchSemanticsNode().boundsInRoot.right < memory.fetchSemanticsNode().boundsInRoot.left)
+
+        compose.runOnIdle { scale.floatValue = 2f }
+        cpu.assertIsDisplayed()
+        memory.assertIsDisplayed()
+        assertTrue(cpu.fetchSemanticsNode().boundsInRoot.bottom < memory.fetchSemanticsNode().boundsInRoot.top)
     }
 
     @Test fun emptyAndReadFailureHaveDifferentRecoveryActions() {

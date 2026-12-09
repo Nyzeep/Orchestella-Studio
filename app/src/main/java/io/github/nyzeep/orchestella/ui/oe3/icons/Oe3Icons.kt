@@ -167,6 +167,14 @@ object Oe3Icons {
         )
     }
 
+    /** Search: magnifying glass for the instance directory. */
+    val Search: ImageVector by lazy {
+        lineIcon(
+            name = "Oe3.Search",
+            pathData = "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13 M15.1 15.1l4.9 4.9",
+        )
+    }
+
     // --- Edit-mode glyphs (v4 / UI-09, dashboard action slot & badges) ------
     // Standalone vals, deliberately not members of [actions]/[all]: the icon
     // sheet golden and the pinned action order stay untouched, and the
