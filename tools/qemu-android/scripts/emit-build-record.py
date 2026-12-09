@@ -16,6 +16,25 @@ import re
 import sys
 
 
+PUBLIC_EXPORT_FILES = (
+    'QEMU-BUILD-INPUTS',
+    'QEMU-GPL-SOURCES.md',
+    'PRODUCTS.sha256',
+    'prospective-receipt-summary.json',
+)
+PUBLIC_BUNDLE_BEGIN = '===== BEGIN ORCHESTELLA PUBLIC RECEIPT BUNDLE ====='
+PUBLIC_BUNDLE_END = '===== END ORCHESTELLA PUBLIC RECEIPT BUNDLE ====='
+_FORBIDDEN_PUBLIC_PATTERNS = (
+    ('windows-drive-path', re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:[\\/](?![\\/])')),
+    ('unix-home-path', re.compile(r'/(?:home|Users)/[A-Za-z0-9._-]+')),
+    ('wsl-mount-path', re.compile(r'/mnt/[a-z]/')),
+    ('email-address', re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])')),
+    ('private-key-header', re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE' + r' KEY-----')),
+    ('github-token-prefix', re.compile(r'\b(?:' + 'gh' + r'[po]_|github_' + r'pat_)[A-Za-z0-9_]{8,}')),
+    ('private-specs-ref', re.compile(r'Orchestella(?:-' + r'Specs|_' + r'spec)\b')),
+)
+
+
 def _load_verifier():
     verifier_path = Path(__file__).resolve().with_name('verify-build-record.py')
     spec = importlib.util.spec_from_file_location('verify_build_record', verifier_path)
@@ -26,6 +45,110 @@ def _load_verifier():
 
 def _sha256_file(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _assert_public_export_clean(verifier, filename, text):
+    for label, pattern in _FORBIDDEN_PUBLIC_PATTERNS:
+        if pattern.search(text):
+            raise verifier.Rejected(f'public-export-forbidden-content:{filename}:{label}')
+
+
+def _write_public_manifest(verifier, out_dir):
+    entries = {}
+    for name in PUBLIC_EXPORT_FILES:
+        path = out_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise verifier.Rejected('public-export-missing-file:' + name)
+        text = path.read_text(encoding='utf-8')
+        _assert_public_export_clean(verifier, name, text)
+        raw = path.read_bytes()
+        entries[name] = {
+            'bytes': len(raw),
+            'sha256': hashlib.sha256(raw).hexdigest(),
+        }
+    manifest = {
+        'schema': 'qemu-public-verification-export-v1',
+        'export_policy': 'reviewed-public-verification-materials-only',
+        'raw_receipt_storage': 'restricted-out-of-repo',
+        'files': entries,
+    }
+    manifest_path = out_dir / 'public-verification-manifest.json'
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + '\n',
+        encoding='utf-8',
+        newline='\n',
+    )
+    return manifest
+
+
+def _export_public_stdout(verifier, out_dir):
+    manifest = _write_public_manifest(verifier, out_dir)
+    print(PUBLIC_BUNDLE_BEGIN)
+    for name in PUBLIC_EXPORT_FILES:
+        path = out_dir / name
+        text = path.read_text(encoding='utf-8')
+        _assert_public_export_clean(verifier, name, text)
+        meta = manifest['files'][name]
+        print(f'--- FILE {name} BYTES={meta["bytes"]} SHA256={meta["sha256"]} ---')
+        sys.stdout.write(text)
+        if not text.endswith('\n'):
+            sys.stdout.write('\n')
+        print(f'--- END FILE {name} ---')
+    print(PUBLIC_BUNDLE_END)
+    print('PUBLIC_RECEIPT_EXPORT_OK ' + json.dumps(manifest, sort_keys=True))
+
+
+def _extract_public_bundle(verifier, log_path, extract_out):
+    if log_path.is_symlink() or not log_path.is_file():
+        raise verifier.Rejected('missing-or-indirect-bundle-log')
+    raw_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+    # Strip optional GitHub Actions ISO-8601 timestamp prefix when reading CI logs.
+    ts_re = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ')
+    lines = [ts_re.sub('', line) for line in raw_lines]
+    start_idx = None
+    end_idx = None
+    for idx, line in enumerate(lines):
+        if line == PUBLIC_BUNDLE_BEGIN:
+            start_idx = idx + 1
+            end_idx = None
+        elif line == PUBLIC_BUNDLE_END and start_idx is not None:
+            end_idx = idx
+    if start_idx is None or end_idx is None or end_idx <= start_idx:
+        raise verifier.Rejected('public-receipt-bundle-not-found')
+    body = lines[start_idx:end_idx]
+    file_hdr_re = re.compile(r'^--- FILE ([A-Za-z0-9._-]+) BYTES=(\d+) SHA256=([0-9a-f]{64}) ---$')
+    extracted = {}
+    i = 0
+    while i < len(body):
+        m = file_hdr_re.match(body[i])
+        if not m:
+            raise verifier.Rejected('malformed-public-bundle-header')
+        name, exp_bytes, exp_sha = m.group(1), int(m.group(2)), m.group(3)
+        if name not in PUBLIC_EXPORT_FILES or name in extracted:
+            raise verifier.Rejected('unexpected-or-duplicate-export-file:' + name)
+        end_marker = f'--- END FILE {name} ---'
+        j = i + 1
+        while j < len(body) and body[j] != end_marker:
+            j += 1
+        if j >= len(body):
+            raise verifier.Rejected('unterminated-public-bundle-file:' + name)
+        content = '\n'.join(body[i + 1:j]) + '\n'
+        raw = content.encode('utf-8')
+        if len(raw) != exp_bytes or hashlib.sha256(raw).hexdigest() != exp_sha:
+            raise verifier.Rejected('extracted-file-digest-mismatch:' + name)
+        _assert_public_export_clean(verifier, name, content)
+        extracted[name] = (raw, exp_sha)
+        i = j + 1
+    if set(extracted) != set(PUBLIC_EXPORT_FILES):
+        raise verifier.Rejected('incomplete-public-bundle')
+    summary = json.loads(extracted['prospective-receipt-summary.json'][0].decode('utf-8'))
+    for fname in ('QEMU-BUILD-INPUTS', 'QEMU-GPL-SOURCES.md'):
+        if summary.get('emitted_files', {}).get(fname) != extracted[fname][1]:
+            raise verifier.Rejected('summary-hash-mismatch:' + fname)
+    extract_out.mkdir(parents=True, exist_ok=True)
+    for name, (raw, _) in extracted.items():
+        (extract_out / name).write_bytes(raw)
+    print('PUBLIC_RECEIPT_EXTRACTED ' + json.dumps({k: v[1] for k, v in sorted(extracted.items())}, sort_keys=True))
 
 
 def _render_build_inputs(lock, ordered, lock_hash, build_hash, products,
@@ -188,15 +311,33 @@ lgpl-2.1-or-later
 def main():
     verifier = _load_verifier()
     parser = argparse.ArgumentParser(description='Emit prospective 167-key QEMU build receipt after two clean builds.')
-    parser.add_argument('--repo', type=Path, required=True)
-    parser.add_argument('--products-sha256', type=Path, required=True)
-    parser.add_argument('--out-dir', type=Path, required=True)
+    parser.add_argument('--repo', type=Path)
+    parser.add_argument('--products-sha256', type=Path)
+    parser.add_argument('--out-dir', type=Path)
     parser.add_argument('--qemu-binary', type=Path, help='Optional qemu-system-aarch64 binary to record exact byte size.')
     parser.add_argument('--two-clean-diff', type=Path, help='Optional two-clean-build diff file; must be empty.')
     parser.add_argument('--commit-sha', default='unknown')
     parser.add_argument('--date-utc', default=datetime.now(timezone.utc).strftime('%Y-%m-%d'))
+    parser.add_argument('--export-public-stdout', action='store_true',
+                        help='After emission/verification, export only reviewed public verification files to stdout.')
+    parser.add_argument('--export-only', type=Path,
+                        help='Validate and export reviewed public verification files from an existing receipt directory.')
+    parser.add_argument('--extract-public-bundle', type=Path,
+                        help='Extract and SHA-256 verify a public receipt bundle from a saved CI log.')
+    parser.add_argument('--extract-out', type=Path,
+                        help='Output directory for --extract-public-bundle.')
     args = parser.parse_args()
     try:
+        if args.extract_public_bundle is not None:
+            if args.extract_out is None:
+                raise verifier.Rejected('extract-out-required')
+            _extract_public_bundle(verifier, args.extract_public_bundle, args.extract_out.resolve())
+            return 0
+        if args.export_only is not None:
+            _export_public_stdout(verifier, args.export_only.resolve(strict=True))
+            return 0
+        if not (args.repo and args.products_sha256 and args.out_dir):
+            raise verifier.Rejected('missing-required-emit-arguments')
         repo = args.repo.resolve(strict=True)
         out_dir = args.out_dir.resolve()
         shipped_gpl_dir = (repo / 'tools/qemu-android/gpl').resolve()
@@ -222,7 +363,10 @@ def main():
         out_dir.mkdir(parents=True, exist_ok=True)
         record_path = out_dir / 'QEMU-BUILD-INPUTS'
         gpl_path = out_dir / 'QEMU-GPL-SOURCES.md'
+        products_out_path = out_dir / 'PRODUCTS.sha256'
         summary_path = out_dir / 'prospective-receipt-summary.json'
+        products_lines = [f'{products[name]}  {name}' for name in sorted(products)]
+        products_out_path.write_text('\n'.join(products_lines) + '\n', encoding='utf-8', newline='\n')
         record_path.write_text(
             _render_build_inputs(
                 lock, ordered, lock_hash, build_hash, products,
@@ -253,12 +397,20 @@ def main():
             'products_sha256': products,
             'qemu_system_aarch64_size': qemu_size,
             'emitted_files': {
+                'PRODUCTS.sha256': _sha256_file(products_out_path),
                 'QEMU-BUILD-INPUTS': _sha256_file(record_path),
                 'QEMU-GPL-SOURCES.md': _sha256_file(gpl_path),
             },
         }
-        summary_path.write_text(json.dumps(summary, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+        summary_path.write_text(
+            json.dumps(summary, sort_keys=True, indent=2) + '\n',
+            encoding='utf-8',
+            newline='\n',
+        )
+        _write_public_manifest(verifier, out_dir)
         print('PROSPECTIVE_BUILD_RECEIPT_EMITTED ' + json.dumps(summary, sort_keys=True))
+        if args.export_public_stdout:
+            _export_public_stdout(verifier, out_dir)
     except (verifier.Rejected, OSError, UnicodeError) as error:
         print('PROSPECTIVE_BUILD_RECEIPT_REJECTED ' + str(error), file=sys.stderr)
         return 65

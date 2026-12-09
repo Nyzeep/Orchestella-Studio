@@ -160,7 +160,8 @@ jobs:
             --record /io/out/prospective-receipt/QEMU-BUILD-INPUTS \
             --gpl /io/out/prospective-receipt/QEMU-GPL-SOURCES.md \
             --products-sha256 "$PRODUCTS_FILE"
-          cat /io/out/prospective-receipt/prospective-receipt-summary.json
+          python3 tools/qemu-android/scripts/emit-build-record.py \
+            --export-only /io/out/prospective-receipt
           echo "NATIVE_BUILD_TWO_CLEAN_OK"
 
   elf-closure-16kb:
@@ -219,6 +220,7 @@ jobs:
             --record /io/out/prospective-receipt/QEMU-BUILD-INPUTS \
             --gpl /io/out/prospective-receipt/QEMU-GPL-SOURCES.md \
             --products-sha256 "$PRODUCTS_FILE"
+          cat /io/out/prospective-receipt/prospective-receipt-summary.json
       - name: ELF64 / AArch64 / GNU_RELRO / PT_LOAD >= 2^14 / DT_NEEDED
         timeout-minutes: 10
         run: |
@@ -569,6 +571,7 @@ jobs:
             --lock tools/qemu-android/qemu-jni.lock \
             --signing-cert-sha256 "$CERT_SHA" \
             --signature-verified true \
+            --signing-identity-kind ephemeral-debug \
             --out /tmp/androidci-io/apk-postbuild-record.json \
             || { echo "FAIL post-build record emission"; exit 1; }
           test -s /tmp/androidci-io/apk-postbuild-record.json || { echo "FAIL post-build record empty"; exit 1; }
@@ -576,9 +579,10 @@ jobs:
           echo "APK_POSTBUILD_RECORD_EMITTED"
           python3 tools/qemu-android/scripts/record-apk-postbuild.py verify \
             --record /tmp/androidci-io/apk-postbuild-record.json \
-            --expectations tools/qemu-android/ci/apk-postbuild-expectations-v1.json \
+            --expectations tools/qemu-android/ci/apk-postbuild-baseline-v2.json \
             --require-lock-sha256 \
-            || { echo "APK_POSTBUILD_RECONCILIATION_BLOCKED: emitted record rejected against independently approved expectations (pending maintainer approval for current 167-key lock and APK)"; exit 65; }
+            --require-signing-baseline \
+            || { echo "APK_POSTBUILD_RECONCILIATION_BLOCKED: ephemeral debug signing and unapproved 167-key baseline fail closed (pending pinned signing baseline and maintainer-approved artifact expectations)"; exit 65; }
           echo "APK_POSTBUILD_RECORD_VERIFIED"
 
   gpl-delivery:

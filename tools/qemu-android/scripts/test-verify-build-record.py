@@ -101,8 +101,51 @@ def main():
          '--two-clean-diff', str(empty_diff), '--commit-sha', 'a' * 40, '--out-dir', str(out_dir)],
         capture_output=True, text=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
     )
-    assert emit_res.returncode == 0 and 'PROSPECTIVE_BUILD_RECEIPT_EMITTED' in emit_res.stdout, emit_res.stdout + emit_res.stde
+    assert emit_res.returncode == 0 and 'PROSPECTIVE_BUILD_RECEIPT_EMITTED' in emit_res.stdout, emit_res.stdout + emit_res.stderr
     outcomes.append({'case': 'emit-prospective-receipt', 'rc': emit_res.returncode})
+    # Controlled public export + byte-exact extraction round-trip.
+    export_res = subprocess.run(
+        [sys.executable, str(emitter), '--export-only', str(out_dir)],
+        capture_output=True, text=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
+    )
+    assert export_res.returncode == 0 and 'PUBLIC_RECEIPT_EXPORT_OK' in export_res.stdout, export_res.stdout + export_res.stderr
+    log_file = fixture / 'ci-public-export.log'
+    log_file.write_text(
+        '\n'.join('2026-12-09T03:00:00.0000000Z ' + ln for ln in export_res.stdout.splitlines()) + '\n',
+        encoding='utf-8',
+    )
+    extracted_dir = fixture / 'extracted-public-receipt'
+    extract_res = subprocess.run(
+        [sys.executable, str(emitter), '--extract-public-bundle', str(log_file), '--extract-out', str(extracted_dir)],
+        capture_output=True, text=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
+    )
+    assert extract_res.returncode == 0 and 'PUBLIC_RECEIPT_EXTRACTED' in extract_res.stdout, extract_res.stdout + extract_res.stderr
+    for fname in ('QEMU-BUILD-INPUTS', 'QEMU-GPL-SOURCES.md', 'PRODUCTS.sha256', 'prospective-receipt-summary.json'):
+        assert (extracted_dir / fname).read_bytes() == (out_dir / fname).read_bytes(), f'extracted mismatch: {fname}'
+    outcomes.append({'case': 'public-export-roundtrip', 'rc': 0})
+    # Fail-closed public export rejection if private path or token leaks into receipt file.
+    bad_dir = fixture / 'bad-public-export'
+    bad_dir.mkdir()
+    for fname in ('QEMU-BUILD-INPUTS', 'QEMU-GPL-SOURCES.md', 'PRODUCTS.sha256', 'prospective-receipt-summary.json'):
+        (bad_dir / fname).write_bytes((out_dir / fname).read_bytes())
+    leaked = (bad_dir / 'QEMU-GPL-SOURCES.md').read_text(encoding='utf-8') + '\n# /' + 'home' + '/dev/leak\n'
+    (bad_dir / 'QEMU-GPL-SOURCES.md').write_text(leaked, encoding='utf-8')
+    bad_export = subprocess.run(
+        [sys.executable, str(emitter), '--export-only', str(bad_dir)],
+        capture_output=True, text=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
+    )
+    assert bad_export.returncode == 65 and 'public-export-forbidden-content' in bad_export.stderr, bad_export.stdout + bad_export.stderr
+    outcomes.append({'case': 'public-export-rejects-private-path', 'rc': bad_export.returncode})
+    # Fail-closed extraction rejection if exported bundle log is tampered.
+    tampered_log = fixture / 'ci-public-export-tampered.log'
+    tampered_log.write_text(log_file.read_text(encoding='utf-8').replace('schema=qemu-build-inputs-1', 'schema=qemu-build-inputs-9', 1),
+                            encoding='utf-8')
+    bad_extract = subprocess.run(
+        [sys.executable, str(emitter), '--extract-public-bundle', str(tampered_log), '--extract-out', str(fixture / 'extracted-bad')],
+        capture_output=True, text=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'},
+    )
+    assert bad_extract.returncode == 65 and 'extracted-file-digest-mismatch' in bad_extract.stderr, bad_extract.stdout + bad_extract.stderr
+    outcomes.append({'case': 'public-extract-rejects-tamper', 'rc': bad_extract.returncode})
     run('prospective-receipt-verified', 0, 'BUILD_RECORD_READY',
         extra_args=['--record', str(out_dir / 'QEMU-BUILD-INPUTS'),
                     '--gpl', str(out_dir / 'QEMU-GPL-SOURCES.md'),
