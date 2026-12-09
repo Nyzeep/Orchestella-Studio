@@ -7,7 +7,7 @@
 
 #    LDFLAGS so meson cc.has_function('shm_open') links and the librt fallback
 #    is never taken (user ruling 2026-09-25 option 1);
-#  - recorded config fix: QEMU 11.1.1 forces fdt to 'disabled' under
+#  - recorded config fix: QEMU 11.1.1 forces fdt to 'disabled' unde
 #    --wrap-mode=nodownload (meson.build:2043-2064 skips the internal dtc
 #    subproject route), so aarch64-softmmu dies at meson.build:3445. Fix: build
 #    libfdt from the SAME lock-pinned frozen dtc archive into $PREFIX so the
@@ -92,7 +92,7 @@ stage_apt() {
   local want install=()
   for spec in "${pins[@]}"; do
     want="${spec#*=}"
-    local cur
+    local cu
     cur=$(dpkg-query -W -f='${Version}' "${spec%%=*}" 2>/dev/null) || cur=""
     if [ -z "$cur" ]; then
       install+=("$spec")
@@ -319,7 +319,8 @@ stage_qos() {
   build_qemu_once build2 "$run"
   log "compare products"
   diff "$OUT/qemu-android-build1-$run-20260925/PRODUCTS.sha256" "$OUT/qemu-android-build2-$run-20260925/PRODUCTS.sha256" >"$OUT/two-clean-build-diff-$run-20260925.txt" 2>&1 \
-    && log "TWO_CLEAN_BUILD_IDENTICAL" || { log "TWO_CLEAN_BUILD_DIFFERENT (see two-clean-build-diff-$run-20260925.txt)"; }
+    && log "TWO_CLEAN_BUILD_IDENTICAL" \
+    || die "TWO_CLEAN_BUILD_DIFFERENT (see two-clean-build-diff-$run-20260925.txt)"
   diff "$OUT/qemu-build-tree-build1-$run-20260925.txt" "$OUT/qemu-build-tree-build2-$run-20260925.txt" \
     > "$OUT/qemu-build-tree-diff-$run-20260925.txt" 2>&1 \
     && log "BUILD_TREES_IDENTICAL" || log "BUILD_TREES_DIFFER (see qemu-build-tree-diff-$run-20260925.txt)"

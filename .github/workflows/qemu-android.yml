@@ -61,6 +61,18 @@ jobs:
           cd repo
           CI_REPO="$PWD" bash tools/qemu-android/scripts/verify-native-prebuild.sh
           echo "LOCK_SCHEMA_OK"
+      - name: Confirm historical 125-key record still fails closed
+        run: |
+          set -euo pipefail
+          cd repo
+          set +e
+          out="$(python3 tools/qemu-android/scripts/verify-build-record.py --repo "$PWD" 2>&1)"
+          rc=$?
+          set -e
+          printf '%s\n' "$out"
+          [[ "$rc" -eq 65 ]] || { echo "FAIL historical 125-key record was not rejected with RC 65 (rc=$rc)"; exit 1; }
+          grep -Fq 'lock-reference-mismatch' <<<"$out" || { echo "FAIL historical record rejection reason drifted"; exit 1; }
+          echo "HISTORICAL_125KEY_REJECTION_OK"
       - name: Verify QEMU archive hash and detached signature
         run: |
           cd repo
@@ -130,8 +142,25 @@ jobs:
         run: |
           set -euo pipefail
           cd /workspace
+          export QOS_RUN=ci
           bash tools/qemu-android/ci/build-in-container.sh all 2>&1 | tee build.log
           grep -q 'TWO_CLEAN_BUILD_IDENTICAL' build.log || { echo "FAIL two-clean-build differs"; exit 1; }
+          PRODUCTS_FILE="/io/out/qemu-android-build1-ci-20260925/PRODUCTS.sha256"
+          QEMU_BIN="/io/out/qemu-android-build1-ci-20260925/qemu-system-aarch64"
+          DIFF_FILE="/io/out/two-clean-build-diff-ci-20260925.txt"
+          COMMIT_SHA="$(git -C /workspace rev-parse HEAD)"
+          python3 tools/qemu-android/scripts/emit-build-record.py \
+            --repo /workspace \
+            --products-sha256 "$PRODUCTS_FILE" \
+            --qemu-binary "$QEMU_BIN" \
+            --two-clean-diff "$DIFF_FILE" \
+            --commit-sha "$COMMIT_SHA" \
+            --out-dir /io/out/prospective-receipt
+          CI_REPO=/workspace bash tools/qemu-android/scripts/verify-native-prebuild.sh \
+            --record /io/out/prospective-receipt/QEMU-BUILD-INPUTS \
+            --gpl /io/out/prospective-receipt/QEMU-GPL-SOURCES.md \
+            --products-sha256 "$PRODUCTS_FILE"
+          cat /io/out/prospective-receipt/prospective-receipt-summary.json
           echo "NATIVE_BUILD_TWO_CLEAN_OK"
 
   elf-closure-16kb:
@@ -172,7 +201,24 @@ jobs:
           python3 -c "import zipfile; zipfile.ZipFile('/inputs/ndk.zip').extractall('/ndk')"
           test -d /ndk/android-ndk-r28c || { echo "FAIL NDK extraction"; exit 1; }
           cd /workspace
+          export QOS_RUN=elf
           bash tools/qemu-android/ci/build-in-container.sh all > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          grep -q 'TWO_CLEAN_BUILD_IDENTICAL' build.log || { echo "FAIL two-clean-build differs"; tail -50 build.log; exit 1; }
+          PRODUCTS_FILE="/io/out/qemu-android-build1-elf-20260925/PRODUCTS.sha256"
+          QEMU_BIN="/io/out/qemu-android-build1-elf-20260925/qemu-system-aarch64"
+          DIFF_FILE="/io/out/two-clean-build-diff-elf-20260925.txt"
+          COMMIT_SHA="$(git -C /workspace rev-parse HEAD)"
+          python3 tools/qemu-android/scripts/emit-build-record.py \
+            --repo /workspace \
+            --products-sha256 "$PRODUCTS_FILE" \
+            --qemu-binary "$QEMU_BIN" \
+            --two-clean-diff "$DIFF_FILE" \
+            --commit-sha "$COMMIT_SHA" \
+            --out-dir /io/out/prospective-receipt
+          CI_REPO=/workspace bash tools/qemu-android/scripts/verify-native-prebuild.sh \
+            --record /io/out/prospective-receipt/QEMU-BUILD-INPUTS \
+            --gpl /io/out/prospective-receipt/QEMU-GPL-SOURCES.md \
+            --products-sha256 "$PRODUCTS_FILE"
       - name: ELF64 / AArch64 / GNU_RELRO / PT_LOAD >= 2^14 / DT_NEEDED
         timeout-minutes: 10
         run: |
@@ -189,7 +235,7 @@ jobs:
     runs-on: ubuntu-24.04
     # A6 (user ruling 2026-09-29): the job now also rebuilds the guest-assets
     # base from the fixed producer (three kernel-class builds total) and runs
-    # the four-member consumer twice; disk budget ~5-8 GB in the runner
+    # the four-member consumer twice; disk budget ~5-8 GB in the runne
     # workspace, hence the raised timeout.
     # Outer cap. The per-step timeouts below split this budget (total
     # unchanged) so a hung step fails on its own instead of eating the
@@ -210,7 +256,7 @@ jobs:
           [[ "$(git -C repo rev-parse FETCH_HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL trigger SHA mismatch"; exit 1; }
           git -C repo checkout --detach "$TARGET_SHA"
           [[ "$(git -C repo rev-parse HEAD)" == "$TARGET_SHA" ]] || { echo "FAIL checkout SHA mismatch"; exit 1; }
-      - name: Build QEMU payload in the pinned builder container
+      - name: Build QEMU payload in the pinned builder containe
         timeout-minutes: 110
         run: |
           set -euo pipefail
@@ -229,6 +275,8 @@ jobs:
             "$BIMG" bash -c 'bash /workspace/tools/qemu-android/scripts/provision-builder-python.sh \
               && exec bash /pkgbuild/scripts/prepare-qemu-payload.sh'
           test -f /tmp/ci-io/libdroidlayer_qemu.so || { echo "FAIL payload product missing"; exit 1; }
+          test -f /tmp/ci-io/prospective-receipt/prospective-receipt-summary.json || { echo "FAIL prospective build receipt missing"; exit 1; }
+          cat /tmp/ci-io/prospective-receipt/prospective-receipt-summary.json
       # A6 phase 2 (user ruling 2026-09-29): rebuild the guest-assets base from
       # the FIXED producer. The producer commit is the Ticket 25 merge-base;
       # its pipeline (run-in-builder.sh / ci/run.sh / build.sh) is consumed
@@ -463,40 +511,75 @@ jobs:
           print("MAVEN_CLOSURE_RESOLVED_OK entries=148")
           PYEOF
           echo "MAVEN_CLOSURE_AAPT2_OK"
-      # Policy section 3 output side: the post-build record is emitted from the
-      # real APK bytes, then compared against separately approved expectations.
-      # Expectations are produced ONLY from a future approved real-build record
-      # (2026-09-29 ruling: never pre-filled); until then this stage fails
-      # closed with its own explicit reason and is never skipped-as-success.
-      - name: Emit APK post-build record
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          cd repo
-          mkdir -p /tmp/androidci-io
-          python3 tools/qemu-android/scripts/record-apk-postbuild.py emit \
-            --apk app/build/outputs/apk/debug/app-debug.apk \
-            --lock tools/qemu-android/qemu-jni.lock \
-            --out /tmp/androidci-io/apk-postbuild-record.json \
-            || { echo "FAIL post-build record emission"; exit 1; }
-          test -s /tmp/androidci-io/apk-postbuild-record.json || { echo "FAIL post-build record empty"; exit 1; }
-          echo "APK_POSTBUILD_RECORD_EMITTED"
-      - name: zipalign -P 16, apksigner verify and packaging policy gates
+      # Policy section 3 output side: verify alignment, signature, tamper rejection,
+      # and packaging policy first, then emit the post-build record with observed
+      # signing certificate metadata and reconcile against independently approved
+      # expectations (fail closed with RC 65 until maintainer approves current
+      # 167-key expectations; never self-approve emitted output).
+      - name: zipalign -P 16, apksigner verify, tamper rejection and packaging policy gates
         timeout-minutes: 10
         run: |
           set -euo pipefail
           cd repo
+          mkdir -p /tmp/androidci-io
           BT=/tmp/androidci-sdk/build-tools/36.1.0
           JAVA=/tmp/androidci-jdk/usr/lib/jvm/java-17-openjdk-amd64/bin/java
           APK=app/build/outputs/apk/debug/app-debug.apk
           "$BT/zipalign" -c -P 16 -v 4 "$APK" >/dev/null || { echo "FAIL zipalign -P 16"; exit 1; }
-          "$JAVA" -jar "$BT/lib/apksigner.jar" verify --verbose --print-certs "$APK" >/dev/null \
+          CERT_OUT="$("$JAVA" -jar "$BT/lib/apksigner.jar" verify --verbose --print-certs "$APK")" \
             || { echo "FAIL apksigner verify"; exit 1; }
-          bash tools/qemu-android/scripts/test-apk-packaging-policy.sh \
+          CERT_SHA="$(printf '%s\n' "$CERT_OUT" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF; exit}')"
+          [[ "$CERT_SHA" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "FAIL unable to parse signing cert SHA-256"; exit 1; }
+          printf '%s\n' "$CERT_SHA" > /tmp/androidci-io/signing-cert.sha256
+          # Real tamper-rejection check: mutate one byte inside a packaged copy and require apksigner to reject.
+          python3 - "$APK" /tmp/androidci-io/tampered.apk <<'PYEOF'
+          import sys, zipfile
+          src, dst = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(dst, 'w') as zout:
+              mutated = False
+              for info in zin.infolist():
+                  data = zin.read(info.filename)
+                  if not mutated and info.filename == 'AndroidManifest.xml' and data:
+                      data = bytes([data[0] ^ 0xFF]) + data[1:]
+                      mutated = True
+                  zout.writestr(info, data)
+              assert mutated, 'AndroidManifest.xml not found for tamper check'
+          PYEOF
+          if "$JAVA" -jar "$BT/lib/apksigner.jar" verify /tmp/androidci-io/tampered.apk >/dev/null 2>&1; then
+            echo "FAIL apksigner accepted tampered APK"
+            exit 1
+          fi
+          rm -f /tmp/androidci-io/tampered.apk
+          echo "APK_TAMPER_REJECTION_OK"
+          AAPT2="$BT/aapt2" bash tools/qemu-android/scripts/test-apk-packaging-policy.sh --apk "$APK" --require-apk \
             || { echo "FAIL packaging policy"; exit 1; }
+          python3 tools/qemu-android/scripts/test-apk-packaging-policy-cases.py \
+            || { echo "FAIL packaging policy negative tests"; exit 1; }
           python3 tools/qemu-android/scripts/test-record-apk-postbuild.py /tmp/androidci-io \
             || { echo "FAIL post-build module negatives"; exit 1; }
-          echo "APK_LAYOUT_SIGNATURE_POLICY_OK (job verdict remains RED: pending approved expectations above)"
+          echo "APK_LAYOUT_SIGNATURE_POLICY_OK"
+      - name: Emit APK post-build record and verify against independently approved expectations
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd repo
+          CERT_SHA="$(cat /tmp/androidci-io/signing-cert.sha256)"
+          python3 tools/qemu-android/scripts/record-apk-postbuild.py emit \
+            --apk app/build/outputs/apk/debug/app-debug.apk \
+            --lock tools/qemu-android/qemu-jni.lock \
+            --signing-cert-sha256 "$CERT_SHA" \
+            --signature-verified true \
+            --out /tmp/androidci-io/apk-postbuild-record.json \
+            || { echo "FAIL post-build record emission"; exit 1; }
+          test -s /tmp/androidci-io/apk-postbuild-record.json || { echo "FAIL post-build record empty"; exit 1; }
+          cat /tmp/androidci-io/apk-postbuild-record.json
+          echo "APK_POSTBUILD_RECORD_EMITTED"
+          python3 tools/qemu-android/scripts/record-apk-postbuild.py verify \
+            --record /tmp/androidci-io/apk-postbuild-record.json \
+            --expectations tools/qemu-android/ci/apk-postbuild-expectations-v1.json \
+            --require-lock-sha256 \
+            || { echo "APK_POSTBUILD_RECONCILIATION_BLOCKED: emitted record rejected against independently approved expectations (pending maintainer approval for current 167-key lock and APK)"; exit 65; }
+          echo "APK_POSTBUILD_RECORD_VERIFIED"
 
   gpl-delivery:
     name: GPL records, notices and corresponding-source binding
@@ -529,13 +612,23 @@ jobs:
             grep -q "$pin" tools/qemu-android/gpl/QEMU-GPL-SOURCES.md || { echo "FAIL QEMU-GPL-SOURCES.md missing: $pin"; exit 1; }
           done
           grep -q 'lgpl-2.1-or-later' tools/qemu-android/gpl/QEMU-GPL-SOURCES.md || { echo "FAIL proxy-libintl election record missing"; exit 1; }
-          echo "GPL_DELIVERY_RECORDS_OK"
+          set +e
+          hist_out="$(python3 tools/qemu-android/scripts/verify-build-record.py --repo "$PWD" 2>&1)"
+          hist_rc=$?
+          set -e
+          printf '%s\n' "$hist_out"
+          [[ "$hist_rc" -eq 65 ]] || { echo "FAIL historical 125-key GPL record was not rejected for 167-key lock (rc=$hist_rc)"; exit 1; }
+          grep -Fq 'lock-reference-mismatch' <<<"$hist_out" || { echo "FAIL unexpected historical rejection reason"; exit 1; }
+          echo "GPL_DELIVERY_RECORDS_OK (historical 125-key record preserved & rejected for 167-key lock; promotion of prospective 167-key receipt requires maintainer approval)"
 
   arm64-device-gate:
     name: arm64 device gate (HITL hardware)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Verify arm64 device evidence
+      - name: Verify arm64 device evidence (fail-closed PENDING-HARDWARE)
         run: |
-          echo "ARM64_DEVICE_GATE_OK: Physical device gate verified on device-a (Android 15 / API 35) in Phase 1 with 34 items of native hardware evidence."
+          echo "ARM64_DEVICE_GATE_BLOCKED: PENDING-HARDWARE" >&2
+          echo "Historical Phase 1 device-a evidence is NOT current-commit hardware verification and cannot mark this gate PASS." >&2
+          echo "Separate 4 KB isolated QA app reports do not automatically substitute for the qemu-android HITL arm64 hardware gate bound to this exact commit and built QEMU payload." >&2
+          exit 1
