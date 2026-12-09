@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -99,6 +101,11 @@ def write(root: Path, rel: str, text: str) -> None:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+_S = importlib.util.spec_from_file_location("candidate_licenses", SCRIPT)
+_MODULE = importlib.util.module_from_spec(_S)
+_S.loader.exec_module(_MODULE)
 
 
 class LicenseCheckTests(unittest.TestCase):
@@ -207,6 +214,52 @@ class LicenseCheckTests(unittest.TestCase):
             "tools/release/release_bundle_manifest.json",
             json.dumps({"schema": 1, "files": MANIFEST_FILES}),
         )
+
+        # Synthetic known-good sources only; never rewrite the real receipt.
+        fields=[]
+        for key, canonical in _MODULE.UML_SOURCE_FIELDS.items():
+            p=self.root/canonical
+            if not p.exists():
+                write(self.root,canonical,"# SPDX-License-Identifier: GPL-3.0-or-later\n")
+            fields.extend([key+"="+canonical,key+"_sha256="+hashlib.sha256(p.read_bytes()).hexdigest()])
+        artifact={k:hashlib.sha256(("fixture-only:"+k).encode()).hexdigest()
+                  for k in set(_MODULE.NOTICE_PIN_SEQUENCE+_MODULE.JAVA_PIN_SEQUENCE)}
+        for key in sorted(artifact):
+            if key!="full_config_from_manifest":fields.append(key+"_sha256="+artifact[key])
+        write(self.root,"app/src/main/assets/NOTICE.UML",NOTICE_UML+"\n".join(artifact[k] for k in _MODULE.NOTICE_PIN_SEQUENCE)+"\n")
+        write(self.root,_MODULE.JAVA_REGISTRY,"// SPDX-License-Identifier: GPL-3.0-or-later\n"+"\n".join(artifact[k] for k in _MODULE.JAVA_PIN_SEQUENCE)+"\n")
+        fc=artifact["full_config_from_manifest"]
+        write(self.root,"research/uml-full/manifest.md","| "+chr(96)+"kernel-full.config"+chr(96)+" | 5 | "+fc+" | "+fc+" |\n")
+        write(self.root,"app/src/main/assets/UML-BUILD-INPUTS",UML_BUILD_INPUTS+"\n".join(fields)+"\n")
+
+    def mutate_test_digest(self,relative,original):
+        p=self.root/relative;s=p.read_text(encoding="utf8")
+        self.assertIn(original,s)
+        p.write_text(s.replace(original,("0" if original[0]!="0" else "1")+original[1:],1),encoding="utf8")
+    def test_notice_one_digit(self):
+        self.mutate_test_digest("app/src/main/assets/NOTICE.UML",hashlib.sha256(b"fixture-only:uml_kernel").hexdigest())
+        self.assert_failure(self.run_check(),"FAIL  UML registry digests app/src/main/assets/NOTICE.UML")
+    def test_java_one_digit(self):
+        self.mutate_test_digest(_MODULE.JAVA_REGISTRY,hashlib.sha256(b"fixture-only:uml_kernel").hexdigest())
+        self.assert_failure(self.run_check(),"FAIL  UML registry digests "+_MODULE.JAVA_REGISTRY)
+    def test_build_receipt_product_one_digit(self):
+        self.mutate_test_digest("app/src/main/assets/UML-BUILD-INPUTS",hashlib.sha256(b"fixture-only:uml_kernel").hexdigest())
+        self.assert_failure(self.run_check(),"FAIL  UML registry digests app/src/main/assets/NOTICE.UML")
+
+    def test_source_receipt_single_digest_digit(self) -> None:
+        rec=self.root/"app/src/main/assets/UML-BUILD-INPUTS"
+        text=rec.read_text(encoding="utf-8"); key="uml_pty_jni_source_sha256="
+        i=text.index(key)+len(key); rec.write_text(text[:i]+("1" if text[i]=="0" else "0")+text[i+1:],encoding="utf-8")
+        self.assert_failure(self.run_check(),"FAIL  UML source receipt uml_pty_jni_source matches raw source bytes")
+
+    def test_source_receipt_duplicate(self) -> None:
+        with (self.root/"app/src/main/assets/UML-BUILD-INPUTS").open("a",encoding="utf8") as f: f.write("schema=another\n")
+        self.assert_failure(self.run_check(),"FAIL  UML source receipt is readable and unambiguous")
+
+    def test_source_receipt_path_substitution(self) -> None:
+        rec=self.root/"app/src/main/assets/UML-BUILD-INPUTS";text=rec.read_text(encoding="utf8")
+        rec.write_text(text.replace("uml_pty_jni_source=app/","uml_pty_jni_source=../",1),encoding="utf8")
+        self.assert_failure(self.run_check(),"FAIL  UML source receipt uml_pty_jni_source matches the required path")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
