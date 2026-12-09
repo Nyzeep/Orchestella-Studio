@@ -142,6 +142,7 @@ def write_expectations(path, record, **overrides):
     if 'signing_cert_sha256' in record:
         exp['expected_signing_cert_sha256'] = record['signing_cert_sha256']
         exp['require_signature_verified'] = True
+        exp['require_pinned_signing_baseline'] = True
     exp.update(overrides)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(exp, f, indent=1)
@@ -179,6 +180,7 @@ def main():
     rc, out, err = run(['emit', '--apk', apk_path, '--lock', lock_path,
                         '--signing-cert-sha256', cert_sha,
                         '--signature-verified', 'true',
+                        '--signing-identity-kind', 'pinned-baseline',
                         '--out', record_path])
     check('emit-positive', rc == 0 and 'APK_POSTBUILD_RECORD_EMITTED' in out,
           err or out)
@@ -199,7 +201,9 @@ def main():
     exp_path = os.path.join(work, 'expectations.json')
     write_expectations(exp_path, record)
     rc, out, err = run(['verify', '--record', record_path,
-                        '--expectations', exp_path])
+                        '--expectations', exp_path,
+                        '--require-lock-sha256',
+                        '--require-signing-baseline'])
     check('verify-positive', rc == 0 and 'APK_POSTBUILD_RECORD_VERIFIED' in out,
           err or out)
 
@@ -295,6 +299,28 @@ def main():
     verify_negative('placeholder-digest',
                     exp_mut=lambda e: e.update(expected_apk_sha256='TBD'),
                     expect='unapproved-or-placeholder')
+    verify_negative('ephemeral-debug-not-pinned-baseline',
+                    record_mut=lambda r: r.update(signing_identity_kind='ephemeral-debug'),
+                    expect='ephemeral-debug-signing-not-pinned-baseline')
+    verify_negative('missing-signing-identity-kind',
+                    record_mut=lambda r: r.pop('signing_identity_kind', None),
+                    expect='signing-identity-kind-not-pinned-baseline')
+    verify_negative('missing-expected-signing-cert',
+                    exp_mut=lambda e: e.pop('expected_signing_cert_sha256', None),
+                    expect='missing-expected-value:expected_signing_cert_sha256')
+    verify_negative('missing-approval-status-pinned',
+                    exp_mut=lambda e: e.pop('approval_status', None),
+                    expect='expectations-not-approved')
+
+    # Real in-repo baseline-v2 must fail closed (RC 65) until independently approved.
+    repo_baseline_v2 = os.path.normpath(os.path.join(HERE, '..', 'ci', 'apk-postbuild-baseline-v2.json'))
+    rc, out, err = run(['verify', '--record', record_path,
+                        '--expectations', repo_baseline_v2,
+                        '--require-lock-sha256',
+                        '--require-signing-baseline'])
+    check('neg:repo-baseline-v2-pending',
+          rc == 65 and 'expectations-not-approved' in err,
+          'rc=%d stderr=%r' % (rc, err.strip()))
 
     # Self-generated record passed directly as --expectations must be rejected.
     rc, out, err = run(['verify', '--record', record_path, '--expectations', record_path])
