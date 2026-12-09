@@ -455,3 +455,14 @@ private fun OeScaffoldActionChrome(
         }
     }
 }
+
+/** Bounded control inside the shell source. No backdrop parameter: scrolling rows cannot resample themselves. */
+@Composable
+internal fun OeWorkspaceControlCapsule(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Oe3GlassSurface(
+        role = Oe3MaterialRole.EmphasizedOverlay,
+        level = Oe3ThemeValues.info.glassLevel,
+        shape = CircleShape,
+        modifier = modifier,
+    ) { content() }
+}

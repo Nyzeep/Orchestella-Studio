@@ -326,8 +326,8 @@ class MainActivity : AppCompatActivity() {
             if (!::instanceStore.isInitialized || isFinishing || isDestroyed) return
             // 冷启动/主线程卫生（Lane C）：快照在 operations executor 上取齐，
             // UI 线程只消费；读取失败按空列表继续。
-            loadDashboardSnapshot { snapshot ->
-                updateOe3Pages(snapshot)
+            loadDashboardSnapshot { snapshot, blockedIds ->
+                updateOe3Pages(snapshot, blockedIds)
                 maybeReportFullyDrawn()
             }
             dashboardHandler.postDelayed(this, 3000L)
@@ -876,16 +876,21 @@ class MainActivity : AppCompatActivity() {
                 instanceById(id) { instance ->
                     if (instance == null) {
                         toastInstanceMissing()
-                    } else if (instance.state() == InstanceLifecycle.State.RUNNING) {
+                    } else if (instance.state() == InstanceLifecycle.State.RUNNING &&
+                        ExecutionSessionRegistry.getLiveSession(id)?.isAlive == true) {
                         openTerminal(instance)
                     } else {
-                        launchInstance(instance)
+                        openInstanceDetail(id)
                     }
                 }
             },
             // 工作站的创建入口 = 发行版装配目录（旧壳空态 CTA 同语义），不新造向导分叉。
             createInstance = { oe3Shell?.select(Oe3Tab.Distros) },
             openInstance = { id -> openInstanceDetail(id) },
+            launchWithReceipt = ::launchFromWorkspace,
+            openAll = { oe3Shell?.select(Oe3Tab.Instances) },
+            refresh = { loadDashboardSnapshot() },
+            openDesktop = { id -> oe3InstancesActions.openDesktop(id) },
             // 存储读数与磁盘事实在硬件页；没有独立的存储设置页，路由不编造。
             openStorageSettings = { oe3Shell?.select(Oe3Tab.Hardware) },
         )
@@ -893,14 +898,16 @@ class MainActivity : AppCompatActivity() {
 
     private val oe3InstancesActions by lazy {
         InstancesActions(
+            launchWithReceipt = ::launchFromWorkspace,
             openTerminal = { id ->
                 instanceById(id) { instance ->
                     if (instance == null) {
                         toastInstanceMissing()
-                    } else if (instance.state() == InstanceLifecycle.State.RUNNING) {
+                    } else if (instance.state() == InstanceLifecycle.State.RUNNING &&
+                        ExecutionSessionRegistry.getLiveSession(id)?.isAlive == true) {
                         openTerminal(instance)
                     } else {
-                        launchInstance(instance)
+                        openInstanceDetail(id)
                     }
                 }
             },
@@ -917,7 +924,7 @@ class MainActivity : AppCompatActivity() {
             importArchive = { oe3ImportArchive() },
             refresh = {
                 oe3InstancesRefreshingState.value = true
-                loadDashboardSnapshot { snapshot -> updateOe3Pages(snapshot) }
+                loadDashboardSnapshot()
             },
             powerOff = { id ->
                 instanceById(id) { instance ->
@@ -1025,7 +1032,10 @@ class MainActivity : AppCompatActivity() {
      * 快照到五页状态的唯一折算点。3 秒周期、onResume、拉手刷新共用；
      * 每一页的输入都来自快照里已有的读数与既有判定，不做二次探测。
      */
-    private fun updateOe3Pages(snapshot: DashboardSnapshot) {
+    private fun updateOe3Pages(snapshot: DashboardSnapshot, workspaceBlockedIds: Set<String>) {
+        val liveIds = snapshot.instances.asSequence().filter {
+            it.state() == InstanceLifecycle.State.RUNNING && ExecutionSessionRegistry.getLiveSession(it.id())?.isAlive == true
+        }.map { it.id() }.toSet()
         oe3HardwareProfile = snapshot.hardwareProfile
         oe3Storage = StorageFacts.from(snapshot)
 
@@ -1034,10 +1044,12 @@ class MainActivity : AppCompatActivity() {
             snapshot = snapshot,
             card = primaryCard,
             storage = oe3Storage,
+            liveIds = liveIds, blockedIds = workspaceBlockedIds,
         )
         val cards = snapshot.instances.map(::buildInstanceUiModel)
         oe3InstancesState.value = InstancesUiState.from(
             cards = cards,
+            liveIds = liveIds, blockedIds = workspaceBlockedIds, listFailed = snapshot.listFailed,
             progress = InstancesProgressUi.of(oe3ProgressText.value, fraction = null),
             isRefreshing = oe3InstancesRefreshingState.value,
         )
@@ -1393,7 +1405,7 @@ class MainActivity : AppCompatActivity() {
      * 后台取数：一次快照涵盖实例列表、主实例、SSH 规则预取、加速车道判定与
      * 硬件/存储读数。读取失败按空列表快照继续回调（页面按空态/失败文案呈现）。
      */
-    private fun loadDashboardSnapshot(onReady: (DashboardSnapshot) -> Unit) {
+    private fun loadDashboardSnapshot(onReady: (DashboardSnapshot, Set<String>) -> Unit = ::updateOe3Pages) {
         val appContext = applicationContext
         val lastActiveId = if (::settingsManager.isInitialized) settingsManager.lastActiveInstanceId else null
         val store = instanceStore
@@ -1404,7 +1416,19 @@ class MainActivity : AppCompatActivity() {
             } catch (_: IOException) {
                 null
             }
-            val primary = instances?.let { DashboardSnapshot.pickPrimary(it, lastActiveId) }
+            // Check declared channel support in the worker, not the composition or a list item.
+            // Binding facts only: launchCoordinator still performs full on-disk preflight at launch.
+            val available = java.util.EnumSet.of(ExecutionStrategy.SOFTWARE_VIRTUALIZATION, ExecutionStrategy.HARDWARE_VIRTUALIZATION)
+            if (instances.orEmpty().any { it.executionIdentity().strategy().strategy() == ExecutionStrategy.USER_MODE_KERNEL }
+                && explicitUmlPayloadAvailable()) available.add(ExecutionStrategy.USER_MODE_KERNEL)
+            val blockedIds = instances.orEmpty().filter {
+                io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.evaluateLaunch(
+                    it.executionIdentity(), null, available, 0L,
+                ).preflightVerdict().isRefused
+            }.mapTo(mutableSetOf()) { it.id() }
+            val liveIds = instances.orEmpty().filter { it.state() == InstanceLifecycle.State.RUNNING &&
+                ExecutionSessionRegistry.getLiveSession(it.id())?.isAlive == true }.mapTo(mutableSetOf()) { it.id() }
+            val primary = DashboardUiState.pickWorkspacePrimary(instances.orEmpty(), lastActiveId, liveIds, blockedIds)
             val snapshot = DashboardSnapshot(
                 instances = instances ?: emptyList(),
                 stateKey = DashboardSnapshot.stateKeyOf(instances ?: emptyList()),
@@ -1418,7 +1442,7 @@ class MainActivity : AppCompatActivity() {
             )
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                onReady(snapshot)
+                onReady(snapshot, blockedIds)
             }
         }
     }
@@ -1866,7 +1890,7 @@ class MainActivity : AppCompatActivity() {
         oe3BackStack?.popAll()
         oe3Shell?.select(Oe3Tab.Instances)
         oe3InstancesRefreshingState.value = true
-        loadDashboardSnapshot { snapshot -> updateOe3Pages(snapshot) }
+        loadDashboardSnapshot()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1883,7 +1907,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 intent.removeExtra("qa_enable_desktop_entry")
                 if (::instanceStore.isInitialized) {
-                    loadDashboardSnapshot { snapshot -> updateOe3Pages(snapshot) }
+                    loadDashboardSnapshot()
                 }
             }
             if (intent.hasExtra("qa_enable_experimental_zrle")) {
@@ -2137,7 +2161,7 @@ class MainActivity : AppCompatActivity() {
             avfReadiness = AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(this))
             operations.execute { reconcileOrphanInstances() }
             refreshOe3Hardware()
-            loadDashboardSnapshot { snapshot -> updateOe3Pages(snapshot) }
+            loadDashboardSnapshot()
         }
         dashboardHandler.removeCallbacks(refreshDashboard)
         dashboardHandler.post(refreshDashboard)
@@ -2330,7 +2354,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 实例列表在共享流程（导入/删除等）后的刷新出口：走快照周期。 */
     private fun refreshInstanceListAfterMutation() {
-        loadDashboardSnapshot { snapshot -> updateOe3Pages(snapshot) }
+        loadDashboardSnapshot()
     }
 
     // ==================== 启动编排（既有深模块，Android 侧绑定在此） ====================
@@ -2414,12 +2438,7 @@ class MainActivity : AppCompatActivity() {
         standaloneUmlLaunch = InstanceStrategyLauncher.UserModeKernelLaunch { params ->
             UmlInstanceLauncher(this, instanceStore).launch(params)
         },
-        explicitUmlLaunchAllowed = BooleanSupplier {
-            BuildConfig.IS_ISOLATED_QA_BUILD || (
-                NativeExecutableStore.isAvailable(this, UmlInstanceLauncher.KERNEL_LIBRARY_NAME) &&
-                    NativeExecutableStore.isAvailable(this, UmlInstanceLauncher.STUB_LIBRARY_NAME)
-                )
-        },
+        explicitUmlLaunchAllowed = BooleanSupplier(::explicitUmlPayloadAvailable),
         umlAtomicFallbackEnabled = BooleanSupplier {
             BuildConfig.IS_ISOLATED_QA_BUILD ||
                 NativeExecutableStore.isAvailable(this, UmlInstanceLauncher.KERNEL_LIBRARY_NAME)
@@ -2479,7 +2498,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
         }
         override fun showInstances() {
-            loadDashboardSnapshot { snapshot -> updateOe3Pages(snapshot) }
+            loadDashboardSnapshot()
         }
     }
 
@@ -2500,13 +2519,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchInstance(instance: InstanceLifecycle.Instance) {
+    private fun explicitUmlPayloadAvailable(): Boolean =
+        BuildConfig.IS_ISOLATED_QA_BUILD || (
+            NativeExecutableStore.isAvailable(this, UmlInstanceLauncher.KERNEL_LIBRARY_NAME) &&
+                NativeExecutableStore.isAvailable(this, UmlInstanceLauncher.STUB_LIBRARY_NAME)
+        )
+
+    private fun launchFromWorkspace(id: String, complete: (String?) -> Unit) {
+        instanceById(id) { instance ->
+            when {
+                instance == null -> complete(getString(R.string.toast_instance_missing))
+                instance.state() !in setOf(InstanceLifecycle.State.CREATED, InstanceLifecycle.State.STOPPED,
+                    InstanceLifecycle.State.CRASHED, InstanceLifecycle.State.INTERRUPTED) ->
+                    complete(getString(R.string.workspace_launch_invalid))
+                else -> launchInstance(instance, complete)
+            }
+        }
+    }
+
+    private fun launchInstance(instance: InstanceLifecycle.Instance, complete: ((String?) -> Unit)? = null) {
         // 协同落点（2026-11-07）：通知权限已在首帧后请求过
         // （requestNotificationPermissionAfterFirstFrame），不再在 VM 启动路径上
         // 弹窗打断。
         setCreateStatusLine(getString(R.string.launch_started))
         operations.execute {
-            launchCoordinator.launch(instance)
+            val outcome = launchCoordinator.launch(instance)
+            if (complete != null) runOnUiThread {
+                if (!isFinishing && !isDestroyed) complete(when (outcome) {
+                    InstanceLaunchCoordinator.LaunchOutcome.Attached, is InstanceLaunchCoordinator.LaunchOutcome.Launched -> null
+                    InstanceLaunchCoordinator.LaunchOutcome.Busy -> getString(R.string.workspace_launch_busy)
+                    is InstanceLaunchCoordinator.LaunchOutcome.Failed -> formatLaunchFailure(outcome.failure)
+                })
+            }
         }
     }
 

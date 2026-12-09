@@ -28,10 +28,26 @@ data class DashboardUiState(
     val recent: List<DashboardRecentUi>,
     val recommendedRuntime: RuntimeIdentity? = null,
     val recommendationReason: String? = null,
+    val listFailed: Boolean = false,
 ) {
     val hasInstances: Boolean get() = instanceCount > 0
 
     companion object {
+        fun pickWorkspacePrimary(
+            rows: List<InstanceLifecycle.Instance>,
+            lastActiveId: String?,
+            liveIds: Set<String>,
+            blockedIds: Set<String>,
+        ): InstanceLifecycle.Instance? {
+            val live = rows.filter { it.state() == InstanceLifecycle.State.RUNNING && it.id() in liveIds }
+            val candidates = live.ifEmpty {
+                rows.filter { it.id() !in blockedIds &&
+                    (it.state() == InstanceLifecycle.State.CREATED || it.state() == InstanceLifecycle.State.STOPPED) }
+            }
+            return candidates.firstOrNull { it.id() == lastActiveId } ?: candidates.maxByOrNull { it.updatedAtMillis() }
+                ?: DashboardSnapshot.pickPrimary(rows, lastActiveId)
+        }
+
         /** 最近实例一行最多三条；再多的实例交给实例页。 */
         const val MAX_RECENT = 3
 
@@ -52,9 +68,14 @@ data class DashboardUiState(
             storage: StorageFacts,
             recommendedRuntime: RuntimeIdentity? = null,
             recommendationReason: String? = null,
+            liveIds: Set<String> = emptySet(),
+            blockedIds: Set<String> = emptySet(),
         ): DashboardUiState {
             val instances = snapshot.instances
-            val primary = snapshot.primary
+            // Do not render a removed/replaced instance if a caller supplies inconsistent snapshot fields.
+            val primary = snapshot.primary?.let { chosen ->
+                instances.firstOrNull { it.id() == chosen.id() }
+            } ?: DashboardSnapshot.pickPrimary(instances, null)
             // 同一实例的卡也可能是上一轮状态的快照（3 秒刷新期间实例刚被停止/崩溃），
             // 因此卡必须与实例状态一致才可采信；否则整体回退到快照事实。
             val primaryCard = card?.takeIf { model ->
@@ -64,7 +85,13 @@ data class DashboardUiState(
             }
             val primaryUi = primary?.let { instance ->
                 val hardware = instance.hardwareConfig()
+                val workspace = WorkspaceInstanceStatus.of(instance.state(),
+                    live = instance.id() in liveIds && primaryCard?.canOpenTerminal == true,
+                    blocked = instance.id() in blockedIds)
                 DashboardInstanceUi(
+                    workspace = workspace,
+                    canLaunch = workspace == WorkspaceInstanceStatus.Offline && primaryCard?.canLaunch == true,
+                    canOpenDesktop = workspace == WorkspaceInstanceStatus.Running && primaryCard?.canLaunchDesktop == true,
                     id = instance.id(),
                     distroId = instance.distro().id(),
                     name = instanceName(instance),
@@ -75,8 +102,7 @@ data class DashboardUiState(
                     ramMb = primaryCard?.ramMb ?: hardware?.ramMegabytes() ?: DEFAULT_RAM_MB,
                     diskGb = primaryCard?.diskGb
                         ?: ((hardware?.diskCapacityBytes() ?: DEFAULT_DISK_BYTES) / GIB).toInt(),
-                    canOpenTerminal = primaryCard?.canOpenTerminal
-                        ?: DashboardStatus.of(instance.state()).canOpenTerminal,
+                    canOpenTerminal = workspace == WorkspaceInstanceStatus.Running,
                 )
             }
 
@@ -108,13 +134,15 @@ data class DashboardUiState(
                         distroId = instance.distro().id(),
                         name = instanceName(instance),
                         status = DashboardStatus.of(instance.state()),
+                        workspace = WorkspaceInstanceStatus.of(instance.state(), instance.id() in liveIds, instance.id() in blockedIds),
                     )
                 }
                 .toList()
 
             return DashboardUiState(
                 instanceCount = instances.size,
-                runningCount = instances.count { it.state() == InstanceLifecycle.State.RUNNING },
+                runningCount = instances.count { it.state() == InstanceLifecycle.State.RUNNING && it.id() in liveIds },
+                listFailed = snapshot.listFailed,
                 primary = primaryUi,
                 storage = DashboardStorageUi(
                     totalBytes = storage.totalBytes.coerceAtLeast(0L),
@@ -161,6 +189,9 @@ data class DashboardInstanceUi(
     val ramMb: Int,
     val diskGb: Int,
     val canOpenTerminal: Boolean,
+    val workspace: WorkspaceInstanceStatus = status.workspace,
+    val canLaunch: Boolean = false,
+    val canOpenDesktop: Boolean = false,
 )
 
 /** 存储环与已用/总量读数的纯数值形式；格式化留给页面。 */
@@ -193,6 +224,7 @@ data class DashboardRecentUi(
     val distroId: String,
     val name: String,
     val status: DashboardStatus,
+    val workspace: WorkspaceInstanceStatus = status.workspace,
 )
 
 /** 状态 chip 的语义权重；颜色只是辅助，文字始终表达状态。 */
@@ -232,4 +264,32 @@ enum class DashboardStatus(
             InstanceLifecycle.State.CREATED -> Created
         }
     }
+}
+
+/** Operational meaning is separate from the persisted lifecycle word. A disk flag is not a terminal. */
+enum class WorkspaceInstanceStatus(val mark: String) {
+    Running("●"), Starting("◷"), Paused("Ⅱ"), Offline("○"), NeedsAttention("!"), Unavailable("⊘");
+
+    companion object {
+        fun of(state: InstanceLifecycle.State, live: Boolean, blocked: Boolean): WorkspaceInstanceStatus = when {
+            state == InstanceLifecycle.State.RUNNING && live -> Running // attaching does not relaunch
+            blocked -> Unavailable
+            state == InstanceLifecycle.State.RUNNING -> NeedsAttention
+            else -> DashboardStatus.of(state).workspace
+        }
+    }
+
+    @StringRes fun label(lifecycle: DashboardStatus): Int = when {
+        this == Unavailable -> R.string.workspace_unavailable
+        this == NeedsAttention && lifecycle == DashboardStatus.Running -> R.string.workspace_session_missing
+        else -> lifecycle.labelRes
+    }
+}
+
+val DashboardStatus.workspace: WorkspaceInstanceStatus get() = when (this) {
+    DashboardStatus.Running -> WorkspaceInstanceStatus.Running
+    DashboardStatus.Provisioning -> WorkspaceInstanceStatus.Starting
+    DashboardStatus.Suspended -> WorkspaceInstanceStatus.Paused
+    DashboardStatus.Created, DashboardStatus.Stopped -> WorkspaceInstanceStatus.Offline
+    DashboardStatus.Interrupted, DashboardStatus.Crashed -> WorkspaceInstanceStatus.NeedsAttention
 }

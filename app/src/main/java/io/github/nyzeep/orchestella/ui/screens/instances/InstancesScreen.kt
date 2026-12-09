@@ -1,5 +1,22 @@
 package io.github.nyzeep.orchestella.ui.screens.instances
 
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.remember
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GlassTabs
+import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3AnchoredGlassSheet
+import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3SheetAnchor
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3GlassSheetState
+import androidx.compose.runtime.CompositionLocalProvider
+import io.github.nyzeep.orchestella.ui.oe3.theme.LocalOe3Colors
+import io.github.nyzeep.orchestella.ui.screens.dashboard.workspaceStatusText
+import io.github.nyzeep.orchestella.ui.screens.dashboard.WorkspaceLaunchCard
+import io.github.nyzeep.orchestella.ui.screens.dashboard.WorkspaceNotice
+import io.github.nyzeep.orchestella.ui.screens.dashboard.WorkspaceInstanceStatus
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,9 +41,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import android.view.View
+import android.view.WindowManager
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,12 +59,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -115,6 +141,7 @@ fun InstancesScreen(
     actions: InstancesActions,
     modifier: Modifier = Modifier,
 ) {
+    var sheetGeneration by rememberSaveable { mutableIntStateOf(0) }
     var sheetInstanceId by rememberSaveable { mutableStateOf<String?>(null) }
     // 卡片入场只播一次（spec §2.5 cardEnter，motion.md 的「列表首屏卡片」）：
     // rememberSaveable 让 tab 切换回来不重播；首帧之后新组合（滚动）的卡片
@@ -126,86 +153,131 @@ fun InstancesScreen(
             .flatMap { it.items.asSequence() }
             .firstOrNull { it.id == id }
     }
+    var retiring by remember(sheetInstanceId, sheetGeneration) { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf(WorkspaceFilter.All) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var restoreFocusId by remember { mutableStateOf<String?>(null) }
+    val groups = remember(state.groups, filter, query) { state.filtered(filter, query) }
+    val controls: @Composable () -> Unit = {
+        Column {
+            PageHeader(actions)
+            MetaLine(state)
+            if (state.hasInstances) {
+                Oe3GlassTabs(listOf(stringResource(R.string.workspace_all, state.totalCount),
+                    stringResource(R.string.workspace_running, state.runningCount),
+                    stringResource(R.string.workspace_attention, state.attentionCount)),
+                    filter.ordinal, { filter = WorkspaceFilter.entries[it] }, Modifier.testTag("instances:filter"))
+                OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
+                    label = { Text(stringResource(R.string.workspace_search)) }, modifier = Modifier.fillMaxWidth().testTag("instances:search"))
+            }
+        }
+    }
     val listState = rememberLazyListState()
     Oe3ScrollToTopOnTabReselect(listState)
 
-    OeScaffold(
-        title = stringResource(R.string.ui3_instances_title),
-        modifier = modifier,
-        scrollOffsetPx = { listState.oeScrollOffsetPx() },
-    ) {
-        PullToRefreshBox(
-            isRefreshing = state.isRefreshing,
-            onRefresh = actions.refresh,
-            modifier = Modifier.fillMaxSize(),
+    Box(Modifier.fillMaxSize()) {
+        OeScaffold(
+            title = stringResource(R.string.ui3_instances_title),
+            modifier = modifier.then(if (sheetItem != null && !retiring) Modifier.clearAndSetSemantics {} else Modifier),
+            scrollOffsetPx = { listState.oeScrollOffsetPx() },
         ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("instances-list"),
-                contentPadding = PaddingValues(
-                    start = Oe3Spacing.pageInset,
-                    end = Oe3Spacing.pageInset,
-                    top = LocalOe3PageTopPadding.current + Oe3Spacing.sm,
-                    bottom = LocalOe3PageBottomPadding.current,
-                ),
+            PullToRefreshBox(
+                isRefreshing = state.isRefreshing,
+                onRefresh = actions.refresh,
+                modifier = Modifier.fillMaxSize(),
             ) {
-                item(key = "instances:header") {
-                    PageHeader(actions = actions)
-                }
-                item(key = "instances:meta") {
-                    MetaLine(state = state)
-                }
-                state.progress?.let { progress ->
-                    item(key = "instances:progress") {
-                        ProgressBanner(progress = progress)
-                    }
-                }
-                if (!state.hasInstances) {
-                    item(key = "instances:empty") {
-                        EmptyCard(actions = actions)
-                    }
-                } else {
-                    state.groups.forEach { group ->
-                        item(key = InstancesListKeys.group(group.kind)) {
-                            GroupHeader(group = group)
-                        }
-                        items(
-                            items = group.items,
-                            key = { item -> InstancesListKeys.item(item.id) },
-                        ) { item ->
-                            Oe3CardEnterMotion(
-                                entered = cardsEntered,
-                                modifier = oe3AnimateListItem()
-                                    .padding(bottom = Oe3Spacing.xs),
-                            ) {
-                                InstanceCard(
-                                    item = item,
-                                    onOpen = { actions.openInstance(item.id) },
-                                    onPrimary = {
-                                        when (item.primaryAction) {
-                                            InstancePrimaryAction.Terminal -> actions.openTerminal(item.id)
-                                            InstancePrimaryAction.Launch -> actions.launch(item.id)
-                                            InstancePrimaryAction.Resume -> actions.resume(item.id)
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val wide = maxWidth >= 600.dp
+                    Row(Modifier.fillMaxSize()) {
+                        if (wide) Column(Modifier.weight(0.44f).verticalScroll(rememberScrollState())
+                            .padding(start = Oe3Spacing.pageInset, end = Oe3Spacing.sm, top = LocalOe3PageTopPadding.current + Oe3Spacing.sm,
+                                bottom = LocalOe3PageBottomPadding.current).testTag("instances:side-controls")) { controls() }
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.weight(0.56f).fillMaxSize().testTag("instances-list"),
+                            contentPadding = PaddingValues(
+                                start = Oe3Spacing.pageInset,
+                                end = Oe3Spacing.pageInset,
+                                top = LocalOe3PageTopPadding.current + Oe3Spacing.sm,
+                                bottom = LocalOe3PageBottomPadding.current,
+                            ),
+                        ) {
+                            if (!wide) item(key = "instances:header", contentType = "controls") { controls() }
+                            state.progress?.let { progress ->
+                                item(key = "instances:progress") {
+                                    ProgressBanner(progress = progress)
+                                }
+                            }
+                            if (state.listFailed) {
+                                item(key = "instances:read-error") { Column {
+                                    WorkspaceNotice(stringResource(R.string.workspace_read_failed))
+                                    Oe3Button(text = stringResource(R.string.workspace_retry), onClick = actions.refresh)
+                                } }
+                            } else if (!state.hasInstances) {
+                                item(key = "instances:empty") {
+                                    EmptyCard(actions = actions)
+                                }
+                            } else {
+                                if (groups.isEmpty()) item(key = "instances:no-match") {
+                                    WorkspaceNotice(stringResource(R.string.workspace_no_match))
+                                }
+                                groups.forEach { group ->
+                                    item(key = InstancesListKeys.group(group.kind), contentType = "group") {
+                                        GroupHeader(group = group)
+                                    }
+                                    items(
+                                        items = group.items,
+                                        key = { item -> InstancesListKeys.item(item.id) },
+                                        contentType = { "instance" },
+                                    ) { item ->
+                                        Oe3CardEnterMotion(
+                                            entered = cardsEntered,
+                                            modifier = oe3AnimateListItem()
+                                                .padding(bottom = Oe3Spacing.xs),
+                                        ) {
+                                            val moreFocus = remember { FocusRequester() }
+                                            LaunchedEffect(restoreFocusId) { if (restoreFocusId == item.id) { moreFocus.requestFocus(); restoreFocusId = null } }
+                                            WorkspaceLaunchCard(item.id, actions.launchWithReceipt, { actions.launch(item.id) }) { launch, failure ->
+                                                InstanceCard(
+                                                    moreFocus = moreFocus, failure = failure,
+                                                    item = item,
+                                                    onOpen = { actions.openInstance(item.id) },
+                                                    onPrimary = {
+                                                        when (item.primaryAction) {
+                                                            InstancePrimaryAction.Terminal -> actions.openTerminal(item.id)
+                                                            InstancePrimaryAction.Launch -> launch()
+                                                            InstancePrimaryAction.Details -> actions.openInstance(item.id)
+                                                            InstancePrimaryAction.Logs -> actions.openLogs(item.id)
+                                                            InstancePrimaryAction.Resume -> actions.resume(item.id)
+                                                        }
+                                                    },
+                                                    onMore = { sheetGeneration++; sheetInstanceId = item.id },
+                                                )
+                                            }
                                         }
-                                    },
-                                    onMore = { sheetInstanceId = item.id },
-                                )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-
-    sheetItem?.let { item ->
-        InstanceActionsSheet(
-            item = item,
-            actions = actions,
-            onDismiss = { sheetInstanceId = null },
-        )
+        sheetItem?.let { item ->
+            val generation = sheetGeneration
+            androidx.compose.runtime.key(item.id, generation) {
+                InstanceActionsSheet(
+                    item = item, actions = actions,
+                    onRetire = { if (generation == sheetGeneration && item.id == sheetInstanceId) retiring = true },
+                    onDismiss = {
+                        if (generation == sheetGeneration && item.id == sheetInstanceId) {
+                            sheetInstanceId = null
+                            restoreFocusId = item.id
+                        }
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -248,7 +320,9 @@ private fun PageHeader(actions: InstancesActions) {
 private fun MetaLine(state: InstancesUiState) {
     val colors = Oe3ThemeValues.colors
     Text(
-        text = if (state.hasInstances) {
+        text = if (state.listFailed) {
+            stringResource(R.string.workspace_read_failed)
+        } else if (state.hasInstances) {
             stringResource(
                 R.string.ui3_instances_meta_summary,
                 state.totalCount,
@@ -363,10 +437,12 @@ private fun InstanceCard(
     onOpen: () -> Unit,
     onPrimary: () -> Unit,
     onMore: () -> Unit,
+    moreFocus: FocusRequester,
+    failure: String?,
     modifier: Modifier = Modifier,
 ) {
     val colors = Oe3ThemeValues.colors
-    val statusLabel = stringResource(item.status.labelRes)
+    val statusLabel = stringResource(item.workspaceLabel)
     val description = stringResource(
         R.string.ui3_instances_card_description,
         item.name,
@@ -390,6 +466,8 @@ private fun InstanceCard(
         InstancePrimaryAction.Terminal -> Oe3Icons.Terminal
         InstancePrimaryAction.Launch -> Oe3Icons.Power
         InstancePrimaryAction.Resume -> Oe3Icons.Update
+        InstancePrimaryAction.Logs -> Oe3Icons.Terminal
+        InstancePrimaryAction.Details -> Oe3Icons.About
     }
 
     Oe3Card(
@@ -439,7 +517,7 @@ private fun InstanceCard(
 
         Spacer(Modifier.height(Oe3Spacing.xs))
         BadgeRow(
-            statusChip = { StatusChip(status = item.status, instanceId = item.id) },
+            statusChip = { StatusChip(item) },
             engineBadge = {
                 Oe3RuntimeIdentityBadge(
                     identity = item.runtimeIdentity,
@@ -448,6 +526,7 @@ private fun InstanceCard(
             },
         )
 
+        failure?.let { WorkspaceNotice(it) }
         Spacer(Modifier.height(Oe3Spacing.sm))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Oe3Button(
@@ -478,7 +557,7 @@ private fun InstanceCard(
                 style = Oe3ButtonStyle.Text,
                 size = Oe3ButtonSize.Standard,
                 modifier = Modifier
-                    .semantics { contentDescription = moreDescription }
+                    .focusRequester(moreFocus).semantics { contentDescription = moreDescription }
                     .testTag("instances-more-${item.id}"),
             )
         }
@@ -487,27 +566,33 @@ private fun InstanceCard(
 
 /** 状态 chip：文字是语义，圆点只是权重提示；不设点击，所以不占 48dp 命中区。 */
 @Composable
-private fun StatusChip(status: InstanceStatus, instanceId: String) {
+private fun StatusChip(item: InstanceRowUi) {
+    val status = item.status
+    val instanceId = item.id
     val colors = Oe3ThemeValues.colors
-    val dot = when (status.tone) {
-        InstanceStatusTone.Active -> colors.primary.oe3Color()
-        InstanceStatusTone.Busy -> colors.accent.oe3Color()
-        InstanceStatusTone.Idle -> colors.onSurfaceVariant.oe3Color()
-        InstanceStatusTone.Error -> colors.error.oe3Color()
+    val dot = when (item.workspace) {
+        WorkspaceInstanceStatus.Running -> colors.primary.oe3Color()
+        WorkspaceInstanceStatus.Starting, WorkspaceInstanceStatus.Paused -> colors.accent.oe3Color()
+        WorkspaceInstanceStatus.Offline, WorkspaceInstanceStatus.Unavailable -> colors.onSurfaceVariant.oe3Color()
+        WorkspaceInstanceStatus.NeedsAttention -> colors.error.oe3Color()
     }
-    Oe3Chip(
-        label = stringResource(status.labelRes),
-        selected = status.tone == InstanceStatusTone.Active,
-        modifier = Modifier.testTag("instances-status-${status.name.lowercase()}-$instanceId"),
-        leading = {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(dot),
-            )
-        },
-    )
+    // The dot keeps its status hue. Only the text role of this non-interactive chip is overridden.
+    val selected = item.workspace == WorkspaceInstanceStatus.Running
+    val chipColors = remember(colors, selected) {
+        if (selected) colors.copy(primary = colors.workspaceStatusText(colors.primaryContainer))
+        else colors.copy(onSurfaceVariant = colors.workspaceStatusText(colors.surfaceHigh))
+    }
+    CompositionLocalProvider(LocalOe3Colors provides chipColors) {
+        Oe3Chip(
+            label = stringResource(item.workspaceLabel),
+            selected = selected,
+            modifier = Modifier.testTag("instances-status-${status.name.lowercase()}-$instanceId"),
+            leading = {
+                Text(item.workspace.mark, color = dot,
+                    style = Oe3Typography.style(Oe3TextRole.Caption), modifier = Modifier.clearAndSetSemantics {})
+            },
+        )
+    }
 }
 
 /**
@@ -585,99 +670,134 @@ fun InstanceActionsSheet(
     item: InstanceRowUi,
     actions: InstancesActions,
     onDismiss: () -> Unit,
+    onRetire: () -> Unit = {},
 ) {
     val colors = Oe3ThemeValues.colors
-    val statusLabel = stringResource(item.status.labelRes)
+    val statusLabel = stringResource(item.workspaceLabel)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = colors.surface.oe3Color(),
-        contentColor = colors.onSurface.oe3Color(),
-        shape = RoundedCornerShape(
-            topStart = Oe3Shapes.xl,
-            topEnd = Oe3Shapes.xl,
-        ),
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = Oe3Spacing.sm, bottom = Oe3Spacing.xs)
-                    .size(width = 32.dp, height = 4.dp)
-                    .clip(Oe3Shapes.pill)
-                    .background(colors.surfaceHigh.oe3Color()),
-            )
-        },
-    ) {
-        // 底部表入场只属于 Material3 Sheet 容器（W2-04）：ModalBottomSheet
-        // 自带滑入动画，内容层不再叠 Oe3DialogEnterMotion 形成双重入场。
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Oe3Spacing.pageInset)
-                .padding(bottom = Oe3Spacing.xl),
-        ) {
-            Text(
-                text = item.name,
-                style = Oe3Typography.style(Oe3TextRole.Section),
-                color = colors.onSurface.oe3Color(),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = stringResource(
-                    R.string.ui3_instances_sheet_subtitle,
-                    statusLabel,
-                    item.shortId,
-                ),
-                style = Oe3Typography.style(Oe3TextRole.Caption),
-                color = colors.onSurfaceVariant.oe3Color(),
-            )
-            Spacer(Modifier.height(Oe3Spacing.sm))
-            SheetAction(
-                icon = Oe3Icons.Power,
-                label = stringResource(R.string.ui3_instances_sheet_power),
-                enabled = item.canPowerOff,
-                modifier = Modifier.testTag("instances-sheet-power"),
-            ) {
-                actions.powerOff(item.id)
-                onDismiss()
+    val reduced = Oe3ThemeValues.info.reducedMotion
+    val state = rememberOe3GlassSheetState(Oe3SheetAnchor.Hidden)
+    var presented by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { state.settle(Oe3SheetAnchor.Expanded, reduced); presented = true }
+    val dismiss = { state.settle(Oe3SheetAnchor.Hidden, reduced) }
+    val retiring = presented && state.anchor == Oe3SheetAnchor.Hidden
+    LaunchedEffect(retiring, state.isFlying) {
+        if (retiring) {
+            onRetire()
+            if (!state.isFlying) onDismiss()
+        }
+    }
+    val entryFocus = remember { FocusRequester() }
+    val paneLabel = stringResource(R.string.ui3_instances_action_description, item.name, stringResource(R.string.ui3_instances_action_more))
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // The platform window fences TalkBack, keyboard and pointer while open. Drop the fence at
+        // close *intent*, not spring completion; the retiring window only paints the last frame.
+        RetiringSheetWindow(retiring)
+        BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+            if (!retiring) Box(Modifier.fillMaxSize().testTag("instances-sheet-scrim")
+                .clickable(interactionSource = null, indication = null, onClick = dismiss)
+                .clearAndSetSemantics {})
+            Oe3AnchoredGlassSheet(state, reduced, Modifier.fillMaxWidth().height(maxHeight * 0.68f)) {
+                Column(
+                    modifier = Modifier.fillMaxSize().semantics { paneTitle = paneLabel }
+                        .clip(RoundedCornerShape(topStart = Oe3Shapes.xl, topEnd = Oe3Shapes.xl))
+                        .background(colors.surface.oe3Color()).verticalScroll(rememberScrollState())
+                        .padding(horizontal = Oe3Spacing.pageInset, vertical = Oe3Spacing.sm),
+                ) {
+                    Oe3Button(text = stringResource(R.string.workspace_dismiss), onClick = dismiss,
+                        style = Oe3ButtonStyle.Text, modifier = Modifier.focusRequester(entryFocus))
+                    LaunchedEffect(Unit) { entryFocus.requestFocus() }
+                    Text(
+                        text = item.name,
+                        style = Oe3Typography.style(Oe3TextRole.Section),
+                        color = colors.onSurface.oe3Color(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.ui3_instances_sheet_subtitle,
+                            statusLabel,
+                            item.shortId,
+                        ),
+                        style = Oe3Typography.style(Oe3TextRole.Caption),
+                        color = colors.onSurfaceVariant.oe3Color(),
+                    )
+                    Spacer(Modifier.height(Oe3Spacing.sm))
+                    if (item.workspace == WorkspaceInstanceStatus.NeedsAttention && item.canLaunch) SheetAction(
+                        icon = Oe3Icons.Update, label = stringResource(R.string.ui3_instances_action_launch), enabled = true,
+                        modifier = Modifier.testTag("instances-sheet-relaunch"),
+                    ) { actions.launch(item.id); dismiss() }
+                    SheetAction(
+                        icon = Oe3Icons.Power,
+                        label = stringResource(R.string.ui3_instances_sheet_power),
+                        enabled = item.canPowerOff,
+                        modifier = Modifier.testTag("instances-sheet-power"),
+                    ) {
+                        actions.powerOff(item.id)
+                        dismiss()
+                    }
+                    SheetAction(
+                        icon = Oe3Icons.Workstation,
+                        label = stringResource(R.string.ui3_instances_sheet_desktop),
+                        enabled = item.canLaunchDesktop,
+                        modifier = Modifier.testTag("instances-sheet-desktop"),
+                    ) {
+                        actions.openDesktop(item.id)
+                        dismiss()
+                    }
+                    SheetAction(
+                        icon = Oe3Icons.Terminal,
+                        label = stringResource(R.string.ui3_instances_sheet_logs),
+                        enabled = item.canShowLogs,
+                        modifier = Modifier.testTag("instances-sheet-logs"),
+                    ) {
+                        actions.openLogs(item.id)
+                        dismiss()
+                    }
+                    SheetAction(
+                        icon = Oe3Icons.Import,
+                        label = stringResource(R.string.ui3_instances_sheet_export),
+                        enabled = item.canExport,
+                        modifier = Modifier.testTag("instances-sheet-export"),
+                    ) {
+                        actions.exportInstance(item.id)
+                        dismiss()
+                    }
+                    SheetAction(
+                        icon = null,
+                        label = stringResource(R.string.ui3_instances_sheet_delete),
+                        enabled = item.canDelete,
+                        danger = true,
+                        modifier = Modifier.testTag("instances-sheet-delete"),
+                    ) {
+                        actions.deleteInstance(item.id)
+                        dismiss()
+                    }
+                }
             }
-            SheetAction(
-                icon = Oe3Icons.Workstation,
-                label = stringResource(R.string.ui3_instances_sheet_desktop),
-                enabled = item.canLaunchDesktop,
-                modifier = Modifier.testTag("instances-sheet-desktop"),
-            ) {
-                actions.openDesktop(item.id)
-                onDismiss()
-            }
-            SheetAction(
-                icon = Oe3Icons.Terminal,
-                label = stringResource(R.string.ui3_instances_sheet_logs),
-                enabled = item.canShowLogs,
-                modifier = Modifier.testTag("instances-sheet-logs"),
-            ) {
-                actions.openLogs(item.id)
-                onDismiss()
-            }
-            SheetAction(
-                icon = Oe3Icons.Import,
-                label = stringResource(R.string.ui3_instances_sheet_export),
-                enabled = item.canExport,
-                modifier = Modifier.testTag("instances-sheet-export"),
-            ) {
-                actions.exportInstance(item.id)
-                onDismiss()
-            }
-            SheetAction(
-                icon = null,
-                label = stringResource(R.string.ui3_instances_sheet_delete),
-                enabled = item.canDelete,
-                danger = true,
-                modifier = Modifier.testTag("instances-sheet-delete"),
-            ) {
-                actions.deleteInstance(item.id)
-                onDismiss()
-            }
+        }
+    }
+}
+
+/** Same-UID app window: let the original task receive input immediately during a visual exit. */
+@Composable
+private fun RetiringSheetWindow(retiring: Boolean) {
+    val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+    DisposableEffect(window, retiring) {
+        if (window == null || !retiring) return@DisposableEffect onDispose {}
+        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        val previousFlags = window.attributes.flags and flags
+        val previousDim = window.attributes.dimAmount
+        val previousAccessibility = window.decorView.importantForAccessibility
+        window.addFlags(flags)
+        window.setDimAmount(0f)
+        window.decorView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        onDispose {
+            window.clearFlags(flags)
+            window.addFlags(previousFlags)
+            window.setDimAmount(previousDim)
+            window.decorView.importantForAccessibility = previousAccessibility
         }
     }
 }

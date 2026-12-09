@@ -19,7 +19,7 @@
 
     <string name="ui3_instances_action_terminal">终端</string>
     <string name="ui3_instances_action_launch">启动</string>
-    <string name="ui3_instances_action_resume">继续</string>
+    <string name="ui3_instances_action_resume">查看详情</string>
     <string name="ui3_instances_action_more">更多</string>
     <string name="ui3_instances_action_description">%1$s：%2$s</string>
 
@@ -47,4 +47,22 @@
     <string name="ui3_instances_status_interrupted">运行中断</string>
     <string name="ui3_instances_status_crashed">异常终止</string>
     <string name="ui3_instances_status_created">已创建</string>
+    <string name="workspace_unavailable">当前通道不可用</string>
+    <string name="workspace_session_missing">终端会话未连接</string>
+    <string name="workspace_read_failed">无法读取实例列表，请重试</string>
+    <string name="workspace_retry">重新读取</string>
+    <string name="workspace_search">搜索实例名或 ID</string>
+    <string name="workspace_all">全部 (%1$d)</string>
+    <string name="workspace_running">运行中 (%1$d)</string>
+    <string name="workspace_attention">需处理 (%1$d)</string>
+    <string name="workspace_no_match">没有符合条件的实例</string>
+    <string name="ui3_instances_action_details">查看详情</string>
+    <string name="ui3_instances_action_logs">查看日志</string>
+    <string name="workspace_resume">继续上次会话</string>
+    <string name="workspace_start">快速启动</string>
+    <string name="workspace_all_instances">查看全部实例</string>
+    <string name="workspace_first">创建你的首个 Linux 工作站</string>
+    <string name="workspace_launch_busy">已有启动请求在处理</string>
+    <string name="workspace_launch_invalid">实例状态已改变，请查看详情</string>
+    <string name="workspace_dismiss">关闭</string>
 </resources>

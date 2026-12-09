@@ -172,8 +172,8 @@ class DashboardScreenContractTest {
     @Test
     fun specPinsTouchTargetRingAndRefreshCadence() {
         assertEquals(48, DashboardSpec.terminalButtonHeight.value.toInt())
-        assertEquals(120, DashboardSpec.ringDiameter.value.toInt())
-        assertEquals(12, DashboardSpec.ringStroke.value.toInt())
+        assertEquals(56, DashboardSpec.ringDiameter.value.toInt())
+        assertEquals(5, DashboardSpec.ringStroke.value.toInt())
         assertEquals(3, DashboardSpec.refreshSeconds)
     }
 

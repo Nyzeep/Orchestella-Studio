@@ -32,6 +32,26 @@ import org.junit.Test
  */
 class DashboardUiStateTest {
 
+    @Test fun ordinaryStatusTextIsReadableAgainstItsActualOpaqueFill() {
+        val fixtures = listOf(
+            io.github.nyzeep.orchestella.ui.theme.ThemeCatalog.moonshotDark,
+            io.github.nyzeep.orchestella.ui.theme.ThemeCatalog.moonshotLight,
+            io.github.nyzeep.orchestella.ui.theme.ThemeCatalog.moonshotLight.copy(
+                id = io.github.nyzeep.orchestella.ui.theme.AppTheme.CUSTOM_ID,
+                primary = 0xff888888.toInt(), text = 0xff898989.toInt(), surface = 0xff858585.toInt()),
+        )
+        for (theme in fixtures) {
+            val colors = io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors.resolve(theme)
+            assertTrue("Fixture exercises unreadable brand text: " + theme.id,
+                io.github.nyzeep.orchestella.ui.theme.ThemeColors.contrast(colors.primary, colors.primaryContainer) < 4.5)
+            for (fill in listOf(colors.primaryContainer, colors.surfaceHigh,
+                io.github.nyzeep.orchestella.ui.theme.ThemeColors.blend(colors.surface, colors.error, 0.18f))) {
+                assertTrue("Unreadable status text in " + theme.id,
+                    io.github.nyzeep.orchestella.ui.theme.ThemeColors.contrast(colors.workspaceStatusText(fill), fill) >= 4.5)
+            }
+        }
+    }
+
     private companion object {
         const val GB = 1024L * 1024L * 1024L
     }
@@ -124,9 +144,38 @@ class DashboardUiStateTest {
         free: Long = snapshot.storageFreeBytes,
     ): DashboardUiState = DashboardUiState.from(
         snapshot = snapshot,
-        card = card,
+        card = card ?: snapshot.primary?.let { InstanceCardUiModel.from(it) },
         storage = StorageFacts(totalBytes = total, freeBytes = free),
+        liveIds = snapshot.instances.filter { it.state() == InstanceLifecycle.State.RUNNING }.map { it.id() }.toSet(),
     )
+
+    @Test
+    fun continuityRequiresLiveMatchingIdentityAndNeverTurnsAReadErrorIntoOnboarding() {
+        val vm = running("ubuntu")
+        val snap = snapshot(listOf(vm))
+        val model = InstanceCardUiModel.from(vm)
+        fun project(live: Boolean, c: InstanceCardUiModel? = model) = DashboardUiState.from(
+            snap, c, StorageFacts.from(snap), liveIds = if (live) setOf(vm.id()) else emptySet(),
+        ).primary!!
+        assertEquals(WorkspaceInstanceStatus.NeedsAttention, project(false).workspace)
+        assertEquals(WorkspaceInstanceStatus.Running, project(true).workspace)
+        assertEquals(WorkspaceInstanceStatus.NeedsAttention, project(true, model.copy(instanceId = "stale")).workspace)
+        assertFalse(project(true).canOpenDesktop)
+        assertTrue(project(true, model.copy(canLaunchDesktop = true)).canOpenDesktop)
+        assertTrue(stateOf(snapshot(emptyList()).copy(listFailed = true)).listFailed)
+    }
+
+    @Test
+    fun primarySelectionPrefersLiveOverLastActiveAndNeverQuickStartsAnIneligibleRow() {
+        val first = stopped("debian")
+        val second = stopped("fedora")
+        val live = running("ubuntu")
+        val list = listOf(first, second, live)
+        assertEquals(live, DashboardUiState.pickWorkspacePrimary(list, first.id(), setOf(live.id()), emptySet()))
+        assertEquals(second, DashboardUiState.pickWorkspacePrimary(list, first.id(), emptySet(), setOf(first.id())))
+        assertEquals(first, DashboardUiState.pickWorkspacePrimary(list, first.id(), emptySet(), emptySet()))
+        assertNull(DashboardUiState.pickWorkspacePrimary(emptyList(), null, emptySet(), emptySet()))
+    }
 
     @Test
     fun emptySnapshotKeepsStorageAndShowsPlaceholders() {
@@ -361,7 +410,8 @@ class DashboardUiStateTest {
         assertEquals("运行引擎待确认", state.primary!!.runtimeIdentity.label)
         // 硬件事实取自主实例，而不是那张 6 核的旧卡。
         assertEquals(4, state.primary!!.cpuCores)
-        assertTrue(state.primary!!.canOpenTerminal)
+        assertFalse(state.primary!!.canOpenTerminal)
+        assertEquals(WorkspaceInstanceStatus.NeedsAttention, state.primary!!.workspace)
     }
 
     @Test
@@ -397,6 +447,7 @@ class DashboardUiStateTest {
             snapshot = snapshot(listOf(primary)),
             card = card,
             storage = StorageFacts(totalBytes = 128L * GB, freeBytes = 64L * GB),
+            liveIds = setOf(primary.id()),
             recommendedRuntime = recommended,
             recommendationReason = "4 KB 真机通过隔离 QA 条件",
         )
