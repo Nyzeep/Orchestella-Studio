@@ -1,6 +1,15 @@
 package io.github.nyzeep.orchestella.ui.oe3.glass
 
 import android.os.Build
+import android.app.UiModeManager
+import android.view.accessibility.AccessibilityManager
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MaterialRole
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -45,6 +54,37 @@ import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassTokens
  * backdrop.
  */
 val LocalOe3GlassEnabled = staticCompositionLocalOf { true }
+
+/** Host policy can strengthen, but never relax, the system contrast preference. */
+val LocalOe3GlassContextGuard = staticCompositionLocalOf { Oe3GlassContextGuard() }
+typealias Oe3GlassBackdrop = HazeState
+
+@Composable
+internal fun rememberOe3GlassGuard(): Oe3GlassContextGuard {
+    val guard = LocalOe3GlassContextGuard.current
+    if (guard.requiresSolid || Build.VERSION.SDK_INT < 34) return guard
+    val context = LocalContext.current
+    val mode = remember(context) { context.getSystemService(UiModeManager::class.java) }
+    var contrast by remember(mode) { mutableFloatStateOf(mode?.contrast ?: 0f) }
+    DisposableEffect(mode) {
+        val change = UiModeManager.ContrastChangeListener { contrast = it }
+        mode?.addContrastChangeListener(context.mainExecutor, change)
+        contrast = mode?.contrast ?: 0f
+        onDispose { mode?.removeContrastChangeListener(change) }
+    }
+    val outlined = if (Build.VERSION.SDK_INT >= 36) {
+        val manager = remember(context) { context.getSystemService(AccessibilityManager::class.java) }
+        var active by remember(manager) { mutableStateOf(manager?.isHighContrastTextEnabled == true) }
+        DisposableEffect(manager) {
+            val change = AccessibilityManager.HighContrastTextStateChangeListener { active = it }
+            manager?.addHighContrastTextStateChangeListener(context.mainExecutor, change)
+            active = manager?.isHighContrastTextEnabled == true
+            onDispose { manager?.removeHighContrastTextStateChangeListener(change) }
+        }
+        active
+    } else false
+    return if (contrast > 0f || outlined) guard.copy(highContrast = true) else guard
+}
 
 /**
  * UI-06：设备是否为低内存（`ActivityManager.isLowRamDevice`）。低内存设备上
@@ -116,21 +156,32 @@ fun Oe3GlassSurface(
     state: HazeState? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    Oe3GlassSurface(Oe3MaterialRole.ControlChrome, level, modifier, shape, state, content)
+}
+
+@Composable
+fun Oe3GlassSurface(
+    role: Oe3MaterialRole,
+    level: Oe3GlassLevel,
+    modifier: Modifier = Modifier,
+    shape: Shape = RectangleShape,
+    state: Oe3GlassBackdrop? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
     val tokens = Oe3ThemeValues.glass
     val info = Oe3ThemeValues.info
     val enabled = LocalOe3GlassEnabled.current
-    val resolvedTier = if (level != info.glassLevel) {
-        GlassTier.Solid
-    } else {
-        LocalOe3GlassTierOverride.current ?: Oe3GlassStrategy.resolveTier(
-            level = level,
-            enabled = enabled && state != null,
-            apiLevel = Build.VERSION.SDK_INT,
-            isLowRamDevice = LocalOe3GlassLowRam.current,
-            deviceCap = LocalOe3GlassDeviceCap.current,
-            reducedMotion = info.reducedMotion,
-        )
-    }
+    val guard = if (level == Oe3GlassLevel.None || role == Oe3MaterialRole.ContentPlane)
+        Oe3GlassContextGuard() else rememberOe3GlassGuard()
+    val permitted = Oe3GlassStrategy.resolveTier(
+        level = level, enabled = enabled && state != null, apiLevel = Build.VERSION.SDK_INT,
+        isLowRamDevice = LocalOe3GlassLowRam.current, deviceCap = LocalOe3GlassDeviceCap.current,
+        reducedMotion = info.reducedMotion, role = role, reduceTransparency = guard.reduceTransparency,
+        highContrast = guard.highContrast, overDynamicCanvas = guard.overDynamicCanvas,
+    )
+    // Gallery overrides exercise optical tiers, but may never bypass explicit Off or a hard guard.
+    val resolvedTier = if (level != info.glassLevel || permitted == GlassTier.Solid) GlassTier.Solid
+        else LocalOe3GlassTierOverride.current ?: permitted
 
     val render = when (resolvedTier) {
         GlassTier.Solid -> Oe3GlassRender.Solid
@@ -148,7 +199,7 @@ fun Oe3GlassSurface(
         Oe3GlassRender.Solid -> Box(
             modifier
                 .clip(shape)
-                .background(Color(tokens.tint)),
+                .background(Color(if (role == Oe3MaterialRole.ContentPlane) Oe3ThemeValues.colors.surface else tokens.tint).copy(alpha = 1f)),
             content = content,
         )
 
@@ -183,6 +234,13 @@ fun Oe3GlassSurface(
                     // 不可达：Solid 在外层分流（Crossfade 键集只有 Blurred/Fallback）。
                     Oe3GlassRender.Solid -> Unit
                 }
+            }
+            if (role == Oe3MaterialRole.EmphasizedOverlay) {
+                val style = remember(tokens) { GlassStyle.of(tokens) }
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
+                    Color(tokens.tint).copy(alpha = style.rimHighlightAlpha), Color.Transparent,
+                ))))
+                TopRim(style)
             }
             content()
         }

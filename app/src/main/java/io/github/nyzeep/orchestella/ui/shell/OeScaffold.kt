@@ -63,6 +63,9 @@ import androidx.compose.ui.unit.dp
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.oe3.glass.ReportOe3ScrollEdge
+import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassSurface
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MaterialRole
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icon
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icons
 import io.github.nyzeep.orchestella.ui.oe3.theme.LocalOe3CornerRadius
@@ -94,6 +97,7 @@ data class OeScaffoldAction(
     val contentDescription: String,
     val onClick: () -> Unit,
     val testTag: String? = null,
+    val materialRole: Oe3MaterialRole? = null,
 )
 
 /**
@@ -369,6 +373,7 @@ private fun OeScaffoldActionButton(action: OeScaffoldAction) {
         testTag = action.testTag,
         onClick = action.onClick,
         contentDescription = action.contentDescription,
+        materialRole = action.materialRole,
     ) {
         Oe3Icon(
             image = action.icon,
@@ -421,6 +426,7 @@ private fun OeScaffoldActionChrome(
     testTag: String?,
     onClick: () -> Unit,
     contentDescription: String,
+    materialRole: Oe3MaterialRole? = null,
     icon: @Composable () -> Unit,
 ) {
     val colors = Oe3ThemeValues.colors
@@ -433,14 +439,19 @@ private fun OeScaffoldActionChrome(
             .then(testTag?.let { Modifier.testTag(it) } ?: Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .size(Oe3Sizes.interactiveVisual)
-                .clip(CircleShape)
-                .background(Color(colors.surfaceHigh)),
-            contentAlignment = Alignment.Center,
-        ) {
-            icon()
+        val level = Oe3ThemeValues.info.glassLevel
+        if (materialRole != null && level != Oe3GlassLevel.None) {
+            // This action is inside the shell's source: use bounded fallback, never sample its own pixels.
+            Oe3GlassSurface(
+                role = materialRole, level = level, shape = CircleShape,
+                modifier = Modifier.size(Oe3Sizes.interactiveVisual),
+            ) { Box(Modifier.align(Alignment.Center)) { icon() } }
+        } else {
+            Box(
+                modifier = Modifier.size(Oe3Sizes.interactiveVisual)
+                    .clip(CircleShape).background(Color(colors.surfaceHigh)),
+                contentAlignment = Alignment.Center,
+            ) { icon() }
         }
     }
 }
