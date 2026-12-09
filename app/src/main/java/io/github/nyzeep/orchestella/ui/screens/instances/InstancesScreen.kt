@@ -3,11 +3,13 @@ package io.github.nyzeep.orchestella.ui.screens.instances
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.remember
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GlassTabs
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GlassTabSize
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3AnchoredGlassSheet
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3SheetAnchor
 import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3GlassSheetState
@@ -70,6 +72,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -88,6 +91,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityBadge
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3EmptyState
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SectionHeader
+import io.github.nyzeep.orchestella.ui.oe3.components.oeCardTitleStyle
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
@@ -107,6 +111,7 @@ import io.github.nyzeep.orchestella.ui.shell.Oe3ScrollToTopOnTabReselect
 import io.github.nyzeep.orchestella.ui.shell.OeScaffold
 import io.github.nyzeep.orchestella.ui.shell.oeCardShape
 import io.github.nyzeep.orchestella.ui.shell.oeScrollOffsetPx
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 
 /** 页面级几何常量；语义与命中区断言直接读这里。 */
 object InstancesSpec {
@@ -160,15 +165,22 @@ fun InstancesScreen(
     val groups = remember(state.groups, filter, query) { state.filtered(filter, query) }
     val controls: @Composable () -> Unit = {
         Column {
-            PageHeader(actions)
             MetaLine(state)
+            PageHeader(actions)
             if (state.hasInstances) {
-                Oe3GlassTabs(listOf(stringResource(R.string.workspace_all, state.totalCount),
-                    stringResource(R.string.workspace_running, state.runningCount),
-                    stringResource(R.string.workspace_attention, state.attentionCount)),
-                    filter.ordinal, { filter = WorkspaceFilter.entries[it] }, Modifier.testTag("instances:filter"))
-                OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
-                    label = { Text(stringResource(R.string.workspace_search)) }, modifier = Modifier.fillMaxWidth().testTag("instances:search"))
+                WorkspaceSearch(query, onQueryChange = { query = it })
+                Spacer(Modifier.height(Oe3Spacing.xxs))
+                Oe3GlassTabs(
+                    labels = listOf(
+                        stringResource(R.string.workspace_all, state.totalCount),
+                        stringResource(R.string.workspace_running, state.runningCount),
+                        stringResource(R.string.workspace_attention, state.attentionCount),
+                    ),
+                    selectedIndex = filter.ordinal,
+                    onSelect = { filter = WorkspaceFilter.entries[it] },
+                    size = Oe3GlassTabSize.Compact,
+                    modifier = Modifier.testTag("instances:filter"),
+                )
             }
         }
     }
@@ -291,10 +303,11 @@ fun InstancesScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PageHeader(actions: InstancesActions) {
+    val colors = Oe3ThemeValues.colors
     FlowRow(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = Oe3Spacing.xs),
+            .padding(bottom = Oe3Spacing.sm),
         horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
         verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
     ) {
@@ -304,6 +317,10 @@ private fun PageHeader(actions: InstancesActions) {
             modifier = Modifier
                 .heightIn(min = InstancesSpec.headerActionHeight)
                 .testTag("instances-create"),
+            size = Oe3ButtonSize.Compact,
+            leading = {
+                Oe3Icon(image = Oe3Icons.Create, contentDescription = null, tint = colors.onPrimary.oe3Color())
+            },
         )
         Oe3Button(
             text = stringResource(R.string.ui3_instances_import),
@@ -312,8 +329,41 @@ private fun PageHeader(actions: InstancesActions) {
             modifier = Modifier
                 .heightIn(min = InstancesSpec.headerActionHeight)
                 .testTag("instances-import"),
+            size = Oe3ButtonSize.Compact,
         )
     }
+}
+
+@Composable
+private fun WorkspaceSearch(query: String, onQueryChange: (String) -> Unit) {
+    val colors = Oe3ThemeValues.colors
+    val field = colors.surfaceRaised.oe3Color()
+    val ink = ThemeColors.readable(colors.onSurface, colors.surfaceRaised).oe3Color()
+    val muted = ThemeColors.readable(colors.onSurfaceVariant, colors.surfaceRaised).oe3Color()
+    val focus = ThemeColors.readable(colors.primary, colors.surfaceRaised, 3.0).oe3Color()
+    val shape = oeCardShape()
+    TextField(
+        value = query,
+        onValueChange = onQueryChange,
+        singleLine = true,
+        label = { Text(stringResource(R.string.workspace_search), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = {
+            Oe3Icon(image = Oe3Icons.Search, contentDescription = null, tint = muted)
+        },
+        shape = shape,
+        modifier = Modifier.fillMaxWidth().clip(shape).testTag("instances:search"),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = field,
+            unfocusedContainerColor = field,
+            focusedTextColor = ink,
+            unfocusedTextColor = ink,
+            focusedLabelColor = muted,
+            unfocusedLabelColor = muted,
+            focusedIndicatorColor = focus,
+            unfocusedIndicatorColor = Color.Transparent,
+            cursorColor = focus,
+        ),
+    )
 }
 
 @Composable
@@ -387,7 +437,9 @@ private fun GroupHeader(group: InstanceGroupUi) {
     )
     Oe3SectionHeader(
         title = label,
-        modifier = Modifier.testTag("instances-group-${group.kind.name.lowercase()}"),
+        modifier = Modifier
+            .semantics { heading() }
+            .testTag("instances-group-${group.kind.name.lowercase()}"),
     )
 }
 
@@ -484,7 +536,7 @@ private fun InstanceCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.name,
-                    style = Oe3Typography.style(Oe3TextRole.Section),
+                    style = oeCardTitleStyle(),
                     color = colors.onSurface.oe3Color(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -522,6 +574,7 @@ private fun InstanceCard(
                 Oe3RuntimeIdentityBadge(
                     identity = item.runtimeIdentity,
                     modifier = Modifier.testTag("instances-engine-${item.id}"),
+                    emphasized = false,
                 )
             },
         )

@@ -39,10 +39,12 @@ fun Oe3RuntimeIdentityBadge(
     identity: RuntimeIdentity,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    emphasized: Boolean = true,
 ) {
     val colors = Oe3ThemeValues.colors
-    val fill = runtimeBadgeFill(identity, colors, ContextCompat.getColor(LocalContext.current, R.color.status_running))
-    val ink = ThemeColors.onColor(fill).oe3Color()
+    val identityColor = runtimeBadgeFill(identity, colors, ContextCompat.getColor(LocalContext.current, R.color.status_running))
+    val fill = if (emphasized) identityColor else ThemeColors.blend(colors.surfaceRaised, identityColor, 0.16f)
+    val ink = if (emphasized) ThemeColors.onColor(fill) else ThemeColors.readable(colors.onSurface, fill)
     Column(
         modifier = modifier
             .background(fill.oe3Color(), RuntimeIdentityBadgeSpec.shape)
@@ -53,13 +55,13 @@ fun Oe3RuntimeIdentityBadge(
         Text(
             text = if (compact) identity.compactLabel else identity.label,
             style = Oe3Typography.style(Oe3TextRole.BodyStrong),
-            color = ink,
+            color = ink.oe3Color(),
         )
         if (identity.graphicsLabel != null) {
             Text(
                 text = identity.graphicsLabel,
                 style = Oe3Typography.style(Oe3TextRole.Caption),
-                color = ink,
+                color = if (emphasized) ink.oe3Color() else ThemeColors.readable(colors.onSurfaceVariant, fill).oe3Color(),
             )
         }
     }
