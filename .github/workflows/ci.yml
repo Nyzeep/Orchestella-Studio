@@ -258,11 +258,13 @@ jobs:
           EXT_BYTES=$(wc -c < accel-extension/build/outputs/apk/debug/accel-extension-debug.apk)
           echo "DUAL-PACKAGE-SIZE main=${MAIN_BYTES} bytes ext=${EXT_BYTES} bytes"
 
-      - name: Verify the three W04 instrumentation registrations in the compiled APK
+      - name: Verify standard and isolated W04 manifests from the compiled APKs
         run: |
           set -euo pipefail
           apkanalyzer=$(find "$ANDROID_HOME/cmdline-tools" -type f -name apkanalyzer -print -quit)
           test -x "$apkanalyzer"
+          "$apkanalyzer" manifest print app/build/outputs/apk/debug/app-debug.apk 2>/dev/null \
+            | python3 -B tools/ci/check_w04_instrumentation.py --kind standard-app --public-errors
           "$apkanalyzer" dex packages --defined-only app/build/outputs/apk/debug/app-debug.apk > "$RUNNER_TEMP/standard-dex.txt"
           if grep -Eq '^C d.*[[:space:]]io[.]github[.]nyzeep[.]orchestella[.]W04[^[:space:]]+$' "$RUNNER_TEMP/standard-dex.txt"; then
             echo "::error::W04 instrumentation code leaked into the standard APK"
@@ -274,8 +276,20 @@ jobs:
             -Porchestella.buildChannel=qa -Porchestella.buildPurpose=w04 \
             -Porchestella.assets.allowMissingPayload=true \
             -Porchestella.repositories.useAliyunMirror=true --no-daemon
-          "$apkanalyzer" manifest print app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
-            | python3 -B tools/ci/check_w04_instrumentation.py
+          # This plain W04 QA build has no pVM repack properties. Gradle binds
+          # its androidTest versionName to the target version + "-apk." + SHA256.
+          audit=$(mktemp -d) || { echo "W04_PAIR_FAIL code=SNAPSHOT_UNAVAILABLE"; exit 1; }
+          if ! { install -m 400 app/build/outputs/apk/debug/app-debug.apk "$audit/target.apk" &&
+                 install -m 400 app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$audit/test.apk"; } 2>/dev/null; then
+            echo "W04_PAIR_FAIL code=SNAPSHOT_UNAVAILABLE"; exit 1
+          fi
+          if ! "$apkanalyzer" manifest print "$audit/target.apk" > "$audit/target.xml" 2>/dev/null; then
+            echo "W04_PAIR_FAIL code=APP_MANIFEST_UNREADABLE"; exit 1
+          fi
+          digest=$(sha256sum < "$audit/target.apk" | cut -d ' ' -f1)
+          "$apkanalyzer" manifest print "$audit/test.apk" 2>/dev/null \
+            | python3 -B tools/ci/check_w04_instrumentation.py --kind qa-pair --public-errors \
+                --qa-app-xml "$audit/target.xml" --qa-apk-sha256 "$digest"
 
   release-metadata:
     name: Release Metadata Gate
