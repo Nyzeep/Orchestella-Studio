@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_rail_previous">上一命令</string>
+    <string name="terminal_rail_next">下一命令</string>
+    <string name="terminal_rail_no_block">此方向没有可跳转的命令块</string>
+    <string name="terminal_rail_left">光标向左</string>
+    <string name="terminal_rail_right">光标向右</string>
+    <string name="terminal_rail_up">光标向上</string>
+    <string name="terminal_rail_down">光标向下</string>
+    <string name="terminal_rail_pin">展开扩展键</string>
+    <string name="terminal_rail_unpin">仅随键盘显示</string>
+    <string name="terminal_workspace_modern">使用紧凑外框</string>
+    <string name="terminal_workspace_classic">使用经典外框</string>
+    <string name="terminal_workspace_number">%1$d/%2$d</string>
+    <string name="terminal_workspace_close">仅关闭视图「%1$s」，此操作不会结束 Shell。</string>
+    <string name="terminal_workspace_confirm">确认关闭</string>
+    <string name="terminal_workspace_cancel">取消</string>
+    <string name="terminal_workspace_connected">已连接 · 未报告退出码</string>
+    <string name="terminal_workspace_offline">未连接</string>
+    <string name="terminal_workspace_running">▶ 终端报告：执行中</string>
+    <string name="terminal_workspace_ok">✓ 终端报告：退出 0</string>
+    <string name="terminal_workspace_error">! 终端报告：退出 %1$d</string>
+    <item type="id" name="terminal_previous_session" />
+    <item type="id" name="terminal_next_session" />
+    <string name="terminal_previous_session">切换到上一视图</string>
+    <string name="terminal_next_session">切换到下一视图</string>
+    <string name="terminal_side_session">紧凑会话入口，%1$s</string>
+    <string name="terminal_tiny_open">收起键盘并打开会话列表</string>
+</resources>

@@ -55,8 +55,106 @@ public final class TerminalDrawerPanel extends LinearLayout {
     }
 
     private String instanceId;
+    private boolean workspaceChrome;
+    private String distroId;
+    private LinearLayout confirmation;
+    private TextView closeMessage;
+    private LinearLayout closeActions;
+    private TerminalSessionInstance pendingClose;
+    private RecyclerView sessionList;
+    private LinearLayout workspaceRows;
+    private final List<SessionViewHolder> workspaceHolders = new ArrayList<>();
+    private int statusError;
+
+    /** Keep insets on the panel itself; only its safe inner height is scrollable. */
+    public void wrapControlsForShortWindows() {
+        LinearLayout body = new LinearLayout(getContext());
+        body.setOrientation(VERTICAL);
+        while (getChildCount() != 0) {
+            View child = getChildAt(0);
+            removeViewAt(0);
+            body.addView(child);
+        }
+        android.widget.ScrollView scroller = new android.widget.ScrollView(getContext());
+        scroller.setFillViewport(true);
+        scroller.addView(body, new android.widget.ScrollView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        addView(scroller, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    }
+
+    public void setWorkspaceChrome(boolean enabled) {
+        workspaceChrome = enabled;
+        cancelPendingClose();
+        // The host drawer scrolls as one document on compressed IME / large text layouts.
+        sessionList.setNestedScrollingEnabled(false);
+        sessionList.setVisibility(enabled ? GONE : VISIBLE);
+        workspaceRows.setVisibility(enabled ? VISIBLE : GONE);
+        refresh();
+        sessionList.setLayoutParams(new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        applyTheme(theme);
+    }
+
+    public void setDistroId(@Nullable String id) { distroId = id; }
+
+    public void cancelPendingClose() {
+        pendingClose = null;
+        if (confirmation != null) confirmation.setVisibility(GONE);
+    }
+
+    /** Inline confirm/cancel: never requests focus or opens an input-window dialog. */
+    void requestViewClose(TerminalSessionInstance target) {
+        if (!target.getInstanceId().equals(instanceId)) return;
+        pendingClose = target;
+        closeMessage.setText(getContext().getString(R.string.terminal_workspace_close, target.getTitle()));
+        confirmation.setVisibility(VISIBLE);
+        // The inline bar lives above the list. Wait for its first real layout, then bring it
+        // into the short safe viewport without requesting focus (which would disrupt the IME).
+        androidx.core.view.OneShotPreDrawListener.add(confirmation, () -> {
+            if (pendingClose != target || !confirmation.isShown()) return;
+            android.graphics.Rect visible = new android.graphics.Rect();
+            View content = getChildAt(0);
+            int available = content instanceof android.widget.ScrollView ? content.getHeight() : getHeight();
+            View reveal = confirmation.getHeight() <= available ? confirmation : closeActions;
+            reveal.getDrawingRect(visible);
+            reveal.requestRectangleOnScreen(visible, true);
+        });
+    }
+
+    private void confirmViewClose() {
+        TerminalSessionInstance target = pendingClose;
+        cancelPendingClose();
+        if (target != null && target.getInstanceId().equals(instanceId)
+                && MultiTerminalSessionManager.getInstance().listSessions(instanceId).contains(target)
+                && callback != null) callback.onSessionClosed(target);
+    }
+
+    private void addCloseConfirmation(Context context) {
+        confirmation = new LinearLayout(context);
+        confirmation.setOrientation(VERTICAL);
+        closeMessage = new TextView(context);
+        closeMessage.setMaxLines(2);
+        closeMessage.setEllipsize(TextUtils.TruncateAt.END);
+        closeMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        confirmation.addView(closeMessage);
+        LinearLayout actions = new LinearLayout(context);
+        closeActions = actions;
+        for (int label : new int[]{R.string.terminal_workspace_cancel, R.string.terminal_workspace_confirm}) {
+            Button action = new Button(context);
+            OeLegacyViewStyle.action(action, ButtonSize.COMPACT);
+            action.setText(label);
+            action.setFocusableInTouchMode(false);
+            action.setOnClickListener(v -> {
+                if (label == R.string.terminal_workspace_confirm) confirmViewClose(); else cancelPendingClose();
+            });
+            actions.addView(action, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        }
+        confirmation.addView(actions);
+        confirmation.setVisibility(GONE);
+        addView(confirmation);
+    }
+
 
     public void setInstanceId(String id) {
+        cancelPendingClose();
         instanceId = id;
         setRuntimeIdentitySubtitle(null);
         refresh();
@@ -137,13 +235,22 @@ public final class TerminalDrawerPanel extends LinearLayout {
         addView(tvHeaderSubtitle, hintLp);
 
         // Center: Sessions RecyclerView (primary interactive region in the drawer)
+        addCloseConfirmation(context);
         RecyclerView recyclerView = new RecyclerView(context);
+        sessionList = recyclerView;
         recyclerView.setLayoutManager(new LinearLayoutManager(context));
         adapter = new SessionListAdapter();
         recyclerView.setAdapter(adapter);
         LinearLayout.LayoutParams recyclerLp = new LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, 0, 1.0f);
         addView(recyclerView, recyclerLp);
+        // There are at most 16 views per instance. In the one-scroll-container chrome,
+        // attach these bounded rows directly: nesting a virtualized list in ScrollView can
+        // strand the tail rows outside the measured range in 200% font/IME windows.
+        workspaceRows = new LinearLayout(context);
+        workspaceRows.setOrientation(VERTICAL);
+        workspaceRows.setVisibility(GONE);
+        addView(workspaceRows, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         // G-04：桌面模式入口（Terminal→Desktop）。可见性/enabled/禁用原因全部走
         // DesktopEntryPolicy 单一来源（与 instances sheet、GuestFeatures 同源）；
@@ -254,7 +361,12 @@ public final class TerminalDrawerPanel extends LinearLayout {
     public void applyTheme(AppTheme theme) {
         if (theme == null) return;
         this.theme = theme;
-        setBackgroundColor(effectiveSurface());
+        statusError = io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors.INSTANCE.resolve(theme, false).getError();
+        if (workspaceChrome) {
+            // One bounded, opaque L0 panel. No sampling of terminal text or IME frames.
+            setBackground(createPillBackground(theme.getSurface(), theme.getGlow(), 0));
+        } else setBackgroundColor(effectiveSurface());
+        if (closeMessage != null) closeMessage.setTextColor(theme.getText());
         tvHeader.setTextColor(theme.getText());
         tvHeaderSubtitle.setTextColor(theme.getTextDim());
         tvDesktopReason.setTextColor(theme.getTextDim());
@@ -270,6 +382,22 @@ public final class TerminalDrawerPanel extends LinearLayout {
                 ColorUtils.compositeColors(alphaDerive(accent, 0x22000000), surface), accent,
                 alphaDerive(accent, 0x44000000));
         adapter.notifyDataSetChanged();
+        if (workspaceChrome) bindWorkspaceRows(adapter.items);
+    }
+
+    private void bindWorkspaceRows(List<TerminalSessionInstance> sessions) {
+        while (workspaceHolders.size() > sessions.size()) {
+            SessionViewHolder tail = workspaceHolders.remove(workspaceHolders.size()-1);
+            workspaceRows.removeView(tail.itemView);
+        }
+        for (int i=0; i<sessions.size(); i++) {
+            if (i == workspaceHolders.size()) {
+                SessionViewHolder holder = new SessionViewHolder(getContext());
+                workspaceHolders.add(holder);
+                workspaceRows.addView(holder.itemView);
+            }
+            workspaceHolders.get(i).bind(sessions.get(i));
+        }
     }
 
     /** Keeps the audit's alpha-capsule pattern: token RGB under a fixed alpha. */
@@ -292,6 +420,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
                 items.addAll(sessions);
             }
             notifyDataSetChanged();
+            if (workspaceChrome) bindWorkspaceRows(items);
         }
 
         @NonNull
@@ -314,6 +443,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
     private final class SessionViewHolder extends RecyclerView.ViewHolder {
         private final TextView tvStatusDot;
         private final TextView tvTitle;
+        private final TextView tvCommandState;
         private final TextView tvActiveBadge;
         private final Button btnClose;
 
@@ -340,7 +470,13 @@ public final class TerminalDrawerPanel extends LinearLayout {
             tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             tvTitle.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
             LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f);
-            row.addView(tvTitle, titleLp);
+            LinearLayout labels = new LinearLayout(context);
+            labels.setOrientation(VERTICAL);
+            labels.addView(tvTitle);
+            tvCommandState = new TextView(context);
+            tvCommandState.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            labels.addView(tvCommandState);
+            row.addView(labels, titleLp);
 
             // Active badge
             tvActiveBadge = new TextView(context);
@@ -371,9 +507,35 @@ public final class TerminalDrawerPanel extends LinearLayout {
             TerminalSessionInstance selected = MultiTerminalSessionManager.getInstance().getActiveSession(instanceId);
             boolean isActive = selected != null && selected.getSessionId().equals(session.getSessionId());
             boolean connected = io.github.nyzeep.orchestella.PersistentTerminalSessionPool.getInstance().hasActiveSession(instanceId);
+            tvCommandState.setVisibility(workspaceChrome ? VISIBLE : GONE);
+            if (workspaceChrome) {
+                // All views in this instance share the canonical PTY. Do not infer a per-tab process.
+                var holder = io.github.nyzeep.orchestella.PersistentTerminalSessionPool.getInstance().getHolder(instanceId);
+                var status = holder != null && holder.isAlive() ? holder.getScreenModel().reportedShellStatus() : null;
+                Integer exit = status == null ? null : status.exitCode();
+                int label = status == null ? R.string.terminal_workspace_offline
+                        : status.executing() ? R.string.terminal_workspace_running
+                        : exit == null ? R.string.terminal_workspace_connected
+                        : exit == 0 ? R.string.terminal_workspace_ok : R.string.terminal_workspace_error;
+                tvCommandState.setText(label == R.string.terminal_workspace_error
+                        ? getContext().getString(label, exit) : getContext().getString(label));
+                int semanticInk = exit == null ? theme.getTextDim() : exit == 0 ? theme.getPrimary() : statusError;
+                tvCommandState.setTextColor(ThemeColors.INSTANCE.readable(semanticInk, theme.getSurface(), 4.5));
+                android.graphics.drawable.Drawable icon = distroId == null ? null :
+                        androidx.core.content.ContextCompat.getDrawable(getContext(),
+                        io.github.nyzeep.orchestella.DistroIconHelper.getIconRes(distroId));
+                if (icon != null) icon.setBounds(0, 0, dpToPx(18), dpToPx(18));
+                tvStatusDot.setText(icon == null ? "● " : "");
+                tvStatusDot.setCompoundDrawablesRelative(icon, null, null, null);
+                tvStatusDot.setCompoundDrawablePadding(dpToPx(4));
+            } else {
+                tvStatusDot.setText("● ");
+                tvStatusDot.setCompoundDrawablesRelative(null, null, null, null);
+            }
             tvStatusDot.setTextColor(connected ? theme.getAccent() : theme.getTextDim());
             tvStatusDot.setContentDescription(connected ? "Shell 已连接" : "Shell 已离线");
-            itemView.setContentDescription("切换到会话 " + session.getTitle());
+            itemView.setContentDescription("切换到会话 " + session.getTitle() +
+                    (workspaceChrome ? "，" + tvCommandState.getText() : ""));
             btnClose.setContentDescription(itemView.getContext().getString(R.string.terminal_drawer_close_title)
                     + " " + session.getTitle());
 
@@ -409,7 +571,8 @@ public final class TerminalDrawerPanel extends LinearLayout {
             });
 
             btnClose.setOnClickListener(v -> {
-                showCloseConfirmDialog(session);
+                if (workspaceChrome) requestViewClose(session);
+                else showCloseConfirmDialog(session);
             });
         }
 
@@ -437,7 +600,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
             OeDialogs.confirm(
                     ctx,
                     ctx.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_close_title),
-                    "关闭 \"" + session.getTitle() + "\"？Shell 会话继续运行。",
+                    ctx.getString(R.string.terminal_workspace_close, session.getTitle()),
                     "关闭",
                     "取消",
                     true,
