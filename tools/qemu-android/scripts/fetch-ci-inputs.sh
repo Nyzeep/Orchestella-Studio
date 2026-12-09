@@ -20,7 +20,17 @@ fetch() {
   url="$(value "$key")"; sha="$(value "$hashkey")"
   [[ "$url" == https://* && "$sha" =~ ^[[:xdigit:]]{64}$ ]] || { printf 'CI_FETCH_FAIL invalid pin: %s\n' "$key" >&2; exit 1; }
   [[ ! -e "$target" && ! -L "$target" && ! -e "$target.partial" && ! -L "$target.partial" ]] || { printf 'CI_FETCH_FAIL existing output: %s\n' "$target" >&2; exit 1; }
-  curl --proto '=https' --tlsv1.2 --fail --retry 0 --location -o "$target.partial" "$url"
+  if ! curl --proto '=https' --tlsv1.2 --fail --retry 0 --location -o "$target.partial" "$url"; then
+    rm -f -- "$target.partial"
+    # zlib.net archives older releases under same-host /fossils/ with identical bytes;
+    # keep qemu-jni.lock immutable and still enforce the exact pinned sha256 below.
+    if [[ "$key" == "zlib_source_url" && "$url" == https://zlib.net/zlib-*.tar.gz ]]; then
+      local fossil_url="https://zlib.net/fossils/${url##*/}"
+      curl --proto '=https' --tlsv1.2 --fail --retry 0 --location -o "$target.partial" "$fossil_url"
+    else
+      exit 22
+    fi
+  fi
   printf '%s  %s\n' "$sha" "$target.partial" | sha256sum --check --status || { printf 'CI_FETCH_FAIL checksum: %s\n' "$key" >&2; exit 1; }
   mv -- "$target.partial" "$target"
 }
