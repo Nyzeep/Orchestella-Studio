@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.graphics.drawable.ColorDrawable
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
@@ -23,10 +24,12 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.captureRoboImage
 import io.github.nyzeep.orchestella.terminal.TerminalScreenModel
+import io.github.nyzeep.orchestella.ui.screens.theme.applyTerminalPalette
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import java.io.ByteArrayOutputStream
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -49,6 +52,26 @@ class TerminalPasteConfirmationTest {
     private lateinit var screen: TerminalScreenModel
     private var active = true
 
+    @After
+    fun restoreDefaultTerminalPalette() {
+        DraculaPalette.setPaletteOverride(null, 0, 0)
+    }
+
+    @Test
+    fun terminalFixtureKeepsItsDefaultTranscriptColorsAfterADarkPreview() {
+        // A Theme Studio preview in the same worker can leave its terminal colors installed.
+        applyTerminalPalette(ThemeCatalog.mascotDark)
+        attachTerminal()
+        compose.runOnIdle {
+            val view = terminal.transcriptView
+            assertEquals(
+                "transcript background and foreground",
+                listOf(DraculaPalette.BACKGROUND, DraculaPalette.FOREGROUND),
+                listOf((view.background as ColorDrawable).color, view.currentTextColor),
+            )
+        }
+    }
+
     private fun attachTerminal(bracketed: Boolean = false) = compose.runOnUiThread {
         val activity = compose.activity
         Settings.Global.putFloat(activity.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
@@ -57,6 +80,9 @@ class TerminalPasteConfirmationTest {
             setMode(ThemeStore.Mode.LIGHT)
             setTextScale(OeTextScaleMode.Custom, 100)
         }
+        // This direct-view fixture uses the original Dracula transcript under the light dialog.
+        // ThemeStore selects the dialog theme; it does not initialize the renderer palette.
+        DraculaPalette.setPaletteOverride(null, 0, 0)
         screen = TerminalScreenModel(80, 24)
         if (bracketed) screen.append("\u001b[?2004h")
         terminal = ModernTerminalView(activity).apply {
