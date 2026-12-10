@@ -75,8 +75,8 @@ fun Oe3RuntimeIdentityBadge(
                 .clip(RuntimeIdentityBadgeSpec.stripShape)
                 .background(fill.oe3Color())
                 .oe3OpticalSurfaceRim(RuntimeIdentityBadgeSpec.stripShape, info.isDark, info.pureBlack)
-                .heightIn(min = 32.dp)
-                .padding(horizontal = Oe3Spacing.sm, vertical = Oe3Spacing.xs),
+                .heightIn(min = 30.dp)
+                .padding(horizontal = Oe3Spacing.sm, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
