@@ -588,6 +588,11 @@ android {
             )
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }
+        create("profile") {
+            initWith(getByName("debug"))
+            matchingFallbacks += listOf("release", "debug")
+            isDebuggable = false
+        }
     }
 
     compileOptions {
@@ -959,6 +964,19 @@ kotlin {
     }
 }
 
+// Keep Kotlin stdlib aligned with the host compiler version (2.2.21) when
+// consuming Flutter 3.50.2 AARs that declare a newer transitive kotlin-stdlib.
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == "org.jetbrains.kotlin" &&
+            requested.name.startsWith("kotlin-stdlib")
+        ) {
+            useVersion(libs.versions.kotlin.get())
+            because("Match host Kotlin compiler version so metadata remains compatible")
+        }
+    }
+}
+
 dependencies {
     coreLibraryDesugaring(libs.desugar.jdk.libs)
     implementation(project(":runtime:capability"))
@@ -1010,6 +1028,10 @@ dependencies {
     // Pin the in-process hidden-API exemption (Apache-2.0, LSPosed). It grants
     // no permission and is installed once before any AVF class load.
     implementation(libs.hiddenapibypass)
+    // Flutter Add-to-App AARs produced by tools/flutter/build_flutter_aar.ps1
+    debugImplementation("io.github.nyzeep.orchestella.orchestella_flutter:flutter_debug:1.0")
+    add("profileImplementation", "io.github.nyzeep.orchestella.orchestella_flutter:flutter_profile:1.0")
+    releaseImplementation("io.github.nyzeep.orchestella.orchestella_flutter:flutter_release:1.0")
     androidTestImplementation(project(":runtime:engine-fastlane"))
     // DV-PVM-02: the QA instrumentation bridges the payload's vsock port with
     // the production DistccTcpVsockBridge instead of a second byte pump.
@@ -1986,7 +2008,15 @@ tasks.matching {
 }
 
 tasks.matching {
-    it.name in setOf("preBuild", "mergeDebugJniLibFolders", "mergeReleaseJniLibFolders", "mergeDebugAssets", "mergeReleaseAssets")
+    it.name in setOf(
+        "preBuild",
+        "mergeDebugJniLibFolders",
+        "mergeProfileJniLibFolders",
+        "mergeReleaseJniLibFolders",
+        "mergeDebugAssets",
+        "mergeProfileAssets",
+        "mergeReleaseAssets",
+    )
 }.configureEach {
     dependsOn(verifyNoLegacyFullProfileInMainSources, verifyNoLegacyGpuBackendInMainSources)
 }
@@ -2206,7 +2236,24 @@ val syncGuestInitAndRelay by tasks.registering(Copy::class) {
 }
 
 tasks.matching {
-    it.name in listOf("mergeDebugAssets", "mergeReleaseAssets", "generateDebugAssets", "generateReleaseAssets", "preBuild", "preDebugBuild", "preReleaseBuild", "processDebugResources", "processReleaseResources", "processDebugJavaRes", "processReleaseJavaRes")
+    it.name in listOf(
+        "mergeDebugAssets",
+        "mergeProfileAssets",
+        "mergeReleaseAssets",
+        "generateDebugAssets",
+        "generateProfileAssets",
+        "generateReleaseAssets",
+        "preBuild",
+        "preDebugBuild",
+        "preProfileBuild",
+        "preReleaseBuild",
+        "processDebugResources",
+        "processProfileResources",
+        "processReleaseResources",
+        "processDebugJavaRes",
+        "processProfileJavaRes",
+        "processReleaseJavaRes",
+    )
 }.configureEach {
     dependsOn(syncGuestShellAssets, syncGuestInitAndRelay)
 }

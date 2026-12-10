@@ -20,6 +20,7 @@ $env:PUB_CACHE = $PubCache
 $env:TEMP = $AsciiTemp
 $env:TMP = $AsciiTemp
 $env:FLUTTER_SUPPRESS_ANALYTICS = "true"
+$env:GRADLE_OPTS = "-Dhttps.protocols=TLSv1.2 -Djdk.tls.client.protocols=TLSv1.2"
 $env:PATH = "$(Join-Path $FlutterRoot 'bin');$env:PATH"
 
 Write-Host "[orchestella-flutter] Process-scoped Flutter loaded: $FlutterRoot (PUB_CACHE=$PubCache, TEMP=$AsciiTemp)"

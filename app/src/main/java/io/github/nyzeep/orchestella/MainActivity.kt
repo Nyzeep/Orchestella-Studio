@@ -1901,6 +1901,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent?) {
+        if (intent != null) {
+            val legacyRoute = intent.getStringExtra(
+                io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
+            )
+            if (!legacyRoute.isNullOrBlank()) {
+                intent.removeExtra(
+                    io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
+                )
+                when {
+                    legacyRoute == "instances" -> oe3Shell?.select(Oe3Tab.Instances)
+                    legacyRoute == "hardware" -> oe3Shell?.select(Oe3Tab.Hardware)
+                    legacyRoute == "distros" -> oe3Shell?.select(Oe3Tab.Distros)
+                    legacyRoute == "config" -> oe3Shell?.select(Oe3Tab.Config)
+                    legacyRoute.startsWith("launch:") -> {
+                        val targetId = legacyRoute.substringAfter("launch:")
+                        instanceById(targetId) { instance ->
+                            if (instance != null) {
+                                launchInstance(instance)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (BuildConfig.IS_ISOLATED_QA_BUILD && intent != null) {
             if (intent.hasExtra("qa_enable_desktop_entry")) {
                 DesktopEntryPolicy.setQaDesktopEntryEnabled(
