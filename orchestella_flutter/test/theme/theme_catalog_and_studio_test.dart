@@ -311,10 +311,18 @@ void main() {
         await tester.pumpAndSettle();
         expect(bridge.currentSnapshot.theme.themeId, 'custom:1');
 
-        // Return to Workstation -> re-open via bottom dock "config" entry
+        // Return to Workstation -> open Config tab -> launch Theme Studio from Settings Hub
         await tester.tap(find.byKey(const ValueKey('theme_studio_back_btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('dock_item_config')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('shell_settings_screen')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings_open_theme_studio_btn')),
+        );
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('workstation_theme_studio_screen')),

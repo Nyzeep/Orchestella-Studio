@@ -53,9 +53,15 @@ import io.github.nyzeep.orchestella.ssh.SshProfileStore
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3MotionSystem
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigPreferences
+import io.github.nyzeep.orchestella.ui.screens.config.DefaultMirror
 import io.github.nyzeep.orchestella.ui.screens.config.SectionMotion
 import io.github.nyzeep.orchestella.ui.screens.config.SharedPreferencesConfigStore
+import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec
+import io.github.nyzeep.orchestella.ui.screens.dashboard.SharedPreferencesDashboardEditStore
+import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 /**
@@ -87,6 +93,7 @@ class AndroidWorkspaceHostPort(
 
     private val appContext: Context = activity.applicationContext
     private val configPreferences = ConfigPreferences(SharedPreferencesConfigStore(appContext))
+    private val dashboardEditStore = SharedPreferencesDashboardEditStore(appContext)
     private val lifecycleController = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
     private val sshProfileStore = SshProfileStore(appContext)
 
@@ -1051,7 +1058,259 @@ class AndroidWorkspaceHostPort(
         }
     }
 
+    // --- Stage 2C: Settings Hub, Guest Features, Compat, Logs & About ---
+
+    override fun readConfigPreferences(): Pair<String, String> = Pair(
+        configPreferences.sectionMotion().key,
+        configPreferences.defaultMirror().key,
+    )
+
+    override fun writeConfigPreferences(sectionMotion: String, defaultMirror: String) {
+        configPreferences.setSectionMotion(SectionMotion.fromKey(sectionMotion))
+        configPreferences.setDefaultMirror(DefaultMirror.fromKey(defaultMirror))
+    }
+
+    override fun readDashboardLayout(): Pair<List<String>, List<String>> {
+        val order = DashboardEditSpec.ensureCompleteOrder(
+            DashboardEditSpec.parseOrder(dashboardEditStore.getString(DashboardEditSpec.KEY_ORDER)),
+        ).map { it.name }
+        val hidden = DashboardEditSpec.parseHidden(
+            dashboardEditStore.getString(DashboardEditSpec.KEY_HIDDEN),
+        ).map { it.name }
+        return Pair(order, hidden)
+    }
+
+    override fun writeDashboardLayout(order: List<String>, hidden: List<String>) {
+        // SharedPreferencesDashboardEditStore uses synchronous .commit() per Wave 3 rule.
+        dashboardEditStore.putString(DashboardEditSpec.KEY_ORDER, order.joinToString(","))
+        dashboardEditStore.putString(DashboardEditSpec.KEY_HIDDEN, hidden.joinToString(","))
+    }
+
+    override fun isFlutterShellEnabled(): Boolean = FlutterShellConfig.isEnabled(appContext)
+
+    override fun setFlutterShellEnabled(enabled: Boolean): HostActionOutcome {
+        FlutterShellConfig.setEnabled(appContext, enabled)
+        return HostActionOutcome(
+            accepted = true,
+            completed = true,
+            message = if (enabled) "已保持 Flutter 光学工作台为默认入口" else "已切回旧版 Compose 退路入口",
+        )
+    }
+
+    override fun readGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData {
+        val instances = try {
+            instanceStore.list()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val target = instanceId?.let { id -> instances.firstOrNull { it.id() == id } }
+            ?: instances.firstOrNull()
+        val distroId = target?.distro()?.id() ?: "ubuntu"
+        val session = target?.id()?.let { ExecutionSessionRegistry.get(it) }
+        val running = session != null
+        val supportsRfb = session?.capabilityMatrix()?.supportsRfbDisplay() == true
+        val desktopAllowed = DesktopEntryPolicy.effectiveCanLaunchDesktop(running, supportsRfb)
+        val toolchain = when (distroId) {
+            "alpine" -> "apk add --no-cache build-base git curl python3"
+            "arch", "archlinux" -> "pacman -Syu --noconfirm base-devel git curl python"
+            "fedora", "rocky", "almalinux" -> "dnf install -y gcc gcc-c++ make git curl python3"
+            else -> "sudo apt update && sudo apt install -y build-essential git curl python3"
+        }
+        val features = listOf(
+            GuestFeatureItemData(
+                profileId = "dev-toolchain",
+                title = "开发工具链一键命令",
+                description = "安装编译器、Git、Curl 与 Python 基础环境，可直接复制或插入原生终端执行。",
+                statusLabel = if (target != null) "可用于 ${target.hostname()}" else "需先创建实例",
+                available = target != null,
+                recommendedCommand = toolchain,
+            ),
+            GuestFeatureItemData(
+                profileId = "ssh-server",
+                title = "OpenSSH 服务与本机回环接入",
+                description = "通过硬件与连接页配置 127.0.0.1 端口转发，使用 Termux/PC SSH 客户端无缝接入。",
+                statusLabel = if (running) "会话在线" else "需启动实例",
+                available = target != null,
+                recommendedCommand = "sudo systemctl enable --now ssh || sudo service ssh start",
+            ),
+            GuestFeatureItemData(
+                profileId = "shared-dir",
+                title = "宿主共享目录与原生本地编辑器",
+                description = "在 Android 原生 LocalEditorActivity 中安全查看并编辑实例工作区文件。",
+                statusLabel = "原生引擎直连",
+                available = target != null,
+                recommendedCommand = null,
+            ),
+            GuestFeatureItemData(
+                profileId = "desktop-labwc",
+                title = "应用内图形桌面（Wayland / RFB）",
+                description = "受 DesktopEntryPolicy 与实时能力矩阵严格门控，公开构建默认保持纯终端优先。",
+                statusLabel = if (desktopAllowed) "可启动桌面" else "策略门控关闭",
+                available = desktopAllowed,
+                recommendedCommand = null,
+            ),
+        )
+        return GuestFeaturesSnapshotData(
+            instanceId = target?.id(),
+            instanceName = target?.let { "${it.distro().id()} · ${it.hostname()}" } ?: "尚未创建实例",
+            toolchainCommand = toolchain,
+            desktopEntryAllowed = desktopAllowed,
+            desktopDisabledReason = if (desktopAllowed) {
+                "当前运行会话已满足图形桌面启动条件。"
+            } else {
+                "公开默认构建未开放图形桌面入口（DesktopEntryPolicy），或实例尚未进入带 RFB 显示的运行态。"
+            },
+            features = features,
+        )
+    }
+
+    override fun readCompatExplanations(): List<CompatSectionData> = listOf(
+        CompatSectionData(
+            title = "为什么部分设备无法开启 pVM / AVF 硬件虚拟化？",
+            badge = "AVF / pVM",
+            body = "Android Virtualization Framework（AVF）要求 Android 14+ 系统且设备厂商在内核与引导层开放受保护虚拟机（pVM）权限。部分量产机型未开放该能力，Orchestella 会自动保持用户态内核或标准虚拟化路径。",
+        ),
+        CompatSectionData(
+            title = "UML 快速档与 4 KB / 16 KB 页大小兼容性",
+            badge = "UML · 16 KB Gate",
+            body = "Orchestella 的 UML 用户态内核载荷与全部 arm64-v8a 原生库均通过 16 KB ELF/PT_LOAD 对齐静态门禁校验，并保留 useLegacyPackaging=true 以支持免 Root 从 nativeLibraryDir 直接拉起内核与网络辅助进程。",
+        ),
+        CompatSectionData(
+            title = "QEMU TCG 兼容引擎适用场景",
+            badge = "QEMU TCG",
+            body = "当目标发行版需要完整标准 Linux 引导链或设备未内置对应 UML 载荷时，可切换至 QEMU 兼容档运行；配合本地离线 rootfs 缓存可避免重复下载。",
+        ),
+        CompatSectionData(
+            title = "原生终端与图形桌面入口边界",
+            badge = "架构边界",
+            body = "TerminalActivity、DesktopActivity 与 LocalEditorActivity 永久保留为 Android 原生高帧率页面，不由 Flutter PlatformView 包裹，以保障终端吞吐、输入法兼容与冷恢复稳定性。",
+        ),
+    )
+
+    override fun readAppAboutInfo(): AppAboutInfoData {
+        val notices = try {
+            appContext.assets.open("third-party-notices.txt")
+                .bufferedReader(StandardCharsets.UTF_8)
+                .use { it.readText() }
+        } catch (_: Exception) {
+            "Orchestella Android Studio · 开源组件许可声明（详见应用打包资产 third-party-notices.txt）"
+        }
+        return AppAboutInfoData(
+            appName = "Orchestella",
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE.toLong(),
+            buildChannel = BuildConfig.BUILD_TYPE,
+            packageName = appContext.packageName,
+            architecture = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a",
+            flutterEngineSummary = "Flutter 3.50.2 · Add-to-App AAR · Impeller 三档液态玻璃",
+            licensesText = notices,
+        )
+    }
+
+    override fun readLogs(kind: String, instanceId: String?): LogSnapshotData {
+        val raw = if (kind == "app") {
+            readOwnLogcatBounded()
+        } else {
+            val logsDir = File(appContext.filesDir, "logs")
+            val file = File(logsDir, "console-${instanceId ?: "unknown"}.log")
+            if (file.isFile) {
+                try {
+                    val bytes = Files.readAllBytes(file.toPath())
+                    val text = String(bytes, StandardCharsets.UTF_8)
+                    if (text.length > MAX_LOG_CHARS) text.takeLast(MAX_LOG_CHARS) else text
+                } catch (ex: IOException) {
+                    "读取 Linux 控制台日志失败：${ex.message}"
+                }
+            } else {
+                ""
+            }
+        }
+        val lines = raw.lineSequence()
+            .filter { it.isNotEmpty() }
+            .toList()
+            .takeLast(MAX_LOG_LINES)
+        val entries = lines.map { line -> parseLogLine(line) }
+        return LogSnapshotData(
+            kind = kind,
+            sourceLabel = if (kind == "app") {
+                "应用进程诊断日志（PID ${android.os.Process.myPid()}）"
+            } else {
+                "Linux 控制台日志（${instanceId ?: "未选实例"}）"
+            },
+            rawText = lines.joinToString("\n"),
+            entries = entries,
+            lineCount = entries.size.toLong(),
+        )
+    }
+
+    private fun readOwnLogcatBounded(): String {
+        val sb = StringBuilder()
+        try {
+            val process = Runtime.getRuntime().exec(
+                arrayOf("logcat", "-d", "-v", "time", "-t", "200", "--pid=${android.os.Process.myPid()}"),
+            )
+            BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null && sb.length < MAX_LOG_CHARS) {
+                    sb.append(line).append('\n')
+                }
+            }
+        } catch (ex: Exception) {
+            sb.append("当前环境无法读取 logcat：").append(ex.message)
+        }
+        return sb.toString()
+    }
+
+    private fun parseLogLine(line: String): LogEntryData {
+        val level = when {
+            line.contains(" E/") || line.contains("ERROR", ignoreCase = true) || line.contains("FATAL", ignoreCase = true) -> "E"
+            line.contains(" W/") || line.contains("WARN", ignoreCase = true) -> "W"
+            line.contains(" D/") || line.contains("DEBUG", ignoreCase = true) -> "D"
+            else -> "I"
+        }
+        val ts = if (line.length >= 18 && line[2] == '-' && line[5] == ' ') line.substring(0, 18) else ""
+        return LogEntryData(timestamp = ts, level = level, message = line)
+    }
+
+    override fun clearLogs(kind: String, instanceId: String?): HostActionOutcome {
+        return try {
+            if (kind == "app") {
+                try {
+                    Runtime.getRuntime().exec(arrayOf("logcat", "-c"))
+                } catch (_: Exception) {
+                    // Best-effort on restricted ROMs.
+                }
+            } else {
+                val file = File(File(appContext.filesDir, "logs"), "console-${instanceId ?: "unknown"}.log")
+                if (file.isFile) {
+                    file.delete()
+                }
+            }
+            HostActionOutcome(accepted = true, completed = true, message = "日志已清空")
+        } catch (ex: Exception) {
+            HostActionOutcome(false, errorCode = "LOG_CLEAR_FAILED", message = ex.message ?: "清空日志失败")
+        }
+    }
+
+    override fun exportLogs(kind: String, instanceId: String?): HostActionOutcome {
+        return try {
+            val snap = readLogs(kind, instanceId)
+            val content = snap.rawText.ifEmpty { "（暂无日志内容）" }
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, snap.sourceLabel)
+                putExtra(Intent.EXTRA_TEXT, content)
+            }
+            activity.startActivity(Intent.createChooser(send, "分享诊断日志"))
+            HostActionOutcome(accepted = true, completed = true, message = "已打开系统日志分享面板")
+        } catch (ex: Exception) {
+            HostActionOutcome(false, errorCode = "LOG_EXPORT_FAILED", message = ex.message ?: "导出日志失败")
+        }
+    }
+
     companion object {
         private const val GIB = 1024L * 1024L * 1024L
+        private const val MAX_LOG_CHARS = 65536
+        private const val MAX_LOG_LINES = 400
     }
 }

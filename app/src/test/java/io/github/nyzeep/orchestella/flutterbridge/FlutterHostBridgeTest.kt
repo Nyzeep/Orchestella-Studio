@@ -685,4 +685,74 @@ class FlutterHostBridgeTest {
         )
         assertEquals(CommandStatus.DEDUPLICATED, dupReq.status)
     }
+
+    @Test
+    fun stage2cSettingsRoundtripPersistsAllOrchestellaSettingsKeys() {
+        val prefs = InMemorySharedPreferences()
+        val settings = SettingsManager(prefs)
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        var storedMotion = "standard"
+        var storedMirror = "MULTI_TIER"
+        var storedOrder = listOf("Primary", "Storage", "Metrics", "Recent")
+        var storedHidden = emptyList<String>()
+        var shellEnabled = true
+
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun readConfigPreferences() = Pair(storedMotion, storedMirror)
+            override fun writeConfigPreferences(sectionMotion: String, defaultMirror: String) {
+                storedMotion = sectionMotion
+                storedMirror = defaultMirror
+            }
+            override fun readDashboardLayout() = Pair(storedOrder, storedHidden)
+            override fun writeDashboardLayout(order: List<String>, hidden: List<String>) {
+                storedOrder = order
+                storedHidden = hidden
+            }
+            override fun isFlutterShellEnabled() = shellEnabled
+            override fun setFlutterShellEnabled(enabled: Boolean): HostActionOutcome {
+                shellEnabled = enabled
+                return HostActionOutcome(accepted = true, completed = true)
+            }
+        }
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val updated = controller.updateAppSettings(
+            AppSettingsData(
+                bootAutoStart = true,
+                updateCheckEnabled = false,
+                batteryPolicy = "PERFORMANCE",
+                terminalCursorBlink = false,
+                terminalKeepScreenOn = true,
+                terminalCanvasRenderer = false,
+                terminalBellHaptic = false,
+                terminalBellFlash = false,
+                acceleratorLaneEnabled = true,
+                stageTraceDiagnosticsEnabled = true,
+                desktopClipboardSync = false,
+                umlDisplayShmEnabled = false,
+                sectionMotion = "reduced",
+                defaultMirror = "TUNA",
+                dashboardCardOrder = listOf("Metrics", "Primary", "Storage", "Recent"),
+                dashboardHiddenCards = listOf("Recent"),
+                flutterShellEnabled = false,
+            ),
+        )
+
+        assertTrue(settings.isBootAutoStartEnabled)
+        assertFalse(settings.isUpdateCheckEnabled)
+        assertEquals("PERFORMANCE", settings.batteryPolicy.name)
+        assertFalse(settings.isTerminalCursorBlinkEnabled)
+        assertTrue(settings.isTerminalKeepScreenOn)
+        assertFalse(settings.isTerminalCanvasRendererEnabled)
+        assertFalse(settings.isTerminalBellHapticEnabled)
+        assertFalse(settings.isTerminalBellFlashEnabled)
+        assertTrue(settings.isAcceleratorLaneEnabled)
+        assertTrue(settings.isStageTraceDiagnosticsEnabled)
+        assertFalse(settings.isDesktopClipboardSyncEnabled)
+        assertFalse(settings.isUmlDisplayShmEnabled)
+        assertEquals("reduced", updated.sectionMotion)
+        assertEquals("TUNA", updated.defaultMirror)
+        assertEquals(listOf("Metrics", "Primary", "Storage", "Recent"), updated.dashboardCardOrder)
+        assertEquals(listOf("Recent"), updated.dashboardHiddenCards)
+        assertFalse(updated.flutterShellEnabled)
+    }
 }

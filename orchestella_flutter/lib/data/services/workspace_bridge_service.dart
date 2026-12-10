@@ -105,6 +105,25 @@ abstract class WorkspaceBridgeService {
     CreateInstanceRequestData request,
   );
 
+  // --- Stage 2C ---
+  Future<AppSettingsData> getAppSettings();
+
+  Future<AppSettingsData> updateAppSettings(AppSettingsData settings);
+
+  Future<CommandResult> setFlutterShellEnabled(bool enabled);
+
+  Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId);
+
+  Future<List<CompatSectionData>> getCompatExplanations();
+
+  Future<AppAboutInfoData> getAppAboutInfo();
+
+  Future<LogSnapshotData> readLogs(String kind, String? instanceId);
+
+  Future<CommandResult> clearLogs(String kind, String? instanceId);
+
+  Future<CommandResult> exportLogs(String kind, String? instanceId);
+
   void attachCallbacks({
     required void Function(WorkspaceSnapshot snapshot) onSnapshot,
     required void Function(CommandResult result) onCommandEvent,
@@ -369,6 +388,48 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   Future<CreateInstanceResultData> createInstance(
     CreateInstanceRequestData request,
   ) => _hostApi.createInstance(request);
+
+  @override
+  Future<AppSettingsData> getAppSettings() => _hostApi.getAppSettings();
+
+  @override
+  Future<AppSettingsData> updateAppSettings(AppSettingsData settings) =>
+      _hostApi.updateAppSettings(settings);
+
+  @override
+  Future<CommandResult> setFlutterShellEnabled(bool enabled) => _guardCommand(
+    requestId: 'settings:flutter_shell',
+    action: () => _hostApi.setFlutterShellEnabled(enabled),
+  );
+
+  @override
+  Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
+      _hostApi.getGuestFeatures(instanceId);
+
+  @override
+  Future<List<CompatSectionData>> getCompatExplanations() =>
+      _hostApi.getCompatExplanations();
+
+  @override
+  Future<AppAboutInfoData> getAppAboutInfo() => _hostApi.getAppAboutInfo();
+
+  @override
+  Future<LogSnapshotData> readLogs(String kind, String? instanceId) =>
+      _hostApi.readLogs(kind, instanceId);
+
+  @override
+  Future<CommandResult> clearLogs(String kind, String? instanceId) =>
+      _guardCommand(
+        requestId: 'logs:clear:$kind',
+        action: () => _hostApi.clearLogs(kind, instanceId),
+      );
+
+  @override
+  Future<CommandResult> exportLogs(String kind, String? instanceId) =>
+      _guardCommand(
+        requestId: 'logs:export:$kind',
+        action: () => _hostApi.exportLogs(kind, instanceId),
+      );
 
   Future<CommandResult> _guardCommand({
     required String requestId,

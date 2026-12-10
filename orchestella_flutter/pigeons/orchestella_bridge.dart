@@ -330,6 +330,144 @@ class CreateInstanceResultData {
   final bool retryable;
 }
 
+class AppSettingsData {
+  AppSettingsData({
+    required this.bootAutoStart,
+    required this.updateCheckEnabled,
+    required this.batteryPolicy,
+    required this.terminalCursorBlink,
+    required this.terminalKeepScreenOn,
+    required this.terminalCanvasRenderer,
+    required this.terminalBellHaptic,
+    required this.terminalBellFlash,
+    required this.acceleratorLaneEnabled,
+    required this.stageTraceDiagnosticsEnabled,
+    required this.desktopClipboardSync,
+    required this.umlDisplayShmEnabled,
+    required this.sectionMotion,
+    required this.defaultMirror,
+    required this.dashboardCardOrder,
+    required this.dashboardHiddenCards,
+    required this.flutterShellEnabled,
+  });
+
+  final bool bootAutoStart;
+  final bool updateCheckEnabled;
+  final String batteryPolicy;
+  final bool terminalCursorBlink;
+  final bool terminalKeepScreenOn;
+  final bool terminalCanvasRenderer;
+  final bool terminalBellHaptic;
+  final bool terminalBellFlash;
+  final bool acceleratorLaneEnabled;
+  final bool stageTraceDiagnosticsEnabled;
+  final bool desktopClipboardSync;
+  final bool umlDisplayShmEnabled;
+  final String sectionMotion;
+  final String defaultMirror;
+  final List<String> dashboardCardOrder;
+  final List<String> dashboardHiddenCards;
+  final bool flutterShellEnabled;
+}
+
+class GuestFeatureItemData {
+  GuestFeatureItemData({
+    required this.profileId,
+    required this.title,
+    required this.description,
+    required this.statusLabel,
+    required this.available,
+    this.recommendedCommand,
+  });
+
+  final String profileId;
+  final String title;
+  final String description;
+  final String statusLabel;
+  final bool available;
+  final String? recommendedCommand;
+}
+
+class GuestFeaturesSnapshotData {
+  GuestFeaturesSnapshotData({
+    this.instanceId,
+    required this.instanceName,
+    required this.toolchainCommand,
+    required this.desktopEntryAllowed,
+    required this.desktopDisabledReason,
+    required this.features,
+  });
+
+  final String? instanceId;
+  final String instanceName;
+  final String toolchainCommand;
+  final bool desktopEntryAllowed;
+  final String desktopDisabledReason;
+  final List<GuestFeatureItemData> features;
+}
+
+class CompatSectionData {
+  CompatSectionData({
+    required this.title,
+    required this.body,
+    required this.badge,
+  });
+
+  final String title;
+  final String body;
+  final String badge;
+}
+
+class AppAboutInfoData {
+  AppAboutInfoData({
+    required this.appName,
+    required this.versionName,
+    required this.versionCode,
+    required this.buildChannel,
+    required this.packageName,
+    required this.architecture,
+    required this.flutterEngineSummary,
+    required this.licensesText,
+  });
+
+  final String appName;
+  final String versionName;
+  final int versionCode;
+  final String buildChannel;
+  final String packageName;
+  final String architecture;
+  final String flutterEngineSummary;
+  final String licensesText;
+}
+
+class LogEntryData {
+  LogEntryData({
+    required this.timestamp,
+    required this.level,
+    required this.message,
+  });
+
+  final String timestamp;
+  final String level;
+  final String message;
+}
+
+class LogSnapshotData {
+  LogSnapshotData({
+    required this.kind,
+    required this.sourceLabel,
+    required this.rawText,
+    required this.entries,
+    required this.lineCount,
+  });
+
+  final String kind;
+  final String sourceLabel;
+  final String rawText;
+  final List<LogEntryData> entries;
+  final int lineCount;
+}
+
 class CustomThemeSlotData {
   CustomThemeSlotData({
     required this.slotIndex,
@@ -713,6 +851,26 @@ abstract class OrchestellaHostApi {
   CommandResult importInstanceArchive();
 
   CreateInstanceResultData createInstance(CreateInstanceRequestData request);
+
+  // --- Stage 2C: Settings Hub, Guest Features, Compat, Logs & About ---
+
+  AppSettingsData getAppSettings();
+
+  AppSettingsData updateAppSettings(AppSettingsData settings);
+
+  CommandResult setFlutterShellEnabled(bool enabled);
+
+  GuestFeaturesSnapshotData getGuestFeatures(String? instanceId);
+
+  List<CompatSectionData> getCompatExplanations();
+
+  AppAboutInfoData getAppAboutInfo();
+
+  LogSnapshotData readLogs(String kind, String? instanceId);
+
+  CommandResult clearLogs(String kind, String? instanceId);
+
+  CommandResult exportLogs(String kind, String? instanceId);
 }
 
 @FlutterApi()

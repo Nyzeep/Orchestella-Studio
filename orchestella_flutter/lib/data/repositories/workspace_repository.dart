@@ -471,6 +471,36 @@ class WorkspaceRepository extends ChangeNotifier {
     return res;
   }
 
+  // --- Stage 2C: Settings, Guest Features, Compat, Logs & About ---
+
+  Future<AppSettingsData> getAppSettings() => _bridge.getAppSettings();
+
+  Future<AppSettingsData> updateAppSettings(AppSettingsData settings) async {
+    final updated = await _bridge.updateAppSettings(settings);
+    await refresh();
+    return updated;
+  }
+
+  Future<CommandResult> setFlutterShellEnabled(bool enabled) =>
+      _bridge.setFlutterShellEnabled(enabled);
+
+  Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
+      _bridge.getGuestFeatures(instanceId);
+
+  Future<List<CompatSectionData>> getCompatExplanations() =>
+      _bridge.getCompatExplanations();
+
+  Future<AppAboutInfoData> getAppAboutInfo() => _bridge.getAppAboutInfo();
+
+  Future<LogSnapshotData> readLogs(String kind, String? instanceId) =>
+      _bridge.readLogs(kind, instanceId);
+
+  Future<CommandResult> clearLogs(String kind, String? instanceId) =>
+      _bridge.clearLogs(kind, instanceId);
+
+  Future<CommandResult> exportLogs(String kind, String? instanceId) =>
+      _bridge.exportLogs(kind, instanceId);
+
   void clearCommandFeedback() {
     if (_commandFeedback.phase != CommandFeedbackPhase.idle) {
       _commandFeedback = const CommandFeedback.idle();
