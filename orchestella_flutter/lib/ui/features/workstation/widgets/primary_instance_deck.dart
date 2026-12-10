@@ -143,8 +143,8 @@ class PrimaryInstanceDeck extends StatelessWidget {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        '${current.hostname} · ${current.cpuCores} vCPU · '
-                        '${_formatRamMb(current.ramMb)} · ${current.diskGb} GB',
+                        '${current.hostname} · ${current.cpuCores}\u00A0vCPU · '
+                        '${_formatRamMb(current.ramMb)} · ${current.diskGb}\u00A0GB',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: theme.textDim,
                           fontFeatures: const [FontFeature.tabularFigures()],
@@ -221,36 +221,60 @@ class PrimaryInstanceDeck extends StatelessWidget {
                         style: FilledButton.styleFrom(
                           backgroundColor: theme.primary,
                           foregroundColor: theme.onPrimary,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compactStack ? 16 : 12,
                             vertical: 12,
                           ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(16),
                           ),
                         ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            OrchestellaIcon(
-                              primaryIconAsset,
-                              size: 19,
-                              color: theme.onPrimary,
-                            ),
-                            const SizedBox(width: 8),
-                            Flexible(
-                              child: Text(
-                                primaryLabel,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
+                        child: (!compactStack && textScale < 1.3)
+                            ? FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    OrchestellaIcon(
+                                      primaryIconAsset,
+                                      size: 19,
+                                      color: theme.onPrimary,
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Text(
+                                      primaryLabel,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                      softWrap: false,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ],
                                 ),
-                                softWrap: true,
-                                textAlign: TextAlign.center,
+                              )
+                            : Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  OrchestellaIcon(
+                                    primaryIconAsset,
+                                    size: 19,
+                                    color: theme.onPrimary,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      primaryLabel,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                      softWrap: true,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                  ),
+                                ],
                               ),
-                            ),
-                          ],
-                        ),
                       ),
                     ),
                   ),
@@ -417,9 +441,9 @@ class PrimaryInstanceDeck extends StatelessWidget {
   String _formatRamMb(int ramMb) {
     if (ramMb >= 1024) {
       final gb = ramMb / 1024.0;
-      return '${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)} GB';
+      return '${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)}\u00A0GB';
     }
-    return '$ramMb MB';
+    return '$ramMb\u00A0MB';
   }
 }
 

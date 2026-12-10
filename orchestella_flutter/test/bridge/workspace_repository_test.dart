@@ -168,5 +168,46 @@ void main() {
       repo.dispose();
       errRepo.dispose();
     });
+
+    test('pending restart reconciles to success/failure when host snapshot settles (never stays stuck in pending)', () async {
+      final bridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(
+          version: 1,
+          primaryStatus: InstanceStatus.disconnected,
+        ),
+      );
+      final repo = WorkspaceRepository(bridge: bridge);
+      await repo.initialize();
+
+      final res = await repo.restartInstance('inst-ubuntu');
+      expect(res.status, CommandStatus.accepted);
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+
+      // Once host boots the restarted instance to RUNNING, ContourSweepArc
+      // must settle to success instead of looping forever.
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 2, primaryStatus: InstanceStatus.running),
+      );
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.success);
+
+      // Failure case: restart transitions to ERROR -> settles to failure.
+      final errBridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(
+          version: 1,
+          primaryStatus: InstanceStatus.disconnected,
+        ),
+      );
+      final errRepo = WorkspaceRepository(bridge: errBridge);
+      await errRepo.initialize();
+      await errRepo.restartInstance('inst-ubuntu');
+      expect(errRepo.commandFeedback.phase, CommandFeedbackPhase.pending);
+      errBridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 2, primaryStatus: InstanceStatus.error),
+      );
+      expect(errRepo.commandFeedback.phase, CommandFeedbackPhase.failure);
+
+      repo.dispose();
+      errRepo.dispose();
+    });
   });
 }

@@ -74,26 +74,39 @@ class InterruptibleDetailSheetState extends State<InterruptibleDetailSheet>
         if (t <= 0.001 && !widget.isOpen) {
           return const SizedBox.shrink();
         }
-        return IgnorePointer(
-          ignoring: !widget.isOpen,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              GestureDetector(
-                key: const ValueKey('detail_sheet_scrim'),
-                onTap: widget.onDismiss,
-                child: ColoredBox(
-                  color: Colors.black.withValues(alpha: 0.42 * t),
+        return BlockSemantics(
+          blocking: widget.isOpen,
+          child: IgnorePointer(
+            ignoring: !widget.isOpen,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Semantics(
+                  button: true,
+                  enabled: widget.isOpen,
+                  excludeSemantics: true,
+                  label: '关闭详情弹层',
+                  onTap: widget.onDismiss,
+                  child: GestureDetector(
+                    key: const ValueKey('detail_sheet_scrim'),
+                    onTap: widget.onDismiss,
+                    child: ColoredBox(
+                      color: Colors.black.withValues(alpha: 0.42 * t),
+                    ),
+                  ),
                 ),
-              ),
-              Align(
-                alignment: Alignment.bottomCenter,
-                child: Transform.translate(
-                  offset: Offset(0, (1.0 - t) * 72.0),
-                  child: Opacity(opacity: t.clamp(0.0, 1.0), child: child),
+                SafeArea(
+                  top: false,
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Transform.translate(
+                      offset: Offset(0, (1.0 - t) * 72.0),
+                      child: Opacity(opacity: t.clamp(0.0, 1.0), child: child),
+                    ),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },

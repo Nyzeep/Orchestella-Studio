@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 import android.content.SharedPreferences
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
@@ -806,5 +807,107 @@ class FlutterHostBridgeTest {
         assertEquals(listOf("Metrics", "Primary", "Storage", "Recent"), updated.dashboardCardOrder)
         assertEquals(listOf("Recent"), updated.dashboardHiddenCards)
         assertFalse(updated.flutterShellEnabled)
+    }
+
+    @Test
+    fun offlineStopReconcilerGuardsInFlightLaunchAndResetsDisconnectedAndSuspended() {
+        var reconciled = 0
+        var reset = 0
+        var refreshed = 0
+
+        // Must refuse metadata reset while cold launch is in flight (DW-09 invariant).
+        val inFlight = FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { InstanceLifecycle.State.RUNNING },
+            isLaunchInFlight = { true },
+            reconcileRunningOrSuspended = { reconciled++ },
+            resetInterruptedOrCrashed = { reset++ },
+            onStateReset = { refreshed++ },
+        )
+        assertFalse(inFlight.accepted)
+        assertEquals("LAUNCH_IN_FLIGHT", inFlight.errorCode)
+        assertEquals(0, reconciled)
+        assertEquals(0, refreshed)
+
+        // Missing instance fails cleanly without NPE.
+        val missing = FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { null },
+            isLaunchInFlight = { false },
+            reconcileRunningOrSuspended = { reconciled++ },
+            resetInterruptedOrCrashed = { reset++ },
+            onStateReset = { refreshed++ },
+        )
+        assertFalse(missing.accepted)
+        assertEquals("INSTANCE_NOT_FOUND", missing.errorCode)
+
+        // Disconnected RUNNING and SUSPENDED both reconcile atomically to STOPPED.
+        for (state in listOf(InstanceLifecycle.State.RUNNING, InstanceLifecycle.State.SUSPENDED)) {
+            val res = FlutterLifecycleDelegation.reconcileOfflineStop(
+                loadState = { state },
+                isLaunchInFlight = { false },
+                reconcileRunningOrSuspended = { reconciled++ },
+                resetInterruptedOrCrashed = { reset++ },
+                onStateReset = { refreshed++ },
+            )
+            assertTrue(res.accepted)
+            assertTrue(res.completed)
+        }
+        assertEquals(2, reconciled)
+        assertEquals(2, refreshed)
+
+        // CRASHED resets cleanly via resetToStopped.
+        val crashed = FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { InstanceLifecycle.State.CRASHED },
+            isLaunchInFlight = { false },
+            reconcileRunningOrSuspended = { reconciled++ },
+            resetInterruptedOrCrashed = { reset++ },
+            onStateReset = { refreshed++ },
+        )
+        assertTrue(crashed.accepted)
+        assertTrue(crashed.completed)
+        assertEquals(1, reset)
+        assertEquals(3, refreshed)
+    }
+
+    @Test
+    fun delegateRestartLaunchesImmediatelyAfterSynchronousOfflineResetAndPropagatesRefusal() {
+        var starts = 0
+
+        // Disconnected instance reset completes synchronously -> restart MUST launch immediately.
+        val disconnectedRestart = FlutterLifecycleDelegation.delegateRestart(
+            stopAction = { HostActionOutcome(accepted = true, completed = true, message = "已复位") },
+            startAction = {
+                starts++
+                HostActionOutcome(accepted = true, completed = false, message = "已启动")
+            },
+        )
+        assertTrue(disconnectedRestart.accepted)
+        assertEquals("已启动", disconnectedRestart.message)
+        assertEquals(1, starts)
+
+        // Failed/refused stop (e.g. LAUNCH_IN_FLIGHT) must propagate error without starting.
+        val refusedRestart = FlutterLifecycleDelegation.delegateRestart(
+            stopAction = {
+                HostActionOutcome(accepted = false, errorCode = "LAUNCH_IN_FLIGHT", message = "正在启动中")
+            },
+            startAction = {
+                starts++
+                HostActionOutcome(accepted = true, completed = false)
+            },
+        )
+        assertFalse(refusedRestart.accepted)
+        assertEquals("LAUNCH_IN_FLIGHT", refusedRestart.errorCode)
+        assertEquals(1, starts)
+
+        // Live async shutdown returns accepted wait outcome without double-starting prematurely.
+        val liveRestart = FlutterLifecycleDelegation.delegateRestart(
+            stopAction = { HostActionOutcome(accepted = true, completed = false, message = "关机中") },
+            startAction = {
+                starts++
+                HostActionOutcome(accepted = true, completed = false)
+            },
+        )
+        assertTrue(liveRestart.accepted)
+        assertFalse(liveRestart.completed)
+        assertEquals(1, starts)
     }
 }

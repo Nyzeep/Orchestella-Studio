@@ -15,6 +15,7 @@ import io.flutter.embedding.engine.dart.DartExecutor
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.MainActivity
 import io.github.nyzeep.orchestella.OrchestellaApplication
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool
@@ -426,14 +427,9 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     private fun delegateInstanceRestart(instanceId: String): HostActionOutcome {
-        val stopOutcome = delegateInstanceStop(instanceId, force = false)
-        if (!stopOutcome.accepted && !stopOutcome.completed) {
-            return delegateInstanceStart(instanceId)
-        }
-        return HostActionOutcome(
-            accepted = true,
-            completed = false,
-            message = "已发送重启请求，请待关机完成后自动或手动引导",
+        return FlutterLifecycleDelegation.delegateRestart(
+            stopAction = { delegateInstanceStop(instanceId, force = false) },
+            startAction = { delegateInstanceStart(instanceId) },
         )
     }
 
@@ -457,56 +453,18 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
         val session = ExecutionSessionRegistry.get(instanceId)
         if (session == null) {
-            // Reconcile stale RUNNING / INTERRUPTED / CRASHED metadata when the
-            // process was killed or the runtime session already exited, so
-            // disconnected instances can always be cleanly reset to STOPPED.
-            val resetOutcome = try {
-                val current = instanceStore.load(instanceId)
-                val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
-                val state = current.state()
-                when (state) {
-                    InstanceLifecycle.State.STOPPED -> HostActionOutcome(
-                        accepted = true,
-                        completed = true,
-                        message = "实例已处于停止状态",
-                    )
-                    InstanceLifecycle.State.RUNNING -> {
-                        controller.reconcileAfterHostDeath(instanceId)
-                        controller.resetToStopped(instanceId)
-                        scheduleBackgroundRefresh()
-                        HostActionOutcome(
-                            accepted = true,
-                            completed = true,
-                            message = "已将中断会话安全复位为已停止",
-                        )
-                    }
-                    InstanceLifecycle.State.INTERRUPTED,
-                    InstanceLifecycle.State.CRASHED,
-                    -> {
-                        controller.resetToStopped(instanceId)
-                        scheduleBackgroundRefresh()
-                        HostActionOutcome(
-                            accepted = true,
-                            completed = true,
-                            message = "已将异常实例安全复位为已停止",
-                        )
-                    }
-                    else -> HostActionOutcome(
-                        accepted = false,
-                        errorCode = "NO_LIVE_SESSION",
-                        message = "未检测到运行中的实例会话",
-                        retryable = false,
-                    )
-                }
-            } catch (ex: Exception) {
-                HostActionOutcome(
-                    accepted = false,
-                    errorCode = "RESET_STOPPED_FAILED",
-                    message = ex.message ?: "无法复位离线实例状态",
-                    retryable = true,
-                )
-            }
-            return resetOutcome
+            val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+            return FlutterLifecycleDelegation.reconcileOfflineStop(
+                loadState = { instanceStore.load(instanceId)?.state() },
+                isLaunchInFlight = { InstanceLaunchGuard.isInFlight(instanceId) },
+                reconcileRunningOrSuspended = {
+                    controller.reconcileAfterHostDeath(instanceId, InstanceLifecycle.State.STOPPED)
+                },
+                resetInterruptedOrCrashed = {
+                    controller.resetToStopped(instanceId)
+                },
+                onStateReset = { scheduleBackgroundRefresh() },
+            )
         }
         backgroundExecutor.execute {
             try {
@@ -558,5 +516,100 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         fun createIntent(context: Context): Intent =
             Intent(context, OrchestellaFlutterActivity::class.java)
                 .setAction(FlutterShellConfig.ACTION_OPEN_FLUTTER_WORKSTATION)
+    }
+}
+
+/**
+ * Pure-JVM testable delegation rules for offline stop reconciliation and restart
+ * handoff in [OrchestellaFlutterActivity]. Preserves the Wave 04 DW-09 invariant
+ * that offline metadata is never reset while a launch is in flight.
+ */
+internal object FlutterLifecycleDelegation {
+    fun reconcileOfflineStop(
+        loadState: () -> InstanceLifecycle.State?,
+        isLaunchInFlight: () -> Boolean,
+        reconcileRunningOrSuspended: () -> Unit,
+        resetInterruptedOrCrashed: () -> Unit,
+        onStateReset: () -> Unit,
+    ): HostActionOutcome {
+        if (isLaunchInFlight()) {
+            return HostActionOutcome(
+                accepted = false,
+                errorCode = "LAUNCH_IN_FLIGHT",
+                message = "实例正在启动引导中，请稍候后再停止或复位",
+                retryable = true,
+            )
+        }
+        return try {
+            val state = loadState()
+                ?: return HostActionOutcome(
+                    accepted = false,
+                    errorCode = "INSTANCE_NOT_FOUND",
+                    message = "未找到目标实例元数据",
+                    retryable = false,
+                )
+            when (state) {
+                InstanceLifecycle.State.STOPPED,
+                InstanceLifecycle.State.CREATED,
+                -> HostActionOutcome(
+                    accepted = true,
+                    completed = true,
+                    message = "实例已处于停止状态",
+                )
+                InstanceLifecycle.State.RUNNING,
+                InstanceLifecycle.State.SUSPENDED,
+                -> {
+                    reconcileRunningOrSuspended()
+                    onStateReset()
+                    HostActionOutcome(
+                        accepted = true,
+                        completed = true,
+                        message = "已将中断会话安全复位为已停止",
+                    )
+                }
+                InstanceLifecycle.State.INTERRUPTED,
+                InstanceLifecycle.State.CRASHED,
+                -> {
+                    resetInterruptedOrCrashed()
+                    onStateReset()
+                    HostActionOutcome(
+                        accepted = true,
+                        completed = true,
+                        message = "已将异常实例安全复位为已停止",
+                    )
+                }
+                else -> HostActionOutcome(
+                    accepted = false,
+                    errorCode = "NO_LIVE_SESSION",
+                    message = "未检测到运行中的实例会话",
+                    retryable = false,
+                )
+            }
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "RESET_STOPPED_FAILED",
+                message = ex.message ?: "无法复位离线实例状态",
+                retryable = true,
+            )
+        }
+    }
+
+    fun delegateRestart(
+        stopAction: () -> HostActionOutcome,
+        startAction: () -> HostActionOutcome,
+    ): HostActionOutcome {
+        val stopOutcome = stopAction()
+        if (!stopOutcome.accepted && !stopOutcome.completed) {
+            return stopOutcome
+        }
+        if (stopOutcome.completed) {
+            return startAction()
+        }
+        return HostActionOutcome(
+            accepted = true,
+            completed = false,
+            message = "已发送重启请求，请待关机完成后自动或手动引导",
+        )
     }
 }
