@@ -8,7 +8,7 @@ import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
 
-enum _DistroFilter { all, offlineReady, serverLts, lightweight, other }
+enum _DistroFilter { all, cachedImage, serverLts, lightweight, other }
 
 /// Phase 2 Stage 2B — Categorized Distro Catalog with vector logos, engine tags,
 /// offline local asset reuse badges, archive import, and 1-tap wizard launch.
@@ -34,7 +34,10 @@ class _DistrosScreenState extends State<DistrosScreen> {
   bool _loading = true;
   String _query = '';
   _DistroFilter _filter = _DistroFilter.all;
-  String? _banner;
+  int _catalogRequest = 0;
+  String? _catalogError;
+  String?
+  _banner; // Action feedback has a separate lifetime from catalog reads.
   bool _bannerError = false;
 
   @override
@@ -50,20 +53,22 @@ class _DistrosScreenState extends State<DistrosScreen> {
   }
 
   Future<void> _loadCatalog() async {
+    final request = ++_catalogRequest;
     setState(() => _loading = true);
     try {
       final list = await widget.viewModel.listDistroCatalog();
-      if (!mounted) return;
+      if (!mounted || request != _catalogRequest) return;
       setState(() {
+        _catalogError = null;
         _entries = list;
         _loading = false;
       });
-    } catch (e) {
-      if (!mounted) return;
+    } catch (_) {
+      if (!mounted || request != _catalogRequest) return;
       setState(() {
         _loading = false;
-        _banner = '加载发行版目录失败：$e';
-        _bannerError = true;
+        _entries = const [];
+        _catalogError = '暂时无法读取发行版目录，请重新检查。';
       });
     }
   }
@@ -73,7 +78,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
     return _entries.where((e) {
       final matchFilter = switch (_filter) {
         _DistroFilter.all => true,
-        _DistroFilter.offlineReady => e.localAssetReady,
+        _DistroFilter.cachedImage => e.localAssetReady,
         _DistroFilter.serverLts => e.category == 'server_lts',
         _DistroFilter.lightweight => e.category == 'lightweight',
         _DistroFilter.other =>
@@ -97,8 +102,22 @@ class _DistrosScreenState extends State<DistrosScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    final offlineCount = _entries.where((e) => e.localAssetReady).length;
-    final filtered = _filtered;
+    final cachedCount = _entries.where((e) => e.localAssetReady).length;
+    final matches = _filtered;
+    final filtered = [
+      ...matches.where((entry) => entry.creatable),
+      ...matches.where((entry) => !entry.creatable),
+    ];
+    final reasons = _entries
+        .where((entry) => !entry.creatable)
+        .map((entry) => entry.refusalReason)
+        .toSet();
+    final sharedReason =
+        _entries.isNotEmpty &&
+            !_entries.any((entry) => entry.creatable) &&
+            reasons.length == 1
+        ? reasons.single
+        : null;
 
     return CustomScrollView(
       key: const ValueKey('distros_scroll_view'),
@@ -136,7 +155,9 @@ class _DistrosScreenState extends State<DistrosScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '共 ${_entries.length} 个官方镜像 · 本机离线就绪 $offlineCount 个',
+                              _loading
+                                  ? '正在核对本机镜像…'
+                                  : '共 ${_entries.length} 个官方镜像 · 已缓存 $cachedCount 个',
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(color: theme.textDim),
                             ),
@@ -175,26 +196,40 @@ class _DistrosScreenState extends State<DistrosScreen> {
                                 ),
                               ),
                             ),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 48),
-                              child: FilledButton.icon(
-                                key: const ValueKey('distros_open_wizard_btn'),
-                                onPressed: () => widget.viewModel.openWizard(),
-                                style: FilledButton.styleFrom(
-                                  backgroundColor: theme.primary,
-                                  foregroundColor: theme.onPrimary,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                ),
-                                icon: OrchestellaIcon(
-                                  OrchestellaIconAssets.icSymRocket,
-                                  size: 16,
-                                  color: theme.onPrimary,
-                                ),
-                                label: const Text('创建 Linux 实例'),
+                            if (!_loading &&
+                                (_entries.isEmpty ||
+                                    _entries.any((entry) => !entry.creatable)))
+                              OutlinedButton(
+                                onPressed: _loadCatalog,
+                                child: const Text('重新检查'),
                               ),
-                            ),
+                            if (!_loading &&
+                                _entries.any((entry) => entry.creatable))
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minHeight: 48,
+                                ),
+                                child: FilledButton.icon(
+                                  key: const ValueKey(
+                                    'distros_open_wizard_btn',
+                                  ),
+                                  onPressed: () =>
+                                      widget.viewModel.openWizard(),
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: theme.primary,
+                                    foregroundColor: theme.onPrimary,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(14),
+                                    ),
+                                  ),
+                                  icon: OrchestellaIcon(
+                                    OrchestellaIconAssets.icSymRocket,
+                                    size: 16,
+                                    color: theme.onPrimary,
+                                  ),
+                                  label: const Text('选择发行版'),
+                                ),
+                              ),
                           ],
                         ),
                       ],
@@ -211,7 +246,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
                             controller: _searchCtrl,
                             onChanged: (v) => setState(() => _query = v),
                             decoration: InputDecoration(
-                              hintText: '搜索 Ubuntu、Debian、Alpine、Arch…',
+                              hintText: '搜索发行版名称或版本',
                               prefixIcon: Icon(
                                 Icons.search_rounded,
                                 color: theme.textDim,
@@ -230,15 +265,14 @@ class _DistrosScreenState extends State<DistrosScreen> {
                             spacing: 8,
                             runSpacing: 8,
                             children: [
-                              for (final f in const [
+                              for (final f in [
                                 (_DistroFilter.all, '全部', 'all'),
-                                (
-                                  _DistroFilter.offlineReady,
-                                  '离线复用就绪',
-                                  'offline',
-                                ),
+                                (_DistroFilter.cachedImage, '镜像已缓存', 'offline'),
                                 (_DistroFilter.serverLts, 'LTS 稳定', 'lts'),
-                                (_DistroFilter.lightweight, '轻量极速', 'light'),
+                                if (_entries.any(
+                                  (e) => e.category == 'lightweight',
+                                ))
+                                  (_DistroFilter.lightweight, '轻量', 'light'),
                                 (_DistroFilter.other, '滚动 / 企业 / 安全', 'other'),
                               ])
                                 _DistroFilterPill(
@@ -252,6 +286,23 @@ class _DistrosScreenState extends State<DistrosScreen> {
                         ],
                       ),
                     ),
+                    if (!_loading && sharedReason != null) ...[
+                      const SizedBox(height: 12),
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          sharedReason,
+                          style: TextStyle(color: theme.text),
+                        ),
+                      ),
+                    ],
+                    if (_catalogError != null) ...[
+                      const SizedBox(height: 12),
+                      OpticalErrorBanner(
+                        message: _catalogError!,
+                        onDismiss: () => setState(() => _catalogError = null),
+                      ),
+                    ],
                     if (_banner != null) ...[
                       const SizedBox(height: 12),
                       if (_bannerError)
@@ -290,6 +341,8 @@ class _DistrosScreenState extends State<DistrosScreen> {
                         padding: EdgeInsets.symmetric(vertical: 48),
                         child: Center(child: CircularProgressIndicator()),
                       )
+                    else if (_entries.isEmpty)
+                      Text('暂时没有可显示的发行版。', style: TextStyle(color: theme.text))
                     else if (filtered.isEmpty)
                       OpticalEmptyState(
                         iconAsset: OrchestellaIconAssets.icSymGlobe,
@@ -309,6 +362,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
                         _DistroCatalogCard(
                           key: ValueKey('distro_card_${item.id}'),
                           entry: item,
+                          showReason: sharedReason == null,
                           sizeLabel: _formatSize(item.rootfsSizeBytes),
                           onInstall: () =>
                               widget.viewModel.openWizard(distroId: item.id),
@@ -341,23 +395,27 @@ class _DistroFilterPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : theme.surfaceRaised,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: Material(
+        color: selected ? theme.primaryContainer : theme.surfaceRaised,
         borderRadius: BorderRadius.circular(12),
-        onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 48),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Center(
-              widthFactor: 1.0,
-              child: Text(
-                label,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: selected ? theme.primary : theme.textDim,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Center(
+                widthFactor: 1.0,
+                child: Text(
+                  label,
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    color: selected ? theme.primary : theme.textDim,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
                 ),
               ),
             ),
@@ -372,11 +430,13 @@ class _DistroCatalogCard extends StatelessWidget {
   const _DistroCatalogCard({
     super.key,
     required this.entry,
+    required this.showReason,
     required this.sizeLabel,
     required this.onInstall,
   });
 
   final DistroCatalogEntryData entry;
+  final bool showReason;
   final String sizeLabel;
   final VoidCallback onInstall;
 
@@ -431,7 +491,7 @@ class _DistroCatalogCard extends StatelessWidget {
                               ),
                             ),
                             child: Text(
-                              '离线复用就绪',
+                              '镜像已缓存',
                               style: Theme.of(context).textTheme.labelSmall
                                   ?.copyWith(
                                     color: theme.primary,
@@ -460,9 +520,9 @@ class _DistroCatalogCard extends StatelessWidget {
             runSpacing: 6,
             children: [
               if (entry.supportsUml)
-                _EngineTag(label: 'UML 快速档', primary: true),
+                _EngineTag(label: 'UML 配置', primary: false),
               if (entry.supportsQemu)
-                _EngineTag(label: 'QEMU 兼容档', primary: !entry.supportsUml),
+                _EngineTag(label: 'QEMU 配置', primary: false),
             ],
           ),
           const SizedBox(height: 8),
@@ -472,29 +532,36 @@ class _DistroCatalogCard extends StatelessWidget {
                 ?.copyWith(color: theme.textDim),
           ),
           const SizedBox(height: 12),
-          Align(
-            alignment: Alignment.centerRight,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48, minWidth: 148),
-              child: FilledButton.icon(
-                key: ValueKey('distro_install_${entry.id}'),
-                onPressed: entry.creatable ? onInstall : null,
-                style: FilledButton.styleFrom(
-                  backgroundColor: theme.primary,
-                  foregroundColor: theme.onPrimary,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+          if (!entry.creatable && showReason)
+            Text(
+              entry.refusalReason ?? '尚未核实当前安装包的 QEMU / UML 配置条件。请重新检查。',
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: theme.text),
+            )
+          else if (entry.creatable)
+            Align(
+              alignment: Alignment.centerRight,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48, minWidth: 148),
+                child: FilledButton.icon(
+                  key: ValueKey('distro_install_${entry.id}'),
+                  onPressed: onInstall,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: theme.primary,
+                    foregroundColor: theme.onPrimary,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
                   ),
+                  icon: OrchestellaIcon(
+                    OrchestellaIconAssets.icOeDownload,
+                    size: 16,
+                    color: theme.onPrimary,
+                  ),
+                  label: const Text('进入配置'),
                 ),
-                icon: OrchestellaIcon(
-                  OrchestellaIconAssets.icOeDownload,
-                  size: 16,
-                  color: theme.onPrimary,
-                ),
-                label: Text(entry.creatable ? '配置并装配' : '暂不支持装配'),
               ),
             ),
-          ),
         ],
       ),
     );
