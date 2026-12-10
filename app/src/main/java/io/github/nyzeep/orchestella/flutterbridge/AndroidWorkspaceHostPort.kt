@@ -36,6 +36,7 @@ import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.LocalEditorActivity
 import io.github.nyzeep.orchestella.MainActivity
 import io.github.nyzeep.orchestella.PortForwardingRuleValidator
+import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
 import io.github.nyzeep.orchestella.TerminalActivity
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
@@ -44,6 +45,7 @@ import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
 import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ssh.SshProfile
@@ -907,6 +909,7 @@ class AndroidWorkspaceHostPort(
     override fun listDistroCatalog(): List<DistroCatalogEntryData> {
         val filesPath = appContext.filesDir.toPath()
         val catalog = DistroCatalogRegistry.getInstance()
+        val packagedQemu = CatalogPayloadFacts.installed(appContext)
         val qemuProj = try {
             DistroCreatabilityProjection.project(
                 strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
@@ -916,7 +919,7 @@ class AndroidWorkspaceHostPort(
         } catch (_: Exception) {
             emptyMap()
         }
-        val umlProj = try {
+        val umlProj = if (!BuildConfig.IS_ISOLATED_QA_BUILD) emptyMap() else try {
             DistroCreatabilityProjection.project(
                 strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
                 filesDir = filesPath,
@@ -938,8 +941,16 @@ class AndroidWorkspaceHostPort(
             // another identity and cannot establish that the displayed archive is cached.
             val localFile = if (qemuReady) filesPath.resolve("distro-inputs").resolve(manifest.rootfsFileName()) else null
             val localReady = qemuReady
-            val supportsUml = uStatus != null && uStatus.creatable
-            val recommendedEngine = if (supportsUml && BuildConfig.UML_BUNDLED_FAST_PROFILE) "uml" else "qemu"
+            val options = CatalogPayloadFacts.options(
+                packagedQemu, qStatus?.creatable, BuildConfig.IS_ISOLATED_QA_BUILD && uStatus?.creatable == true,
+            )
+            // Mirror only the existing native QA candidate lookup, never run its on-device probe here.
+            val nativeQaReview = !options.configurable && CatalogPayloadFacts.qaReviewAllowed(
+                BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.UML_BUNDLED_FULL_PROFILE,
+            ) {
+                UmlDistroCapabilityCatalog.evaluate(id, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+                    .canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(id))
+            }
             val category = when (id) {
                 "alpine" -> "lightweight"
                 "arch", "archlinux", "opensuse" -> "rolling"
@@ -948,9 +959,13 @@ class AndroidWorkspaceHostPort(
                 else -> "server_lts"
             }
             val localSummary = when {
-                qemuReady -> "目录所列根盘已通过校验；匹配该输入的安装方式可复用。"
-                umlReady -> "检测到独立 UML 种子，并非本条目录根盘；安装向导会按所选引擎核对。"
-                else -> "未检测到已校验缓存。原生安装向导将在确认后准备所需镜像。"
+                qemuReady -> "镜像已校验，使用匹配的配置时不用重复下载。"
+                umlReady -> "检测到独立 UML 种子，本条目录镜像尚未缓存。"
+                qStatus == null -> "尚未核实本机的镜像缓存。"
+                qStatus.verificationState == DistroCreatabilityProjection.VerificationState.CHECKSUM_MISMATCH ||
+                    qStatus.verificationState == DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH ->
+                    "本地镜像未通过校验，不能复用。"
+                else -> "尚无匹配的已校验镜像；需要下载时由安装向导在确认后准备。"
             }
             DistroCatalogEntryData(
                 id = id,
@@ -961,14 +976,15 @@ class AndroidWorkspaceHostPort(
                 rootfsFileName = manifest.rootfsFileName(),
                 rootfsSizeBytes = manifest.sizeBytes(),
                 sha256Prefix = manifest.sha256().take(8),
-                supportsUml = supportsUml,
-                supportsQemu = true,
-                recommendedEngine = recommendedEngine,
+                supportsUml = options.uml,
+                supportsQemu = options.qemu,
+                recommendedEngine = options.recommended,
                 localAssetReady = localReady,
                 localAssetPath = localFile?.toString(),
-                localAssetSummary = localSummary,
-                creatable = true,
-                refusalReason = null,
+                localAssetSummary = if (nativeQaReview)
+                    "$localSummary 本隔离测试版允许在原生向导中核对其他配置，尚未确认可创建。" else localSummary,
+                creatable = options.configurable || nativeQaReview,
+                refusalReason = if (nativeQaReview) null else options.reason,
             )
         }
     }

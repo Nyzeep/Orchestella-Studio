@@ -48,20 +48,30 @@ class _CreateInstanceWizardScreenState
       final entries = await widget.viewModel.listDistroCatalog();
       if (!mounted) return;
       final initial = widget.initialDistroId;
+      final requested = entries
+          .where((entry) => entry.id == initial)
+          .firstOrNull;
+      final choices = entries.where((entry) => entry.creatable).toList();
       setState(() {
-        _entries = entries;
+        _entries = choices;
         _selected = initial == null
-            ? entries.where((e) => e.creatable).firstOrNull?.id
-            : entries
-                  .where((e) => e.id == initial && e.creatable)
-                  .firstOrNull
-                  ?.id;
+            ? choices.firstOrNull?.id
+            : choices.where((entry) => entry.id == initial).firstOrNull?.id;
         if (initial != null && _selected == null) {
-          _notice = '所选发行版当前不能安装。请重新选择。';
+          _notice = requested?.refusalReason ?? '当前目录未提供该发行版的 QEMU / UML 配置。';
+        } else if (choices.isEmpty && entries.isNotEmpty) {
+          final reasons = entries.map((entry) => entry.refusalReason).toSet();
+          _notice = reasons.length == 1 ? reasons.single : '请返回发行版目录查看各项原因。';
         }
       });
     } catch (_) {
-      if (mounted) setState(() => _notice = '暂时无法读取发行版目录，请重试。');
+      if (mounted) {
+        setState(() {
+          _entries = [];
+          _selected = null;
+          _notice = '暂时无法读取发行版目录，请重新检查。';
+        });
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -169,7 +179,7 @@ class _CreateInstanceWizardScreenState
                                 const LinearProgressIndicator()
                               else if (_entries.isEmpty)
                                 Text(
-                                  '当前没有可用的发行版目录。',
+                                  '当前目录没有可进入的 QEMU / UML 配置。',
                                   style: TextStyle(color: theme.text),
                                 )
                               else
@@ -182,10 +192,7 @@ class _CreateInstanceWizardScreenState
                                         key: ValueKey('wizard_distro_${e.id}'),
                                         label: Text(e.displayName),
                                         selected: _selected == e.id,
-                                        onSelected:
-                                            _opening ||
-                                                _checkInstances ||
-                                                !e.creatable
+                                        onSelected: _opening || _checkInstances
                                             ? null
                                             : (_) => setState(() {
                                                 _selected = e.id;
@@ -217,12 +224,12 @@ class _CreateInstanceWizardScreenState
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  '安卓原生安装向导会根据设备检查可用引擎、磁盘和镜像。已验证的匹配缓存可复用；缺少输入时，确认安装后才会下载。',
+                                  selected.localAssetSummary,
                                   style: TextStyle(color: theme.textDim),
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  '安装完成或退出后，回到此应用的 Flutter 界面。',
+                                  '继续会打开安装向导，核对本机条件，不会立即创建或启动实例。',
                                   style: TextStyle(color: theme.textDim),
                                 ),
                               ],
@@ -240,7 +247,7 @@ class _CreateInstanceWizardScreenState
                               if (!_loading && _entries.isEmpty)
                                 OutlinedButton(
                                   onPressed: _load,
-                                  child: const Text('重新读取目录'),
+                                  child: const Text('重新检查'),
                                 )
                               else if (_checkInstances)
                                 FilledButton(
@@ -250,7 +257,7 @@ class _CreateInstanceWizardScreenState
                                   },
                                   child: const Text('核对实例列表'),
                                 )
-                              else
+                              else if (!_loading && selected != null)
                                 ConstrainedBox(
                                   constraints: const BoxConstraints(
                                     minHeight: 48,
@@ -259,9 +266,7 @@ class _CreateInstanceWizardScreenState
                                     key: const ValueKey(
                                       'wizard_native_install',
                                     ),
-                                    onPressed: _opening || selected == null
-                                        ? null
-                                        : _open,
+                                    onPressed: _opening ? null : _open,
                                     child: Text(
                                       _opening ? '等待原生安装向导返回' : '继续到原生安装向导',
                                     ),
