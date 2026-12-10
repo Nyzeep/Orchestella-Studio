@@ -45,4 +45,24 @@ Future<void> ensureReadableTestFonts() async {
     }
     await loader.load();
   }
+
+  // Also register readable monospace + CJK fallback for terminal previews.
+  final monoCandidates = [
+    r'C:\Windows\Fonts\consola.ttf',
+    r'C:\Windows\Fonts\msyh.ttc',
+  ];
+  final monoBytes = <ByteData>[];
+  for (final path in monoCandidates) {
+    final file = File(path);
+    if (file.existsSync()) {
+      monoBytes.add(ByteData.sublistView(file.readAsBytesSync()));
+    }
+  }
+  if (monoBytes.isNotEmpty) {
+    final monoLoader = FontLoader('monospace');
+    for (final data in monoBytes) {
+      monoLoader.addFont(Future.value(data));
+    }
+    await monoLoader.load();
+  }
 }

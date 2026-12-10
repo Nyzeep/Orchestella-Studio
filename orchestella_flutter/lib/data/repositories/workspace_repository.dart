@@ -178,6 +178,16 @@ class WorkspaceRepository extends ChangeNotifier {
     return result;
   }
 
+  Future<void> setThemeId(String themeId) async {
+    try {
+      final snap = await _bridge.setThemeId(themeId);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '切换主题预设失败：$e';
+      notifyListeners();
+    }
+  }
+
   Future<void> setThemeMode(ThemeModeValue mode) async {
     try {
       final snap = await _bridge.setThemeMode(mode);
@@ -204,6 +214,102 @@ class WorkspaceRepository extends ChangeNotifier {
       _applySnapshot(snap);
     } catch (e) {
       _connectionError = '更新 OLED 纯黑失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setCustomAccent(int? argb) async {
+    try {
+      final snap = await _bridge.setCustomAccent(argb);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '更新强调色失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setSurfaceOpacityPercent(int percent) async {
+    try {
+      final snap = await _bridge.setSurfaceOpacityPercent(percent);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '更新表面不透明度失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setCornerRadiusDp(int dp) async {
+    try {
+      final snap = await _bridge.setCornerRadiusDp(dp);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '更新圆角半径失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setFontChoice(String choice) async {
+    try {
+      final snap = await _bridge.setFontChoice(choice);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '更新界面字体失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setTerminalScrimAlpha(int alpha) async {
+    try {
+      final snap = await _bridge.setTerminalScrimAlpha(alpha);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '更新壁纸压暗失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setCursorBlink(bool enabled) async {
+    try {
+      final snap = await _bridge.setCursorBlink(enabled);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '更新终端光标闪烁失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> saveCustomSlot(
+    CustomThemeSlotData slot, {
+    bool applyImmediately = true,
+  }) async {
+    try {
+      final snap = await _bridge.saveCustomSlot(slot, applyImmediately);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '保存自定义主题槽位失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> clearCustomSlot(int slotIndex) async {
+    try {
+      final snap = await _bridge.clearCustomSlot(slotIndex);
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '清除自定义主题槽位失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<CommandResult> pickBackgroundWallpaper() =>
+      _bridge.pickBackgroundWallpaper();
+
+  Future<void> clearBackgroundWallpaper() async {
+    try {
+      final snap = await _bridge.clearBackgroundWallpaper();
+      _applySnapshot(snap);
+    } catch (e) {
+      _connectionError = '清除壁纸失败：$e';
       notifyListeners();
     }
   }

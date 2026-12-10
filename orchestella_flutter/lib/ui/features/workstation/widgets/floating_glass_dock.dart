@@ -1,21 +1,23 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/glass/optical_glass_host.dart';
 import '../../../core/glass/optical_glass_tier.dart';
+import '../../../core/icons/orchestella_icon_assets.g.dart';
+import '../../../core/icons/orchestella_icons.dart';
 import '../../../core/theme/optical_tokens.dart';
 
 class WorkstationDockItem {
   const WorkstationDockItem({
     required this.keyId,
     required this.label,
-    required this.icon,
+    required this.iconAsset,
     required this.migratedToFlutter,
   });
 
   final String keyId;
   final String label;
-  final IconData icon;
+  final String iconAsset;
   final bool migratedToFlutter;
 }
 
@@ -23,42 +25,37 @@ const List<WorkstationDockItem> kWorkstationDockItems = [
   WorkstationDockItem(
     keyId: 'workstation',
     label: '工作站',
-    icon: Icons.space_dashboard_rounded,
+    iconAsset: OrchestellaIconAssets.icSymDesktopWindows,
     migratedToFlutter: true,
   ),
   WorkstationDockItem(
     keyId: 'instances',
     label: '实例',
-    icon: Icons.dns_outlined,
+    iconAsset: OrchestellaIconAssets.icOeEngine,
     migratedToFlutter: false,
   ),
   WorkstationDockItem(
     keyId: 'hardware',
     label: '硬件',
-    icon: Icons.memory_rounded,
+    iconAsset: OrchestellaIconAssets.icSymMemory,
     migratedToFlutter: false,
   ),
   WorkstationDockItem(
     keyId: 'distros',
     label: '发行版',
-    icon: Icons.layers_outlined,
+    iconAsset: OrchestellaIconAssets.icSymGlobe,
     migratedToFlutter: false,
   ),
   WorkstationDockItem(
     keyId: 'config',
-    label: '配置',
-    icon: Icons.tune_rounded,
-    migratedToFlutter: false,
+    label: '主题',
+    iconAsset: OrchestellaIconAssets.icOePalette,
+    migratedToFlutter: true,
   ),
 ];
 
-/// Floating bounded Liquid Glass navigation dock.
-///
-/// - Uses [OpticalGlassPane] for Full / Light / Solid three-tier rendering.
-/// - Supports Tab, ArrowLeft/ArrowRight focus traversal, and exact single-fire
-///   Enter/Space activation without double-triggering.
-/// - Keeps >= 48dp hit targets and avoids label truncation at 320dp@200% by
-///   switching to a scrollable horizontal dock strip when text scale expands.
+/// Floating bounded Liquid Glass navigation dock using Orchestella's synced
+/// vector icons and authentic theme-tinted active pill styling (`after-v2` + `Ref-10`).
 class FloatingGlassDock extends StatefulWidget {
   const FloatingGlassDock({
     super.key,
@@ -66,6 +63,7 @@ class FloatingGlassDock extends StatefulWidget {
     required this.onSelect,
     this.tierOverride,
     this.compact = false,
+    this.gpuRefractionEnabled = true,
     this.onResolvedTier,
   });
 
@@ -73,6 +71,7 @@ class FloatingGlassDock extends StatefulWidget {
   final void Function(String routeKey) onSelect;
   final OpticalGlassTier? tierOverride;
   final bool compact;
+  final bool gpuRefractionEnabled;
   final void Function(OpticalGlassResolution resolution)? onResolvedTier;
 
   @override
@@ -159,7 +158,9 @@ class _FloatingGlassDockState extends State<FloatingGlassDock> {
           child: OpticalGlassPane(
             key: const ValueKey('floating_glass_dock_pane'),
             tierOverride: widget.tierOverride,
-            borderRadius: BorderRadius.circular(widget.compact ? 22 : 26),
+            refractionStrength: widget.gpuRefractionEnabled ? 12.0 : 0.0,
+            dispersion: widget.gpuRefractionEnabled ? 0.45 : 0.0,
+            borderRadius: BorderRadius.circular(widget.compact ? 22 : 28),
             padding: EdgeInsets.symmetric(
               horizontal: dockHorizontalPadding,
               vertical: dockVerticalPadding,
@@ -208,9 +209,12 @@ class _DockActionButtonState extends State<_DockActionButton> {
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    final fg = widget.selected ? theme.primary : theme.text;
+    // Matches after-v2 + Ref-10: refined primary pill in dark, crisp high-contrast anchor in light.
+    final fg = widget.selected
+        ? (theme.isDark ? theme.primary : theme.primary)
+        : theme.textDim;
     final bg = widget.selected
-        ? theme.primary.withValues(alpha: theme.isDark ? 0.22 : 0.14)
+        ? theme.primaryContainer.withValues(alpha: theme.isDark ? 0.90 : 0.95)
         : Colors.transparent;
 
     return Semantics(
@@ -253,16 +257,18 @@ class _DockActionButtonState extends State<_DockActionButton> {
               curve: Curves.easeOutCubic,
               padding: EdgeInsets.symmetric(
                 horizontal: widget.compact ? 10 : 8,
-                vertical: widget.compact ? 6 : 8,
+                vertical: widget.compact ? 6 : 7,
               ),
               decoration: BoxDecoration(
                 color: bg,
-                borderRadius: BorderRadius.circular(18),
+                borderRadius: BorderRadius.circular(20),
                 border: Border.all(
                   color: _focused
                       ? theme.focusRing
                       : widget.selected
-                      ? theme.primary.withValues(alpha: 0.45)
+                      ? theme.primary.withValues(
+                          alpha: theme.isDark ? 0.36 : 0.28,
+                        )
                       : Colors.transparent,
                   width: _focused ? 2.0 : 1.0,
                 ),
@@ -272,7 +278,11 @@ class _DockActionButtonState extends State<_DockActionButton> {
                       mainAxisSize: MainAxisSize.min,
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Icon(widget.item.icon, size: 17, color: fg),
+                        OrchestellaIcon(
+                          widget.item.iconAsset,
+                          size: 17,
+                          color: fg,
+                        ),
                         const SizedBox(width: 5),
                         Text(
                           widget.item.label,
@@ -291,7 +301,11 @@ class _DockActionButtonState extends State<_DockActionButton> {
                       mainAxisSize: MainAxisSize.min,
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Icon(widget.item.icon, size: 19, color: fg),
+                        OrchestellaIcon(
+                          widget.item.iconAsset,
+                          size: 19,
+                          color: fg,
+                        ),
                         const SizedBox(height: 2),
                         Text(
                           widget.item.label,

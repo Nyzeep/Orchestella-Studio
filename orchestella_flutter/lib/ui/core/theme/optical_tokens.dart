@@ -1,19 +1,24 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import 'theme_catalog.dart';
 
 /// Unified Precision Optical Workbench visual tokens driven strictly by
-/// Android [ThemeTokens] so Workstation and Theme Preview share identical rules.
+/// Android [ThemeTokens] / [OrchestellaThemeCatalog] so Workstation and Theme
+/// Studio live previews share identical color, opacity, and typography rules.
 @immutable
 class OpticalThemeData {
   const OpticalThemeData({
+    required this.themeId,
     required this.isDark,
     required this.pureBlack,
     required this.background,
     required this.surface,
+    required this.surfaceLow,
     required this.surfaceRaised,
     required this.surfaceFloating,
     required this.primary,
+    required this.primaryContainer,
     required this.onPrimary,
     required this.accent,
     required this.text,
@@ -26,7 +31,14 @@ class OpticalThemeData {
     required this.statusBusy,
     required this.statusIdle,
     required this.statusError,
+    required this.terminalBg,
+    required this.terminalFg,
+    required this.ansiColors,
     required this.cornerRadius,
+    required this.surfaceOpacityPercent,
+    required this.terminalScrimAlpha,
+    required this.backgroundUri,
+    required this.backgroundFilePath,
     required this.fontFamily,
   });
 
@@ -37,148 +49,202 @@ class OpticalThemeData {
         ? const Color(0xFF000000)
         : Color(tokens.backgroundArgb);
     final surface = pureBlack
-        ? const Color(0xFF0B0D11)
+        ? const Color(0xFF0B0B0C)
         : Color(tokens.surfaceArgb);
     final surfaceRaised = pureBlack
-        ? const Color(0xFF141820)
+        ? const Color(0xFF131315)
         : Color(tokens.surfaceRaisedArgb);
+    final surfaceLow = Color(
+      OrchestellaColorMath.blendArgb(bg.toARGB32(), surface.toARGB32(), 0.5),
+    );
     final surfaceFloating = pureBlack
-        ? const Color(0xFF161B24)
+        ? const Color(0xFF1A1A1C)
         : isDark
-        ? Color.alphaBlend(Colors.white.withValues(alpha: 0.05), surfaceRaised)
+        ? Color.alphaBlend(Colors.white.withValues(alpha: 0.04), surfaceRaised)
         : Color.alphaBlend(
-            const Color(0xFF0F172A).withValues(alpha: 0.03),
+            Color(tokens.primaryArgb).withValues(alpha: 0.04),
             surface,
           );
     final primary = Color(tokens.primaryArgb);
     final accent = Color(tokens.accentArgb);
-    final text = _ensureReadable(Color(tokens.textArgb), surface, isDark);
-    final textDim = _ensureReadable(
-      Color(tokens.textDimArgb),
-      surface,
-      isDark,
-      minRatio: 4.5,
+    final primaryContainer = Color(
+      OrchestellaColorMath.blendArgb(
+        surface.toARGB32(),
+        primary.toARGB32(),
+        isDark ? 0.22 : 0.14,
+      ),
     );
-    final onPrimary = primary.computeLuminance() > 0.36
-        ? const Color(0xFF0A0F14)
-        : Colors.white;
+
+    final text = Color(
+      OrchestellaColorMath.readableArgb(
+        tokens.textArgb,
+        surface.toARGB32(),
+        minimum: 7.0,
+      ),
+    );
+    final textDim = Color(
+      OrchestellaColorMath.readableArgb(
+        tokens.textDimArgb,
+        surface.toARGB32(),
+        minimum: 4.5,
+      ),
+    );
+    final onPrimary = Color(
+      OrchestellaColorMath.onColorArgb(primary.toARGB32()),
+    );
+    final focusRing = Color(
+      OrchestellaColorMath.readableArgb(
+        primary.toARGB32(),
+        surfaceFloating.toARGB32(),
+        minimum: 3.0,
+      ),
+    );
+
+    final statusRunning = Color(
+      OrchestellaColorMath.readableArgb(
+        isDark ? primary.toARGB32() : primary.toARGB32(),
+        surface.toARGB32(),
+        minimum: 4.5,
+      ),
+    );
+    final statusBusy = Color(
+      OrchestellaColorMath.readableArgb(
+        accent.toARGB32(),
+        surface.toARGB32(),
+        minimum: 4.5,
+      ),
+    );
+    final statusError = isDark
+        ? const Color(0xFFFFB4AB)
+        : const Color(0xFFBA1A1A);
+
+    final resolvedAnsi = tokens.ansiColors.length == 16
+        ? tokens.ansiColors.map(Color.new).toList(growable: false)
+        : OrchestellaThemeCatalog.defaultAnsi(isDark: isDark)
+              .map(Color.new)
+              .toList(growable: false);
 
     return OpticalThemeData(
+      themeId: tokens.themeId,
       isDark: isDark,
       pureBlack: pureBlack,
       background: bg,
       surface: surface,
+      surfaceLow: surfaceLow,
       surfaceRaised: surfaceRaised,
       surfaceFloating: surfaceFloating,
       primary: primary,
+      primaryContainer: primaryContainer,
       onPrimary: onPrimary,
       accent: accent,
       text: text,
       textDim: textDim,
-      divider: text.withValues(alpha: isDark ? 0.14 : 0.12),
+      divider: text.withValues(alpha: isDark ? 0.12 : 0.10),
       rimHighlight: isDark
           ? Colors.white.withValues(alpha: pureBlack ? 0.20 : 0.16)
-          : const Color(0xFF0F172A).withValues(alpha: 0.14),
+          : Colors.white.withValues(alpha: 0.85),
       rimBorder: isDark
-          ? Colors.white.withValues(alpha: pureBlack ? 0.14 : 0.11)
-          : const Color(0xFF0F172A).withValues(alpha: 0.13),
-      focusRing: isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0369A1),
-      statusRunning: isDark ? const Color(0xFF34D399) : const Color(0xFF047857),
-      statusBusy: isDark ? const Color(0xFF38BDF8) : const Color(0xFF0369A1),
+          ? Colors.white.withValues(alpha: pureBlack ? 0.13 : 0.10)
+          : text.withValues(alpha: 0.10),
+      focusRing: focusRing,
+      statusRunning: statusRunning,
+      statusBusy: statusBusy,
       statusIdle: textDim,
-      statusError: isDark ? const Color(0xFFFCA5A5) : const Color(0xFFB91C1C),
-      cornerRadius: tokens.cornerRadiusDp.clamp(10, 24).toDouble(),
+      statusError: statusError,
+      terminalBg: Color(tokens.terminalBgArgb),
+      terminalFg: Color(tokens.terminalFgArgb),
+      ansiColors: resolvedAnsi,
+      cornerRadius: tokens.cornerRadiusDp.clamp(8, 24).toDouble(),
+      surfaceOpacityPercent: tokens.surfaceOpacityPercent.clamp(55, 100),
+      terminalScrimAlpha: tokens.terminalScrimAlpha.clamp(0, 255),
+      backgroundUri: tokens.backgroundUri,
+      backgroundFilePath: tokens.backgroundFilePath,
       fontFamily: tokens.fontChoice == 'mono' ? 'monospace' : null,
     );
   }
 
-  /// Built-in default dark precision optical tokens (used before host arrives
-  /// or in pure widget tests).
-  factory OpticalThemeData.darkDefault() => OpticalThemeData.fromTokens(
-    ThemeTokens(
-      themeId: 'optical-slate-dark',
-      mode: ThemeModeValue.dark,
-      isDark: true,
-      pureBlack: false,
-      glassMode: GlassModeValue.auto,
-      glassTier: GlassTierValue.full,
-      navStyle: 'floating',
-      fontChoice: 'system',
-      surfaceOpacityPercent: 92,
-      cornerRadiusDp: 18,
-      textScaleMode: 'follow_system',
-      textScalePercent: 100,
-      backgroundArgb: 0xFF0B0F15,
-      surfaceArgb: 0xFF131A24,
-      surfaceRaisedArgb: 0xFF1B2432,
-      primaryArgb: 0xFF38BDF8,
-      accentArgb: 0xFF22D3EE,
-      textArgb: 0xFFF1F5F9,
-      textDimArgb: 0xFF94A3B8,
-      terminalBgArgb: 0xFF0A0D12,
-      terminalFgArgb: 0xFFE2E8F0,
-    ),
+  /// Resolves any of the 42 catalog presets through the exact same perceptual
+  /// CIE L* Oe3 surface ramp as Android `Oe3Colors.resolve`.
+  factory OpticalThemeData.fromPreset(
+    ThemePresetData preset, {
+    bool pureBlack = false,
+    int? customAccentArgb,
+    int surfaceOpacityPercent = 100,
+    int cornerRadiusDp = 18,
+    String fontChoice = 'system',
+    String? backgroundUri,
+    String? backgroundFilePath,
+    int terminalScrimAlpha = 0xB0,
+    GlassModeValue glassMode = GlassModeValue.always,
+    GlassTierValue glassTier = GlassTierValue.full,
+  }) {
+    final effectivePrimary = customAccentArgb ?? preset.primaryArgb;
+    final effectiveAccent = customAccentArgb ?? preset.accentArgb;
+    final ramp = OrchestellaColorMath.resolveOe3Ramp(
+      backgroundArgb: preset.backgroundArgb,
+      surfaceArgb: preset.surfaceArgb,
+      isDark: preset.isDark,
+      pureBlack: pureBlack && preset.isDark,
+      isCustom: false,
+    );
+    return OpticalThemeData.fromTokens(
+      ThemeTokens(
+        themeId: preset.id,
+        mode: preset.isDark ? ThemeModeValue.dark : ThemeModeValue.light,
+        isDark: preset.isDark,
+        pureBlack: pureBlack && preset.isDark,
+        glassMode: glassMode,
+        glassTier: glassTier,
+        navStyle: 'floating',
+        fontChoice: fontChoice,
+        surfaceOpacityPercent: surfaceOpacityPercent,
+        cornerRadiusDp: cornerRadiusDp,
+        textScaleMode: 'follow_system',
+        textScalePercent: 100,
+        backgroundArgb: ramp.background,
+        surfaceArgb: ramp.surface,
+        surfaceRaisedArgb: ramp.surfaceRaised,
+        primaryArgb: effectivePrimary,
+        accentArgb: effectiveAccent,
+        textArgb: preset.textArgb,
+        textDimArgb: preset.textDimArgb,
+        terminalBgArgb: preset.terminalBgArgb,
+        terminalFgArgb: preset.terminalFgArgb,
+        customAccentArgb: customAccentArgb,
+        backgroundUri: backgroundUri,
+        backgroundFilePath: backgroundFilePath,
+        terminalScrimAlpha: terminalScrimAlpha,
+        cursorBlink: true,
+        customSlots: const <CustomThemeSlotData?>[null, null, null],
+        ansiColors: preset.ansiArgb,
+      ),
+    );
+  }
+
+  /// Authentic Orchestella flagship dark theme (`看板娘 · 淡紫工控`, mascot-dark).
+  factory OpticalThemeData.darkDefault() =>
+      OpticalThemeData.fromPreset(OrchestellaThemeCatalog.mascotDark);
+
+  /// Authentic Orchestella OLED pure-black theme (`mascot-dark` + pureBlack).
+  factory OpticalThemeData.oledDefault() => OpticalThemeData.fromPreset(
+    OrchestellaThemeCatalog.mascotDark,
+    pureBlack: true,
   );
 
-  factory OpticalThemeData.oledDefault() => OpticalThemeData.fromTokens(
-    ThemeTokens(
-      themeId: 'optical-oled',
-      mode: ThemeModeValue.dark,
-      isDark: true,
-      pureBlack: true,
-      glassMode: GlassModeValue.auto,
-      glassTier: GlassTierValue.full,
-      navStyle: 'floating',
-      fontChoice: 'system',
-      surfaceOpacityPercent: 94,
-      cornerRadiusDp: 18,
-      textScaleMode: 'follow_system',
-      textScalePercent: 100,
-      backgroundArgb: 0xFF000000,
-      surfaceArgb: 0xFF0B0D11,
-      surfaceRaisedArgb: 0xFF141820,
-      primaryArgb: 0xFF38BDF8,
-      accentArgb: 0xFF22D3EE,
-      textArgb: 0xFFF8FAFC,
-      textDimArgb: 0xFFA1AEC0,
-      terminalBgArgb: 0xFF000000,
-      terminalFgArgb: 0xFFF8FAFC,
-    ),
-  );
+  /// Authentic Orchestella flagship light theme (`看板娘 · 淡紫工控`, mascot-light).
+  factory OpticalThemeData.lightDefault() =>
+      OpticalThemeData.fromPreset(OrchestellaThemeCatalog.mascotLight);
 
-  factory OpticalThemeData.lightDefault() => OpticalThemeData.fromTokens(
-    ThemeTokens(
-      themeId: 'optical-porcelain-light',
-      mode: ThemeModeValue.light,
-      isDark: false,
-      pureBlack: false,
-      glassMode: GlassModeValue.auto,
-      glassTier: GlassTierValue.full,
-      navStyle: 'floating',
-      fontChoice: 'system',
-      surfaceOpacityPercent: 92,
-      cornerRadiusDp: 18,
-      textScaleMode: 'follow_system',
-      textScalePercent: 100,
-      backgroundArgb: 0xFFEEF2F7,
-      surfaceArgb: 0xFFFFFFFF,
-      surfaceRaisedArgb: 0xFFF4F7FB,
-      primaryArgb: 0xFF0369A1,
-      accentArgb: 0xFF0284C7,
-      textArgb: 0xFF0F172A,
-      textDimArgb: 0xFF475569,
-      terminalBgArgb: 0xFF0F172A,
-      terminalFgArgb: 0xFFF1F5F9,
-    ),
-  );
-
+  final String themeId;
   final bool isDark;
   final bool pureBlack;
   final Color background;
   final Color surface;
+  final Color surfaceLow;
   final Color surfaceRaised;
   final Color surfaceFloating;
   final Color primary;
+  final Color primaryContainer;
   final Color onPrimary;
   final Color accent;
   final Color text;
@@ -191,8 +257,29 @@ class OpticalThemeData {
   final Color statusBusy;
   final Color statusIdle;
   final Color statusError;
+  final Color terminalBg;
+  final Color terminalFg;
+  final List<Color> ansiColors;
   final double cornerRadius;
+  final int surfaceOpacityPercent;
+  final int terminalScrimAlpha;
+  final String? backgroundUri;
+  final String? backgroundFilePath;
   final String? fontFamily;
+
+  bool get hasWallpaper =>
+      (backgroundFilePath != null && backgroundFilePath!.isNotEmpty) ||
+      (backgroundUri != null && backgroundUri!.isNotEmpty);
+
+  /// Surface color adjusted by user's surfaceOpacityPercent while honoring
+  /// readability over solid vs wallpaper backdrops.
+  Color effectiveCardSurface({bool hasBackdropArtwork = false}) {
+    if (surfaceOpacityPercent >= 100) return surface;
+    final alpha = hasBackdropArtwork
+        ? (surfaceOpacityPercent / 100.0).clamp(0.55, 1.0)
+        : (surfaceOpacityPercent / 100.0).clamp(0.78, 1.0);
+    return surface.withValues(alpha: alpha);
+  }
 
   Color statusColor(InstanceStatus status) => switch (status) {
     InstanceStatus.running => statusRunning,
@@ -212,7 +299,7 @@ class OpticalThemeData {
       secondary: accent,
       onSecondary: onPrimary,
       error: statusError,
-      onError: isDark ? const Color(0xFF2B0B0B) : Colors.white,
+      onError: isDark ? const Color(0xFF410E0B) : Colors.white,
       surface: surface,
       onSurface: text,
       surfaceContainerHighest: surfaceRaised,
@@ -226,6 +313,22 @@ class OpticalThemeData {
       scaffoldBackgroundColor: background,
       fontFamily: fontFamily,
       focusColor: focusRing.withValues(alpha: 0.25),
+      sliderTheme: SliderThemeData(
+        activeTrackColor: primary,
+        inactiveTrackColor: surfaceRaised,
+        thumbColor: primary,
+        overlayColor: primary.withValues(alpha: 0.14),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return onPrimary;
+          return textDim;
+        }),
+        trackColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return primary;
+          return surfaceRaised;
+        }),
+      ),
       textTheme: TextTheme(
         headlineSmall: TextStyle(
           color: text,
@@ -240,32 +343,8 @@ class OpticalThemeData {
     );
   }
 
-  static double contrastRatio(Color fg, Color bg) {
-    final l1 = fg.computeLuminance();
-    final l2 = bg.computeLuminance();
-    final lighter = l1 > l2 ? l1 : l2;
-    final darker = l1 > l2 ? l2 : l1;
-    return (lighter + 0.05) / (darker + 0.05);
-  }
-
-  static Color _ensureReadable(
-    Color candidate,
-    Color background,
-    bool isDark, {
-    double minRatio = 7.0,
-  }) {
-    if (contrastRatio(candidate, background) >= minRatio) {
-      return candidate;
-    }
-    final target = isDark ? const Color(0xFFF8FAFC) : const Color(0xFF0F172A);
-    for (var step = 1; step <= 10; step++) {
-      final blended = Color.lerp(candidate, target, step / 10.0)!;
-      if (contrastRatio(blended, background) >= minRatio) {
-        return blended;
-      }
-    }
-    return target;
-  }
+  static double contrastRatio(Color fg, Color bg) =>
+      OrchestellaColorMath.contrastArgb(fg.toARGB32(), bg.toARGB32());
 }
 
 class OpticalTheme extends InheritedWidget {

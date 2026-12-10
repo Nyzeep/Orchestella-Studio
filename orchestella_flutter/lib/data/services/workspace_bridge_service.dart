@@ -20,11 +20,36 @@ abstract class WorkspaceBridgeService {
 
   Future<CommandResult> openLegacyRoute(String routeKey);
 
+  Future<WorkspaceSnapshot> setThemeId(String themeId);
+
   Future<WorkspaceSnapshot> setThemeMode(ThemeModeValue mode);
 
   Future<WorkspaceSnapshot> setGlassMode(GlassModeValue mode);
 
   Future<WorkspaceSnapshot> setPureBlack(bool enabled);
+
+  Future<WorkspaceSnapshot> setCustomAccent(int? argb);
+
+  Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent);
+
+  Future<WorkspaceSnapshot> setCornerRadiusDp(int dp);
+
+  Future<WorkspaceSnapshot> setFontChoice(String choice);
+
+  Future<WorkspaceSnapshot> setTerminalScrimAlpha(int alpha);
+
+  Future<WorkspaceSnapshot> setCursorBlink(bool enabled);
+
+  Future<WorkspaceSnapshot> saveCustomSlot(
+    CustomThemeSlotData slot,
+    bool applyImmediately,
+  );
+
+  Future<WorkspaceSnapshot> clearCustomSlot(int slotIndex);
+
+  Future<CommandResult> pickBackgroundWallpaper();
+
+  Future<WorkspaceSnapshot> clearBackgroundWallpaper();
 
   Future<ThemeExportResult> exportThemeJson();
 
@@ -108,6 +133,10 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   );
 
   @override
+  Future<WorkspaceSnapshot> setThemeId(String themeId) =>
+      _hostApi.setThemeId(themeId);
+
+  @override
   Future<WorkspaceSnapshot> setThemeMode(ThemeModeValue mode) =>
       _hostApi.setThemeMode(mode);
 
@@ -118,6 +147,50 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   @override
   Future<WorkspaceSnapshot> setPureBlack(bool enabled) =>
       _hostApi.setPureBlack(enabled);
+
+  @override
+  Future<WorkspaceSnapshot> setCustomAccent(int? argb) =>
+      _hostApi.setCustomAccent(argb);
+
+  @override
+  Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent) =>
+      _hostApi.setSurfaceOpacityPercent(percent);
+
+  @override
+  Future<WorkspaceSnapshot> setCornerRadiusDp(int dp) =>
+      _hostApi.setCornerRadiusDp(dp);
+
+  @override
+  Future<WorkspaceSnapshot> setFontChoice(String choice) =>
+      _hostApi.setFontChoice(choice);
+
+  @override
+  Future<WorkspaceSnapshot> setTerminalScrimAlpha(int alpha) =>
+      _hostApi.setTerminalScrimAlpha(alpha);
+
+  @override
+  Future<WorkspaceSnapshot> setCursorBlink(bool enabled) =>
+      _hostApi.setCursorBlink(enabled);
+
+  @override
+  Future<WorkspaceSnapshot> saveCustomSlot(
+    CustomThemeSlotData slot,
+    bool applyImmediately,
+  ) => _hostApi.saveCustomSlot(slot, applyImmediately);
+
+  @override
+  Future<WorkspaceSnapshot> clearCustomSlot(int slotIndex) =>
+      _hostApi.clearCustomSlot(slotIndex);
+
+  @override
+  Future<CommandResult> pickBackgroundWallpaper() => _guardCommand(
+    requestId: 'theme:pick_wallpaper',
+    action: _hostApi.pickBackgroundWallpaper,
+  );
+
+  @override
+  Future<WorkspaceSnapshot> clearBackgroundWallpaper() =>
+      _hostApi.clearBackgroundWallpaper();
 
   @override
   Future<ThemeExportResult> exportThemeJson() => _hostApi.exportThemeJson();

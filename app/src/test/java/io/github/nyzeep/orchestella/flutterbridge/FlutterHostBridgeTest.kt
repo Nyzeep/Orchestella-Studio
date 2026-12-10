@@ -479,4 +479,76 @@ class FlutterHostBridgeTest {
         port.records[0] = port.records[0].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
         assertNull(controller.refreshWorkspace().pendingCommand)
     }
+
+    @Test
+    fun themeStudioBridgeMutationsPersistToThemeStoreAndSettingsManager() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val controller = FlutterWorkspaceController(FakeHostPort(), settings, themeStore)
+
+        // Default flagship preset resolves to mascot-dark under dark system mode with 16 ANSI colors
+        val initial = controller.getWorkspaceSnapshot()
+        assertEquals("mascot-dark", initial.theme.themeId)
+        assertEquals(16, initial.theme.ansiColors.size)
+
+        // Switch preset -> persisted in ThemeStore
+        val everforestSnap = controller.setThemeId("everforest")
+        assertEquals("everforest", themeStore.themeId())
+        assertEquals("everforest", everforestSnap.theme.themeId)
+
+        // Custom accent, opacity, corner radius, font, scrim, cursor blink
+        val accentSnap = controller.setCustomAccent(0xFF9B87C4L)
+        assertEquals(0xFF9B87C4.toInt(), themeStore.customAccent())
+        assertEquals(0xFF9B87C4L, accentSnap.theme.customAccentArgb)
+
+        val opacitySnap = controller.setSurfaceOpacityPercent(82L)
+        assertEquals(82, themeStore.uiSurfaceOpacityPercent())
+        assertEquals(82L, opacitySnap.theme.surfaceOpacityPercent)
+
+        val cornerSnap = controller.setCornerRadiusDp(20L)
+        assertEquals(20, themeStore.cornerRadiusDp())
+        assertEquals(20L, cornerSnap.theme.cornerRadiusDp)
+
+        val fontSnap = controller.setFontChoice("mono")
+        assertEquals("mono", themeStore.uiFontChoice())
+        assertEquals("mono", fontSnap.theme.fontChoice)
+
+        val scrimSnap = controller.setTerminalScrimAlpha(140L)
+        assertEquals(140, themeStore.terminalScrimAlpha())
+        assertEquals(140L, scrimSnap.theme.terminalScrimAlpha)
+
+        val blinkSnap = controller.setCursorBlink(false)
+        assertFalse(settings.isTerminalCursorBlinkEnabled)
+        assertFalse(blinkSnap.theme.cursorBlink)
+
+        // Save custom slot 0 & apply immediately -> resolves custom:1
+        val slot = CustomThemeSlotData(
+            slotIndex = 0L,
+            name = "Lavender Lab",
+            isDark = true,
+            backgroundArgb = 0xFF0E0C12L,
+            surfaceArgb = 0xFF1A1620L,
+            primaryArgb = 0xFF9B87C4L,
+            accentArgb = 0xFFB9A6DCL,
+            textArgb = 0xFFEFEAF5L,
+            textDimArgb = 0xFFA79FB5L,
+            terminalBgArgb = 0xFF0B0910L,
+            terminalFgArgb = 0xFFEFEAF5L,
+        )
+        val slotSnap = controller.saveCustomSlot(slot, true)
+        assertEquals("custom:1", themeStore.themeId())
+        assertEquals("Lavender Lab", themeStore.customSlot(0)?.name)
+        assertEquals("custom:1", slotSnap.theme.themeId)
+
+        // Clear active custom slot -> falls back safely to catalog default
+        val clearedSnap = controller.clearCustomSlot(0L)
+        assertNull(themeStore.customSlot(0))
+        assertTrue(clearedSnap.theme.themeId.startsWith("mascot-"))
+
+        // Clear background wallpaper
+        themeStore.setBackgroundUri("content://com.orchestella.test/wall.png")
+        val clearedBg = controller.clearBackgroundWallpaper()
+        assertNull(themeStore.backgroundUri())
+        assertNull(clearedBg.theme.backgroundUri)
+    }
 }

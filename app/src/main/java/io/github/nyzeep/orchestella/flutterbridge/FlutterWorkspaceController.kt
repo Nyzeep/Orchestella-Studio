@@ -3,7 +3,9 @@ package io.github.nyzeep.orchestella.flutterbridge
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
+import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
+import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -23,6 +25,12 @@ interface WorkspaceHostPort {
     fun launchNativeTerminal(record: HostInstanceRecord): HostActionOutcome
     fun launchNativeDesktop(record: HostInstanceRecord): HostActionOutcome
     fun openLegacyRoute(routeKey: String): HostActionOutcome
+    fun pickBackgroundWallpaper(): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "PICKER_UNAVAILABLE",
+        message = "当前宿主不支持壁纸选择器",
+    )
+    fun resolveWallpaperFilePath(uriString: String?): String? = null
     fun recommendationSummary(): Pair<String?, String?> = Pair(null, null)
 }
 
@@ -380,6 +388,11 @@ class FlutterWorkspaceController(
         )
     }
 
+    override fun setThemeId(themeId: String): WorkspaceSnapshot {
+        themeStore.setThemeId(themeId)
+        return buildAndPublishSnapshot()
+    }
+
     override fun setThemeMode(mode: ThemeModeValue): WorkspaceSnapshot {
         val storeMode = when (mode) {
             ThemeModeValue.SYSTEM -> ThemeStore.Mode.SYSTEM
@@ -392,17 +405,105 @@ class FlutterWorkspaceController(
     }
 
     override fun setGlassMode(mode: GlassModeValue): WorkspaceSnapshot {
-        val raw = when (mode) {
-            GlassModeValue.OFF -> "off"
-            GlassModeValue.AUTO -> "auto"
-            GlassModeValue.ALWAYS -> "always"
+        val (rawMode, rawLevel) = when (mode) {
+            GlassModeValue.OFF -> "off" to "none"
+            GlassModeValue.AUTO -> "auto" to "standard"
+            GlassModeValue.ALWAYS -> "always" to "ultra"
         }
-        themeStore.setUiGlassMode(raw)
+        themeStore.setUiGlassMode(rawMode)
+        themeStore.setUiGlassLevel(rawLevel)
         return buildAndPublishSnapshot()
     }
 
     override fun setPureBlack(enabled: Boolean): WorkspaceSnapshot {
         themeStore.setUiPureBlack(enabled)
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setCustomAccent(argb: Long?): WorkspaceSnapshot {
+        themeStore.setCustomAccent(argb?.toInt())
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setSurfaceOpacityPercent(percent: Long): WorkspaceSnapshot {
+        themeStore.setUiSurfaceOpacityPercent(percent.toInt())
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setCornerRadiusDp(dp: Long): WorkspaceSnapshot {
+        themeStore.setCornerRadiusDp(dp.toInt())
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setFontChoice(choice: String): WorkspaceSnapshot {
+        themeStore.setUiFontChoice(choice)
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setTerminalScrimAlpha(alpha: Long): WorkspaceSnapshot {
+        themeStore.setTerminalScrimAlpha(alpha.toInt())
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setCursorBlink(enabled: Boolean): WorkspaceSnapshot {
+        settingsManager.isTerminalCursorBlinkEnabled = enabled
+        return buildAndPublishSnapshot()
+    }
+
+    override fun saveCustomSlot(slot: CustomThemeSlotData, applyImmediately: Boolean): WorkspaceSnapshot {
+        val index = slot.slotIndex.toInt()
+        if (index in 0 until CustomThemeSlot.SLOT_COUNT) {
+            themeStore.setCustomSlot(
+                index,
+                CustomThemeSlot(
+                    name = slot.name.trim().ifEmpty { "自定义 ${index + 1}" },
+                    isDark = slot.isDark,
+                    background = slot.backgroundArgb.toInt(),
+                    surface = slot.surfaceArgb.toInt(),
+                    primary = slot.primaryArgb.toInt(),
+                    accent = slot.accentArgb.toInt(),
+                    text = slot.textArgb.toInt(),
+                    textDim = slot.textDimArgb.toInt(),
+                    terminalBackground = slot.terminalBgArgb.toInt(),
+                    terminalForeground = slot.terminalFgArgb.toInt(),
+                ),
+            )
+            if (applyImmediately) {
+                themeStore.setThemeId("${CustomThemeSlot.ID_PREFIX}${index + 1}")
+            }
+        }
+        return buildAndPublishSnapshot()
+    }
+
+    override fun clearCustomSlot(slotIndex: Long): WorkspaceSnapshot {
+        val index = slotIndex.toInt()
+        if (index in 0 until CustomThemeSlot.SLOT_COUNT) {
+            themeStore.setCustomSlot(index, null)
+            if (themeStore.themeId() == "${CustomThemeSlot.ID_PREFIX}${index + 1}") {
+                themeStore.setThemeId(ThemeCatalog.default.id)
+            }
+        }
+        return buildAndPublishSnapshot()
+    }
+
+    override fun pickBackgroundWallpaper(): CommandResult {
+        val outcome = hostPort.pickBackgroundWallpaper()
+        return CommandResult(
+            requestId = "theme:pick_wallpaper",
+            status = when {
+                outcome.completed -> CommandStatus.COMPLETED
+                outcome.accepted -> CommandStatus.ACCEPTED
+                else -> CommandStatus.FAILED
+            },
+            resultingVersion = versionCounter.get(),
+            errorCode = outcome.errorCode,
+            message = outcome.message,
+            retryable = outcome.retryable,
+        )
+    }
+
+    override fun clearBackgroundWallpaper(): WorkspaceSnapshot {
+        themeStore.setBackgroundUri(null)
         return buildAndPublishSnapshot()
     }
 
@@ -534,6 +635,26 @@ class FlutterWorkspaceController(
             ThemeStore.Mode.FIXED -> ThemeModeValue.FIXED
         }
 
+        val bgUri = themeStore.backgroundUri()
+        val bgPath = hostPort.resolveWallpaperFilePath(bgUri)
+        val slots = themeStore.customSlots().mapIndexed { idx, slot ->
+            slot?.let {
+                CustomThemeSlotData(
+                    slotIndex = idx.toLong(),
+                    name = it.name,
+                    isDark = it.isDark,
+                    backgroundArgb = it.background.toLong() and 0xFFFFFFFFL,
+                    surfaceArgb = it.surface.toLong() and 0xFFFFFFFFL,
+                    primaryArgb = it.primary.toLong() and 0xFFFFFFFFL,
+                    accentArgb = it.accent.toLong() and 0xFFFFFFFFL,
+                    textArgb = it.text.toLong() and 0xFFFFFFFFL,
+                    textDimArgb = it.textDim.toLong() and 0xFFFFFFFFL,
+                    terminalBgArgb = it.terminalBackground.toLong() and 0xFFFFFFFFL,
+                    terminalFgArgb = it.terminalForeground.toLong() and 0xFFFFFFFFL,
+                )
+            }
+        }
+
         return ThemeTokens(
             themeId = appTheme.id,
             mode = modeValue,
@@ -556,6 +677,14 @@ class FlutterWorkspaceController(
             textDimArgb = oe3.onSurfaceVariant.toLong() and 0xFFFFFFFFL,
             terminalBgArgb = appTheme.terminalBackground.toLong() and 0xFFFFFFFFL,
             terminalFgArgb = appTheme.terminalForeground.toLong() and 0xFFFFFFFFL,
+            customAccentArgb = themeStore.customAccent()?.let { it.toLong() and 0xFFFFFFFFL },
+            customTextArgb = themeStore.customText()?.let { it.toLong() and 0xFFFFFFFFL },
+            backgroundUri = bgUri,
+            backgroundFilePath = bgPath,
+            terminalScrimAlpha = themeStore.terminalScrimAlpha().toLong(),
+            cursorBlink = settingsManager.isTerminalCursorBlinkEnabled,
+            customSlots = slots,
+            ansiColors = appTheme.ansi.map { it.toLong() and 0xFFFFFFFFL },
         )
     }
 

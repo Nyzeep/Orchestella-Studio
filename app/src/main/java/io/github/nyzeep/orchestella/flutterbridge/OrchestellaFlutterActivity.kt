@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -47,6 +48,17 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     private val themeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         scheduleBackgroundRefresh()
+    }
+
+    private val pickWallpaperLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
+        ensureHostStoresInitialized(null)
+        if (themeStore.persistBackgroundPermission(this, uri)) {
+            themeStore.setBackgroundUri(uri.toString())
+            scheduleBackgroundRefresh()
+        }
     }
 
     private val periodicRefreshRunnable = object : Runnable {
@@ -104,6 +116,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             instanceStore = instanceStore,
             onStartRequested = ::delegateInstanceStart,
             onStopRequested = ::delegateInstanceStop,
+            onPickWallpaperRequested = ::launchWallpaperPicker,
         )
         val controller = FlutterWorkspaceController(
             hostPort = port,
@@ -180,6 +193,24 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             }
         } catch (_: Exception) {
             // Executor shutting down during Activity destroy.
+        }
+    }
+
+    private fun launchWallpaperPicker(): HostActionOutcome {
+        return try {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    pickWallpaperLauncher.launch(arrayOf("image/*"))
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开系统图片选择器")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "PICKER_LAUNCH_FAILED",
+                message = ex.message ?: "无法打开系统壁纸选择器",
+                retryable = true,
+            )
         }
     }
 

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../data/repositories/workspace_repository.dart';
+import '../../core/backdrop/optical_dot_matrix_backdrop.dart';
 import '../../core/glass/optical_glass_tier.dart';
 import '../../core/theme/optical_tokens.dart';
 
@@ -16,6 +17,21 @@ class WorkstationViewModel extends ChangeNotifier {
 
   bool _detailSheetOpen = false;
   bool get detailSheetOpen => _detailSheetOpen;
+
+  bool _themeStudioOpen = false;
+  bool get themeStudioOpen => _themeStudioOpen;
+
+  OpticalBackdropMode _backdropMode = OpticalBackdropMode.dotMatrix;
+  OpticalBackdropMode get backdropMode => _backdropMode;
+
+  double _wallpaperBlurSigma = 0.0;
+  double get wallpaperBlurSigma => _wallpaperBlurSigma;
+
+  bool _gpuRefractionEnabled = true;
+  bool get gpuRefractionEnabled => _gpuRefractionEnabled;
+
+  bool _elasticMotionEnabled = true;
+  bool get elasticMotionEnabled => _elasticMotionEnabled;
 
   OpticalGlassTier? _localGlassTierOverride;
   OpticalGlassTier? get localGlassTierOverride => _localGlassTierOverride;
@@ -64,11 +80,13 @@ class WorkstationViewModel extends ChangeNotifier {
           .length ??
       0;
 
-  bool get reduceMotion => snapshot?.capabilities.reduceMotion ?? false;
+  bool get reduceMotion =>
+      !_elasticMotionEnabled || (snapshot?.capabilities.reduceMotion ?? false);
   bool get reduceTransparency =>
       snapshot?.capabilities.reduceTransparency ?? false;
   bool get highContrast => snapshot?.capabilities.highContrast ?? false;
   bool get lowRamDevice => snapshot?.capabilities.lowRamDevice ?? false;
+  ThemeTokens? get themeTokens => snapshot?.theme;
 
   /// Only true when the selected active instance is genuinely running per
   /// Android host truth (never during starting/stopped/disconnected/error).
@@ -161,12 +179,103 @@ class WorkstationViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  void openThemeStudio() {
+    if (!_themeStudioOpen) {
+      _detailSheetOpen = false;
+      _themeStudioOpen = true;
+      notifyListeners();
+    }
+  }
+
+  void closeThemeStudio() {
+    if (_themeStudioOpen) {
+      _themeStudioOpen = false;
+      notifyListeners();
+    }
+  }
+
+  void setBackdropMode(OpticalBackdropMode mode) {
+    if (_backdropMode != mode) {
+      _backdropMode = mode;
+      notifyListeners();
+    }
+  }
+
+  void setWallpaperBlurSigma(double sigma) {
+    final clamped = sigma.clamp(0.0, 20.0);
+    if ((_wallpaperBlurSigma - clamped).abs() > 0.05) {
+      _wallpaperBlurSigma = clamped;
+      notifyListeners();
+    }
+  }
+
+  void setGpuRefractionEnabled(bool enabled) {
+    if (_gpuRefractionEnabled != enabled) {
+      _gpuRefractionEnabled = enabled;
+      notifyListeners();
+    }
+  }
+
+  void setElasticMotionEnabled(bool enabled) {
+    if (_elasticMotionEnabled != enabled) {
+      _elasticMotionEnabled = enabled;
+      notifyListeners();
+    }
+  }
+
   void setLocalGlassTierOverride(OpticalGlassTier? tier) {
     if (_localGlassTierOverride != tier) {
       _localGlassTierOverride = tier;
       notifyListeners();
     }
   }
+
+  // --- Theme & Material Studio mutations (backed by Android ThemeStore) ---
+
+  Future<void> setThemeId(String themeId) => _repository.setThemeId(themeId);
+
+  Future<void> setThemeMode(ThemeModeValue mode) =>
+      _repository.setThemeMode(mode);
+
+  Future<void> setGlassMode(GlassModeValue mode) =>
+      _repository.setGlassMode(mode);
+
+  Future<void> setPureBlack(bool enabled) => _repository.setPureBlack(enabled);
+
+  Future<void> setCustomAccent(int? argb) => _repository.setCustomAccent(argb);
+
+  Future<void> setSurfaceOpacityPercent(int percent) =>
+      _repository.setSurfaceOpacityPercent(percent);
+
+  Future<void> setCornerRadiusDp(int dp) => _repository.setCornerRadiusDp(dp);
+
+  Future<void> setFontChoice(String choice) =>
+      _repository.setFontChoice(choice);
+
+  Future<void> setTerminalScrimAlpha(int alpha) =>
+      _repository.setTerminalScrimAlpha(alpha);
+
+  Future<void> setCursorBlink(bool enabled) =>
+      _repository.setCursorBlink(enabled);
+
+  Future<void> saveCustomSlot(
+    CustomThemeSlotData slot, {
+    bool applyImmediately = true,
+  }) => _repository.saveCustomSlot(slot, applyImmediately: applyImmediately);
+
+  Future<void> clearCustomSlot(int slotIndex) =>
+      _repository.clearCustomSlot(slotIndex);
+
+  Future<CommandResult> pickBackgroundWallpaper() =>
+      _repository.pickBackgroundWallpaper();
+
+  Future<void> clearBackgroundWallpaper() =>
+      _repository.clearBackgroundWallpaper();
+
+  Future<ThemeExportResult> exportThemeJson() => _repository.exportThemeJson();
+
+  Future<ThemeImportResult> importThemeJson(String jsonPayload) =>
+      _repository.importThemeJson(jsonPayload);
 
   void _onRepositoryChanged() {
     notifyListeners();
