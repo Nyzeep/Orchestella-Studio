@@ -11,6 +11,8 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -59,6 +61,10 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -401,21 +407,10 @@ fun Oe3NavBar(
                     }
                 }
             }
+            val focusRequesters = remember(tabs.size) { List(tabs.size) { FocusRequester() } }
             Row(
                 modifier = Modifier
                     .then(scrubModifier)
-                    .onPreviewKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        val step = when (event.key) {
-                            Key.DirectionLeft -> if (sign > 0f) -1 else 1
-                            Key.DirectionRight -> if (sign > 0f) 1 else -1
-                            else -> 0
-                        }
-                        if (step == 0) return@onPreviewKeyEvent false
-                        val next = (selectedIndex + step).coerceIn(tabs.indices)
-                        if (next != selectedIndex) onSelect(tabs[next])
-                        true
-                    }
                     .then(
                         if (fixed) {
                             Modifier
@@ -427,13 +422,18 @@ fun Oe3NavBar(
                                 .padding(Oe3Sizes.navPadding)
                         },
                     )
-                    .selectableGroup(),
+                    .selectableGroup()
+                    .focusGroup(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
                     val isSelected = index == selectedIndex
                     val interaction = remember { MutableInteractionSource() }
                     val pressed by interaction.collectIsPressedAsState()
+                    var focused by remember { mutableStateOf(false) }
+                    val focusRingColor = remember(colors.primary, colors.surfaceFloating) {
+                        Color(ThemeColors.readable(colors.primary, colors.surfaceFloating, 3.0))
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -442,6 +442,30 @@ fun Oe3NavBar(
                                 minWidth = Oe3Sizes.minTouchTarget,
                                 minHeight = Oe3Sizes.minTouchTarget,
                             )
+                            .focusRequester(focusRequesters[index])
+                            .onFocusChanged { focused = it.isFocused }
+                            .onPreviewKeyEvent { event ->
+                                val step = when (event.key) {
+                                    Key.DirectionLeft -> if (sign > 0f) -1 else 1
+                                    Key.DirectionRight -> if (sign > 0f) 1 else -1
+                                    else -> return@onPreviewKeyEvent false
+                                }
+                                if (event.type == KeyEventType.KeyDown) {
+                                    val next = (index + step).coerceIn(tabs.indices)
+                                    if (next != index) {
+                                        focusRequesters[next].requestFocus()
+                                        onSelect(tabs[next])
+                                    }
+                                }
+                                true
+                            }
+                            .drawBehind {
+                                if (focused) {
+                                    val outline = Oe3Shapes.pill.createOutline(size, layoutDirection, this)
+                                    drawOutline(outline, SolidColor(focusRingColor), style = Stroke(2.dp.toPx()))
+                                }
+                            }
+                            .focusable()
                             .selectable(
                                 selected = isSelected,
                                 role = Role.Tab,

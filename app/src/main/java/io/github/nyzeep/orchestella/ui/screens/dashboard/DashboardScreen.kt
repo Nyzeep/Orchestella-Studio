@@ -644,7 +644,7 @@ private fun WorkstationStatusRibbon(state: DashboardUiState) {
             .clip(shape)
             .background(fill.oe3Color())
             .oe3OpticalSurfaceRim(shape, info.isDark, info.pureBlack)
-            .padding(horizontal = Oe3Spacing.md, vertical = Oe3Spacing.xs),
+            .padding(horizontal = Oe3Spacing.md, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
     ) {
@@ -857,7 +857,7 @@ private fun LiveSessionContinuityDock(instance: DashboardInstanceUi, actions: Da
                 }
             }
             Oe3RuntimeIdentityBadge(identity = instance.runtimeIdentity, emphasized = false, inlineStrip = true)
-            Oe3Divider()
+            Oe3Divider(startIndent = 0.dp, endIndent = 0.dp)
             if (canAttach || quickStart) {
                 OeWorkspaceControlCapsule(modifier = Modifier.fillMaxWidth()) {
                     Oe3Button(
@@ -913,7 +913,7 @@ private fun StorageCard(state: DashboardStorageUi, onOpenSettings: () -> Unit) {
             .fillMaxWidth()
             .oe3OpticalSurfaceRim(cardShape, info.isDark, info.pureBlack),
         shape = cardShape,
-        contentPadding = PaddingValues(horizontal = Oe3Spacing.md, vertical = Oe3Spacing.sm),
+        contentPadding = PaddingValues(start = Oe3Spacing.md, end = Oe3Spacing.md, top = Oe3Spacing.xs, bottom = Oe3Spacing.sm),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -987,7 +987,7 @@ private fun MetricsGroup(state: DashboardUiState) {
             .fillMaxWidth()
             .oe3OpticalSurfaceRim(cardShape, info.isDark, info.pureBlack),
         shape = cardShape,
-        contentPadding = PaddingValues(Oe3Spacing.md),
+        contentPadding = PaddingValues(horizontal = Oe3Spacing.md, vertical = Oe3Spacing.sm),
     ) {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
@@ -1013,7 +1013,7 @@ private fun MetricsGroup(state: DashboardUiState) {
                 )
             }
         }
-        Spacer(Modifier.height(Oe3Spacing.sm))
+        Spacer(Modifier.height(Oe3Spacing.xs))
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val twoColumns = maxWidth >= minTwoColumnWidth
             // Divide whole pixels so two equal tiles and the gap fit an odd-width pane.
@@ -1181,6 +1181,7 @@ private fun RecentCard(state: DashboardUiState, onOpenInstance: (String) -> Unit
                     showDivider = index < state.recent.lastIndex,
                 )
             }
+            Spacer(Modifier.height(Oe3Spacing.sm))
         }
     }
 }
