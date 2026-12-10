@@ -1,9 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/icons/orchestella_icon_assets.g.dart';
+import '../../../core/icons/orchestella_icons.dart';
 import '../../../core/theme/optical_tokens.dart';
 
-/// Compact top workstation status ribbon without nested box noise.
-/// Compact visual tool buttons keep >= 48dp touch targets.
+/// Minimal-chrome precision workstation header ribbon combining Orchestella
+/// `after-v2` status capsule + `Ref-01/07/08` borderless instrument controls.
+/// Every compact icon button retains a true >= 48x48dp touch target.
 class WorkstationStatusRibbon extends StatelessWidget {
   const WorkstationStatusRibbon({
     super.key,
@@ -13,6 +16,7 @@ class WorkstationStatusRibbon extends StatelessWidget {
     required this.isConnected,
     required this.isRefreshing,
     required this.onRefresh,
+    required this.onOpenThemeStudio,
     required this.onOpenLegacyShell,
     this.compact = false,
   });
@@ -23,6 +27,7 @@ class WorkstationStatusRibbon extends StatelessWidget {
   final bool isConnected;
   final bool isRefreshing;
   final VoidCallback onRefresh;
+  final VoidCallback onOpenThemeStudio;
   final VoidCallback onOpenLegacyShell;
   final bool compact;
 
@@ -33,28 +38,35 @@ class WorkstationStatusRibbon extends StatelessWidget {
     final dotColor = !isConnected
         ? theme.statusError
         : runningCount > 0
-        ? theme.statusRunning
+        ? theme.primary
         : theme.statusIdle;
 
     final subtitle = !isConnected
         ? '宿主连接已中断'
-        : '$instanceCount 实例 · $runningCount 运行中'
+        : '$instanceCount 个实例 · $runningCount 运行中'
               '${activeEngineLabel != null ? ' · $activeEngineLabel' : ''}';
 
     final actions = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         _CompactOpticalIconButton(
+          key: const ValueKey('workstation_theme_studio_btn'),
+          tooltip: '主题与材质工作室',
+          assetPath: OrchestellaIconAssets.icOePalette,
+          accented: true,
+          onPressed: onOpenThemeStudio,
+        ),
+        _CompactOpticalIconButton(
           key: const ValueKey('workstation_refresh_btn'),
           tooltip: '刷新工作站状态',
-          icon: isRefreshing ? Icons.sync : Icons.refresh_rounded,
+          assetPath: OrchestellaIconAssets.icOeRefresh,
+          spinning: isRefreshing,
           onPressed: onRefresh,
         ),
-        const SizedBox(width: 4),
         _CompactOpticalIconButton(
           key: const ValueKey('workstation_legacy_shell_btn'),
           tooltip: '切换旧版工作站壳层',
-          icon: Icons.layers_outlined,
+          assetPath: OrchestellaIconAssets.icOeTools,
           onPressed: onOpenLegacyShell,
         ),
       ],
@@ -63,98 +75,104 @@ class WorkstationStatusRibbon extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final largeNarrow = textScale >= 1.5 && constraints.maxWidth < 360;
-        final titleStyle = Theme.of(context).textTheme.titleMedium?.copyWith(
+        final titleStyle = Theme.of(context).textTheme.headlineSmall?.copyWith(
           color: theme.text,
           fontWeight: FontWeight.w700,
-          letterSpacing: -0.2,
-          fontSize: largeNarrow ? 14 : null,
+          letterSpacing: -0.4,
+          fontSize: largeNarrow ? 16 : (compact ? 18 : 24),
           height: 1.15,
         );
-        final subStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
+        final statusStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
           color: !isConnected ? theme.statusError : theme.textDim,
-          fontSize: largeNarrow ? 11 : null,
+          fontSize: largeNarrow ? 11 : 12.5,
           height: 1.2,
           fontFeatures: const [FontFeature.tabularFigures()],
         );
 
-        if (largeNarrow) {
+        final statusPill = Container(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 10 : 12,
+            vertical: compact ? 5 : 7,
+          ),
+          decoration: BoxDecoration(
+            color: !isConnected
+                ? theme.statusError.withValues(alpha: 0.14)
+                : theme.surface.withValues(alpha: theme.isDark ? 0.88 : 0.92),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: !isConnected
+                  ? theme.statusError.withValues(alpha: 0.40)
+                  : theme.rimBorder,
+              width: 1,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(subtitle, style: statusStyle, softWrap: true),
+              ),
+            ],
+          ),
+        );
+
+        if (compact) {
           return Semantics(
             header: true,
-            label: 'Orchestella 工作站，$subtitle',
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
+            label: '工作站，$subtitle',
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: dotColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'Orchestella',
-                        style: titleStyle,
-                        softWrap: false,
-                        overflow: TextOverflow.fade,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    actions,
-                  ],
+                Text('工作站', style: titleStyle),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: statusPill,
+                  ),
                 ),
-                Text(subtitle, style: subStyle, softWrap: true),
+                const SizedBox(width: 6),
+                actions,
               ],
             ),
           );
         }
 
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Expanded(
-              child: Semantics(
-                header: true,
-                label: 'Orchestella 工作站，$subtitle',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: dotColor,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Flexible(
-                          child: Text(
-                            'Orchestella 工作站',
-                            style: titleStyle,
-                            softWrap: true,
-                          ),
-                        ),
-                      ],
+        return Semantics(
+          header: true,
+          label: '工作站，$subtitle',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Text(
+                      largeNarrow ? '工作站' : '工作站',
+                      style: titleStyle,
+                      softWrap: false,
+                      overflow: TextOverflow.fade,
                     ),
-                    if (!compact) const SizedBox(height: 2),
-                    Text(subtitle, style: subStyle, softWrap: true),
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: 4),
+                  actions,
+                ],
               ),
-            ),
-            const SizedBox(width: 8),
-            actions,
-          ],
+              SizedBox(height: largeNarrow ? 4 : 8),
+              statusPill,
+            ],
+          ),
         );
       },
     );
@@ -165,17 +183,29 @@ class _CompactOpticalIconButton extends StatelessWidget {
   const _CompactOpticalIconButton({
     super.key,
     required this.tooltip,
-    required this.icon,
+    required this.assetPath,
     required this.onPressed,
+    this.accented = false,
+    this.spinning = false,
   });
 
   final String tooltip;
-  final IconData icon;
+  final String assetPath;
   final VoidCallback onPressed;
+  final bool accented;
+  final bool spinning;
 
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
+    final bg = accented
+        ? theme.primaryContainer
+        : theme.surface.withValues(alpha: theme.isDark ? 0.90 : 0.94);
+    final iconColor = accented ? theme.primary : theme.text;
+    final borderColor = accented
+        ? theme.primary.withValues(alpha: theme.isDark ? 0.36 : 0.28)
+        : theme.rimBorder;
+
     return Tooltip(
       message: tooltip,
       child: Semantics(
@@ -192,15 +222,23 @@ class _CompactOpticalIconButton extends StatelessWidget {
               height: 48,
               child: Center(
                 child: Container(
-                  width: 40,
-                  height: 40,
+                  width: 38,
+                  height: 38,
                   decoration: BoxDecoration(
-                    color: theme.surfaceRaised,
+                    color: bg,
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: theme.rimBorder, width: 1),
+                    border: Border.all(color: borderColor, width: 1),
                   ),
                   alignment: Alignment.center,
-                  child: Icon(icon, size: 20, color: theme.text),
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 180),
+                    opacity: spinning ? 0.55 : 1.0,
+                    child: OrchestellaIcon(
+                      assetPath,
+                      size: 19,
+                      color: iconColor,
+                    ),
+                  ),
                 ),
               ),
             ),

@@ -5,9 +5,14 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.Settings
+import java.io.File
+import java.io.FileOutputStream
 import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.DesktopLaunchIntent
@@ -35,6 +40,9 @@ class AndroidWorkspaceHostPort(
     private val instanceStore: InstanceLifecycle.FileStore,
     private val onStartRequested: (String) -> HostActionOutcome,
     private val onStopRequested: (String, Boolean) -> HostActionOutcome,
+    private val onPickWallpaperRequested: () -> HostActionOutcome = {
+        HostActionOutcome(accepted = false, errorCode = "PICKER_UNAVAILABLE", message = "未挂载系统壁纸选择器")
+    },
 ) : WorkspaceHostPort {
 
     private val appContext: Context = activity.applicationContext
@@ -244,6 +252,43 @@ class AndroidWorkspaceHostPort(
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         activity.startActivity(intent)
         return HostActionOutcome(accepted = true, completed = true)
+    }
+
+    override fun pickBackgroundWallpaper(): HostActionOutcome = onPickWallpaperRequested()
+
+    override fun resolveWallpaperFilePath(uriString: String?): String? {
+        if (uriString.isNullOrBlank() || !uriString.startsWith("content://")) return null
+        val hash = uriString.hashCode().toUInt().toString(16)
+        val cached = File(appContext.cacheDir, "orchestella_flutter_wallpaper_$hash.jpg")
+        if (cached.isFile && cached.length() > 0L) {
+            return cached.absolutePath
+        }
+        return try {
+            val uri = Uri.parse(uriString)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            appContext.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            var sample = 1
+            while (maxDim / sample > 1600) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = appContext.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return null
+            try {
+                FileOutputStream(cached).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                }
+            } finally {
+                bitmap.recycle()
+            }
+            cached.absolutePath
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override fun recommendationSummary(): Pair<String?, String?> {

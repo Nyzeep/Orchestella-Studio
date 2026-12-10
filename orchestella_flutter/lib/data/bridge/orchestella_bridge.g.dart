@@ -73,6 +73,97 @@ enum GlassModeValue { off, auto, always }
 
 enum GlassTierValue { full, light, solid }
 
+class CustomThemeSlotData {
+  CustomThemeSlotData({
+    required this.slotIndex,
+    required this.name,
+    required this.isDark,
+    required this.backgroundArgb,
+    required this.surfaceArgb,
+    required this.primaryArgb,
+    required this.accentArgb,
+    required this.textArgb,
+    required this.textDimArgb,
+    required this.terminalBgArgb,
+    required this.terminalFgArgb,
+  });
+
+  int slotIndex;
+
+  String name;
+
+  bool isDark;
+
+  int backgroundArgb;
+
+  int surfaceArgb;
+
+  int primaryArgb;
+
+  int accentArgb;
+
+  int textArgb;
+
+  int textDimArgb;
+
+  int terminalBgArgb;
+
+  int terminalFgArgb;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      slotIndex,
+      name,
+      isDark,
+      backgroundArgb,
+      surfaceArgb,
+      primaryArgb,
+      accentArgb,
+      textArgb,
+      textDimArgb,
+      terminalBgArgb,
+      terminalFgArgb,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static CustomThemeSlotData decode(Object result) {
+    result as List<Object?>;
+    return CustomThemeSlotData(
+      slotIndex: result[0]! as int,
+      name: result[1]! as String,
+      isDark: result[2]! as bool,
+      backgroundArgb: result[3]! as int,
+      surfaceArgb: result[4]! as int,
+      primaryArgb: result[5]! as int,
+      accentArgb: result[6]! as int,
+      textArgb: result[7]! as int,
+      textDimArgb: result[8]! as int,
+      terminalBgArgb: result[9]! as int,
+      terminalFgArgb: result[10]! as int,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! CustomThemeSlotData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
 class InstanceSummary {
   InstanceSummary({
     required this.id,
@@ -308,6 +399,14 @@ class ThemeTokens {
     required this.textDimArgb,
     required this.terminalBgArgb,
     required this.terminalFgArgb,
+    this.customAccentArgb,
+    this.customTextArgb,
+    this.backgroundUri,
+    this.backgroundFilePath,
+    required this.terminalScrimAlpha,
+    required this.cursorBlink,
+    required this.customSlots,
+    required this.ansiColors,
   });
 
   String themeId;
@@ -352,6 +451,22 @@ class ThemeTokens {
 
   int terminalFgArgb;
 
+  int? customAccentArgb;
+
+  int? customTextArgb;
+
+  String? backgroundUri;
+
+  String? backgroundFilePath;
+
+  int terminalScrimAlpha;
+
+  bool cursorBlink;
+
+  List<CustomThemeSlotData?> customSlots;
+
+  List<int> ansiColors;
+
   List<Object?> _toList() {
     return <Object?>[
       themeId,
@@ -375,6 +490,14 @@ class ThemeTokens {
       textDimArgb,
       terminalBgArgb,
       terminalFgArgb,
+      customAccentArgb,
+      customTextArgb,
+      backgroundUri,
+      backgroundFilePath,
+      terminalScrimAlpha,
+      cursorBlink,
+      customSlots,
+      ansiColors,
     ];
   }
 
@@ -406,6 +529,14 @@ class ThemeTokens {
       textDimArgb: result[18]! as int,
       terminalBgArgb: result[19]! as int,
       terminalFgArgb: result[20]! as int,
+      customAccentArgb: result[21] as int?,
+      customTextArgb: result[22] as int?,
+      backgroundUri: result[23] as String?,
+      backgroundFilePath: result[24] as String?,
+      terminalScrimAlpha: result[25]! as int,
+      cursorBlink: result[26]! as bool,
+      customSlots: (result[27] as List<Object?>?)!.cast<CustomThemeSlotData?>(),
+      ansiColors: (result[28] as List<Object?>?)!.cast<int>(),
     );
   }
 
@@ -906,38 +1037,41 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is GlassTierValue) {
       buffer.putUint8(133);
       writeValue(buffer, value.index);
-    } else if (value is InstanceSummary) {
+    } else if (value is CustomThemeSlotData) {
       buffer.putUint8(134);
       writeValue(buffer, value.encode());
-    } else if (value is TelemetrySnapshot) {
+    } else if (value is InstanceSummary) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeTokens) {
+    } else if (value is TelemetrySnapshot) {
       buffer.putUint8(136);
       writeValue(buffer, value.encode());
-    } else if (value is HostCapabilities) {
+    } else if (value is ThemeTokens) {
       buffer.putUint8(137);
       writeValue(buffer, value.encode());
-    } else if (value is BridgeError) {
+    } else if (value is HostCapabilities) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is PendingCommandInfo) {
+    } else if (value is BridgeError) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is WorkspaceSnapshot) {
+    } else if (value is PendingCommandInfo) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is CommandRequest) {
+    } else if (value is WorkspaceSnapshot) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is CommandResult) {
+    } else if (value is CommandRequest) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeExportResult) {
+    } else if (value is CommandResult) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeImportResult) {
+    } else if (value is ThemeExportResult) {
       buffer.putUint8(144);
+      writeValue(buffer, value.encode());
+    } else if (value is ThemeImportResult) {
+      buffer.putUint8(145);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -963,26 +1097,28 @@ class _PigeonCodec extends StandardMessageCodec {
         final int? value = readValue(buffer) as int?;
         return value == null ? null : GlassTierValue.values[value];
       case 134:
-        return InstanceSummary.decode(readValue(buffer)!);
+        return CustomThemeSlotData.decode(readValue(buffer)!);
       case 135:
-        return TelemetrySnapshot.decode(readValue(buffer)!);
+        return InstanceSummary.decode(readValue(buffer)!);
       case 136:
-        return ThemeTokens.decode(readValue(buffer)!);
+        return TelemetrySnapshot.decode(readValue(buffer)!);
       case 137:
-        return HostCapabilities.decode(readValue(buffer)!);
+        return ThemeTokens.decode(readValue(buffer)!);
       case 138:
-        return BridgeError.decode(readValue(buffer)!);
+        return HostCapabilities.decode(readValue(buffer)!);
       case 139:
-        return PendingCommandInfo.decode(readValue(buffer)!);
+        return BridgeError.decode(readValue(buffer)!);
       case 140:
-        return WorkspaceSnapshot.decode(readValue(buffer)!);
+        return PendingCommandInfo.decode(readValue(buffer)!);
       case 141:
-        return CommandRequest.decode(readValue(buffer)!);
+        return WorkspaceSnapshot.decode(readValue(buffer)!);
       case 142:
-        return CommandResult.decode(readValue(buffer)!);
+        return CommandRequest.decode(readValue(buffer)!);
       case 143:
-        return ThemeExportResult.decode(readValue(buffer)!);
+        return CommandResult.decode(readValue(buffer)!);
       case 144:
+        return ThemeExportResult.decode(readValue(buffer)!);
+      case 145:
         return ThemeImportResult.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -1259,6 +1395,38 @@ class OrchestellaHostApi {
     }
   }
 
+  Future<WorkspaceSnapshot> setThemeId(String themeId) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeId$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[themeId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
   Future<WorkspaceSnapshot> setThemeMode(ThemeModeValue mode) async {
     final String pigeonVar_channelName =
         'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeMode$pigeonVar_messageChannelSuffix';
@@ -1335,6 +1503,325 @@ class OrchestellaHostApi {
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
       <Object?>[enabled],
     );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setCustomAccent(int? argb) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCustomAccent$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[argb],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setSurfaceOpacityPercent$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[percent],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setCornerRadiusDp(int dp) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCornerRadiusDp$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[dp],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setFontChoice(String choice) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setFontChoice$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[choice],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setTerminalScrimAlpha(int alpha) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalScrimAlpha$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[alpha],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setCursorBlink(bool enabled) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCursorBlink$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[enabled],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> saveCustomSlot(
+    CustomThemeSlotData slot,
+    bool applyImmediately,
+  ) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveCustomSlot$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[slot, applyImmediately],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> clearCustomSlot(int slotIndex) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearCustomSlot$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[slotIndex],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<CommandResult> pickBackgroundWallpaper() async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickBackgroundWallpaper$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> clearBackgroundWallpaper() async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearBackgroundWallpaper$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {

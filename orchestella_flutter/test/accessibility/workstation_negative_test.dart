@@ -9,13 +9,14 @@ import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_tier.dart';
+import 'package:orchestella_flutter/ui/core/icons/orchestella_icon_assets.g.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
 
 const String _workstationEvidenceDir =
-    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1\workstation';
+    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1.5\workstation';
 
 Future<void> _exportSurfacePng(
   WidgetTester tester,
@@ -170,6 +171,7 @@ void main() {
           ValueKey('secondary_stop_btn'),
           ValueKey('secondary_desktop_btn'),
           ValueKey('secondary_detail_btn'),
+          ValueKey('workstation_theme_studio_btn'),
           ValueKey('workstation_refresh_btn'),
           ValueKey('workstation_legacy_shell_btn'),
         ]) {
@@ -337,12 +339,40 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
       for (final variant in [
-        (isDark: true, pureBlack: false, name: 'workstation_dark_412x892.png'),
-        (isDark: true, pureBlack: true, name: 'workstation_oled_412x892.png'),
         (
+          themeId: 'mascot-dark',
+          isDark: true,
+          pureBlack: false,
+          wallpaper: false,
+          name: 'workstation_lavender_dark_412x892.png',
+        ),
+        (
+          themeId: 'mascot-dark',
+          isDark: true,
+          pureBlack: true,
+          wallpaper: false,
+          name: 'workstation_oled_412x892.png',
+        ),
+        (
+          themeId: 'mascot-light',
           isDark: false,
           pureBlack: false,
-          name: 'workstation_light_412x892.png',
+          wallpaper: false,
+          name: 'workstation_lavender_light_412x892.png',
+        ),
+        (
+          themeId: 'everforest',
+          isDark: true,
+          pureBlack: false,
+          wallpaper: false,
+          name: 'workstation_everforest_412x892.png',
+        ),
+        (
+          themeId: 'mascot-dark',
+          isDark: true,
+          pureBlack: false,
+          wallpaper: true,
+          name: 'workstation_wallpaper_glass_412x892.png',
         ),
       ]) {
         final boundaryKey = GlobalKey();
@@ -351,9 +381,14 @@ void main() {
         );
         final bridge = FakeWorkspaceBridgeService(
           initialSnapshot: buildSampleSnapshot(
+            themeId: variant.themeId,
             isDark: variant.isDark,
             pureBlack: variant.pureBlack,
             glassTier: GlassTierValue.full,
+            surfaceOpacityPercent: variant.wallpaper ? 84 : 100,
+            backgroundUri: variant.wallpaper
+                ? 'content://com.orchestella.preview/mascot.png'
+                : null,
             reduceMotion: true,
           ),
         );
@@ -365,9 +400,27 @@ void main() {
               key: ValueKey(variant.name),
               bridgeService: bridge,
               glassHostController: glassController,
+              previewWallpaperAsset: variant.wallpaper
+                  ? OrchestellaIconAssets.mascotOriginal
+                  : null,
             ),
           ),
         );
+        if (variant.wallpaper) {
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey('workstation_theme_studio_btn')),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('studio_tab_background')));
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey('backdrop_mode_wallpaper')),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('theme_studio_back_btn')));
+          await tester.pumpAndSettle();
+        }
         await tester.runAsync(() async {
           await glassController.ensureShaderLoaded();
           await Future<void>.delayed(const Duration(milliseconds: 50));

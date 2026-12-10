@@ -151,6 +151,64 @@ enum class GlassTierValue(val raw: Int) {
 }
 
 /** Generated class from Pigeon that represents data sent in messages. */
+data class CustomThemeSlotData (
+  val slotIndex: Long,
+  val name: String,
+  val isDark: Boolean,
+  val backgroundArgb: Long,
+  val surfaceArgb: Long,
+  val primaryArgb: Long,
+  val accentArgb: Long,
+  val textArgb: Long,
+  val textDimArgb: Long,
+  val terminalBgArgb: Long,
+  val terminalFgArgb: Long
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): CustomThemeSlotData {
+      val slotIndex = pigeonVar_list[0] as Long
+      val name = pigeonVar_list[1] as String
+      val isDark = pigeonVar_list[2] as Boolean
+      val backgroundArgb = pigeonVar_list[3] as Long
+      val surfaceArgb = pigeonVar_list[4] as Long
+      val primaryArgb = pigeonVar_list[5] as Long
+      val accentArgb = pigeonVar_list[6] as Long
+      val textArgb = pigeonVar_list[7] as Long
+      val textDimArgb = pigeonVar_list[8] as Long
+      val terminalBgArgb = pigeonVar_list[9] as Long
+      val terminalFgArgb = pigeonVar_list[10] as Long
+      return CustomThemeSlotData(slotIndex, name, isDark, backgroundArgb, surfaceArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      slotIndex,
+      name,
+      isDark,
+      backgroundArgb,
+      surfaceArgb,
+      primaryArgb,
+      accentArgb,
+      textArgb,
+      textDimArgb,
+      terminalBgArgb,
+      terminalFgArgb,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is CustomThemeSlotData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
 data class InstanceSummary (
   val id: String,
   val name: String,
@@ -306,7 +364,15 @@ data class ThemeTokens (
   val textArgb: Long,
   val textDimArgb: Long,
   val terminalBgArgb: Long,
-  val terminalFgArgb: Long
+  val terminalFgArgb: Long,
+  val customAccentArgb: Long? = null,
+  val customTextArgb: Long? = null,
+  val backgroundUri: String? = null,
+  val backgroundFilePath: String? = null,
+  val terminalScrimAlpha: Long,
+  val cursorBlink: Boolean,
+  val customSlots: List<CustomThemeSlotData?>,
+  val ansiColors: List<Long>
 )
  {
   companion object {
@@ -332,7 +398,15 @@ data class ThemeTokens (
       val textDimArgb = pigeonVar_list[18] as Long
       val terminalBgArgb = pigeonVar_list[19] as Long
       val terminalFgArgb = pigeonVar_list[20] as Long
-      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb)
+      val customAccentArgb = pigeonVar_list[21] as Long?
+      val customTextArgb = pigeonVar_list[22] as Long?
+      val backgroundUri = pigeonVar_list[23] as String?
+      val backgroundFilePath = pigeonVar_list[24] as String?
+      val terminalScrimAlpha = pigeonVar_list[25] as Long
+      val cursorBlink = pigeonVar_list[26] as Boolean
+      val customSlots = pigeonVar_list[27] as List<CustomThemeSlotData?>
+      val ansiColors = pigeonVar_list[28] as List<Long>
+      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors)
     }
   }
   fun toList(): List<Any?> {
@@ -358,6 +432,14 @@ data class ThemeTokens (
       textDimArgb,
       terminalBgArgb,
       terminalFgArgb,
+      customAccentArgb,
+      customTextArgb,
+      backgroundUri,
+      backgroundFilePath,
+      terminalScrimAlpha,
+      cursorBlink,
+      customSlots,
+      ansiColors,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -718,55 +800,60 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
       }
       134.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          InstanceSummary.fromList(it)
+          CustomThemeSlotData.fromList(it)
         }
       }
       135.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          TelemetrySnapshot.fromList(it)
+          InstanceSummary.fromList(it)
         }
       }
       136.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeTokens.fromList(it)
+          TelemetrySnapshot.fromList(it)
         }
       }
       137.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          HostCapabilities.fromList(it)
+          ThemeTokens.fromList(it)
         }
       }
       138.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          BridgeError.fromList(it)
+          HostCapabilities.fromList(it)
         }
       }
       139.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          PendingCommandInfo.fromList(it)
+          BridgeError.fromList(it)
         }
       }
       140.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          WorkspaceSnapshot.fromList(it)
+          PendingCommandInfo.fromList(it)
         }
       }
       141.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandRequest.fromList(it)
+          WorkspaceSnapshot.fromList(it)
         }
       }
       142.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandResult.fromList(it)
+          CommandRequest.fromList(it)
         }
       }
       143.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeExportResult.fromList(it)
+          CommandResult.fromList(it)
         }
       }
       144.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ThemeExportResult.fromList(it)
+        }
+      }
+      145.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
           ThemeImportResult.fromList(it)
         }
@@ -796,48 +883,52 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
         stream.write(133)
         writeValue(stream, value.raw)
       }
-      is InstanceSummary -> {
+      is CustomThemeSlotData -> {
         stream.write(134)
         writeValue(stream, value.toList())
       }
-      is TelemetrySnapshot -> {
+      is InstanceSummary -> {
         stream.write(135)
         writeValue(stream, value.toList())
       }
-      is ThemeTokens -> {
+      is TelemetrySnapshot -> {
         stream.write(136)
         writeValue(stream, value.toList())
       }
-      is HostCapabilities -> {
+      is ThemeTokens -> {
         stream.write(137)
         writeValue(stream, value.toList())
       }
-      is BridgeError -> {
+      is HostCapabilities -> {
         stream.write(138)
         writeValue(stream, value.toList())
       }
-      is PendingCommandInfo -> {
+      is BridgeError -> {
         stream.write(139)
         writeValue(stream, value.toList())
       }
-      is WorkspaceSnapshot -> {
+      is PendingCommandInfo -> {
         stream.write(140)
         writeValue(stream, value.toList())
       }
-      is CommandRequest -> {
+      is WorkspaceSnapshot -> {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is CommandResult -> {
+      is CommandRequest -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is ThemeExportResult -> {
+      is CommandResult -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is ThemeImportResult -> {
+      is ThemeExportResult -> {
         stream.write(144)
+        writeValue(stream, value.toList())
+      }
+      is ThemeImportResult -> {
+        stream.write(145)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -855,9 +946,20 @@ interface OrchestellaHostApi {
   fun openTerminal(request: CommandRequest): CommandResult
   fun openDesktop(request: CommandRequest): CommandResult
   fun openLegacyRoute(routeKey: String): CommandResult
+  fun setThemeId(themeId: String): WorkspaceSnapshot
   fun setThemeMode(mode: ThemeModeValue): WorkspaceSnapshot
   fun setGlassMode(mode: GlassModeValue): WorkspaceSnapshot
   fun setPureBlack(enabled: Boolean): WorkspaceSnapshot
+  fun setCustomAccent(argb: Long?): WorkspaceSnapshot
+  fun setSurfaceOpacityPercent(percent: Long): WorkspaceSnapshot
+  fun setCornerRadiusDp(dp: Long): WorkspaceSnapshot
+  fun setFontChoice(choice: String): WorkspaceSnapshot
+  fun setTerminalScrimAlpha(alpha: Long): WorkspaceSnapshot
+  fun setCursorBlink(enabled: Boolean): WorkspaceSnapshot
+  fun saveCustomSlot(slot: CustomThemeSlotData, applyImmediately: Boolean): WorkspaceSnapshot
+  fun clearCustomSlot(slotIndex: Long): WorkspaceSnapshot
+  fun pickBackgroundWallpaper(): CommandResult
+  fun clearBackgroundWallpaper(): WorkspaceSnapshot
   fun exportThemeJson(): ThemeExportResult
   fun importThemeJson(jsonPayload: String): ThemeImportResult
 
@@ -1003,6 +1105,23 @@ interface OrchestellaHostApi {
         }
       }
       run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeId$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val themeIdArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.setThemeId(themeIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
         val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeMode$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
@@ -1044,6 +1163,173 @@ interface OrchestellaHostApi {
             val enabledArg = args[0] as Boolean
             val wrapped: List<Any?> = try {
               listOf(api.setPureBlack(enabledArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCustomAccent$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val argbArg = args[0] as Long?
+            val wrapped: List<Any?> = try {
+              listOf(api.setCustomAccent(argbArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setSurfaceOpacityPercent$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val percentArg = args[0] as Long
+            val wrapped: List<Any?> = try {
+              listOf(api.setSurfaceOpacityPercent(percentArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCornerRadiusDp$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val dpArg = args[0] as Long
+            val wrapped: List<Any?> = try {
+              listOf(api.setCornerRadiusDp(dpArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setFontChoice$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val choiceArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.setFontChoice(choiceArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalScrimAlpha$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val alphaArg = args[0] as Long
+            val wrapped: List<Any?> = try {
+              listOf(api.setTerminalScrimAlpha(alphaArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCursorBlink$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val enabledArg = args[0] as Boolean
+            val wrapped: List<Any?> = try {
+              listOf(api.setCursorBlink(enabledArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveCustomSlot$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val slotArg = args[0] as CustomThemeSlotData
+            val applyImmediatelyArg = args[1] as Boolean
+            val wrapped: List<Any?> = try {
+              listOf(api.saveCustomSlot(slotArg, applyImmediatelyArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearCustomSlot$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val slotIndexArg = args[0] as Long
+            val wrapped: List<Any?> = try {
+              listOf(api.clearCustomSlot(slotIndexArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickBackgroundWallpaper$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.pickBackgroundWallpaper())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearBackgroundWallpaper$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.clearBackgroundWallpaper())
             } catch (exception: Throwable) {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }

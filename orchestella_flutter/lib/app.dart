@@ -13,12 +13,14 @@ class OrchestellaFlutterApp extends StatefulWidget {
     this.bridgeService,
     this.glassHostController,
     this.onResolvedDockGlassTier,
+    this.previewWallpaperAsset,
   });
 
   final WorkspaceBridgeService? bridgeService;
   final OrchestellaGlassHostController? glassHostController;
   final void Function(OpticalGlassResolution resolution)?
   onResolvedDockGlassTier;
+  final String? previewWallpaperAsset;
 
   @override
   State<OrchestellaFlutterApp> createState() => _OrchestellaFlutterAppState();
@@ -59,6 +61,7 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
             viewModel: _viewModel,
             glassHostController: widget.glassHostController,
             onResolvedDockGlassTier: widget.onResolvedDockGlassTier,
+            previewWallpaperAsset: widget.previewWallpaperAsset,
           ),
         );
       },

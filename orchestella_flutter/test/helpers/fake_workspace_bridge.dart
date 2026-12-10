@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/data/services/workspace_bridge_service.dart';
+import 'package:orchestella_flutter/ui/core/theme/theme_catalog.dart';
 
 class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   FakeWorkspaceBridgeService({WorkspaceSnapshot? initialSnapshot})
@@ -23,6 +24,8 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   final List<String> stopInstanceCalls = <String>[];
   final List<String> selectInstanceCalls = <String>[];
   final List<String> legacyRouteCalls = <String>[];
+  final List<String> themeIdCalls = <String>[];
+  int pickWallpaperCalls = 0;
 
   WorkspaceSnapshot get currentSnapshot => _snapshot;
 
@@ -95,7 +98,6 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
     if (nextStartResult != null) {
       return nextStartResult!;
     }
-    // Honest behavior: accepted means preparing, NEVER immediately running!
     _snapshot = copySnapshot(
       _snapshot,
       instances: _snapshot.instances.map((item) {
@@ -201,14 +203,109 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   }
 
   @override
-  Future<WorkspaceSnapshot> setThemeMode(ThemeModeValue mode) async {
-    final isDark = mode != ThemeModeValue.light;
+  Future<WorkspaceSnapshot> setThemeId(String themeId) async {
+    themeIdCalls.add(themeId);
+    final cur = _snapshot.theme;
+    if (themeId.startsWith('custom:')) {
+      final slotIdx = int.tryParse(themeId.substring('custom:'.length));
+      final slot = (slotIdx != null && slotIdx >= 1 && slotIdx <= 3)
+          ? cur.customSlots[slotIdx - 1]
+          : null;
+      if (slot != null) {
+        final ramp = OrchestellaColorMath.resolveOe3Ramp(
+          backgroundArgb: slot.backgroundArgb,
+          surfaceArgb: slot.surfaceArgb,
+          isDark: slot.isDark,
+          pureBlack: cur.pureBlack && slot.isDark,
+          isCustom: true,
+        );
+        _snapshot = copySnapshot(
+          _snapshot,
+          theme: ThemeTokens(
+            themeId: themeId,
+            mode: slot.isDark ? ThemeModeValue.dark : ThemeModeValue.light,
+            isDark: slot.isDark,
+            pureBlack: cur.pureBlack && slot.isDark,
+            glassMode: cur.glassMode,
+            glassTier: cur.glassTier,
+            navStyle: cur.navStyle,
+            fontChoice: cur.fontChoice,
+            surfaceOpacityPercent: cur.surfaceOpacityPercent,
+            cornerRadiusDp: cur.cornerRadiusDp,
+            textScaleMode: cur.textScaleMode,
+            textScalePercent: cur.textScalePercent,
+            backgroundArgb: ramp.background,
+            surfaceArgb: ramp.surface,
+            surfaceRaisedArgb: ramp.surfaceRaised,
+            primaryArgb: slot.primaryArgb,
+            accentArgb: slot.accentArgb,
+            textArgb: slot.textArgb,
+            textDimArgb: slot.textDimArgb,
+            terminalBgArgb: slot.terminalBgArgb,
+            terminalFgArgb: slot.terminalFgArgb,
+            customAccentArgb: null,
+            customTextArgb: null,
+            backgroundUri: cur.backgroundUri,
+            backgroundFilePath: cur.backgroundFilePath,
+            terminalScrimAlpha: cur.terminalScrimAlpha,
+            cursorBlink: cur.cursorBlink,
+            customSlots: cur.customSlots,
+            ansiColors: OrchestellaThemeCatalog.defaultAnsi(
+              isDark: slot.isDark,
+            ),
+          ),
+        );
+        return _snapshot;
+      }
+    }
+    final preset = OrchestellaThemeCatalog.resolve(themeId);
     _snapshot = copySnapshot(
       _snapshot,
       theme: buildThemeTokens(
+        themeId: preset.id,
+        isDark: preset.isDark,
+        pureBlack: cur.pureBlack && preset.isDark,
+        glassTier: cur.glassTier,
+        glassMode: cur.glassMode,
+        surfaceOpacityPercent: cur.surfaceOpacityPercent,
+        cornerRadiusDp: cur.cornerRadiusDp,
+        fontChoice: cur.fontChoice,
+        backgroundUri: cur.backgroundUri,
+        backgroundFilePath: cur.backgroundFilePath,
+        terminalScrimAlpha: cur.terminalScrimAlpha,
+        cursorBlink: cur.cursorBlink,
+        customSlots: cur.customSlots,
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setThemeMode(ThemeModeValue mode) async {
+    final cur = _snapshot.theme;
+    final isDark = mode != ThemeModeValue.light;
+    final resolved = OrchestellaThemeCatalog.resolveForMode(
+      cur.themeId,
+      isDark: isDark,
+    );
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: buildThemeTokens(
+        themeId: resolved.id,
+        mode: mode,
         isDark: isDark,
-        pureBlack: isDark && _snapshot.theme.pureBlack,
-        glassTier: _snapshot.theme.glassTier,
+        pureBlack: isDark && cur.pureBlack,
+        glassTier: cur.glassTier,
+        glassMode: cur.glassMode,
+        customAccentArgb: cur.customAccentArgb,
+        surfaceOpacityPercent: cur.surfaceOpacityPercent,
+        cornerRadiusDp: cur.cornerRadiusDp,
+        fontChoice: cur.fontChoice,
+        backgroundUri: cur.backgroundUri,
+        backgroundFilePath: cur.backgroundFilePath,
+        terminalScrimAlpha: cur.terminalScrimAlpha,
+        cursorBlink: cur.cursorBlink,
+        customSlots: cur.customSlots,
       ),
     );
     return _snapshot;
@@ -216,6 +313,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
 
   @override
   Future<WorkspaceSnapshot> setGlassMode(GlassModeValue mode) async {
+    final cur = _snapshot.theme;
     final tier = switch (mode) {
       GlassModeValue.off => GlassTierValue.solid,
       GlassModeValue.auto => GlassTierValue.light,
@@ -223,24 +321,180 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
     };
     _snapshot = copySnapshot(
       _snapshot,
-      theme: buildThemeTokens(
-        isDark: _snapshot.theme.isDark,
-        pureBlack: _snapshot.theme.pureBlack,
-        glassTier: tier,
-        glassMode: mode,
-      ),
+      theme: _copyTheme(cur, glassMode: mode, glassTier: tier),
     );
     return _snapshot;
   }
 
   @override
   Future<WorkspaceSnapshot> setPureBlack(bool enabled) async {
+    final cur = _snapshot.theme;
     _snapshot = copySnapshot(
       _snapshot,
       theme: buildThemeTokens(
-        isDark: _snapshot.theme.isDark,
-        pureBlack: enabled,
-        glassTier: _snapshot.theme.glassTier,
+        themeId: cur.themeId,
+        mode: cur.mode,
+        isDark: cur.isDark,
+        pureBlack: cur.isDark && enabled,
+        glassTier: cur.glassTier,
+        glassMode: cur.glassMode,
+        customAccentArgb: cur.customAccentArgb,
+        surfaceOpacityPercent: cur.surfaceOpacityPercent,
+        cornerRadiusDp: cur.cornerRadiusDp,
+        fontChoice: cur.fontChoice,
+        backgroundUri: cur.backgroundUri,
+        backgroundFilePath: cur.backgroundFilePath,
+        terminalScrimAlpha: cur.terminalScrimAlpha,
+        cursorBlink: cur.cursorBlink,
+        customSlots: cur.customSlots,
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setCustomAccent(int? argb) async {
+    final cur = _snapshot.theme;
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: buildThemeTokens(
+        themeId: cur.themeId,
+        mode: cur.mode,
+        isDark: cur.isDark,
+        pureBlack: cur.pureBlack,
+        glassTier: cur.glassTier,
+        glassMode: cur.glassMode,
+        customAccentArgb: argb,
+        surfaceOpacityPercent: cur.surfaceOpacityPercent,
+        cornerRadiusDp: cur.cornerRadiusDp,
+        fontChoice: cur.fontChoice,
+        backgroundUri: cur.backgroundUri,
+        backgroundFilePath: cur.backgroundFilePath,
+        terminalScrimAlpha: cur.terminalScrimAlpha,
+        cursorBlink: cur.cursorBlink,
+        customSlots: cur.customSlots,
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent) async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(
+        _snapshot.theme,
+        surfaceOpacityPercent: percent.clamp(55, 100),
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setCornerRadiusDp(int dp) async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(_snapshot.theme, cornerRadiusDp: dp.clamp(8, 24)),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setFontChoice(String choice) async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(_snapshot.theme, fontChoice: choice),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setTerminalScrimAlpha(int alpha) async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(
+        _snapshot.theme,
+        terminalScrimAlpha: alpha.clamp(0, 255),
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setCursorBlink(bool enabled) async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(_snapshot.theme, cursorBlink: enabled),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> saveCustomSlot(
+    CustomThemeSlotData slot,
+    bool applyImmediately,
+  ) async {
+    final slots = List<CustomThemeSlotData?>.from(_snapshot.theme.customSlots);
+    while (slots.length < 3) {
+      slots.add(null);
+    }
+    if (slot.slotIndex >= 0 && slot.slotIndex < 3) {
+      slots[slot.slotIndex] = slot;
+    }
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(_snapshot.theme, customSlots: slots),
+    );
+    if (applyImmediately) {
+      return setThemeId('custom:${slot.slotIndex + 1}');
+    }
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> clearCustomSlot(int slotIndex) async {
+    final slots = List<CustomThemeSlotData?>.from(_snapshot.theme.customSlots);
+    if (slotIndex >= 0 && slotIndex < slots.length) {
+      slots[slotIndex] = null;
+    }
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(_snapshot.theme, customSlots: slots),
+    );
+    if (_snapshot.theme.themeId == 'custom:${slotIndex + 1}') {
+      return setThemeId('mascot-dark');
+    }
+    return _snapshot;
+  }
+
+  @override
+  Future<CommandResult> pickBackgroundWallpaper() async {
+    pickWallpaperCalls++;
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(
+        _snapshot.theme,
+        backgroundUri: 'content://com.orchestella.test/wallpaper.jpg',
+      ),
+    );
+    _onSnapshot?.call(_snapshot);
+    return CommandResult(
+      requestId: 'theme:pick_wallpaper',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已更新壁纸授权',
+    );
+  }
+
+  @override
+  Future<WorkspaceSnapshot> clearBackgroundWallpaper() async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(
+        _snapshot.theme,
+        clearBackgroundUri: true,
+        clearBackgroundFilePath: true,
       ),
     );
     return _snapshot;
@@ -249,7 +503,8 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   @override
   Future<ThemeExportResult> exportThemeJson() async => ThemeExportResult(
     schemaVersion: 1,
-    jsonPayload: '{"schemaVersion":1,"theme_id":"${_snapshot.theme.themeId}"}',
+    jsonPayload:
+        '{"schemaVersion":1,"theme_id":"${_snapshot.theme.themeId}","ui_pure_black":${_snapshot.theme.pureBlack}}',
   );
 
   @override
@@ -262,8 +517,64 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         message: '缺少 schemaVersion',
       );
     }
-    return ThemeImportResult(applied: true, restoredKeyCount: 12);
+    return ThemeImportResult(
+      applied: true,
+      restoredKeyCount: 18,
+      message: '已导入并同步主题配置（共 18 项）',
+    );
   }
+}
+
+ThemeTokens _copyTheme(
+  ThemeTokens src, {
+  GlassModeValue? glassMode,
+  GlassTierValue? glassTier,
+  int? surfaceOpacityPercent,
+  int? cornerRadiusDp,
+  String? fontChoice,
+  String? backgroundUri,
+  bool clearBackgroundUri = false,
+  String? backgroundFilePath,
+  bool clearBackgroundFilePath = false,
+  int? terminalScrimAlpha,
+  bool? cursorBlink,
+  List<CustomThemeSlotData?>? customSlots,
+}) {
+  return ThemeTokens(
+    themeId: src.themeId,
+    mode: src.mode,
+    isDark: src.isDark,
+    pureBlack: src.pureBlack,
+    glassMode: glassMode ?? src.glassMode,
+    glassTier: glassTier ?? src.glassTier,
+    navStyle: src.navStyle,
+    fontChoice: fontChoice ?? src.fontChoice,
+    surfaceOpacityPercent: surfaceOpacityPercent ?? src.surfaceOpacityPercent,
+    cornerRadiusDp: cornerRadiusDp ?? src.cornerRadiusDp,
+    textScaleMode: src.textScaleMode,
+    textScalePercent: src.textScalePercent,
+    backgroundArgb: src.backgroundArgb,
+    surfaceArgb: src.surfaceArgb,
+    surfaceRaisedArgb: src.surfaceRaisedArgb,
+    primaryArgb: src.primaryArgb,
+    accentArgb: src.accentArgb,
+    textArgb: src.textArgb,
+    textDimArgb: src.textDimArgb,
+    terminalBgArgb: src.terminalBgArgb,
+    terminalFgArgb: src.terminalFgArgb,
+    customAccentArgb: src.customAccentArgb,
+    customTextArgb: src.customTextArgb,
+    backgroundUri: clearBackgroundUri
+        ? null
+        : (backgroundUri ?? src.backgroundUri),
+    backgroundFilePath: clearBackgroundFilePath
+        ? null
+        : (backgroundFilePath ?? src.backgroundFilePath),
+    terminalScrimAlpha: terminalScrimAlpha ?? src.terminalScrimAlpha,
+    cursorBlink: cursorBlink ?? src.cursorBlink,
+    customSlots: customSlots ?? src.customSlots,
+    ansiColors: src.ansiColors,
+  );
 }
 
 WorkspaceSnapshot copySnapshot(
@@ -290,49 +601,71 @@ WorkspaceSnapshot copySnapshot(
 }
 
 ThemeTokens buildThemeTokens({
+  String? themeId,
+  ThemeModeValue? mode,
   bool isDark = true,
   bool pureBlack = false,
   GlassTierValue glassTier = GlassTierValue.full,
   GlassModeValue glassMode = GlassModeValue.always,
+  int? customAccentArgb,
+  int surfaceOpacityPercent = 100,
+  int cornerRadiusDp = 18,
+  String fontChoice = 'system',
+  String? backgroundUri,
+  String? backgroundFilePath,
+  int terminalScrimAlpha = 0xB0,
+  bool cursorBlink = true,
+  List<CustomThemeSlotData?> customSlots = const <CustomThemeSlotData?>[
+    null,
+    null,
+    null,
+  ],
 }) {
+  final preset = themeId != null
+      ? OrchestellaThemeCatalog.resolveForMode(themeId, isDark: isDark)
+      : (isDark
+            ? OrchestellaThemeCatalog.mascotDark
+            : OrchestellaThemeCatalog.mascotLight);
+  final effectivePureBlack = pureBlack && preset.isDark;
+  final ramp = OrchestellaColorMath.resolveOe3Ramp(
+    backgroundArgb: preset.backgroundArgb,
+    surfaceArgb: preset.surfaceArgb,
+    isDark: preset.isDark,
+    pureBlack: effectivePureBlack,
+    isCustom: false,
+  );
+  final primary = customAccentArgb ?? preset.primaryArgb;
+  final accent = customAccentArgb ?? preset.accentArgb;
+
   return ThemeTokens(
-    themeId: pureBlack
-        ? 'optical-oled'
-        : isDark
-        ? 'optical-slate-dark'
-        : 'optical-porcelain-light',
-    mode: isDark ? ThemeModeValue.dark : ThemeModeValue.light,
-    isDark: isDark,
-    pureBlack: pureBlack,
+    themeId: preset.id,
+    mode: mode ?? (preset.isDark ? ThemeModeValue.dark : ThemeModeValue.light),
+    isDark: preset.isDark,
+    pureBlack: effectivePureBlack,
     glassMode: glassMode,
     glassTier: glassTier,
     navStyle: 'floating',
-    fontChoice: 'system',
-    surfaceOpacityPercent: 92,
-    cornerRadiusDp: 18,
+    fontChoice: fontChoice,
+    surfaceOpacityPercent: surfaceOpacityPercent,
+    cornerRadiusDp: cornerRadiusDp,
     textScaleMode: 'follow_system',
     textScalePercent: 100,
-    backgroundArgb: pureBlack
-        ? 0xFF000000
-        : isDark
-        ? 0xFF0B0F15
-        : 0xFFEEF2F7,
-    surfaceArgb: pureBlack
-        ? 0xFF0B0D11
-        : isDark
-        ? 0xFF131A24
-        : 0xFFFFFFFF,
-    surfaceRaisedArgb: pureBlack
-        ? 0xFF141820
-        : isDark
-        ? 0xFF1B2432
-        : 0xFFF4F7FB,
-    primaryArgb: isDark ? 0xFF38BDF8 : 0xFF0369A1,
-    accentArgb: isDark ? 0xFF22D3EE : 0xFF0284C7,
-    textArgb: isDark ? 0xFFF1F5F9 : 0xFF0F172A,
-    textDimArgb: isDark ? 0xFF94A3B8 : 0xFF475569,
-    terminalBgArgb: isDark ? 0xFF0A0D12 : 0xFF0F172A,
-    terminalFgArgb: 0xFFE2E8F0,
+    backgroundArgb: ramp.background,
+    surfaceArgb: ramp.surface,
+    surfaceRaisedArgb: ramp.surfaceRaised,
+    primaryArgb: primary,
+    accentArgb: accent,
+    textArgb: preset.textArgb,
+    textDimArgb: preset.textDimArgb,
+    terminalBgArgb: preset.terminalBgArgb,
+    terminalFgArgb: preset.terminalFgArgb,
+    customAccentArgb: customAccentArgb,
+    backgroundUri: backgroundUri,
+    backgroundFilePath: backgroundFilePath,
+    terminalScrimAlpha: terminalScrimAlpha,
+    cursorBlink: cursorBlink,
+    customSlots: customSlots,
+    ansiColors: preset.ansiArgb,
   );
 }
 
@@ -341,9 +674,12 @@ WorkspaceSnapshot buildSampleSnapshot({
   String activeInstanceId = 'inst-ubuntu',
   InstanceStatus primaryStatus = InstanceStatus.running,
   bool telemetryKnown = true,
+  String? themeId,
   bool isDark = true,
   bool pureBlack = false,
   GlassTierValue glassTier = GlassTierValue.full,
+  int surfaceOpacityPercent = 100,
+  String? backgroundUri,
   bool reduceMotion = false,
   bool reduceTransparency = false,
   bool highContrast = false,
@@ -429,9 +765,12 @@ WorkspaceSnapshot buildSampleSnapshot({
       sampledAtEpochMs: 1733798400000,
     ),
     theme: buildThemeTokens(
+      themeId: themeId,
       isDark: isDark,
       pureBlack: pureBlack,
       glassTier: glassTier,
+      surfaceOpacityPercent: surfaceOpacityPercent,
+      backgroundUri: backgroundUri,
     ),
     capabilities: HostCapabilities(
       supportsDesktopPublicEntry: false,

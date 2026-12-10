@@ -38,6 +38,34 @@ enum GlassModeValue { off, auto, always }
 
 enum GlassTierValue { full, light, solid }
 
+class CustomThemeSlotData {
+  CustomThemeSlotData({
+    required this.slotIndex,
+    required this.name,
+    required this.isDark,
+    required this.backgroundArgb,
+    required this.surfaceArgb,
+    required this.primaryArgb,
+    required this.accentArgb,
+    required this.textArgb,
+    required this.textDimArgb,
+    required this.terminalBgArgb,
+    required this.terminalFgArgb,
+  });
+
+  final int slotIndex;
+  final String name;
+  final bool isDark;
+  final int backgroundArgb;
+  final int surfaceArgb;
+  final int primaryArgb;
+  final int accentArgb;
+  final int textArgb;
+  final int textDimArgb;
+  final int terminalBgArgb;
+  final int terminalFgArgb;
+}
+
 class InstanceSummary {
   InstanceSummary({
     required this.id,
@@ -129,6 +157,14 @@ class ThemeTokens {
     required this.textDimArgb,
     required this.terminalBgArgb,
     required this.terminalFgArgb,
+    this.customAccentArgb,
+    this.customTextArgb,
+    this.backgroundUri,
+    this.backgroundFilePath,
+    required this.terminalScrimAlpha,
+    required this.cursorBlink,
+    required this.customSlots,
+    required this.ansiColors,
   });
 
   final String themeId;
@@ -152,6 +188,14 @@ class ThemeTokens {
   final int textDimArgb;
   final int terminalBgArgb;
   final int terminalFgArgb;
+  final int? customAccentArgb;
+  final int? customTextArgb;
+  final String? backgroundUri;
+  final String? backgroundFilePath;
+  final int terminalScrimAlpha;
+  final bool cursorBlink;
+  final List<CustomThemeSlotData?> customSlots;
+  final List<int> ansiColors;
 }
 
 class HostCapabilities {
@@ -295,11 +339,36 @@ abstract class OrchestellaHostApi {
 
   CommandResult openLegacyRoute(String routeKey);
 
+  WorkspaceSnapshot setThemeId(String themeId);
+
   WorkspaceSnapshot setThemeMode(ThemeModeValue mode);
 
   WorkspaceSnapshot setGlassMode(GlassModeValue mode);
 
   WorkspaceSnapshot setPureBlack(bool enabled);
+
+  WorkspaceSnapshot setCustomAccent(int? argb);
+
+  WorkspaceSnapshot setSurfaceOpacityPercent(int percent);
+
+  WorkspaceSnapshot setCornerRadiusDp(int dp);
+
+  WorkspaceSnapshot setFontChoice(String choice);
+
+  WorkspaceSnapshot setTerminalScrimAlpha(int alpha);
+
+  WorkspaceSnapshot setCursorBlink(bool enabled);
+
+  WorkspaceSnapshot saveCustomSlot(
+    CustomThemeSlotData slot,
+    bool applyImmediately,
+  );
+
+  WorkspaceSnapshot clearCustomSlot(int slotIndex);
+
+  CommandResult pickBackgroundWallpaper();
+
+  WorkspaceSnapshot clearBackgroundWallpaper();
 
   ThemeExportResult exportThemeJson();
 

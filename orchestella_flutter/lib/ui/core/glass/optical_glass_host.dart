@@ -388,6 +388,7 @@ class _OpticalGlassPaneState extends State<OpticalGlassPane> {
       final paneRo = _paneKey.currentContext?.findRenderObject();
       final hostRo = host.hostBoundaryKey.currentContext?.findRenderObject();
       if (paneRo is! RenderBox || hostRo is! RenderBox) return;
+      if (!paneRo.attached || !hostRo.attached) return;
       if (!paneRo.hasSize || !hostRo.hasSize) return;
       final topLeft = paneRo.localToGlobal(Offset.zero, ancestor: hostRo);
       final next = topLeft & paneRo.size;

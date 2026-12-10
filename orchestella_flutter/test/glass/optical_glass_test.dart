@@ -6,15 +6,17 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/backdrop/optical_dot_matrix_backdrop.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_tier.dart';
+import 'package:orchestella_flutter/ui/core/icons/orchestella_icon_assets.g.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
 
 const String _evidenceDir =
-    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1\glass';
+    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1.5\glass';
 
 void main() {
   setUpAll(() async {
@@ -252,39 +254,49 @@ void main() {
                           (isDark ? 100 : 200) +
                           (pureBlack ? 50 : 0),
                       reduceTransparency: reduceTransparency,
-                      backdrop: ListView(
-                        controller: scrollController,
-                        padding: const EdgeInsets.fromLTRB(16, 24, 16, 140),
+                      backdrop: Stack(
+                        fit: StackFit.expand,
                         children: [
-                          for (var i = 0; i < 12; i++)
-                            Container(
-                              height: 110,
-                              margin: const EdgeInsets.only(bottom: 14),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(18),
-                                gradient: LinearGradient(
-                                  colors: i.isEven
-                                      ? [
-                                          const Color(0xFF0EA5E9),
-                                          const Color(0xFF6366F1),
-                                        ]
-                                      : [
-                                          const Color(0xFF10B981),
-                                          const Color(0xFFF59E0B),
-                                        ],
+                          const OpticalWorkbenchBackdrop(
+                            mode: OpticalBackdropMode.wallpaper,
+                            previewWallpaperAsset:
+                                OrchestellaIconAssets.mascotOriginal,
+                          ),
+                          ListView(
+                            controller: scrollController,
+                            padding: const EdgeInsets.fromLTRB(16, 24, 16, 140),
+                            children: [
+                              for (var i = 0; i < 12; i++)
+                                Container(
+                                  height: 110,
+                                  margin: const EdgeInsets.only(bottom: 14),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(18),
+                                    gradient: LinearGradient(
+                                      colors: i.isEven
+                                          ? [
+                                              themeData.primary,
+                                              themeData.accent,
+                                            ]
+                                          : [
+                                              const Color(0xFF4F7E32),
+                                              const Color(0xFF9B87C4),
+                                            ],
+                                    ),
+                                  ),
+                                  alignment: Alignment.centerLeft,
+                                  padding: const EdgeInsets.all(16),
+                                  child: Text(
+                                    'Optical Stripe #$i · UML/QEMU Backdrop',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                              alignment: Alignment.centerLeft,
-                              padding: const EdgeInsets.all(16),
-                              child: Text(
-                                'Optical Stripe #$i · UML/QEMU Backdrop',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
+                            ],
+                          ),
                         ],
                       ),
                       overlay: Align(

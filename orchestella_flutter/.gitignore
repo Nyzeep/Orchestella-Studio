@@ -33,7 +33,8 @@ xcuserdata
 
 *.pyc
 *sync/
-Icon?
+# Do not ignore `icons/` directories on case-insensitive filesystems (the stock
+# Flutter `Icon?` rule matches `icons/` on Windows).
 .tags*
 
 build/

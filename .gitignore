@@ -75,6 +75,7 @@ test_*.md
 
 # About-page artwork: the mascot at its original ratio, zero-crop.
 !/app/src/main/res/drawable-nodpi/mascot_original.png
+!/orchestella_flutter/assets/images/mascot_original.png
 
 # Maintainer-curated UI screenshots for the README showcase (session 25).
 # The directory itself must be re-opened FIRST: `/docs/assets/*` excludes it, and
