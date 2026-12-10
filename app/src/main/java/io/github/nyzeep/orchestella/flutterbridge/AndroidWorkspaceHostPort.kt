@@ -292,7 +292,8 @@ class AndroidWorkspaceHostPort(
             activity.startActivity(intent)
             return HostActionOutcome(accepted = true, completed = true)
         }
-        if (routeKey == "legacy_workstation") {
+        val isLegacyWorkstationSwitch = routeKey == "legacy_workstation"
+        if (isLegacyWorkstationSwitch) {
             FlutterShellConfig.setEnabled(appContext, false)
         }
         val intent = Intent(activity, MainActivity::class.java)
@@ -300,6 +301,9 @@ class AndroidWorkspaceHostPort(
             .putExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE, routeKey)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         activity.startActivity(intent)
+        if (isLegacyWorkstationSwitch) {
+            activity.finish()
+        }
         return HostActionOutcome(accepted = true, completed = true)
     }
 

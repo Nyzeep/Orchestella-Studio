@@ -482,5 +482,89 @@ void main() {
       expect(instancesItem.iconAsset, isNot(configItem.iconAsset));
       expect(instancesItem.iconAsset, OrchestellaIconAssets.icSymStorage);
     });
+
+    testWidgets(
+      'Accessibility regression: all 5 FloatingGlassDock tabs expose tap action and single non-duplicated label',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final semanticsHandle = tester.ensureSemantics();
+        try {
+          final bridge = FakeWorkspaceBridgeService(
+            initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+          );
+          await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+          await tester.pumpAndSettle();
+
+          for (final item in kWorkstationDockItems) {
+            final node = tester.getSemantics(
+              find.byKey(ValueKey('dock_item_${item.keyId}')),
+            );
+            expect(
+              node.label,
+              item.label,
+              reason: 'Dock tab ${item.keyId} label must not duplicate',
+            );
+            expect(
+              node.getSemanticsData().hasAction(SemanticsAction.tap),
+              isTrue,
+              reason:
+                  'Dock tab ${item.keyId} must remain clickable for TalkBack/accessibility services',
+            );
+          }
+        } finally {
+          semanticsHandle.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'InterruptibleDetailSheet clears bottom system inset and exposes labeled scrim',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final semanticsHandle = tester.ensureSemantics();
+        try {
+          final bridge = FakeWorkspaceBridgeService(
+            initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+          );
+          await tester.pumpWidget(
+            MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 800),
+                padding: EdgeInsets.only(top: 30, bottom: 48),
+              ),
+              child: OrchestellaFlutterApp(bridgeService: bridge),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.byKey(const ValueKey('secondary_detail_btn')));
+          await tester.pumpAndSettle();
+
+          final legacyBtnRect = tester.getRect(
+            find.byKey(const ValueKey('detail_sheet_open_native_btn')),
+          );
+          expect(
+            legacyBtnRect.bottom,
+            lessThanOrEqualTo(800 - 48),
+            reason: 'Detail sheet actions must stay above the 48dp Android bottom navigation bar inset',
+          );
+
+          final scrimNode = tester.getSemantics(
+            find.byKey(const ValueKey('detail_sheet_scrim')),
+          );
+          expect(scrimNode.label, '关闭详情弹层');
+          expect(
+            scrimNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isTrue,
+          );
+        } finally {
+          semanticsHandle.dispose();
+        }
+      },
+    );
   });
 }

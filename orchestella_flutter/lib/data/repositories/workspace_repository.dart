@@ -653,6 +653,33 @@ class WorkspaceRepository extends ChangeNotifier {
           errorCode: 'STOP_ERROR',
         );
       }
+    } else if (action == 'restart') {
+      if (target.status == InstanceStatus.running &&
+          incoming.pendingCommand == null) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.success,
+          instanceId: targetId,
+          action: action,
+          message: '实例已重启就绪',
+        );
+      } else if (target.status == InstanceStatus.stopped &&
+          incoming.pendingCommand == null) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.success,
+          instanceId: targetId,
+          action: action,
+          message: '实例已关机，请点击启动',
+        );
+      } else if (target.status == InstanceStatus.error ||
+          target.status == InstanceStatus.unavailable) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.failure,
+          instanceId: targetId,
+          action: action,
+          message: target.statusDetail ?? '实例重启异常',
+          errorCode: 'RESTART_ERROR',
+        );
+      }
     }
   }
 
