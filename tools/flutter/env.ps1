@@ -1,0 +1,25 @@
+<#
+.SYNOPSIS
+  Process-scoped environment loader for project-isolated Flutter 3.50.2 (Dart 3.14.2).
+  Never mutates global Windows PATH or user profile environment variables.
+#>
+param(
+    [string]$FlutterRoot = "D:\orchestella-local\flutter-3.50.2",
+    [string]$PubCache = "D:\orchestella-local\pub-cache",
+    [string]$AsciiTemp = "D:\orchestella-local\tmp"
+)
+
+if (-not (Test-Path (Join-Path $FlutterRoot "bin\flutter.bat"))) {
+    throw "Project-isolated Flutter SDK not found at $FlutterRoot. Install Flutter 3.50.2 first."
+}
+
+New-Item -ItemType Directory -Force -Path $PubCache, $AsciiTemp | Out-Null
+
+$env:FLUTTER_ROOT = $FlutterRoot
+$env:PUB_CACHE = $PubCache
+$env:TEMP = $AsciiTemp
+$env:TMP = $AsciiTemp
+$env:FLUTTER_SUPPRESS_ANALYTICS = "true"
+$env:PATH = "$(Join-Path $FlutterRoot 'bin');$env:PATH"
+
+Write-Host "[orchestella-flutter] Process-scoped Flutter loaded: $FlutterRoot (PUB_CACHE=$PubCache, TEMP=$AsciiTemp)"
