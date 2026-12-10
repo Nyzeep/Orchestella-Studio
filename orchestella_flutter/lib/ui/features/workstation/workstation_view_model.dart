@@ -27,7 +27,14 @@ class WorkstationViewModel extends ChangeNotifier {
   String? _detailInstanceId;
   String? get detailInstanceId => _detailInstanceId;
 
-  bool get hasOpenSubpage => _themeStudioOpen || _detailInstanceId != null;
+  bool _wizardOpen = false;
+  bool get wizardOpen => _wizardOpen;
+
+  String? _wizardInitialDistroId;
+  String? get wizardInitialDistroId => _wizardInitialDistroId;
+
+  bool get hasOpenSubpage =>
+      _themeStudioOpen || _detailInstanceId != null || _wizardOpen;
 
   OpticalBackdropMode _backdropMode = OpticalBackdropMode.dotMatrix;
   OpticalBackdropMode get backdropMode => _backdropMode;
@@ -203,14 +210,46 @@ class WorkstationViewModel extends ChangeNotifier {
   }
 
   void selectTab(String tabKey) {
-    if (_activeTab != tabKey || _detailInstanceId != null || _themeStudioOpen) {
+    if (_activeTab != tabKey ||
+        _detailInstanceId != null ||
+        _themeStudioOpen ||
+        _wizardOpen) {
       _activeTab = tabKey;
       _detailInstanceId = null;
       _themeStudioOpen = false;
+      _wizardOpen = false;
       _detailSheetOpen = false;
       notifyListeners();
     }
   }
+
+  void openWizard({String? distroId}) {
+    _detailSheetOpen = false;
+    _themeStudioOpen = false;
+    _detailInstanceId = null;
+    _wizardInitialDistroId = distroId;
+    _wizardOpen = true;
+    notifyListeners();
+  }
+
+  void closeWizard() {
+    if (_wizardOpen) {
+      _wizardOpen = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() =>
+      _repository.listDistroCatalog();
+
+  Future<CommandResult> pickCustomRootfs() => _repository.pickCustomRootfs();
+
+  Future<CommandResult> importInstanceArchive() =>
+      _repository.importInstanceArchive();
+
+  Future<CreateInstanceResultData> createInstance(
+    CreateInstanceRequestData request,
+  ) => _repository.createInstance(request);
 
   void openInstanceDetail(String instanceId) {
     _detailSheetOpen = false;

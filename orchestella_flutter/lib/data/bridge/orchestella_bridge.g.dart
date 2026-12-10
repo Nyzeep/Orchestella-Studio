@@ -736,6 +736,301 @@ class HostHardwareInfoData {
   int get hashCode => Object.hashAll(_toList());
 }
 
+class DistroCatalogEntryData {
+  DistroCatalogEntryData({
+    required this.id,
+    required this.displayName,
+    required this.version,
+    required this.architecture,
+    required this.category,
+    required this.rootfsFileName,
+    required this.rootfsSizeBytes,
+    required this.sha256Prefix,
+    required this.supportsUml,
+    required this.supportsQemu,
+    required this.recommendedEngine,
+    required this.localAssetReady,
+    this.localAssetPath,
+    required this.localAssetSummary,
+    required this.creatable,
+    this.refusalReason,
+  });
+
+  String id;
+
+  String displayName;
+
+  String version;
+
+  String architecture;
+
+  String category;
+
+  String rootfsFileName;
+
+  int rootfsSizeBytes;
+
+  String sha256Prefix;
+
+  bool supportsUml;
+
+  bool supportsQemu;
+
+  String recommendedEngine;
+
+  bool localAssetReady;
+
+  String? localAssetPath;
+
+  String localAssetSummary;
+
+  bool creatable;
+
+  String? refusalReason;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      id,
+      displayName,
+      version,
+      architecture,
+      category,
+      rootfsFileName,
+      rootfsSizeBytes,
+      sha256Prefix,
+      supportsUml,
+      supportsQemu,
+      recommendedEngine,
+      localAssetReady,
+      localAssetPath,
+      localAssetSummary,
+      creatable,
+      refusalReason,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static DistroCatalogEntryData decode(Object result) {
+    result as List<Object?>;
+    return DistroCatalogEntryData(
+      id: result[0]! as String,
+      displayName: result[1]! as String,
+      version: result[2]! as String,
+      architecture: result[3]! as String,
+      category: result[4]! as String,
+      rootfsFileName: result[5]! as String,
+      rootfsSizeBytes: result[6]! as int,
+      sha256Prefix: result[7]! as String,
+      supportsUml: result[8]! as bool,
+      supportsQemu: result[9]! as bool,
+      recommendedEngine: result[10]! as String,
+      localAssetReady: result[11]! as bool,
+      localAssetPath: result[12] as String?,
+      localAssetSummary: result[13]! as String,
+      creatable: result[14]! as bool,
+      refusalReason: result[15] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! DistroCatalogEntryData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class CreateInstanceRequestData {
+  CreateInstanceRequestData({
+    required this.requestId,
+    required this.distroId,
+    required this.engineId,
+    required this.mirrorSource,
+    required this.useLocalRootfs,
+    this.customRootfsUri,
+    required this.cpuCores,
+    required this.ramMb,
+    required this.diskGb,
+    required this.hostname,
+    required this.defaultUser,
+    required this.password,
+    required this.enableSshForward,
+    required this.sshHostPort,
+    required this.autoUpdateOnFirstBoot,
+  });
+
+  String requestId;
+
+  String distroId;
+
+  String engineId;
+
+  String mirrorSource;
+
+  bool useLocalRootfs;
+
+  String? customRootfsUri;
+
+  int cpuCores;
+
+  int ramMb;
+
+  int diskGb;
+
+  String hostname;
+
+  String defaultUser;
+
+  String password;
+
+  bool enableSshForward;
+
+  int sshHostPort;
+
+  bool autoUpdateOnFirstBoot;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      requestId,
+      distroId,
+      engineId,
+      mirrorSource,
+      useLocalRootfs,
+      customRootfsUri,
+      cpuCores,
+      ramMb,
+      diskGb,
+      hostname,
+      defaultUser,
+      password,
+      enableSshForward,
+      sshHostPort,
+      autoUpdateOnFirstBoot,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static CreateInstanceRequestData decode(Object result) {
+    result as List<Object?>;
+    return CreateInstanceRequestData(
+      requestId: result[0]! as String,
+      distroId: result[1]! as String,
+      engineId: result[2]! as String,
+      mirrorSource: result[3]! as String,
+      useLocalRootfs: result[4]! as bool,
+      customRootfsUri: result[5] as String?,
+      cpuCores: result[6]! as int,
+      ramMb: result[7]! as int,
+      diskGb: result[8]! as int,
+      hostname: result[9]! as String,
+      defaultUser: result[10]! as String,
+      password: result[11]! as String,
+      enableSshForward: result[12]! as bool,
+      sshHostPort: result[13]! as int,
+      autoUpdateOnFirstBoot: result[14]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! CreateInstanceRequestData ||
+        other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class CreateInstanceResultData {
+  CreateInstanceResultData({
+    required this.requestId,
+    required this.status,
+    this.createdInstanceId,
+    this.errorCode,
+    required this.message,
+    required this.retryable,
+  });
+
+  String requestId;
+
+  CommandStatus status;
+
+  String? createdInstanceId;
+
+  String? errorCode;
+
+  String message;
+
+  bool retryable;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      requestId,
+      status,
+      createdInstanceId,
+      errorCode,
+      message,
+      retryable,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static CreateInstanceResultData decode(Object result) {
+    result as List<Object?>;
+    return CreateInstanceResultData(
+      requestId: result[0]! as String,
+      status: result[1]! as CommandStatus,
+      createdInstanceId: result[2] as String?,
+      errorCode: result[3] as String?,
+      message: result[4]! as String,
+      retryable: result[5]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! CreateInstanceResultData ||
+        other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
 class CustomThemeSlotData {
   CustomThemeSlotData({
     required this.slotIndex,
@@ -1727,41 +2022,50 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is HostHardwareInfoData) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is CustomThemeSlotData) {
+    } else if (value is DistroCatalogEntryData) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is InstanceSummary) {
+    } else if (value is CreateInstanceRequestData) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is TelemetrySnapshot) {
+    } else if (value is CreateInstanceResultData) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeTokens) {
+    } else if (value is CustomThemeSlotData) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is HostCapabilities) {
+    } else if (value is InstanceSummary) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is BridgeError) {
+    } else if (value is TelemetrySnapshot) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is PendingCommandInfo) {
+    } else if (value is ThemeTokens) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is WorkspaceSnapshot) {
+    } else if (value is HostCapabilities) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is CommandRequest) {
+    } else if (value is BridgeError) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is CommandResult) {
+    } else if (value is PendingCommandInfo) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeExportResult) {
+    } else if (value is WorkspaceSnapshot) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeImportResult) {
+    } else if (value is CommandRequest) {
       buffer.putUint8(154);
+      writeValue(buffer, value.encode());
+    } else if (value is CommandResult) {
+      buffer.putUint8(155);
+      writeValue(buffer, value.encode());
+    } else if (value is ThemeExportResult) {
+      buffer.putUint8(156);
+      writeValue(buffer, value.encode());
+    } else if (value is ThemeImportResult) {
+      buffer.putUint8(157);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1806,28 +2110,34 @@ class _PigeonCodec extends StandardMessageCodec {
       case 142:
         return HostHardwareInfoData.decode(readValue(buffer)!);
       case 143:
-        return CustomThemeSlotData.decode(readValue(buffer)!);
+        return DistroCatalogEntryData.decode(readValue(buffer)!);
       case 144:
-        return InstanceSummary.decode(readValue(buffer)!);
+        return CreateInstanceRequestData.decode(readValue(buffer)!);
       case 145:
-        return TelemetrySnapshot.decode(readValue(buffer)!);
+        return CreateInstanceResultData.decode(readValue(buffer)!);
       case 146:
-        return ThemeTokens.decode(readValue(buffer)!);
+        return CustomThemeSlotData.decode(readValue(buffer)!);
       case 147:
-        return HostCapabilities.decode(readValue(buffer)!);
+        return InstanceSummary.decode(readValue(buffer)!);
       case 148:
-        return BridgeError.decode(readValue(buffer)!);
+        return TelemetrySnapshot.decode(readValue(buffer)!);
       case 149:
-        return PendingCommandInfo.decode(readValue(buffer)!);
+        return ThemeTokens.decode(readValue(buffer)!);
       case 150:
-        return WorkspaceSnapshot.decode(readValue(buffer)!);
+        return HostCapabilities.decode(readValue(buffer)!);
       case 151:
-        return CommandRequest.decode(readValue(buffer)!);
+        return BridgeError.decode(readValue(buffer)!);
       case 152:
-        return CommandResult.decode(readValue(buffer)!);
+        return PendingCommandInfo.decode(readValue(buffer)!);
       case 153:
-        return ThemeExportResult.decode(readValue(buffer)!);
+        return WorkspaceSnapshot.decode(readValue(buffer)!);
       case 154:
+        return CommandRequest.decode(readValue(buffer)!);
+      case 155:
+        return CommandResult.decode(readValue(buffer)!);
+      case 156:
+        return ThemeExportResult.decode(readValue(buffer)!);
+      case 157:
         return ThemeImportResult.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -3127,6 +3437,131 @@ class OrchestellaHostApi {
       );
     } else {
       return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listDistroCatalog$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as List<Object?>?)!
+          .cast<DistroCatalogEntryData>();
+    }
+  }
+
+  Future<CommandResult> pickCustomRootfs() async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickCustomRootfs$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> importInstanceArchive() async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.importInstanceArchive$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CreateInstanceResultData> createInstance(
+    CreateInstanceRequestData request,
+  ) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.createInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CreateInstanceResultData?)!;
     }
   }
 }

@@ -113,6 +113,28 @@ interface WorkspaceHostPort {
         errorCode = "PORT_FORWARD_UNSUPPORTED",
         message = "当前宿主未挂载端口转发管理",
     )
+
+    // --- Stage 2B host ports ---
+    fun listDistroCatalog(): List<DistroCatalogEntryData> = emptyList()
+    fun pickCustomRootfs(): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "PICKER_UNAVAILABLE",
+        message = "当前宿主未挂载自定义根盘选择器",
+    )
+    fun importInstanceArchive(): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "IMPORT_UNAVAILABLE",
+        message = "当前宿主未挂载实例归档导入器",
+    )
+    fun createInstance(request: CreateInstanceRequestData): CreateInstanceResultData =
+        CreateInstanceResultData(
+            requestId = request.requestId,
+            status = CommandStatus.FAILED,
+            createdInstanceId = null,
+            errorCode = "CREATE_UNSUPPORTED",
+            message = "当前宿主未挂载实例装配器",
+            retryable = false,
+        )
 }
 
 data class HostInstanceRecord(
@@ -786,6 +808,103 @@ class FlutterWorkspaceController(
         return mapMutationOutcome("pf:delete:$ruleId", outcome, refreshOnSuccess = true, defaultError = "PORT_FORWARD_DELETE_FAILED")
     }
 
+    // --- Stage 2B: Distro Catalog & 4-Step Creation Wizard ---
+
+    override fun listDistroCatalog(): List<DistroCatalogEntryData> =
+        hostPort.listDistroCatalog()
+
+    override fun pickCustomRootfs(): CommandResult {
+        val outcome = hostPort.pickCustomRootfs()
+        return mapMutationOutcome("distro:pick_rootfs", outcome, refreshOnSuccess = false, defaultError = "PICK_ROOTFS_FAILED")
+    }
+
+    override fun importInstanceArchive(): CommandResult {
+        val outcome = hostPort.importInstanceArchive()
+        return mapMutationOutcome("distro:import_archive", outcome, refreshOnSuccess = false, defaultError = "IMPORT_ARCHIVE_FAILED")
+    }
+
+    override fun createInstance(request: CreateInstanceRequestData): CreateInstanceResultData {
+        if (!recordRequestId(request.requestId)) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.DEDUPLICATED,
+                createdInstanceId = null,
+                errorCode = "COMMAND_DEDUPLICATED",
+                message = "重复创建请求已忽略",
+                retryable = false,
+            )
+        }
+        val hostname = request.hostname.trim()
+        if (!HOSTNAME_PATTERN.matches(hostname)) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.REJECTED,
+                createdInstanceId = null,
+                errorCode = "INVALID_HOSTNAME",
+                message = "主机名仅支持字母、数字与连字符（1-63 位，不能以连字符开头）",
+                retryable = false,
+            )
+        }
+        val username = request.defaultUser.trim()
+        if (!USERNAME_PATTERN.matches(username)) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.REJECTED,
+                createdInstanceId = null,
+                errorCode = "INVALID_USERNAME",
+                message = "用户名须以小写字母或下划线开头，仅含小写字母/数字/_/-（2-32 位）",
+                retryable = false,
+            )
+        }
+        if (request.cpuCores < 1L || request.cpuCores > 8L) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.REJECTED,
+                createdInstanceId = null,
+                errorCode = "INVALID_CPU",
+                message = "vCPU 核数须在 1 到 8 之间",
+                retryable = false,
+            )
+        }
+        if (request.ramMb < 512L || request.ramMb > 16384L) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.REJECTED,
+                createdInstanceId = null,
+                errorCode = "INVALID_RAM",
+                message = "内存配额须在 512 MB 到 16384 MB 之间",
+                retryable = false,
+            )
+        }
+        if (request.diskGb < 2L || request.diskGb > 64L) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.REJECTED,
+                createdInstanceId = null,
+                errorCode = "INVALID_DISK",
+                message = "磁盘容量须在 2 GB 到 64 GB 之间",
+                retryable = false,
+            )
+        }
+        if (request.enableSshForward && (request.sshHostPort < 1024L || request.sshHostPort > 65535L)) {
+            return CreateInstanceResultData(
+                requestId = request.requestId,
+                status = CommandStatus.REJECTED,
+                createdInstanceId = null,
+                errorCode = "INVALID_SSH_PORT",
+                message = "SSH 转发宿主端口须在 1024 到 65535 之间",
+                retryable = false,
+            )
+        }
+
+        val result = hostPort.createInstance(request)
+        if (result.status == CommandStatus.COMPLETED && !result.createdInstanceId.isNullOrBlank()) {
+            settingsManager.lastActiveInstanceId = result.createdInstanceId
+            buildAndPublishSnapshot()
+        }
+        return result
+    }
+
     private fun mapMutationOutcome(
         requestId: String,
         outcome: HostActionOutcome,
@@ -1006,5 +1125,7 @@ class FlutterWorkspaceController(
     companion object {
         private const val MAX_SEEN_REQUEST_IDS = 512
         const val DELETE_CONFIRM_PHRASE = "确认删除"
+        private val HOSTNAME_PATTERN = Regex("^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$")
+        private val USERNAME_PATTERN = Regex("^[a-z_][a-z0-9_-]{1,31}$")
     }
 }

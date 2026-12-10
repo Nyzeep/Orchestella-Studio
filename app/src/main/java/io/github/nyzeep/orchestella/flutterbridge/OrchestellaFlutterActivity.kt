@@ -120,6 +120,73 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
     }
 
+    private val pickCustomRootfsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        } catch (_: Exception) {
+            // Non-persistable URI still readable within session.
+        }
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                flutterApi?.onCommandEvent(
+                    CommandResult(
+                        requestId = "distro:pick_rootfs",
+                        status = CommandStatus.COMPLETED,
+                        resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                        errorCode = null,
+                        message = uri.toString(),
+                        retryable = false,
+                    ),
+                ) { }
+            }
+        }
+    }
+
+    private val importArchiveLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
+        backgroundExecutor.execute {
+            val outcome = try {
+                val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+                val targetVol = filesDir.toPath().resolve("instances").resolve("import-${System.currentTimeMillis()}.img")
+                val imported = contentResolver.openInputStream(uri)?.use { stream ->
+                    controller.importFromArchive(stream, targetVol)
+                } ?: throw IOException("无法打开归档文件")
+                settingsManager.lastActiveInstanceId = imported.id()
+                bridgeController?.buildAndPublishSnapshot()
+                CommandResult(
+                    requestId = "distro:import_archive",
+                    status = CommandStatus.COMPLETED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = null,
+                    message = "已成功导入实例：${imported.hostname()}",
+                    retryable = false,
+                )
+            } catch (ex: Exception) {
+                CommandResult(
+                    requestId = "distro:import_archive",
+                    status = CommandStatus.FAILED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = "IMPORT_FAILED",
+                    message = ex.message ?: "导入实例归档失败",
+                    retryable = true,
+                )
+            }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    flutterApi?.onCommandEvent(outcome) { }
+                }
+            }
+        }
+    }
+
     private val periodicRefreshRunnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
@@ -178,6 +245,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             onPickWallpaperRequested = ::launchWallpaperPicker,
             onExportBackupRequested = ::launchBackupExporter,
             onRestartRequested = ::delegateInstanceRestart,
+            onPickCustomRootfsRequested = ::launchCustomRootfsPicker,
+            onImportArchiveRequested = ::launchArchiveImporter,
         )
         val controller = FlutterWorkspaceController(
             hostPort = port,
@@ -295,6 +364,42 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 errorCode = "COLD_BACKUP_BLOCKED",
                 message = ex.message ?: "当前实例不可导出冷备份",
                 retryable = false,
+            )
+        }
+    }
+
+    private fun launchCustomRootfsPicker(): HostActionOutcome {
+        return try {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    pickCustomRootfsLauncher.launch(arrayOf("*/*"))
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开自定义根盘文件选择器")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "PICKER_LAUNCH_FAILED",
+                message = ex.message ?: "无法打开文件选择器",
+                retryable = true,
+            )
+        }
+    }
+
+    private fun launchArchiveImporter(): HostActionOutcome {
+        return try {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    importArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开实例归档选择器")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "IMPORT_LAUNCH_FAILED",
+                message = ex.message ?: "无法打开归档选择器",
+                retryable = true,
             )
         }
     }

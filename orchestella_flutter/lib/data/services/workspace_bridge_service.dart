@@ -94,6 +94,17 @@ abstract class WorkspaceBridgeService {
 
   Future<CommandResult> deletePortForward(String instanceId, String ruleId);
 
+  // --- Stage 2B ---
+  Future<List<DistroCatalogEntryData>> listDistroCatalog();
+
+  Future<CommandResult> pickCustomRootfs();
+
+  Future<CommandResult> importInstanceArchive();
+
+  Future<CreateInstanceResultData> createInstance(
+    CreateInstanceRequestData request,
+  );
+
   void attachCallbacks({
     required void Function(WorkspaceSnapshot snapshot) onSnapshot,
     required void Function(CommandResult result) onCommandEvent,
@@ -337,6 +348,27 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
         requestId: 'pf:delete:$ruleId',
         action: () => _hostApi.deletePortForward(instanceId, ruleId),
       );
+
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() =>
+      _hostApi.listDistroCatalog();
+
+  @override
+  Future<CommandResult> pickCustomRootfs() => _guardCommand(
+    requestId: 'distro:pick_rootfs',
+    action: _hostApi.pickCustomRootfs,
+  );
+
+  @override
+  Future<CommandResult> importInstanceArchive() => _guardCommand(
+    requestId: 'distro:import_archive',
+    action: _hostApi.importInstanceArchive,
+  );
+
+  @override
+  Future<CreateInstanceResultData> createInstance(
+    CreateInstanceRequestData request,
+  ) => _hostApi.createInstance(request);
 
   Future<CommandResult> _guardCommand({
     required String requestId,

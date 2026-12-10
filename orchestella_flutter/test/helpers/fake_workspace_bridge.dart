@@ -29,7 +29,12 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   final List<String> cloneInstanceCalls = <String>[];
   final List<String> exportBackupCalls = <String>[];
   final List<String> localEditorCalls = <String>[];
+  final List<CreateInstanceRequestData> createInstanceCalls =
+      <CreateInstanceRequestData>[];
   int pickWallpaperCalls = 0;
+  int pickCustomRootfsCalls = 0;
+  int importArchiveCalls = 0;
+  bool failNextCreate = false;
 
   final List<SshProfileData> sshProfiles = <SshProfileData>[
     SshProfileData(
@@ -1105,6 +1110,191 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       resultingVersion: _snapshot.version,
       retryable: false,
       message: '端口转发规则已删除',
+    );
+  }
+
+  // --- Stage 2B Fake implementations ---
+
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async => [
+    DistroCatalogEntryData(
+      id: 'ubuntu',
+      displayName: 'Ubuntu',
+      version: '24.04 LTS',
+      architecture: 'arm64',
+      category: 'server_lts',
+      rootfsFileName: 'ubuntu-24.04-minimal-arm64.tar.gz',
+      rootfsSizeBytes: 340 * 1024 * 1024,
+      sha256Prefix: 'a1b2c3d4',
+      supportsUml: true,
+      supportsQemu: true,
+      recommendedEngine: 'uml',
+      localAssetReady: true,
+      localAssetPath: '/data/local/orchestella/distro-inputs/ubuntu-24.04-minimal-arm64.tar.gz',
+      localAssetSummary: '本机离线根盘已校验就绪（免下载复用）',
+      creatable: true,
+    ),
+    DistroCatalogEntryData(
+      id: 'debian',
+      displayName: 'Debian',
+      version: '12 Bookworm',
+      architecture: 'arm64',
+      category: 'server_lts',
+      rootfsFileName: 'debian-12-arm64.tar.xz',
+      rootfsSizeBytes: 210 * 1024 * 1024,
+      sha256Prefix: 'b2c3d4e5',
+      supportsUml: true,
+      supportsQemu: true,
+      recommendedEngine: 'uml',
+      localAssetReady: true,
+      localAssetPath:
+          '/data/local/orchestella/distro-inputs/debian-12-arm64.tar.xz',
+      localAssetSummary: '本机离线根盘已校验就绪（免下载复用）',
+      creatable: true,
+    ),
+    DistroCatalogEntryData(
+      id: 'alpine',
+      displayName: 'Alpine Linux',
+      version: '3.20',
+      architecture: 'arm64',
+      category: 'lightweight',
+      rootfsFileName: 'alpine-minirootfs-3.20-aarch64.tar.gz',
+      rootfsSizeBytes: 4 * 1024 * 1024,
+      sha256Prefix: 'c3d4e5f6',
+      supportsUml: true,
+      supportsQemu: true,
+      recommendedEngine: 'uml',
+      localAssetReady: true,
+      localAssetPath: '/data/local/orchestella/uml-rootfs/alpine-minirootfs-3.20-aarch64.tar.gz',
+      localAssetSummary: '本机 UML 离线根盘已校验就绪（免下载复用）',
+      creatable: true,
+    ),
+    DistroCatalogEntryData(
+      id: 'archlinux',
+      displayName: 'Arch Linux',
+      version: 'Rolling',
+      architecture: 'arm64',
+      category: 'rolling',
+      rootfsFileName: 'archlinux-aarch64.tar.gz',
+      rootfsSizeBytes: 512 * 1024 * 1024,
+      sha256Prefix: 'd4e5f6a7',
+      supportsUml: false,
+      supportsQemu: true,
+      recommendedEngine: 'qemu',
+      localAssetReady: false,
+      localAssetSummary: '未检测到本机缓存，将通过镜像源下载或自定义导入',
+      creatable: true,
+    ),
+    DistroCatalogEntryData(
+      id: 'fedora',
+      displayName: 'Fedora',
+      version: '41',
+      architecture: 'arm64',
+      category: 'enterprise',
+      rootfsFileName: 'fedora-41-aarch64.tar.xz',
+      rootfsSizeBytes: 390 * 1024 * 1024,
+      sha256Prefix: 'e5f6a7b8',
+      supportsUml: false,
+      supportsQemu: true,
+      recommendedEngine: 'qemu',
+      localAssetReady: false,
+      localAssetSummary: '未检测到本机缓存，将通过镜像源下载或自定义导入',
+      creatable: true,
+    ),
+    DistroCatalogEntryData(
+      id: 'kali',
+      displayName: 'Kali Linux',
+      version: '2024.4',
+      architecture: 'arm64',
+      category: 'security',
+      rootfsFileName: 'kali-rolling-arm64.tar.xz',
+      rootfsSizeBytes: 480 * 1024 * 1024,
+      sha256Prefix: 'f6a7b8c9',
+      supportsUml: false,
+      supportsQemu: true,
+      recommendedEngine: 'qemu',
+      localAssetReady: false,
+      localAssetSummary: '未检测到本机缓存，将通过镜像源下载或自定义导入',
+      creatable: true,
+    ),
+  ];
+
+  @override
+  Future<CommandResult> pickCustomRootfs() async {
+    pickCustomRootfsCalls++;
+    return CommandResult(
+      requestId: 'distro:pick_rootfs',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: 'content://com.orchestella.test/custom-rootfs.tar.xz',
+    );
+  }
+
+  @override
+  Future<CommandResult> importInstanceArchive() async {
+    importArchiveCalls++;
+    return CommandResult(
+      requestId: 'distro:import_archive',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已打开实例归档选择器',
+    );
+  }
+
+  @override
+  Future<CreateInstanceResultData> createInstance(
+    CreateInstanceRequestData request,
+  ) async {
+    createInstanceCalls.add(request);
+    if (failNextCreate) {
+      failNextCreate = false;
+      return CreateInstanceResultData(
+        requestId: request.requestId,
+        status: CommandStatus.failed,
+        errorCode: 'ROOTFS_NOT_STAGED',
+        message: '本机尚未缓存该发行版根盘，请选择离线根盘或重试',
+        retryable: true,
+      );
+    }
+    if (request.hostname.trim().isEmpty) {
+      return CreateInstanceResultData(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        errorCode: 'INVALID_HOSTNAME',
+        message: '主机名不能为空',
+        retryable: false,
+      );
+    }
+    final newId = 'inst-${request.distroId}-${createInstanceCalls.length}';
+    final created = InstanceSummary(
+      id: newId,
+      name: '${request.distroId.toUpperCase()} (${request.hostname})',
+      hostname: request.hostname,
+      distroId: request.distroId,
+      status: InstanceStatus.stopped,
+      engineId: request.engineId,
+      engineLabel: request.engineId == 'uml' ? 'UML · arm64' : 'QEMU · arm64',
+      cpuCores: request.cpuCores,
+      ramMb: request.ramMb,
+      diskGb: request.diskGb,
+      canOpenTerminal: false,
+      canOpenDesktop: false,
+      canLaunch: true,
+      canStop: false,
+    );
+    _snapshot = copySnapshot(
+      _snapshot,
+      activeInstanceId: newId,
+      instances: [..._snapshot.instances, created],
+    );
+    return CreateInstanceResultData(
+      requestId: request.requestId,
+      status: CommandStatus.completed,
+      createdInstanceId: newId,
+      message: '实例 ${request.hostname} 装配完成，已设为当前焦点',
+      retryable: false,
     );
   }
 }

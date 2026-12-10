@@ -451,6 +451,26 @@ class WorkspaceRepository extends ChangeNotifier {
   Future<CommandResult> deletePortForward(String instanceId, String ruleId) =>
       _bridge.deletePortForward(instanceId, ruleId);
 
+  // --- Stage 2B: Distros & Creation Wizard ---
+
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() =>
+      _bridge.listDistroCatalog();
+
+  Future<CommandResult> pickCustomRootfs() => _bridge.pickCustomRootfs();
+
+  Future<CommandResult> importInstanceArchive() =>
+      _bridge.importInstanceArchive();
+
+  Future<CreateInstanceResultData> createInstance(
+    CreateInstanceRequestData request,
+  ) async {
+    final res = await _bridge.createInstance(request);
+    if (res.status == CommandStatus.completed) {
+      await refresh();
+    }
+    return res;
+  }
+
   void clearCommandFeedback() {
     if (_commandFeedback.phase != CommandFeedbackPhase.idle) {
       _commandFeedback = const CommandFeedback.idle();

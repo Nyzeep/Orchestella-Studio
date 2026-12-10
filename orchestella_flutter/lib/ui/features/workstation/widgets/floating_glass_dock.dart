@@ -44,7 +44,7 @@ const List<WorkstationDockItem> kWorkstationDockItems = [
     keyId: 'distros',
     label: '发行版',
     iconAsset: OrchestellaIconAssets.icSymGlobe,
-    migratedToFlutter: false,
+    migratedToFlutter: true,
   ),
   WorkstationDockItem(
     keyId: 'config',
