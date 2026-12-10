@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -279,12 +280,29 @@ class AndroidWorkspaceHostPort(
     }
 
     override fun openLegacyRoute(routeKey: String): HostActionOutcome {
-        if (routeKey.startsWith("instance_detail:")) {
-            val id = routeKey.substringAfter("instance_detail:")
-            val intent = Intent(activity, InstanceDetailActivity::class.java)
-                .putExtra("instanceId", id)
-            activity.startActivity(intent)
-            return HostActionOutcome(accepted = true, completed = true)
+        if (routeKey == "instance_detail" || routeKey.startsWith("instance_detail:")) {
+            val id = routeKey.substringAfter(':', missingDelimiterValue = "")
+            // FileStore validates instance IDs before resolving a path. Never substitute the active instance.
+            val storedId = try {
+                instanceStore.load(id).id()
+            } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: IOException) {
+                null
+            }
+            if (storedId != id) {
+                return HostActionOutcome(accepted = false, errorCode = "INSTANCE_NOT_FOUND", message = "未找到可读取的目标实例")
+            }
+            val unavailable = HostActionOutcome(accepted = false, errorCode = "DETAIL_UNAVAILABLE", message = "无法打开原生实例详情")
+            return try {
+                activity.startActivity(Intent(activity, InstanceDetailActivity::class.java)
+                    .putExtra(InstanceDetailActivity.EXTRA_INSTANCE_ID, id))
+                HostActionOutcome(accepted = true, completed = true)
+            } catch (_: ActivityNotFoundException) {
+                unavailable
+            } catch (_: SecurityException) {
+                unavailable
+            }
         }
         val isLegacyWorkstationSwitch = routeKey == "legacy_workstation"
         if (isLegacyWorkstationSwitch) {

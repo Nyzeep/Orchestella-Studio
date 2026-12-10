@@ -6,8 +6,54 @@ import 'package:orchestella_flutter/data/repositories/workspace_repository.dart'
 
 import '../helpers/fake_workspace_bridge.dart';
 
+class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
+  _RouteFeedbackBridge()
+    : super(
+        initialSnapshot: buildSampleSnapshot(
+          primaryStatus: InstanceStatus.stopped,
+        ),
+      );
+  CommandStatus routeStatus = CommandStatus.failed;
+
+  @override
+  Future<CommandResult> openLegacyRoute(String routeKey) async => CommandResult(
+    requestId: 'route:$routeKey',
+    status: routeStatus,
+    resultingVersion: 1,
+    errorCode: 'ROUTE_ERROR',
+    message: 'host message for $routeKey',
+    retryable: false,
+  );
+}
+
 void main() {
   group('WorkspaceRepository Pigeon bridge contract', () {
+    test('detail route preserves pending workstation feedback; other route errors still publish', () async {
+      final bridge = _RouteFeedbackBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      await repo.startInstance('inst-ubuntu');
+      final pending = repo.commandFeedback;
+      expect(pending.phase, CommandFeedbackPhase.pending);
+      for (final status in [
+        CommandStatus.failed,
+        CommandStatus.rejected,
+        CommandStatus.completed,
+      ]) {
+        bridge.routeStatus = status;
+        final result = await repo.openLegacyRoute(
+          'instance_detail:inst-debian',
+        );
+        expect(result.status, status);
+        expect(repo.commandFeedback, same(pending));
+      }
+      bridge.routeStatus = CommandStatus.failed;
+      await repo.openLegacyRoute('config');
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.failure);
+      expect(repo.commandFeedback.message, 'host message for config');
+    });
+
     test('drops stale snapshots with lower monotonic version', () async {
       final bridge = FakeWorkspaceBridgeService(
         initialSnapshot: buildSampleSnapshot(version: 10),

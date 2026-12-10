@@ -518,6 +518,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                               reduceMotion: vm.reduceMotion,
                               onDismiss: vm.closeDetailSheet,
                               child: _InstanceDetailOverlayCard(
+                                key: ValueKey((active?.id, vm.detailSheetOpen)),
                                 instance: active,
                                 onClose: vm.closeDetailSheet,
                                 onOpenFullDetail: active == null
@@ -668,8 +669,9 @@ class _RecommendationFooterCard extends StatelessWidget {
   }
 }
 
-class _InstanceDetailOverlayCard extends StatelessWidget {
+class _InstanceDetailOverlayCard extends StatefulWidget {
   const _InstanceDetailOverlayCard({
+    super.key,
     required this.instance,
     required this.onClose,
     required this.onOpenFullDetail,
@@ -679,12 +681,36 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
   final InstanceSummary? instance;
   final VoidCallback onClose;
   final VoidCallback? onOpenFullDetail;
-  final VoidCallback? onOpenLegacyDetail;
+  final Future<CommandResult> Function()? onOpenLegacyDetail;
+
+  @override
+  State<_InstanceDetailOverlayCard> createState() =>
+      _InstanceDetailOverlayCardState();
+}
+
+class _InstanceDetailOverlayCardState
+    extends State<_InstanceDetailOverlayCard> {
+  bool _routeFailed = false;
+  bool _opening = false;
+
+  Future<void> _openNativeDetail() async {
+    final open = widget.onOpenLegacyDetail;
+    if (open == null || _opening) return;
+    setState(() => _opening = true);
+    final result = await open();
+    if (!mounted) return;
+    setState(() {
+      _opening = false;
+      _routeFailed =
+          result.status == CommandStatus.failed ||
+          result.status == CommandStatus.rejected;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    final item = instance;
+    final item = widget.instance;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       child: ConstrainedBox(
@@ -723,7 +749,7 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
                     child: IconButton(
                       key: const ValueKey('detail_sheet_close_btn'),
                       tooltip: '关闭详情弹层',
-                      onPressed: onClose,
+                      onPressed: widget.onClose,
                       icon: Icon(Icons.close_rounded, color: theme.text),
                     ),
                   ),
@@ -731,10 +757,16 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
               ),
               if (item != null) ...[
                 const SizedBox(height: 6),
-                Text(
-                  'ID: ${item.id} · 引擎: ${item.engineLabel}',
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
+                Semantics(
+                  liveRegion: _routeFailed,
+                  child: Text(
+                    _routeFailed
+                        ? InstanceDetailScreen.nativeFallbackError
+                        : 'ID: ${item.id} · 引擎: ${item.engineLabel}',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: _routeFailed ? theme.statusError : theme.textDim,
+                    ),
+                  ),
                 ),
                 const SizedBox(height: 6),
                 Text(
@@ -748,12 +780,12 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    if (onOpenFullDetail != null)
+                    if (widget.onOpenFullDetail != null)
                       ConstrainedBox(
                         constraints: const BoxConstraints(minHeight: 48),
                         child: FilledButton(
                           key: const ValueKey('detail_sheet_open_flutter_btn'),
-                          onPressed: onOpenFullDetail,
+                          onPressed: widget.onOpenFullDetail,
                           style: FilledButton.styleFrom(
                             backgroundColor: theme.primary,
                             foregroundColor: theme.onPrimary,
@@ -761,12 +793,12 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
                           child: const Text('打开完整实例管理页'),
                         ),
                       ),
-                    if (onOpenLegacyDetail != null)
+                    if (widget.onOpenLegacyDetail != null)
                       ConstrainedBox(
                         constraints: const BoxConstraints(minHeight: 48),
                         child: OutlinedButton(
                           key: const ValueKey('detail_sheet_open_native_btn'),
-                          onPressed: onOpenLegacyDetail,
+                          onPressed: _opening ? null : _openNativeDetail,
                           child: const Text('旧版原生详情（退路）'),
                         ),
                       ),

@@ -1,10 +1,32 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/motion/optical_breathing_rim.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
+
+class _DetailRetryBridge extends FakeWorkspaceBridgeService {
+  _DetailRetryBridge()
+    : super(initialSnapshot: buildSampleSnapshot(reduceMotion: true));
+
+  bool failNext = true;
+
+  @override
+  Future<CommandResult> openLegacyRoute(String routeKey) async {
+    if (!failNext) return super.openLegacyRoute(routeKey);
+    failNext = false;
+    legacyRouteCalls.add(routeKey);
+    return CommandResult(
+      requestId: 'detail',
+      status: CommandStatus.failed,
+      resultingVersion: 1,
+      message: 'private diagnostic: $routeKey',
+      retryable: true,
+    );
+  }
+}
 
 void main() {
   setUpAll(() async {
@@ -13,6 +35,114 @@ void main() {
   });
 
   group('Stage 2A: Instances, Instance Detail & Hardware / Connections', () {
+    testWidgets(
+      'native detail fallback shows safe local failure and retries quietly',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final bridge = _DetailRetryBridge();
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('dock_item_instances')));
+        await tester.pumpAndSettle();
+        final open = find.byKey(
+          const ValueKey('instance_detail_btn_inst-debian'),
+        );
+        await tester.ensureVisible(open);
+        await tester.tap(open);
+        await tester.pumpAndSettle();
+        final tool = find.byKey(const ValueKey('instance_detail_legacy_btn'));
+        await tester.tap(tool);
+        await tester.pumpAndSettle();
+        expect(bridge.legacyRouteCalls, ['instance_detail:inst-debian']);
+        expect(
+          find.byKey(const ValueKey('detail_error_banner')),
+          findsOneWidget,
+        );
+        expect(find.text('未能打开原生详情。你可以继续使用当前页面。'), findsOneWidget);
+        expect(find.textContaining('private diagnostic'), findsNothing);
+        await tester.tap(tool);
+        await tester.pumpAndSettle();
+        expect(
+          bridge.legacyRouteCalls,
+          List.filled(2, 'instance_detail:inst-debian'),
+        );
+        expect(find.byKey(const ValueKey('detail_error_banner')), findsNothing);
+        expect(find.byKey(const ValueKey('detail_info_banner')), findsNothing);
+        // Leave directly after a new failure, before any successful retry.
+        bridge.failNext = true;
+        await tester.tap(tool);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('detail_error_banner')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('instance_detail_back_btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('dock_item_workstation')));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('private diagnostic'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('primary_command_feedback')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'native detail sheet owns its feedback and closes without leaking it',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final bridge = _DetailRetryBridge();
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+        final details = find.byKey(const ValueKey('secondary_detail_btn'));
+        final native = find.byKey(
+          const ValueKey('detail_sheet_open_native_btn'),
+        );
+        const safeMessage = '未能打开原生详情。你可以继续使用当前页面。';
+        await tester.tap(details);
+        await tester.pumpAndSettle();
+        await tester.tap(native);
+        await tester.pumpAndSettle();
+        expect(bridge.legacyRouteCalls, ['instance_detail:inst-ubuntu']);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('workstation_detail_sheet')),
+            matching: find.text(safeMessage),
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('private diagnostic'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('detail_sheet_close_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text(safeMessage), findsNothing);
+        expect(find.textContaining('private diagnostic'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('primary_command_feedback')),
+          findsNothing,
+        );
+        await tester.tap(details);
+        await tester.pumpAndSettle();
+        expect(find.text(safeMessage), findsNothing);
+        bridge.failNext = true;
+        await tester.tap(native);
+        await tester.pumpAndSettle();
+        expect(find.text(safeMessage), findsOneWidget);
+        await tester.tap(native);
+        await tester.pumpAndSettle();
+        expect(
+          bridge.legacyRouteCalls,
+          List.filled(3, 'instance_detail:inst-ubuntu'),
+        );
+        expect(find.text(safeMessage), findsNothing);
+        expect(find.textContaining('private diagnostic'), findsNothing);
+      },
+    );
+
     testWidgets(
       'InstancesScreen filters, searches, enforces single running glow, and requires phrase to delete',
       (tester) async {
