@@ -192,7 +192,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
                                   size: 16,
                                   color: theme.onPrimary,
                                 ),
-                                label: const Text('四步创建向导'),
+                                label: const Text('创建 Linux 实例'),
                               ),
                             ),
                           ],
@@ -294,7 +294,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
                       OpticalEmptyState(
                         iconAsset: OrchestellaIconAssets.icSymGlobe,
                         title: '未找到匹配的发行版',
-                        description: '可清空搜索词或直接导入自定义本地 rootfs。',
+                        description: '试试其他发行版名称，或清空筛选条件。',
                         actionLabel: '重置筛选',
                         onAction: () {
                           _searchCtrl.clear();
@@ -478,7 +478,7 @@ class _DistroCatalogCard extends StatelessWidget {
               constraints: const BoxConstraints(minHeight: 48, minWidth: 148),
               child: FilledButton.icon(
                 key: ValueKey('distro_install_${entry.id}'),
-                onPressed: onInstall,
+                onPressed: entry.creatable ? onInstall : null,
                 style: FilledButton.styleFrom(
                   backgroundColor: theme.primary,
                   foregroundColor: theme.onPrimary,
@@ -491,7 +491,7 @@ class _DistroCatalogCard extends StatelessWidget {
                   size: 16,
                   color: theme.onPrimary,
                 ),
-                label: Text(entry.localAssetReady ? '复用资产装配' : '配置并装配'),
+                label: Text(entry.creatable ? '配置并装配' : '暂不支持装配'),
               ),
             ),
           ),

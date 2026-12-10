@@ -97,6 +97,10 @@ abstract class WorkspaceBridgeService {
   // --- Stage 2B ---
   Future<List<DistroCatalogEntryData>> listDistroCatalog();
 
+  Future<CreateInstanceResultData> openNativeInstaller(
+    String requestId,
+    String distroId,
+  );
   Future<CommandResult> pickCustomRootfs();
 
   Future<CommandResult> importInstanceArchive();
@@ -371,6 +375,12 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   @override
   Future<List<DistroCatalogEntryData>> listDistroCatalog() =>
       _hostApi.listDistroCatalog();
+
+  @override
+  Future<CreateInstanceResultData> openNativeInstaller(
+    String requestId,
+    String distroId,
+  ) => _hostApi.openNativeInstaller(requestId, distroId);
 
   @override
   Future<CommandResult> pickCustomRootfs() => _guardCommand(

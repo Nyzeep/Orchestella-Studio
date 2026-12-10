@@ -108,7 +108,7 @@ class WizardController internal constructor(
     /** 宿主接线点：由 MainActivity 提供（壳内导航回跳与既有系统对话框复用）。 */
     data class Callbacks(
         /** 创建成功：壳层 popAll + 切到实例页并刷新（旧 startActivity(MainActivity) 语义）。 */
-        val onCreated: () -> Unit,
+        val onCreated: (String) -> Unit,
         /** 复用既有 ShizukuClientDialog（DialogFragment，能力授权客户端入口）。 */
         val onShowShizukuClient: () -> Unit,
     )
@@ -760,13 +760,13 @@ class WizardController internal constructor(
                 )
                 render()
                 mayHaveCreated = true
-                withContext(Dispatchers.IO) {
+                val created = withContext(Dispatchers.IO) {
                     provisionInstance(manifest, targetPath, selectedProfiles, strategyUi, creationHardware, stagedUml)
                 }
                 if (!settingsManager.isOnboardingCompleted()) {
                     settingsManager.setOnboardingCompleted(true)
                 }
-                finishKnownDeployment()
+                finishKnownDeployment(created.id())
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -809,7 +809,7 @@ class WizardController internal constructor(
     }
 
     /** Called only after the existing provisioning pipeline actually returned success. */
-    internal suspend fun finishKnownDeployment() {
+    internal suspend fun finishKnownDeployment(createdId: String) {
         val recorded = withContext(Dispatchers.IO) { WizardSubmissionReceipt.finish(draftId, receipts, "complete") }
         if (!recorded) {
             markSubmissionUnknown("本次装配已完成，但完成收据未能持久化。", confirmed = true)
@@ -818,7 +818,7 @@ class WizardController internal constructor(
         markSubmissionUnknown("原提交已完成。", confirmed = true)
         if (WizardSubmissionReceipt.isOwner(draftId, owner)) {
             toast(context.getString(R.string.wizard_created_toast))
-            callbacks.onCreated()
+            callbacks.onCreated(createdId)
         }
     }
 

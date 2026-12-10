@@ -23,7 +23,6 @@ import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.DesktopLaunchIntent
 import io.github.nyzeep.orchestella.DistroCreatabilityProjection
-import io.github.nyzeep.orchestella.DistroInstanceCreator
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.HostHardwareDetector
@@ -37,7 +36,6 @@ import io.github.nyzeep.orchestella.LocalEditorActivity
 import io.github.nyzeep.orchestella.MainActivity
 import io.github.nyzeep.orchestella.PortForwardingRuleValidator
 import io.github.nyzeep.orchestella.TerminalActivity
-import io.github.nyzeep.orchestella.UmlRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine
@@ -46,7 +44,6 @@ import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
-import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ssh.SshProfile
 import io.github.nyzeep.orchestella.ssh.SshProfileStore
@@ -82,9 +79,6 @@ class AndroidWorkspaceHostPort(
     },
     private val onRestartRequested: (String) -> HostActionOutcome = { id ->
         onStopRequested(id, false)
-    },
-    private val onPickCustomRootfsRequested: () -> HostActionOutcome = {
-        HostActionOutcome(accepted = false, errorCode = "PICKER_UNAVAILABLE", message = "未挂载根盘选择器")
     },
     private val onImportArchiveRequested: () -> HostActionOutcome = {
         HostActionOutcome(accepted = false, errorCode = "IMPORT_UNAVAILABLE", message = "未挂载归档导入器")
@@ -922,12 +916,10 @@ class AndroidWorkspaceHostPort(
             val uStatus = umlProj[id]
             val umlReady = uStatus?.verificationState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
             val qemuReady = qStatus?.verificationState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
-            val localFile = when {
-                umlReady -> filesPath.resolve(UmlRootfsProvisioner.UML_ROOTFS_DIR_NAME).resolve(uStatus?.rootfsFileName.orEmpty())
-                qemuReady -> filesPath.resolve("distro-inputs").resolve(manifest.rootfsFileName())
-                else -> null
-            }
-            val localReady = umlReady || qemuReady
+            // This catalog row names the regular manifest. A UML kernel seed has
+            // another identity and cannot establish that the displayed archive is cached.
+            val localFile = if (qemuReady) filesPath.resolve("distro-inputs").resolve(manifest.rootfsFileName()) else null
+            val localReady = qemuReady
             val supportsUml = uStatus != null && uStatus.creatable
             val recommendedEngine = if (supportsUml && BuildConfig.UML_BUNDLED_FAST_PROFILE) "uml" else "qemu"
             val category = when (id) {
@@ -938,9 +930,9 @@ class AndroidWorkspaceHostPort(
                 else -> "server_lts"
             }
             val localSummary = when {
-                umlReady -> "本机 UML 离线根盘已校验就绪（免下载复用）"
-                qemuReady -> "本机离线根盘已缓存校验就绪（免下载复用）"
-                else -> "未检测到本机缓存，将通过镜像源下载或自定义导入"
+                qemuReady -> "目录所列根盘已通过校验；匹配该输入的安装方式可复用。"
+                umlReady -> "检测到独立 UML 种子，并非本条目录根盘；安装向导会按所选引擎核对。"
+                else -> "未检测到已校验缓存。原生安装向导将在确认后准备所需镜像。"
             }
             DistroCatalogEntryData(
                 id = id,
@@ -963,104 +955,10 @@ class AndroidWorkspaceHostPort(
         }
     }
 
-    override fun pickCustomRootfs(): HostActionOutcome = onPickCustomRootfsRequested()
 
     override fun importInstanceArchive(): HostActionOutcome = onImportArchiveRequested()
 
-    override fun createInstance(request: CreateInstanceRequestData): CreateInstanceResultData {
-        val manifest = DistroCatalogRegistry.getInstance().get(request.distroId)
-            ?: return CreateInstanceResultData(
-                requestId = request.requestId,
-                status = CommandStatus.REJECTED,
-                createdInstanceId = null,
-                errorCode = "DISTRO_NOT_FOUND",
-                message = "发行版目录中不存在：${request.distroId}",
-                retryable = false,
-            )
-        val filesPath = appContext.filesDir.toPath()
-        val localStaged = filesPath.resolve("distro-inputs").resolve(manifest.rootfsFileName())
-        val hasLocalStaged = Files.isRegularFile(localStaged)
-        val customUri = request.customRootfsUri?.takeIf { it.isNotBlank() }
-
-        if (!hasLocalStaged && customUri == null) {
-            // Honest refusal when offline rootfs is not yet staged — never fabricate an instance!
-            // Guide user cleanly to legacy online download coordinator or local rootfs import.
-            return CreateInstanceResultData(
-                requestId = request.requestId,
-                status = CommandStatus.FAILED,
-                createdInstanceId = null,
-                errorCode = "ROOTFS_NOT_STAGED",
-                message = "本机尚未缓存 ${manifest.rootfsFileName()}，请先选择本地离线根盘文件或通过镜像下载装配。",
-                retryable = true,
-            )
-        }
-
-        return try {
-            val diskBytes = request.diskGb * GIB
-            val hw = VmHardwareConfig.builder()
-                .cpuCores(request.cpuCores.toInt())
-                .ramMegabytes(request.ramMb.toInt())
-                .diskCapacityBytes(diskBytes)
-                .gpuAccelerationEnabled(false)
-                .build()
-            val userCfg = InstanceUserConfig(
-                request.defaultUser.trim(),
-                request.password.ifEmpty { InstanceLifecycle.newGuestPassword() },
-                true,
-                request.hostname.trim(),
-            )
-            val creator = DistroInstanceCreator(
-                manifest,
-                lifecycleController,
-                filesPath,
-                diskBytes,
-            )
-            val created = if (customUri != null) {
-                appContext.contentResolver.openInputStream(Uri.parse(customUri))?.use { stream ->
-                    creator.create(stream, manifest.sizeBytes(), hw, userCfg, null, null, null)
-                } ?: throw IOException("无法读取所选自定义根盘 URI")
-            } else {
-                Files.newInputStream(localStaged).use { stream ->
-                    creator.create(stream, manifest.sizeBytes(), hw, userCfg, null, null, null)
-                }
-            }
-            if (request.enableSshForward) {
-                try {
-                    val pf = PortForwardingManager.forInstance(
-                        created.id(),
-                        filesPath.resolve("network"),
-                    )
-                    pf.addRule(
-                        PortForwardingRule.builder()
-                            .hostPort(request.sshHostPort.toInt())
-                            .guestPort(22)
-                            .description("OpenSSH")
-                            .build(),
-                        null,
-                    )
-                } catch (_: Exception) {
-                    // Instance already created; non-fatal if port rule conflicts.
-                }
-            }
-            CreateInstanceResultData(
-                requestId = request.requestId,
-                status = CommandStatus.COMPLETED,
-                createdInstanceId = created.id(),
-                errorCode = null,
-                message = "实例 ${created.hostname()} 装配完成，已设为当前焦点",
-                retryable = false,
-            )
-        } catch (ex: Exception) {
-            CreateInstanceResultData(
-                requestId = request.requestId,
-                status = CommandStatus.FAILED,
-                createdInstanceId = null,
-                errorCode = "CREATE_INSTANCE_FAILED",
-                message = ex.message ?: "实例创建失败，请检查存储空间与根盘校验值",
-                retryable = true,
-            )
-        }
-    }
+    // Legacy direct-create inherits the unsupported host default; never bypass native admission.
 
     // --- Stage 2C: Settings Hub, Guest Features, Compat, Logs & About ---
 

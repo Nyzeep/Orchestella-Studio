@@ -244,8 +244,9 @@ class WizardDecisionLayoutTest {
             }
         }
         var navigated = 0
+        var completedId: String? = null
         fun actor() = compose.runOnIdle { WizardController(compose.activity, "ubuntu",
-            WizardController.Callbacks({ navigated++ }, {}), null, store) }
+            WizardController.Callbacks({ completedId = it; navigated++ }, {}), null, store) }
         for (failure in listOf("read", "throw-pending", "false-pending", "throw-safe", "false-safe",
                 "throw-complete", "false-complete")) {
             val model = actor()
@@ -258,7 +259,7 @@ class WizardDecisionLayoutTest {
                         assertFalse(model.releaseBeforeMutation())
                         assertEquals(CreationPhase.KeptRunning, model.state.value.creation.phase)
                     } else {
-                        model.finishKnownDeployment()
+                        model.finishKnownDeployment("created-from-test")
                         assertEquals(CreationPhase.Ready, model.state.value.creation.phase)
                         assertTrue(model.state.value.creation.statusLine.orEmpty().contains("未能持久化"))
                     }
@@ -280,7 +281,8 @@ class WizardDecisionLayoutTest {
             assertTrue(independent.reserveBeforeDeployment())
             assertTrue(independent.releaseBeforeMutation())
             assertTrue(independent.reserveBeforeDeployment())
-            independent.finishKnownDeployment()
+            independent.finishKnownDeployment("independent-from-test")
+            assertEquals("independent-from-test", completedId)
             assertEquals(1, navigated)
         } } } finally { compose.runOnIdle { independent.dispose() } }
     }

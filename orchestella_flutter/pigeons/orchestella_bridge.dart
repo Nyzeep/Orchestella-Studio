@@ -844,8 +844,14 @@ abstract class OrchestellaHostApi {
 
   // --- Stage 2B: Distro Catalog & 4-Step Creation Wizard ---
 
+  // Verifies cached archives against pinned hashes; keep disk IO off Android's UI thread.
+  @TaskQueue(type: TaskQueueType.serialBackgroundThread)
   List<DistroCatalogEntryData> listDistroCatalog();
 
+  @async
+  CreateInstanceResultData openNativeInstaller(String requestId, String distroId);
+
+  // Historical API: unsupported by the host; unverified file input is not offered.
   CommandResult pickCustomRootfs();
 
   CommandResult importInstanceArchive();

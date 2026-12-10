@@ -456,7 +456,37 @@ class WorkspaceRepository extends ChangeNotifier {
   Future<List<DistroCatalogEntryData>> listDistroCatalog() =>
       _bridge.listDistroCatalog();
 
-  Future<CommandResult> pickCustomRootfs() => _bridge.pickCustomRootfs();
+  Future<CreateInstanceResultData> openNativeInstaller(String distroId) async {
+    final requestId =
+        'install-${DateTime.now().microsecondsSinceEpoch}-${++_requestSequence}';
+    final result = await _bridge.openNativeInstaller(requestId, distroId);
+    if (result.requestId != requestId ||
+        (result.status == CommandStatus.completed &&
+            (result.createdInstanceId?.isEmpty ?? true))) {
+      return CreateInstanceResultData(
+        requestId: requestId,
+        status: CommandStatus.failed,
+        errorCode: 'INSTALL_RESULT_UNKNOWN',
+        message: '未能确认安装结果，请核对实例列表。',
+        retryable: false,
+      );
+    }
+    if (result.status == CommandStatus.completed) {
+      await refresh();
+      if (_bridgeDisconnected ||
+          _snapshot?.activeInstanceId != result.createdInstanceId) {
+        return CreateInstanceResultData(
+          requestId: requestId,
+          status: CommandStatus.failed,
+          createdInstanceId: result.createdInstanceId,
+          errorCode: 'INSTALL_SELECTION_UNCONFIRMED',
+          message: '实例已经创建，但未确认切换到新实例。请到实例列表核对，不要重复安装。',
+          retryable: false,
+        );
+      }
+    }
+    return result;
+  }
 
   Future<CommandResult> importInstanceArchive() =>
       _bridge.importInstanceArchive();

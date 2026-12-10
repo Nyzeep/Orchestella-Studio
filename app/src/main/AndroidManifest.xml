@@ -62,6 +62,8 @@
         <!-- Phase 1 Flutter Add-to-App Workstation host Activity (rollbackable
              alongside MainActivity; opens native TerminalActivity/DesktopActivity
              via Android Intents without PlatformView). -->
+        <activity android:name=".flutterbridge.NativeInstallActivity" android:exported="false" />
+
         <activity
             android:name=".flutterbridge.OrchestellaFlutterActivity"
             android:exported="true"

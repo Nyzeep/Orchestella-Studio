@@ -237,6 +237,7 @@ class FlutterWorkspaceController(
     private val hostPort: WorkspaceHostPort,
     private val settingsManager: SettingsManager,
     private val themeStore: ThemeStore,
+    private val nativeInstaller: ((String, String, (Result<CreateInstanceResultData>) -> Unit) -> Unit)? = null,
     private val onSnapshotUpdated: ((WorkspaceSnapshot) -> Unit)? = null,
 ) : OrchestellaHostApi {
 
@@ -870,6 +871,17 @@ class FlutterWorkspaceController(
 
     override fun listDistroCatalog(): List<DistroCatalogEntryData> =
         hostPort.listDistroCatalog()
+
+    override fun openNativeInstaller(requestId: String, distroId: String, callback: (Result<CreateInstanceResultData>) -> Unit) {
+        val launch = nativeInstaller
+        if (!recordRequestId(requestId)) {
+            callback(Result.success(CreateInstanceResultData(requestId, CommandStatus.DEDUPLICATED,
+                null, "INSTALL_DUPLICATE", "原请求已提交，请核对实例列表。", false)))
+        } else if (launch == null) {
+            callback(Result.success(CreateInstanceResultData(requestId, CommandStatus.REJECTED,
+                null, "INSTALL_UNAVAILABLE", "当前宿主无法打开安装向导。", true)))
+        } else launch(requestId, distroId, callback)
+    }
 
     override fun pickCustomRootfs(): CommandResult {
         val outcome = hostPort.pickCustomRootfs()
