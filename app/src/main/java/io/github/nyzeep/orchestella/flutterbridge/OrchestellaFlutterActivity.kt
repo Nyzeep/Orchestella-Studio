@@ -52,6 +52,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var pendingExportInstanceId: String? = null
 
     private val themeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                applySystemBarAppearance()
+            }
+        }
         scheduleBackgroundRefresh()
     }
 
@@ -203,6 +208,21 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ensureHostStoresInitialized(savedInstanceState)
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        applySystemBarAppearance()
+    }
+
+    private fun applySystemBarAppearance() {
+        val resolved = themeStore.resolve()
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        insetsController.isAppearanceLightStatusBars = !resolved.isDark
+        insetsController.isAppearanceLightNavigationBars = !resolved.isDark
     }
 
     private fun ensureHostStoresInitialized(savedInstanceState: Bundle?) {
@@ -278,6 +298,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applySystemBarAppearance()
         // Returning from native TerminalActivity, DesktopActivity, or MainActivity
         // immediately reconciles live session state while preserving activeInstanceId
         // and clearing any abandoned start request if user backed out.
@@ -417,9 +438,10 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     private fun delegateInstanceStart(instanceId: String): HostActionOutcome {
-        // Phase 1 routes actual cold launch orchestration cleanly through
-        // MainActivity's verified InstanceLaunchCoordinator so UML/QEMU/AVF
-        // preflight, foreground service, and receipts stay single-sourced.
+        settingsManager.lastActiveInstanceId = instanceId
+        // Route cold launch orchestration cleanly through MainActivity's verified
+        // InstanceLaunchCoordinator; MainActivity finishes itself once launch
+        // hands off to native TerminalActivity so Back returns directly to Flutter.
         val intent = Intent(this, MainActivity::class.java)
             .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
             .putExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE, "launch:$instanceId")
@@ -434,12 +456,58 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
         val session = ExecutionSessionRegistry.get(instanceId)
-            ?: return HostActionOutcome(
-                accepted = false,
-                errorCode = "NO_LIVE_SESSION",
-                message = "未检测到运行中的实例会话",
-                retryable = false,
-            )
+        if (session == null) {
+            // Reconcile stale RUNNING / INTERRUPTED / CRASHED metadata when the
+            // process was killed or the runtime session already exited, so
+            // disconnected instances can always be cleanly reset to STOPPED.
+            val resetOutcome = try {
+                val current = instanceStore.load(instanceId)
+                val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+                val state = current.state()
+                when (state) {
+                    InstanceLifecycle.State.STOPPED -> HostActionOutcome(
+                        accepted = true,
+                        completed = true,
+                        message = "实例已处于停止状态",
+                    )
+                    InstanceLifecycle.State.RUNNING -> {
+                        controller.reconcileAfterHostDeath(instanceId)
+                        controller.resetToStopped(instanceId)
+                        scheduleBackgroundRefresh()
+                        HostActionOutcome(
+                            accepted = true,
+                            completed = true,
+                            message = "已将中断会话安全复位为已停止",
+                        )
+                    }
+                    InstanceLifecycle.State.INTERRUPTED,
+                    InstanceLifecycle.State.CRASHED,
+                    -> {
+                        controller.resetToStopped(instanceId)
+                        scheduleBackgroundRefresh()
+                        HostActionOutcome(
+                            accepted = true,
+                            completed = true,
+                            message = "已将异常实例安全复位为已停止",
+                        )
+                    }
+                    else -> HostActionOutcome(
+                        accepted = false,
+                        errorCode = "NO_LIVE_SESSION",
+                        message = "未检测到运行中的实例会话",
+                        retryable = false,
+                    )
+                }
+            } catch (ex: Exception) {
+                HostActionOutcome(
+                    accepted = false,
+                    errorCode = "RESET_STOPPED_FAILED",
+                    message = ex.message ?: "无法复位离线实例状态",
+                    retryable = true,
+                )
+            }
+            return resetOutcome
+        }
         backgroundExecutor.execute {
             try {
                 val intent = if (force) {

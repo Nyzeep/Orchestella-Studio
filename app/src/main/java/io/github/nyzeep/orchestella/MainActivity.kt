@@ -431,15 +431,10 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
-        val forceLegacy = intent?.getBooleanExtra(
-            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL,
-            false,
-        ) == true
-        val hasLegacyRoute = !intent?.getStringExtra(
-            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
-        ).isNullOrBlank()
-        if (!forceLegacy && !hasLegacyRoute &&
-            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.isEnabled(this)
+        if (io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.shouldRedirectFromMainActivity(
+                this,
+                intent,
+            )
         ) {
             startActivity(
                 io.github.nyzeep.orchestella.flutterbridge.OrchestellaFlutterActivity.createIntent(this),
@@ -552,11 +547,18 @@ class MainActivity : AppCompatActivity() {
         setContentView(composeView)
 
         // 协同落点（Lane C 落地 / Lane D 规格，2026-11-07）：通知权限请求挂到
-        // Compose 宿主首帧之后，语义与旧壳路径一致。
-        composeView.post {
-            if (isFinishing || isDestroyed) return@post
-            if (!notificationPromptShownThisProcess.compareAndSet(false, true)) return@post
-            NotificationPermissionPrompt.requestIfNeeded(this)
+        // Compose 宿主首帧之后，语义与旧壳路径一致；从 Flutter 壳委派冷启实例的
+        // 短生命周期跳板（EXTRA_LEGACY_ROUTE="launch:..."）不弹权限窗以免遮挡
+        // TerminalActivity 返回栈。
+        val isFlutterLaunchTrampoline = intent?.getStringExtra(
+            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
+        )?.startsWith("launch:") == true
+        if (!isFlutterLaunchTrampoline) {
+            composeView.post {
+                if (isFinishing || isDestroyed) return@post
+                if (!notificationPromptShownThisProcess.compareAndSet(false, true)) return@post
+                NotificationPermissionPrompt.requestIfNeeded(this)
+            }
         }
         initUmlRootfsCardState()
         dashboardHandler.post(refreshDashboard)
@@ -1934,7 +1936,16 @@ class MainActivity : AppCompatActivity() {
                         val targetId = legacyRoute.substringAfter("launch:")
                         instanceById(targetId) { instance ->
                             if (instance != null) {
-                                launchInstance(instance)
+                                launchInstance(instance) { errorMessage ->
+                                    if (!errorMessage.isNullOrBlank()) {
+                                        Toast.makeText(this, errorMessage, Toast.LENGTH_LONG).show()
+                                    }
+                                    if (!isFinishing && !isDestroyed) {
+                                        finish()
+                                    }
+                                }
+                            } else if (!isFinishing && !isDestroyed) {
+                                finish()
                             }
                         }
                     }

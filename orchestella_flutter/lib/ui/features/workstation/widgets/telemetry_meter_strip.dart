@@ -187,6 +187,7 @@ class _TelemetrySlot extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     return Semantics(
+      excludeSemantics: true,
       label: '$label $valueText $subText',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

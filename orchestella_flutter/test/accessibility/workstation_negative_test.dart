@@ -11,6 +11,7 @@ import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_tier.dart';
 import 'package:orchestella_flutter/ui/core/icons/orchestella_icon_assets.g.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
+import 'package:orchestella_flutter/ui/features/workstation/widgets/floating_glass_dock.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -462,6 +463,24 @@ void main() {
 
         glassController.dispose();
       }
+    });
+
+    test('Dock navigation icons stay visually distinct (实例 vs 配置 never share gear silhouette)', () {
+      final assets = kWorkstationDockItems.map((e) => e.iconAsset).toList();
+      expect(assets.toSet().length, kWorkstationDockItems.length);
+      final instancesItem = kWorkstationDockItems.firstWhere(
+        (e) => e.keyId == 'instances',
+      );
+      final configItem = kWorkstationDockItems.firstWhere(
+        (e) => e.keyId == 'config',
+      );
+      expect(instancesItem.iconAsset, isNot(OrchestellaIconAssets.icOeEngine));
+      expect(
+        instancesItem.iconAsset,
+        isNot(OrchestellaIconAssets.icSymSettings),
+      );
+      expect(instancesItem.iconAsset, isNot(configItem.iconAsset));
+      expect(instancesItem.iconAsset, OrchestellaIconAssets.icSymStorage);
     });
   });
 }

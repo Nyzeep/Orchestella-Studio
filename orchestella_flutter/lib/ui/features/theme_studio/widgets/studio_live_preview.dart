@@ -252,7 +252,7 @@ class _StudioLivePreviewState extends State<StudioLivePreview> {
                               ),
                               const SizedBox(width: 10),
                               OrchestellaIcon(
-                                OrchestellaIconAssets.icOeEngine,
+                                OrchestellaIconAssets.icSymStorage,
                                 size: 14,
                                 color: theme.textDim,
                               ),

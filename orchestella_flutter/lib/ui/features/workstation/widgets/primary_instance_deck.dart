@@ -544,27 +544,28 @@ class _SecondaryDeckButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final fg = enabled ? theme.text : theme.textDim;
-    final btn = Semantics(
-      button: true,
-      label: tooltip ?? label,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 48, minHeight: 50),
-        child: OutlinedButton(
-          onPressed: onPressed,
-          style: OutlinedButton.styleFrom(
-            foregroundColor: fg,
-            backgroundColor: theme.surfaceRaised,
-            side: BorderSide(color: theme.rimBorder, width: 1),
-            padding: compactIconOnly
-                ? EdgeInsets.zero
-                : const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            minimumSize: const Size(48, 50),
-            fixedSize: compactIconOnly ? const Size(48, 50) : null,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(15),
-            ),
+    final semanticLabel = tooltip ?? label;
+    final btn = ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 50),
+      child: OutlinedButton(
+        onPressed: onPressed,
+        style: OutlinedButton.styleFrom(
+          foregroundColor: fg,
+          backgroundColor: theme.surfaceRaised,
+          side: BorderSide(color: theme.rimBorder, width: 1),
+          padding: compactIconOnly
+              ? EdgeInsets.zero
+              : const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          minimumSize: const Size(48, 50),
+          fixedSize: compactIconOnly ? const Size(48, 50) : null,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(15),
           ),
+        ),
+        child: Semantics(
+          label: semanticLabel,
+          excludeSemantics: true,
           child: compactIconOnly
               ? OrchestellaIcon(assetPath, size: 19, color: fg)
               : Row(
@@ -579,7 +580,7 @@ class _SecondaryDeckButton extends StatelessWidget {
       ),
     );
     if (tooltip != null) {
-      return Tooltip(message: tooltip!, child: btn);
+      return Tooltip(message: tooltip!, excludeFromSemantics: true, child: btn);
     }
     return btn;
   }

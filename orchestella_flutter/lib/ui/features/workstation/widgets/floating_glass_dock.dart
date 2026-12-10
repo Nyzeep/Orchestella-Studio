@@ -31,7 +31,7 @@ const List<WorkstationDockItem> kWorkstationDockItems = [
   WorkstationDockItem(
     keyId: 'instances',
     label: '实例',
-    iconAsset: OrchestellaIconAssets.icOeEngine,
+    iconAsset: OrchestellaIconAssets.icSymStorage,
     migratedToFlutter: true,
   ),
   WorkstationDockItem(
@@ -220,6 +220,7 @@ class _DockActionButtonState extends State<_DockActionButton> {
     return Semantics(
       button: true,
       selected: widget.selected,
+      excludeSemantics: true,
       label: widget.item.migratedToFlutter
           ? widget.item.label
           : '${widget.item.label}（旧版页面）',
