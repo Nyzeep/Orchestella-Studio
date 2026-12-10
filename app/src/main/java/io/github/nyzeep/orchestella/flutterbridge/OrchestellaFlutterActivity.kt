@@ -58,12 +58,25 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Initialize host stores & restore saved activeInstanceId BEFORE
+        // super.onCreate(), because FlutterFragmentActivity may attach/restore
+        // FlutterFragment and invoke configureFlutterEngine() synchronously
+        // inside super.onCreate().
+        ensureHostStoresInitialized(savedInstanceState)
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        settingsManager = SettingsManager(this)
-        themeStore = ThemeStore(this)
-        instanceStore = InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"))
+    }
 
+    private fun ensureHostStoresInitialized(savedInstanceState: Bundle?) {
+        if (!::settingsManager.isInitialized) {
+            settingsManager = SettingsManager(this)
+        }
+        if (!::themeStore.isInitialized) {
+            themeStore = ThemeStore(this)
+        }
+        if (!::instanceStore.isInitialized) {
+            instanceStore = InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"))
+        }
         savedInstanceState?.getString(STATE_ACTIVE_INSTANCE_ID)?.let { savedId ->
             if (savedId.isNotBlank()) {
                 settingsManager.lastActiveInstanceId = savedId
@@ -80,6 +93,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        ensureHostStoresInitialized(null)
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         val callbackApi = OrchestellaFlutterApi(messenger)
@@ -121,8 +135,10 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Returning from native TerminalActivity or DesktopActivity immediately
-        // reconciles live session state while preserving activeInstanceId.
+        // Returning from native TerminalActivity, DesktopActivity, or MainActivity
+        // immediately reconciles live session state while preserving activeInstanceId
+        // and clearing any abandoned start request if user backed out.
+        bridgeController?.reconcilePendingOnHostResume()
         scheduleBackgroundRefresh()
         mainHandler.removeCallbacks(periodicRefreshRunnable)
         mainHandler.postDelayed(periodicRefreshRunnable, REFRESH_INTERVAL_MS)

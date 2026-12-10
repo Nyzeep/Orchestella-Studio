@@ -93,7 +93,9 @@ class AndroidWorkspaceHostPort(
         }
     }
 
-    override fun readTelemetry(): TelemetrySnapshot {
+    override fun readTelemetry(): TelemetrySnapshot = readTelemetry(null)
+
+    override fun readTelemetry(activeInstanceId: String?): TelemetrySnapshot {
         val profile = try {
             HostHardwareDetector.detect(appContext)
         } catch (_: Exception) {
@@ -104,9 +106,12 @@ class AndroidWorkspaceHostPort(
         } catch (_: Exception) {
             emptyList()
         }
+        val targetInstance = activeInstanceId?.let { id ->
+            instances.firstOrNull { it.id() == id }
+        } ?: instances.firstOrNull()
         val hostCores = profile?.totalCores()?.coerceAtLeast(0) ?: 0
-        val allocatedCores = instances.firstOrNull()?.hardwareConfig()?.cpuCores() ?: 0
-        val cpuKnown = hostCores > 0 && instances.isNotEmpty()
+        val allocatedCores = targetInstance?.hardwareConfig()?.cpuCores() ?: 0
+        val cpuKnown = hostCores > 0 && targetInstance != null
         val cpuFraction = if (cpuKnown) {
             (allocatedCores.toDouble() / hostCores.toDouble()).coerceIn(0.0, 1.0)
         } else {

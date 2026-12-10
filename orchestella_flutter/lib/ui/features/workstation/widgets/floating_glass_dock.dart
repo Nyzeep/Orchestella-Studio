@@ -113,8 +113,9 @@ class _FloatingGlassDockState extends State<FloatingGlassDock> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final useScrollStrip = constraints.maxWidth < 360 || textScale >= 1.45;
-        final dockHorizontalPadding = widget.compact ? 8.0 : 10.0;
-        final dockVerticalPadding = widget.compact ? 4.0 : 6.0;
+        final inlineCompact = widget.compact || textScale >= 1.5;
+        final dockHorizontalPadding = inlineCompact ? 8.0 : 10.0;
+        final dockVerticalPadding = inlineCompact ? 4.0 : 6.0;
 
         Widget buildButton(int index) {
           final item = kWorkstationDockItems[index];
@@ -124,7 +125,7 @@ class _FloatingGlassDockState extends State<FloatingGlassDock> {
             focusNode: _focusNodes[index],
             item: item,
             selected: selected,
-            compact: widget.compact,
+            compact: inlineCompact,
             theme: theme,
             onPressed: () => widget.onSelect(item.keyId),
             onArrowLeft: () => _moveFocus(index, -1),

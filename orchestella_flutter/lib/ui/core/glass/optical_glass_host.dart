@@ -108,8 +108,12 @@ class OrchestellaGlassHostController extends ChangeNotifier {
       _backdropLogicalSize = renderObject.size;
       _capturePixelRatio = pixelRatio;
       _captureCount++;
-      previous?.dispose();
       notifyListeners();
+      if (previous != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          previous.dispose();
+        });
+      }
     } catch (_) {
       // Ignore transient capture errors during layout teardown.
     } finally {
@@ -214,13 +218,24 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
   bool _captureScheduled = false;
   int _lastCapturedVersion = -1;
   double _lastScrollPixels = 0;
+  bool _mediaHighContrast = false;
 
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_onControllerChanged);
     unawaited(widget.controller.ensureShaderLoaded());
-    _scheduleCaptureIfNeeded(force: true);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextHighContrast = MediaQuery.highContrastOf(context);
+    final changed = _mediaHighContrast != nextHighContrast;
+    _mediaHighContrast = nextHighContrast;
+    if (changed || _lastCapturedVersion == -1) {
+      _scheduleCaptureIfNeeded(force: true);
+    }
   }
 
   @override
@@ -252,6 +267,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
       widget.controller.requestedTier == OpticalGlassTier.full &&
       !widget.reduceTransparency &&
       !widget.highContrast &&
+      !_mediaHighContrast &&
       !widget.lowRamDevice;
 
   void _scheduleCaptureIfNeeded({bool force = false}) {
@@ -307,9 +323,23 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          NotificationListener<ScrollNotification>(
-            onNotification: _onScrollNotification,
-            child: RepaintBoundary(key: _backdropKey, child: widget.backdrop),
+          NotificationListener<SizeChangedLayoutNotification>(
+            onNotification: (_) {
+              if (_shouldCapture) {
+                widget.controller.markBackdropDirty();
+                _scheduleCaptureIfNeeded(force: true);
+              }
+              return false;
+            },
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScrollNotification,
+              child: SizeChangedLayoutNotifier(
+                child: RepaintBoundary(
+                  key: _backdropKey,
+                  child: widget.backdrop,
+                ),
+              ),
+            ),
           ),
           widget.overlay,
         ],

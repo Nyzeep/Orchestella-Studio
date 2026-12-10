@@ -431,6 +431,22 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
+        val forceLegacy = intent?.getBooleanExtra(
+            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL,
+            false,
+        ) == true
+        val hasLegacyRoute = !intent?.getStringExtra(
+            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
+        ).isNullOrBlank()
+        if (!forceLegacy && !hasLegacyRoute &&
+            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.isEnabled(this)
+        ) {
+            startActivity(
+                io.github.nyzeep.orchestella.flutterbridge.OrchestellaFlutterActivity.createIntent(this),
+            )
+            finish()
+            return
+        }
         setContentView(R.layout.activity_main)
         settingsManager = SettingsManager(this)
         themeStore = ThemeStore(this)

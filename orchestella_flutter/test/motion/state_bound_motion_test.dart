@@ -1,9 +1,13 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/data/repositories/workspace_repository.dart';
 import 'package:orchestella_flutter/ui/core/motion/contour_sweep_arc.dart';
 import 'package:orchestella_flutter/ui/core/motion/interruptible_detail_sheet.dart';
 import 'package:orchestella_flutter/ui/core/motion/optical_breathing_rim.dart';
+
+import '../helpers/fake_workspace_bridge.dart';
 
 void main() {
   group('State-bound motion & repaint isolation', () {
@@ -190,6 +194,44 @@ void main() {
 
         await tester.pumpAndSettle();
         expect(state.progress, 1.0);
+      },
+    );
+
+    testWidgets(
+      'WorkstationScreen stops OpticalBreathingRim ticking when PrimaryInstanceDeck scrolls offscreen',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 360));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            primaryStatus: InstanceStatus.running,
+            reduceMotion: false,
+          ),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final rimState = tester.state<OpticalBreathingRimState>(
+          find.byKey(const ValueKey('primary_breathing_rim')),
+        );
+        expect(rimState.isAnimating, isTrue);
+
+        // Scroll far down so PrimaryInstanceDeck completely exits viewport
+        final scrollView = find.byKey(
+          const ValueKey('workstation_scroll_view'),
+        );
+        await tester.drag(scrollView, const Offset(0, -600));
+        await tester.pump();
+        await tester.pump();
+        expect(rimState.isAnimating, isFalse);
+
+        // Scroll back to top -> resumes breathing rim
+        await tester.drag(scrollView, const Offset(0, 600));
+        await tester.pump();
+        await tester.pump();
+        expect(rimState.isAnimating, isTrue);
       },
     );
   });

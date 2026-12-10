@@ -164,6 +164,50 @@ void main() {
     });
 
     testWidgets(
+      'MediaQuery highContrast forces Solid fallback and performs zero backdrop captures',
+      (tester) async {
+        final controller = OrchestellaGlassHostController(
+          requestedTier: OpticalGlassTier.full,
+        );
+        OpticalGlassResolution? resolved;
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(412, 892),
+              highContrast: true,
+            ),
+            child: MaterialApp(
+              home: OpticalTheme(
+                data: OpticalThemeData.darkDefault(),
+                child: OrchestellaGlassHost(
+                  controller: controller,
+                  backdrop: const ColoredBox(color: Colors.blueGrey),
+                  overlay: Center(
+                    child: OpticalGlassPane(
+                      onResolvedTier: (r) => resolved = r,
+                      child: const Text('High Contrast'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.runAsync(() async {
+          await controller.ensureShaderLoaded();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        });
+        await tester.pump();
+
+        expect(resolved?.effectiveTier, OpticalGlassTier.solid);
+        expect(resolved?.fallbackReason, 'high_contrast');
+        expect(controller.captureCount, 0);
+        controller.dispose();
+      },
+    );
+
+    testWidgets(
       'Full glass shader renders real refracted backdrop & changes on scroll',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(412, 892));

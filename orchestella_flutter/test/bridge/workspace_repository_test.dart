@@ -123,5 +123,50 @@ void main() {
         repo.dispose();
       },
     );
+
+    test('pending start feedback settles to success on running snapshot and failure on error snapshot', () async {
+      final bridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(
+          version: 5,
+          primaryStatus: InstanceStatus.stopped,
+        ),
+      );
+      final repo = WorkspaceRepository(bridge: bridge);
+      await repo.initialize();
+
+      await repo.startInstance('inst-ubuntu');
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+
+      // Host confirms instance is now genuinely running -> feedback settles to success
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 7, primaryStatus: InstanceStatus.running),
+      );
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.success);
+
+      // Stale refresh response (lower version 6) must NOT regress version 7
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 6, primaryStatus: InstanceStatus.stopped),
+      );
+      expect(repo.snapshot?.version, 7);
+
+      // Start -> backend error snapshot -> feedback halts immediately with failure
+      final errBridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(
+          version: 1,
+          primaryStatus: InstanceStatus.stopped,
+        ),
+      );
+      final errRepo = WorkspaceRepository(bridge: errBridge);
+      await errRepo.initialize();
+      await errRepo.startInstance('inst-ubuntu');
+      expect(errRepo.commandFeedback.phase, CommandFeedbackPhase.pending);
+      errBridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 3, primaryStatus: InstanceStatus.error),
+      );
+      expect(errRepo.commandFeedback.phase, CommandFeedbackPhase.failure);
+
+      repo.dispose();
+      errRepo.dispose();
+    });
   });
 }

@@ -26,6 +26,8 @@ class PrimaryInstanceDeck extends StatelessWidget {
     required this.onDesktopAction,
     required this.onInspectDetails,
     required this.onCreateInstance,
+    this.isVisible = true,
+    this.compact = false,
   });
 
   final InstanceSummary? instance;
@@ -37,6 +39,8 @@ class PrimaryInstanceDeck extends StatelessWidget {
   final VoidCallback onDesktopAction;
   final VoidCallback onInspectDetails;
   final VoidCallback onCreateInstance;
+  final bool isVisible;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -60,9 +64,13 @@ class PrimaryInstanceDeck extends StatelessWidget {
     final primaryLabel = _primaryCtaLabel(current, arcPhase);
     final primaryIcon = _primaryCtaIcon(current);
 
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final tightVertical = compact || textScale >= 1.6;
+
     return OpticalBreathingRim(
       key: const ValueKey('primary_breathing_rim'),
       isRunning: isTrulyRunning,
+      isVisible: isVisible,
       accentColor: theme.statusRunning,
       staticBorderColor: theme.rimBorder,
       borderRadius: theme.cornerRadius,
@@ -76,23 +84,23 @@ class PrimaryInstanceDeck extends StatelessWidget {
             end: Alignment.bottomLeft,
             colors: [
               (isTrulyRunning ? theme.statusRunning : theme.primary).withValues(
-                alpha: theme.isDark ? 0.14 : 0.08,
+                alpha: theme.isDark ? 0.14 : 0.07,
               ),
               theme.surface,
               theme.surface,
             ],
-            stops: const [0.0, 0.42, 1.0],
+            stops: const [0.0, 0.55, 1.0],
           ),
         ),
         child: Padding(
-          padding: const EdgeInsets.all(18),
+          padding: EdgeInsets.all(tightVertical ? 14 : 18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
               Wrap(
                 spacing: 8,
-                runSpacing: 8,
+                runSpacing: 6,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   _StatusPill(
@@ -104,14 +112,15 @@ class PrimaryInstanceDeck extends StatelessWidget {
                   _EngineIdentityChip(label: current.engineLabel, theme: theme),
                 ],
               ),
-              const SizedBox(height: 14),
+              SizedBox(height: tightVertical ? 8 : 14),
               Text(
                 current.name,
                 key: const ValueKey('primary_instance_name'),
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                   color: theme.text,
                   fontWeight: FontWeight.w700,
-                  height: 1.15,
+                  fontSize: textScale >= 1.6 ? 20 : null,
+                  height: 1.12,
                 ),
                 softWrap: true,
               ),
@@ -157,14 +166,13 @@ class PrimaryInstanceDeck extends StatelessWidget {
                   softWrap: true,
                 ),
               ],
-              const SizedBox(height: 14),
+              SizedBox(height: tightVertical ? 10 : 14),
               Divider(height: 1, thickness: 1, color: theme.divider),
-              const SizedBox(height: 14),
+              SizedBox(height: tightVertical ? 10 : 14),
               LayoutBuilder(
                 builder: (context, constraints) {
-                  final textScale = MediaQuery.textScalerOf(context).scale(1.0);
                   final compactStack =
-                      constraints.maxWidth < 290 ||
+                      constraints.maxWidth < 265 ||
                       (constraints.maxWidth < 360 && textScale >= 1.5);
 
                   final primaryBtn = ContourSweepArc(

@@ -102,6 +102,12 @@ void main() {
         final ctaRect = tester.getRect(
           find.byKey(const ValueKey('primary_cta_btn')),
         );
+        final stopRect = tester.getRect(
+          find.byKey(const ValueKey('secondary_stop_btn')),
+        );
+        final detailRect = tester.getRect(
+          find.byKey(const ValueKey('secondary_detail_btn')),
+        );
         final dockRect = tester.getRect(
           find.byKey(const ValueKey('workstation_floating_dock')),
         );
@@ -110,6 +116,16 @@ void main() {
           ctaRect.bottom,
           lessThanOrEqualTo(dockRect.top),
           reason: 'Floating dock must never occlude the primary CTA in 640x360 landscape',
+        );
+        expect(
+          stopRect.bottom,
+          lessThanOrEqualTo(dockRect.top),
+          reason: 'Floating dock must never occlude secondary deck actions in 640x360 landscape',
+        );
+        expect(
+          detailRect.bottom,
+          lessThanOrEqualTo(dockRect.top),
+          reason: 'Floating dock must never occlude secondary detail button in 640x360 landscape',
         );
         await _exportSurfacePng(
           tester,
@@ -169,6 +185,35 @@ void main() {
             reason: '$key width < 48dp',
           );
         }
+
+        // Verify primary CTA is not occluded by floating dock at 320dp@200%
+        final ctaRect = tester.getRect(
+          find.byKey(const ValueKey('primary_cta_btn')),
+        );
+        final dockRect = tester.getRect(
+          find.byKey(const ValueKey('workstation_floating_dock')),
+        );
+        expect(
+          ctaRect.bottom,
+          lessThanOrEqualTo(dockRect.top),
+          reason:
+              'Floating dock must never occlude primary CTA at 320dp @ 200%',
+        );
+
+        // Verify real 48dp hit target on compact ribbon icon button (tap near outer 2dp corner)
+        final refreshRect = tester.getRect(
+          find.byKey(const ValueKey('workstation_refresh_btn')),
+        );
+        final refreshInkWell = tester.getSize(
+          find.descendant(
+            of: find.byKey(const ValueKey('workstation_refresh_btn')),
+            matching: find.byType(InkWell),
+          ),
+        );
+        expect(refreshInkWell.width, greaterThanOrEqualTo(48.0));
+        expect(refreshInkWell.height, greaterThanOrEqualTo(48.0));
+        await tester.tapAt(Offset(refreshRect.left + 2, refreshRect.top + 2));
+        await tester.pump();
 
         // Verify primary CTA label is fully visible without ellipsis
         final ctaText = tester.widget<Text>(find.text('续接原生终端'));
