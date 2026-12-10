@@ -98,9 +98,13 @@ class WorkstationRefactorPrototypeTest {
                 pages = samplePages(dashboardOverviewScreenshotState()),
             )
         }
+        compose.onNodeWithTag("dashboard:dot-matrix").assertExists()
         compose.onNodeWithTag("dashboard:status-ribbon").assertIsDisplayed()
+        compose.onNodeWithTag("dashboard:quick-create").assertIsDisplayed()
+        compose.onNodeWithTag("dashboard:quick-refresh").assertIsDisplayed()
         compose.onNodeWithTag("dashboard:primary").assertIsDisplayed()
         compose.onNodeWithTag("dashboard:continuity").assertIsDisplayed()
+        compose.onNodeWithTag("dashboard:primary-details").assertIsDisplayed()
         compose.onNodeWithText("Debian 12").assertIsDisplayed()
         saveViewBitmap(root, "after_workstation_dark.png")
 
@@ -238,6 +242,12 @@ class WorkstationRefactorPrototypeTest {
         compose.mainClock.advanceTimeBy(400)
         compose.waitForIdle()
         saveViewBitmap(root, "motion/frame_00_rest.png")
+
+        // Capture live dot-matrix diagonal wave sweep across Workstation background (4000ms GLOW_CYCLE_MS).
+        repeat(5) { idx ->
+            compose.mainClock.advanceTimeBy(680)
+            saveViewBitmap(root, "motion/wave_0${idx}.png")
+        }
 
         // Trigger tab jump Workstation -> Hardware, capture mid-flight frames, then interrupt back to Instances!
         compose.runOnIdle { selected = Oe3Tab.Hardware }
