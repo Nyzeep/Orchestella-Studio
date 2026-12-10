@@ -126,32 +126,18 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
     }
 
-    private val pickCustomRootfsLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
-        try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-        } catch (_: Exception) {
-            // Non-persistable URI still readable within session.
-        }
-        mainHandler.post {
-            if (!isFinishing && !isDestroyed) {
-                flutterApi?.onCommandEvent(
-                    CommandResult(
-                        requestId = "distro:pick_rootfs",
-                        status = CommandStatus.COMPLETED,
-                        resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
-                        errorCode = null,
-                        message = uri.toString(),
-                        retryable = false,
-                    ),
-                ) { }
-            }
-        }
+    private var installHandoff = InstallHandoff()
+    private val installerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { returned ->
+        val id = installHandoff.pending ?: return@registerForActivityResult
+        val outcome = installResult(id, returned.resultCode, returned.data)
+        // A matching ID came only from WizardController after durable completion. A
+        // missing/deleted record must not become the persisted selection on recovery.
+        val created = outcome.createdInstanceId
+        val verified = if (created != null && !runCatching { instanceStore.load(created)?.id() == created }.getOrDefault(false)) {
+            CreateInstanceResultData(id, CommandStatus.FAILED, null, "INSTALL_RESULT_UNKNOWN", "无法核对新实例，请查看实例列表。", false)
+        } else outcome
+        installHandoff.finish(verified) { settingsManager.lastActiveInstanceId = it }
+        scheduleBackgroundRefresh()
     }
 
     private val importArchiveLauncher = registerForActivityResult(
@@ -202,6 +188,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installHandoff = InstallHandoff(savedInstanceState?.getString(NativeInstallActivity.REQUEST))
         // Initialize host stores & restore saved activeInstanceId BEFORE
         // super.onCreate(), because FlutterFragmentActivity may attach/restore
         // FlutterFragment and invoke configureFlutterEngine() synchronously
@@ -266,11 +253,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             onPickWallpaperRequested = ::launchWallpaperPicker,
             onExportBackupRequested = ::launchBackupExporter,
             onRestartRequested = ::delegateInstanceRestart,
-            onPickCustomRootfsRequested = ::launchCustomRootfsPicker,
             onImportArchiveRequested = ::launchArchiveImporter,
         )
         val controller = FlutterWorkspaceController(
             hostPort = port,
+            nativeInstaller = ::openInstaller,
             settingsManager = settingsManager,
             themeStore = themeStore,
             onSnapshotUpdated = { snapshot ->
@@ -286,6 +273,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
+        installHandoff.detachChannel()
         OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridgeController = null
         flutterApi = null
@@ -320,6 +309,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        installHandoff.pending?.let { outState.putString(NativeInstallActivity.REQUEST, it) }
         super.onSaveInstanceState(outState)
         settingsManager.lastActiveInstanceId?.let {
             outState.putString(STATE_ACTIVE_INSTANCE_ID, it)
@@ -390,21 +380,17 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun launchCustomRootfsPicker(): HostActionOutcome {
-        return try {
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    pickCustomRootfsLauncher.launch(arrayOf("*/*"))
-                }
-            }
-            HostActionOutcome(accepted = true, completed = false, message = "已打开自定义根盘文件选择器")
-        } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "PICKER_LAUNCH_FAILED",
-                message = ex.message ?: "无法打开文件选择器",
-                retryable = true,
-            )
+    private fun openInstaller(id: String, distro: String, callback: (Result<CreateInstanceResultData>) -> Unit) {
+        fun reject(code: String, detail: String, retry: Boolean) =
+            callback(Result.success(CreateInstanceResultData(id, CommandStatus.REJECTED, null, code, detail, retry)))
+        if (io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry.getInstance().get(distro)?.id() != distro)
+            return reject("INSTALL_DISTRO_UNKNOWN", "发行版目录已变化，请重新选择。", true)
+        if (!installHandoff.begin(id, callback)) return reject("INSTALL_IN_PROGRESS", "已有安装请求，请先核对其结果。", false)
+        try {
+            installerLauncher.launch(NativeInstallActivity.intent(this, id, distro))
+        } catch (failure: RuntimeException) {
+            installHandoff.finish(CreateInstanceResultData(id, CommandStatus.REJECTED, null,
+                "INSTALL_UNAVAILABLE", "暂时无法打开原生安装向导。", true)) {}
         }
     }
 

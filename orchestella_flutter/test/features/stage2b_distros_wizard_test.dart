@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -11,113 +12,77 @@ void main() {
     await ensureReadableTestFonts();
   });
 
-  group('Stage 2B: Distros Catalog & 4-Step Creation Wizard', () {
-    testWidgets(
-      'DistrosScreen filters offline assets, opens 4-step wizard, validates Step 3, handles failure retry & creates instance',
-      (tester) async {
-        await tester.binding.setSurfaceSize(const Size(412, 892));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-
-        final bridge = FakeWorkspaceBridgeService(
-          initialSnapshot: buildSampleSnapshot(reduceMotion: true),
-        )..failNextCreate = true;
-
-        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
-        await tester.pumpAndSettle();
-
-        // Navigate to Distros tab
+  testWidgets(
+    'offline filter, correct created identity, repeat same distro with a fresh request',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 892));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final bridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+      );
+      bridge.onNativeInstall = (request, distro) async {
+        final old = bridge.currentSnapshot;
+        final id = 'new-${bridge.nativeInstallRequests.length}';
+        final instance = InstanceSummary(
+          id: id,
+          name: 'New',
+          hostname: 'work',
+          distroId: distro,
+          status: InstanceStatus.stopped,
+          engineId: 'qemu',
+          engineLabel: 'QEMU',
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+          canLaunch: true,
+          canStop: false,
+        );
+        bridge.pushHostSnapshot(
+          copySnapshot(
+            old,
+            activeInstanceId: id,
+            instances: [...old.instances, instance],
+          ),
+        );
+        return CreateInstanceResultData(
+          requestId: request,
+          status: CommandStatus.completed,
+          createdInstanceId: id,
+          message: '已创建',
+          retryable: false,
+        );
+      };
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      for (var i = 1; i <= 2; i++) {
         await tester.tap(find.byKey(const ValueKey('dock_item_distros')));
         await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('shell_distros_screen')),
-          findsOneWidget,
-        );
-
-        // Filter offline-ready -> Ubuntu/Debian/Alpine visible, Arch hidden
         await tester.tap(find.byKey(const ValueKey('distros_filter_offline')));
         await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('distro_card_ubuntu')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('distro_card_archlinux')),
-          findsNothing,
-        );
-
-        // Tap Ubuntu install CTA -> enters 4-Step Wizard preselected to Ubuntu
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('distro_install_ubuntu')),
-        );
-        await tester.tap(find.byKey(const ValueKey('distro_install_ubuntu')));
+        expect(find.byKey(const ValueKey('distro_card_arch')), findsNothing);
+        final install = find.byKey(const ValueKey('distro_install_ubuntu'));
+        await tester.ensureVisible(install);
+        await tester.tap(install);
         await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('create_instance_wizard_screen')),
-          findsOneWidget,
-        );
-
-        // Step 1 -> pick custom rootfs -> Step 2
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('wizard_pick_custom_rootfs_btn')),
-        );
-        await tester.tap(
-          find.byKey(const ValueKey('wizard_pick_custom_rootfs_btn')),
-        );
+        final launch = find.byKey(const ValueKey('wizard_native_install'));
+        await tester.ensureVisible(launch);
+        await tester.tap(launch);
         await tester.pumpAndSettle();
-        expect(bridge.pickCustomRootfsCalls, 1);
-
-        await tester.tap(find.byKey(const ValueKey('wizard_next_btn')));
-        await tester.pumpAndSettle();
-
-        // Step 2: select Balanced preset -> Step 3
-        await tester.tap(find.byKey(const ValueKey('wizard_preset_4c')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('wizard_next_btn')));
-        await tester.pumpAndSettle();
-
-        // Step 3: invalid hostname rejected locally
-        await tester.enterText(
-          find.byKey(const ValueKey('wizard_hostname_field')),
-          '-invalid-host',
-        );
-        await tester.tap(find.byKey(const ValueKey('wizard_next_btn')));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('wizard_error_banner')),
-          findsOneWidget,
-        );
-
-        // Fix hostname -> Step 4
-        await tester.enterText(
-          find.byKey(const ValueKey('wizard_hostname_field')),
-          'ubuntu-phase2',
-        );
-        await tester.tap(find.byKey(const ValueKey('wizard_next_btn')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('wizard_submit_btn')), findsOneWidget);
-
-        // First submit fails honestly with structured error & retry label
-        await tester.tap(find.byKey(const ValueKey('wizard_submit_btn')));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('wizard_error_banner')),
-          findsOneWidget,
-        );
-        expect(find.text('重试创建实例'), findsOneWidget);
-
-        // Retry succeeds -> auto-activates new instance & returns to workstation
-        await tester.tap(find.byKey(const ValueKey('wizard_submit_btn')));
-        await tester.pumpAndSettle();
-        expect(bridge.createInstanceCalls.length, 2);
-        expect(
-          bridge.currentSnapshot.activeInstanceId,
-          contains('inst-ubuntu'),
-        );
+        expect(bridge.currentSnapshot.activeInstanceId, 'new-$i');
         expect(
           find.byKey(const ValueKey('create_instance_wizard_screen')),
           findsNothing,
         );
-      },
-    );
-  });
+        expect(bridge.nativeInstallRequests.last.$2, 'ubuntu');
+      }
+      expect(
+        bridge.nativeInstallRequests.map((e) => e.$1).toSet(),
+        hasLength(2),
+      );
+      expect(bridge.pickCustomRootfsCalls, 0);
+      expect(bridge.createInstanceCalls, isEmpty);
+    },
+  );
 }

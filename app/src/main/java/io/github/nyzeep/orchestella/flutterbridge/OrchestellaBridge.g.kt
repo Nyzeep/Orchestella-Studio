@@ -2048,6 +2048,7 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
   }
 }
 
+
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface OrchestellaHostApi {
   fun getWorkspaceSnapshot(): WorkspaceSnapshot
@@ -2091,6 +2092,7 @@ interface OrchestellaHostApi {
   fun togglePortForward(instanceId: String, ruleId: String, enabled: Boolean): CommandResult
   fun deletePortForward(instanceId: String, ruleId: String): CommandResult
   fun listDistroCatalog(): List<DistroCatalogEntryData>
+  fun openNativeInstaller(requestId: String, distroId: String, callback: (Result<CreateInstanceResultData>) -> Unit)
   fun pickCustomRootfs(): CommandResult
   fun importInstanceArchive(): CommandResult
   fun createInstance(request: CreateInstanceRequestData): CreateInstanceResultData
@@ -2113,6 +2115,7 @@ interface OrchestellaHostApi {
     @JvmOverloads
     fun setUp(binaryMessenger: BinaryMessenger, api: OrchestellaHostApi?, messageChannelSuffix: String = "") {
       val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      val taskQueue = binaryMessenger.makeBackgroundTaskQueue()
       run {
         val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getWorkspaceSnapshot$separatedMessageChannelSuffix", codec)
         if (api != null) {
@@ -2786,7 +2789,7 @@ interface OrchestellaHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listDistroCatalog$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listDistroCatalog$separatedMessageChannelSuffix", codec, taskQueue)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -2795,6 +2798,27 @@ interface OrchestellaHostApi {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }
             reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openNativeInstaller$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestIdArg = args[0] as String
+            val distroIdArg = args[1] as String
+            api.openNativeInstaller(requestIdArg, distroIdArg) { result: Result<CreateInstanceResultData> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(OrchestellaBridgePigeonUtils.wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(OrchestellaBridgePigeonUtils.wrapResult(data))
+              }
+            }
           }
         } else {
           channel.setMessageHandler(null)

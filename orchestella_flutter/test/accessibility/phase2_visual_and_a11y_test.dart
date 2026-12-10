@@ -127,7 +127,7 @@ void main() {
       );
 
       testWidgets(
-        'CreateInstanceWizard Step 2 at 640x360 landscape has zero overflow, >=48dp controls & PopScope back',
+        'Native installation handoff at 640x360 has no overflow, 48dp actions and back',
         (tester) async {
           await tester.binding.setSurfaceSize(const Size(640, 360));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -154,13 +154,13 @@ void main() {
             find.byKey(const ValueKey('distros_open_wizard_btn')),
           );
           await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const ValueKey('wizard_next_btn')));
+          await tester.ensureVisible(
+            find.byKey(const ValueKey('wizard_native_install')),
+          );
           await tester.pumpAndSettle();
-
           expect(tester.takeException(), isNull);
           for (final key in const [
-            ValueKey('wizard_prev_btn'),
-            ValueKey('wizard_next_btn'),
+            ValueKey('wizard_native_install'),
             ValueKey('wizard_back_btn'),
           ]) {
             final size = tester.getSize(find.byKey(key));
@@ -176,10 +176,13 @@ void main() {
             'wizard_landscape_640x360_dark.png',
           );
 
-          // Back button moves Step 2 -> Step 1 cleanly
+          // Returning from the pre-install screen preserves the catalog route.
           await tester.tap(find.byKey(const ValueKey('wizard_back_btn')));
           await tester.pumpAndSettle();
-          expect(find.text('创建 Linux 实例（1/4）'), findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('shell_distros_screen')),
+            findsOneWidget,
+          );
         },
       );
 
@@ -268,7 +271,7 @@ void main() {
             },
           );
           await captureScene(
-            filename: 'wizard_step2_dark_412x892.png',
+            filename: 'wizard_native_handoff_dark_412x892.png',
             isDark: true,
             navigate: (t) async {
               await t.tap(find.byKey(const ValueKey('dock_item_distros')));
@@ -277,7 +280,9 @@ void main() {
                 find.byKey(const ValueKey('distros_open_wizard_btn')),
               );
               await t.pumpAndSettle();
-              await t.tap(find.byKey(const ValueKey('wizard_next_btn')));
+              await t.ensureVisible(
+                find.byKey(const ValueKey('wizard_native_install')),
+              );
             },
           );
           await captureScene(

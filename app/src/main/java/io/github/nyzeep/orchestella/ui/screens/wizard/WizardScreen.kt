@@ -113,6 +113,7 @@ fun WizardScreen(
     controller: WizardScreenModel,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    onLeaveSubmission: (() -> Unit)? = null,
 ) {
     val state = controller.state.value
     val context = LocalContext.current
@@ -351,14 +352,15 @@ fun WizardScreen(
                 if (needsConfirmation) R.string.wizard_creation_progress_unknown
                 else R.string.wizard_exit_while_creating_title,
             ),
-            text = if (needsConfirmation) state.creation.statusLine ?: stringResource(R.string.wizard_kept_running_line)
+            text = if (onLeaveSubmission != null && !needsConfirmation) "安装仍在进行中，请等待结果。"
+                else if (needsConfirmation) state.creation.statusLine ?: stringResource(R.string.wizard_kept_running_line)
                 else "离开不等于取消。进程重建后可能无法恢复进度，请到实例列表核对结果。",
-            confirmLabel = stringResource(R.string.wizard_exit_while_creating_leave),
-            dismissLabel = stringResource(R.string.wizard_exit_while_creating_stay),
+            confirmLabel = if (onLeaveSubmission != null && !needsConfirmation) "继续等待" else stringResource(R.string.wizard_exit_while_creating_leave),
+            dismissLabel = if (onLeaveSubmission != null && !needsConfirmation) null else stringResource(R.string.wizard_exit_while_creating_stay),
             onConfirm = {
                 showExitWhileCreating.value = false
                 if (needsConfirmation) controller.leaveUnknown()
-                onExit()
+                if (onLeaveSubmission == null) onExit() else if (needsConfirmation) onLeaveSubmission()
             },
             onDismiss = { showExitWhileCreating.value = false },
             shape = alertShape,

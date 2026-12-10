@@ -33,6 +33,26 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       <CreateInstanceRequestData>[];
   int pickWallpaperCalls = 0;
   int pickCustomRootfsCalls = 0;
+  final nativeInstallRequests = <(String, String)>[];
+  Future<CreateInstanceResultData> Function(String, String)? onNativeInstall;
+
+  @override
+  Future<CreateInstanceResultData> openNativeInstaller(
+    String requestId,
+    String distroId,
+  ) async {
+    nativeInstallRequests.add((requestId, distroId));
+    final handler = onNativeInstall;
+    if (handler != null) return handler(requestId, distroId);
+    return CreateInstanceResultData(
+      requestId: requestId,
+      status: CommandStatus.rejected,
+      errorCode: 'INSTALL_CANCELLED',
+      message: '已退出',
+      retryable: true,
+    );
+  }
+
   int importArchiveCalls = 0;
   int exportLogsCalls = 0;
   bool failNextCreate = false;
@@ -1210,7 +1230,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       creatable: true,
     ),
     DistroCatalogEntryData(
-      id: 'archlinux',
+      id: 'arch',
       displayName: 'Arch Linux',
       version: 'Rolling',
       architecture: 'arm64',
@@ -1222,7 +1242,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       supportsQemu: true,
       recommendedEngine: 'qemu',
       localAssetReady: false,
-      localAssetSummary: '未检测到本机缓存，将通过镜像源下载或自定义导入',
+      localAssetSummary: '未检测到匹配的已校验目录根盘。',
       creatable: true,
     ),
     DistroCatalogEntryData(
@@ -1238,7 +1258,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       supportsQemu: true,
       recommendedEngine: 'qemu',
       localAssetReady: false,
-      localAssetSummary: '未检测到本机缓存，将通过镜像源下载或自定义导入',
+      localAssetSummary: '未检测到匹配的已校验目录根盘。',
       creatable: true,
     ),
     DistroCatalogEntryData(
@@ -1254,7 +1274,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       supportsQemu: true,
       recommendedEngine: 'qemu',
       localAssetReady: false,
-      localAssetSummary: '未检测到本机缓存，将通过镜像源下载或自定义导入',
+      localAssetSummary: '未检测到匹配的已校验目录根盘。',
       creatable: true,
     ),
   ];

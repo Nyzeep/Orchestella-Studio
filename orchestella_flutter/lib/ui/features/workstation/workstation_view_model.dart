@@ -293,7 +293,8 @@ class WorkstationViewModel extends ChangeNotifier {
   Future<List<DistroCatalogEntryData>> listDistroCatalog() =>
       _repository.listDistroCatalog();
 
-  Future<CommandResult> pickCustomRootfs() => _repository.pickCustomRootfs();
+  Future<CreateInstanceResultData> openNativeInstaller(String distroId) =>
+      _repository.openNativeInstaller(distroId);
 
   Future<CommandResult> importInstanceArchive() =>
       _repository.importInstanceArchive();
