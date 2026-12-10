@@ -58,7 +58,7 @@ class DistroIcon extends StatelessWidget {
     return switch (key) {
       'ubuntu' => OrchestellaIconAssets.oe3DistroUbuntu,
       'debian' => OrchestellaIconAssets.oe3DistroDebian,
-      'fedora' => OrchestellaIconAssets.oe3DistroFedora,
+      'fedora' => OrchestellaIconAssets.icDistroFedora,
       'arch' || 'archlinux' => OrchestellaIconAssets.oe3DistroArchlinux,
       'opensuse' || 'suse' => OrchestellaIconAssets.oe3DistroOpensuse,
       'almalinux' || 'alma' => OrchestellaIconAssets.oe3DistroAlmalinux,

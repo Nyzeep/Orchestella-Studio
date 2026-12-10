@@ -126,38 +126,33 @@ class WorkstationStatusRibbon extends StatelessWidget {
         );
 
         if (compact) {
-          return Semantics(
-            header: true,
-            label: '工作站，$subtitle',
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Text('工作站', style: titleStyle),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: statusPill,
-                  ),
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Semantics(header: true, child: Text('工作站', style: titleStyle)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: statusPill,
                 ),
-                const SizedBox(width: 6),
-                actions,
-              ],
-            ),
+              ),
+              const SizedBox(width: 6),
+              actions,
+            ],
           );
         }
 
-        return Semantics(
-          header: true,
-          label: '工作站，$subtitle',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Expanded(
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Semantics(
+                    header: true,
                     child: Text(
                       largeNarrow ? '工作站' : '工作站',
                       style: titleStyle,
@@ -165,14 +160,14 @@ class WorkstationStatusRibbon extends StatelessWidget {
                       overflow: TextOverflow.fade,
                     ),
                   ),
-                  const SizedBox(width: 4),
-                  actions,
-                ],
-              ),
-              SizedBox(height: largeNarrow ? 4 : 8),
-              statusPill,
-            ],
-          ),
+                ),
+                const SizedBox(width: 4),
+                actions,
+              ],
+            ),
+            SizedBox(height: largeNarrow ? 4 : 8),
+            statusPill,
+          ],
         );
       },
     );

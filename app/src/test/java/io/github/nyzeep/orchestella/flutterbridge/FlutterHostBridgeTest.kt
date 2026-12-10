@@ -380,14 +380,66 @@ class FlutterHostBridgeTest {
         settings.lastActiveInstanceId = "inst-ubuntu"
         settings.isTerminalKeepScreenOn = true
 
-        assertFalse(FlutterShellConfig.isEnabled(prefs))
-        FlutterShellConfig.setEnabled(prefs, true)
+        // Phase 3 default on ui/flutter-migration: Flutter shell is enabled by default.
         assertTrue(FlutterShellConfig.isEnabled(prefs))
-        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
-        assertTrue(settings.isTerminalKeepScreenOn)
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = false,
+            ),
+        )
+        // Robolectric unit tests instantiating MainActivity directly stay on legacy Compose unless opted in.
+        assertFalse(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = true,
+            ),
+        )
+        // Explicit fallback extras always bypass Flutter redirect.
+        assertFalse(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = true,
+                hasLegacyRoute = false,
+                isRobolectric = false,
+            ),
+        )
+        assertFalse(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = true,
+                isRobolectric = false,
+            ),
+        )
 
         FlutterShellConfig.setEnabled(prefs, false)
         assertFalse(FlutterShellConfig.isEnabled(prefs))
+        assertFalse(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = false,
+            ),
+        )
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+        assertTrue(settings.isTerminalKeepScreenOn)
+
+        FlutterShellConfig.setEnabled(prefs, true)
+        assertTrue(FlutterShellConfig.isEnabled(prefs))
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = true,
+            ),
+        )
         assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
     }
 
