@@ -613,4 +613,76 @@ class FlutterHostBridgeTest {
         assertEquals(CommandStatus.REJECTED, badSsh.status)
         assertEquals("INVALID_SSH_PORT", badSsh.errorCode)
     }
+
+    @Test
+    fun stage2bCreateInstanceValidatesHostnameUsernameQuotaAndDeduplicates() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val controller = FlutterWorkspaceController(FakeHostPort(), settings, themeStore)
+
+        val badHost = controller.createInstance(
+            CreateInstanceRequestData(
+                requestId = "wiz-1",
+                distroId = "ubuntu",
+                engineId = "uml",
+                mirrorSource = "TUNA",
+                useLocalRootfs = true,
+                customRootfsUri = null,
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                hostname = "-bad-host",
+                defaultUser = "ubuntu",
+                password = "",
+                enableSshForward = true,
+                sshHostPort = 2222L,
+                autoUpdateOnFirstBoot = false,
+            ),
+        )
+        assertEquals(CommandStatus.REJECTED, badHost.status)
+        assertEquals("INVALID_HOSTNAME", badHost.errorCode)
+
+        val badUser = controller.createInstance(
+            CreateInstanceRequestData(
+                requestId = "wiz-2",
+                distroId = "ubuntu",
+                engineId = "uml",
+                mirrorSource = "TUNA",
+                useLocalRootfs = true,
+                customRootfsUri = null,
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                hostname = "ubuntu-ok",
+                defaultUser = "1BadUser",
+                password = "",
+                enableSshForward = true,
+                sshHostPort = 2222L,
+                autoUpdateOnFirstBoot = false,
+            ),
+        )
+        assertEquals(CommandStatus.REJECTED, badUser.status)
+        assertEquals("INVALID_USERNAME", badUser.errorCode)
+
+        val dupReq = controller.createInstance(
+            CreateInstanceRequestData(
+                requestId = "wiz-2",
+                distroId = "ubuntu",
+                engineId = "uml",
+                mirrorSource = "TUNA",
+                useLocalRootfs = true,
+                customRootfsUri = null,
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                hostname = "ubuntu-ok",
+                defaultUser = "ubuntu",
+                password = "",
+                enableSshForward = true,
+                sshHostPort = 2222L,
+                autoUpdateOnFirstBoot = false,
+            ),
+        )
+        assertEquals(CommandStatus.DEDUPLICATED, dupReq.status)
+    }
 }

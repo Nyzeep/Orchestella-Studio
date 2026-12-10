@@ -9,6 +9,8 @@ import '../../core/icons/orchestella_icons.dart';
 import '../../core/motion/interruptible_detail_sheet.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
+import '../distros/create_instance_wizard_screen.dart';
+import '../distros/distros_screen.dart';
 import '../hardware/hardware_screen.dart';
 import '../instances/instance_detail_screen.dart';
 import '../instances/instances_screen.dart';
@@ -127,6 +129,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
               if (!didPop) {
                 if (vm.themeStudioOpen) {
                   vm.closeThemeStudio();
+                } else if (vm.wizardOpen) {
+                  vm.closeWizard();
                 } else if (vm.detailInstanceId != null) {
                   vm.closeInstanceDetail();
                 } else if (vm.detailSheetOpen) {
@@ -142,6 +146,13 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                       viewModel: vm,
                       onClose: vm.closeThemeStudio,
                       previewWallpaperAsset: widget.previewWallpaperAsset,
+                    )
+                  : vm.wizardOpen
+                  ? CreateInstanceWizardScreen(
+                      key: const ValueKey('create_instance_wizard_screen'),
+                      viewModel: vm,
+                      initialDistroId: vm.wizardInitialDistroId,
+                      onClose: vm.closeWizard,
                     )
                   : vm.detailInstanceId != null
                   ? InstanceDetailScreen(
@@ -176,11 +187,16 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                               viewModel: vm,
                               dockHeightReserve: dockHeightReserve,
                               compact: isShortLandscape,
-                              onCreateInstance: () =>
-                                  vm.openLegacyRoute('distros'),
+                              onCreateInstance: vm.openWizard,
                             ),
                             'hardware' => HardwareScreen(
                               key: const ValueKey('shell_hardware_screen'),
+                              viewModel: vm,
+                              dockHeightReserve: dockHeightReserve,
+                              compact: isShortLandscape,
+                            ),
+                            'distros' => DistrosScreen(
+                              key: const ValueKey('shell_distros_screen'),
                               viewModel: vm,
                               dockHeightReserve: dockHeightReserve,
                               compact: isShortLandscape,
@@ -282,10 +298,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                                           vm.openActiveDesktop,
                                                       onInspectDetails:
                                                           vm.openDetailSheet,
-                                                      onCreateInstance: () =>
-                                                          vm.openLegacyRoute(
-                                                            'distros',
-                                                          ),
+                                                      onCreateInstance:
+                                                          vm.openWizard,
                                                     ),
                                                   ),
                                                   const SizedBox(width: 14),
@@ -339,8 +353,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                                     vm.openActiveDesktop,
                                                 onInspectDetails:
                                                     vm.openDetailSheet,
-                                                onCreateInstance: () => vm
-                                                    .openLegacyRoute('distros'),
+                                                onCreateInstance: vm.openWizard,
                                               ),
                                               const SizedBox(height: 12),
                                               TelemetryMeterStrip(
@@ -426,7 +439,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                               vm.selectTab('workstation');
                                             }
                                           } else if (routeKey == 'instances' ||
-                                              routeKey == 'hardware') {
+                                              routeKey == 'hardware' ||
+                                              routeKey == 'distros') {
                                             vm.selectTab(routeKey);
                                           } else if (routeKey == 'config') {
                                             vm.openThemeStudio();

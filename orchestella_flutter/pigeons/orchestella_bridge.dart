@@ -238,6 +238,98 @@ class HostHardwareInfoData {
   final List<EngineCapabilityEntry> engines;
 }
 
+class DistroCatalogEntryData {
+  DistroCatalogEntryData({
+    required this.id,
+    required this.displayName,
+    required this.version,
+    required this.architecture,
+    required this.category,
+    required this.rootfsFileName,
+    required this.rootfsSizeBytes,
+    required this.sha256Prefix,
+    required this.supportsUml,
+    required this.supportsQemu,
+    required this.recommendedEngine,
+    required this.localAssetReady,
+    this.localAssetPath,
+    required this.localAssetSummary,
+    required this.creatable,
+    this.refusalReason,
+  });
+
+  final String id;
+  final String displayName;
+  final String version;
+  final String architecture;
+  final String category;
+  final String rootfsFileName;
+  final int rootfsSizeBytes;
+  final String sha256Prefix;
+  final bool supportsUml;
+  final bool supportsQemu;
+  final String recommendedEngine;
+  final bool localAssetReady;
+  final String? localAssetPath;
+  final String localAssetSummary;
+  final bool creatable;
+  final String? refusalReason;
+}
+
+class CreateInstanceRequestData {
+  CreateInstanceRequestData({
+    required this.requestId,
+    required this.distroId,
+    required this.engineId,
+    required this.mirrorSource,
+    required this.useLocalRootfs,
+    this.customRootfsUri,
+    required this.cpuCores,
+    required this.ramMb,
+    required this.diskGb,
+    required this.hostname,
+    required this.defaultUser,
+    required this.password,
+    required this.enableSshForward,
+    required this.sshHostPort,
+    required this.autoUpdateOnFirstBoot,
+  });
+
+  final String requestId;
+  final String distroId;
+  final String engineId;
+  final String mirrorSource;
+  final bool useLocalRootfs;
+  final String? customRootfsUri;
+  final int cpuCores;
+  final int ramMb;
+  final int diskGb;
+  final String hostname;
+  final String defaultUser;
+  final String password;
+  final bool enableSshForward;
+  final int sshHostPort;
+  final bool autoUpdateOnFirstBoot;
+}
+
+class CreateInstanceResultData {
+  CreateInstanceResultData({
+    required this.requestId,
+    required this.status,
+    this.createdInstanceId,
+    this.errorCode,
+    required this.message,
+    required this.retryable,
+  });
+
+  final String requestId;
+  final CommandStatus status;
+  final String? createdInstanceId;
+  final String? errorCode;
+  final String message;
+  final bool retryable;
+}
+
 class CustomThemeSlotData {
   CustomThemeSlotData({
     required this.slotIndex,
@@ -611,6 +703,16 @@ abstract class OrchestellaHostApi {
   );
 
   CommandResult deletePortForward(String instanceId, String ruleId);
+
+  // --- Stage 2B: Distro Catalog & 4-Step Creation Wizard ---
+
+  List<DistroCatalogEntryData> listDistroCatalog();
+
+  CommandResult pickCustomRootfs();
+
+  CommandResult importInstanceArchive();
+
+  CreateInstanceResultData createInstance(CreateInstanceRequestData request);
 }
 
 @FlutterApi()

@@ -587,6 +587,192 @@ data class HostHardwareInfoData (
 }
 
 /** Generated class from Pigeon that represents data sent in messages. */
+data class DistroCatalogEntryData (
+  val id: String,
+  val displayName: String,
+  val version: String,
+  val architecture: String,
+  val category: String,
+  val rootfsFileName: String,
+  val rootfsSizeBytes: Long,
+  val sha256Prefix: String,
+  val supportsUml: Boolean,
+  val supportsQemu: Boolean,
+  val recommendedEngine: String,
+  val localAssetReady: Boolean,
+  val localAssetPath: String? = null,
+  val localAssetSummary: String,
+  val creatable: Boolean,
+  val refusalReason: String? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): DistroCatalogEntryData {
+      val id = pigeonVar_list[0] as String
+      val displayName = pigeonVar_list[1] as String
+      val version = pigeonVar_list[2] as String
+      val architecture = pigeonVar_list[3] as String
+      val category = pigeonVar_list[4] as String
+      val rootfsFileName = pigeonVar_list[5] as String
+      val rootfsSizeBytes = pigeonVar_list[6] as Long
+      val sha256Prefix = pigeonVar_list[7] as String
+      val supportsUml = pigeonVar_list[8] as Boolean
+      val supportsQemu = pigeonVar_list[9] as Boolean
+      val recommendedEngine = pigeonVar_list[10] as String
+      val localAssetReady = pigeonVar_list[11] as Boolean
+      val localAssetPath = pigeonVar_list[12] as String?
+      val localAssetSummary = pigeonVar_list[13] as String
+      val creatable = pigeonVar_list[14] as Boolean
+      val refusalReason = pigeonVar_list[15] as String?
+      return DistroCatalogEntryData(id, displayName, version, architecture, category, rootfsFileName, rootfsSizeBytes, sha256Prefix, supportsUml, supportsQemu, recommendedEngine, localAssetReady, localAssetPath, localAssetSummary, creatable, refusalReason)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      displayName,
+      version,
+      architecture,
+      category,
+      rootfsFileName,
+      rootfsSizeBytes,
+      sha256Prefix,
+      supportsUml,
+      supportsQemu,
+      recommendedEngine,
+      localAssetReady,
+      localAssetPath,
+      localAssetSummary,
+      creatable,
+      refusalReason,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is DistroCatalogEntryData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class CreateInstanceRequestData (
+  val requestId: String,
+  val distroId: String,
+  val engineId: String,
+  val mirrorSource: String,
+  val useLocalRootfs: Boolean,
+  val customRootfsUri: String? = null,
+  val cpuCores: Long,
+  val ramMb: Long,
+  val diskGb: Long,
+  val hostname: String,
+  val defaultUser: String,
+  val password: String,
+  val enableSshForward: Boolean,
+  val sshHostPort: Long,
+  val autoUpdateOnFirstBoot: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): CreateInstanceRequestData {
+      val requestId = pigeonVar_list[0] as String
+      val distroId = pigeonVar_list[1] as String
+      val engineId = pigeonVar_list[2] as String
+      val mirrorSource = pigeonVar_list[3] as String
+      val useLocalRootfs = pigeonVar_list[4] as Boolean
+      val customRootfsUri = pigeonVar_list[5] as String?
+      val cpuCores = pigeonVar_list[6] as Long
+      val ramMb = pigeonVar_list[7] as Long
+      val diskGb = pigeonVar_list[8] as Long
+      val hostname = pigeonVar_list[9] as String
+      val defaultUser = pigeonVar_list[10] as String
+      val password = pigeonVar_list[11] as String
+      val enableSshForward = pigeonVar_list[12] as Boolean
+      val sshHostPort = pigeonVar_list[13] as Long
+      val autoUpdateOnFirstBoot = pigeonVar_list[14] as Boolean
+      return CreateInstanceRequestData(requestId, distroId, engineId, mirrorSource, useLocalRootfs, customRootfsUri, cpuCores, ramMb, diskGb, hostname, defaultUser, password, enableSshForward, sshHostPort, autoUpdateOnFirstBoot)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      requestId,
+      distroId,
+      engineId,
+      mirrorSource,
+      useLocalRootfs,
+      customRootfsUri,
+      cpuCores,
+      ramMb,
+      diskGb,
+      hostname,
+      defaultUser,
+      password,
+      enableSshForward,
+      sshHostPort,
+      autoUpdateOnFirstBoot,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is CreateInstanceRequestData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class CreateInstanceResultData (
+  val requestId: String,
+  val status: CommandStatus,
+  val createdInstanceId: String? = null,
+  val errorCode: String? = null,
+  val message: String,
+  val retryable: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): CreateInstanceResultData {
+      val requestId = pigeonVar_list[0] as String
+      val status = pigeonVar_list[1] as CommandStatus
+      val createdInstanceId = pigeonVar_list[2] as String?
+      val errorCode = pigeonVar_list[3] as String?
+      val message = pigeonVar_list[4] as String
+      val retryable = pigeonVar_list[5] as Boolean
+      return CreateInstanceResultData(requestId, status, createdInstanceId, errorCode, message, retryable)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      requestId,
+      status,
+      createdInstanceId,
+      errorCode,
+      message,
+      retryable,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is CreateInstanceResultData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
 data class CustomThemeSlotData (
   val slotIndex: Long,
   val name: String,
@@ -1281,60 +1467,75 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
       }
       143.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CustomThemeSlotData.fromList(it)
+          DistroCatalogEntryData.fromList(it)
         }
       }
       144.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          InstanceSummary.fromList(it)
+          CreateInstanceRequestData.fromList(it)
         }
       }
       145.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          TelemetrySnapshot.fromList(it)
+          CreateInstanceResultData.fromList(it)
         }
       }
       146.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeTokens.fromList(it)
+          CustomThemeSlotData.fromList(it)
         }
       }
       147.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          HostCapabilities.fromList(it)
+          InstanceSummary.fromList(it)
         }
       }
       148.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          BridgeError.fromList(it)
+          TelemetrySnapshot.fromList(it)
         }
       }
       149.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          PendingCommandInfo.fromList(it)
+          ThemeTokens.fromList(it)
         }
       }
       150.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          WorkspaceSnapshot.fromList(it)
+          HostCapabilities.fromList(it)
         }
       }
       151.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandRequest.fromList(it)
+          BridgeError.fromList(it)
         }
       }
       152.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandResult.fromList(it)
+          PendingCommandInfo.fromList(it)
         }
       }
       153.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeExportResult.fromList(it)
+          WorkspaceSnapshot.fromList(it)
         }
       }
       154.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          CommandRequest.fromList(it)
+        }
+      }
+      155.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          CommandResult.fromList(it)
+        }
+      }
+      156.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ThemeExportResult.fromList(it)
+        }
+      }
+      157.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
           ThemeImportResult.fromList(it)
         }
@@ -1400,52 +1601,64 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is CustomThemeSlotData -> {
+      is DistroCatalogEntryData -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is InstanceSummary -> {
+      is CreateInstanceRequestData -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is TelemetrySnapshot -> {
+      is CreateInstanceResultData -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is ThemeTokens -> {
+      is CustomThemeSlotData -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is HostCapabilities -> {
+      is InstanceSummary -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is BridgeError -> {
+      is TelemetrySnapshot -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is PendingCommandInfo -> {
+      is ThemeTokens -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is WorkspaceSnapshot -> {
+      is HostCapabilities -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is CommandRequest -> {
+      is BridgeError -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is CommandResult -> {
+      is PendingCommandInfo -> {
         stream.write(152)
         writeValue(stream, value.toList())
       }
-      is ThemeExportResult -> {
+      is WorkspaceSnapshot -> {
         stream.write(153)
         writeValue(stream, value.toList())
       }
-      is ThemeImportResult -> {
+      is CommandRequest -> {
         stream.write(154)
+        writeValue(stream, value.toList())
+      }
+      is CommandResult -> {
+        stream.write(155)
+        writeValue(stream, value.toList())
+      }
+      is ThemeExportResult -> {
+        stream.write(156)
+        writeValue(stream, value.toList())
+      }
+      is ThemeImportResult -> {
+        stream.write(157)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -1495,6 +1708,10 @@ interface OrchestellaHostApi {
   fun addPortForward(request: PortForwardMutationRequest): CommandResult
   fun togglePortForward(instanceId: String, ruleId: String, enabled: Boolean): CommandResult
   fun deletePortForward(instanceId: String, ruleId: String): CommandResult
+  fun listDistroCatalog(): List<DistroCatalogEntryData>
+  fun pickCustomRootfs(): CommandResult
+  fun importInstanceArchive(): CommandResult
+  fun createInstance(request: CreateInstanceRequestData): CreateInstanceResultData
 
   companion object {
     /** The codec used by OrchestellaHostApi. */
@@ -2168,6 +2385,68 @@ interface OrchestellaHostApi {
             val ruleIdArg = args[1] as String
             val wrapped: List<Any?> = try {
               listOf(api.deletePortForward(instanceIdArg, ruleIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listDistroCatalog$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.listDistroCatalog())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickCustomRootfs$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.pickCustomRootfs())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.importInstanceArchive$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.importInstanceArchive())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.createInstance$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as CreateInstanceRequestData
+            val wrapped: List<Any?> = try {
+              listOf(api.createInstance(requestArg))
             } catch (exception: Throwable) {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }
