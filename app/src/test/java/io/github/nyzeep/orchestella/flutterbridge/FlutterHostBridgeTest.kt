@@ -153,22 +153,34 @@ class FlutterHostBridgeTest {
         val launchedDesktops = mutableListOf<HostInstanceRecord>()
         val startedInstances = mutableListOf<String>()
         val legacyRoutes = mutableListOf<String>()
+        val telemetryInstanceIds = mutableListOf<String?>()
+        var deferStartStatusTransition = false
+        var asyncStop = false
 
         override fun listInstances(): List<HostInstanceRecord> = records.toList()
         override fun readTelemetry(): TelemetrySnapshot = telemetry
+        override fun readTelemetry(activeInstanceId: String?): TelemetrySnapshot {
+            telemetryInstanceIds.add(activeInstanceId)
+            return telemetry
+        }
         override fun readCapabilities(): HostCapabilities = capabilities
         override fun isSystemDark(): Boolean = true
 
         override fun requestStartInstance(instanceId: String): HostActionOutcome {
             startedInstances.add(instanceId)
-            val idx = records.indexOfFirst { it.id == instanceId }
-            if (idx >= 0) {
-                records[idx] = records[idx].copy(status = InstanceStatus.PREPARING)
+            if (!deferStartStatusTransition) {
+                val idx = records.indexOfFirst { it.id == instanceId }
+                if (idx >= 0) {
+                    records[idx] = records[idx].copy(status = InstanceStatus.PREPARING)
+                }
             }
             return HostActionOutcome(accepted = true, completed = false, message = "启动请求已提交")
         }
 
         override fun requestStopInstance(instanceId: String, force: Boolean): HostActionOutcome {
+            if (asyncStop) {
+                return HostActionOutcome(accepted = true, completed = false, message = "已发送关机请求")
+            }
             val idx = records.indexOfFirst { it.id == instanceId }
             if (idx >= 0) {
                 records[idx] = records[idx].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
@@ -377,5 +389,94 @@ class FlutterHostBridgeTest {
         FlutterShellConfig.setEnabled(prefs, false)
         assertFalse(FlutterShellConfig.isEnabled(prefs))
         assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun freshThemeJsonRoundtripPreservesAutoGlassAndClearsStaleOptionalKeys() {
+        // Fresh store has auto glass and unset ui_glass_level -> resolves to LIGHT (not SOLID)
+        val freshStore = ThemeStore(InMemorySharedPreferences())
+        assertNull(freshStore.uiGlassLevelKeyOrNull())
+        val freshExport = ThemeJsonCodec.exportJson(freshStore)
+
+        // Target store starts with stale custom accent, wallpaper, and custom slot
+        val targetStore = ThemeStore(InMemorySharedPreferences())
+        targetStore.setCustomAccent(0xFFFF0000.toInt())
+        targetStore.setBackgroundUri("content://stale.provider/bg")
+        targetStore.setCustomSlot(
+            0,
+            CustomThemeSlot(
+                name = "Stale",
+                isDark = true,
+                background = 0xFF000000.toInt(),
+                surface = 0xFF111111.toInt(),
+                primary = 0xFF222222.toInt(),
+                accent = 0xFF333333.toInt(),
+                text = 0xFFFFFFFF.toInt(),
+                textDim = 0xFFAAAAAA.toInt(),
+                terminalBackground = 0xFF000000.toInt(),
+                terminalForeground = 0xFFFFFFFF.toInt(),
+            ),
+        )
+
+        val result = ThemeJsonCodec.importJson(targetStore, freshExport)
+        assertTrue(result.applied)
+        assertNull(targetStore.uiGlassLevelKeyOrNull())
+        assertNull(targetStore.customAccent())
+        assertNull(targetStore.backgroundUri())
+        assertNull(targetStore.customSlot(0))
+
+        // Controller must still resolve AUTO glass to LIGHT, not silently downgraded to SOLID
+        val controller = FlutterWorkspaceController(
+            FakeHostPort(),
+            SettingsManager(InMemorySharedPreferences()),
+            targetStore,
+        )
+        assertEquals(GlassTierValue.LIGHT, controller.getWorkspaceSnapshot().theme.glassTier)
+    }
+
+    @Test
+    fun deferredAsyncStartRetainsPendingCommandDeduplicatesRapidTapAndTracksActiveTelemetry() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val port = FakeHostPort().apply {
+            deferStartStatusTransition = true
+            asyncStop = true
+        }
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val initial = controller.getWorkspaceSnapshot()
+        assertEquals("inst-ubuntu", port.telemetryInstanceIds.last())
+
+        // Switch active instance -> telemetry queries active instance ID
+        controller.selectActiveInstance("inst-debian")
+        assertEquals("inst-debian", port.telemetryInstanceIds.last())
+
+        // Start stopped instance when backend stays STOPPED immediately after accepted
+        val firstStart = controller.startInstance(
+            CommandRequest("req-async-1", "inst-debian", initial.version, false),
+        )
+        assertEquals(CommandStatus.ACCEPTED, firstStart.status)
+        val pendingSnap = controller.getWorkspaceSnapshot()
+        assertEquals("req-async-1", pendingSnap.pendingCommand?.requestId)
+        assertEquals("start", pendingSnap.pendingCommand?.action)
+
+        // Rapid second tap with a NEW requestId is still deduplicated while start is pending
+        val secondStart = controller.startInstance(
+            CommandRequest("req-async-2", "inst-debian", pendingSnap.version, false),
+        )
+        assertEquals(CommandStatus.DEDUPLICATED, secondStart.status)
+        assertEquals(1, port.startedInstances.size)
+
+        // If user returns from MainActivity without starting, reconcile clears stale pending
+        controller.reconcilePendingOnHostResume()
+        assertNull(controller.refreshWorkspace().pendingCommand)
+
+        // Async stop keeps pendingCommand until backend confirms STOPPED
+        val stopRes = controller.stopInstance(
+            CommandRequest("req-stop-1", "inst-ubuntu", controller.getWorkspaceSnapshot().version, false),
+        )
+        assertEquals(CommandStatus.ACCEPTED, stopRes.status)
+        assertEquals("stop", controller.getWorkspaceSnapshot().pendingCommand?.action)
+        port.records[0] = port.records[0].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
+        assertNull(controller.refreshWorkspace().pendingCommand)
     }
 }

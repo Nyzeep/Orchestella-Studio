@@ -33,6 +33,11 @@ class WorkstationScreen extends StatefulWidget {
 class _WorkstationScreenState extends State<WorkstationScreen> {
   late final OrchestellaGlassHostController _hostController;
   late final bool _ownsHostController;
+  final ScrollController _scrollController = ScrollController();
+  final GlobalKey _viewportKey = GlobalKey(debugLabel: 'workstation_viewport');
+  final GlobalKey _primaryDeckKey = GlobalKey(debugLabel: 'primary_deck_box');
+  bool _primaryDeckVisible = true;
+  bool _visibilityCheckScheduled = false;
 
   @override
   void initState() {
@@ -47,14 +52,45 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       _ownsHostController = true;
     }
     widget.viewModel.addListener(_syncGlassTier);
+    _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
   }
 
   void _syncGlassTier() {
     _hostController.setRequestedTier(widget.viewModel.requestedGlassTier);
   }
 
+  void _schedulePrimaryDeckVisibilityCheck() {
+    if (_visibilityCheckScheduled || !mounted) return;
+    _visibilityCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilityCheckScheduled = false;
+      if (!mounted) return;
+      _updatePrimaryDeckVisibility();
+    });
+  }
+
+  void _updatePrimaryDeckVisibility() {
+    final deckRo = _primaryDeckKey.currentContext?.findRenderObject();
+    final viewportRo = _viewportKey.currentContext?.findRenderObject();
+    if (deckRo is! RenderBox || viewportRo is! RenderBox) return;
+    if (!deckRo.hasSize || !viewportRo.hasSize) return;
+    final topLeft = deckRo.localToGlobal(Offset.zero, ancestor: viewportRo);
+    final deckRect = topLeft & deckRo.size;
+    final viewportRect = Offset.zero & viewportRo.size;
+    final visible =
+        deckRect.bottom > viewportRect.top + 4 &&
+        deckRect.top < viewportRect.bottom - 4;
+    if (_primaryDeckVisible != visible && mounted) {
+      setState(() {
+        _primaryDeckVisible = visible;
+      });
+    }
+  }
+
   @override
   void dispose() {
+    _scrollController.removeListener(_schedulePrimaryDeckVisibilityCheck);
+    _scrollController.dispose();
     widget.viewModel.removeListener(_syncGlassTier);
     if (_ownsHostController) {
       _hostController.dispose();
@@ -74,219 +110,262 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
         return OpticalTheme(
           data: theme,
-          child: Scaffold(
-            backgroundColor: theme.background,
-            body: SafeArea(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final isShortLandscape =
-                      constraints.maxHeight <= 440 &&
-                      constraints.maxWidth >= 520;
-                  final isWide = constraints.maxWidth >= 600;
-                  final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-                  final dockHeightReserve = isShortLandscape
-                      ? 72.0
-                      : (textScale >= 1.5 ? 104.0 : 88.0);
+          child: PopScope(
+            canPop: !vm.detailSheetOpen,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop && vm.detailSheetOpen) {
+                vm.closeDetailSheet();
+              }
+            },
+            child: Scaffold(
+              backgroundColor: theme.background,
+              body: SafeArea(
+                child: LayoutBuilder(
+                  key: _viewportKey,
+                  builder: (context, constraints) {
+                    final isShortLandscape =
+                        constraints.maxHeight <= 440 &&
+                        constraints.maxWidth >= 520;
+                    final isWide = constraints.maxWidth >= 600;
+                    final textScale = MediaQuery.textScalerOf(context)
+                        .scale(1.0);
+                    final dockHeightReserve = isShortLandscape
+                        ? 68.0
+                        : (textScale >= 1.5 ? 76.0 : 88.0);
 
-                  final contentVersion = snap?.version ?? 0;
+                    final contentVersion = snap?.version ?? 0;
 
-                  final backdropContent = CustomScrollView(
-                    key: const ValueKey('workstation_scroll_view'),
-                    slivers: [
-                      SliverPadding(
-                        padding: EdgeInsets.fromLTRB(
-                          16,
-                          isShortLandscape ? 10 : 14,
-                          16,
-                          dockHeightReserve + 16,
-                        ),
-                        sliver: SliverToBoxAdapter(
-                          child: Center(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 960),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  WorkstationStatusRibbon(
-                                    instanceCount: snap?.instances.length ?? 0,
-                                    runningCount: vm.runningCount,
-                                    activeEngineLabel: active?.engineLabel,
-                                    isConnected: !vm.bridgeDisconnected,
-                                    isRefreshing: vm.loading,
-                                    onRefresh: vm.refresh,
-                                    onOpenLegacyShell: () => vm.openLegacyRoute(
-                                      'legacy_workstation',
+                    final backdropContent = CustomScrollView(
+                      key: const ValueKey('workstation_scroll_view'),
+                      controller: _scrollController,
+                      slivers: [
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            isShortLandscape || textScale >= 1.6 ? 8 : 14,
+                            16,
+                            dockHeightReserve + 16,
+                          ),
+                          sliver: SliverToBoxAdapter(
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 960,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    WorkstationStatusRibbon(
+                                      instanceCount:
+                                          snap?.instances.length ?? 0,
+                                      runningCount: vm.runningCount,
+                                      activeEngineLabel: active?.engineLabel,
+                                      isConnected: !vm.bridgeDisconnected,
+                                      isRefreshing: vm.loading,
+                                      compact: isShortLandscape,
+                                      onRefresh: vm.refresh,
+                                      onOpenLegacyShell: () =>
+                                          vm.openLegacyRoute(
+                                            'legacy_workstation',
+                                          ),
                                     ),
-                                  ),
-                                  if (vm.bridgeDisconnected &&
-                                      vm.connectionError != null) ...[
-                                    const SizedBox(height: 12),
-                                    _ErrorBanner(
-                                      key: const ValueKey(
-                                        'bridge_disconnected_banner',
+                                    if (vm.bridgeDisconnected &&
+                                        vm.connectionError != null) ...[
+                                      const SizedBox(height: 12),
+                                      _ErrorBanner(
+                                        key: const ValueKey(
+                                          'bridge_disconnected_banner',
+                                        ),
+                                        message: vm.connectionError!,
+                                        onRetry: vm.refresh,
                                       ),
-                                      message: vm.connectionError!,
-                                      onRetry: vm.refresh,
-                                    ),
-                                  ] else if (snap?.lastError != null) ...[
-                                    const SizedBox(height: 12),
-                                    _ErrorBanner(
-                                      key: const ValueKey('host_error_banner'),
-                                      message: snap!.lastError!.message,
-                                      onRetry: vm.refresh,
-                                    ),
-                                  ],
-                                  SizedBox(height: isShortLandscape ? 10 : 14),
-                                  if (isWide)
-                                    Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Expanded(
-                                          flex: 6,
-                                          child: PrimaryInstanceDeck(
-                                            instance: active,
-                                            isTrulyRunning:
-                                                vm.isActiveInstanceTrulyRunning,
-                                            commandFeedback: vm.commandFeedback,
-                                            reduceMotion: vm.reduceMotion,
-                                            onPrimaryAction:
-                                                vm.triggerPrimaryAction,
-                                            onStopAction: vm.stopActiveInstance,
-                                            onDesktopAction:
-                                                vm.openActiveDesktop,
-                                            onInspectDetails:
-                                                vm.openDetailSheet,
-                                            onCreateInstance: () =>
-                                                vm.openLegacyRoute('distros'),
-                                          ),
+                                    ] else if (snap?.lastError != null) ...[
+                                      const SizedBox(height: 12),
+                                      _ErrorBanner(
+                                        key: const ValueKey(
+                                          'host_error_banner',
                                         ),
-                                        const SizedBox(width: 14),
-                                        Expanded(
-                                          flex: 5,
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.stretch,
-                                            children: [
-                                              TelemetryMeterStrip(
-                                                telemetry:
-                                                    snap?.telemetry ??
-                                                    _unknownTelemetry(),
-                                              ),
-                                              const SizedBox(height: 12),
-                                              InstanceSwitcherSection(
-                                                instances:
-                                                    vm.secondaryInstances,
-                                                onSelectInstance:
-                                                    vm.selectInstance,
-                                                onOpenAllInstances: () =>
-                                                    vm.openLegacyRoute(
-                                                      'instances',
-                                                    ),
-                                              ),
-                                            ],
+                                        message: snap!.lastError!.message,
+                                        onRetry: vm.refresh,
+                                      ),
+                                    ],
+                                    SizedBox(
+                                      height:
+                                          isShortLandscape || textScale >= 1.6
+                                          ? 8
+                                          : 14,
+                                    ),
+                                    if (isWide)
+                                      Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(
+                                            flex: 6,
+                                            child: PrimaryInstanceDeck(
+                                              key: _primaryDeckKey,
+                                              instance: active,
+                                              isTrulyRunning: vm
+                                                  .isActiveInstanceTrulyRunning,
+                                              isVisible: _primaryDeckVisible,
+                                              compact: isShortLandscape,
+                                              commandFeedback:
+                                                  vm.commandFeedback,
+                                              reduceMotion: vm.reduceMotion,
+                                              onPrimaryAction:
+                                                  vm.triggerPrimaryAction,
+                                              onStopAction:
+                                                  vm.stopActiveInstance,
+                                              onDesktopAction:
+                                                  vm.openActiveDesktop,
+                                              onInspectDetails:
+                                                  vm.openDetailSheet,
+                                              onCreateInstance: () =>
+                                                  vm.openLegacyRoute('distros'),
+                                            ),
                                           ),
-                                        ),
-                                      ],
-                                    )
-                                  else ...[
-                                    PrimaryInstanceDeck(
-                                      instance: active,
-                                      isTrulyRunning:
-                                          vm.isActiveInstanceTrulyRunning,
-                                      commandFeedback: vm.commandFeedback,
-                                      reduceMotion: vm.reduceMotion,
-                                      onPrimaryAction: vm.triggerPrimaryAction,
-                                      onStopAction: vm.stopActiveInstance,
-                                      onDesktopAction: vm.openActiveDesktop,
-                                      onInspectDetails: vm.openDetailSheet,
-                                      onCreateInstance: () =>
-                                          vm.openLegacyRoute('distros'),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    TelemetryMeterStrip(
-                                      telemetry:
-                                          snap?.telemetry ??
-                                          _unknownTelemetry(),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    InstanceSwitcherSection(
-                                      instances: vm.secondaryInstances,
-                                      onSelectInstance: vm.selectInstance,
-                                      onOpenAllInstances: () =>
-                                          vm.openLegacyRoute('instances'),
-                                    ),
+                                          const SizedBox(width: 14),
+                                          Expanded(
+                                            flex: 5,
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: [
+                                                TelemetryMeterStrip(
+                                                  telemetry:
+                                                      snap?.telemetry ??
+                                                      _unknownTelemetry(),
+                                                ),
+                                                const SizedBox(height: 12),
+                                                InstanceSwitcherSection(
+                                                  instances:
+                                                      vm.secondaryInstances,
+                                                  onSelectInstance:
+                                                      vm.selectInstance,
+                                                  onOpenAllInstances: () =>
+                                                      vm.openLegacyRoute(
+                                                        'instances',
+                                                      ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      )
+                                    else ...[
+                                      PrimaryInstanceDeck(
+                                        key: _primaryDeckKey,
+                                        instance: active,
+                                        isTrulyRunning:
+                                            vm.isActiveInstanceTrulyRunning,
+                                        isVisible: _primaryDeckVisible,
+                                        compact: isShortLandscape,
+                                        commandFeedback: vm.commandFeedback,
+                                        reduceMotion: vm.reduceMotion,
+                                        onPrimaryAction:
+                                            vm.triggerPrimaryAction,
+                                        onStopAction: vm.stopActiveInstance,
+                                        onDesktopAction: vm.openActiveDesktop,
+                                        onInspectDetails: vm.openDetailSheet,
+                                        onCreateInstance: () =>
+                                            vm.openLegacyRoute('distros'),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      TelemetryMeterStrip(
+                                        telemetry:
+                                            snap?.telemetry ??
+                                            _unknownTelemetry(),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      InstanceSwitcherSection(
+                                        instances: vm.secondaryInstances,
+                                        onSelectInstance: vm.selectInstance,
+                                        onOpenAllInstances: () =>
+                                            vm.openLegacyRoute('instances'),
+                                      ),
+                                    ],
+                                    if (snap?.recommendationLabel != null) ...[
+                                      const SizedBox(height: 12),
+                                      _RecommendationFooterCard(
+                                        title: snap!.recommendationLabel!,
+                                        detail: snap.recommendationDetail ?? '',
+                                      ),
+                                    ],
                                   ],
-                                  if (snap?.recommendationLabel != null) ...[
-                                    const SizedBox(height: 12),
-                                    _RecommendationFooterCard(
-                                      title: snap!.recommendationLabel!,
-                                      detail: snap.recommendationDetail ?? '',
-                                    ),
-                                  ],
-                                ],
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
-                  );
+                      ],
+                    );
 
-                  final overlayChrome = Stack(
-                    children: [
-                      Align(
-                        alignment: Alignment.bottomCenter,
-                        child: Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            14,
-                            0,
-                            14,
-                            isShortLandscape ? 6 : 12,
-                          ),
-                          child: FloatingGlassDock(
-                            key: const ValueKey('workstation_floating_dock'),
-                            activeKey: 'workstation',
-                            compact: isShortLandscape,
-                            onResolvedTier: widget.onResolvedDockGlassTier,
-                            onSelect: (routeKey) {
-                              if (routeKey == 'workstation') {
-                                vm.refresh();
-                              } else {
-                                vm.openLegacyRoute(routeKey);
-                              }
-                            },
-                          ),
-                        ),
-                      ),
-                      InterruptibleDetailSheet(
-                        key: const ValueKey('workstation_detail_sheet'),
-                        isOpen: vm.detailSheetOpen,
-                        reduceMotion: vm.reduceMotion,
-                        onDismiss: vm.closeDetailSheet,
-                        child: _InstanceDetailOverlayCard(
-                          instance: active,
-                          onClose: vm.closeDetailSheet,
-                          onOpenLegacyDetail: active == null
-                              ? null
-                              : () => vm.openLegacyRoute(
-                                  'instance_detail:${active.id}',
+                    final overlayChrome = Stack(
+                      children: [
+                        IgnorePointer(
+                          ignoring: vm.detailSheetOpen,
+                          child: AnimatedOpacity(
+                            duration: const Duration(milliseconds: 160),
+                            opacity: vm.detailSheetOpen ? 0.0 : 1.0,
+                            child: Align(
+                              alignment: Alignment.bottomCenter,
+                              child: Padding(
+                                padding: EdgeInsets.fromLTRB(
+                                  14,
+                                  0,
+                                  14,
+                                  isShortLandscape ? 6 : 12,
                                 ),
+                                child: FloatingGlassDock(
+                                  key: const ValueKey(
+                                    'workstation_floating_dock',
+                                  ),
+                                  activeKey: 'workstation',
+                                  compact: isShortLandscape,
+                                  onResolvedTier:
+                                      widget.onResolvedDockGlassTier,
+                                  onSelect: (routeKey) {
+                                    if (routeKey == 'workstation') {
+                                      vm.refresh();
+                                    } else {
+                                      vm.openLegacyRoute(routeKey);
+                                    }
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                    ],
-                  );
+                        InterruptibleDetailSheet(
+                          key: const ValueKey('workstation_detail_sheet'),
+                          isOpen: vm.detailSheetOpen,
+                          reduceMotion: vm.reduceMotion,
+                          onDismiss: vm.closeDetailSheet,
+                          child: _InstanceDetailOverlayCard(
+                            instance: active,
+                            onClose: vm.closeDetailSheet,
+                            onOpenLegacyDetail: active == null
+                                ? null
+                                : () => vm.openLegacyRoute(
+                                    'instance_detail:${active.id}',
+                                  ),
+                          ),
+                        ),
+                      ],
+                    );
 
-                  return OrchestellaGlassHost(
-                    controller: _hostController,
-                    contentVersion: contentVersion,
-                    reduceTransparency: vm.reduceTransparency,
-                    highContrast: vm.highContrast,
-                    lowRamDevice: vm.lowRamDevice,
-                    backdrop: backdropContent,
-                    overlay: overlayChrome,
-                  );
-                },
+                    return OrchestellaGlassHost(
+                      controller: _hostController,
+                      contentVersion: contentVersion,
+                      reduceTransparency: vm.reduceTransparency,
+                      highContrast: vm.highContrast,
+                      lowRamDevice: vm.lowRamDevice,
+                      backdrop: backdropContent,
+                      overlay: overlayChrome,
+                    );
+                  },
+                ),
               ),
             ),
           ),
@@ -417,6 +496,7 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 540),
         child: OpticalGlassPane(
+          tierOverride: OpticalGlassTier.solid,
           borderRadius: BorderRadius.circular(24),
           padding: const EdgeInsets.all(20),
           child: Column(

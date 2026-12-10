@@ -77,9 +77,13 @@ class WorkspaceRepository extends ChangeNotifier {
     notifyListeners();
     try {
       final snap = await _bridge.getWorkspaceSnapshot();
+      final wasDisconnected = _bridgeDisconnected;
       _bridgeDisconnected = false;
       _connectionError = null;
-      _applySnapshot(snap, forceAccept: true);
+      _applySnapshot(
+        snap,
+        allowVersionReset: _snapshot == null || wasDisconnected,
+      );
     } catch (e) {
       _bridgeDisconnected = true;
       _connectionError = '无法连接 Android 宿主状态源：$e';
@@ -94,9 +98,13 @@ class WorkspaceRepository extends ChangeNotifier {
     notifyListeners();
     try {
       final snap = await _bridge.refreshWorkspace();
+      final wasDisconnected = _bridgeDisconnected;
       _bridgeDisconnected = false;
       _connectionError = null;
-      _applySnapshot(snap, forceAccept: true);
+      _applySnapshot(
+        snap,
+        allowVersionReset: _snapshot == null || wasDisconnected,
+      );
     } catch (e) {
       _bridgeDisconnected = true;
       _connectionError = '刷新宿主状态失败：$e';
@@ -173,7 +181,7 @@ class WorkspaceRepository extends ChangeNotifier {
   Future<void> setThemeMode(ThemeModeValue mode) async {
     try {
       final snap = await _bridge.setThemeMode(mode);
-      _applySnapshot(snap, forceAccept: true);
+      _applySnapshot(snap);
     } catch (e) {
       _connectionError = '更新明暗模式失败：$e';
       notifyListeners();
@@ -183,7 +191,7 @@ class WorkspaceRepository extends ChangeNotifier {
   Future<void> setGlassMode(GlassModeValue mode) async {
     try {
       final snap = await _bridge.setGlassMode(mode);
-      _applySnapshot(snap, forceAccept: true);
+      _applySnapshot(snap);
     } catch (e) {
       _connectionError = '更新玻璃档位失败：$e';
       notifyListeners();
@@ -193,7 +201,7 @@ class WorkspaceRepository extends ChangeNotifier {
   Future<void> setPureBlack(bool enabled) async {
     try {
       final snap = await _bridge.setPureBlack(enabled);
-      _applySnapshot(snap, forceAccept: true);
+      _applySnapshot(snap);
     } catch (e) {
       _connectionError = '更新 OLED 纯黑失败：$e';
       notifyListeners();
@@ -267,14 +275,28 @@ class WorkspaceRepository extends ChangeNotifier {
         }
       }
       return result;
+    } catch (e) {
+      final failure = CommandResult(
+        requestId: reqId,
+        status: CommandStatus.failed,
+        resultingVersion: _snapshot?.version ?? currentVersion,
+        errorCode: 'BRIDGE_EXCEPTION',
+        message: '指令执行异常：$e',
+        retryable: true,
+      );
+      _handleCommandEvent(failure, instanceId: instanceId, action: action);
+      return failure;
     } finally {
       _inFlightActionKeys.remove(actionKey);
     }
   }
 
-  void _applySnapshot(WorkspaceSnapshot incoming, {bool forceAccept = false}) {
+  void _applySnapshot(
+    WorkspaceSnapshot incoming, {
+    bool allowVersionReset = false,
+  }) {
     final existing = _snapshot;
-    if (!forceAccept &&
+    if (!allowVersionReset &&
         existing != null &&
         incoming.version < existing.version) {
       return;
@@ -282,7 +304,73 @@ class WorkspaceRepository extends ChangeNotifier {
     _snapshot = incoming;
     _bridgeDisconnected = false;
     _connectionError = null;
+    _reconcileCommandFeedbackFromSnapshot(incoming);
     notifyListeners();
+  }
+
+  void _reconcileCommandFeedbackFromSnapshot(WorkspaceSnapshot incoming) {
+    if (_commandFeedback.phase != CommandFeedbackPhase.pending) return;
+    final targetId = _commandFeedback.instanceId;
+    if (targetId == null) return;
+    InstanceSummary? target;
+    for (final item in incoming.instances) {
+      if (item.id == targetId) {
+        target = item;
+        break;
+      }
+    }
+    if (target == null) return;
+
+    final action = _commandFeedback.action;
+    if (action == 'start') {
+      if (target.status == InstanceStatus.running) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.success,
+          instanceId: targetId,
+          action: action,
+          message: '实例已就绪运行',
+        );
+      } else if (target.status == InstanceStatus.error ||
+          target.status == InstanceStatus.disconnected ||
+          target.status == InstanceStatus.unavailable) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.failure,
+          instanceId: targetId,
+          action: action,
+          message: target.statusDetail ?? '实例未能进入运行态',
+          errorCode: 'START_NOT_RUNNING',
+        );
+      } else if (target.status == InstanceStatus.stopped &&
+          incoming.pendingCommand == null &&
+          incoming.lastError != null &&
+          incoming.lastError!.instanceId == targetId) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.failure,
+          instanceId: targetId,
+          action: action,
+          message: incoming.lastError!.message,
+          errorCode: incoming.lastError!.code,
+        );
+      }
+    } else if (action == 'stop' || action == 'force_stop') {
+      if (target.status == InstanceStatus.stopped ||
+          target.status == InstanceStatus.suspended) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.success,
+          instanceId: targetId,
+          action: action,
+          message: '实例已停止',
+        );
+      } else if (target.status == InstanceStatus.error) {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.failure,
+          instanceId: targetId,
+          action: action,
+          message: target.statusDetail ?? '停止实例异常',
+          errorCode: 'STOP_ERROR',
+        );
+      }
+    }
   }
 
   void _handleCommandEvent(

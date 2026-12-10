@@ -28,7 +28,7 @@ object ThemeJsonCodec {
             ThemeStore.KEY_UI_SURFACE_OPACITY to store.uiSurfaceOpacityPercent(),
             ThemeStore.KEY_CORNER_RADIUS_DP to store.cornerRadiusDp(),
             ThemeStore.KEY_UI_PURE_BLACK to store.uiPureBlack(),
-            ThemeStore.KEY_UI_GLASS_LEVEL to store.uiGlassLevel(),
+            ThemeStore.KEY_UI_GLASS_LEVEL to store.uiGlassLevelKeyOrNull(),
             ThemeStore.KEY_UI_GLASS_MODE to store.uiGlassMode(),
             ThemeStore.KEY_UI_GLASS_DEVICE_CAP to store.uiGlassDeviceCap(),
             ThemeStore.KEY_UI_NAV_STYLE to store.uiNavStyle(),
@@ -39,11 +39,11 @@ object ThemeJsonCodec {
             ThemeStore.KEY_TERMINAL_FONT_SP to store.terminalFontSizeSp(),
             ThemeStore.KEY_TERMINAL_LETTER_SPACING to store.terminalLetterSpacingEm().toDouble(),
             ThemeStore.KEY_TERMINAL_LINE_SPACING to store.terminalLineSpacingPx().toDouble(),
+            ThemeStore.KEY_CUSTOM_ACCENT to store.customAccent(),
+            ThemeStore.KEY_CUSTOM_TEXT to store.customText(),
+            ThemeStore.KEY_BACKGROUND_URI to store.backgroundUri(),
+            ThemeStore.KEY_TERMINAL_BACKGROUND_URI to store.terminalBackgroundUri(),
         )
-        store.customAccent()?.let { map[ThemeStore.KEY_CUSTOM_ACCENT] = it }
-        store.customText()?.let { map[ThemeStore.KEY_CUSTOM_TEXT] = it }
-        store.backgroundUri()?.let { map[ThemeStore.KEY_BACKGROUND_URI] = it }
-        store.terminalBackgroundUri()?.let { map[ThemeStore.KEY_TERMINAL_BACKGROUND_URI] = it }
 
         val slots = mutableListOf<Map<String, Any?>>()
         for (i in 0 until CustomThemeSlot.SLOT_COUNT) {
@@ -155,10 +155,17 @@ object ThemeJsonCodec {
         }
 
         // Apply custom slots first so custom:1..3 theme_id resolves cleanly.
+        // When custom_slots is explicitly present, clear omitted slots so stale
+        // palettes never leak across imports.
         var restoredKeys = 0L
-        for ((idx, slot) in parsedSlots) {
-            store.setCustomSlot(idx, slot)
-            restoredKeys += 10L
+        if (rawSlots != null) {
+            for (idx in 0 until CustomThemeSlot.SLOT_COUNT) {
+                val slot = parsedSlots[idx]
+                store.setCustomSlot(idx, slot)
+                if (slot != null) {
+                    restoredKeys += 10L
+                }
+            }
         }
 
         (root[ThemeStore.KEY_THEME_ID] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { id ->
@@ -175,21 +182,23 @@ object ThemeJsonCodec {
                 restoredKeys++
             }
         }
-        (root[ThemeStore.KEY_CUSTOM_ACCENT] as? Number)?.toInt()?.let {
-            store.setCustomAccent(it)
-            restoredKeys++
+        if (root.containsKey(ThemeStore.KEY_CUSTOM_ACCENT)) {
+            val accent = (root[ThemeStore.KEY_CUSTOM_ACCENT] as? Number)?.toInt()
+            store.setCustomAccent(accent)
+            if (accent != null) restoredKeys++
         }
-        (root[ThemeStore.KEY_CUSTOM_TEXT] as? Number)?.toInt()?.let {
-            store.setCustomText(it)
-            restoredKeys++
+        if (root.containsKey(ThemeStore.KEY_CUSTOM_TEXT)) {
+            val text = (root[ThemeStore.KEY_CUSTOM_TEXT] as? Number)?.toInt()
+            store.setCustomText(text)
+            if (text != null) restoredKeys++
         }
-        if (bgUri != null) {
+        if (root.containsKey(ThemeStore.KEY_BACKGROUND_URI)) {
             store.setBackgroundUri(bgUri)
-            restoredKeys++
+            if (bgUri != null) restoredKeys++
         }
-        if (termBgUri != null) {
+        if (root.containsKey(ThemeStore.KEY_TERMINAL_BACKGROUND_URI)) {
             store.setTerminalBackgroundUri(termBgUri)
-            restoredKeys++
+            if (termBgUri != null) restoredKeys++
         }
         (root[ThemeStore.KEY_TERMINAL_SCRIM_ALPHA] as? Number)?.toInt()?.let {
             store.setTerminalScrimAlpha(it)
@@ -238,7 +247,8 @@ object ThemeJsonCodec {
             val pct = (root[ThemeStore.KEY_TEXT_SCALE_PERCENT] as? Number)?.toInt()
                 ?: store.textScalePercent()
             store.setTextScale(scaleMode, pct)
-            restoredKeys += 2L
+            if (root.containsKey(ThemeStore.KEY_TEXT_SCALE_MODE)) restoredKeys++
+            if (root.containsKey(ThemeStore.KEY_TEXT_SCALE_PERCENT)) restoredKeys++
         }
         (root[ThemeStore.KEY_TERMINAL_FONT_SP] as? Number)?.toInt()?.let {
             store.setTerminalFontSizeSp(it)
@@ -264,6 +274,8 @@ object ThemeJsonCodec {
     private fun encodeValue(value: Any?): String = when (value) {
         null -> "null"
         is Boolean -> value.toString()
+        is Double -> if (value.isFinite()) value.toString() else "0.0"
+        is Float -> if (value.isFinite()) value.toString() else "0.0"
         is Number -> value.toString()
         is String -> buildString {
             append('"')
