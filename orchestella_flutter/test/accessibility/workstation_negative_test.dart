@@ -1,0 +1,361 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
+import 'package:orchestella_flutter/ui/core/glass/optical_glass_tier.dart';
+import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
+
+import '../helpers/fake_workspace_bridge.dart';
+import '../helpers/test_font_loader.dart';
+
+const String _workstationEvidenceDir =
+    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1\workstation';
+
+Future<void> _exportSurfacePng(
+  WidgetTester tester,
+  GlobalKey boundaryKey,
+  String filename,
+) async {
+  await tester.runAsync(() async {
+    final boundary =
+        boundaryKey.currentContext!.findRenderObject()!
+            as RenderRepaintBoundary;
+    final image = await boundary.toImage(pixelRatio: 2.0);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    if (bytes != null) {
+      final dir = Directory(_workstationEvidenceDir);
+      dir.createSync(recursive: true);
+      File('${dir.path}${Platform.pathSeparator}$filename')
+          .writeAsBytesSync(bytes.buffer.asUint8List());
+    }
+  });
+}
+
+void main() {
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await ensureReadableTestFonts();
+  });
+
+  group('Workstation accessibility, negative tests, and viewport evidence', () {
+    test(
+      'WCAG 2.2 AA contrast ratios hold across Dark, OLED, and Light themes',
+      () {
+        for (final theme in [
+          OpticalThemeData.darkDefault(),
+          OpticalThemeData.oledDefault(),
+          OpticalThemeData.lightDefault(),
+        ]) {
+          expect(
+            OpticalThemeData.contrastRatio(theme.text, theme.surface),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            OpticalThemeData.contrastRatio(theme.textDim, theme.surface),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            OpticalThemeData.contrastRatio(theme.onPrimary, theme.primary),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            OpticalThemeData.contrastRatio(
+              theme.focusRing,
+              theme.surfaceFloating,
+            ),
+            greaterThanOrEqualTo(3.0),
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'Negative test #1: Landscape short window (640x360) dock never overlaps primary CTA',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(640, 360));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final boundaryKey = GlobalKey();
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            primaryStatus: InstanceStatus.running,
+            reduceMotion: true,
+          ),
+        );
+
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: boundaryKey,
+            child: OrchestellaFlutterApp(bridgeService: bridge),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final ctaRect = tester.getRect(
+          find.byKey(const ValueKey('primary_cta_btn')),
+        );
+        final dockRect = tester.getRect(
+          find.byKey(const ValueKey('workstation_floating_dock')),
+        );
+
+        expect(
+          ctaRect.bottom,
+          lessThanOrEqualTo(dockRect.top),
+          reason: 'Floating dock must never occlude the primary CTA in 640x360 landscape',
+        );
+        await _exportSurfacePng(
+          tester,
+          boundaryKey,
+          'workstation_landscape_640x360_dark.png',
+        );
+      },
+    );
+
+    testWidgets(
+      'Negative test #2: 320dp @ 200% text scale has zero overflow, >=48dp touch targets, and no truncated key labels',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(320, 680));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final boundaryKey = GlobalKey();
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            primaryStatus: InstanceStatus.running,
+            reduceMotion: true,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(320, 680),
+              textScaler: TextScaler.linear(2.0),
+            ),
+            child: RepaintBoundary(
+              key: boundaryKey,
+              child: OrchestellaFlutterApp(bridgeService: bridge),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // Verify touch targets >= 48dp
+        for (final key in const [
+          ValueKey('primary_cta_btn'),
+          ValueKey('secondary_stop_btn'),
+          ValueKey('secondary_desktop_btn'),
+          ValueKey('secondary_detail_btn'),
+          ValueKey('workstation_refresh_btn'),
+          ValueKey('workstation_legacy_shell_btn'),
+        ]) {
+          final size = tester.getSize(find.byKey(key));
+          expect(
+            size.height,
+            greaterThanOrEqualTo(48.0),
+            reason: '$key height < 48dp',
+          );
+          expect(
+            size.width,
+            greaterThanOrEqualTo(48.0),
+            reason: '$key width < 48dp',
+          );
+        }
+
+        // Verify primary CTA label is fully visible without ellipsis
+        final ctaText = tester.widget<Text>(find.text('续接原生终端'));
+        expect(ctaText.overflow, isNot(TextOverflow.ellipsis));
+
+        await _exportSurfacePng(
+          tester,
+          boundaryKey,
+          'workstation_320dp_200pct_dark.png',
+        );
+      },
+    );
+
+    testWidgets(
+      'Negative test #3: Keyboard ArrowRight + Enter/Space fires dock command exactly once',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+
+        // Focus first dock item ("workstation")
+        final dockWorkstation = find.byKey(
+          const ValueKey('dock_item_workstation'),
+        );
+        final focusWidget = tester.widget<Focus>(
+          find
+              .descendant(of: dockWorkstation, matching: find.byType(Focus))
+              .first,
+        );
+        focusWidget.focusNode!.requestFocus();
+        await tester.pump();
+
+        // ArrowRight moves focus to "instances"
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+
+        // Enter triggers "instances" EXACTLY once (not 0, not 2)
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(bridge.legacyRouteCalls, ['instances']);
+
+        // ArrowRight moves focus to "hardware" -> Space triggers EXACTLY once
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pump();
+        expect(bridge.legacyRouteCalls, ['instances', 'hardware']);
+      },
+    );
+
+    testWidgets(
+      'Negative test #5: Restart / recreation restores exact same activeInstanceId',
+      (tester) async {
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            activeInstanceId: 'inst-ubuntu',
+            reduceMotion: true,
+          ),
+        );
+        await tester.pumpWidget(
+          OrchestellaFlutterApp(
+            key: const ValueKey('app-1'),
+            bridgeService: bridge,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Ubuntu 24.04 LTS'), findsOneWidget);
+
+        // Switch active instance to Debian
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('switch_instance_inst-debian')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('switch_instance_inst-debian')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.currentSnapshot.activeInstanceId, 'inst-debian');
+
+        // Simulate Activity recreation / process restore reading same Android truth
+        await tester.pumpWidget(
+          OrchestellaFlutterApp(
+            key: const ValueKey('app-2'),
+            bridgeService: bridge,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final primaryTitle = tester.widget<Text>(
+          find.byKey(const ValueKey('primary_instance_name')),
+        );
+        expect(primaryTitle.data, 'Debian 12 Bookworm');
+      },
+    );
+
+    testWidgets('Unknown telemetry renders — and 未采样, never 0%', (
+      tester,
+    ) async {
+      final bridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(
+          telemetryKnown: false,
+          reduceMotion: true,
+        ),
+      );
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+
+      expect(find.text('—'), findsNWidgets(3));
+      expect(find.text('未采样'), findsNWidgets(3));
+      expect(find.text('0%'), findsNothing);
+    });
+
+    testWidgets('Export Dark, OLED, and Light Workstation首屏 renders', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(412, 892));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      for (final variant in [
+        (isDark: true, pureBlack: false, name: 'workstation_dark_412x892.png'),
+        (isDark: true, pureBlack: true, name: 'workstation_oled_412x892.png'),
+        (
+          isDark: false,
+          pureBlack: false,
+          name: 'workstation_light_412x892.png',
+        ),
+      ]) {
+        final boundaryKey = GlobalKey();
+        final glassController = OrchestellaGlassHostController(
+          requestedTier: OpticalGlassTier.full,
+        );
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            isDark: variant.isDark,
+            pureBlack: variant.pureBlack,
+            glassTier: GlassTierValue.full,
+            reduceMotion: true,
+          ),
+        );
+
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: boundaryKey,
+            child: OrchestellaFlutterApp(
+              key: ValueKey(variant.name),
+              bridgeService: bridge,
+              glassHostController: glassController,
+            ),
+          ),
+        );
+        await tester.runAsync(() async {
+          await glassController.ensureShaderLoaded();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        });
+        await tester.pump();
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        });
+        await tester.pump();
+
+        await _exportSurfacePng(tester, boundaryKey, variant.name);
+
+        // Enforce quantitative asymmetric button hierarchy on 412dp phone:
+        // Primary CTA must stay wide and dominant over compact secondary buttons.
+        final primaryWidth = tester
+            .getSize(find.byKey(const ValueKey('primary_cta_btn')))
+            .width;
+        final stopWidth = tester
+            .getSize(find.byKey(const ValueKey('secondary_stop_btn')))
+            .width;
+        expect(
+          primaryWidth,
+          greaterThanOrEqualTo(155.0),
+          reason: 'Primary CTA must stay wide on 412dp phone',
+        );
+        expect(
+          primaryWidth,
+          greaterThan(stopWidth * 2.5),
+          reason: 'Primary CTA must be visually dominant over secondary compact button',
+        );
+
+        glassController.dispose();
+      }
+    });
+  });
+}

@@ -1,0 +1,381 @@
+package io.github.nyzeep.orchestella.flutterbridge
+
+import android.content.SharedPreferences
+import io.github.nyzeep.orchestella.DesktopEntryPolicy
+import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
+import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FlutterHostBridgeTest {
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val map = linkedMapOf<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
+        override fun getString(key: String?, defValue: String?): String? =
+            (map[key] as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            (map[key] as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = linkedMapOf<String, Any?>()
+            private val removals = linkedSetOf<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) removals.add(key)
+            }
+
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearAll) map.clear()
+                removals.forEach { map.remove(it) }
+                pending.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+    }
+
+    private class FakeHostPort : WorkspaceHostPort {
+        var records: MutableList<HostInstanceRecord> = mutableListOf(
+            HostInstanceRecord(
+                id = "inst-ubuntu",
+                name = "Ubuntu 24.04 LTS",
+                hostname = "ubuntu-dev",
+                distroId = "ubuntu",
+                defaultUser = "ubuntu",
+                bridgeToken = "tok-ubuntu",
+                status = InstanceStatus.RUNNING,
+                engineId = "uml",
+                engineLabel = "UML · arm64",
+                cpuCores = 4L,
+                ramMb = 4096L,
+                diskGb = 16L,
+                liveSessionAlive = true,
+                supportsRfbDisplay = true,
+                blocked = false,
+            ),
+            HostInstanceRecord(
+                id = "inst-debian",
+                name = "Debian 12",
+                hostname = "debian-lab",
+                distroId = "debian",
+                defaultUser = "debian",
+                bridgeToken = "tok-debian",
+                status = InstanceStatus.STOPPED,
+                engineId = "qemu",
+                engineLabel = "QEMU · arm64",
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                liveSessionAlive = false,
+                supportsRfbDisplay = false,
+                blocked = false,
+            ),
+        )
+        var telemetry: TelemetrySnapshot = TelemetrySnapshot(
+            cpuKnown = false,
+            cpuHostCores = 0L,
+            cpuAllocatedCores = 0L,
+            cpuFraction = null,
+            ramKnown = false,
+            ramUsedBytes = 0L,
+            ramTotalBytes = 0L,
+            ramFraction = null,
+            storageKnown = false,
+            storageUsedBytes = 0L,
+            storageTotalBytes = 0L,
+            storageFraction = null,
+            sampledAtEpochMs = 1000L,
+        )
+        var capabilities = HostCapabilities(
+            supportsDesktopPublicEntry = DesktopEntryPolicy.supportsDesktop(),
+            reduceMotion = false,
+            reduceTransparency = false,
+            highContrast = false,
+            lowRamDevice = false,
+            legacyComposeShellAvailable = true,
+        )
+        val launchedTerminals = mutableListOf<HostInstanceRecord>()
+        val launchedDesktops = mutableListOf<HostInstanceRecord>()
+        val startedInstances = mutableListOf<String>()
+        val legacyRoutes = mutableListOf<String>()
+
+        override fun listInstances(): List<HostInstanceRecord> = records.toList()
+        override fun readTelemetry(): TelemetrySnapshot = telemetry
+        override fun readCapabilities(): HostCapabilities = capabilities
+        override fun isSystemDark(): Boolean = true
+
+        override fun requestStartInstance(instanceId: String): HostActionOutcome {
+            startedInstances.add(instanceId)
+            val idx = records.indexOfFirst { it.id == instanceId }
+            if (idx >= 0) {
+                records[idx] = records[idx].copy(status = InstanceStatus.PREPARING)
+            }
+            return HostActionOutcome(accepted = true, completed = false, message = "启动请求已提交")
+        }
+
+        override fun requestStopInstance(instanceId: String, force: Boolean): HostActionOutcome {
+            val idx = records.indexOfFirst { it.id == instanceId }
+            if (idx >= 0) {
+                records[idx] = records[idx].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
+            }
+            return HostActionOutcome(accepted = true, completed = true, message = "已停止")
+        }
+
+        override fun launchNativeTerminal(record: HostInstanceRecord): HostActionOutcome {
+            launchedTerminals.add(record)
+            return HostActionOutcome(accepted = true, completed = true)
+        }
+
+        override fun launchNativeDesktop(record: HostInstanceRecord): HostActionOutcome {
+            launchedDesktops.add(record)
+            return HostActionOutcome(accepted = true, completed = true)
+        }
+
+        override fun openLegacyRoute(routeKey: String): HostActionOutcome {
+            legacyRoutes.add(routeKey)
+            return HostActionOutcome(accepted = true, completed = true)
+        }
+    }
+
+    @Test
+    fun themeStore50KeysAndVersionedJsonExportImportRoundtrip() {
+        val sourcePrefs = InMemorySharedPreferences()
+        val sourceStore = ThemeStore(sourcePrefs)
+        sourceStore.setMode(ThemeStore.Mode.DARK)
+        sourceStore.setUiPureBlack(true)
+        sourceStore.setUiGlassMode("always")
+        sourceStore.setUiGlassLevel("ultra")
+        sourceStore.setUiGlassDeviceCap("unlimited")
+        sourceStore.setUiNavStyle("fixed")
+        sourceStore.setUiFontChoice("mono")
+        sourceStore.setUiSurfaceOpacityPercent(86)
+        sourceStore.setCornerRadiusDp(20)
+        sourceStore.setTextScale(OeTextScaleMode.Custom, 120)
+        sourceStore.setTerminalFontSizeSp(16)
+        sourceStore.setTerminalLetterSpacingEm(0.05f)
+        sourceStore.setTerminalLineSpacingPx(3f)
+        sourceStore.setTerminalScrimAlpha(190)
+        sourceStore.setBackgroundUri("content://com.example.docs/wallpaper")
+        sourceStore.setTerminalBackgroundUri("content://com.example.docs/term_bg")
+
+        for (slotIdx in 0 until CustomThemeSlot.SLOT_COUNT) {
+            sourceStore.setCustomSlot(
+                slotIdx,
+                CustomThemeSlot(
+                    name = "Optical-$slotIdx",
+                    isDark = slotIdx != 1,
+                    background = 0xFF0A0E14.toInt() + slotIdx,
+                    surface = 0xFF131B24.toInt() + slotIdx,
+                    primary = 0xFF38BDF8.toInt(),
+                    accent = 0xFF22D3EE.toInt(),
+                    text = 0xFFF1F5F9.toInt(),
+                    textDim = 0xFF94A3B8.toInt(),
+                    terminalBackground = 0xFF05070A.toInt(),
+                    terminalForeground = 0xFFE2E8F0.toInt(),
+                ),
+            )
+        }
+        sourceStore.setThemeId("custom:1")
+        sourceStore.setCustomAccent(0xFF0EA5E9.toInt())
+        sourceStore.setCustomText(0xFFFFFFFF.toInt())
+
+        val exportedJson = ThemeJsonCodec.exportJson(sourceStore)
+
+        val targetPrefs = InMemorySharedPreferences()
+        val targetStore = ThemeStore(targetPrefs)
+        val importResult = ThemeJsonCodec.importJson(targetStore, exportedJson)
+
+        assertTrue(importResult.applied)
+        assertTrue(importResult.restoredKeyCount >= 45L)
+        assertEquals("custom:1", targetStore.themeId())
+        assertTrue(targetStore.uiPureBlack())
+        assertEquals("always", targetStore.uiGlassMode())
+        assertEquals("ultra", targetStore.uiGlassLevel())
+        assertEquals("fixed", targetStore.uiNavStyle())
+        assertEquals("mono", targetStore.uiFontChoice())
+        assertEquals(86, targetStore.uiSurfaceOpacityPercent())
+        assertEquals(20, targetStore.cornerRadiusDp())
+        assertEquals(OeTextScaleMode.Custom, targetStore.textScaleMode())
+        assertEquals(120, targetStore.textScalePercent())
+        assertEquals(16, targetStore.terminalFontSizeSp())
+        assertEquals("content://com.example.docs/wallpaper", targetStore.backgroundUri())
+        assertEquals("content://com.example.docs/term_bg", targetStore.terminalBackgroundUri())
+        assertEquals("Optical-0", targetStore.customSlot(0)?.name)
+        assertEquals("Optical-1", targetStore.customSlot(1)?.name)
+        assertEquals("Optical-2", targetStore.customSlot(2)?.name)
+        assertEquals(0xFF0EA5E9.toInt(), targetStore.customAccent())
+        assertEquals(0xFFFFFFFF.toInt(), targetStore.customText())
+    }
+
+    @Test
+    fun malformedOrUnsafeThemeJsonIsRejectedWithoutMutatingStore() {
+        val prefs = InMemorySharedPreferences()
+        val store = ThemeStore(prefs)
+        store.setUiPureBlack(true)
+
+        val badSchema = ThemeJsonCodec.importJson(store, """{"schemaVersion":99,"ui_pure_black":false}""")
+        assertFalse(badSchema.applied)
+        assertEquals("UNSUPPORTED_SCHEMA", badSchema.errorCode)
+        assertTrue(store.uiPureBlack())
+
+        val badUri = ThemeJsonCodec.importJson(
+            store,
+            """{"schemaVersion":1,"background_uri":"file:///etc/passwd","ui_pure_black":false}""",
+        )
+        assertFalse(badUri.applied)
+        assertEquals("INVALID_URI", badUri.errorCode)
+        assertTrue(store.uiPureBlack())
+    }
+
+    @Test
+    fun bridgeEnforcesHonestStartDeduplicationTerminalRoundtripAndDesktopGate() {
+        val settingsPrefs = InMemorySharedPreferences()
+        val themePrefs = InMemorySharedPreferences()
+        val settings = SettingsManager(settingsPrefs)
+        val themeStore = ThemeStore(themePrefs)
+        val port = FakeHostPort()
+
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val initial = controller.getWorkspaceSnapshot()
+        assertEquals(1L, initial.version)
+        assertEquals("inst-ubuntu", initial.activeInstanceId)
+        assertFalse(initial.telemetry.cpuKnown)
+        assertNull(initial.telemetry.cpuFraction)
+
+        // Open native terminal passes exact credentials & persists activeInstanceId
+        val termResult = controller.openTerminal(
+            CommandRequest("req-term-1", "inst-ubuntu", initial.version, false),
+        )
+        assertEquals(CommandStatus.COMPLETED, termResult.status)
+        assertEquals(1, port.launchedTerminals.size)
+        assertEquals("tok-ubuntu", port.launchedTerminals.first().bridgeToken)
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+
+        // Duplicate requestId is deduplicated
+        val dupTerm = controller.openTerminal(
+            CommandRequest("req-term-1", "inst-ubuntu", initial.version, false),
+        )
+        assertEquals(CommandStatus.DEDUPLICATED, dupTerm.status)
+        assertEquals(1, port.launchedTerminals.size)
+
+        // Desktop entry strictly respects DesktopEntryPolicy (closed by default)
+        assertFalse(DesktopEntryPolicy.supportsDesktop())
+        val desktopResult = controller.openDesktop(
+            CommandRequest("req-desk-1", "inst-ubuntu", initial.version, false),
+        )
+        assertEquals(CommandStatus.REJECTED, desktopResult.status)
+        assertEquals("DESKTOP_GATE_CLOSED", desktopResult.errorCode)
+        assertTrue(port.launchedDesktops.isEmpty())
+
+        // Start stopped instance stays ACCEPTED + PREPARING, never optimistically RUNNING
+        val startResult = controller.startInstance(
+            CommandRequest("req-start-1", "inst-debian", initial.version, false),
+        )
+        assertEquals(CommandStatus.ACCEPTED, startResult.status)
+        val afterStart = controller.getWorkspaceSnapshot()
+        val debianSummary = afterStart.instances.first { it.id == "inst-debian" }
+        assertEquals(InstanceStatus.PREPARING, debianSummary.status)
+        assertFalse(debianSummary.canOpenTerminal)
+
+        // Process recreation / new controller restores exact persisted activeInstanceId
+        val recreated = FlutterWorkspaceController(port, settings, themeStore)
+        assertEquals("inst-debian", recreated.getWorkspaceSnapshot().activeInstanceId)
+    }
+
+    @Test
+    fun deadLiveSessionProjectsHonestlyAsDisconnectedNotRunning() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val port = FakeHostPort()
+        port.records[0] = port.records[0].copy(
+            status = InstanceStatus.RUNNING,
+            liveSessionAlive = false,
+        )
+
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val snap = controller.getWorkspaceSnapshot()
+        val ubuntu = snap.instances.first { it.id == "inst-ubuntu" }
+        assertEquals(InstanceStatus.DISCONNECTED, ubuntu.status)
+        assertFalse(ubuntu.canOpenTerminal)
+
+        // Attempting to open terminal on disconnected instance is rejected honestly
+        val term = controller.openTerminal(
+            CommandRequest("req-dead", "inst-ubuntu", snap.version, false),
+        )
+        assertEquals(CommandStatus.REJECTED, term.status)
+        assertEquals("INSTANCE_NOT_RUNNING", term.errorCode)
+    }
+
+    @Test
+    fun flutterShellConfigCoexistsSafelyWithSettingsManagerKeys() {
+        val prefs = InMemorySharedPreferences()
+        val settings = SettingsManager(prefs)
+        settings.lastActiveInstanceId = "inst-ubuntu"
+        settings.isTerminalKeepScreenOn = true
+
+        assertFalse(FlutterShellConfig.isEnabled(prefs))
+        FlutterShellConfig.setEnabled(prefs, true)
+        assertTrue(FlutterShellConfig.isEnabled(prefs))
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+        assertTrue(settings.isTerminalKeepScreenOn)
+
+        FlutterShellConfig.setEnabled(prefs, false)
+        assertFalse(FlutterShellConfig.isEnabled(prefs))
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+    }
+}
