@@ -32,13 +32,13 @@ const List<WorkstationDockItem> kWorkstationDockItems = [
     keyId: 'instances',
     label: '实例',
     iconAsset: OrchestellaIconAssets.icOeEngine,
-    migratedToFlutter: false,
+    migratedToFlutter: true,
   ),
   WorkstationDockItem(
     keyId: 'hardware',
     label: '硬件',
     iconAsset: OrchestellaIconAssets.icSymMemory,
-    migratedToFlutter: false,
+    migratedToFlutter: true,
   ),
   WorkstationDockItem(
     keyId: 'distros',

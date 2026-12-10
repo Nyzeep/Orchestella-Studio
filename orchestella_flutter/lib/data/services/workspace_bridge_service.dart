@@ -55,6 +55,45 @@ abstract class WorkspaceBridgeService {
 
   Future<ThemeImportResult> importThemeJson(String jsonPayload);
 
+  // --- Stage 2A ---
+  Future<InstanceDetailData?> getInstanceDetail(String instanceId);
+
+  Future<CommandResult> restartInstance(CommandRequest request);
+
+  Future<CommandResult> cloneInstance(CommandRequest request);
+
+  Future<CommandResult> resetInstanceState(CommandRequest request);
+
+  Future<CommandResult> deleteInstance(InstanceDeleteRequest request);
+
+  Future<CommandResult> updateInstanceHardware(
+    InstanceHardwareUpdateRequest request,
+  );
+
+  Future<CommandResult> exportInstanceBackup(CommandRequest request);
+
+  Future<CommandResult> openLocalEditor(String instanceId);
+
+  Future<HostHardwareInfoData> getHostHardwareInfo();
+
+  Future<List<SshProfileData>> listSshProfiles(String? instanceId);
+
+  Future<CommandResult> saveSshProfile(SshProfileData profile);
+
+  Future<CommandResult> deleteSshProfile(String profileId);
+
+  Future<List<PortForwardRuleData>> listPortForwards(String instanceId);
+
+  Future<CommandResult> addPortForward(PortForwardMutationRequest request);
+
+  Future<CommandResult> togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  );
+
+  Future<CommandResult> deletePortForward(String instanceId, String ruleId);
+
   void attachCallbacks({
     required void Function(WorkspaceSnapshot snapshot) onSnapshot,
     required void Function(CommandResult result) onCommandEvent,
@@ -198,6 +237,106 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   @override
   Future<ThemeImportResult> importThemeJson(String jsonPayload) =>
       _hostApi.importThemeJson(jsonPayload);
+
+  @override
+  Future<InstanceDetailData?> getInstanceDetail(String instanceId) =>
+      _hostApi.getInstanceDetail(instanceId);
+
+  @override
+  Future<CommandResult> restartInstance(CommandRequest request) =>
+      _guardCommand(
+        requestId: request.requestId,
+        action: () => _hostApi.restartInstance(request),
+      );
+
+  @override
+  Future<CommandResult> cloneInstance(CommandRequest request) => _guardCommand(
+    requestId: request.requestId,
+    action: () => _hostApi.cloneInstance(request),
+  );
+
+  @override
+  Future<CommandResult> resetInstanceState(CommandRequest request) =>
+      _guardCommand(
+        requestId: request.requestId,
+        action: () => _hostApi.resetInstanceState(request),
+      );
+
+  @override
+  Future<CommandResult> deleteInstance(InstanceDeleteRequest request) =>
+      _guardCommand(
+        requestId: request.requestId,
+        action: () => _hostApi.deleteInstance(request),
+      );
+
+  @override
+  Future<CommandResult> updateInstanceHardware(
+    InstanceHardwareUpdateRequest request,
+  ) => _guardCommand(
+    requestId: request.requestId,
+    action: () => _hostApi.updateInstanceHardware(request),
+  );
+
+  @override
+  Future<CommandResult> exportInstanceBackup(CommandRequest request) =>
+      _guardCommand(
+        requestId: request.requestId,
+        action: () => _hostApi.exportInstanceBackup(request),
+      );
+
+  @override
+  Future<CommandResult> openLocalEditor(String instanceId) => _guardCommand(
+    requestId: 'editor:$instanceId',
+    action: () => _hostApi.openLocalEditor(instanceId),
+  );
+
+  @override
+  Future<HostHardwareInfoData> getHostHardwareInfo() =>
+      _hostApi.getHostHardwareInfo();
+
+  @override
+  Future<List<SshProfileData>> listSshProfiles(String? instanceId) =>
+      _hostApi.listSshProfiles(instanceId);
+
+  @override
+  Future<CommandResult> saveSshProfile(SshProfileData profile) => _guardCommand(
+    requestId: 'ssh:save:${profile.id}',
+    action: () => _hostApi.saveSshProfile(profile),
+  );
+
+  @override
+  Future<CommandResult> deleteSshProfile(String profileId) => _guardCommand(
+    requestId: 'ssh:delete:$profileId',
+    action: () => _hostApi.deleteSshProfile(profileId),
+  );
+
+  @override
+  Future<List<PortForwardRuleData>> listPortForwards(String instanceId) =>
+      _hostApi.listPortForwards(instanceId);
+
+  @override
+  Future<CommandResult> addPortForward(PortForwardMutationRequest request) =>
+      _guardCommand(
+        requestId: request.requestId,
+        action: () => _hostApi.addPortForward(request),
+      );
+
+  @override
+  Future<CommandResult> togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  ) => _guardCommand(
+    requestId: 'pf:toggle:$ruleId',
+    action: () => _hostApi.togglePortForward(instanceId, ruleId, enabled),
+  );
+
+  @override
+  Future<CommandResult> deletePortForward(String instanceId, String ruleId) =>
+      _guardCommand(
+        requestId: 'pf:delete:$ruleId',
+        action: () => _hostApi.deletePortForward(instanceId, ruleId),
+      );
 
   Future<CommandResult> _guardCommand({
     required String requestId,

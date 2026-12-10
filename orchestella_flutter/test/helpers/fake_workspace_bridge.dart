@@ -25,7 +25,66 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   final List<String> selectInstanceCalls = <String>[];
   final List<String> legacyRouteCalls = <String>[];
   final List<String> themeIdCalls = <String>[];
+  final List<String> deleteInstanceCalls = <String>[];
+  final List<String> cloneInstanceCalls = <String>[];
+  final List<String> exportBackupCalls = <String>[];
+  final List<String> localEditorCalls = <String>[];
   int pickWallpaperCalls = 0;
+
+  final List<SshProfileData> sshProfiles = <SshProfileData>[
+    SshProfileData(
+      id: 'ssh-ubuntu-local',
+      label: 'Ubuntu 24.04 本机回环',
+      host: '127.0.0.1',
+      port: 2222,
+      username: 'ubuntu',
+      authMode: 'PASSWORD',
+      instanceId: 'inst-ubuntu',
+      cliCommand: 'ssh -p 2222 ubuntu@127.0.0.1',
+      uriString: 'ssh://ubuntu@127.0.0.1:2222',
+    ),
+  ];
+
+  final Map<String, List<PortForwardRuleData>> portForwards =
+      <String, List<PortForwardRuleData>>{
+        'inst-ubuntu': <PortForwardRuleData>[
+          PortForwardRuleData(
+            id: 'pf-ssh-2222',
+            instanceId: 'inst-ubuntu',
+            protocol: PortProtocolValue.tcp,
+            hostPort: 2222,
+            guestPort: 22,
+            description: 'OpenSSH 服务',
+            statusLabel: '已在当前会话生效',
+            enabled: true,
+            canToggle: true,
+          ),
+          PortForwardRuleData(
+            id: 'pf-http-8080',
+            instanceId: 'inst-ubuntu',
+            protocol: PortProtocolValue.tcp,
+            hostPort: 8080,
+            guestPort: 80,
+            description: '本地 Web 调试',
+            statusLabel: '已在当前会话生效',
+            enabled: true,
+            canToggle: true,
+          ),
+        ],
+        'inst-debian': <PortForwardRuleData>[
+          PortForwardRuleData(
+            id: 'pf-deb-2223',
+            instanceId: 'inst-debian',
+            protocol: PortProtocolValue.tcp,
+            hostPort: 2223,
+            guestPort: 22,
+            description: 'Debian SSH',
+            statusLabel: '已保存，启动会话后应用',
+            enabled: false,
+            canToggle: false,
+          ),
+        ],
+      };
 
   WorkspaceSnapshot get currentSnapshot => _snapshot;
 
@@ -521,6 +580,531 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       applied: true,
       restoredKeyCount: 18,
       message: '已导入并同步主题配置（共 18 项）',
+    );
+  }
+
+  // --- Stage 2A Fake implementations ---
+
+  @override
+  Future<InstanceDetailData?> getInstanceDetail(String instanceId) async {
+    InstanceSummary? found;
+    for (final item in _snapshot.instances) {
+      if (item.id == instanceId) {
+        found = item;
+        break;
+      }
+    }
+    if (found == null) return null;
+    final rules = portForwards[instanceId] ?? const <PortForwardRuleData>[];
+    final sshRule = rules.where((r) => r.guestPort == 22).firstOrNull;
+    final isStopped = found.status == InstanceStatus.stopped;
+    return InstanceDetailData(
+      summary: found,
+      defaultUser: found.distroId == 'alpine' ? 'root' : found.distroId,
+      rootVolumePath:
+          '/data/user/0/io.github.nyzeep.orchestella/files/instances/${found.id}.img',
+      rootVolumeFormat: found.engineId == 'uml'
+          ? 'EXT4 稀疏镜像（UML）'
+          : 'RAW 稀疏镜像（QEMU）',
+      diskPhysicalBytes: (found.diskGb * 1024 * 1024 * 1024 * 0.28).round(),
+      diskCapacityBytes: found.diskGb * 1024 * 1024 * 1024,
+      gpuAccelerationEnabled: found.engineId == 'uml',
+      ipAddress: found.status == InstanceStatus.running
+          ? '127.0.0.1（本机回环）'
+          : '离线',
+      sshCommand: sshRule != null
+          ? 'ssh -p ${sshRule.hostPort} ${found.distroId}@127.0.0.1'
+          : null,
+      capabilitySummary: '原生终端 · 控制通道 · 端口转发 · 共享目录',
+      displayTransportLabel: found.engineId == 'uml' ? 'SHM 共享内存显示' : '无头终端基线',
+      recoveryGuidance: found.status == InstanceStatus.disconnected
+          ? '上次宿主会话意外中断，可执行「复位状态」后重新启动。'
+          : null,
+      crashSummary: found.status == InstanceStatus.error
+          ? '内核引导异常（退出码 137）'
+          : null,
+      canModifyHardware: isStopped,
+      hardwareLockReason: isStopped ? null : '请先关机后再调整硬件配额',
+      canClone: isStopped,
+      canResetState:
+          found.status == InstanceStatus.disconnected ||
+          found.status == InstanceStatus.error ||
+          found.status == InstanceStatus.suspended,
+      canDelete: isStopped || found.status == InstanceStatus.error,
+      canExportBackup: isStopped || found.status == InstanceStatus.error,
+      exportBlockReason: isStopped || found.status == InstanceStatus.error
+          ? null
+          : '请先完全关机后再导出完整冷备份',
+      portForwardCount: rules.length,
+    );
+  }
+
+  @override
+  Future<CommandResult> restartInstance(CommandRequest request) async {
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.accepted,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已发送重启请求',
+    );
+  }
+
+  @override
+  Future<CommandResult> cloneInstance(CommandRequest request) async {
+    cloneInstanceCalls.add(request.instanceId);
+    final src = _snapshot.instances
+        .where((i) => i.id == request.instanceId)
+        .firstOrNull;
+    if (src == null) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INSTANCE_NOT_FOUND',
+        message: '未找到源实例',
+        retryable: false,
+      );
+    }
+    final cloned = InstanceSummary(
+      id: '${src.id}-clone-${cloneInstanceCalls.length}',
+      name: '${src.name} (副本)',
+      hostname: '${src.hostname}-clone',
+      distroId: src.distroId,
+      status: InstanceStatus.stopped,
+      engineId: src.engineId,
+      engineLabel: src.engineLabel,
+      cpuCores: src.cpuCores,
+      ramMb: src.ramMb,
+      diskGb: src.diskGb,
+      canOpenTerminal: false,
+      canOpenDesktop: false,
+      canLaunch: true,
+      canStop: false,
+    );
+    _snapshot = copySnapshot(
+      _snapshot,
+      instances: [..._snapshot.instances, cloned],
+    );
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已克隆新实例：${cloned.name}',
+    );
+  }
+
+  @override
+  Future<CommandResult> resetInstanceState(CommandRequest request) async {
+    _snapshot = copySnapshot(
+      _snapshot,
+      instances: _snapshot.instances.map((item) {
+        if (item.id != request.instanceId) return item;
+        return InstanceSummary(
+          id: item.id,
+          name: item.name,
+          hostname: item.hostname,
+          distroId: item.distroId,
+          status: InstanceStatus.stopped,
+          engineId: item.engineId,
+          engineLabel: item.engineLabel,
+          cpuCores: item.cpuCores,
+          ramMb: item.ramMb,
+          diskGb: item.diskGb,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+          canLaunch: true,
+          canStop: false,
+        );
+      }).toList(),
+    );
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '实例状态已复位为已停止',
+    );
+  }
+
+  @override
+  Future<CommandResult> deleteInstance(InstanceDeleteRequest request) async {
+    if (request.confirmPhrase.trim() != '确认删除') {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'DELETE_CONFIRM_MISMATCH',
+        message: '请输入「确认删除」以确认永久删除',
+        retryable: false,
+      );
+    }
+    final target = _snapshot.instances
+        .where((i) => i.id == request.instanceId)
+        .firstOrNull;
+    if (target == null) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INSTANCE_NOT_FOUND',
+        message: '实例不存在',
+        retryable: false,
+      );
+    }
+    if (target.status == InstanceStatus.running ||
+        target.status == InstanceStatus.preparing) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'DELETE_RUNNING_FORBIDDEN',
+        message: '请先彻底关机后再删除运行中的实例',
+        retryable: false,
+      );
+    }
+    deleteInstanceCalls.add(request.instanceId);
+    final remaining = _snapshot.instances
+        .where((i) => i.id != request.instanceId)
+        .toList();
+    _snapshot = copySnapshot(
+      _snapshot,
+      activeInstanceId: _snapshot.activeInstanceId == request.instanceId
+          ? (remaining.isNotEmpty ? remaining.first.id : null)
+          : _snapshot.activeInstanceId,
+      instances: remaining,
+    );
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '实例已永久删除',
+    );
+  }
+
+  @override
+  Future<CommandResult> updateInstanceHardware(
+    InstanceHardwareUpdateRequest request,
+  ) async {
+    final target = _snapshot.instances
+        .where((i) => i.id == request.instanceId)
+        .firstOrNull;
+    if (target == null) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INSTANCE_NOT_FOUND',
+        message: '实例不存在',
+        retryable: false,
+      );
+    }
+    if (target.status != InstanceStatus.stopped) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'HARDWARE_EDIT_REQUIRES_STOPPED',
+        message: '请先关机后再调整硬件配额',
+        retryable: false,
+      );
+    }
+    if (request.diskGb < target.diskGb) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'DISK_SHRINK_FORBIDDEN',
+        message: '不支持缩减已有磁盘容量',
+        retryable: false,
+      );
+    }
+    _snapshot = copySnapshot(
+      _snapshot,
+      instances: _snapshot.instances.map((item) {
+        if (item.id != request.instanceId) return item;
+        return InstanceSummary(
+          id: item.id,
+          name: item.name,
+          hostname: item.hostname,
+          distroId: item.distroId,
+          status: item.status,
+          engineId: item.engineId,
+          engineLabel: item.engineLabel,
+          cpuCores: request.cpuCores,
+          ramMb: request.ramMb,
+          diskGb: request.diskGb,
+          canOpenTerminal: item.canOpenTerminal,
+          canOpenDesktop: item.canOpenDesktop,
+          canLaunch: item.canLaunch,
+          canStop: item.canStop,
+          statusDetail: item.statusDetail,
+        );
+      }).toList(),
+    );
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '硬件配置已更新，将在实例下次启动时生效。',
+    );
+  }
+
+  @override
+  Future<CommandResult> exportInstanceBackup(CommandRequest request) async {
+    exportBackupCalls.add(request.instanceId);
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.accepted,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已打开系统文档选择器导出冷备份',
+    );
+  }
+
+  @override
+  Future<CommandResult> openLocalEditor(String instanceId) async {
+    localEditorCalls.add(instanceId);
+    return CommandResult(
+      requestId: 'editor:$instanceId',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已打开原生本地编辑器',
+    );
+  }
+
+  @override
+  Future<HostHardwareInfoData> getHostHardwareInfo() async =>
+      HostHardwareInfoData(
+        totalCores: 8,
+        recommendedCores: 6,
+        totalRamMb: 12288,
+        availRamMb: 6144,
+        recommendedRamMb: 4608,
+        maxSafeRamMb: 10240,
+        storageTotalBytes: 128 * 1024 * 1024 * 1024,
+        storageAvailBytes: 80 * 1024 * 1024 * 1024,
+        architecture: 'arm64-v8a',
+        pageSizeBytes: 4096,
+        kernelVersion: '5.10.198-android12',
+        recommendedEngineId: 'uml_fast',
+        recommendedEngineLabel: 'UML 快速档',
+        engines: <EngineCapabilityEntry>[
+          EngineCapabilityEntry(
+            engineId: 'uml_fast',
+            title: 'UML 快速档（用户态内核）',
+            available: true,
+            recommended: true,
+            statusLabel: '已内置就绪',
+            detail: '免 Root 直接执行，兼容 4 KB/16 KB 页大小与本地离线根盘。',
+          ),
+          EngineCapabilityEntry(
+            engineId: 'qemu',
+            title: 'QEMU TCG 兼容引擎',
+            available: true,
+            recommended: false,
+            statusLabel: '通用兼容可用',
+            detail: '跨设备标准软件虚拟化基线，支持多发行版与端口转发。',
+          ),
+          EngineCapabilityEntry(
+            engineId: 'avf',
+            title: 'Android AVF / pVM 硬件加速',
+            available: false,
+            recommended: false,
+            statusLabel: '设备未开放 pVM',
+            detail: '需 Android 14+ 设备且厂商启用受保护虚拟机接口。',
+          ),
+        ],
+      );
+
+  @override
+  Future<List<SshProfileData>> listSshProfiles(String? instanceId) async {
+    if (instanceId == null || instanceId.isEmpty) {
+      return List<SshProfileData>.from(sshProfiles);
+    }
+    return sshProfiles
+        .where((p) => p.instanceId == instanceId || p.instanceId == null)
+        .toList();
+  }
+
+  @override
+  Future<CommandResult> saveSshProfile(SshProfileData profile) async {
+    if (profile.host.trim().isEmpty || profile.username.trim().isEmpty) {
+      return CommandResult(
+        requestId: 'ssh:save:${profile.id}',
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INVALID_SSH_PROFILE',
+        message: 'SSH 主机与用户名不能为空',
+        retryable: false,
+      );
+    }
+    if (profile.port < 1 || profile.port > 65535) {
+      return CommandResult(
+        requestId: 'ssh:save:${profile.id}',
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INVALID_SSH_PORT',
+        message: '端口必须在 1 到 65535 之间',
+        retryable: false,
+      );
+    }
+    final idx = sshProfiles.indexWhere((p) => p.id == profile.id);
+    final portFlag = profile.port == 22 ? '' : '-p ${profile.port} ';
+    final saved = SshProfileData(
+      id: profile.id.isEmpty ? 'ssh-${sshProfiles.length + 1}' : profile.id,
+      label: profile.label,
+      host: profile.host,
+      port: profile.port,
+      username: profile.username,
+      authMode: profile.authMode,
+      instanceId: profile.instanceId,
+      cliCommand: 'ssh $portFlag${profile.username}@${profile.host}',
+      uriString: 'ssh://${profile.username}@${profile.host}:${profile.port}',
+    );
+    if (idx >= 0) {
+      sshProfiles[idx] = saved;
+    } else {
+      sshProfiles.add(saved);
+    }
+    return CommandResult(
+      requestId: 'ssh:save:${saved.id}',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: 'SSH 配置已保存',
+    );
+  }
+
+  @override
+  Future<CommandResult> deleteSshProfile(String profileId) async {
+    sshProfiles.removeWhere((p) => p.id == profileId);
+    return CommandResult(
+      requestId: 'ssh:delete:$profileId',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: 'SSH 配置已删除',
+    );
+  }
+
+  @override
+  Future<List<PortForwardRuleData>> listPortForwards(String instanceId) async =>
+      List<PortForwardRuleData>.from(
+        portForwards[instanceId] ?? const <PortForwardRuleData>[],
+      );
+
+  @override
+  Future<CommandResult> addPortForward(
+    PortForwardMutationRequest request,
+  ) async {
+    if (request.hostPort < 1024 || request.hostPort > 65535) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INVALID_HOST_PORT',
+        message: '宿主端口必须在 1024 到 65535 之间',
+        retryable: false,
+      );
+    }
+    if (request.guestPort < 1 || request.guestPort > 65535) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'INVALID_GUEST_PORT',
+        message: 'Guest 端口必须在 1 到 65535 之间',
+        retryable: false,
+      );
+    }
+    final list = portForwards.putIfAbsent(
+      request.instanceId,
+      () => <PortForwardRuleData>[],
+    );
+    if (list.any(
+      (r) => r.hostPort == request.hostPort && r.protocol == request.protocol,
+    )) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'CONFLICT_HOST_PORT',
+        message: '宿主端口 ${request.hostPort} 已被其他转发规则占用',
+        retryable: false,
+      );
+    }
+    list.add(
+      PortForwardRuleData(
+        id: 'pf-${request.hostPort}-${request.guestPort}',
+        instanceId: request.instanceId,
+        protocol: request.protocol,
+        hostPort: request.hostPort,
+        guestPort: request.guestPort,
+        description: request.description,
+        statusLabel: '已在当前会话生效',
+        enabled: true,
+        canToggle: true,
+      ),
+    );
+    return CommandResult(
+      requestId: request.requestId,
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '端口转发规则已添加',
+    );
+  }
+
+  @override
+  Future<CommandResult> togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  ) async {
+    final list = portForwards[instanceId];
+    if (list != null) {
+      final idx = list.indexWhere((r) => r.id == ruleId);
+      if (idx >= 0) {
+        final cur = list[idx];
+        list[idx] = PortForwardRuleData(
+          id: cur.id,
+          instanceId: cur.instanceId,
+          protocol: cur.protocol,
+          hostPort: cur.hostPort,
+          guestPort: cur.guestPort,
+          description: cur.description,
+          statusLabel: enabled ? '已在当前会话生效' : '已暂停监听',
+          enabled: enabled,
+          canToggle: cur.canToggle,
+        );
+      }
+    }
+    return CommandResult(
+      requestId: 'pf:toggle:$ruleId',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: enabled ? '端口转发监听已启用' : '端口转发监听已暂停',
+    );
+  }
+
+  @override
+  Future<CommandResult> deletePortForward(
+    String instanceId,
+    String ruleId,
+  ) async {
+    portForwards[instanceId]?.removeWhere((r) => r.id == ruleId);
+    return CommandResult(
+      requestId: 'pf:delete:$ruleId',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '端口转发规则已删除',
     );
   }
 }

@@ -257,17 +257,25 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
         await tester.pump();
 
-        // Enter triggers "instances" EXACTLY once (not 0, not 2)
+        // Enter triggers migrated "instances" tab cleanly (zero legacy route fallback)
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-        await tester.pump();
-        expect(bridge.legacyRouteCalls, ['instances']);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('shell_instances_screen')),
+          findsOneWidget,
+        );
+        expect(bridge.legacyRouteCalls, isEmpty);
 
-        // ArrowRight moves focus to "hardware" -> Space triggers EXACTLY once
+        // ArrowRight moves focus to "hardware" -> Space triggers migrated "hardware" tab cleanly
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
         await tester.pump();
         await tester.sendKeyEvent(LogicalKeyboardKey.space);
-        await tester.pump();
-        expect(bridge.legacyRouteCalls, ['instances', 'hardware']);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('shell_hardware_screen')),
+          findsOneWidget,
+        );
+        expect(bridge.legacyRouteCalls, isEmpty);
       },
     );
 

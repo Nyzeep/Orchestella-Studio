@@ -32,6 +32,87 @@ interface WorkspaceHostPort {
     )
     fun resolveWallpaperFilePath(uriString: String?): String? = null
     fun recommendationSummary(): Pair<String?, String?> = Pair(null, null)
+
+    // --- Stage 2A host ports (with safe defaults for unit-test fakes) ---
+    fun readInstanceDetail(instanceId: String): InstanceDetailData? = null
+    fun requestRestartInstance(instanceId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "RESTART_UNSUPPORTED",
+        message = "当前宿主未挂载重启能力",
+    )
+    fun cloneInstance(instanceId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "CLONE_UNSUPPORTED",
+        message = "当前宿主未挂载克隆能力",
+    )
+    fun resetInstanceState(instanceId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "RESET_UNSUPPORTED",
+        message = "当前宿主未挂载状态复位能力",
+    )
+    fun deleteInstance(instanceId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "DELETE_UNSUPPORTED",
+        message = "当前宿主未挂载删除能力",
+    )
+    fun updateInstanceHardware(request: InstanceHardwareUpdateRequest): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "HARDWARE_EDIT_UNSUPPORTED",
+        message = "当前宿主未挂载硬件配置编辑能力",
+    )
+    fun exportInstanceBackup(instanceId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "BACKUP_UNSUPPORTED",
+        message = "当前宿主未挂载冷备份导出能力",
+    )
+    fun launchLocalEditor(record: HostInstanceRecord): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "EDITOR_UNSUPPORTED",
+        message = "当前宿主未挂载本地编辑器",
+    )
+    fun readHostHardwareInfo(): HostHardwareInfoData = HostHardwareInfoData(
+        totalCores = 0L,
+        recommendedCores = 1L,
+        totalRamMb = 0L,
+        availRamMb = 0L,
+        recommendedRamMb = 512L,
+        maxSafeRamMb = 512L,
+        storageTotalBytes = 0L,
+        storageAvailBytes = 0L,
+        architecture = "arm64-v8a",
+        pageSizeBytes = 4096L,
+        kernelVersion = "unknown",
+        recommendedEngineId = "uml_fast",
+        recommendedEngineLabel = "UML · arm64",
+        engines = emptyList(),
+    )
+    fun listSshProfiles(instanceId: String?): List<SshProfileData> = emptyList()
+    fun saveSshProfile(profile: SshProfileData): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "SSH_UNSUPPORTED",
+        message = "当前宿主未挂载 SSH 配置存储",
+    )
+    fun deleteSshProfile(profileId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "SSH_UNSUPPORTED",
+        message = "当前宿主未挂载 SSH 配置存储",
+    )
+    fun listPortForwards(instanceId: String): List<PortForwardRuleData> = emptyList()
+    fun addPortForward(request: PortForwardMutationRequest): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "PORT_FORWARD_UNSUPPORTED",
+        message = "当前宿主未挂载端口转发管理",
+    )
+    fun togglePortForward(instanceId: String, ruleId: String, enabled: Boolean): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "PORT_FORWARD_UNSUPPORTED",
+        message = "当前宿主未挂载端口转发管理",
+    )
+    fun deletePortForward(instanceId: String, ruleId: String): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "PORT_FORWARD_UNSUPPORTED",
+        message = "当前宿主未挂载端口转发管理",
+    )
 }
 
 data class HostInstanceRecord(
@@ -520,6 +601,219 @@ class FlutterWorkspaceController(
         return result
     }
 
+    // --- Stage 2A: Instances, Instance Detail & Hardware / Connections ---
+
+    override fun getInstanceDetail(instanceId: String): InstanceDetailData? =
+        hostPort.readInstanceDetail(instanceId)
+
+    override fun restartInstance(request: CommandRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (record.status != InstanceStatus.RUNNING && record.status != InstanceStatus.DISCONNECTED) {
+            return rejectedResult(request.requestId, "INSTANCE_NOT_RUNNING", "仅运行中或会话断开的实例支持重启")
+        }
+        val outcome = hostPort.requestRestartInstance(record.id)
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "RESTART_FAILED")
+    }
+
+    override fun cloneInstance(request: CommandRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (record.status == InstanceStatus.RUNNING || record.status == InstanceStatus.PREPARING) {
+            return rejectedResult(request.requestId, "INSTANCE_RUNNING", "请先关机后再克隆实例，确保磁盘镜像一致")
+        }
+        val outcome = hostPort.cloneInstance(record.id)
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "CLONE_FAILED")
+    }
+
+    override fun resetInstanceState(request: CommandRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (record.status == InstanceStatus.RUNNING && record.liveSessionAlive) {
+            return rejectedResult(request.requestId, "LIVE_SESSION_ACTIVE", "运行会话仍在线，请使用正常关机或强制断电")
+        }
+        val outcome = hostPort.resetInstanceState(record.id)
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "RESET_FAILED")
+    }
+
+    override fun deleteInstance(request: InstanceDeleteRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        if (request.confirmPhrase.trim() != DELETE_CONFIRM_PHRASE) {
+            return rejectedResult(
+                request.requestId,
+                "DELETE_CONFIRM_MISMATCH",
+                "请输入「$DELETE_CONFIRM_PHRASE」以确认永久删除该实例",
+            )
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (record.status == InstanceStatus.RUNNING ||
+            record.status == InstanceStatus.PREPARING ||
+            record.status == InstanceStatus.SUSPENDED
+        ) {
+            return rejectedResult(
+                request.requestId,
+                "DELETE_RUNNING_FORBIDDEN",
+                "实例当前处于运行或活动状态，请先彻底关机后再删除",
+            )
+        }
+        val outcome = hostPort.deleteInstance(record.id)
+        if (outcome.completed && settingsManager.lastActiveInstanceId == record.id) {
+            settingsManager.lastActiveInstanceId = null
+        }
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "DELETE_FAILED")
+    }
+
+    override fun updateInstanceHardware(request: InstanceHardwareUpdateRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (record.status != InstanceStatus.STOPPED) {
+            return rejectedResult(
+                request.requestId,
+                "HARDWARE_EDIT_REQUIRES_STOPPED",
+                "请先关机后再调整硬件配额",
+            )
+        }
+        if (request.cpuCores < 1L || request.cpuCores > 8L) {
+            return rejectedResult(request.requestId, "INVALID_CPU", "vCPU 核数必须在 1 到 8 之间")
+        }
+        if (request.ramMb < 512L || request.ramMb > 16384L) {
+            return rejectedResult(request.requestId, "INVALID_RAM", "内存配额必须在 512 MB 到 16384 MB 之间")
+        }
+        if (request.diskGb < record.diskGb) {
+            return rejectedResult(request.requestId, "DISK_SHRINK_FORBIDDEN", "不支持缩减已有磁盘容量（当前 ${record.diskGb} GB）")
+        }
+        val outcome = hostPort.updateInstanceHardware(request)
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "HARDWARE_UPDATE_FAILED")
+    }
+
+    override fun exportInstanceBackup(request: CommandRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (record.status == InstanceStatus.RUNNING ||
+            record.status == InstanceStatus.PREPARING ||
+            record.status == InstanceStatus.SUSPENDED ||
+            record.liveSessionAlive
+        ) {
+            return rejectedResult(
+                request.requestId,
+                "COLD_BACKUP_REQUIRES_STOPPED",
+                "请先完全关机后再导出完整冷备份",
+            )
+        }
+        val outcome = hostPort.exportInstanceBackup(record.id)
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = false, defaultError = "EXPORT_FAILED")
+    }
+
+    override fun openLocalEditor(instanceId: String): CommandResult {
+        val record = findRecord(instanceId)
+            ?: return rejectedResult("editor:$instanceId", "INSTANCE_NOT_FOUND", "实例不存在：$instanceId")
+        val outcome = hostPort.launchLocalEditor(record)
+        return mapMutationOutcome("editor:$instanceId", outcome, refreshOnSuccess = false, defaultError = "EDITOR_FAILED")
+    }
+
+    override fun getHostHardwareInfo(): HostHardwareInfoData = hostPort.readHostHardwareInfo()
+
+    override fun listSshProfiles(instanceId: String?): List<SshProfileData> =
+        hostPort.listSshProfiles(instanceId)
+
+    override fun saveSshProfile(profile: SshProfileData): CommandResult {
+        if (profile.host.trim().isEmpty()) {
+            return rejectedResult("ssh:save:${profile.id}", "INVALID_SSH_HOST", "SSH 主机地址不能为空")
+        }
+        if (profile.username.trim().isEmpty()) {
+            return rejectedResult("ssh:save:${profile.id}", "INVALID_SSH_USER", "SSH 用户名不能为空")
+        }
+        if (profile.port < 1L || profile.port > 65535L) {
+            return rejectedResult("ssh:save:${profile.id}", "INVALID_SSH_PORT", "SSH 端口必须在 1 到 65535 之间")
+        }
+        val outcome = hostPort.saveSshProfile(profile)
+        return mapMutationOutcome("ssh:save:${profile.id}", outcome, refreshOnSuccess = false, defaultError = "SSH_SAVE_FAILED")
+    }
+
+    override fun deleteSshProfile(profileId: String): CommandResult {
+        if (profileId.isBlank()) {
+            return rejectedResult("ssh:delete", "INVALID_SSH_ID", "无效的 SSH 配置 ID")
+        }
+        val outcome = hostPort.deleteSshProfile(profileId)
+        return mapMutationOutcome("ssh:delete:$profileId", outcome, refreshOnSuccess = false, defaultError = "SSH_DELETE_FAILED")
+    }
+
+    override fun listPortForwards(instanceId: String): List<PortForwardRuleData> =
+        hostPort.listPortForwards(instanceId)
+
+    override fun addPortForward(request: PortForwardMutationRequest): CommandResult {
+        if (!recordRequestId(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        if (request.protocol != PortProtocolValue.TCP) {
+            return rejectedResult(request.requestId, "UNSUPPORTED_PROTOCOL", "当前会话仅支持本机 TCP 端口转发")
+        }
+        if (request.hostPort < 1024L || request.hostPort > 65535L) {
+            return rejectedResult(request.requestId, "INVALID_HOST_PORT", "宿主端口必须在 1024 到 65535 之间（非特权端口）")
+        }
+        if (request.guestPort < 1L || request.guestPort > 65535L) {
+            return rejectedResult(request.requestId, "INVALID_GUEST_PORT", "Guest 端口必须在 1 到 65535 之间")
+        }
+        val outcome = hostPort.addPortForward(request)
+        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "PORT_FORWARD_ADD_FAILED")
+    }
+
+    override fun togglePortForward(instanceId: String, ruleId: String, enabled: Boolean): CommandResult {
+        val outcome = hostPort.togglePortForward(instanceId, ruleId, enabled)
+        return mapMutationOutcome("pf:toggle:$ruleId", outcome, refreshOnSuccess = false, defaultError = "PORT_FORWARD_TOGGLE_FAILED")
+    }
+
+    override fun deletePortForward(instanceId: String, ruleId: String): CommandResult {
+        val outcome = hostPort.deletePortForward(instanceId, ruleId)
+        return mapMutationOutcome("pf:delete:$ruleId", outcome, refreshOnSuccess = true, defaultError = "PORT_FORWARD_DELETE_FAILED")
+    }
+
+    private fun mapMutationOutcome(
+        requestId: String,
+        outcome: HostActionOutcome,
+        refreshOnSuccess: Boolean,
+        defaultError: String,
+    ): CommandResult {
+        return if (outcome.completed || outcome.accepted) {
+            val ver = if (refreshOnSuccess) buildAndPublishSnapshot().version else versionCounter.get()
+            CommandResult(
+                requestId = requestId,
+                status = if (outcome.completed) CommandStatus.COMPLETED else CommandStatus.ACCEPTED,
+                resultingVersion = ver,
+                errorCode = null,
+                message = outcome.message,
+                retryable = false,
+            )
+        } else {
+            CommandResult(
+                requestId = requestId,
+                status = CommandStatus.FAILED,
+                resultingVersion = versionCounter.get(),
+                errorCode = outcome.errorCode ?: defaultError,
+                message = outcome.message ?: "操作未能完成",
+                retryable = outcome.retryable,
+            )
+        }
+    }
+
     fun buildAndPublishSnapshot(): WorkspaceSnapshot = synchronized(snapshotLock) {
         val records = hostPort.listInstances()
         val savedId = settingsManager.lastActiveInstanceId
@@ -711,5 +1005,6 @@ class FlutterWorkspaceController(
 
     companion object {
         private const val MAX_SEEN_REQUEST_IDS = 512
+        const val DELETE_CONFIRM_PHRASE = "确认删除"
     }
 }

@@ -38,6 +38,206 @@ enum GlassModeValue { off, auto, always }
 
 enum GlassTierValue { full, light, solid }
 
+enum PortProtocolValue { tcp, udp }
+
+class InstanceDetailData {
+  InstanceDetailData({
+    required this.summary,
+    required this.defaultUser,
+    required this.rootVolumePath,
+    required this.rootVolumeFormat,
+    required this.diskPhysicalBytes,
+    required this.diskCapacityBytes,
+    required this.gpuAccelerationEnabled,
+    required this.ipAddress,
+    this.sshCommand,
+    required this.capabilitySummary,
+    required this.displayTransportLabel,
+    this.recoveryGuidance,
+    this.crashSummary,
+    required this.canModifyHardware,
+    this.hardwareLockReason,
+    required this.canClone,
+    required this.canResetState,
+    required this.canDelete,
+    required this.canExportBackup,
+    this.exportBlockReason,
+    required this.portForwardCount,
+  });
+
+  final InstanceSummary summary;
+  final String defaultUser;
+  final String rootVolumePath;
+  final String rootVolumeFormat;
+  final int diskPhysicalBytes;
+  final int diskCapacityBytes;
+  final bool gpuAccelerationEnabled;
+  final String ipAddress;
+  final String? sshCommand;
+  final String capabilitySummary;
+  final String displayTransportLabel;
+  final String? recoveryGuidance;
+  final String? crashSummary;
+  final bool canModifyHardware;
+  final String? hardwareLockReason;
+  final bool canClone;
+  final bool canResetState;
+  final bool canDelete;
+  final bool canExportBackup;
+  final String? exportBlockReason;
+  final int portForwardCount;
+}
+
+class InstanceHardwareUpdateRequest {
+  InstanceHardwareUpdateRequest({
+    required this.requestId,
+    required this.instanceId,
+    required this.cpuCores,
+    required this.ramMb,
+    required this.diskGb,
+    required this.gpuAccelerationEnabled,
+  });
+
+  final String requestId;
+  final String instanceId;
+  final int cpuCores;
+  final int ramMb;
+  final int diskGb;
+  final bool gpuAccelerationEnabled;
+}
+
+class InstanceDeleteRequest {
+  InstanceDeleteRequest({
+    required this.requestId,
+    required this.instanceId,
+    required this.confirmPhrase,
+  });
+
+  final String requestId;
+  final String instanceId;
+  final String confirmPhrase;
+}
+
+class SshProfileData {
+  SshProfileData({
+    required this.id,
+    required this.label,
+    required this.host,
+    required this.port,
+    required this.username,
+    required this.authMode,
+    this.instanceId,
+    required this.cliCommand,
+    required this.uriString,
+  });
+
+  final String id;
+  final String label;
+  final String host;
+  final int port;
+  final String username;
+  final String authMode;
+  final String? instanceId;
+  final String cliCommand;
+  final String uriString;
+}
+
+class PortForwardRuleData {
+  PortForwardRuleData({
+    required this.id,
+    required this.instanceId,
+    required this.protocol,
+    required this.hostPort,
+    required this.guestPort,
+    required this.description,
+    required this.statusLabel,
+    required this.enabled,
+    required this.canToggle,
+  });
+
+  final String id;
+  final String instanceId;
+  final PortProtocolValue protocol;
+  final int hostPort;
+  final int guestPort;
+  final String description;
+  final String statusLabel;
+  final bool enabled;
+  final bool canToggle;
+}
+
+class PortForwardMutationRequest {
+  PortForwardMutationRequest({
+    required this.requestId,
+    required this.instanceId,
+    this.ruleId,
+    required this.protocol,
+    required this.hostPort,
+    required this.guestPort,
+    required this.description,
+  });
+
+  final String requestId;
+  final String instanceId;
+  final String? ruleId;
+  final PortProtocolValue protocol;
+  final int hostPort;
+  final int guestPort;
+  final String description;
+}
+
+class EngineCapabilityEntry {
+  EngineCapabilityEntry({
+    required this.engineId,
+    required this.title,
+    required this.available,
+    required this.recommended,
+    required this.statusLabel,
+    required this.detail,
+  });
+
+  final String engineId;
+  final String title;
+  final bool available;
+  final bool recommended;
+  final String statusLabel;
+  final String detail;
+}
+
+class HostHardwareInfoData {
+  HostHardwareInfoData({
+    required this.totalCores,
+    required this.recommendedCores,
+    required this.totalRamMb,
+    required this.availRamMb,
+    required this.recommendedRamMb,
+    required this.maxSafeRamMb,
+    required this.storageTotalBytes,
+    required this.storageAvailBytes,
+    required this.architecture,
+    required this.pageSizeBytes,
+    required this.kernelVersion,
+    required this.recommendedEngineId,
+    required this.recommendedEngineLabel,
+    required this.engines,
+  });
+
+  final int totalCores;
+  final int recommendedCores;
+  final int totalRamMb;
+  final int availRamMb;
+  final int recommendedRamMb;
+  final int maxSafeRamMb;
+  final int storageTotalBytes;
+  final int storageAvailBytes;
+  final String architecture;
+  final int pageSizeBytes;
+  final String kernelVersion;
+  final String recommendedEngineId;
+  final String recommendedEngineLabel;
+  final List<EngineCapabilityEntry> engines;
+}
+
 class CustomThemeSlotData {
   CustomThemeSlotData({
     required this.slotIndex,
@@ -373,6 +573,44 @@ abstract class OrchestellaHostApi {
   ThemeExportResult exportThemeJson();
 
   ThemeImportResult importThemeJson(String jsonPayload);
+
+  // --- Stage 2A: Instances, Instance Detail & Hardware / Connections ---
+
+  InstanceDetailData? getInstanceDetail(String instanceId);
+
+  CommandResult restartInstance(CommandRequest request);
+
+  CommandResult cloneInstance(CommandRequest request);
+
+  CommandResult resetInstanceState(CommandRequest request);
+
+  CommandResult deleteInstance(InstanceDeleteRequest request);
+
+  CommandResult updateInstanceHardware(InstanceHardwareUpdateRequest request);
+
+  CommandResult exportInstanceBackup(CommandRequest request);
+
+  CommandResult openLocalEditor(String instanceId);
+
+  HostHardwareInfoData getHostHardwareInfo();
+
+  List<SshProfileData> listSshProfiles(String? instanceId);
+
+  CommandResult saveSshProfile(SshProfileData profile);
+
+  CommandResult deleteSshProfile(String profileId);
+
+  List<PortForwardRuleData> listPortForwards(String instanceId);
+
+  CommandResult addPortForward(PortForwardMutationRequest request);
+
+  CommandResult togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  );
+
+  CommandResult deletePortForward(String instanceId, String ruleId);
 }
 
 @FlutterApi()

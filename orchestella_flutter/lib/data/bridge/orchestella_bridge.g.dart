@@ -73,6 +73,669 @@ enum GlassModeValue { off, auto, always }
 
 enum GlassTierValue { full, light, solid }
 
+enum PortProtocolValue { tcp, udp }
+
+class InstanceDetailData {
+  InstanceDetailData({
+    required this.summary,
+    required this.defaultUser,
+    required this.rootVolumePath,
+    required this.rootVolumeFormat,
+    required this.diskPhysicalBytes,
+    required this.diskCapacityBytes,
+    required this.gpuAccelerationEnabled,
+    required this.ipAddress,
+    this.sshCommand,
+    required this.capabilitySummary,
+    required this.displayTransportLabel,
+    this.recoveryGuidance,
+    this.crashSummary,
+    required this.canModifyHardware,
+    this.hardwareLockReason,
+    required this.canClone,
+    required this.canResetState,
+    required this.canDelete,
+    required this.canExportBackup,
+    this.exportBlockReason,
+    required this.portForwardCount,
+  });
+
+  InstanceSummary summary;
+
+  String defaultUser;
+
+  String rootVolumePath;
+
+  String rootVolumeFormat;
+
+  int diskPhysicalBytes;
+
+  int diskCapacityBytes;
+
+  bool gpuAccelerationEnabled;
+
+  String ipAddress;
+
+  String? sshCommand;
+
+  String capabilitySummary;
+
+  String displayTransportLabel;
+
+  String? recoveryGuidance;
+
+  String? crashSummary;
+
+  bool canModifyHardware;
+
+  String? hardwareLockReason;
+
+  bool canClone;
+
+  bool canResetState;
+
+  bool canDelete;
+
+  bool canExportBackup;
+
+  String? exportBlockReason;
+
+  int portForwardCount;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      summary,
+      defaultUser,
+      rootVolumePath,
+      rootVolumeFormat,
+      diskPhysicalBytes,
+      diskCapacityBytes,
+      gpuAccelerationEnabled,
+      ipAddress,
+      sshCommand,
+      capabilitySummary,
+      displayTransportLabel,
+      recoveryGuidance,
+      crashSummary,
+      canModifyHardware,
+      hardwareLockReason,
+      canClone,
+      canResetState,
+      canDelete,
+      canExportBackup,
+      exportBlockReason,
+      portForwardCount,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static InstanceDetailData decode(Object result) {
+    result as List<Object?>;
+    return InstanceDetailData(
+      summary: result[0]! as InstanceSummary,
+      defaultUser: result[1]! as String,
+      rootVolumePath: result[2]! as String,
+      rootVolumeFormat: result[3]! as String,
+      diskPhysicalBytes: result[4]! as int,
+      diskCapacityBytes: result[5]! as int,
+      gpuAccelerationEnabled: result[6]! as bool,
+      ipAddress: result[7]! as String,
+      sshCommand: result[8] as String?,
+      capabilitySummary: result[9]! as String,
+      displayTransportLabel: result[10]! as String,
+      recoveryGuidance: result[11] as String?,
+      crashSummary: result[12] as String?,
+      canModifyHardware: result[13]! as bool,
+      hardwareLockReason: result[14] as String?,
+      canClone: result[15]! as bool,
+      canResetState: result[16]! as bool,
+      canDelete: result[17]! as bool,
+      canExportBackup: result[18]! as bool,
+      exportBlockReason: result[19] as String?,
+      portForwardCount: result[20]! as int,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! InstanceDetailData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class InstanceHardwareUpdateRequest {
+  InstanceHardwareUpdateRequest({
+    required this.requestId,
+    required this.instanceId,
+    required this.cpuCores,
+    required this.ramMb,
+    required this.diskGb,
+    required this.gpuAccelerationEnabled,
+  });
+
+  String requestId;
+
+  String instanceId;
+
+  int cpuCores;
+
+  int ramMb;
+
+  int diskGb;
+
+  bool gpuAccelerationEnabled;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      requestId,
+      instanceId,
+      cpuCores,
+      ramMb,
+      diskGb,
+      gpuAccelerationEnabled,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static InstanceHardwareUpdateRequest decode(Object result) {
+    result as List<Object?>;
+    return InstanceHardwareUpdateRequest(
+      requestId: result[0]! as String,
+      instanceId: result[1]! as String,
+      cpuCores: result[2]! as int,
+      ramMb: result[3]! as int,
+      diskGb: result[4]! as int,
+      gpuAccelerationEnabled: result[5]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! InstanceHardwareUpdateRequest ||
+        other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class InstanceDeleteRequest {
+  InstanceDeleteRequest({
+    required this.requestId,
+    required this.instanceId,
+    required this.confirmPhrase,
+  });
+
+  String requestId;
+
+  String instanceId;
+
+  String confirmPhrase;
+
+  List<Object?> _toList() {
+    return <Object?>[requestId, instanceId, confirmPhrase];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static InstanceDeleteRequest decode(Object result) {
+    result as List<Object?>;
+    return InstanceDeleteRequest(
+      requestId: result[0]! as String,
+      instanceId: result[1]! as String,
+      confirmPhrase: result[2]! as String,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! InstanceDeleteRequest || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class SshProfileData {
+  SshProfileData({
+    required this.id,
+    required this.label,
+    required this.host,
+    required this.port,
+    required this.username,
+    required this.authMode,
+    this.instanceId,
+    required this.cliCommand,
+    required this.uriString,
+  });
+
+  String id;
+
+  String label;
+
+  String host;
+
+  int port;
+
+  String username;
+
+  String authMode;
+
+  String? instanceId;
+
+  String cliCommand;
+
+  String uriString;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      id,
+      label,
+      host,
+      port,
+      username,
+      authMode,
+      instanceId,
+      cliCommand,
+      uriString,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static SshProfileData decode(Object result) {
+    result as List<Object?>;
+    return SshProfileData(
+      id: result[0]! as String,
+      label: result[1]! as String,
+      host: result[2]! as String,
+      port: result[3]! as int,
+      username: result[4]! as String,
+      authMode: result[5]! as String,
+      instanceId: result[6] as String?,
+      cliCommand: result[7]! as String,
+      uriString: result[8]! as String,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! SshProfileData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class PortForwardRuleData {
+  PortForwardRuleData({
+    required this.id,
+    required this.instanceId,
+    required this.protocol,
+    required this.hostPort,
+    required this.guestPort,
+    required this.description,
+    required this.statusLabel,
+    required this.enabled,
+    required this.canToggle,
+  });
+
+  String id;
+
+  String instanceId;
+
+  PortProtocolValue protocol;
+
+  int hostPort;
+
+  int guestPort;
+
+  String description;
+
+  String statusLabel;
+
+  bool enabled;
+
+  bool canToggle;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      id,
+      instanceId,
+      protocol,
+      hostPort,
+      guestPort,
+      description,
+      statusLabel,
+      enabled,
+      canToggle,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PortForwardRuleData decode(Object result) {
+    result as List<Object?>;
+    return PortForwardRuleData(
+      id: result[0]! as String,
+      instanceId: result[1]! as String,
+      protocol: result[2]! as PortProtocolValue,
+      hostPort: result[3]! as int,
+      guestPort: result[4]! as int,
+      description: result[5]! as String,
+      statusLabel: result[6]! as String,
+      enabled: result[7]! as bool,
+      canToggle: result[8]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PortForwardRuleData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class PortForwardMutationRequest {
+  PortForwardMutationRequest({
+    required this.requestId,
+    required this.instanceId,
+    this.ruleId,
+    required this.protocol,
+    required this.hostPort,
+    required this.guestPort,
+    required this.description,
+  });
+
+  String requestId;
+
+  String instanceId;
+
+  String? ruleId;
+
+  PortProtocolValue protocol;
+
+  int hostPort;
+
+  int guestPort;
+
+  String description;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      requestId,
+      instanceId,
+      ruleId,
+      protocol,
+      hostPort,
+      guestPort,
+      description,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PortForwardMutationRequest decode(Object result) {
+    result as List<Object?>;
+    return PortForwardMutationRequest(
+      requestId: result[0]! as String,
+      instanceId: result[1]! as String,
+      ruleId: result[2] as String?,
+      protocol: result[3]! as PortProtocolValue,
+      hostPort: result[4]! as int,
+      guestPort: result[5]! as int,
+      description: result[6]! as String,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PortForwardMutationRequest ||
+        other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class EngineCapabilityEntry {
+  EngineCapabilityEntry({
+    required this.engineId,
+    required this.title,
+    required this.available,
+    required this.recommended,
+    required this.statusLabel,
+    required this.detail,
+  });
+
+  String engineId;
+
+  String title;
+
+  bool available;
+
+  bool recommended;
+
+  String statusLabel;
+
+  String detail;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      engineId,
+      title,
+      available,
+      recommended,
+      statusLabel,
+      detail,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static EngineCapabilityEntry decode(Object result) {
+    result as List<Object?>;
+    return EngineCapabilityEntry(
+      engineId: result[0]! as String,
+      title: result[1]! as String,
+      available: result[2]! as bool,
+      recommended: result[3]! as bool,
+      statusLabel: result[4]! as String,
+      detail: result[5]! as String,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! EngineCapabilityEntry || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
+class HostHardwareInfoData {
+  HostHardwareInfoData({
+    required this.totalCores,
+    required this.recommendedCores,
+    required this.totalRamMb,
+    required this.availRamMb,
+    required this.recommendedRamMb,
+    required this.maxSafeRamMb,
+    required this.storageTotalBytes,
+    required this.storageAvailBytes,
+    required this.architecture,
+    required this.pageSizeBytes,
+    required this.kernelVersion,
+    required this.recommendedEngineId,
+    required this.recommendedEngineLabel,
+    required this.engines,
+  });
+
+  int totalCores;
+
+  int recommendedCores;
+
+  int totalRamMb;
+
+  int availRamMb;
+
+  int recommendedRamMb;
+
+  int maxSafeRamMb;
+
+  int storageTotalBytes;
+
+  int storageAvailBytes;
+
+  String architecture;
+
+  int pageSizeBytes;
+
+  String kernelVersion;
+
+  String recommendedEngineId;
+
+  String recommendedEngineLabel;
+
+  List<EngineCapabilityEntry> engines;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      totalCores,
+      recommendedCores,
+      totalRamMb,
+      availRamMb,
+      recommendedRamMb,
+      maxSafeRamMb,
+      storageTotalBytes,
+      storageAvailBytes,
+      architecture,
+      pageSizeBytes,
+      kernelVersion,
+      recommendedEngineId,
+      recommendedEngineLabel,
+      engines,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostHardwareInfoData decode(Object result) {
+    result as List<Object?>;
+    return HostHardwareInfoData(
+      totalCores: result[0]! as int,
+      recommendedCores: result[1]! as int,
+      totalRamMb: result[2]! as int,
+      availRamMb: result[3]! as int,
+      recommendedRamMb: result[4]! as int,
+      maxSafeRamMb: result[5]! as int,
+      storageTotalBytes: result[6]! as int,
+      storageAvailBytes: result[7]! as int,
+      architecture: result[8]! as String,
+      pageSizeBytes: result[9]! as int,
+      kernelVersion: result[10]! as String,
+      recommendedEngineId: result[11]! as String,
+      recommendedEngineLabel: result[12]! as String,
+      engines: (result[13] as List<Object?>?)!.cast<EngineCapabilityEntry>(),
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostHardwareInfoData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList());
+}
+
 class CustomThemeSlotData {
   CustomThemeSlotData({
     required this.slotIndex,
@@ -1037,41 +1700,68 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is GlassTierValue) {
       buffer.putUint8(133);
       writeValue(buffer, value.index);
-    } else if (value is CustomThemeSlotData) {
+    } else if (value is PortProtocolValue) {
       buffer.putUint8(134);
-      writeValue(buffer, value.encode());
-    } else if (value is InstanceSummary) {
+      writeValue(buffer, value.index);
+    } else if (value is InstanceDetailData) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
-    } else if (value is TelemetrySnapshot) {
+    } else if (value is InstanceHardwareUpdateRequest) {
       buffer.putUint8(136);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeTokens) {
+    } else if (value is InstanceDeleteRequest) {
       buffer.putUint8(137);
       writeValue(buffer, value.encode());
-    } else if (value is HostCapabilities) {
+    } else if (value is SshProfileData) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is BridgeError) {
+    } else if (value is PortForwardRuleData) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is PendingCommandInfo) {
+    } else if (value is PortForwardMutationRequest) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is WorkspaceSnapshot) {
+    } else if (value is EngineCapabilityEntry) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is CommandRequest) {
+    } else if (value is HostHardwareInfoData) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is CommandResult) {
+    } else if (value is CustomThemeSlotData) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeExportResult) {
+    } else if (value is InstanceSummary) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeImportResult) {
+    } else if (value is TelemetrySnapshot) {
       buffer.putUint8(145);
+      writeValue(buffer, value.encode());
+    } else if (value is ThemeTokens) {
+      buffer.putUint8(146);
+      writeValue(buffer, value.encode());
+    } else if (value is HostCapabilities) {
+      buffer.putUint8(147);
+      writeValue(buffer, value.encode());
+    } else if (value is BridgeError) {
+      buffer.putUint8(148);
+      writeValue(buffer, value.encode());
+    } else if (value is PendingCommandInfo) {
+      buffer.putUint8(149);
+      writeValue(buffer, value.encode());
+    } else if (value is WorkspaceSnapshot) {
+      buffer.putUint8(150);
+      writeValue(buffer, value.encode());
+    } else if (value is CommandRequest) {
+      buffer.putUint8(151);
+      writeValue(buffer, value.encode());
+    } else if (value is CommandResult) {
+      buffer.putUint8(152);
+      writeValue(buffer, value.encode());
+    } else if (value is ThemeExportResult) {
+      buffer.putUint8(153);
+      writeValue(buffer, value.encode());
+    } else if (value is ThemeImportResult) {
+      buffer.putUint8(154);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1097,28 +1787,47 @@ class _PigeonCodec extends StandardMessageCodec {
         final int? value = readValue(buffer) as int?;
         return value == null ? null : GlassTierValue.values[value];
       case 134:
-        return CustomThemeSlotData.decode(readValue(buffer)!);
+        final int? value = readValue(buffer) as int?;
+        return value == null ? null : PortProtocolValue.values[value];
       case 135:
-        return InstanceSummary.decode(readValue(buffer)!);
+        return InstanceDetailData.decode(readValue(buffer)!);
       case 136:
-        return TelemetrySnapshot.decode(readValue(buffer)!);
+        return InstanceHardwareUpdateRequest.decode(readValue(buffer)!);
       case 137:
-        return ThemeTokens.decode(readValue(buffer)!);
+        return InstanceDeleteRequest.decode(readValue(buffer)!);
       case 138:
-        return HostCapabilities.decode(readValue(buffer)!);
+        return SshProfileData.decode(readValue(buffer)!);
       case 139:
-        return BridgeError.decode(readValue(buffer)!);
+        return PortForwardRuleData.decode(readValue(buffer)!);
       case 140:
-        return PendingCommandInfo.decode(readValue(buffer)!);
+        return PortForwardMutationRequest.decode(readValue(buffer)!);
       case 141:
-        return WorkspaceSnapshot.decode(readValue(buffer)!);
+        return EngineCapabilityEntry.decode(readValue(buffer)!);
       case 142:
-        return CommandRequest.decode(readValue(buffer)!);
+        return HostHardwareInfoData.decode(readValue(buffer)!);
       case 143:
-        return CommandResult.decode(readValue(buffer)!);
+        return CustomThemeSlotData.decode(readValue(buffer)!);
       case 144:
-        return ThemeExportResult.decode(readValue(buffer)!);
+        return InstanceSummary.decode(readValue(buffer)!);
       case 145:
+        return TelemetrySnapshot.decode(readValue(buffer)!);
+      case 146:
+        return ThemeTokens.decode(readValue(buffer)!);
+      case 147:
+        return HostCapabilities.decode(readValue(buffer)!);
+      case 148:
+        return BridgeError.decode(readValue(buffer)!);
+      case 149:
+        return PendingCommandInfo.decode(readValue(buffer)!);
+      case 150:
+        return WorkspaceSnapshot.decode(readValue(buffer)!);
+      case 151:
+        return CommandRequest.decode(readValue(buffer)!);
+      case 152:
+        return CommandResult.decode(readValue(buffer)!);
+      case 153:
+        return ThemeExportResult.decode(readValue(buffer)!);
+      case 154:
         return ThemeImportResult.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -1901,6 +2610,523 @@ class OrchestellaHostApi {
       );
     } else {
       return (pigeonVar_replyList[0] as ThemeImportResult?)!;
+    }
+  }
+
+  Future<InstanceDetailData?> getInstanceDetail(String instanceId) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getInstanceDetail$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[instanceId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else {
+      return (pigeonVar_replyList[0] as InstanceDetailData?);
+    }
+  }
+
+  Future<CommandResult> restartInstance(CommandRequest request) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.restartInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> cloneInstance(CommandRequest request) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.cloneInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> resetInstanceState(CommandRequest request) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.resetInstanceState$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> deleteInstance(InstanceDeleteRequest request) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> updateInstanceHardware(
+    InstanceHardwareUpdateRequest request,
+  ) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.updateInstanceHardware$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> exportInstanceBackup(CommandRequest request) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportInstanceBackup$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> openLocalEditor(String instanceId) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openLocalEditor$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[instanceId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<HostHardwareInfoData> getHostHardwareInfo() async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getHostHardwareInfo$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as HostHardwareInfoData?)!;
+    }
+  }
+
+  Future<List<SshProfileData>> listSshProfiles(String? instanceId) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listSshProfiles$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[instanceId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as List<Object?>?)!.cast<SshProfileData>();
+    }
+  }
+
+  Future<CommandResult> saveSshProfile(SshProfileData profile) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveSshProfile$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[profile],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> deleteSshProfile(String profileId) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteSshProfile$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[profileId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<List<PortForwardRuleData>> listPortForwards(String instanceId) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listPortForwards$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[instanceId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as List<Object?>?)!
+          .cast<PortForwardRuleData>();
+    }
+  }
+
+  Future<CommandResult> addPortForward(
+    PortForwardMutationRequest request,
+  ) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.addPortForward$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[request],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  ) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.togglePortForward$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[instanceId, ruleId, enabled],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> deletePortForward(
+    String instanceId,
+    String ruleId,
+  ) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deletePortForward$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[instanceId, ruleId],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
     }
   }
 }

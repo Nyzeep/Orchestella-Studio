@@ -551,4 +551,66 @@ class FlutterHostBridgeTest {
         assertNull(themeStore.backgroundUri())
         assertNull(clearedBg.theme.backgroundUri)
     }
+
+    @Test
+    fun stage2aGuardsDeletePhraseRunningHardwareEditAndPortForwardRange() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+
+        // Delete rejects wrong confirm phrase
+        val badPhrase = controller.deleteInstance(
+            InstanceDeleteRequest("del-1", "inst-debian", "wrong"),
+        )
+        assertEquals(CommandStatus.REJECTED, badPhrase.status)
+        assertEquals("DELETE_CONFIRM_MISMATCH", badPhrase.errorCode)
+
+        // Delete rejects running instance even with exact phrase
+        val delRunning = controller.deleteInstance(
+            InstanceDeleteRequest("del-2", "inst-ubuntu", FlutterWorkspaceController.DELETE_CONFIRM_PHRASE),
+        )
+        assertEquals(CommandStatus.REJECTED, delRunning.status)
+        assertEquals("DELETE_RUNNING_FORBIDDEN", delRunning.errorCode)
+
+        // Hardware edit rejects running instance and disk shrink
+        val hwRunning = controller.updateInstanceHardware(
+            InstanceHardwareUpdateRequest("hw-1", "inst-ubuntu", 4L, 2048L, 16L, false),
+        )
+        assertEquals(CommandStatus.REJECTED, hwRunning.status)
+        assertEquals("HARDWARE_EDIT_REQUIRES_STOPPED", hwRunning.errorCode)
+
+        val hwShrink = controller.updateInstanceHardware(
+            InstanceHardwareUpdateRequest("hw-2", "inst-debian", 2L, 2048L, 4L, false),
+        )
+        assertEquals(CommandStatus.REJECTED, hwShrink.status)
+        assertEquals("DISK_SHRINK_FORBIDDEN", hwShrink.errorCode)
+
+        // Port forward rejects privileged host port (<1024) and UDP protocol
+        val badPort = controller.addPortForward(
+            PortForwardMutationRequest("pf-1", "inst-ubuntu", null, PortProtocolValue.TCP, 80L, 80L, "http"),
+        )
+        assertEquals(CommandStatus.REJECTED, badPort.status)
+        assertEquals("INVALID_HOST_PORT", badPort.errorCode)
+
+        val badProto = controller.addPortForward(
+            PortForwardMutationRequest("pf-2", "inst-ubuntu", null, PortProtocolValue.UDP, 8080L, 8080L, "udp"),
+        )
+        assertEquals(CommandStatus.REJECTED, badProto.status)
+        assertEquals("UNSUPPORTED_PROTOCOL", badProto.errorCode)
+
+        // Cold backup rejects running instance
+        val backupRunning = controller.exportInstanceBackup(
+            CommandRequest("bk-1", "inst-ubuntu", 1L, false),
+        )
+        assertEquals(CommandStatus.REJECTED, backupRunning.status)
+        assertEquals("COLD_BACKUP_REQUIRES_STOPPED", backupRunning.errorCode)
+
+        // SSH save rejects invalid port
+        val badSsh = controller.saveSshProfile(
+            SshProfileData("s1", "bad", "127.0.0.1", 0L, "root", "PASSWORD", null, "", ""),
+        )
+        assertEquals(CommandStatus.REJECTED, badSsh.status)
+        assertEquals("INVALID_SSH_PORT", badSsh.errorCode)
+    }
 }
