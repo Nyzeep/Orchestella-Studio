@@ -43,239 +43,185 @@ class _StudioLivePreviewState extends State<StudioLivePreview> {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
+    final supportingInk = OpticalSurfaceCard.inkOnCard(
+      context,
+      theme.textDim,
+      hero: true,
+    );
     final percentText = '${(_sampleSlider * 100).round()}%';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        // 1. Live Mini Workstation Preview (same backdrop, hero surface & glass dock)
-        ClipRRect(
-          key: const ValueKey('studio_workstation_mini_preview'),
-          borderRadius: BorderRadius.circular(theme.cornerRadius),
-          child: Container(
-            height: 178,
-            decoration: BoxDecoration(
+        // This miniature depicts a session; it must not announce fake buttons.
+        Semantics(
+          label: '工作站外观预览：运行中的 Ubuntu，主操作为续接终端',
+          image: true,
+          child: ExcludeSemantics(
+            child: ClipRRect(
+              key: const ValueKey('studio_workstation_mini_preview'),
               borderRadius: BorderRadius.circular(theme.cornerRadius),
-              border: Border.all(color: theme.rimBorder, width: 1),
-            ),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                OpticalWorkbenchBackdrop(
-                  mode: widget.backdropMode,
-                  wallpaperBlurSigma: widget.wallpaperBlurSigma,
-                  previewWallpaperAsset:
-                      widget.previewWallpaperAsset ??
-                      (widget.backdropMode == OpticalBackdropMode.wallpaper
-                          ? OrchestellaIconAssets.mascotOriginal
-                          : null),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: theme.rimBorder),
+                  borderRadius: BorderRadius.circular(theme.cornerRadius),
                 ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // Mini Hero Card
-                      OpticalSurfaceCard(
-                        emphasized: true,
-                        heroHighlight: true,
-                        hasBackdropArtwork:
-                            widget.backdropMode ==
-                                OpticalBackdropMode.wallpaper ||
-                            theme.hasWallpaper,
-                        borderRadius: (theme.cornerRadius - 4).clamp(8, 20),
-                        padding: const EdgeInsets.all(11),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Row(
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: OpticalWorkbenchBackdrop(
+                        mode: widget.backdropMode,
+                        wallpaperBlurSigma: widget.wallpaperBlurSigma,
+                        previewWallpaperAsset:
+                            widget.previewWallpaperAsset ??
+                            (widget.backdropMode ==
+                                    OpticalBackdropMode.wallpaper
+                                ? OrchestellaIconAssets.mascotOriginal
+                                : null),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          OpticalSurfaceCard(
+                            emphasized: true,
+                            heroHighlight: true,
+                            hasBackdropArtwork:
+                                widget.backdropMode ==
+                                OpticalBackdropMode.wallpaper,
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const DistroEmblemBadge(
-                                  distroId: 'ubuntu',
-                                  boxSize: 32,
-                                  iconSize: 18,
-                                  emphasized: true,
+                                Text(
+                                  'UML · 运行中',
+                                  style: Theme.of(context).textTheme.labelSmall
+                                      ?.copyWith(color: supportingInk),
                                 ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
+                                const SizedBox(height: 5),
+                                Row(
+                                  children: [
+                                    const DistroEmblemBadge(
+                                      distroId: 'ubuntu',
+                                      boxSize: 30,
+                                      iconSize: 17,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
                                         'Ubuntu 24.04 LTS',
                                         style: Theme.of(context)
                                             .textTheme
-                                            .labelLarge
+                                            .titleSmall
                                             ?.copyWith(
                                               color: theme.text,
                                               fontWeight: FontWeight.w700,
                                             ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                      Text(
-                                        'UML · arm64 · 4 vCPU',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .labelSmall
-                                            ?.copyWith(
-                                              color: theme.textDim,
-                                              fontSize: 10.5,
-                                            ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: theme.primaryContainer,
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    '● 运行中',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall
-                                        ?.copyWith(
-                                          color: theme.primary,
-                                          fontWeight: FontWeight.w700,
-                                          fontSize: 10.5,
-                                        ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 9),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Container(
-                                    height: 30,
-                                    decoration: BoxDecoration(
-                                      color: theme.primary,
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    alignment: Alignment.center,
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        OrchestellaIcon(
-                                          OrchestellaIconAssets.icSymTerminal,
-                                          size: 14,
-                                          color: theme.onPrimary,
-                                        ),
-                                        const SizedBox(width: 5),
-                                        Text(
-                                          '续接原生终端',
-                                          style: TextStyle(
-                                            color: theme.onPrimary,
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                Container(
-                                  width: 30,
-                                  height: 30,
-                                  decoration: BoxDecoration(
-                                    color: theme.surfaceRaised,
-                                    borderRadius: BorderRadius.circular(10),
-                                    border: Border.all(color: theme.rimBorder),
-                                  ),
-                                  alignment: Alignment.center,
-                                  child: OrchestellaIcon(
-                                    OrchestellaIconAssets.icSymTune,
-                                    size: 14,
-                                    color: theme.text,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Spacer(),
-                      // Mini Floating Glass Dock Preview
-                      Center(
-                        child: OpticalGlassPane(
-                          tierOverride: widget.glassTier,
-                          refractionStrength: widget.gpuRefractionEnabled
-                              ? 10.0
-                              : 0.0,
-                          borderRadius: BorderRadius.circular(18),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: theme.primaryContainer,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    OrchestellaIcon(
-                                      OrchestellaIconAssets.icSymDesktopWindows,
-                                      size: 13,
-                                      color: theme.primary,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '工作站',
-                                      style: TextStyle(
-                                        color: theme.primary,
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w700,
                                       ),
                                     ),
                                   ],
                                 ),
-                              ),
-                              const SizedBox(width: 10),
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icSymStorage,
-                                size: 14,
-                                color: theme.textDim,
-                              ),
-                              const SizedBox(width: 12),
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icSymMemory,
-                                size: 14,
-                                color: theme.textDim,
-                              ),
-                              const SizedBox(width: 12),
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icOePalette,
-                                size: 14,
-                                color: theme.textDim,
-                              ),
-                            ],
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: theme.primary,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        child: Text(
+                                          '续接原生终端',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelMedium
+                                              ?.copyWith(
+                                                color: theme.onPrimary,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      '停止',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(color: supportingInk),
+                                    ),
+                                    OrchestellaIcon(
+                                      OrchestellaIconAssets.icSymInfo,
+                                      size: 16,
+                                      color: theme.textDim,
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
+                          const SizedBox(height: 8),
+                          Center(
+                            child: OpticalGlassPane(
+                              tierOverride: widget.glassTier,
+                              refractionStrength: widget.gpuRefractionEnabled
+                                  ? 10.0
+                                  : 0.0,
+                              borderRadius: BorderRadius.circular(18),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              child: Wrap(
+                                spacing: 12,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    '工作站',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: OpticalThemeData.legibleOn(
+                                            theme.primary,
+                                            theme.surfaceFloating,
+                                          ),
+                                        ),
+                                  ),
+                                  OrchestellaIcon(
+                                    OrchestellaIconAssets.icSymStorage,
+                                    size: 14,
+                                    color: theme.textDim,
+                                  ),
+                                  OrchestellaIcon(
+                                    OrchestellaIconAssets.icSymMemory,
+                                    size: 14,
+                                    color: theme.textDim,
+                                  ),
+                                  OrchestellaIcon(
+                                    OrchestellaIconAssets.icOePalette,
+                                    size: 14,
+                                    color: theme.textDim,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),

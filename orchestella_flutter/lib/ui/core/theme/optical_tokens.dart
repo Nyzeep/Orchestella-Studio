@@ -281,6 +281,14 @@ class OpticalThemeData {
     return surface.withValues(alpha: alpha);
   }
 
+  /// Small text is evaluated against its painted plate, not the palette seed.
+  static Color legibleOn(Color preferred, Color opaquePlate) => Color(
+    OrchestellaColorMath.readableArgb(
+      preferred.toARGB32(),
+      opaquePlate.toARGB32(),
+    ),
+  );
+
   Color statusColor(InstanceStatus status) => switch (status) {
     InstanceStatus.running => statusRunning,
     InstanceStatus.preparing || InstanceStatus.stopping => statusBusy,
@@ -348,7 +356,28 @@ class OpticalThemeData {
 }
 
 class OpticalTheme extends InheritedWidget {
-  const OpticalTheme({super.key, required this.data, required super.child});
+  const OpticalTheme({
+    super.key,
+    required this.data,
+    required super.child,
+    this.preferPlainSurfaces = false,
+    this.artworkVisible,
+  });
+
+  final bool preferPlainSurfaces;
+  final bool? artworkVisible;
+
+  static bool artworkOf(BuildContext context, {bool fallback = false}) =>
+      context
+          .dependOnInheritedWidgetOfExactType<OpticalTheme>()
+          ?.artworkVisible ??
+      fallback;
+  static bool plainSurfacesOf(BuildContext context) =>
+      (context
+              .dependOnInheritedWidgetOfExactType<OpticalTheme>()
+              ?.preferPlainSurfaces ??
+          false) ||
+      (MediaQuery.maybeOf(context)?.highContrast ?? false);
 
   final OpticalThemeData data;
 
@@ -360,5 +389,8 @@ class OpticalTheme extends InheritedWidget {
   }
 
   @override
-  bool updateShouldNotify(OpticalTheme oldWidget) => oldWidget.data != data;
+  bool updateShouldNotify(OpticalTheme oldWidget) =>
+      oldWidget.data != data ||
+      oldWidget.preferPlainSurfaces != preferPlainSurfaces ||
+      oldWidget.artworkVisible != artworkVisible;
 }

@@ -42,8 +42,12 @@ class WorkstationViewModel extends ChangeNotifier {
       _wizardOpen ||
       _settingsSubpage != null;
 
-  OpticalBackdropMode _backdropMode = OpticalBackdropMode.dotMatrix;
-  OpticalBackdropMode get backdropMode => _backdropMode;
+  OpticalBackdropMode? _backdropOverride;
+  OpticalBackdropMode get backdropMode =>
+      _backdropOverride ??
+      (opticalTheme.hasWallpaper
+          ? OpticalBackdropMode.wallpaper
+          : OpticalBackdropMode.tonal);
 
   double _wallpaperBlurSigma = 0.0;
   double get wallpaperBlurSigma => _wallpaperBlurSigma;
@@ -420,8 +424,8 @@ class WorkstationViewModel extends ChangeNotifier {
       _repository.deletePortForward(instanceId, ruleId);
 
   void setBackdropMode(OpticalBackdropMode mode) {
-    if (_backdropMode != mode) {
-      _backdropMode = mode;
+    if (_backdropOverride != mode) {
+      _backdropOverride = mode;
       notifyListeners();
     }
   }

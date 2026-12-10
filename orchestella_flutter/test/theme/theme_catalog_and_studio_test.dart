@@ -16,8 +16,8 @@ import 'package:orchestella_flutter/ui/core/theme/theme_catalog.dart';
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
 
-const String _studioEvidenceDir =
-    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1.5\theme_studio';
+String get _studioEvidenceDir =>
+    "${Platform.environment['ORCHESTELLA_UI_EVIDENCE_DIR'] ?? 'build/ui-evidence'}/theme_studio";
 
 Future<void> _exportPng(
   WidgetTester tester,

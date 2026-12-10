@@ -129,6 +129,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
         return OpticalTheme(
           data: theme,
+          preferPlainSurfaces: vm.highContrast || vm.reduceTransparency,
+          artworkVisible: vm.backdropMode == OpticalBackdropMode.wallpaper,
           child: PopScope(
             canPop: !vm.detailSheetOpen && !vm.hasOpenSubpage,
             onPopInvokedWithResult: (didPop, _) {
@@ -325,6 +327,13 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                                   child: PrimaryInstanceDeck(
                                                     key: _primaryDeckKey,
                                                     instance: active,
+                                                    hostConnected:
+                                                        !vm.bridgeDisconnected,
+                                                    desktopEntryAllowed:
+                                                        snap
+                                                            ?.capabilities
+                                                            .supportsDesktopPublicEntry ??
+                                                        false,
                                                     isTrulyRunning: vm
                                                         .isActiveInstanceTrulyRunning,
                                                     isVisible:
@@ -381,6 +390,13 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                             PrimaryInstanceDeck(
                                               key: _primaryDeckKey,
                                               instance: active,
+                                              hostConnected:
+                                                  !vm.bridgeDisconnected,
+                                              desktopEntryAllowed:
+                                                  snap
+                                                      ?.capabilities
+                                                      .supportsDesktopPublicEntry ??
+                                                  false,
                                               isTrulyRunning: vm
                                                   .isActiveInstanceTrulyRunning,
                                               isVisible: _primaryDeckVisible,
