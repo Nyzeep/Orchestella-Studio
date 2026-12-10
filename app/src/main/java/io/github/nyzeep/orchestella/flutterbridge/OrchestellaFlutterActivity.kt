@@ -12,6 +12,8 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineGroup
 import io.flutter.embedding.engine.dart.DartExecutor
+import io.github.nyzeep.orchestella.AndroidSafExportAdapter
+import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.MainActivity
 import io.github.nyzeep.orchestella.OrchestellaApplication
@@ -20,6 +22,7 @@ import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import java.io.IOException
+import java.time.Clock
 import java.util.concurrent.Executors
 
 /**
@@ -45,9 +48,65 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private lateinit var instanceStore: InstanceLifecycle.FileStore
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
+    @Volatile
+    private var pendingExportInstanceId: String? = null
 
     private val themeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         scheduleBackgroundRefresh()
+    }
+
+    private val safExportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val instanceId = pendingExportInstanceId
+        pendingExportInstanceId = null
+        if (uri == null || instanceId == null || isFinishing || isDestroyed) {
+            return@registerForActivityResult
+        }
+        backgroundExecutor.execute {
+            val outcome = try {
+                val instance = ColdBackupGuard.requireExportable(
+                    instanceId,
+                    instanceStore,
+                    "请先完全关机后再导出完整冷备份",
+                )
+                val adapter = AndroidSafExportAdapter(
+                    AndroidSafExportAdapter.DocumentStreamOpener { docUri ->
+                        ColdBackupGuard.requireExportable(
+                            instanceId,
+                            instanceStore,
+                            "请先完全关机后再导出完整冷备份",
+                        )
+                        contentResolver.openOutputStream(docUri)
+                            ?: throw IOException("无法打开目标备份文件")
+                    },
+                    Clock.systemUTC(),
+                )
+                adapter.exportToDocumentUri(instance, uri)
+                CommandResult(
+                    requestId = "export:$instanceId",
+                    status = CommandStatus.COMPLETED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = null,
+                    message = "实例冷备份导出成功",
+                    retryable = false,
+                )
+            } catch (ex: Exception) {
+                CommandResult(
+                    requestId = "export:$instanceId",
+                    status = CommandStatus.FAILED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = "EXPORT_FAILED",
+                    message = ex.message ?: "实例冷备份导出失败",
+                    retryable = true,
+                )
+            }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    flutterApi?.onCommandEvent(outcome) { }
+                }
+            }
+        }
     }
 
     private val pickWallpaperLauncher = registerForActivityResult(
@@ -117,6 +176,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             onStartRequested = ::delegateInstanceStart,
             onStopRequested = ::delegateInstanceStop,
             onPickWallpaperRequested = ::launchWallpaperPicker,
+            onExportBackupRequested = ::launchBackupExporter,
+            onRestartRequested = ::delegateInstanceRestart,
         )
         val controller = FlutterWorkspaceController(
             hostPort = port,
@@ -212,6 +273,42 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 retryable = true,
             )
         }
+    }
+
+    private fun launchBackupExporter(instanceId: String): HostActionOutcome {
+        return try {
+            ColdBackupGuard.requireExportable(
+                instanceId,
+                instanceStore,
+                "请先完全关机后再导出完整冷备份",
+            )
+            pendingExportInstanceId = instanceId
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    safExportBackupLauncher.launch("$instanceId-backup.zip")
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开系统文档选择器导出冷备份")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "COLD_BACKUP_BLOCKED",
+                message = ex.message ?: "当前实例不可导出冷备份",
+                retryable = false,
+            )
+        }
+    }
+
+    private fun delegateInstanceRestart(instanceId: String): HostActionOutcome {
+        val stopOutcome = delegateInstanceStop(instanceId, force = false)
+        if (!stopOutcome.accepted && !stopOutcome.completed) {
+            return delegateInstanceStart(instanceId)
+        }
+        return HostActionOutcome(
+            accepted = true,
+            completed = false,
+            message = "已发送重启请求，请待关机完成后自动或手动引导",
+        )
     }
 
     private fun delegateInstanceStart(instanceId: String): HostActionOutcome {

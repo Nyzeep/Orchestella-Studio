@@ -324,6 +324,133 @@ class WorkspaceRepository extends ChangeNotifier {
     return res;
   }
 
+  // --- Stage 2A: Instance Detail, Hardware, SSH & Port Forwarding ---
+
+  Future<InstanceDetailData?> getInstanceDetail(String instanceId) =>
+      _bridge.getInstanceDetail(instanceId);
+
+  Future<CommandResult> restartInstance(String instanceId) => _dispatchCommand(
+    actionKey: 'restart:$instanceId',
+    instanceId: instanceId,
+    action: 'restart',
+    invoke: _bridge.restartInstance,
+  );
+
+  Future<CommandResult> cloneInstance(String instanceId) => _dispatchCommand(
+    actionKey: 'clone:$instanceId',
+    instanceId: instanceId,
+    action: 'clone',
+    invoke: _bridge.cloneInstance,
+  );
+
+  Future<CommandResult> resetInstanceState(String instanceId) =>
+      _dispatchCommand(
+        actionKey: 'reset:$instanceId',
+        instanceId: instanceId,
+        action: 'reset',
+        invoke: _bridge.resetInstanceState,
+      );
+
+  Future<CommandResult> deleteInstance(
+    String instanceId, {
+    required String confirmPhrase,
+  }) async {
+    final reqId = 'req-${++_requestSequence}-delete-$instanceId';
+    final res = await _bridge.deleteInstance(
+      InstanceDeleteRequest(
+        requestId: reqId,
+        instanceId: instanceId,
+        confirmPhrase: confirmPhrase,
+      ),
+    );
+    _handleCommandEvent(res, instanceId: instanceId, action: 'delete');
+    if (res.status == CommandStatus.completed) {
+      await refresh();
+    }
+    return res;
+  }
+
+  Future<CommandResult> updateInstanceHardware({
+    required String instanceId,
+    required int cpuCores,
+    required int ramMb,
+    required int diskGb,
+    required bool gpuAccelerationEnabled,
+  }) async {
+    final reqId = 'req-${++_requestSequence}-hw-$instanceId';
+    final res = await _bridge.updateInstanceHardware(
+      InstanceHardwareUpdateRequest(
+        requestId: reqId,
+        instanceId: instanceId,
+        cpuCores: cpuCores,
+        ramMb: ramMb,
+        diskGb: diskGb,
+        gpuAccelerationEnabled: gpuAccelerationEnabled,
+      ),
+    );
+    _handleCommandEvent(res, instanceId: instanceId, action: 'update_hw');
+    if (res.status == CommandStatus.completed) {
+      await refresh();
+    }
+    return res;
+  }
+
+  Future<CommandResult> exportInstanceBackup(String instanceId) =>
+      _dispatchCommand(
+        actionKey: 'export:$instanceId',
+        instanceId: instanceId,
+        action: 'export_backup',
+        invoke: _bridge.exportInstanceBackup,
+      );
+
+  Future<CommandResult> openLocalEditor(String instanceId) =>
+      _bridge.openLocalEditor(instanceId);
+
+  Future<HostHardwareInfoData> getHostHardwareInfo() =>
+      _bridge.getHostHardwareInfo();
+
+  Future<List<SshProfileData>> listSshProfiles(String? instanceId) =>
+      _bridge.listSshProfiles(instanceId);
+
+  Future<CommandResult> saveSshProfile(SshProfileData profile) =>
+      _bridge.saveSshProfile(profile);
+
+  Future<CommandResult> deleteSshProfile(String profileId) =>
+      _bridge.deleteSshProfile(profileId);
+
+  Future<List<PortForwardRuleData>> listPortForwards(String instanceId) =>
+      _bridge.listPortForwards(instanceId);
+
+  Future<CommandResult> addPortForward({
+    required String instanceId,
+    required PortProtocolValue protocol,
+    required int hostPort,
+    required int guestPort,
+    required String description,
+  }) async {
+    final reqId = 'req-${++_requestSequence}-pf-$instanceId';
+    final res = await _bridge.addPortForward(
+      PortForwardMutationRequest(
+        requestId: reqId,
+        instanceId: instanceId,
+        protocol: protocol,
+        hostPort: hostPort,
+        guestPort: guestPort,
+        description: description,
+      ),
+    );
+    return res;
+  }
+
+  Future<CommandResult> togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  ) => _bridge.togglePortForward(instanceId, ruleId, enabled);
+
+  Future<CommandResult> deletePortForward(String instanceId, String ruleId) =>
+      _bridge.deletePortForward(instanceId, ruleId);
+
   void clearCommandFeedback() {
     if (_commandFeedback.phase != CommandFeedbackPhase.idle) {
       _commandFeedback = const CommandFeedback.idle();

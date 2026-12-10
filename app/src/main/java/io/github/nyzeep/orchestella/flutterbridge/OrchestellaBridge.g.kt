@@ -150,6 +150,442 @@ enum class GlassTierValue(val raw: Int) {
   }
 }
 
+enum class PortProtocolValue(val raw: Int) {
+  TCP(0),
+  UDP(1);
+
+  companion object {
+    fun ofRaw(raw: Int): PortProtocolValue? {
+      return values().firstOrNull { it.raw == raw }
+    }
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class InstanceDetailData (
+  val summary: InstanceSummary,
+  val defaultUser: String,
+  val rootVolumePath: String,
+  val rootVolumeFormat: String,
+  val diskPhysicalBytes: Long,
+  val diskCapacityBytes: Long,
+  val gpuAccelerationEnabled: Boolean,
+  val ipAddress: String,
+  val sshCommand: String? = null,
+  val capabilitySummary: String,
+  val displayTransportLabel: String,
+  val recoveryGuidance: String? = null,
+  val crashSummary: String? = null,
+  val canModifyHardware: Boolean,
+  val hardwareLockReason: String? = null,
+  val canClone: Boolean,
+  val canResetState: Boolean,
+  val canDelete: Boolean,
+  val canExportBackup: Boolean,
+  val exportBlockReason: String? = null,
+  val portForwardCount: Long
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): InstanceDetailData {
+      val summary = pigeonVar_list[0] as InstanceSummary
+      val defaultUser = pigeonVar_list[1] as String
+      val rootVolumePath = pigeonVar_list[2] as String
+      val rootVolumeFormat = pigeonVar_list[3] as String
+      val diskPhysicalBytes = pigeonVar_list[4] as Long
+      val diskCapacityBytes = pigeonVar_list[5] as Long
+      val gpuAccelerationEnabled = pigeonVar_list[6] as Boolean
+      val ipAddress = pigeonVar_list[7] as String
+      val sshCommand = pigeonVar_list[8] as String?
+      val capabilitySummary = pigeonVar_list[9] as String
+      val displayTransportLabel = pigeonVar_list[10] as String
+      val recoveryGuidance = pigeonVar_list[11] as String?
+      val crashSummary = pigeonVar_list[12] as String?
+      val canModifyHardware = pigeonVar_list[13] as Boolean
+      val hardwareLockReason = pigeonVar_list[14] as String?
+      val canClone = pigeonVar_list[15] as Boolean
+      val canResetState = pigeonVar_list[16] as Boolean
+      val canDelete = pigeonVar_list[17] as Boolean
+      val canExportBackup = pigeonVar_list[18] as Boolean
+      val exportBlockReason = pigeonVar_list[19] as String?
+      val portForwardCount = pigeonVar_list[20] as Long
+      return InstanceDetailData(summary, defaultUser, rootVolumePath, rootVolumeFormat, diskPhysicalBytes, diskCapacityBytes, gpuAccelerationEnabled, ipAddress, sshCommand, capabilitySummary, displayTransportLabel, recoveryGuidance, crashSummary, canModifyHardware, hardwareLockReason, canClone, canResetState, canDelete, canExportBackup, exportBlockReason, portForwardCount)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      summary,
+      defaultUser,
+      rootVolumePath,
+      rootVolumeFormat,
+      diskPhysicalBytes,
+      diskCapacityBytes,
+      gpuAccelerationEnabled,
+      ipAddress,
+      sshCommand,
+      capabilitySummary,
+      displayTransportLabel,
+      recoveryGuidance,
+      crashSummary,
+      canModifyHardware,
+      hardwareLockReason,
+      canClone,
+      canResetState,
+      canDelete,
+      canExportBackup,
+      exportBlockReason,
+      portForwardCount,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is InstanceDetailData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class InstanceHardwareUpdateRequest (
+  val requestId: String,
+  val instanceId: String,
+  val cpuCores: Long,
+  val ramMb: Long,
+  val diskGb: Long,
+  val gpuAccelerationEnabled: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): InstanceHardwareUpdateRequest {
+      val requestId = pigeonVar_list[0] as String
+      val instanceId = pigeonVar_list[1] as String
+      val cpuCores = pigeonVar_list[2] as Long
+      val ramMb = pigeonVar_list[3] as Long
+      val diskGb = pigeonVar_list[4] as Long
+      val gpuAccelerationEnabled = pigeonVar_list[5] as Boolean
+      return InstanceHardwareUpdateRequest(requestId, instanceId, cpuCores, ramMb, diskGb, gpuAccelerationEnabled)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      requestId,
+      instanceId,
+      cpuCores,
+      ramMb,
+      diskGb,
+      gpuAccelerationEnabled,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is InstanceHardwareUpdateRequest) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class InstanceDeleteRequest (
+  val requestId: String,
+  val instanceId: String,
+  val confirmPhrase: String
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): InstanceDeleteRequest {
+      val requestId = pigeonVar_list[0] as String
+      val instanceId = pigeonVar_list[1] as String
+      val confirmPhrase = pigeonVar_list[2] as String
+      return InstanceDeleteRequest(requestId, instanceId, confirmPhrase)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      requestId,
+      instanceId,
+      confirmPhrase,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is InstanceDeleteRequest) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class SshProfileData (
+  val id: String,
+  val label: String,
+  val host: String,
+  val port: Long,
+  val username: String,
+  val authMode: String,
+  val instanceId: String? = null,
+  val cliCommand: String,
+  val uriString: String
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): SshProfileData {
+      val id = pigeonVar_list[0] as String
+      val label = pigeonVar_list[1] as String
+      val host = pigeonVar_list[2] as String
+      val port = pigeonVar_list[3] as Long
+      val username = pigeonVar_list[4] as String
+      val authMode = pigeonVar_list[5] as String
+      val instanceId = pigeonVar_list[6] as String?
+      val cliCommand = pigeonVar_list[7] as String
+      val uriString = pigeonVar_list[8] as String
+      return SshProfileData(id, label, host, port, username, authMode, instanceId, cliCommand, uriString)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      label,
+      host,
+      port,
+      username,
+      authMode,
+      instanceId,
+      cliCommand,
+      uriString,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is SshProfileData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PortForwardRuleData (
+  val id: String,
+  val instanceId: String,
+  val protocol: PortProtocolValue,
+  val hostPort: Long,
+  val guestPort: Long,
+  val description: String,
+  val statusLabel: String,
+  val enabled: Boolean,
+  val canToggle: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PortForwardRuleData {
+      val id = pigeonVar_list[0] as String
+      val instanceId = pigeonVar_list[1] as String
+      val protocol = pigeonVar_list[2] as PortProtocolValue
+      val hostPort = pigeonVar_list[3] as Long
+      val guestPort = pigeonVar_list[4] as Long
+      val description = pigeonVar_list[5] as String
+      val statusLabel = pigeonVar_list[6] as String
+      val enabled = pigeonVar_list[7] as Boolean
+      val canToggle = pigeonVar_list[8] as Boolean
+      return PortForwardRuleData(id, instanceId, protocol, hostPort, guestPort, description, statusLabel, enabled, canToggle)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      instanceId,
+      protocol,
+      hostPort,
+      guestPort,
+      description,
+      statusLabel,
+      enabled,
+      canToggle,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is PortForwardRuleData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PortForwardMutationRequest (
+  val requestId: String,
+  val instanceId: String,
+  val ruleId: String? = null,
+  val protocol: PortProtocolValue,
+  val hostPort: Long,
+  val guestPort: Long,
+  val description: String
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PortForwardMutationRequest {
+      val requestId = pigeonVar_list[0] as String
+      val instanceId = pigeonVar_list[1] as String
+      val ruleId = pigeonVar_list[2] as String?
+      val protocol = pigeonVar_list[3] as PortProtocolValue
+      val hostPort = pigeonVar_list[4] as Long
+      val guestPort = pigeonVar_list[5] as Long
+      val description = pigeonVar_list[6] as String
+      return PortForwardMutationRequest(requestId, instanceId, ruleId, protocol, hostPort, guestPort, description)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      requestId,
+      instanceId,
+      ruleId,
+      protocol,
+      hostPort,
+      guestPort,
+      description,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is PortForwardMutationRequest) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class EngineCapabilityEntry (
+  val engineId: String,
+  val title: String,
+  val available: Boolean,
+  val recommended: Boolean,
+  val statusLabel: String,
+  val detail: String
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): EngineCapabilityEntry {
+      val engineId = pigeonVar_list[0] as String
+      val title = pigeonVar_list[1] as String
+      val available = pigeonVar_list[2] as Boolean
+      val recommended = pigeonVar_list[3] as Boolean
+      val statusLabel = pigeonVar_list[4] as String
+      val detail = pigeonVar_list[5] as String
+      return EngineCapabilityEntry(engineId, title, available, recommended, statusLabel, detail)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      engineId,
+      title,
+      available,
+      recommended,
+      statusLabel,
+      detail,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is EngineCapabilityEntry) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class HostHardwareInfoData (
+  val totalCores: Long,
+  val recommendedCores: Long,
+  val totalRamMb: Long,
+  val availRamMb: Long,
+  val recommendedRamMb: Long,
+  val maxSafeRamMb: Long,
+  val storageTotalBytes: Long,
+  val storageAvailBytes: Long,
+  val architecture: String,
+  val pageSizeBytes: Long,
+  val kernelVersion: String,
+  val recommendedEngineId: String,
+  val recommendedEngineLabel: String,
+  val engines: List<EngineCapabilityEntry>
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): HostHardwareInfoData {
+      val totalCores = pigeonVar_list[0] as Long
+      val recommendedCores = pigeonVar_list[1] as Long
+      val totalRamMb = pigeonVar_list[2] as Long
+      val availRamMb = pigeonVar_list[3] as Long
+      val recommendedRamMb = pigeonVar_list[4] as Long
+      val maxSafeRamMb = pigeonVar_list[5] as Long
+      val storageTotalBytes = pigeonVar_list[6] as Long
+      val storageAvailBytes = pigeonVar_list[7] as Long
+      val architecture = pigeonVar_list[8] as String
+      val pageSizeBytes = pigeonVar_list[9] as Long
+      val kernelVersion = pigeonVar_list[10] as String
+      val recommendedEngineId = pigeonVar_list[11] as String
+      val recommendedEngineLabel = pigeonVar_list[12] as String
+      val engines = pigeonVar_list[13] as List<EngineCapabilityEntry>
+      return HostHardwareInfoData(totalCores, recommendedCores, totalRamMb, availRamMb, recommendedRamMb, maxSafeRamMb, storageTotalBytes, storageAvailBytes, architecture, pageSizeBytes, kernelVersion, recommendedEngineId, recommendedEngineLabel, engines)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      totalCores,
+      recommendedCores,
+      totalRamMb,
+      availRamMb,
+      recommendedRamMb,
+      maxSafeRamMb,
+      storageTotalBytes,
+      storageAvailBytes,
+      architecture,
+      pageSizeBytes,
+      kernelVersion,
+      recommendedEngineId,
+      recommendedEngineLabel,
+      engines,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is HostHardwareInfoData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
 /** Generated class from Pigeon that represents data sent in messages. */
 data class CustomThemeSlotData (
   val slotIndex: Long,
@@ -799,61 +1235,106 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
         }
       }
       134.toByte() -> {
-        return (readValue(buffer) as? List<Any?>)?.let {
-          CustomThemeSlotData.fromList(it)
+        return (readValue(buffer) as Long?)?.let {
+          PortProtocolValue.ofRaw(it.toInt())
         }
       }
       135.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          InstanceSummary.fromList(it)
+          InstanceDetailData.fromList(it)
         }
       }
       136.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          TelemetrySnapshot.fromList(it)
+          InstanceHardwareUpdateRequest.fromList(it)
         }
       }
       137.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeTokens.fromList(it)
+          InstanceDeleteRequest.fromList(it)
         }
       }
       138.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          HostCapabilities.fromList(it)
+          SshProfileData.fromList(it)
         }
       }
       139.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          BridgeError.fromList(it)
+          PortForwardRuleData.fromList(it)
         }
       }
       140.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          PendingCommandInfo.fromList(it)
+          PortForwardMutationRequest.fromList(it)
         }
       }
       141.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          WorkspaceSnapshot.fromList(it)
+          EngineCapabilityEntry.fromList(it)
         }
       }
       142.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandRequest.fromList(it)
+          HostHardwareInfoData.fromList(it)
         }
       }
       143.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandResult.fromList(it)
+          CustomThemeSlotData.fromList(it)
         }
       }
       144.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeExportResult.fromList(it)
+          InstanceSummary.fromList(it)
         }
       }
       145.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          TelemetrySnapshot.fromList(it)
+        }
+      }
+      146.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ThemeTokens.fromList(it)
+        }
+      }
+      147.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          HostCapabilities.fromList(it)
+        }
+      }
+      148.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          BridgeError.fromList(it)
+        }
+      }
+      149.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          PendingCommandInfo.fromList(it)
+        }
+      }
+      150.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          WorkspaceSnapshot.fromList(it)
+        }
+      }
+      151.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          CommandRequest.fromList(it)
+        }
+      }
+      152.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          CommandResult.fromList(it)
+        }
+      }
+      153.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ThemeExportResult.fromList(it)
+        }
+      }
+      154.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
           ThemeImportResult.fromList(it)
         }
@@ -883,52 +1364,88 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
         stream.write(133)
         writeValue(stream, value.raw)
       }
-      is CustomThemeSlotData -> {
+      is PortProtocolValue -> {
         stream.write(134)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw)
       }
-      is InstanceSummary -> {
+      is InstanceDetailData -> {
         stream.write(135)
         writeValue(stream, value.toList())
       }
-      is TelemetrySnapshot -> {
+      is InstanceHardwareUpdateRequest -> {
         stream.write(136)
         writeValue(stream, value.toList())
       }
-      is ThemeTokens -> {
+      is InstanceDeleteRequest -> {
         stream.write(137)
         writeValue(stream, value.toList())
       }
-      is HostCapabilities -> {
+      is SshProfileData -> {
         stream.write(138)
         writeValue(stream, value.toList())
       }
-      is BridgeError -> {
+      is PortForwardRuleData -> {
         stream.write(139)
         writeValue(stream, value.toList())
       }
-      is PendingCommandInfo -> {
+      is PortForwardMutationRequest -> {
         stream.write(140)
         writeValue(stream, value.toList())
       }
-      is WorkspaceSnapshot -> {
+      is EngineCapabilityEntry -> {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is CommandRequest -> {
+      is HostHardwareInfoData -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is CommandResult -> {
+      is CustomThemeSlotData -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is ThemeExportResult -> {
+      is InstanceSummary -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is ThemeImportResult -> {
+      is TelemetrySnapshot -> {
         stream.write(145)
+        writeValue(stream, value.toList())
+      }
+      is ThemeTokens -> {
+        stream.write(146)
+        writeValue(stream, value.toList())
+      }
+      is HostCapabilities -> {
+        stream.write(147)
+        writeValue(stream, value.toList())
+      }
+      is BridgeError -> {
+        stream.write(148)
+        writeValue(stream, value.toList())
+      }
+      is PendingCommandInfo -> {
+        stream.write(149)
+        writeValue(stream, value.toList())
+      }
+      is WorkspaceSnapshot -> {
+        stream.write(150)
+        writeValue(stream, value.toList())
+      }
+      is CommandRequest -> {
+        stream.write(151)
+        writeValue(stream, value.toList())
+      }
+      is CommandResult -> {
+        stream.write(152)
+        writeValue(stream, value.toList())
+      }
+      is ThemeExportResult -> {
+        stream.write(153)
+        writeValue(stream, value.toList())
+      }
+      is ThemeImportResult -> {
+        stream.write(154)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -962,6 +1479,22 @@ interface OrchestellaHostApi {
   fun clearBackgroundWallpaper(): WorkspaceSnapshot
   fun exportThemeJson(): ThemeExportResult
   fun importThemeJson(jsonPayload: String): ThemeImportResult
+  fun getInstanceDetail(instanceId: String): InstanceDetailData?
+  fun restartInstance(request: CommandRequest): CommandResult
+  fun cloneInstance(request: CommandRequest): CommandResult
+  fun resetInstanceState(request: CommandRequest): CommandResult
+  fun deleteInstance(request: InstanceDeleteRequest): CommandResult
+  fun updateInstanceHardware(request: InstanceHardwareUpdateRequest): CommandResult
+  fun exportInstanceBackup(request: CommandRequest): CommandResult
+  fun openLocalEditor(instanceId: String): CommandResult
+  fun getHostHardwareInfo(): HostHardwareInfoData
+  fun listSshProfiles(instanceId: String?): List<SshProfileData>
+  fun saveSshProfile(profile: SshProfileData): CommandResult
+  fun deleteSshProfile(profileId: String): CommandResult
+  fun listPortForwards(instanceId: String): List<PortForwardRuleData>
+  fun addPortForward(request: PortForwardMutationRequest): CommandResult
+  fun togglePortForward(instanceId: String, ruleId: String, enabled: Boolean): CommandResult
+  fun deletePortForward(instanceId: String, ruleId: String): CommandResult
 
   companion object {
     /** The codec used by OrchestellaHostApi. */
@@ -1362,6 +1895,279 @@ interface OrchestellaHostApi {
             val jsonPayloadArg = args[0] as String
             val wrapped: List<Any?> = try {
               listOf(api.importThemeJson(jsonPayloadArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getInstanceDetail$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.getInstanceDetail(instanceIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.restartInstance$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as CommandRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.restartInstance(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.cloneInstance$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as CommandRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.cloneInstance(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.resetInstanceState$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as CommandRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.resetInstanceState(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteInstance$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as InstanceDeleteRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.deleteInstance(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.updateInstanceHardware$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as InstanceHardwareUpdateRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.updateInstanceHardware(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportInstanceBackup$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as CommandRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.exportInstanceBackup(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openLocalEditor$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.openLocalEditor(instanceIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getHostHardwareInfo$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.getHostHardwareInfo())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listSshProfiles$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String?
+            val wrapped: List<Any?> = try {
+              listOf(api.listSshProfiles(instanceIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveSshProfile$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val profileArg = args[0] as SshProfileData
+            val wrapped: List<Any?> = try {
+              listOf(api.saveSshProfile(profileArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteSshProfile$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val profileIdArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.deleteSshProfile(profileIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listPortForwards$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.listPortForwards(instanceIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.addPortForward$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as PortForwardMutationRequest
+            val wrapped: List<Any?> = try {
+              listOf(api.addPortForward(requestArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.togglePortForward$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val ruleIdArg = args[1] as String
+            val enabledArg = args[2] as Boolean
+            val wrapped: List<Any?> = try {
+              listOf(api.togglePortForward(instanceIdArg, ruleIdArg, enabledArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deletePortForward$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val ruleIdArg = args[1] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.deletePortForward(instanceIdArg, ruleIdArg))
             } catch (exception: Throwable) {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }

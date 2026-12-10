@@ -21,6 +21,14 @@ class WorkstationViewModel extends ChangeNotifier {
   bool _themeStudioOpen = false;
   bool get themeStudioOpen => _themeStudioOpen;
 
+  String _activeTab = 'workstation';
+  String get activeTab => _activeTab;
+
+  String? _detailInstanceId;
+  String? get detailInstanceId => _detailInstanceId;
+
+  bool get hasOpenSubpage => _themeStudioOpen || _detailInstanceId != null;
+
   OpticalBackdropMode _backdropMode = OpticalBackdropMode.dotMatrix;
   OpticalBackdropMode get backdropMode => _backdropMode;
 
@@ -193,6 +201,132 @@ class WorkstationViewModel extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  void selectTab(String tabKey) {
+    if (_activeTab != tabKey || _detailInstanceId != null || _themeStudioOpen) {
+      _activeTab = tabKey;
+      _detailInstanceId = null;
+      _themeStudioOpen = false;
+      _detailSheetOpen = false;
+      notifyListeners();
+    }
+  }
+
+  void openInstanceDetail(String instanceId) {
+    _detailSheetOpen = false;
+    _themeStudioOpen = false;
+    _detailInstanceId = instanceId;
+    notifyListeners();
+  }
+
+  void closeInstanceDetail() {
+    if (_detailInstanceId != null) {
+      _detailInstanceId = null;
+      notifyListeners();
+    }
+  }
+
+  // --- Stage 2A mutations & queries ---
+
+  Future<InstanceDetailData?> getInstanceDetail(String instanceId) =>
+      _repository.getInstanceDetail(instanceId);
+
+  Future<CommandResult> startInstanceById(String instanceId) =>
+      _repository.startInstance(instanceId);
+
+  Future<CommandResult> stopInstanceById(
+    String instanceId, {
+    bool force = false,
+  }) => _repository.stopInstance(instanceId, force: force);
+
+  Future<CommandResult> openTerminalById(String instanceId) =>
+      _repository.openTerminal(instanceId);
+
+  Future<CommandResult> openDesktopById(String instanceId) =>
+      _repository.openDesktop(instanceId);
+
+  Future<CommandResult> restartInstanceById(String instanceId) =>
+      _repository.restartInstance(instanceId);
+
+  Future<CommandResult> cloneInstanceById(String instanceId) =>
+      _repository.cloneInstance(instanceId);
+
+  Future<CommandResult> resetInstanceStateById(String instanceId) =>
+      _repository.resetInstanceState(instanceId);
+
+  Future<CommandResult> deleteInstanceById(
+    String instanceId, {
+    required String confirmPhrase,
+  }) async {
+    final res = await _repository.deleteInstance(
+      instanceId,
+      confirmPhrase: confirmPhrase,
+    );
+    if (res.status == CommandStatus.completed &&
+        _detailInstanceId == instanceId) {
+      _detailInstanceId = null;
+      notifyListeners();
+    }
+    return res;
+  }
+
+  Future<CommandResult> updateInstanceHardware({
+    required String instanceId,
+    required int cpuCores,
+    required int ramMb,
+    required int diskGb,
+    required bool gpuAccelerationEnabled,
+  }) => _repository.updateInstanceHardware(
+    instanceId: instanceId,
+    cpuCores: cpuCores,
+    ramMb: ramMb,
+    diskGb: diskGb,
+    gpuAccelerationEnabled: gpuAccelerationEnabled,
+  );
+
+  Future<CommandResult> exportInstanceBackup(String instanceId) =>
+      _repository.exportInstanceBackup(instanceId);
+
+  Future<CommandResult> openLocalEditor(String instanceId) =>
+      _repository.openLocalEditor(instanceId);
+
+  Future<HostHardwareInfoData> getHostHardwareInfo() =>
+      _repository.getHostHardwareInfo();
+
+  Future<List<SshProfileData>> listSshProfiles(String? instanceId) =>
+      _repository.listSshProfiles(instanceId);
+
+  Future<CommandResult> saveSshProfile(SshProfileData profile) =>
+      _repository.saveSshProfile(profile);
+
+  Future<CommandResult> deleteSshProfile(String profileId) =>
+      _repository.deleteSshProfile(profileId);
+
+  Future<List<PortForwardRuleData>> listPortForwards(String instanceId) =>
+      _repository.listPortForwards(instanceId);
+
+  Future<CommandResult> addPortForward({
+    required String instanceId,
+    required PortProtocolValue protocol,
+    required int hostPort,
+    required int guestPort,
+    required String description,
+  }) => _repository.addPortForward(
+    instanceId: instanceId,
+    protocol: protocol,
+    hostPort: hostPort,
+    guestPort: guestPort,
+    description: description,
+  );
+
+  Future<CommandResult> togglePortForward(
+    String instanceId,
+    String ruleId,
+    bool enabled,
+  ) => _repository.togglePortForward(instanceId, ruleId, enabled);
+
+  Future<CommandResult> deletePortForward(String instanceId, String ruleId) =>
+      _repository.deletePortForward(instanceId, ruleId);
 
   void setBackdropMode(OpticalBackdropMode mode) {
     if (_backdropMode != mode) {
