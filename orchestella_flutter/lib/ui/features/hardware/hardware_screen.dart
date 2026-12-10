@@ -371,34 +371,116 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 ],
               ),
               const SizedBox(height: 12),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  _MetricBadge(
-                    label: '物理 CPU',
-                    value: cpuValue,
-                    sub: '推荐分配 ≤ ${info.recommendedCores} 核',
-                  ),
-                  _MetricBadge(
-                    label: '宿主内存',
-                    value: ramValue,
-                    sub:
-                        '安全上限 ${(info.maxSafeRamMb / 1024).toStringAsFixed(1)} GB',
-                  ),
-                  _MetricBadge(
-                    label: '应用存储',
-                    value: storageValue,
-                    sub:
-                        '${info.architecture} · ${info.pageSizeBytes ~/ 1024} KB 页',
-                  ),
-                ],
+              LayoutBuilder(
+                builder: (context, box) {
+                  final useColumns = box.maxWidth >= 280;
+                  final storageUsedRatio = info.storageTotalBytes > 0
+                      ? ((info.storageTotalBytes - info.storageAvailBytes) /
+                                info.storageTotalBytes)
+                            .clamp(0.0, 1.0)
+                      : 0.0;
+                  final storageTile = Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: theme.surfaceRaised,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: theme.rimBorder),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          spacing: 8,
+                          children: [
+                            Text(
+                              '应用存储 · ${info.architecture} · ${info.pageSizeBytes ~/ 1024} KB 页',
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(color: theme.textDim),
+                            ),
+                            Text(
+                              storageValue,
+                              style: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(
+                                    color: theme.text,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: storageUsedRatio,
+                            minHeight: 6,
+                            backgroundColor: theme.surface,
+                            color: theme.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (useColumns)
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _MetricBadge(
+                                label: '物理 CPU',
+                                value: cpuValue,
+                                sub: '推荐分配 ≤ ${info.recommendedCores} 核',
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: _MetricBadge(
+                                label: '宿主内存',
+                                value: ramValue,
+                                sub:
+                                    '安全上限 ${(info.maxSafeRamMb / 1024).toStringAsFixed(1)} GB',
+                              ),
+                            ),
+                          ],
+                        )
+                      else ...[
+                        _MetricBadge(
+                          label: '物理 CPU',
+                          value: cpuValue,
+                          sub: '推荐分配 ≤ ${info.recommendedCores} 核',
+                        ),
+                        const SizedBox(height: 8),
+                        _MetricBadge(
+                          label: '宿主内存',
+                          value: ramValue,
+                          sub:
+                              '安全上限 ${(info.maxSafeRamMb / 1024).toStringAsFixed(1)} GB',
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+                      storageTile,
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 10),
-              Text(
-                '宿主内核：${info.kernelVersion}',
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: theme.textDim, fontFamily: 'monospace'),
+              Wrap(
+                spacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '宿主内核：',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: theme.textDim),
+                  ),
+                  Text(
+                    info.kernelVersion,
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: theme.text, fontFamily: 'monospace'),
+                  ),
+                ],
               ),
             ],
           ),

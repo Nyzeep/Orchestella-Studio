@@ -184,36 +184,39 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            ChoiceChip(
-                              key: const ValueKey('log_kind_guest'),
-                              label: const Text('Linux 控制台'),
-                              selected: _kind == 'guest',
-                              onSelected: (_) {
-                                setState(() => _kind = 'guest');
-                                _loadLogs();
-                              },
-                            ),
-                            ChoiceChip(
-                              key: const ValueKey('log_kind_app'),
-                              label: const Text('应用进程 Logcat'),
-                              selected: _kind == 'app',
-                              onSelected: (_) {
-                                setState(() => _kind = 'app');
-                                _loadLogs();
-                              },
-                            ),
-                            FilterChip(
-                              key: const ValueKey('log_wrap_toggle'),
-                              label: const Text('自动换行'),
-                              selected: _wrapLines,
-                              onSelected: (v) => setState(() => _wrapLines = v),
-                            ),
-                          ],
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              ChoiceChip(
+                                key: const ValueKey('log_kind_guest'),
+                                label: const Text('Linux 控制台'),
+                                selected: _kind == 'guest',
+                                onSelected: (_) {
+                                  setState(() => _kind = 'guest');
+                                  _loadLogs();
+                                },
+                              ),
+                              const SizedBox(width: 8),
+                              ChoiceChip(
+                                key: const ValueKey('log_kind_app'),
+                                label: const Text('应用进程 Logcat'),
+                                selected: _kind == 'app',
+                                onSelected: (_) {
+                                  setState(() => _kind = 'app');
+                                  _loadLogs();
+                                },
+                              ),
+                              const SizedBox(width: 8),
+                              FilterChip(
+                                key: const ValueKey('log_wrap_toggle'),
+                                label: const Text('自动换行'),
+                                selected: _wrapLines,
+                                onSelected: (v) =>
+                                    setState(() => _wrapLines = v),
+                              ),
+                            ],
+                          ),
                         ),
                         const SizedBox(height: 8),
                         TextField(
@@ -235,25 +238,28 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                           ),
                         ),
                         const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final lv in const [
-                              ('ALL', '全部'),
-                              ('E', '错误 E'),
-                              ('W', '警告 W'),
-                              ('I', '信息 I'),
-                              ('D', '调试 D'),
-                            ])
-                              ChoiceChip(
-                                key: ValueKey('log_level_${lv.$1}'),
-                                label: Text(lv.$2),
-                                selected: _levelFilter == lv.$1,
-                                onSelected: (_) =>
-                                    setState(() => _levelFilter = lv.$1),
-                              ),
-                          ],
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (final lv in const [
+                                ('ALL', '全部'),
+                                ('E', '错误 E'),
+                                ('W', '警告 W'),
+                                ('I', '信息 I'),
+                                ('D', '调试 D'),
+                              ]) ...[
+                                ChoiceChip(
+                                  key: ValueKey('log_level_${lv.$1}'),
+                                  label: Text(lv.$2),
+                                  selected: _levelFilter == lv.$1,
+                                  onSelected: (_) =>
+                                      setState(() => _levelFilter = lv.$1),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                            ],
+                          ),
                         ),
                       ],
                     ),

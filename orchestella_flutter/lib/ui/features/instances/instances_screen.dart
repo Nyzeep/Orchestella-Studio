@@ -734,20 +734,21 @@ class _InstanceListCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          // Asymmetric button hierarchy: wide primary CTA + compact secondary buttons (>=48dp)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48, minWidth: 152),
+          // Asymmetric button hierarchy: single balanced row on >=320dp normal scale,
+          // wrapping cleanly at 200% accessibility text scale (all targets >=48dp).
+          LayoutBuilder(
+            builder: (context, box) {
+              final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+              final singleRow = box.maxWidth >= 300 && textScale < 1.4;
+              final primaryButton = ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48, minWidth: 140),
                 child: FilledButton.icon(
                   key: ValueKey('instance_primary_${instance.id}'),
                   onPressed: onPrimaryAction,
                   style: FilledButton.styleFrom(
                     backgroundColor: theme.primary,
                     foregroundColor: theme.onPrimary,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14),
                     ),
@@ -759,42 +760,68 @@ class _InstanceListCard extends StatelessWidget {
                   ),
                   label: Text(primaryLabel),
                 ),
-              ),
-              ConstrainedBox(
+              );
+              final detailButton = ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
                 child: OutlinedButton(
                   key: ValueKey('instance_detail_btn_${instance.id}'),
                   onPressed: onOpenDetail,
                   style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
                     side: BorderSide(color: theme.rimBorder),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14),
                     ),
                   ),
-                  child: Text('详情与配额', style: TextStyle(color: theme.text)),
+                  child: Text('详情', style: TextStyle(color: theme.text)),
                 ),
-              ),
-              if (onStop != null)
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  child: OutlinedButton(
-                    key: ValueKey('instance_stop_btn_${instance.id}'),
-                    onPressed: onStop,
-                    style: OutlinedButton.styleFrom(
-                      side: BorderSide(
-                        color: theme.statusError.withValues(alpha: 0.45),
+              );
+              final stopButton = onStop != null
+                  ? ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minHeight: 48,
+                        minWidth: 64,
                       ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
+                      child: OutlinedButton(
+                        key: ValueKey('instance_stop_btn_${instance.id}'),
+                        onPressed: onStop,
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          side: BorderSide(
+                            color: theme.statusError.withValues(alpha: 0.45),
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                        child: Text(
+                          '停止',
+                          style: TextStyle(color: theme.statusError),
+                        ),
                       ),
-                    ),
-                    child: Text(
-                      '停止',
-                      style: TextStyle(color: theme.statusError),
-                    ),
-                  ),
-                ),
-            ],
+                    )
+                  : null;
+
+              if (singleRow) {
+                return Row(
+                  children: [
+                    Expanded(child: primaryButton),
+                    const SizedBox(width: 8),
+                    detailButton,
+                    if (stopButton != null) ...[
+                      const SizedBox(width: 8),
+                      stopButton,
+                    ],
+                  ],
+                );
+              }
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [primaryButton, detailButton, ?stopButton],
+              );
+            },
           ),
         ],
       ),
