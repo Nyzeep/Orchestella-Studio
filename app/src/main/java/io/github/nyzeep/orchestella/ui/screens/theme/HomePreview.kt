@@ -58,7 +58,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DotMatrixBackdrop
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Ring
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SegmentedTelemetryBar
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3OpticalSurfaceRim
 import io.github.nyzeep.orchestella.ui.oe3.components.workspaceHeroLight
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
@@ -121,6 +123,17 @@ fun HomePreview(
                 },
             ),
     ) {
+        Oe3DotMatrixBackdrop(
+            primaryColor = colors.primary,
+            accentColor = colors.accent,
+            inkColor = colors.onSurface,
+            isDark = theme.isDark,
+            pureBlack = pureBlack && theme.isDark,
+            reducedMotion = true,
+            active = false,
+            ambientHalo = false,
+            topClearance = 24.dp,
+        )
         Column(Modifier.fillMaxSize()) {
             HomePreviewSpec.blocks.forEach { block ->
                 Box(
@@ -328,14 +341,26 @@ private fun PreviewHero(colors: HomePreviewColors, isDark: Boolean, pureBlack: B
             )
         }
         Row(
-            Modifier.fillMaxWidth().background(Color(raised), CircleShape).padding(1.5.dp)
-                .background(Color(colors.primary), CircleShape).heightIn(min = 15.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Oe3Icon(Oe3Icons.Terminal, contentDescription = null, modifier = Modifier.size(8.dp), tint = Color(colors.onPrimary))
-            Text(stringResource(R.string.ui3_dashboard_open_terminal), style = caption, color = Color(colors.onPrimary),
-                fontWeight = FontWeight.SemiBold)
+            Row(
+                Modifier.weight(1f).background(Color(raised), CircleShape).padding(1.5.dp)
+                    .background(Color(colors.primary), CircleShape).heightIn(min = 15.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Oe3Icon(Oe3Icons.Terminal, contentDescription = null, modifier = Modifier.size(8.dp), tint = Color(colors.onPrimary))
+                Text(stringResource(R.string.ui3_dashboard_open_terminal), style = caption, color = Color(colors.onPrimary),
+                    fontWeight = FontWeight.SemiBold)
+            }
+            Box(
+                Modifier.size(16.dp).clip(RoundedCornerShape(5.dp)).background(Color(colors.surfaceHigh)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Oe3Icon(Oe3Icons.Config, contentDescription = null, modifier = Modifier.size(8.dp), tint = Color(colors.onSurface))
+            }
         }
     }
 }
@@ -368,21 +393,13 @@ private fun PreviewStorage(colors: HomePreviewColors, isDark: Boolean, pureBlack
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(colors.surfaceHigh)),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(66f / 128f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(50))
-                        .background(Color(colors.primary)),
-                )
-            }
+            Oe3SegmentedTelemetryBar(
+                progress = 66f / 128f,
+                activeColor = Color(colors.primary),
+                trackColor = Color(colors.surfaceHigh),
+                segments = 10,
+                barHeight = 2.5.dp,
+            )
             Text(
                 text = "共 128 GB",
                 style = TextStyle(fontFamily = fontFamily, fontSize = 4.5.sp, lineHeight = 5.5.sp),
@@ -467,21 +484,13 @@ private fun PreviewMetric(
             overflow = TextOverflow.Clip,
         )
         Spacer(Modifier.height(3.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(3.dp)
-                .clip(RoundedCornerShape(50))
-                .background(Color(colors.surfaceHigh)),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(fraction)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(barColor)),
-            )
-        }
+        Oe3SegmentedTelemetryBar(
+            progress = fraction,
+            activeColor = Color(barColor),
+            trackColor = Color(colors.surfaceHigh),
+            segments = 8,
+            barHeight = 3.dp,
+        )
     }
 }
 
