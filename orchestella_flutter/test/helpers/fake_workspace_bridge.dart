@@ -34,7 +34,47 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   int pickWallpaperCalls = 0;
   int pickCustomRootfsCalls = 0;
   int importArchiveCalls = 0;
+  int exportLogsCalls = 0;
   bool failNextCreate = false;
+
+  AppSettingsData appSettings = AppSettingsData(
+    bootAutoStart: false,
+    updateCheckEnabled: true,
+    batteryPolicy: 'BALANCED',
+    terminalCursorBlink: true,
+    terminalKeepScreenOn: false,
+    terminalCanvasRenderer: true,
+    terminalBellHaptic: true,
+    terminalBellFlash: true,
+    acceleratorLaneEnabled: false,
+    stageTraceDiagnosticsEnabled: false,
+    desktopClipboardSync: true,
+    umlDisplayShmEnabled: true,
+    sectionMotion: 'standard',
+    defaultMirror: 'MULTI_TIER',
+    dashboardCardOrder: const ['Primary', 'Storage', 'Metrics', 'Recent'],
+    dashboardHiddenCards: const <String>[],
+    flutterShellEnabled: true,
+  );
+
+  List<LogEntryData> guestLogs = <LogEntryData>[
+    LogEntryData(
+      timestamp: '12-10 05:10:01.102',
+      level: 'I',
+      message:
+          '12-10 05:10:01.102 I/Orchestella: UML fast kernel booted in 1.4s',
+    ),
+    LogEntryData(
+      timestamp: '12-10 05:10:02.418',
+      level: 'W',
+      message: '12-10 05:10:02.418 W/Bridge: pVM accelerator unavailable; staying on UML fast lane',
+    ),
+    LogEntryData(
+      timestamp: '12-10 05:10:03.900',
+      level: 'E',
+      message: '12-10 05:10:03.900 E/PortForward: bind 127.0.0.1:80 denied (non-privileged >=1024 required)',
+    ),
+  ];
 
   final List<SshProfileData> sshProfiles = <SshProfileData>[
     SshProfileData(
@@ -1295,6 +1335,157 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       createdInstanceId: newId,
       message: '实例 ${request.hostname} 装配完成，已设为当前焦点',
       retryable: false,
+    );
+  }
+
+  // --- Stage 2C Fake implementations ---
+
+  @override
+  Future<AppSettingsData> getAppSettings() async => appSettings;
+
+  @override
+  Future<AppSettingsData> updateAppSettings(AppSettingsData settings) async {
+    appSettings = settings;
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(
+        _snapshot.theme,
+        cursorBlink: settings.terminalCursorBlink,
+      ),
+    );
+    return appSettings;
+  }
+
+  @override
+  Future<CommandResult> setFlutterShellEnabled(bool enabled) async {
+    appSettings = AppSettingsData(
+      bootAutoStart: appSettings.bootAutoStart,
+      updateCheckEnabled: appSettings.updateCheckEnabled,
+      batteryPolicy: appSettings.batteryPolicy,
+      terminalCursorBlink: appSettings.terminalCursorBlink,
+      terminalKeepScreenOn: appSettings.terminalKeepScreenOn,
+      terminalCanvasRenderer: appSettings.terminalCanvasRenderer,
+      terminalBellHaptic: appSettings.terminalBellHaptic,
+      terminalBellFlash: appSettings.terminalBellFlash,
+      acceleratorLaneEnabled: appSettings.acceleratorLaneEnabled,
+      stageTraceDiagnosticsEnabled: appSettings.stageTraceDiagnosticsEnabled,
+      desktopClipboardSync: appSettings.desktopClipboardSync,
+      umlDisplayShmEnabled: appSettings.umlDisplayShmEnabled,
+      sectionMotion: appSettings.sectionMotion,
+      defaultMirror: appSettings.defaultMirror,
+      dashboardCardOrder: appSettings.dashboardCardOrder,
+      dashboardHiddenCards: appSettings.dashboardHiddenCards,
+      flutterShellEnabled: enabled,
+    );
+    return CommandResult(
+      requestId: 'settings:flutter_shell',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: enabled ? '已保持 Flutter 光学工作台为默认入口' : '已切回旧版 Compose 退路入口',
+    );
+  }
+
+  @override
+  Future<GuestFeaturesSnapshotData> getGuestFeatures(
+    String? instanceId,
+  ) async => GuestFeaturesSnapshotData(
+    instanceId: instanceId ?? _snapshot.activeInstanceId,
+    instanceName: 'Ubuntu 24.04 LTS · ubuntu-dev',
+    toolchainCommand: 'sudo apt update && sudo apt install -y build-essential git curl python3',
+    desktopEntryAllowed: false,
+    desktopDisabledReason: '公开默认构建未开放图形桌面入口（DesktopEntryPolicy），仅保留纯终端工作流。',
+    features: <GuestFeatureItemData>[
+      GuestFeatureItemData(
+        profileId: 'dev-toolchain',
+        title: '开发工具链一键命令',
+        description: '安装编译器、Git、Curl 与 Python 基础环境。',
+        statusLabel: '可用于 ubuntu-dev',
+        available: true,
+        recommendedCommand: 'sudo apt update && sudo apt install -y build-essential git curl python3',
+      ),
+      GuestFeatureItemData(
+        profileId: 'desktop-labwc',
+        title: '应用内图形桌面（Wayland / RFB）',
+        description: '受 DesktopEntryPolicy 与实时能力矩阵门控。',
+        statusLabel: '策略门控关闭',
+        available: false,
+      ),
+    ],
+  );
+
+  @override
+  Future<List<CompatSectionData>> getCompatExplanations() async => [
+    CompatSectionData(
+      title: '为什么部分设备无法开启 pVM / AVF 硬件虚拟化？',
+      badge: 'AVF / pVM',
+      body: 'AVF 需 Android 14+ 且设备厂商开放受保护虚拟机权限；未开放机型将自动使用 UML/QEMU 路线。',
+    ),
+    CompatSectionData(
+      title: 'UML 快速档与 16 KB 页大小兼容',
+      badge: 'UML · 16 KB Gate',
+      body: '全部 arm64-v8a 原生库均满足 16 KB ELF 对齐要求并保留 useLegacyPackaging=true。',
+    ),
+  ];
+
+  @override
+  Future<AppAboutInfoData> getAppAboutInfo() async => AppAboutInfoData(
+    appName: 'Orchestella',
+    versionName: '0.5.0-dev',
+    versionCode: 500,
+    buildChannel: 'dev',
+    packageName: 'io.github.nyzeep.orchestella.dev',
+    architecture: 'arm64-v8a',
+    flutterEngineSummary: 'Flutter 3.50.2 · Add-to-App AAR · Impeller 三档液态玻璃',
+    licensesText: 'Orchestella Studio Open Source Licenses\n- Flutter (BSD-3-Clause)\n- Pigeon (BSD-3-Clause)',
+  );
+
+  @override
+  Future<LogSnapshotData> readLogs(String kind, String? instanceId) async {
+    final entries = kind == 'app'
+        ? <LogEntryData>[
+            LogEntryData(
+              timestamp: '12-10 05:11:00.012',
+              level: 'I',
+              message:
+                  '12-10 05:11:00.012 I/FlutterBridge: Snapshot v${_snapshot.version} synced',
+            ),
+          ]
+        : List<LogEntryData>.from(guestLogs);
+    return LogSnapshotData(
+      kind: kind,
+      sourceLabel: kind == 'app'
+          ? '应用进程诊断日志'
+          : 'Linux 控制台日志（${instanceId ?? 'inst-ubuntu'}）',
+      rawText: entries.map((e) => e.message).join('\n'),
+      entries: entries,
+      lineCount: entries.length,
+    );
+  }
+
+  @override
+  Future<CommandResult> clearLogs(String kind, String? instanceId) async {
+    if (kind != 'app') {
+      guestLogs.clear();
+    }
+    return CommandResult(
+      requestId: 'logs:clear:$kind',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '日志已清空',
+    );
+  }
+
+  @override
+  Future<CommandResult> exportLogs(String kind, String? instanceId) async {
+    exportLogsCalls++;
+    return CommandResult(
+      requestId: 'logs:export:$kind',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已打开系统日志分享面板',
     );
   }
 }

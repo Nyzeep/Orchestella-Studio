@@ -48,8 +48,8 @@ const List<WorkstationDockItem> kWorkstationDockItems = [
   ),
   WorkstationDockItem(
     keyId: 'config',
-    label: '主题',
-    iconAsset: OrchestellaIconAssets.icOePalette,
+    label: '配置',
+    iconAsset: OrchestellaIconAssets.icSymSettings,
     migratedToFlutter: true,
   ),
 ];

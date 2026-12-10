@@ -33,8 +33,14 @@ class WorkstationViewModel extends ChangeNotifier {
   String? _wizardInitialDistroId;
   String? get wizardInitialDistroId => _wizardInitialDistroId;
 
+  String? _settingsSubpage;
+  String? get settingsSubpage => _settingsSubpage;
+
   bool get hasOpenSubpage =>
-      _themeStudioOpen || _detailInstanceId != null || _wizardOpen;
+      _themeStudioOpen ||
+      _detailInstanceId != null ||
+      _wizardOpen ||
+      _settingsSubpage != null;
 
   OpticalBackdropMode _backdropMode = OpticalBackdropMode.dotMatrix;
   OpticalBackdropMode get backdropMode => _backdropMode;
@@ -213,15 +219,60 @@ class WorkstationViewModel extends ChangeNotifier {
     if (_activeTab != tabKey ||
         _detailInstanceId != null ||
         _themeStudioOpen ||
-        _wizardOpen) {
+        _wizardOpen ||
+        _settingsSubpage != null) {
       _activeTab = tabKey;
       _detailInstanceId = null;
       _themeStudioOpen = false;
       _wizardOpen = false;
+      _settingsSubpage = null;
       _detailSheetOpen = false;
       notifyListeners();
     }
   }
+
+  void openSettingsSubpage(String subpageKey) {
+    _detailSheetOpen = false;
+    _themeStudioOpen = false;
+    _wizardOpen = false;
+    _detailInstanceId = null;
+    _settingsSubpage = subpageKey;
+    notifyListeners();
+  }
+
+  void closeSettingsSubpage() {
+    if (_settingsSubpage != null) {
+      _settingsSubpage = null;
+      notifyListeners();
+    }
+  }
+
+  // --- Stage 2C queries & mutations ---
+
+  Future<AppSettingsData> getAppSettings() => _repository.getAppSettings();
+
+  Future<AppSettingsData> updateAppSettings(AppSettingsData settings) =>
+      _repository.updateAppSettings(settings);
+
+  Future<CommandResult> setFlutterShellEnabled(bool enabled) =>
+      _repository.setFlutterShellEnabled(enabled);
+
+  Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
+      _repository.getGuestFeatures(instanceId);
+
+  Future<List<CompatSectionData>> getCompatExplanations() =>
+      _repository.getCompatExplanations();
+
+  Future<AppAboutInfoData> getAppAboutInfo() => _repository.getAppAboutInfo();
+
+  Future<LogSnapshotData> readLogs(String kind, String? instanceId) =>
+      _repository.readLogs(kind, instanceId);
+
+  Future<CommandResult> clearLogs(String kind, String? instanceId) =>
+      _repository.clearLogs(kind, instanceId);
+
+  Future<CommandResult> exportLogs(String kind, String? instanceId) =>
+      _repository.exportLogs(kind, instanceId);
 
   void openWizard({String? distroId}) {
     _detailSheetOpen = false;

@@ -1,8 +1,15 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.BatteryPolicy
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
+import io.github.nyzeep.orchestella.ui.screens.config.ConfigPreferences
+import io.github.nyzeep.orchestella.ui.screens.config.DefaultMirror
+import io.github.nyzeep.orchestella.ui.screens.config.SectionMotion
+import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardCardId
+import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec
+import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditStore
 import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
@@ -135,6 +142,57 @@ interface WorkspaceHostPort {
             message = "当前宿主未挂载实例装配器",
             retryable = false,
         )
+
+    // --- Stage 2C host ports ---
+    fun readConfigPreferences(): Pair<String, String> = Pair("standard", "MULTI_TIER")
+    fun writeConfigPreferences(sectionMotion: String, defaultMirror: String) = Unit
+    fun readDashboardLayout(): Pair<List<String>, List<String>> = Pair(
+        DashboardEditSpec.DEFAULT_ORDER.map { it.name },
+        emptyList(),
+    )
+    fun writeDashboardLayout(order: List<String>, hidden: List<String>) = Unit
+    fun isFlutterShellEnabled(): Boolean = true
+    fun setFlutterShellEnabled(enabled: Boolean): HostActionOutcome = HostActionOutcome(
+        accepted = true,
+        completed = true,
+        message = if (enabled) "已启用 Flutter 界面外壳" else "已切换回旧版 Compose 界面外壳",
+    )
+    fun readGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData = GuestFeaturesSnapshotData(
+        instanceId = instanceId,
+        instanceName = "未选择实例",
+        toolchainCommand = "sudo apt update && sudo apt install -y build-essential git curl",
+        desktopEntryAllowed = DesktopEntryPolicy.supportsDesktop(),
+        desktopDisabledReason = "公开构建默认采用纯终端工作流，图形桌面入口受策略门控。",
+        features = emptyList(),
+    )
+    fun readCompatExplanations(): List<CompatSectionData> = emptyList()
+    fun readAppAboutInfo(): AppAboutInfoData = AppAboutInfoData(
+        appName = "Orchestella",
+        versionName = "dev",
+        versionCode = 1L,
+        buildChannel = "dev",
+        packageName = "io.github.nyzeep.orchestella.dev",
+        architecture = "arm64-v8a",
+        flutterEngineSummary = "Flutter 3.50.2 · Impeller",
+        licensesText = "Orchestella 开源许可声明",
+    )
+    fun readLogs(kind: String, instanceId: String?): LogSnapshotData = LogSnapshotData(
+        kind = kind,
+        sourceLabel = if (kind == "app") "应用进程日志" else "Linux 控制台日志",
+        rawText = "",
+        entries = emptyList(),
+        lineCount = 0L,
+    )
+    fun clearLogs(kind: String, instanceId: String?): HostActionOutcome = HostActionOutcome(
+        accepted = true,
+        completed = true,
+        message = "日志已清空",
+    )
+    fun exportLogs(kind: String, instanceId: String?): HostActionOutcome = HostActionOutcome(
+        accepted = true,
+        completed = true,
+        message = "已打开日志导出分享",
+    )
 }
 
 data class HostInstanceRecord(
@@ -903,6 +961,99 @@ class FlutterWorkspaceController(
             buildAndPublishSnapshot()
         }
         return result
+    }
+
+    // --- Stage 2C: Settings Hub, Guest Features, Compat, Logs & About ---
+
+    override fun getAppSettings(): AppSettingsData {
+        val (sectionMotion, defaultMirror) = hostPort.readConfigPreferences()
+        val (order, hidden) = hostPort.readDashboardLayout()
+        return AppSettingsData(
+            bootAutoStart = settingsManager.isBootAutoStartEnabled,
+            updateCheckEnabled = settingsManager.isUpdateCheckEnabled,
+            batteryPolicy = settingsManager.batteryPolicy.name,
+            terminalCursorBlink = settingsManager.isTerminalCursorBlinkEnabled,
+            terminalKeepScreenOn = settingsManager.isTerminalKeepScreenOn,
+            terminalCanvasRenderer = settingsManager.isTerminalCanvasRendererEnabled,
+            terminalBellHaptic = settingsManager.isTerminalBellHapticEnabled,
+            terminalBellFlash = settingsManager.isTerminalBellFlashEnabled,
+            acceleratorLaneEnabled = settingsManager.isAcceleratorLaneEnabled,
+            stageTraceDiagnosticsEnabled = settingsManager.isStageTraceDiagnosticsEnabled,
+            desktopClipboardSync = settingsManager.isDesktopClipboardSyncEnabled,
+            umlDisplayShmEnabled = settingsManager.isUmlDisplayShmEnabled,
+            sectionMotion = sectionMotion,
+            defaultMirror = defaultMirror,
+            dashboardCardOrder = order,
+            dashboardHiddenCards = hidden,
+            flutterShellEnabled = hostPort.isFlutterShellEnabled(),
+        )
+    }
+
+    override fun updateAppSettings(settings: AppSettingsData): AppSettingsData {
+        settingsManager.isBootAutoStartEnabled = settings.bootAutoStart
+        settingsManager.isUpdateCheckEnabled = settings.updateCheckEnabled
+        val policy = try {
+            BatteryPolicy.valueOf(settings.batteryPolicy)
+        } catch (_: IllegalArgumentException) {
+            BatteryPolicy.BALANCED
+        }
+        settingsManager.batteryPolicy = policy
+        settingsManager.isTerminalCursorBlinkEnabled = settings.terminalCursorBlink
+        settingsManager.isTerminalKeepScreenOn = settings.terminalKeepScreenOn
+        settingsManager.isTerminalCanvasRendererEnabled = settings.terminalCanvasRenderer
+        settingsManager.isTerminalBellHapticEnabled = settings.terminalBellHaptic
+        settingsManager.isTerminalBellFlashEnabled = settings.terminalBellFlash
+        settingsManager.isAcceleratorLaneEnabled = settings.acceleratorLaneEnabled
+        settingsManager.isStageTraceDiagnosticsEnabled = settings.stageTraceDiagnosticsEnabled
+        settingsManager.isDesktopClipboardSyncEnabled = settings.desktopClipboardSync
+        settingsManager.isUmlDisplayShmEnabled = settings.umlDisplayShmEnabled
+
+        val validMotion = SectionMotion.fromKey(settings.sectionMotion).key
+        val validMirror = DefaultMirror.fromKey(settings.defaultMirror).key
+        hostPort.writeConfigPreferences(validMotion, validMirror)
+
+        val validOrder = DashboardEditSpec.ensureCompleteOrder(
+            DashboardEditSpec.parseOrder(settings.dashboardCardOrder.joinToString(",")),
+        ).map { it.name }
+        val validHidden = DashboardEditSpec.parseHidden(
+            settings.dashboardHiddenCards.joinToString(","),
+        ).map { it.name }
+        hostPort.writeDashboardLayout(validOrder, validHidden)
+        hostPort.setFlutterShellEnabled(settings.flutterShellEnabled)
+
+        buildAndPublishSnapshot()
+        return getAppSettings()
+    }
+
+    override fun setFlutterShellEnabled(enabled: Boolean): CommandResult {
+        val outcome = hostPort.setFlutterShellEnabled(enabled)
+        return mapMutationOutcome("settings:flutter_shell", outcome, refreshOnSuccess = false, defaultError = "SHELL_TOGGLE_FAILED")
+    }
+
+    override fun getGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData =
+        hostPort.readGuestFeatures(instanceId ?: settingsManager.lastActiveInstanceId)
+
+    override fun getCompatExplanations(): List<CompatSectionData> =
+        hostPort.readCompatExplanations()
+
+    override fun getAppAboutInfo(): AppAboutInfoData =
+        hostPort.readAppAboutInfo()
+
+    override fun readLogs(kind: String, instanceId: String?): LogSnapshotData {
+        val safeKind = if (kind == "app") "app" else "guest"
+        return hostPort.readLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
+    }
+
+    override fun clearLogs(kind: String, instanceId: String?): CommandResult {
+        val safeKind = if (kind == "app") "app" else "guest"
+        val outcome = hostPort.clearLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
+        return mapMutationOutcome("logs:clear:$safeKind", outcome, refreshOnSuccess = false, defaultError = "LOG_CLEAR_FAILED")
+    }
+
+    override fun exportLogs(kind: String, instanceId: String?): CommandResult {
+        val safeKind = if (kind == "app") "app" else "guest"
+        val outcome = hostPort.exportLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
+        return mapMutationOutcome("logs:export:$safeKind", outcome, refreshOnSuccess = false, defaultError = "LOG_EXPORT_FAILED")
     }
 
     private fun mapMutationOutcome(

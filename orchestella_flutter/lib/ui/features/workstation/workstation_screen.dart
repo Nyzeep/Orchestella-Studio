@@ -14,6 +14,12 @@ import '../distros/distros_screen.dart';
 import '../hardware/hardware_screen.dart';
 import '../instances/instance_detail_screen.dart';
 import '../instances/instances_screen.dart';
+import '../settings/about_screen.dart';
+import '../settings/compat_explanation_screen.dart';
+import '../settings/guest_features_screen.dart';
+import '../settings/log_viewer_screen.dart';
+import '../settings/settings_screen.dart';
+import '../settings/settings_sub_screen.dart';
 import '../theme_studio/theme_studio_screen.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/instance_switcher_section.dart';
@@ -131,6 +137,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                   vm.closeThemeStudio();
                 } else if (vm.wizardOpen) {
                   vm.closeWizard();
+                } else if (vm.settingsSubpage != null) {
+                  vm.closeSettingsSubpage();
                 } else if (vm.detailInstanceId != null) {
                   vm.closeInstanceDetail();
                 } else if (vm.detailSheetOpen) {
@@ -154,12 +162,44 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                       initialDistroId: vm.wizardInitialDistroId,
                       onClose: vm.closeWizard,
                     )
+                  : vm.settingsSubpage != null
+                  ? switch (vm.settingsSubpage) {
+                      'system' => SettingsSubScreen(
+                        key: const ValueKey('settings_sub_screen'),
+                        viewModel: vm,
+                        onClose: vm.closeSettingsSubpage,
+                      ),
+                      'guest_features' => GuestFeaturesScreen(
+                        key: const ValueKey('guest_features_screen'),
+                        viewModel: vm,
+                        onClose: vm.closeSettingsSubpage,
+                      ),
+                      'compat' => CompatExplanationScreen(
+                        key: const ValueKey('compat_explanation_screen'),
+                        viewModel: vm,
+                        onClose: vm.closeSettingsSubpage,
+                      ),
+                      'logs' => LogViewerScreen(
+                        key: const ValueKey('log_viewer_screen'),
+                        viewModel: vm,
+                        onClose: vm.closeSettingsSubpage,
+                      ),
+                      _ => AboutScreen(
+                        key: const ValueKey('about_screen'),
+                        viewModel: vm,
+                        onClose: vm.closeSettingsSubpage,
+                      ),
+                    }
                   : vm.detailInstanceId != null
                   ? InstanceDetailScreen(
                       key: ValueKey('instance_detail_${vm.detailInstanceId}'),
                       instanceId: vm.detailInstanceId!,
                       viewModel: vm,
                       onClose: vm.closeInstanceDetail,
+                      onOpenLogs: () => vm.openSettingsSubpage('logs'),
+                      onOpenGuestFeatures: () =>
+                          vm.openSettingsSubpage('guest_features'),
+                      onOpenCompat: () => vm.openSettingsSubpage('compat'),
                     )
                   : SafeArea(
                       child: LayoutBuilder(
@@ -197,6 +237,12 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                             ),
                             'distros' => DistrosScreen(
                               key: const ValueKey('shell_distros_screen'),
+                              viewModel: vm,
+                              dockHeightReserve: dockHeightReserve,
+                              compact: isShortLandscape,
+                            ),
+                            'config' => SettingsScreen(
+                              key: const ValueKey('shell_settings_screen'),
                               viewModel: vm,
                               dockHeightReserve: dockHeightReserve,
                               compact: isShortLandscape,
@@ -440,10 +486,9 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                             }
                                           } else if (routeKey == 'instances' ||
                                               routeKey == 'hardware' ||
-                                              routeKey == 'distros') {
+                                              routeKey == 'distros' ||
+                                              routeKey == 'config') {
                                             vm.selectTab(routeKey);
-                                          } else if (routeKey == 'config') {
-                                            vm.openThemeStudio();
                                           } else {
                                             vm.openLegacyRoute(routeKey);
                                           }
