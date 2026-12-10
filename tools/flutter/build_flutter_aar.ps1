@@ -7,13 +7,27 @@
 param(
     [switch]$DebugOnly,
     [switch]$NoRelease,
-    [switch]$RunPigeon
+    [switch]$RunPigeon,
+    [switch]$UseAliyunMirror
 )
 
 $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
-$flutterDir = Join-Path $repoRoot "orchestella_flutter"
+
+# Windows impellerc crashes on non-ASCII paths (e.g. Chinese workspace directories).
+# Transparently mount an ASCII NTFS junction pointing to the exact same worktree.
+$asciiJunction = "D:\orchestella-local\wt-flutter"
+if ($repoRoot -match "[^\x00-\x7F]") {
+    if (-not (Test-Path $asciiJunction)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $asciiJunction) | Out-Null
+        cmd /c "mklink /J `"$asciiJunction`" `"$repoRoot`"" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed to create ASCII junction at $asciiJunction" }
+    }
+    $flutterDir = Join-Path $asciiJunction "orchestella_flutter"
+} else {
+    $flutterDir = Join-Path $repoRoot "orchestella_flutter"
+}
 
 . (Join-Path $scriptDir "env.ps1")
 
@@ -29,6 +43,29 @@ try {
     if ($LASTEXITCODE -ne 0) {
         & flutter pub get
         if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
+    }
+
+    # Align generated Flutter module .android/Flutter/build.gradle with Orchestella's
+    # pinned compileSdk (36) and installed NDK (27.0.12077973) so Gradle never stalls
+    # attempting an interactive sdkmanager NDK download.
+    $flutterBuildGradle = Join-Path $flutterDir ".android\Flutter\build.gradle"
+    if (Test-Path $flutterBuildGradle) {
+        $gradleText = Get-Content -Raw -Path $flutterBuildGradle
+        $gradleText = $gradleText -replace 'compileSdk\s*=\s*flutter\.compileSdkVersion', 'compileSdk = 36'
+        $gradleText = $gradleText -replace 'ndkVersion\s*=\s*flutter\.ndkVersion', 'ndkVersion = "27.0.12077973"'
+        Set-Content -Path $flutterBuildGradle -Value $gradleText -NoNewline
+    }
+
+    if ($UseAliyunMirror) {
+        $rootAndroidGradle = Join-Path $flutterDir ".android\build.gradle"
+        if (Test-Path $rootAndroidGradle) {
+            $rootText = Get-Content -Raw -Path $rootAndroidGradle
+            if ($rootText -notmatch "maven\.aliyun\.com") {
+                $mirrorBlock = "repositories {`n        maven { url = uri(`"https://maven.aliyun.com/repository/google`") }`n        maven { url = uri(`"https://maven.aliyun.com/repository/public`") }"
+                $rootText = $rootText -replace 'repositories\s*\{', $mirrorBlock
+                Set-Content -Path $rootAndroidGradle -Value $rootText -NoNewline
+            }
+        }
     }
 
     $args = @("build", "aar", "--target-platform", "android-arm64", "--no-tree-shake-icons")

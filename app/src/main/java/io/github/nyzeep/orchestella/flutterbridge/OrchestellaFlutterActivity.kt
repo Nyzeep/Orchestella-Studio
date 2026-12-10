@@ -1,0 +1,245 @@
+package io.github.nyzeep.orchestella.flutterbridge
+
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import androidx.core.view.WindowCompat
+import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineGroup
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.MainActivity
+import io.github.nyzeep.orchestella.OrchestellaApplication
+import io.github.nyzeep.orchestella.PersistentTerminalSessionPool
+import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import java.io.IOException
+import java.util.concurrent.Executors
+
+/**
+ * Flutter Add-to-App host Activity for Orchestella's migrated Workstation UI.
+ *
+ * - Runs on [FlutterEngineGroup] hosted by [OrchestellaApplication].
+ * - Keeps all heavy instance/telemetry polling on a background executor so
+ *   Flutter 3.50's merged UI/platform thread stays jank-free.
+ * - Opens native [io.github.nyzeep.orchestella.TerminalActivity] and
+ *   [io.github.nyzeep.orchestella.DesktopActivity] directly via Android Intents
+ *   (never PlatformView) and restores the exact same `activeInstanceId` on return
+ *   or process recreation.
+ */
+class OrchestellaFlutterActivity : FlutterFragmentActivity() {
+
+    private val backgroundExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "orchestella-flutter-host-io").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var settingsManager: SettingsManager
+    private lateinit var themeStore: ThemeStore
+    private lateinit var instanceStore: InstanceLifecycle.FileStore
+    private var bridgeController: FlutterWorkspaceController? = null
+    private var flutterApi: OrchestellaFlutterApi? = null
+
+    private val themeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        scheduleBackgroundRefresh()
+    }
+
+    private val periodicRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            scheduleBackgroundRefresh()
+            mainHandler.postDelayed(this, REFRESH_INTERVAL_MS)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        settingsManager = SettingsManager(this)
+        themeStore = ThemeStore(this)
+        instanceStore = InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"))
+
+        savedInstanceState?.getString(STATE_ACTIVE_INSTANCE_ID)?.let { savedId ->
+            if (savedId.isNotBlank()) {
+                settingsManager.lastActiveInstanceId = savedId
+            }
+        }
+    }
+
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        val group: FlutterEngineGroup =
+            (application as OrchestellaApplication).getFlutterEngineGroup()
+        val options = FlutterEngineGroup.Options(context)
+            .setDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
+        return group.createAndRunEngine(options)
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        val callbackApi = OrchestellaFlutterApi(messenger)
+        flutterApi = callbackApi
+
+        val port = AndroidWorkspaceHostPort(
+            activity = this,
+            instanceStore = instanceStore,
+            onStartRequested = ::delegateInstanceStart,
+            onStopRequested = ::delegateInstanceStop,
+        )
+        val controller = FlutterWorkspaceController(
+            hostPort = port,
+            settingsManager = settingsManager,
+            themeStore = themeStore,
+            onSnapshotUpdated = { snapshot ->
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        callbackApi.onWorkspaceSnapshot(snapshot) { }
+                    }
+                }
+            },
+        )
+        bridgeController = controller
+        OrchestellaHostApi.setUp(messenger, controller)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
+        bridgeController = null
+        flutterApi = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        themeStore.addOnThemeChangeListener(themeChangeListener)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Returning from native TerminalActivity or DesktopActivity immediately
+        // reconciles live session state while preserving activeInstanceId.
+        scheduleBackgroundRefresh()
+        mainHandler.removeCallbacks(periodicRefreshRunnable)
+        mainHandler.postDelayed(periodicRefreshRunnable, REFRESH_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(periodicRefreshRunnable)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        themeStore.removeOnThemeChangeListener(themeChangeListener)
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        settingsManager.lastActiveInstanceId?.let {
+            outState.putString(STATE_ACTIVE_INSTANCE_ID, it)
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        backgroundExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun scheduleBackgroundRefresh() {
+        val controller = bridgeController ?: return
+        if (backgroundExecutor.isShutdown) return
+        try {
+            backgroundExecutor.execute {
+                try {
+                    controller.buildAndPublishSnapshot()
+                } catch (_: Exception) {
+                    // Preserve last good snapshot on transient I/O errors.
+                }
+            }
+        } catch (_: Exception) {
+            // Executor shutting down during Activity destroy.
+        }
+    }
+
+    private fun delegateInstanceStart(instanceId: String): HostActionOutcome {
+        // Phase 1 routes actual cold launch orchestration cleanly through
+        // MainActivity's verified InstanceLaunchCoordinator so UML/QEMU/AVF
+        // preflight, foreground service, and receipts stay single-sourced.
+        val intent = Intent(this, MainActivity::class.java)
+            .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
+            .putExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE, "launch:$instanceId")
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        startActivity(intent)
+        return HostActionOutcome(
+            accepted = true,
+            completed = false,
+            message = "已移交宿主启动协调器引导实例",
+        )
+    }
+
+    private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
+        val session = ExecutionSessionRegistry.get(instanceId)
+            ?: return HostActionOutcome(
+                accepted = false,
+                errorCode = "NO_LIVE_SESSION",
+                message = "未检测到运行中的实例会话",
+                retryable = false,
+            )
+        backgroundExecutor.execute {
+            try {
+                val intent = if (force) {
+                    PersistentTerminalSessionPool.StopIntent.FORCE
+                } else {
+                    PersistentTerminalSessionPool.StopIntent.GRACEFUL
+                }
+                ExecutionSessionRegistry.requestStop(instanceId, session, intent) {
+                    if (force) {
+                        session.terminate()
+                    } else {
+                        val client = session.bridgeClient()
+                            ?: throw IOException("控制通道尚未就绪")
+                        if (!client.isReady) throw IOException("控制通道仍在初始化")
+                        val res = client.power(
+                            io.github.nyzeep.orchestella.runtime.contract.BridgeControl.PowerAction.SHUTDOWN,
+                        )
+                        if (!res.accepted()) throw IOException("Linux 拒绝关机请求")
+                    }
+                }
+                bridgeController?.buildAndPublishSnapshot()
+            } catch (ex: Exception) {
+                mainHandler.post {
+                    flutterApi?.onCommandEvent(
+                        CommandResult(
+                            requestId = "stop:$instanceId",
+                            status = CommandStatus.FAILED,
+                            resultingVersion = 0L,
+                            errorCode = "STOP_FAILED",
+                            message = ex.message ?: "停止实例失败",
+                            retryable = true,
+                        ),
+                    ) { }
+                }
+            }
+        }
+        return HostActionOutcome(
+            accepted = true,
+            completed = false,
+            message = if (force) "已发送强制断电请求" else "已发送正常关机请求",
+        )
+    }
+
+    companion object {
+        private const val REFRESH_INTERVAL_MS = 3000L
+        private const val STATE_ACTIVE_INSTANCE_ID = "flutter_active_instance_id"
+
+        fun createIntent(context: Context): Intent =
+            Intent(context, OrchestellaFlutterActivity::class.java)
+                .setAction(FlutterShellConfig.ACTION_OPEN_FLUTTER_WORKSTATION)
+    }
+}

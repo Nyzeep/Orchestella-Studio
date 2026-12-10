@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella;
 
 import android.app.Application;
 import android.content.Context;
+import io.flutter.embedding.engine.FlutterEngineGroup;
 
 /**
  * Process entry point. The hidden-API exemption is installed in
@@ -12,6 +13,8 @@ import android.content.Context;
  * verdict instead of a blocking exec — never on the main thread.
  */
 public final class OrchestellaApplication extends Application {
+    private volatile FlutterEngineGroup flutterEngineGroup;
+
     @Override
     public void attachBaseContext(Context base) {
         super.attachBaseContext(base);
@@ -25,5 +28,19 @@ public final class OrchestellaApplication extends Application {
             UmlInstanceLauncher.configureProcessBudget(this);
         }
         GpuDeviceModelProbeOwner.warmUpAsync(this);
+    }
+
+    /** Lazy shared FlutterEngineGroup for Add-to-App workstation host Activities. */
+    public FlutterEngineGroup getFlutterEngineGroup() {
+        FlutterEngineGroup existing = flutterEngineGroup;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (flutterEngineGroup == null) {
+                flutterEngineGroup = new FlutterEngineGroup(this);
+            }
+            return flutterEngineGroup;
+        }
     }
 }

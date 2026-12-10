@@ -59,6 +59,23 @@
             </intent-filter>
         </activity>
 
+        <!-- Phase 1 Flutter Add-to-App Workstation host Activity (rollbackable
+             alongside MainActivity; opens native TerminalActivity/DesktopActivity
+             via Android Intents without PlatformView). -->
+        <activity
+            android:name=".flutterbridge.OrchestellaFlutterActivity"
+            android:exported="true"
+            android:hardwareAccelerated="true"
+            android:theme="@style/Theme.Orchestella"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">
+            <intent-filter>
+                <action android:name="io.github.nyzeep.orchestella.action.OPEN_FLUTTER_WORKSTATION" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <activity
             android:name=".AboutActivity"
             android:exported="true"

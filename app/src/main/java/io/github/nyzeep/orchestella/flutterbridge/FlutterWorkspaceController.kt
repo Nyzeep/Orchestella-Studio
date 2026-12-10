@@ -1,0 +1,507 @@
+package io.github.nyzeep.orchestella.flutterbridge
+
+import io.github.nyzeep.orchestella.DesktopEntryPolicy
+import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
+import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Decoupled Android host port so [FlutterWorkspaceController] is 100% pure-JVM
+ * unit testable without spinning up a FlutterEngine or Robolectric.
+ */
+interface WorkspaceHostPort {
+    fun listInstances(): List<HostInstanceRecord>
+    fun readTelemetry(): TelemetrySnapshot
+    fun readCapabilities(): HostCapabilities
+    fun isSystemDark(): Boolean
+    fun requestStartInstance(instanceId: String): HostActionOutcome
+    fun requestStopInstance(instanceId: String, force: Boolean): HostActionOutcome
+    fun launchNativeTerminal(record: HostInstanceRecord): HostActionOutcome
+    fun launchNativeDesktop(record: HostInstanceRecord): HostActionOutcome
+    fun openLegacyRoute(routeKey: String): HostActionOutcome
+    fun recommendationSummary(): Pair<String?, String?> = Pair(null, null)
+}
+
+data class HostInstanceRecord(
+    val id: String,
+    val name: String,
+    val hostname: String,
+    val distroId: String,
+    val defaultUser: String,
+    val bridgeToken: String,
+    val status: InstanceStatus,
+    val engineId: String,
+    val engineLabel: String,
+    val cpuCores: Long,
+    val ramMb: Long,
+    val diskGb: Long,
+    val liveSessionAlive: Boolean,
+    val supportsRfbDisplay: Boolean,
+    val blocked: Boolean,
+    val statusDetail: String? = null,
+)
+
+data class HostActionOutcome(
+    val accepted: Boolean,
+    val completed: Boolean = false,
+    val errorCode: String? = null,
+    val message: String? = null,
+    val retryable: Boolean = false,
+)
+
+/**
+ * Authoritative Android-side implementation of [OrchestellaHostApi].
+ *
+ * Enforces:
+ * - Monotonic snapshot version numbers.
+ * - Request deduplication by `requestId` and in-flight `(action, instanceId)`.
+ * - Honest instance status (never marks accepted start as RUNNING).
+ * - Desktop launch gated through [DesktopEntryPolicy].
+ * - Active instance ID persisted via [SettingsManager.setLastActiveInstanceId].
+ * - Theme tokens read/written strictly through [ThemeStore] (50 keys preserved).
+ */
+class FlutterWorkspaceController(
+    private val hostPort: WorkspaceHostPort,
+    private val settingsManager: SettingsManager,
+    private val themeStore: ThemeStore,
+    private val onSnapshotUpdated: ((WorkspaceSnapshot) -> Unit)? = null,
+) : OrchestellaHostApi {
+
+    private val versionCounter = AtomicLong(0L)
+    private val seenRequestIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightStarts = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var lastError: BridgeError? = null
+
+    @Volatile
+    private var pendingCommand: PendingCommandInfo? = null
+
+    @Volatile
+    private var lastSnapshot: WorkspaceSnapshot? = null
+
+    override fun getWorkspaceSnapshot(): WorkspaceSnapshot {
+        return lastSnapshot ?: buildAndPublishSnapshot()
+    }
+
+    override fun refreshWorkspace(): WorkspaceSnapshot {
+        return buildAndPublishSnapshot()
+    }
+
+    override fun selectActiveInstance(instanceId: String): CommandResult {
+        val records = hostPort.listInstances()
+        val match = records.firstOrNull { it.id == instanceId }
+            ?: return CommandResult(
+                requestId = "select:$instanceId",
+                status = CommandStatus.REJECTED,
+                resultingVersion = versionCounter.get(),
+                errorCode = "INSTANCE_NOT_FOUND",
+                message = "未找到指定实例：$instanceId",
+                retryable = false,
+            )
+        settingsManager.lastActiveInstanceId = match.id
+        val snap = buildAndPublishSnapshot()
+        return CommandResult(
+            requestId = "select:$instanceId",
+            status = CommandStatus.COMPLETED,
+            resultingVersion = snap.version,
+            errorCode = null,
+            message = "已切换至 ${match.name}",
+            retryable = false,
+        )
+    }
+
+    override fun startInstance(request: CommandRequest): CommandResult {
+        if (!seenRequestIds.add(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+
+        if (record.status == InstanceStatus.RUNNING && record.liveSessionAlive) {
+            return CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.COMPLETED,
+                resultingVersion = versionCounter.get(),
+                errorCode = null,
+                message = "实例已在运行中",
+                retryable = false,
+            )
+        }
+        if (record.blocked || record.status == InstanceStatus.UNAVAILABLE) {
+            return rejectedResult(
+                request.requestId,
+                "INSTANCE_UNAVAILABLE",
+                record.statusDetail ?: "实例当前不可启动",
+            )
+        }
+        if (!inFlightStarts.add(record.id)) {
+            return deduplicatedResult(request.requestId)
+        }
+
+        pendingCommand = PendingCommandInfo(
+            requestId = request.requestId,
+            instanceId = record.id,
+            action = "start",
+        )
+        val outcome = try {
+            hostPort.requestStartInstance(record.id)
+        } finally {
+            inFlightStarts.remove(record.id)
+        }
+
+        return if (outcome.accepted || outcome.completed) {
+            lastError = null
+            settingsManager.lastActiveInstanceId = record.id
+            val snap = buildAndPublishSnapshot()
+            // Accepted start stays ACCEPTED (preparing), NEVER optimistically RUNNING.
+            CommandResult(
+                requestId = request.requestId,
+                status = if (outcome.completed) CommandStatus.COMPLETED else CommandStatus.ACCEPTED,
+                resultingVersion = snap.version,
+                errorCode = null,
+                message = outcome.message ?: "启动请求已提交",
+                retryable = false,
+            )
+        } else {
+            pendingCommand = null
+            val err = BridgeError(
+                code = outcome.errorCode ?: "START_FAILED",
+                message = outcome.message ?: "实例启动失败",
+                retryable = outcome.retryable,
+                instanceId = record.id,
+            )
+            lastError = err
+            val snap = buildAndPublishSnapshot()
+            CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.FAILED,
+                resultingVersion = snap.version,
+                errorCode = err.code,
+                message = err.message,
+                retryable = err.retryable,
+            )
+        }
+    }
+
+    override fun stopInstance(request: CommandRequest): CommandResult {
+        if (!seenRequestIds.add(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+
+        val outcome = hostPort.requestStopInstance(record.id, request.force)
+        pendingCommand = null
+        return if (outcome.accepted || outcome.completed) {
+            lastError = null
+            val snap = buildAndPublishSnapshot()
+            CommandResult(
+                requestId = request.requestId,
+                status = if (outcome.completed) CommandStatus.COMPLETED else CommandStatus.ACCEPTED,
+                resultingVersion = snap.version,
+                errorCode = null,
+                message = outcome.message ?: "停止请求已提交",
+                retryable = false,
+            )
+        } else {
+            val err = BridgeError(
+                code = outcome.errorCode ?: "STOP_FAILED",
+                message = outcome.message ?: "停止实例失败",
+                retryable = outcome.retryable,
+                instanceId = record.id,
+            )
+            lastError = err
+            val snap = buildAndPublishSnapshot()
+            CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.FAILED,
+                resultingVersion = snap.version,
+                errorCode = err.code,
+                message = err.message,
+                retryable = err.retryable,
+            )
+        }
+    }
+
+    override fun openTerminal(request: CommandRequest): CommandResult {
+        if (!seenRequestIds.add(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+
+        if (record.status != InstanceStatus.RUNNING || !record.liveSessionAlive) {
+            return rejectedResult(
+                request.requestId,
+                "INSTANCE_NOT_RUNNING",
+                "实例当前未处于可连接的运行态",
+            )
+        }
+        settingsManager.lastActiveInstanceId = record.id
+        val outcome = hostPort.launchNativeTerminal(record)
+        return if (outcome.completed || outcome.accepted) {
+            pendingCommand = null
+            lastError = null
+            val snap = buildAndPublishSnapshot()
+            CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.COMPLETED,
+                resultingVersion = snap.version,
+                errorCode = null,
+                message = outcome.message ?: "已切换至原生终端",
+                retryable = false,
+            )
+        } else {
+            CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.FAILED,
+                resultingVersion = versionCounter.get(),
+                errorCode = outcome.errorCode ?: "TERMINAL_LAUNCH_FAILED",
+                message = outcome.message ?: "无法打开原生终端",
+                retryable = outcome.retryable,
+            )
+        }
+    }
+
+    override fun openDesktop(request: CommandRequest): CommandResult {
+        if (!seenRequestIds.add(request.requestId)) {
+            return deduplicatedResult(request.requestId)
+        }
+        val record = findRecord(request.instanceId)
+            ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+
+        val desktopAllowed = DesktopEntryPolicy.effectiveCanLaunchDesktop(
+            instanceRunning = record.status == InstanceStatus.RUNNING && record.liveSessionAlive,
+            supportsRfbDisplay = record.supportsRfbDisplay,
+        )
+        if (!desktopAllowed) {
+            return rejectedResult(
+                request.requestId,
+                "DESKTOP_GATE_CLOSED",
+                "图形桌面公开入口尚未启用或实例未运行",
+            )
+        }
+        settingsManager.lastActiveInstanceId = record.id
+        val outcome = hostPort.launchNativeDesktop(record)
+        return if (outcome.completed || outcome.accepted) {
+            CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.COMPLETED,
+                resultingVersion = buildAndPublishSnapshot().version,
+                errorCode = null,
+                message = outcome.message ?: "已打开原生桌面",
+                retryable = false,
+            )
+        } else {
+            CommandResult(
+                requestId = request.requestId,
+                status = CommandStatus.FAILED,
+                resultingVersion = versionCounter.get(),
+                errorCode = outcome.errorCode ?: "DESKTOP_LAUNCH_FAILED",
+                message = outcome.message ?: "无法打开原生桌面",
+                retryable = outcome.retryable,
+            )
+        }
+    }
+
+    override fun openLegacyRoute(routeKey: String): CommandResult {
+        val outcome = hostPort.openLegacyRoute(routeKey)
+        return CommandResult(
+            requestId = "route:$routeKey",
+            status = if (outcome.completed || outcome.accepted) CommandStatus.COMPLETED else CommandStatus.FAILED,
+            resultingVersion = versionCounter.get(),
+            errorCode = outcome.errorCode,
+            message = outcome.message,
+            retryable = outcome.retryable,
+        )
+    }
+
+    override fun setThemeMode(mode: ThemeModeValue): WorkspaceSnapshot {
+        val storeMode = when (mode) {
+            ThemeModeValue.SYSTEM -> ThemeStore.Mode.SYSTEM
+            ThemeModeValue.LIGHT -> ThemeStore.Mode.LIGHT
+            ThemeModeValue.DARK -> ThemeStore.Mode.DARK
+            ThemeModeValue.FIXED -> ThemeStore.Mode.FIXED
+        }
+        themeStore.setMode(storeMode)
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setGlassMode(mode: GlassModeValue): WorkspaceSnapshot {
+        val raw = when (mode) {
+            GlassModeValue.OFF -> "off"
+            GlassModeValue.AUTO -> "auto"
+            GlassModeValue.ALWAYS -> "always"
+        }
+        themeStore.setUiGlassMode(raw)
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setPureBlack(enabled: Boolean): WorkspaceSnapshot {
+        themeStore.setUiPureBlack(enabled)
+        return buildAndPublishSnapshot()
+    }
+
+    override fun exportThemeJson(): ThemeExportResult = ThemeExportResult(
+        schemaVersion = ThemeJsonCodec.SCHEMA_VERSION.toLong(),
+        jsonPayload = ThemeJsonCodec.exportJson(themeStore),
+    )
+
+    override fun importThemeJson(jsonPayload: String): ThemeImportResult {
+        val result = ThemeJsonCodec.importJson(themeStore, jsonPayload)
+        if (result.applied) {
+            buildAndPublishSnapshot()
+        }
+        return result
+    }
+
+    fun buildAndPublishSnapshot(): WorkspaceSnapshot {
+        val records = hostPort.listInstances()
+        val telemetry = hostPort.readTelemetry()
+        val capabilities = hostPort.readCapabilities()
+        val theme = buildThemeTokens(capabilities)
+
+        val savedId = settingsManager.lastActiveInstanceId
+        val active = records.firstOrNull { it.id == savedId }
+            ?: records.firstOrNull { it.status == InstanceStatus.RUNNING && it.liveSessionAlive }
+            ?: records.firstOrNull()
+
+        val summaries = records.map { rec ->
+            val effectiveStatus = when {
+                rec.blocked -> InstanceStatus.UNAVAILABLE
+                rec.status == InstanceStatus.RUNNING && !rec.liveSessionAlive -> InstanceStatus.DISCONNECTED
+                else -> rec.status
+            }
+            val canOpenDesktop = DesktopEntryPolicy.effectiveCanLaunchDesktop(
+                instanceRunning = effectiveStatus == InstanceStatus.RUNNING,
+                supportsRfbDisplay = rec.supportsRfbDisplay,
+            )
+            InstanceSummary(
+                id = rec.id,
+                name = rec.name,
+                hostname = rec.hostname,
+                distroId = rec.distroId,
+                status = effectiveStatus,
+                engineId = rec.engineId,
+                engineLabel = rec.engineLabel,
+                cpuCores = rec.cpuCores,
+                ramMb = rec.ramMb,
+                diskGb = rec.diskGb,
+                canOpenTerminal = effectiveStatus == InstanceStatus.RUNNING,
+                canOpenDesktop = canOpenDesktop,
+                canLaunch = effectiveStatus == InstanceStatus.STOPPED ||
+                    effectiveStatus == InstanceStatus.SUSPENDED,
+                canStop = effectiveStatus == InstanceStatus.RUNNING ||
+                    effectiveStatus == InstanceStatus.PREPARING ||
+                    effectiveStatus == InstanceStatus.DISCONNECTED,
+                statusDetail = rec.statusDetail,
+            )
+        }
+
+        // Clear stale pending start once backend confirms running/error/stopped.
+        val currentPending = pendingCommand
+        if (currentPending != null) {
+            val pendingTarget = summaries.firstOrNull { it.id == currentPending.instanceId }
+            if (pendingTarget != null && pendingTarget.status != InstanceStatus.PREPARING) {
+                pendingCommand = null
+            }
+        }
+
+        val (recLabel, recDetail) = hostPort.recommendationSummary()
+        val snapshot = WorkspaceSnapshot(
+            version = versionCounter.incrementAndGet(),
+            activeInstanceId = active?.id,
+            instances = summaries,
+            telemetry = telemetry,
+            theme = theme,
+            capabilities = capabilities,
+            lastError = lastError,
+            pendingCommand = pendingCommand,
+            recommendationLabel = recLabel,
+            recommendationDetail = recDetail,
+        )
+        lastSnapshot = snapshot
+        onSnapshotUpdated?.invoke(snapshot)
+        return snapshot
+    }
+
+    private fun buildThemeTokens(capabilities: HostCapabilities): ThemeTokens {
+        val systemDark = hostPort.isSystemDark()
+        val appTheme = themeStore.resolveForMode(systemDark)
+        val pureBlack = appTheme.isDark && themeStore.uiPureBlack()
+        val oe3 = Oe3Colors.resolve(appTheme, pureBlack = pureBlack)
+
+        val glassMode = when (themeStore.uiGlassMode()) {
+            "off" -> GlassModeValue.OFF
+            "always" -> GlassModeValue.ALWAYS
+            else -> GlassModeValue.AUTO
+        }
+        val legacyGlassOff = themeStore.uiGlassLevelKeyOrNull() == "none"
+        val deviceCapped = themeStore.uiGlassDeviceCap() == "l0"
+        val glassTier = when {
+            capabilities.reduceTransparency || capabilities.highContrast || capabilities.lowRamDevice ->
+                GlassTierValue.SOLID
+            glassMode == GlassModeValue.OFF -> GlassTierValue.SOLID
+            glassMode == GlassModeValue.AUTO && (legacyGlassOff || deviceCapped) -> GlassTierValue.SOLID
+            glassMode == GlassModeValue.ALWAYS -> GlassTierValue.FULL
+            themeStore.uiGlassLevel() == "ultra" -> GlassTierValue.FULL
+            else -> GlassTierValue.LIGHT
+        }
+
+        val modeValue = when (themeStore.mode()) {
+            ThemeStore.Mode.SYSTEM -> ThemeModeValue.SYSTEM
+            ThemeStore.Mode.LIGHT -> ThemeModeValue.LIGHT
+            ThemeStore.Mode.DARK -> ThemeModeValue.DARK
+            ThemeStore.Mode.FIXED -> ThemeModeValue.FIXED
+        }
+
+        return ThemeTokens(
+            themeId = appTheme.id,
+            mode = modeValue,
+            isDark = appTheme.isDark,
+            pureBlack = pureBlack,
+            glassMode = glassMode,
+            glassTier = glassTier,
+            navStyle = themeStore.uiNavStyle(),
+            fontChoice = themeStore.uiFontChoice(),
+            surfaceOpacityPercent = themeStore.uiSurfaceOpacityPercent().toLong(),
+            cornerRadiusDp = themeStore.cornerRadiusDp().toLong(),
+            textScaleMode = if (themeStore.textScaleMode() == OeTextScaleMode.Custom) "custom" else "follow_system",
+            textScalePercent = themeStore.textScalePercent().toLong(),
+            backgroundArgb = oe3.background.toLong() and 0xFFFFFFFFL,
+            surfaceArgb = oe3.surface.toLong() and 0xFFFFFFFFL,
+            surfaceRaisedArgb = oe3.surfaceRaised.toLong() and 0xFFFFFFFFL,
+            primaryArgb = oe3.primary.toLong() and 0xFFFFFFFFL,
+            accentArgb = oe3.accent.toLong() and 0xFFFFFFFFL,
+            textArgb = oe3.onSurface.toLong() and 0xFFFFFFFFL,
+            textDimArgb = oe3.onSurfaceVariant.toLong() and 0xFFFFFFFFL,
+            terminalBgArgb = appTheme.terminalBackground.toLong() and 0xFFFFFFFFL,
+            terminalFgArgb = appTheme.terminalForeground.toLong() and 0xFFFFFFFFL,
+        )
+    }
+
+    private fun findRecord(instanceId: String): HostInstanceRecord? =
+        hostPort.listInstances().firstOrNull { it.id == instanceId }
+
+    private fun deduplicatedResult(requestId: String) = CommandResult(
+        requestId = requestId,
+        status = CommandStatus.DEDUPLICATED,
+        resultingVersion = versionCounter.get(),
+        errorCode = "COMMAND_DEDUPLICATED",
+        message = "重复请求已忽略",
+        retryable = false,
+    )
+
+    private fun rejectedResult(requestId: String, code: String, message: String) = CommandResult(
+        requestId = requestId,
+        status = CommandStatus.REJECTED,
+        resultingVersion = versionCounter.get(),
+        errorCode = code,
+        message = message,
+        retryable = false,
+    )
+}

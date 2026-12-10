@@ -52,6 +52,15 @@ dependencyResolutionManagement {
         }
         google()
         mavenCentral()
+        // Project-local Flutter Add-to-App AAR Maven repo (compatible with FAIL_ON_PROJECT_REPOS).
+        maven {
+            name = "orchestellaFlutterRepo"
+            url = uri(rootDir.resolve("orchestella_flutter/build/host/outputs/repo"))
+        }
+        maven {
+            name = "flutterStorage"
+            url = uri("https://storage.googleapis.com/download.flutter.io")
+        }
     }
 }
 

@@ -1,0 +1,342 @@
+import 'package:flutter/foundation.dart';
+
+import '../bridge/orchestella_bridge.g.dart';
+import '../services/workspace_bridge_service.dart';
+
+/// Feedback state for the primary command contour arc.
+enum CommandFeedbackPhase { idle, pending, success, failure }
+
+@immutable
+class CommandFeedback {
+  const CommandFeedback({
+    required this.phase,
+    this.instanceId,
+    this.action,
+    this.message,
+    this.errorCode,
+  });
+
+  const CommandFeedback.idle()
+    : phase = CommandFeedbackPhase.idle,
+      instanceId = null,
+      action = null,
+      message = null,
+      errorCode = null;
+
+  final CommandFeedbackPhase phase;
+  final String? instanceId;
+  final String? action;
+  final String? message;
+  final String? errorCode;
+}
+
+/// Single Dart-side projection of Android-authoritative workspace state.
+///
+/// Enforces:
+/// - Monotonic [WorkspaceSnapshot.version] acceptance (stale snapshots dropped).
+/// - Request deduplication while an identical command is in-flight.
+/// - Honest status rendering (never optimistically paints starting as running).
+class WorkspaceRepository extends ChangeNotifier {
+  WorkspaceRepository({required WorkspaceBridgeService bridge})
+    : _bridge = bridge;
+
+  final WorkspaceBridgeService _bridge;
+
+  WorkspaceSnapshot? _snapshot;
+  WorkspaceSnapshot? get snapshot => _snapshot;
+
+  bool _loading = false;
+  bool get loading => _loading;
+
+  bool _bridgeDisconnected = false;
+  bool get bridgeDisconnected => _bridgeDisconnected;
+
+  String? _connectionError;
+  String? get connectionError => _connectionError;
+
+  CommandFeedback _commandFeedback = const CommandFeedback.idle();
+  CommandFeedback get commandFeedback => _commandFeedback;
+
+  int _requestSequence = 0;
+  final Set<String> _inFlightActionKeys = <String>{};
+  bool _attached = false;
+
+  Future<void> initialize() async {
+    if (!_attached) {
+      _bridge.attachCallbacks(
+        onSnapshot: _applySnapshot,
+        onCommandEvent: _handleCommandEvent,
+      );
+      _attached = true;
+    }
+    await loadInitialSnapshot();
+  }
+
+  Future<void> loadInitialSnapshot() async {
+    _loading = true;
+    notifyListeners();
+    try {
+      final snap = await _bridge.getWorkspaceSnapshot();
+      _bridgeDisconnected = false;
+      _connectionError = null;
+      _applySnapshot(snap, forceAccept: true);
+    } catch (e) {
+      _bridgeDisconnected = true;
+      _connectionError = '无法连接 Android 宿主状态源：$e';
+    } finally {
+      _loading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> refresh() async {
+    _loading = true;
+    notifyListeners();
+    try {
+      final snap = await _bridge.refreshWorkspace();
+      _bridgeDisconnected = false;
+      _connectionError = null;
+      _applySnapshot(snap, forceAccept: true);
+    } catch (e) {
+      _bridgeDisconnected = true;
+      _connectionError = '刷新宿主状态失败：$e';
+    } finally {
+      _loading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<CommandResult> selectActiveInstance(String instanceId) async {
+    final result = await _bridge.selectActiveInstance(instanceId);
+    if (result.status == CommandStatus.completed ||
+        result.status == CommandStatus.accepted) {
+      await refresh();
+    } else if (result.status == CommandStatus.failed ||
+        result.status == CommandStatus.rejected) {
+      _commandFeedback = CommandFeedback(
+        phase: CommandFeedbackPhase.failure,
+        instanceId: instanceId,
+        action: 'select',
+        message: result.message ?? '切换实例失败',
+        errorCode: result.errorCode,
+      );
+      notifyListeners();
+    }
+    return result;
+  }
+
+  Future<CommandResult> startInstance(String instanceId) => _dispatchCommand(
+    actionKey: 'start:$instanceId',
+    instanceId: instanceId,
+    action: 'start',
+    invoke: _bridge.startInstance,
+  );
+
+  Future<CommandResult> stopInstance(String instanceId, {bool force = false}) =>
+      _dispatchCommand(
+        actionKey: 'stop:$instanceId',
+        instanceId: instanceId,
+        action: force ? 'force_stop' : 'stop',
+        force: force,
+        invoke: _bridge.stopInstance,
+      );
+
+  Future<CommandResult> openTerminal(String instanceId) => _dispatchCommand(
+    actionKey: 'terminal:$instanceId',
+    instanceId: instanceId,
+    action: 'open_terminal',
+    invoke: _bridge.openTerminal,
+  );
+
+  Future<CommandResult> openDesktop(String instanceId) => _dispatchCommand(
+    actionKey: 'desktop:$instanceId',
+    instanceId: instanceId,
+    action: 'open_desktop',
+    invoke: _bridge.openDesktop,
+  );
+
+  Future<CommandResult> openLegacyRoute(String routeKey) async {
+    final result = await _bridge.openLegacyRoute(routeKey);
+    if (result.status == CommandStatus.failed ||
+        result.status == CommandStatus.rejected) {
+      _commandFeedback = CommandFeedback(
+        phase: CommandFeedbackPhase.failure,
+        action: 'route:$routeKey',
+        message: result.message ?? '无法打开旧版路由',
+        errorCode: result.errorCode,
+      );
+      notifyListeners();
+    }
+    return result;
+  }
+
+  Future<void> setThemeMode(ThemeModeValue mode) async {
+    try {
+      final snap = await _bridge.setThemeMode(mode);
+      _applySnapshot(snap, forceAccept: true);
+    } catch (e) {
+      _connectionError = '更新明暗模式失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setGlassMode(GlassModeValue mode) async {
+    try {
+      final snap = await _bridge.setGlassMode(mode);
+      _applySnapshot(snap, forceAccept: true);
+    } catch (e) {
+      _connectionError = '更新玻璃档位失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setPureBlack(bool enabled) async {
+    try {
+      final snap = await _bridge.setPureBlack(enabled);
+      _applySnapshot(snap, forceAccept: true);
+    } catch (e) {
+      _connectionError = '更新 OLED 纯黑失败：$e';
+      notifyListeners();
+    }
+  }
+
+  Future<ThemeExportResult> exportThemeJson() => _bridge.exportThemeJson();
+
+  Future<ThemeImportResult> importThemeJson(String jsonPayload) async {
+    final res = await _bridge.importThemeJson(jsonPayload);
+    if (res.applied) {
+      await refresh();
+    }
+    return res;
+  }
+
+  void clearCommandFeedback() {
+    if (_commandFeedback.phase != CommandFeedbackPhase.idle) {
+      _commandFeedback = const CommandFeedback.idle();
+      notifyListeners();
+    }
+  }
+
+  Future<CommandResult> _dispatchCommand({
+    required String actionKey,
+    required String instanceId,
+    required String action,
+    bool force = false,
+    required Future<CommandResult> Function(CommandRequest request) invoke,
+  }) async {
+    final currentVersion = _snapshot?.version ?? 0;
+    if (_inFlightActionKeys.contains(actionKey)) {
+      return CommandResult(
+        requestId: 'dedup-$actionKey',
+        status: CommandStatus.deduplicated,
+        resultingVersion: currentVersion,
+        errorCode: 'COMMAND_IN_FLIGHT',
+        message: '指令正在执行，已忽略重复触发',
+        retryable: false,
+      );
+    }
+
+    _inFlightActionKeys.add(actionKey);
+    final reqId = 'req-${++_requestSequence}-$action-$instanceId';
+    _commandFeedback = CommandFeedback(
+      phase: CommandFeedbackPhase.pending,
+      instanceId: instanceId,
+      action: action,
+      message: _pendingCopy(action),
+    );
+    notifyListeners();
+
+    try {
+      final result = await invoke(
+        CommandRequest(
+          requestId: reqId,
+          instanceId: instanceId,
+          expectedVersion: currentVersion,
+          force: force,
+        ),
+      );
+      _handleCommandEvent(result, instanceId: instanceId, action: action);
+      if (result.status == CommandStatus.accepted ||
+          result.status == CommandStatus.completed) {
+        // Pull fresh authoritative snapshot; never fabricate state locally.
+        try {
+          final fresh = await _bridge.refreshWorkspace();
+          _applySnapshot(fresh);
+        } catch (_) {
+          // Keep current state until host pushes next snapshot.
+        }
+      }
+      return result;
+    } finally {
+      _inFlightActionKeys.remove(actionKey);
+    }
+  }
+
+  void _applySnapshot(WorkspaceSnapshot incoming, {bool forceAccept = false}) {
+    final existing = _snapshot;
+    if (!forceAccept &&
+        existing != null &&
+        incoming.version < existing.version) {
+      return;
+    }
+    _snapshot = incoming;
+    _bridgeDisconnected = false;
+    _connectionError = null;
+    notifyListeners();
+  }
+
+  void _handleCommandEvent(
+    CommandResult result, {
+    String? instanceId,
+    String? action,
+  }) {
+    switch (result.status) {
+      case CommandStatus.completed:
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.success,
+          instanceId: instanceId ?? _commandFeedback.instanceId,
+          action: action ?? _commandFeedback.action,
+          message: result.message,
+        );
+      case CommandStatus.accepted:
+        // Command accepted by host (e.g. async launch): keep pending until
+        // host pushes real terminal/running or error snapshot.
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.pending,
+          instanceId: instanceId ?? _commandFeedback.instanceId,
+          action: action ?? _commandFeedback.action,
+          message: result.message ?? _pendingCopy(action ?? ''),
+        );
+      case CommandStatus.deduplicated:
+        break;
+      case CommandStatus.staleVersion:
+      case CommandStatus.rejected:
+      case CommandStatus.failed:
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.failure,
+          instanceId: instanceId ?? _commandFeedback.instanceId,
+          action: action ?? _commandFeedback.action,
+          message: result.message ?? '指令未完成',
+          errorCode: result.errorCode,
+        );
+    }
+    notifyListeners();
+  }
+
+  String _pendingCopy(String action) => switch (action) {
+    'start' => '已向宿主提交启动请求，等待实例就绪…',
+    'stop' || 'force_stop' => '已向宿主提交停止请求…',
+    'open_terminal' => '正在连接原生终端…',
+    'open_desktop' => '正在检查桌面入口策略…',
+    _ => '正在处理请求…',
+  };
+
+  @override
+  void dispose() {
+    if (_attached) {
+      _bridge.detachCallbacks();
+      _attached = false;
+    }
+    super.dispose();
+  }
+}
