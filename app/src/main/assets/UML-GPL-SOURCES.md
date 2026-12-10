@@ -97,6 +97,19 @@ release gate opens.
 | External-root launcher script | Project source | GPL-3.0-or-later | `research/uml-fastboot/initramfs/um-command.sh`, SHA-256 `761c9368e74ef42c1d302d5ec0b2da9738dc61c077d52786070acbf017668947` |
 | Alpine minirootfs baseline | 3.22.2 (aarch64) | Upstream Alpine package licenses (in archive apk database) | `https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz`, SHA-256 `6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489` (3,981,043 bytes; shipped as APK root resource `alpine-minirootfs-3.22.2-aarch64.tar.gz` and verified fail-closed at runtime) |
 
+The aarch64 BusyBox initramfs component above includes its bzip2 applet.
+The file-level notice is distinct from the BusyBox package-level license:
+
+- Upstream archive: `busybox-1.37.0.tar.bz2`, SHA-256
+  `3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4`.
+- Alpine packaging: `main/busybox` at aports commit
+  `2e97d754a30d558f15524b8e422303c8a96832df` (1.37.0-r20).
+- Archive member: `busybox-1.37.0/archival/libarchive/bz/LICENSE`, SHA-256
+  `b5a136ed67798e51fe2e0ca0b2a21cb01b904ff0c9f7d563a6292e276607e58f`.
+  Its unmodified bytes ship at `licenses/BusyBox-bzip2-LICENSE.txt` relative
+  to the APK assets directory; production of a complete source bundle remains
+  a separate obligation.
+
 The provisioner injects `/um-command.sh` (from `research/uml-fastboot/initramfs/um-command.sh`)
 into the extracted minirootfs tree; its complete source resides in this
 repository.

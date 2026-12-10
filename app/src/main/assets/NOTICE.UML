@@ -76,6 +76,10 @@ project's own scripts research/uml-fastboot/initramfs/init and
 research/uml-fastboot/initramfs/um-command.sh. The embedded decompressor is
 gzip only.
 
+The BusyBox bzip2 applet includes modified bzip2 1.0.4 code. Its upstream
+copyright notice, conditions and disclaimer are reproduced verbatim in
+licenses/BusyBox-bzip2-LICENSE.txt (relative to the APK assets directory).
+
 rootfs baseline (Alpine minirootfs)
 -----------------------------------
 The guest rootfs baseline is the official Alpine minirootfs 3.22.2 for
