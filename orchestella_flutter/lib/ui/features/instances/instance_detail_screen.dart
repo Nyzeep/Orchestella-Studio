@@ -16,6 +16,8 @@ enum _DetailSection { overview, hardware, network, diagnostics }
 /// `InstanceDetailActivity`, with hardware quota editor, SSH/port-forward CRUD,
 /// cold backup export, clone, state reset, and 2-step permanent delete.
 class InstanceDetailScreen extends StatefulWidget {
+  static const nativeFallbackError = '未能打开原生详情。你可以继续使用当前页面。';
+
   const InstanceDetailScreen({
     super.key,
     required this.instanceId,
@@ -112,6 +114,19 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
       _statusMessage = message;
       _statusIsError = isError;
     });
+  }
+
+  Future<void> _openNativeDetail() async {
+    final result = await widget.viewModel.openLegacyRoute(
+      'instance_detail:${widget.instanceId}',
+    );
+    if (!mounted) return;
+    if (result.status == CommandStatus.failed ||
+        result.status == CommandStatus.rejected) {
+      _setFeedback(InstanceDetailScreen.nativeFallbackError, isError: true);
+    } else if (_statusMessage == InstanceDetailScreen.nativeFallbackError) {
+      setState(() => _statusMessage = null);
+    }
   }
 
   Future<void> _saveHardware() async {
@@ -268,9 +283,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                         child: IconButton(
                           key: const ValueKey('instance_detail_legacy_btn'),
                           tooltip: '打开旧版原生详情页（退路）',
-                          onPressed: () => widget.viewModel.openLegacyRoute(
-                            'instance_detail:${widget.instanceId}',
-                          ),
+                          onPressed: _openNativeDetail,
                           icon: OrchestellaIcon(
                             OrchestellaIconAssets.icOeTools,
                             size: 18,

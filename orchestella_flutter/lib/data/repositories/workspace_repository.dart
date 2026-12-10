@@ -165,6 +165,12 @@ class WorkspaceRepository extends ChangeNotifier {
 
   Future<CommandResult> openLegacyRoute(String routeKey) async {
     final result = await _bridge.openLegacyRoute(routeKey);
+    // Detail surfaces own their feedback. Host diagnostics must not replace a
+    // pending instance operation or appear on the workstation after navigation.
+    if (routeKey == 'instance_detail' ||
+        routeKey.startsWith('instance_detail:')) {
+      return result;
+    }
     if (result.status == CommandStatus.failed ||
         result.status == CommandStatus.rejected) {
       _commandFeedback = CommandFeedback(
