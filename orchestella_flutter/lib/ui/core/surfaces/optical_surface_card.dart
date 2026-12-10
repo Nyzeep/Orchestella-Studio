@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../theme/optical_tokens.dart';
 
 /// Machined Precision Optical Workbench card surface with directional 1px
-/// specular top-left rim bevel and optional upper-right hero accent micro-dots.
+/// specular top-left rim bevel and optional, static directional light on the hero.
 class OpticalSurfaceCard extends StatelessWidget {
   const OpticalSurfaceCard({
     super.key,
@@ -26,13 +26,70 @@ class OpticalSurfaceCard extends StatelessWidget {
   final Color? backgroundColor;
   final bool hasBackdropArtwork;
 
+  // Keep label ink legible across the actual paint stack. The source bitmap
+  // can be arbitrary, so bound it with the two extremes after the real scrim.
+  static Color inkOnCard(
+    BuildContext context,
+    Color preferred, {
+    bool hero = false,
+  }) {
+    final theme = OpticalTheme.of(context);
+    if (OpticalTheme.plainSurfacesOf(context)) {
+      return OpticalThemeData.legibleOn(preferred, theme.surface);
+    }
+    final art = OpticalTheme.artworkOf(context, fallback: theme.hasWallpaper);
+    final fill = theme.effectiveCardSurface(hasBackdropArtwork: art);
+    final scrim = theme.background.withValues(
+      alpha: (theme.terminalScrimAlpha / 255.0).clamp(.32, .88),
+    );
+    final bases = [
+      theme.background,
+      if (art) Color.alphaBlend(scrim, Colors.white),
+      if (art) Color.alphaBlend(scrim, Colors.black),
+      if (!art && !theme.pureBlack)
+        Color.alphaBlend(
+          theme.primary.withValues(alpha: theme.isDark ? .065 : .055),
+          theme.background,
+        ),
+    ];
+    final highlight = Color.alphaBlend(
+      theme.primary.withValues(
+        alpha: theme.pureBlack ? .10 : (theme.isDark ? .16 : .10),
+      ),
+      fill,
+    );
+    final plates = [for (final base in bases) Color.alphaBlend(fill, base)];
+    if (hero) {
+      plates.addAll([
+        for (final base in bases)
+          Color.alphaBlend(highlight, Color.alphaBlend(fill, base)),
+      ]);
+    }
+    // Endpoint luminance bounds every intermediate scrim/gradient sample.
+    final worst = plates.reduce(
+      (a, b) => theme.isDark
+          ? (a.computeLuminance() >= b.computeLuminance() ? a : b)
+          : (a.computeLuminance() <= b.computeLuminance() ? a : b),
+    );
+    return OpticalThemeData.legibleOn(preferred, worst);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final radius = borderRadius ?? theme.cornerRadius;
-    final fill =
-        backgroundColor ??
-        theme.effectiveCardSurface(hasBackdropArtwork: hasBackdropArtwork);
+    final plain = OpticalTheme.plainSurfacesOf(context);
+    final fill = plain
+        ? (backgroundColor == null
+              ? theme.surface
+              : Color.alphaBlend(backgroundColor!, theme.surface))
+        : backgroundColor ??
+              theme.effectiveCardSurface(
+                hasBackdropArtwork: OpticalTheme.artworkOf(
+                  context,
+                  fallback: hasBackdropArtwork,
+                ),
+              );
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
@@ -40,11 +97,9 @@ class OpticalSurfaceCard extends StatelessWidget {
         painter: _OpticalCardPainter(
           fill: fill,
           primary: theme.primary,
-          ink: theme.text,
           isDark: theme.isDark,
           pureBlack: theme.pureBlack,
-          emphasized: emphasized,
-          heroHighlight: heroHighlight,
+          heroHighlight: heroHighlight && !plain,
         ),
         foregroundPainter: _OpticalDirectionalRimPainter(
           radius: radius,
@@ -63,19 +118,15 @@ class _OpticalCardPainter extends CustomPainter {
   const _OpticalCardPainter({
     required this.fill,
     required this.primary,
-    required this.ink,
     required this.isDark,
     required this.pureBlack,
-    required this.emphasized,
     required this.heroHighlight,
   });
 
   final Color fill;
   final Color primary;
-  final Color ink;
   final bool isDark;
   final bool pureBlack;
-  final bool emphasized;
   final bool heroHighlight;
 
   @override
@@ -99,48 +150,14 @@ class _OpticalCardPainter extends CustomPainter {
         colors: [highlightColor, fill.withValues(alpha: 0.0)],
       ).createShader(rect);
     canvas.drawRect(rect, lightPaint);
-
-    // Subtle precision micro-dot constellation in the upper-right halo.
-    const step = 12.0;
-    const baseDotRadius = 1.0;
-    final originX = size.width * 0.96;
-    final originY = size.height * 0.08;
-    final reach = math.max(size.width * 0.62, 1.0);
-    final peakAlpha = pureBlack ? 0.14 : (isDark ? 0.20 : 0.16);
-    final dotPaint = Paint()..style = PaintingStyle.fill;
-
-    for (var y = step * 0.6; y < size.height * 0.68; y += step) {
-      for (var x = size.width * 0.36; x < size.width - step * 0.4; x += step) {
-        final dist = math.sqrt(
-          (x - originX) * (x - originX) + (y - originY) * (y - originY),
-        );
-        final distNorm = dist / reach;
-        if (distNorm < 1.0) {
-          final falloff = (1.0 - distNorm) * (1.0 - distNorm);
-          final color = Color.lerp(
-            ink,
-            primary,
-            (1.0 - distNorm).clamp(0.0, 1.0),
-          )!;
-          dotPaint.color = color.withValues(alpha: peakAlpha * falloff);
-          canvas.drawCircle(
-            Offset(x, y),
-            baseDotRadius * (0.75 + 0.50 * falloff),
-            dotPaint,
-          );
-        }
-      }
-    }
   }
 
   @override
   bool shouldRepaint(covariant _OpticalCardPainter oldDelegate) =>
       oldDelegate.fill != fill ||
       oldDelegate.primary != primary ||
-      oldDelegate.ink != ink ||
       oldDelegate.isDark != isDark ||
       oldDelegate.pureBlack != pureBlack ||
-      oldDelegate.emphasized != emphasized ||
       oldDelegate.heroHighlight != heroHighlight;
 }
 

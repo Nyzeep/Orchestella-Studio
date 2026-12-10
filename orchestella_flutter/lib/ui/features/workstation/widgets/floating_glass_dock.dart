@@ -80,6 +80,7 @@ class FloatingGlassDock extends StatefulWidget {
 
 class _FloatingGlassDockState extends State<FloatingGlassDock> {
   late final List<FocusNode> _focusNodes;
+  final ScrollController _stripController = ScrollController();
 
   @override
   void initState() {
@@ -92,6 +93,7 @@ class _FloatingGlassDockState extends State<FloatingGlassDock> {
 
   @override
   void dispose() {
+    _stripController.dispose();
     for (final node in _focusNodes) {
       node.dispose();
     }
@@ -133,16 +135,35 @@ class _FloatingGlassDockState extends State<FloatingGlassDock> {
         }
 
         final Widget rowContent = useScrollStrip
-            ? SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < kWorkstationDockItems.length; i++) ...[
-                      if (i > 0) const SizedBox(width: 4),
-                      buildButton(i),
+            ? RawScrollbar(
+                key: const ValueKey('dock_scroll_hint'),
+                controller: _stripController,
+                thumbVisibility: true,
+                trackVisibility: true,
+                interactive: false,
+                thickness: 3,
+                radius: const Radius.circular(2),
+                thumbColor: theme.textDim,
+                trackColor: theme.surfaceRaised,
+                scrollbarOrientation: ScrollbarOrientation.bottom,
+                child: SingleChildScrollView(
+                  controller: _stripController,
+                  key: const ValueKey('dock_scroll_strip'),
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.only(bottom: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (
+                        var i = 0;
+                        i < kWorkstationDockItems.length;
+                        i++
+                      ) ...[
+                        if (i > 0) const SizedBox(width: 4),
+                        buildButton(i),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               )
             : Row(
@@ -206,16 +227,29 @@ class _DockActionButton extends StatefulWidget {
 class _DockActionButtonState extends State<_DockActionButton> {
   bool _focused = false;
 
+  void _reveal() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final scroll = Scrollable.maybeOf(context, axis: Axis.horizontal);
+      final box = context.findRenderObject();
+      if (scroll != null && box != null && box.attached) {
+        scroll.position.ensureVisible(
+          box,
+          alignment: 0.5,
+          duration: Duration.zero,
+        );
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
     // Matches after-v2 + Ref-10: refined primary pill in dark, crisp high-contrast anchor in light.
     final fg = widget.selected
-        ? (theme.isDark ? theme.primary : theme.primary)
-        : theme.textDim;
-    final bg = widget.selected
-        ? theme.primaryContainer.withValues(alpha: theme.isDark ? 0.90 : 0.95)
-        : Colors.transparent;
+        ? OpticalThemeData.legibleOn(theme.primary, theme.primaryContainer)
+        : OpticalThemeData.legibleOn(theme.textDim, theme.surfaceFloating);
+    final bg = widget.selected ? theme.primaryContainer : Colors.transparent;
 
     return Semantics(
       button: true,
@@ -223,12 +257,14 @@ class _DockActionButtonState extends State<_DockActionButton> {
       enabled: true,
       excludeSemantics: true,
       onTap: widget.onPressed,
+      onDidGainAccessibilityFocus: _reveal,
       label: widget.item.migratedToFlutter
           ? widget.item.label
           : '${widget.item.label}（旧版页面）',
       child: Focus(
         focusNode: widget.focusNode,
         onFocusChange: (value) {
+          if (value) _reveal();
           if (_focused != value) {
             setState(() => _focused = value);
           }

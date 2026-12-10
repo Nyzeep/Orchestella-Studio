@@ -35,10 +35,9 @@ void main() {
     expect(bridge.openTerminalCalls, ['inst-ubuntu']);
 
     // 2. Desktop entry stays honestly gated when DesktopEntryPolicy is closed
-    await tester.tap(find.byKey(const ValueKey('secondary_desktop_btn')));
-    await tester.pump();
-    expect(bridge.openDesktopCalls, ['inst-ubuntu']);
-    expect(find.textContaining('图形桌面公开入口尚未启用'), findsOneWidget);
+    expect(find.byKey(const ValueKey('secondary_desktop_btn')), findsNothing);
+    expect(find.textContaining('桌面入口未开放'), findsOneWidget);
+    expect(bridge.openDesktopCalls, isEmpty);
 
     // 3. Switch to stopped instance -> breathing rim stops immediately
     await tester.ensureVisible(

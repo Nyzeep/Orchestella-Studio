@@ -172,6 +172,8 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
 
         return OpticalTheme(
           data: theme,
+          preferPlainSurfaces: vm.highContrast || vm.reduceTransparency,
+          artworkVisible: vm.backdropMode == OpticalBackdropMode.wallpaper,
           child: ColoredBox(
             color: theme.background,
             child: Stack(
@@ -850,11 +852,10 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                 runSpacing: 8,
                 children: [
                   _ModeOptionChip(
-                    key: const ValueKey('backdrop_mode_dot_matrix'),
-                    label: '点阵微光',
-                    selected: vm.backdropMode == OpticalBackdropMode.dotMatrix,
-                    onTap: () =>
-                        vm.setBackdropMode(OpticalBackdropMode.dotMatrix),
+                    key: const ValueKey('backdrop_mode_tonal'),
+                    label: '柔和侧光',
+                    selected: vm.backdropMode == OpticalBackdropMode.tonal,
+                    onTap: () => vm.setBackdropMode(OpticalBackdropMode.tonal),
                   ),
                   _ModeOptionChip(
                     key: const ValueKey('backdrop_mode_solid'),
@@ -918,7 +919,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                       onPressed: hasWallpaperUri
                           ? () async {
                               await vm.clearBackgroundWallpaper();
-                              vm.setBackdropMode(OpticalBackdropMode.dotMatrix);
+                              vm.setBackdropMode(OpticalBackdropMode.tonal);
                               if (mounted) _setFeedback('已清除自定义壁纸');
                             }
                           : null,

@@ -15,8 +15,8 @@ import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
 
-const String _evidenceDir =
-    r'D:\Development project(开发项目)\Orchestella开发目录\evidence\w05\flutter-phase1.5\glass';
+String get _evidenceDir =>
+    "${Platform.environment['ORCHESTELLA_UI_EVIDENCE_DIR'] ?? 'build/ui-evidence'}/glass";
 
 void main() {
   setUpAll(() async {

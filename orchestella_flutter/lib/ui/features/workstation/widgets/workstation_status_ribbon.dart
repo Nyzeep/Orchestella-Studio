@@ -82,8 +82,17 @@ class WorkstationStatusRibbon extends StatelessWidget {
           fontSize: largeNarrow ? 16 : (compact ? 18 : 24),
           height: 1.15,
         );
+        final statusFill = isConnected
+            ? theme.surface
+            : Color.alphaBlend(
+                theme.statusError.withValues(alpha: .14),
+                theme.surface,
+              );
         final statusStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
-          color: !isConnected ? theme.statusError : theme.textDim,
+          color: OpticalThemeData.legibleOn(
+            isConnected ? theme.textDim : theme.statusError,
+            statusFill,
+          ),
           fontSize: largeNarrow ? 11 : 12.5,
           height: 1.2,
           fontFeatures: const [FontFeature.tabularFigures()],
@@ -95,9 +104,7 @@ class WorkstationStatusRibbon extends StatelessWidget {
             vertical: compact ? 5 : 7,
           ),
           decoration: BoxDecoration(
-            color: !isConnected
-                ? theme.statusError.withValues(alpha: 0.14)
-                : theme.surface.withValues(alpha: theme.isDark ? 0.88 : 0.92),
+            color: statusFill,
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
               color: !isConnected

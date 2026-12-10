@@ -109,7 +109,10 @@ class TelemetryMeterStrip extends StatelessWidget {
                     child: Text(
                       anyKnown ? '每 3 秒采样' : '等待采样',
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: theme.textDim,
+                        color: OpticalThemeData.legibleOn(
+                          theme.textDim,
+                          theme.surfaceRaised,
+                        ),
                         fontSize: 10.5,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
@@ -201,7 +204,7 @@ class _TelemetrySlot extends StatelessWidget {
                 child: Text(
                   label,
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: theme.textDim,
+                    color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
                     fontWeight: FontWeight.w600,
                   ),
                   softWrap: true,
@@ -236,7 +239,7 @@ class _TelemetrySlot extends StatelessWidget {
           Text(
             subText,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: theme.textDim,
+              color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
               fontSize: 11,
               fontFeatures: const [FontFeature.tabularFigures()],
             ),

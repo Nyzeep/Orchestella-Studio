@@ -419,7 +419,10 @@ class _OpticalGlassPaneState extends State<OpticalGlassPane> {
 
     final resolution = resolveOpticalGlassTier(
       requestedTier: requested,
-      reduceTransparency: host?.reduceTransparency ?? false,
+      reduceTransparency:
+          (host?.reduceTransparency ?? false) ||
+          (!(host?.highContrast ?? MediaQuery.highContrastOf(context)) &&
+              OpticalTheme.plainSurfacesOf(context)),
       highContrast: host?.highContrast ?? MediaQuery.highContrastOf(context),
       lowRamDevice: host?.lowRamDevice ?? false,
       shaderReady: shaderAndBackdropReady,
@@ -501,7 +504,7 @@ class _OpticalGlassPaneState extends State<OpticalGlassPane> {
       case OpticalGlassTier.solid:
         surface = DecoratedBox(
           decoration: BoxDecoration(
-            color: theme.surfaceFloating.withValues(alpha: 0.98),
+            color: theme.surfaceFloating,
             borderRadius: widget.borderRadius,
             border: Border.all(color: theme.rimBorder, width: 1.2),
             boxShadow: [

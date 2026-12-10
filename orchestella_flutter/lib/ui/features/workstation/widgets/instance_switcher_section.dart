@@ -49,13 +49,19 @@ class InstanceSwitcherSection extends StatelessWidget {
                   key: const ValueKey('workstation_all_instances_btn'),
                   onPressed: onOpenAllInstances,
                   style: TextButton.styleFrom(
-                    foregroundColor: theme.primary,
+                    foregroundColor: OpticalSurfaceCard.inkOnCard(
+                      context,
+                      theme.primary,
+                    ),
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
                   child: Text(
                     '查看全部 →',
                     style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: theme.primary,
+                      color: OpticalSurfaceCard.inkOnCard(
+                        context,
+                        theme.primary,
+                      ),
                       fontWeight: FontWeight.w600,
                       decoration: TextDecoration.none,
                     ),
@@ -141,7 +147,10 @@ class _InstanceRowTile extends StatelessWidget {
                     Text(
                       '$glyph $statusText · ${instance.engineLabel} · ${instance.cpuCores} vCPU',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: statusColor,
+                        color: OpticalThemeData.legibleOn(
+                          statusColor,
+                          theme.surfaceLow,
+                        ),
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                       softWrap: true,

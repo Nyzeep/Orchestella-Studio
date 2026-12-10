@@ -13,13 +13,15 @@ import '../workstation_view_model.dart';
 /// Single primary focus deck for the active Linux instance.
 ///
 /// Synthesizes Orchestella `after-v2` (authentic distro vector badge, vertical
-/// accent engine pill, active-theme primary radial highlight + micro-dots,
+/// accent engine pill, quiet directional light,
 /// asymmetric lavender CTA) with `Ref-08` directional optical surface depth.
 class PrimaryInstanceDeck extends StatelessWidget {
   const PrimaryInstanceDeck({
     super.key,
     required this.instance,
     required this.isTrulyRunning,
+    required this.desktopEntryAllowed,
+    required this.hostConnected,
     required this.commandFeedback,
     required this.reduceMotion,
     required this.onPrimaryAction,
@@ -33,6 +35,8 @@ class PrimaryInstanceDeck extends StatelessWidget {
 
   final InstanceSummary? instance;
   final bool isTrulyRunning;
+  final bool desktopEntryAllowed;
+  final bool hostConnected;
   final CommandFeedback commandFeedback;
   final bool reduceMotion;
   final VoidCallback onPrimaryAction;
@@ -52,6 +56,11 @@ class PrimaryInstanceDeck extends StatelessWidget {
       return _buildEmptyDeck(context, theme);
     }
 
+    final supportingInk = OpticalSurfaceCard.inkOnCard(
+      context,
+      theme.textDim,
+      hero: true,
+    );
     final statusColor = theme.statusColor(current.status);
     final statusText = instanceStatusLabel(current.status);
     final statusGlyph = instanceStatusGlyph(current.status);
@@ -62,12 +71,54 @@ class PrimaryInstanceDeck extends StatelessWidget {
         ? commandFeedback.phase
         : CommandFeedbackPhase.idle;
 
-    final primaryLabel = _primaryCtaLabel(current, arcPhase);
-    final primaryIconAsset = _primaryCtaIconAsset(current);
+    final pending = arcPhase == CommandFeedbackPhase.pending;
+    final resume =
+        hostConnected &&
+        current.status == InstanceStatus.running &&
+        current.canOpenTerminal;
+    final launch =
+        hostConnected &&
+        current.canLaunch &&
+        (current.status == InstanceStatus.stopped ||
+            current.status == InstanceStatus.suspended);
+    final transitioning =
+        hostConnected &&
+        (current.status == InstanceStatus.preparing ||
+            current.status == InstanceStatus.stopping);
+    final showDesktop =
+        hostConnected && desktopEntryAllowed && current.canOpenDesktop;
+    final inspect = !resume && !launch && !transitioning;
+    final desktopStatus = !hostConnected
+        ? '等待主机连接'
+        : !desktopEntryAllowed
+        ? '桌面入口未开放'
+        : showDesktop
+        ? '桌面可用'
+        : '桌面暂不可用';
+    final primaryLabel = pending
+        ? switch (commandFeedback.action) {
+            'start' => '启动请求已发出…',
+            'open_terminal' => '正在打开终端…',
+            _ => '处理中…',
+          }
+        : resume
+        ? '续接原生终端'
+        : launch
+        ? '启动实例'
+        : transitioning
+        ? instanceStatusLabel(current.status)
+        : '查看状态与诊断';
+    final primaryIconAsset = resume
+        ? OrchestellaIconAssets.icSymTerminal
+        : launch
+        ? OrchestellaIconAssets.icSymRocket
+        : OrchestellaIconAssets.icSymInfo;
 
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final tightVertical = compact || textScale >= 1.6;
-    final eyebrow = isTrulyRunning ? '继续上次会话' : '当前聚焦实例';
+    final eyebrow = isTrulyRunning
+        ? (tightVertical ? '当前会话' : '继续上次会话')
+        : (tightVertical ? '当前实例' : '当前聚焦实例');
 
     return OpticalBreathingRim(
       key: const ValueKey('primary_breathing_rim'),
@@ -93,7 +144,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
                   child: Text(
                     eyebrow,
                     style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: theme.textDim,
+                      color: supportingInk,
                       fontWeight: FontWeight.w500,
                     ),
                     softWrap: true,
@@ -146,7 +197,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
                         '${current.hostname} · ${current.cpuCores}\u00A0vCPU · '
                         '${_formatRamMb(current.ramMb)} · ${current.diskGb}\u00A0GB',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: theme.textDim,
+                          color: supportingInk,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                         softWrap: true,
@@ -159,7 +210,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
             SizedBox(height: tightVertical ? 8 : 12),
             _EngineIdentityBadge(
               engineLabel: current.engineLabel,
-              modeSuffix: current.canOpenDesktop ? '支持桌面' : '纯终端',
+              modeSuffix: desktopStatus,
               theme: theme,
             ),
             if (current.statusDetail != null &&
@@ -173,7 +224,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
                       current.status == InstanceStatus.error ||
                           current.status == InstanceStatus.disconnected
                       ? theme.statusError
-                      : theme.textDim,
+                      : supportingInk,
                 ),
                 softWrap: true,
               ),
@@ -199,11 +250,12 @@ class PrimaryInstanceDeck extends StatelessWidget {
             SizedBox(height: tightVertical ? 10 : 14),
             LayoutBuilder(
               builder: (context, constraints) {
-                final compactStack =
-                    constraints.maxWidth < 265 ||
-                    (constraints.maxWidth < 360 && textScale >= 1.5);
-
-                final primaryBtn = ContourSweepArc(
+                // Let the main action breathe. Stack utilities rather than
+                // shrinking Chinese type to squeeze equal buttons onto one row.
+                final stacked =
+                    constraints.maxWidth < (showDesktop ? 420 : 272) ||
+                    textScale >= 1.4;
+                final primary = ContourSweepArc(
                   key: const ValueKey('primary_contour_arc'),
                   phase: arcPhase,
                   arcColor: theme.accent,
@@ -211,129 +263,97 @@ class PrimaryInstanceDeck extends StatelessWidget {
                   errorColor: theme.statusError,
                   borderRadius: 16,
                   reduceMotion: reduceMotion,
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 50),
-                      child: FilledButton(
-                        key: const ValueKey('primary_cta_btn'),
-                        onPressed: onPrimaryAction,
-                        style: FilledButton.styleFrom(
-                          backgroundColor: theme.primary,
-                          foregroundColor: theme.onPrimary,
-                          padding: EdgeInsets.symmetric(
-                            horizontal: compactStack ? 16 : 12,
-                            vertical: 12,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
+                  child: FilledButton(
+                    key: const ValueKey('primary_cta_btn'),
+                    onPressed: pending || transitioning
+                        ? null
+                        : inspect
+                        ? onInspectDetails
+                        : onPrimaryAction,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(48, 56),
+                      foregroundColor: theme.onPrimary,
+                      backgroundColor: theme.primary,
+                      disabledForegroundColor: theme.text,
+                      disabledBackgroundColor: theme.surfaceRaised,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 9,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        OrchestellaIcon(
+                          primaryIconAsset,
+                          size: 20,
+                          color: pending || transitioning
+                              ? theme.text
+                              : theme.onPrimary,
+                        ),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            primaryLabel,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
-                        child: (!compactStack && textScale < 1.3)
-                            ? FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    OrchestellaIcon(
-                                      primaryIconAsset,
-                                      size: 19,
-                                      color: theme.onPrimary,
-                                    ),
-                                    const SizedBox(width: 7),
-                                    Text(
-                                      primaryLabel,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                      softWrap: false,
-                                      textAlign: TextAlign.center,
-                                    ),
-                                  ],
-                                ),
-                              )
-                            : Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  OrchestellaIcon(
-                                    primaryIconAsset,
-                                    size: 19,
-                                    color: theme.onPrimary,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Flexible(
-                                    child: Text(
-                                      primaryLabel,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                      softWrap: true,
-                                      textAlign: TextAlign.center,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                      ),
+                      ],
                     ),
                   ),
                 );
-
-                final secondaryControls = Wrap(
-                  spacing: 6,
-                  runSpacing: 8,
+                final utilities = Wrap(
+                  spacing: 4,
+                  runSpacing: 2,
                   children: [
-                    if (current.canStop)
-                      _SecondaryDeckButton(
+                    if (showDesktop)
+                      _UtilityAction(
+                        key: const ValueKey('secondary_desktop_btn'),
+                        label: '桌面',
+                        hint: '打开原生 Linux 桌面',
+                        asset: OrchestellaIconAssets.icSymDesktopWindows,
+                        onPressed: onDesktopAction,
+                      ),
+                    if (current.canStop && hostConnected)
+                      _UtilityAction(
                         key: const ValueKey('secondary_stop_btn'),
                         label: '停止',
-                        assetPath: OrchestellaIconAssets.icSymPowerSettingsNew,
-                        compactIconOnly: !compactStack,
-                        tooltip: '停止当前实例',
-                        onPressed: onStopAction,
+                        hint: '停止当前实例',
+                        asset: OrchestellaIconAssets.icSymPowerSettingsNew,
+                        onPressed: pending ? null : onStopAction,
                       ),
-                    _SecondaryDeckButton(
-                      key: const ValueKey('secondary_desktop_btn'),
-                      label: '桌面',
-                      assetPath: OrchestellaIconAssets.icSymDesktopWindows,
-                      compactIconOnly: !compactStack,
-                      enabled: current.canOpenDesktop,
-                      tooltip: current.canOpenDesktop
-                          ? '打开原生 Linux 桌面'
-                          : '图形桌面公开入口尚未启用或实例未运行',
-                      onPressed: onDesktopAction,
-                    ),
-                    _SecondaryDeckButton(
-                      key: const ValueKey('secondary_detail_btn'),
-                      label: '详情',
-                      assetPath: OrchestellaIconAssets.icSymTune,
-                      compactIconOnly: !compactStack,
-                      tooltip: '查看实例详情与操作',
-                      onPressed: onInspectDetails,
-                    ),
+                    if (!inspect)
+                      _UtilityAction(
+                        key: const ValueKey('secondary_detail_btn'),
+                        label: '详情',
+                        hint: '查看实例详情与操作',
+                        iconOnly: !stacked,
+                        asset: OrchestellaIconAssets.icSymInfo,
+                        onPressed: onInspectDetails,
+                      ),
                   ],
                 );
-
-                if (compactStack) {
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      primaryBtn,
-                      const SizedBox(height: 10),
-                      secondaryControls,
-                    ],
-                  );
-                }
-
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(child: primaryBtn),
-                    const SizedBox(width: 10),
-                    secondaryControls,
-                  ],
-                );
+                if (utilities.children.isEmpty) return primary;
+                return stacked
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          primary,
+                          const SizedBox(height: 4),
+                          utilities,
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Expanded(child: primary),
+                          const SizedBox(width: 8),
+                          utilities,
+                        ],
+                      );
               },
             ),
           ],
@@ -408,36 +428,6 @@ class PrimaryInstanceDeck extends StatelessWidget {
     );
   }
 
-  String _primaryCtaLabel(InstanceSummary item, CommandFeedbackPhase arcPhase) {
-    if (arcPhase == CommandFeedbackPhase.pending) {
-      return switch (commandFeedback.action) {
-        'start' => '启动请求已发出…',
-        'open_terminal' => '正在打开终端…',
-        _ => '处理中…',
-      };
-    }
-    if (item.status == InstanceStatus.running && item.canOpenTerminal) {
-      return '续接原生终端';
-    }
-    if (item.status == InstanceStatus.preparing) {
-      return '实例准备中';
-    }
-    if (item.canLaunch) {
-      return '启动实例';
-    }
-    return '查看状态与诊断';
-  }
-
-  String _primaryCtaIconAsset(InstanceSummary item) {
-    if (item.status == InstanceStatus.running && item.canOpenTerminal) {
-      return OrchestellaIconAssets.icSymTerminal;
-    }
-    if (item.canLaunch) {
-      return OrchestellaIconAssets.icSymRocket;
-    }
-    return OrchestellaIconAssets.icSymInfo;
-  }
-
   String _formatRamMb(int ramMb) {
     if (ramMb >= 1024) {
       final gb = ramMb / 1024.0;
@@ -462,23 +452,37 @@ class _StatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
+    final fill = Color.alphaBlend(
+      color.withValues(alpha: theme.isDark ? 0.16 : 0.12),
+      theme.surfaceRaised,
+    );
+    final ink = OpticalThemeData.legibleOn(theme.text, fill);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: Color.alphaBlend(
-          color.withValues(alpha: theme.isDark ? 0.16 : 0.12),
-          theme.surfaceRaised,
-        ),
+        color: fill,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
           color: color.withValues(alpha: theme.isDark ? 0.34 : 0.28),
           width: 1,
         ),
       ),
-      child: Text(
-        '$glyph $label',
+      child: Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: '$glyph ',
+              style: TextStyle(color: color),
+            ),
+            TextSpan(
+              text: label,
+              style: TextStyle(color: ink),
+            ),
+          ],
+        ),
+        semanticsLabel: label,
         style: Theme.of(context).textTheme.labelMedium
-            ?.copyWith(color: color, fontWeight: FontWeight.w700),
+            ?.copyWith(fontWeight: FontWeight.w700),
       ),
     );
   }
@@ -524,14 +528,20 @@ class _EngineIdentityBadge extends StatelessWidget {
                   TextSpan(
                     text: engineLabel,
                     style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: theme.text,
+                      color: OpticalThemeData.legibleOn(
+                        theme.text,
+                        theme.surfaceRaised,
+                      ),
                       fontWeight: FontWeight.w700,
                     ),
                   ),
                   TextSpan(
                     text: ' · $modeSuffix',
                     style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: theme.textDim,
+                      color: OpticalThemeData.legibleOn(
+                        theme.textDim,
+                        theme.surfaceRaised,
+                      ),
                       fontWeight: FontWeight.w500,
                     ),
                   ),
@@ -546,66 +556,57 @@ class _EngineIdentityBadge extends StatelessWidget {
   }
 }
 
-class _SecondaryDeckButton extends StatelessWidget {
-  const _SecondaryDeckButton({
+/// The quiet action may look small; the actual focus/press box never is.
+class _UtilityAction extends StatelessWidget {
+  const _UtilityAction({
     super.key,
     required this.label,
-    required this.assetPath,
+    required this.hint,
+    required this.asset,
     required this.onPressed,
-    this.compactIconOnly = false,
-    this.enabled = true,
-    this.tooltip,
+    this.iconOnly = false,
   });
 
   final String label;
-  final String assetPath;
-  final VoidCallback onPressed;
-  final bool compactIconOnly;
-  final bool enabled;
-  final String? tooltip;
+  final String hint;
+  final String asset;
+  final VoidCallback? onPressed;
+  final bool iconOnly;
 
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    final fg = enabled ? theme.text : theme.textDim;
-    final semanticLabel = tooltip ?? label;
-    final btn = ConstrainedBox(
-      constraints: const BoxConstraints(minWidth: 48, minHeight: 50),
-      child: OutlinedButton(
+    final style = TextButton.styleFrom(
+      padding: iconOnly
+          ? EdgeInsets.zero
+          : const EdgeInsets.symmetric(horizontal: 8),
+      minimumSize: const Size(48, 48),
+      foregroundColor: theme.text,
+      disabledForegroundColor: theme.textDim,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    );
+    return Tooltip(
+      message: hint,
+      excludeFromSemantics: true,
+      child: TextButton(
         onPressed: onPressed,
-        style: OutlinedButton.styleFrom(
-          foregroundColor: fg,
-          backgroundColor: theme.surfaceRaised,
-          side: BorderSide(color: theme.rimBorder, width: 1),
-          padding: compactIconOnly
-              ? EdgeInsets.zero
-              : const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          minimumSize: const Size(48, 50),
-          fixedSize: compactIconOnly ? const Size(48, 50) : null,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(15),
-          ),
-        ),
+        style: style,
         child: Semantics(
-          label: semanticLabel,
+          label: hint,
           excludeSemantics: true,
-          child: compactIconOnly
-              ? OrchestellaIcon(assetPath, size: 19, color: fg)
+          child: iconOnly
+              ? OrchestellaIcon(asset, size: 20, color: theme.textDim)
               : Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    OrchestellaIcon(assetPath, size: 17, color: fg),
+                    OrchestellaIcon(asset, size: 18, color: theme.textDim),
                     const SizedBox(width: 5),
-                    Text(label, softWrap: true),
+                    Text(label),
                   ],
                 ),
         ),
       ),
     );
-    if (tooltip != null) {
-      return Tooltip(message: tooltip!, excludeFromSemantics: true, child: btn);
-    }
-    return btn;
   }
 }
