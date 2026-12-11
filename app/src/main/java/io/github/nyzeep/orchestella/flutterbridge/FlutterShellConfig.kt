@@ -24,6 +24,14 @@ object FlutterShellConfig {
     const val ACTION_OPEN_FLUTTER_WORKSTATION =
         "io.github.nyzeep.orchestella.action.OPEN_FLUTTER_WORKSTATION"
 
+    private const val EXTRA_ACTION_LAUNCH_INSTANCE_ID = "action_launch_instance_id"
+    private const val EXTRA_QA_ENABLE_DESKTOP_ENTRY = "qa_enable_desktop_entry"
+    private const val EXTRA_QA_ENABLE_EXPERIMENTAL_ZRLE = "qa_enable_experimental_zrle"
+    private const val EXTRA_QA_FORCE_RAW_FALLBACK = "qa_force_raw_fallback"
+    private const val EXTRA_QA_OPEN_DESKTOP_INSTANCE_ID = "qa_open_desktop_instance_id"
+    private const val EXTRA_QA_LAUNCH_STANDALONE_UML_ALPINE = "qa_launch_standalone_uml_alpine"
+    private const val EXTRA_QA_LAUNCH_STANDALONE_UML_DEBIAN = "qa_launch_standalone_uml_debian"
+
     fun isEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_FLUTTER_WORKSTATION_ENABLED, DEFAULT_ENABLED)
 
@@ -49,13 +57,27 @@ object FlutterShellConfig {
     fun isRobolectricRuntime(): Boolean =
         "robolectric".equals(Build.FINGERPRINT, ignoreCase = true)
 
+    fun hasDirectLaunchExtra(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (!intent.getStringExtra(EXTRA_ACTION_LAUNCH_INSTANCE_ID).isNullOrBlank()) return true
+        if (intent.hasExtra(EXTRA_QA_ENABLE_DESKTOP_ENTRY)) return true
+        if (intent.hasExtra(EXTRA_QA_ENABLE_EXPERIMENTAL_ZRLE)) return true
+        if (intent.hasExtra(EXTRA_QA_FORCE_RAW_FALLBACK)) return true
+        if (!intent.getStringExtra(EXTRA_QA_OPEN_DESKTOP_INSTANCE_ID).isNullOrBlank()) return true
+        if (intent.getBooleanExtra(EXTRA_QA_LAUNCH_STANDALONE_UML_ALPINE, false)) return true
+        if (intent.getBooleanExtra(EXTRA_QA_LAUNCH_STANDALONE_UML_DEBIAN, false)) return true
+        return false
+    }
+
+    @JvmOverloads
     fun shouldRedirectFromMainActivity(
         prefs: SharedPreferences,
         forceLegacy: Boolean,
         hasLegacyRoute: Boolean,
         isRobolectric: Boolean,
+        hasDirectLaunchExtra: Boolean = false,
     ): Boolean {
-        if (forceLegacy || hasLegacyRoute) return false
+        if (forceLegacy || hasLegacyRoute || hasDirectLaunchExtra) return false
         if (isRobolectric && !prefs.contains(KEY_FLUTTER_WORKSTATION_ENABLED)) {
             return false
         }
@@ -65,6 +87,7 @@ object FlutterShellConfig {
     fun shouldRedirectFromMainActivity(context: Context, intent: Intent?): Boolean {
         val forceLegacy = intent?.getBooleanExtra(EXTRA_FORCE_LEGACY_SHELL, false) == true
         val hasLegacyRoute = !intent?.getStringExtra(EXTRA_LEGACY_ROUTE).isNullOrBlank()
+        val hasDirectLaunch = hasDirectLaunchExtra(intent)
         val prefs = context.applicationContext.getSharedPreferences(
             SettingsManager.PREFS_NAME,
             Context.MODE_PRIVATE,
@@ -74,6 +97,7 @@ object FlutterShellConfig {
             forceLegacy = forceLegacy,
             hasLegacyRoute = hasLegacyRoute,
             isRobolectric = isRobolectricRuntime(),
+            hasDirectLaunchExtra = hasDirectLaunch,
         )
     }
 }

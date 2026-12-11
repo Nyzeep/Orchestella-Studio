@@ -1,6 +1,10 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -12,7 +16,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
 
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35])
 class FlutterHostBridgeTest {
 
     private class InMemorySharedPreferences : SharedPreferences {
@@ -442,6 +450,41 @@ class FlutterHostBridgeTest {
             ),
         )
         assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun shouldRedirectFromMainActivityBypassesDirectLaunchAndQaExtrasButRedirectsPlainMain() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        FlutterShellConfig.setEnabled(context, true)
+
+        assertTrue(
+            "Plain ACTION_MAIN with no launch/QA extras must still redirect to Flutter",
+            FlutterShellConfig.shouldRedirectFromMainActivity(context, Intent(Intent.ACTION_MAIN)),
+        )
+        assertTrue(
+            "Blank action_launch_instance_id must not suppress Flutter redirect",
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                context,
+                Intent(Intent.ACTION_MAIN).putExtra("action_launch_instance_id", "   "),
+            ),
+        )
+
+        val directLaunchIntents = listOf(
+            "action_launch_instance_id" to Intent(Intent.ACTION_MAIN).putExtra("action_launch_instance_id", "inst-123"),
+            "qa_enable_desktop_entry=true" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_desktop_entry", true),
+            "qa_enable_desktop_entry=false" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_desktop_entry", false),
+            "qa_enable_experimental_zrle" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_experimental_zrle", true),
+            "qa_force_raw_fallback" to Intent(Intent.ACTION_MAIN).putExtra("qa_force_raw_fallback", true),
+            "qa_open_desktop_instance_id" to Intent(Intent.ACTION_MAIN).putExtra("qa_open_desktop_instance_id", "inst-123"),
+            "qa_launch_standalone_uml_alpine" to Intent(Intent.ACTION_MAIN).putExtra("qa_launch_standalone_uml_alpine", true),
+            "qa_launch_standalone_uml_debian" to Intent(Intent.ACTION_MAIN).putExtra("qa_launch_standalone_uml_debian", true),
+        )
+        for ((label, intent) in directLaunchIntents) {
+            assertFalse(
+                "Direct launch/QA extra '$label' must bypass Flutter redirect",
+                FlutterShellConfig.shouldRedirectFromMainActivity(context, intent),
+            )
+        }
     }
 
     @Test
