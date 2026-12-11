@@ -347,6 +347,9 @@ void main() {
             scrollController.jumpTo(scrollOffset);
           }
 
+          // Advance the widget clock past the host's content-change debounce.
+          // The real-time shader waits below do not advance fake timers.
+          await tester.pump(const Duration(milliseconds: 200));
           await tester.runAsync(() async {
             await hostController.ensureShaderLoaded();
             await Future<void>.delayed(const Duration(milliseconds: 50));

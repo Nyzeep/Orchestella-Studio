@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -99,6 +101,78 @@ void main() {
   });
 
   group('W05·09 Runtime host gate, persistence hook & hot-path fallback', () {
+    test('120 Hz gate distinguishes pipeline latency from a slow stage', () {
+      final controller = OrchestellaGlassHostController(frameBudgetMs: 1000 / 120);
+      addTearDown(controller.dispose);
+      void window(int build, int raster) {
+        final timing = ui.FrameTiming(
+          vsyncStart: 0,
+          buildStart: 8500,
+          buildFinish: 8500 + build,
+          rasterStart: 9000 + build,
+          rasterFinish: 9000 + build + raster,
+          rasterFinishWallTime: 9000 + build + raster,
+        );
+        controller.recordFrameTimings(List.filled(66, timing));
+      }
+
+      window(4800, 6500);
+      expect(controller.lastGateVerdict!.p90Ms, 6.5);
+      expect(controller.frameBudgetDowngraded, isFalse);
+      window(12000, 3100);
+      expect(controller.frameBudgetDowngraded, isTrue);
+      controller.resetFrameBudgetDowngrade();
+      window(3100, 12000);
+      expect(controller.frameBudgetDowngraded, isTrue);
+    });
+
+    testWidgets(
+      'S3 coalesces five tab changes and captures only the settled backdrop',
+      (tester) async {
+        final controller = OrchestellaGlassHostController();
+        addTearDown(controller.dispose);
+        Future<void> show(int version, {bool highContrast = false}) =>
+            tester.pumpWidget(
+              MaterialApp(
+                home: OrchestellaGlassHost(
+                  controller: controller,
+                  autoAttachFrameMetrics: false,
+                  contentVersion: version,
+                  highContrast: highContrast,
+                  backdrop: ColoredBox(color: Color(0xff001100 + version)),
+                  overlay: const SizedBox.shrink(),
+                ),
+              ),
+            );
+        await show(0);
+        await tester.pumpAndSettle();
+        final initial = controller.captureCount;
+        expect(initial, greaterThan(0));
+        final original = controller.backdropImage;
+        for (final tab in [1, 2, 3, 4, 0]) {
+          await show(tab);
+          await tester.pump(const Duration(milliseconds: 80));
+          expect(controller.captureCount, initial);
+          expect(controller.backdropImage, same(original));
+        }
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pumpAndSettle();
+        expect(controller.captureCount, initial + 1);
+        expect(controller.backdropImage, isNot(same(original)));
+        await show(1);
+        await show(1, highContrast: true);
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(controller.captureCount, initial + 1);
+        await show(1);
+        await tester.pumpAndSettle();
+        expect(controller.captureCount, initial + 2);
+        await show(2);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(controller.captureCount, initial + 2);
+      },
+    );
+
     testWidgets(
       'controller invokes onDeviceCapDowngraded once, releases backdrop, and forces Solid frame_budget_exceeded',
       (tester) async {

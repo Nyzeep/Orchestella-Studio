@@ -76,8 +76,13 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         _hostController.latchFrameBudgetDowngrade();
       }
     } else {
+      final refreshRate =
+          WidgetsBinding.instance.platformDispatcher.implicitView?.display.refreshRate;
       _hostController = OrchestellaGlassHostController(
         requestedTier: widget.viewModel.requestedGlassTier,
+        frameBudgetMs: refreshRate != null && refreshRate.isFinite && refreshRate > 0
+            ? 1000 / refreshRate
+            : 16.67,
         initialFrameBudgetDowngraded:
             widget.viewModel.glassFrameBudgetDowngraded,
         onDeviceCapDowngraded: widget.viewModel.recordGlassDeviceCapDowngrade,
@@ -353,11 +358,12 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                 : (textScale >= 1.5 ? 76.0 : 88.0)) +
                             safePadding.bottom;
 
-                        final contentVersion =
-                            (snap?.version ?? 0) * 100 +
-                            vm.backdropMode.index * 10 +
-                            vm.activeTab.hashCode % 10 +
-                            vm.wallpaperBlurSigma.round();
+                        final contentVersion = (
+                          snap?.version,
+                          vm.backdropMode,
+                          vm.activeTab,
+                          vm.wallpaperBlurSigma.round(),
+                        );
 
                         final Widget tabBody = switch (vm.activeTab) {
                           'instances' => InstancesScreen(
