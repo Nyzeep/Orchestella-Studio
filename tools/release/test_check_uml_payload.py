@@ -484,8 +484,10 @@ class FullpkgSmokeTest(unittest.TestCase):
 
     # --- W3-05 (R-05) release attribution closure gate -------------------------
 
-    def test_fullpkg_passes_and_surfaces_open_items_from_real_notice(self) -> None:
-        apk = self._apk(self._fullpkg_entries())
+    def test_fullpkg_passes_and_surfaces_open_items(self) -> None:
+        entries = self._fullpkg_entries()
+        entries[NOTICE_UML_ENTRY] += b"\nOPEN: cross-path fixture.\nOPEN: attribution fixture.\nOPEN: source fixture.\n"
+        apk = self._apk(entries)
         result = gate.check_apk(apk, False, True)
         self.assertEqual("ok", result.status)
         self.assertEqual([], result.problems)
@@ -501,7 +503,6 @@ class FullpkgSmokeTest(unittest.TestCase):
 
     def test_require_attribution_closed_passes_with_closed_notice_and_companion_records(self) -> None:
         entries = self._fullpkg_entries()
-        entries[NOTICE_UML_ENTRY] = CLOSED_NOTICE_UML
         entries[UML_BUILD_INPUTS_ENTRY] = UML_BUILD_INPUTS_ASSET.read_bytes()
         entries[UML_GPL_SOURCES_ENTRY] = UML_GPL_SOURCES_ASSET.read_bytes()
         apk = self._apk(entries)
@@ -527,8 +528,9 @@ class FullpkgSmokeTest(unittest.TestCase):
         self.assertTrue(payload["require_release_attribution_closed"])
         self.assertEqual([], payload["notice_open_items"])
 
-    def test_require_attribution_closed_fails_on_real_notice_open_items(self) -> None:
+    def test_require_attribution_closed_fails_on_open_items(self) -> None:
         entries = self._fullpkg_entries()
+        entries[NOTICE_UML_ENTRY] += b"\nOPEN: cross-path fixture.\nOPEN: attribution fixture.\nOPEN: source fixture.\n"
         entries[UML_BUILD_INPUTS_ENTRY] = UML_BUILD_INPUTS_ASSET.read_bytes()
         entries[UML_GPL_SOURCES_ENTRY] = UML_GPL_SOURCES_ASSET.read_bytes()
         apk = self._apk(entries)
@@ -621,15 +623,10 @@ class NoticeUmlDeclarationTest(unittest.TestCase):
         declared_gpu = gate.parse_notice_uml_gpu_entries(text)
         self.assertEqual({LIB + "libuml_vk_host.so"}, declared_gpu)
 
-    def test_real_repo_notice_surfaces_expected_open_items_without_spillover(self) -> None:
+    def test_real_repo_notice_has_no_open_items(self) -> None:
         text = NOTICE_UML_ASSET.read_text(encoding="utf-8")
         items = gate.find_notice_uml_open_items(text)
-        self.assertEqual(3, len(items))
-        self.assertIn("linux-fast", items[0])
-        self.assertNotIn("Configuration delivery", items[0])
-        self.assertIn("licensing-attribution", items[1])
-        self.assertIn("corresponding-source", items[2])
-        self.assertNotIn("Upgrade discipline", items[2])
+        self.assertEqual([], items)
 
     def test_find_notice_uml_open_items_handles_closed_consecutive_and_bare_markers(self) -> None:
         self.assertEqual([], gate.find_notice_uml_open_items(CLOSED_NOTICE_UML.decode("utf-8")))

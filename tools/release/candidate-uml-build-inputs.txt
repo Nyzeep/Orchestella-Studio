@@ -1,10 +1,10 @@
-# candidate-uml-build-inputs.txt (W05-13 candidate receipt for current HEAD; historical 2026-11-24 app/src/main/assets/UML-BUILD-INPUTS kept untouched)
+# candidate-uml-build-inputs.txt (Orchestella Studio W06-06 candidate)
 # Machine-readable build-input record for the shipped UML engine components.
 # Every field records the verified pin from UmlKernelAssets.FastProfile.PIN_MANIFEST,
 # app/build.gradle.kts (umlNetHelperPins), research/uml-fastboot/manifest.md,
 # and app/src/main/cpp/CMakeLists.txt. No local host paths or sensitive data.
 schema=uml-build-inputs-1
-date_utc=2026-11-24
+date_utc=2026-12-11
 component_id=uml-fast-profile-arm64
 # UML kernel upstream fork & tag pins (GPL-2.0)
 uml_kernel_fork=Raymer8639/linux-um-arm64
@@ -15,7 +15,7 @@ uml_kernel_version=7.2.0-rc4
 uml_kernel_source_tarball_sha256=08578a494412125dfc6b8f203e984b68d20e313173319d6a6c115e2875e0116c
 uml_kernel_license=GPL-2.0-only
 # Build environment & toolchain pins (ARM64 UP fast profile)
-builder_image=u1-build:24.04
+builder_environment=WSL2
 builder_os=Ubuntu-24.04
 builder_host_gcc=13.3.0
 builder_host_make=4.3
@@ -30,9 +30,11 @@ source_date_epoch=0
 kbuild_build_timestamp=Thu Jan 1 00:00:00 UTC 1970
 kbuild_build_user=orchestella
 kbuild_build_host=u1-fastboot
+kbuild_build_version=1
+initramfs_source=orchestella-initramfs-fast.cpio
 # Build entrypoints, stub relink recipe, and kernel configuration inputs
 build_entrypoint=research/uml-fastboot/build-fast.sh
-build_entrypoint_sha256=adea5c3fdf0c09cbb04ce6f1b30ab65cc45b1ada4c89615b510c4823cb13703c
+build_entrypoint_sha256=b857ac54fb6260d84918ecbd58d101058505458fd969a49a0bc5668426f2bce8
 stub_16k_recipe=research/uml-kernel-build/build-stub-16k.sh
 stub_16k_recipe_sha256=522bb30c160bde38c024efb72a77b37bdb0812546a499503112342798e3fb508
 stub_16k_ldflags=-Wl,--no-rosegment -static -Wl,-z,max-page-size=16384
@@ -42,7 +44,7 @@ fast_defconfig=research/uml-fastboot/defconfig-fast
 fast_defconfig_sha256=863de65f04ab18d141f98867b3cf20591e88acf57f3a3cc4d2e8ea416d0bd26e
 fast_defconfig_fragment=research/uml-fastboot/defconfig-fast.fragment
 fast_defconfig_fragment_sha256=58487196e5cba7d576058ef141007ca5e8530b80329480b57d72d0ad43e881e5
-kernel_config_sha256=8b854fe2d9dd9f19328a9ac6ce755b283a4523d74a8b55dfaa82e46f07fe6051
+kernel_config_sha256=aceb44805b2628fa480463a74b8cb38e731f4e091e25bbcf3203b628f2f567c5
 kernel_noinitrd_config_sha256=863de65f04ab18d141f98867b3cf20591e88acf57f3a3cc4d2e8ea416d0bd26e
 elf_16kb_check_script=research/uml-kernel-build/check-16kb-kernel.sh
 elf_16kb_check_script_sha256=b092ed24a34e31a180ea1d2b56bb42c51c1fc4baf4c015f166cf397950da6829
@@ -63,16 +65,18 @@ busybox_static_x86_64_bin_sha256=a477b4c1b332bb9b5d926dbfc75e0efc9b53193708d8be8
 pin_registry=app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java
 uml_kernel_artifact=linux-fast
 uml_kernel_apk_entry=lib/arm64-v8a/libuml_kernel.so
-uml_kernel_sha256=21e1c3f97269a831fa8bab5fd3ff0e8a0e9edc59554d17cce34913924f584389
+uml_kernel_sha256=2ff3437173811020dc96198624474411ec57478815e15eafcb012a9725ddf8c9
 uml_kernel_size=9517760
 uml_kernel_noinitrd_artifact=linux-fast-noinitrd
-uml_kernel_noinitrd_sha256=a5efce2b9197071a2db89735e247fa3cf548644b7d036ea99bf688b14eff17fb
+uml_kernel_noinitrd_sha256=472c4510c5e25365024f8ccf6630ddc5498effbf69effec494df31c6518d4554
 uml_kernel_noinitrd_size=8862400
 uml_stub_artifact=stub_exe
 uml_stub_apk_entry=lib/arm64-v8a/libuml_stub.so
 uml_stub_sha256=87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12
 uml_stub_size=2056
-uml_stub_license_status=GPL-3.0-or-later-current-practice-OPEN-final-ruling
+uml_stub_license=GPL-2.0-only
+uml_stub_source=arch/um/kernel/skas/stub_exe.c
+uml_stub_link_inputs=stub_exe.o,-nostdlib
 uml_initramfs_artifact=initramfs.cpio.gz
 uml_initramfs_sha256=7523c9a20b956a3104d04540559422a7b566ef630a592c9d4ca8fdb2e5bd8381
 uml_initramfs_size=661899
@@ -89,12 +93,15 @@ rootfs_size=3981043
 net_helper_fork=passt-android
 net_helper_fork_tag=v0.2.0
 net_helper_fork_commits=25f9c1f+1a0c657
+net_helper_source_commit=1a0c657f830fac95045c0ee1dcd0c8ddfa708e1d
 net_helper_pin_source=app/build.gradle.kts
 net_helper_patch=umnet.c loopback-only inbound forward -t 127.0.0.1/3632
+net_helper_rebuild=research/uml-kernel-build/rebuild-net-helpers.sh
 net_helper_build_target=aarch64-linux-android30-static-16kb
 uml_net_artifact=umnet_bionic
 uml_net_apk_entry=lib/arm64-v8a/libuml_net.so
 uml_net_sha256=858efb9b9e5ae6ba17207b93079bf7794283c954aa5d95e7ec458fc87d6367ae
+uml_net_license=GPL-2.0-only
 uml_passt_artifact=passt_bionic
 uml_passt_apk_entry=lib/arm64-v8a/libuml_passt.so
 uml_passt_sha256=f42171416bc1e0d78029fd16cf3ec3cff53b642a62246b4507c1464fabf6f9f9
@@ -123,10 +130,12 @@ net_helper_manifest_entry=assets/uml-net-helper-v1.sha256
 notice_asset=app/src/main/assets/NOTICE.UML
 gpl_sources_asset=app/src/main/assets/UML-GPL-SOURCES.md
 written_offer_source=guest-assets/SOURCE-OFFER.txt
-# Remaining pre-release closure items (mirrored in NOTICE.UML OPEN: markers)
-open_item_linux_fast_cross_path=OPEN: linux-fast embedded-initramfs digest differed across build paths (572c3433 vs pinned 21e1c3f9); container-build pin governs until cross-path variance is closed
-open_item_stub_exe_licensing=OPEN: final licensing-attribution ruling for libuml_stub.so (stub_exe) reserved to project licensing decision record
-open_item_release_source_bundle=OPEN: one-to-one release corresponding-source tarball packaging and public release-tag channel deferred to Release Maintainer at public release time
+# Corresponding-source inventory and public release verification
+corresponding_source_manifest=tools/release/uml_corresponding_source_manifest.json
+corresponding_source_packager=tools/release/uml_corresponding_source.py
+uml_kernel_source_git_tree=bade2e924e48a309301d01369f934ef530321877
+uml_kernel_release_source_archive=linux-um-arm64-source-169b17ff.tar.gz
+uml_kernel_release_source_archive_sha256=c1e9a83f7d8aff73113f33670b456375537b2630a26e903d4e3cff20f758a2cc
 # Full-profile ARM64 SMP optional QA products (W01-02, UmlKernelAssets.FullProfile.PIN_MANIFEST)
 full_profile_id=full-smp-arm64
 full_profile_entrypoint=research/uml-full/build-full.sh
@@ -149,6 +158,7 @@ full_profile_stub_artifact=stub_exe_full
 full_profile_stub_apk_entry=lib/arm64-v8a/libuml_stub_full.so
 full_profile_stub_sha256=87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12
 full_profile_stub_size=2056
+full_profile_stub_license=GPL-2.0-only
 full_profile_initramfs_artifact=initramfs-full.cpio.gz
 full_profile_initramfs_sha256=ee1b03084b60eb846a3d1a2fd854904af9a4cd0fb3446ebbc5140439f4da7496
 full_profile_initramfs_size=662027

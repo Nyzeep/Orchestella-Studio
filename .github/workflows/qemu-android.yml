@@ -297,21 +297,22 @@ jobs:
           set -euo pipefail
           cd repo
           PRODUCER_COMMIT=8859234a7cd922d4a99385874d1638f31e20c518
+          PRODUCER_DIR="$RUNNER_TEMP/qemu-guest-assets-producer"
           git fetch --no-tags --depth 1 origin "$PRODUCER_COMMIT"
           [[ "$(git rev-parse FETCH_HEAD)" == "$PRODUCER_COMMIT" ]] || { echo "FAIL producer commit fetch"; exit 1; }
-          git worktree add --detach /workspace-ga "$PRODUCER_COMMIT"
-          [[ "$(git -C /workspace-ga rev-parse HEAD)" == "$PRODUCER_COMMIT" ]] || { echo "FAIL producer checkout"; exit 1; }
-          bash /workspace-ga/guest-assets/run-in-builder.sh reproducibility \
+          git worktree add --detach "$PRODUCER_DIR" "$PRODUCER_COMMIT"
+          [[ "$(git -C "$PRODUCER_DIR" rev-parse HEAD)" == "$PRODUCER_COMMIT" ]] || { echo "FAIL producer checkout"; exit 1; }
+          bash "$PRODUCER_DIR/guest-assets/run-in-builder.sh" reproducibility \
             || { echo "FAIL producer determinism gate (two-build reproducibility)"; exit 1; }
-          bash /workspace-ga/guest-assets/run-in-builder.sh build \
+          bash "$PRODUCER_DIR/guest-assets/run-in-builder.sh" build \
             || { echo "FAIL producer build"; exit 1; }
-          echo "d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5  /workspace-ga/guest-assets/out/Image" | sha256sum --check --status \
+          echo "d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5  $PRODUCER_DIR/guest-assets/out/Image" | sha256sum --check --status \
             || { echo "FAIL base Image digest != Ticket 25 historical anchor"; exit 1; }
-          echo "92766a6f927124d8046348fc4622aa93a842b3eccc279c6ae913f97d8313d7ec  /workspace-ga/guest-assets/out/initramfs.cpio.gz" | sha256sum --check --status \
+          echo "92766a6f927124d8046348fc4622aa93a842b3eccc279c6ae913f97d8313d7ec  $PRODUCER_DIR/guest-assets/out/initramfs.cpio.gz" | sha256sum --check --status \
             || { echo "FAIL base initramfs digest != Ticket 25 historical anchor"; exit 1; }
-          [[ "$(stat -c %s /workspace-ga/guest-assets/out/Image)" == "52070912" ]] \
+          [[ "$(stat -c %s "$PRODUCER_DIR/guest-assets/out/Image")" == "52070912" ]] \
             || { echo "FAIL base Image size != 52070912"; exit 1; }
-          [[ "$(stat -c %s /workspace-ga/guest-assets/out/initramfs.cpio.gz)" == "1091309" ]] \
+          [[ "$(stat -c %s "$PRODUCER_DIR/guest-assets/out/initramfs.cpio.gz")" == "1091309" ]] \
             || { echo "FAIL base initramfs size != 1091309"; exit 1; }
           echo "GA_BASE_REBUILD_OK"
       - name: Apply Ticket 26 four-member consumer (two clean rounds)
@@ -322,12 +323,13 @@ jobs:
           L=tools/qemu-android/qemu-jni.lock
           BIMG=$(grep '^builder_image=' "$L" | cut -d= -f2-)
           test -n "$BIMG" || { echo "FAIL missing builder image pin"; exit 1; }
+          PRODUCER_DIR="$RUNNER_TEMP/qemu-guest-assets-producer"
           mkdir -p /tmp/ga-cache /tmp/ga-round2
           run_consumer() {
             local round="$1" outdir="$2" workroot="$3"
             docker run --rm --user 0:0 --platform linux/amd64 \
               -v "$PWD:/workspace" \
-              -v /workspace-ga/guest-assets/out:/base-out:ro \
+              -v "$PRODUCER_DIR/guest-assets/out:/base-out:ro" \
               -v /tmp/ga-cache:/cache \
               -v "$outdir:/out-root" \
               -v "$workroot:/work-root" \

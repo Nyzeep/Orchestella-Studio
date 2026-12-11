@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Verify a release APK or a release metadata fixture.
 
-The APK mode is the release gate: it reads applicationId/versionName with
-aapt2, requires a signer whose certificate is not the Android debug key, and
-prints the APK SHA-256. The metadata mode exists only for deterministic tests
+The APK mode reads applicationId/versionName with aapt2, verifies the APK
+signature, and matches a single signer to the public release certificate in
+the bundle manifest. The metadata mode exists only for deterministic tests
 and fixtures; it never replaces the aapt2/apksigner checks in CI.
 
 Exit status is 0 only when every check passes.
@@ -27,6 +27,8 @@ RELEASE_VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:preview|bet
 INTERNAL_MARKERS = ("dev", "qa", "dirty")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 DEBUG_CERT_MARKER = "CN=Android Debug"
+RELEASE_BUNDLE_MANIFEST = Path(__file__).with_name("release_bundle_manifest.json")
+SIGNER_FIELD = re.compile(r"^Signer #([1-9][0-9]*) certificate (DN|SHA-256 digest):\s*(.*)$")
 PACKAGE_LINE = re.compile(
     r"^package:\s+name='([^']+)'\s+versionCode='([^']*)'\s+versionName='([^']*)'",
     re.MULTILINE,
@@ -99,6 +101,13 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def load_release_certificate_sha256(manifest: Path = RELEASE_BUNDLE_MANIFEST) -> str:
+    digest = load_metadata(manifest).get("release_signing_certificate_sha256")
+    if not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+        raise ValueError("release bundle manifest is missing a valid release_signing_certificate_sha256")
+    return digest
+
+
 def find_android_tool(name: str, explicit: Optional[str]) -> str:
     if explicit:
         return explicit
@@ -111,8 +120,9 @@ def find_android_tool(name: str, explicit: Optional[str]) -> str:
             def version_key(path: Path) -> list[int]:
                 return [int(part) for part in re.findall(r"\d+", path.parent.name)]
 
+            filenames = (name + ".exe", name + ".bat") if os.name == "nt" else (name,)
             candidates = sorted(
-                (path / name for path in build_tools.iterdir() if path.is_dir()),
+                (path / filename for path in build_tools.iterdir() if path.is_dir() for filename in filenames),
                 key=version_key,
                 reverse=True,
             )
@@ -149,28 +159,18 @@ def parse_badging(output: str) -> tuple[str, str, str]:
 
 
 def parse_certificates(output: str) -> list[dict[str, str]]:
-    """Parse all signer certificate DN and SHA-256 digests from apksigner output."""
-    signers: list[dict[str, str]] = []
-    current: dict[str, str] = {}
+    """Read numbered APK signers from apksigner, excluding Source Stamp metadata."""
+    signers: dict[int, dict[str, str]] = {}
     for line in output.splitlines():
-        if "certificate DN:" in line:
-            dn = line.split("certificate DN:", 1)[1].strip()
-            if current.get("dn") or (current.get("cert_sha256") and "dn" in current):
-                signers.append(current)
-                current = {}
-            current["dn"] = dn
-        elif "certificate SHA-256 digest:" in line:
-            sha = line.split("certificate SHA-256 digest:", 1)[1].strip().lower()
-            current["cert_sha256"] = sha
-            if "dn" in current:
-                signers.append(current)
-                current = {}
-    if current:
-        signers.append(current)
-    for item in signers:
-        item.setdefault("dn", "")
-        item.setdefault("cert_sha256", "")
-    return signers
+        match = SIGNER_FIELD.fullmatch(line)
+        if match:
+            number, field, value = match.groups()
+            signer = signers.setdefault(int(number), {"dn": "", "cert_sha256": ""})
+            if field == "DN":
+                signer["dn"] = value.strip()
+            else:
+                signer["cert_sha256"] = value.strip().lower()
+    return [signers[number] for number in sorted(signers)]
 
 
 def parse_certificate(output: str) -> str:
@@ -215,14 +215,20 @@ def verify_apk(
     try:
         certificates = run([find_android_tool("apksigner", apksigner), "verify", "--print-certs", str(apk)])
         parsed_certs = parse_certificates(certificates)
-        certificate = parsed_certs[0]["dn"] if parsed_certs else ""
-        details["certificateDn"] = certificate
         if not parsed_certs:
             errors.extend(validate_certificate(""))
         else:
-            for item in parsed_certs:
-                errors.extend(validate_certificate(item["dn"]))
-    except (OSError, RuntimeError) as failure:
+            for signer in parsed_certs:
+                errors.extend(validate_certificate(signer["dn"]))
+            if len(parsed_certs) != 1:
+                errors.append("release APK must have exactly one signer")
+            else:
+                details["certificateDn"] = parsed_certs[0]["dn"]
+                digest = parsed_certs[0]["cert_sha256"]
+                details["certificateSha256"] = digest
+                if digest != load_release_certificate_sha256():
+                    errors.append("release certificate SHA-256 mismatch")
+    except (OSError, RuntimeError, ValueError) as failure:
         errors.append(str(failure))
     return errors, details
 
@@ -260,7 +266,7 @@ def verify_metadata(
 
 def emit(details: dict[str, str], errors: Iterable[str], json_path: Optional[Path]) -> None:
     errors = list(errors)
-    for key in ("applicationId", "versionName", "versionCode", "certificateDn", "apkSha256"):
+    for key in ("applicationId", "versionName", "versionCode", "certificateDn", "certificateSha256", "apkSha256"):
         if details.get(key):
             print("%s=%s" % (key, details[key]))
     if errors:

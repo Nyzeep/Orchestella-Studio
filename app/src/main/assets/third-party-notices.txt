@@ -1,3 +1,10 @@
+Third-party notices: UML
+
+UML distribution notices accompany this file in NOTICE.UML and
+UML-GPL-SOURCES.md. The Linux UML kernel and its standalone stub use
+GPL-2.0-only. The Alpine BusyBox bzip2 applet notice is reproduced in
+licenses/BusyBox-bzip2-LICENSE.txt.
+
 Third-party notices: Shizuku API client libraries
 
 Components distributed with this application:

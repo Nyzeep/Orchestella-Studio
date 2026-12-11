@@ -13,6 +13,9 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import uml_corresponding_source as bundle_tool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().with_name("uml_corresponding_source.py")
@@ -20,6 +23,85 @@ MANIFEST = Path(__file__).resolve().with_name("uml_corresponding_source_manifest
 
 
 class UmlCorrespondingSourceTest(unittest.TestCase):
+    def test_release_bundle_rejects_reindexed_changes_to_committed_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "repo"
+            root.mkdir()
+            manifest = json.loads(MANIFEST.read_bytes())
+            for artifact in manifest["artifacts"]:
+                artifact.pop("repo_sources", None)
+                artifact.pop("repo_source_dirs", None)
+            source_dir = "tools/fixture"
+            source_path = f"{source_dir}/nested/source.c"
+            manifest["artifacts"][0]["repo_source_dirs"] = [source_dir]
+            for rel in manifest["notices_and_offers"] + [source_path]:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"committed source\n")
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={work / 'hooks'}",
+                "commit", "-qm", "Fixture source")
+            revision = git("rev-parse", "HEAD")
+            upstream = work / "upstream"
+            upstream.mkdir()
+            source_archive = upstream / "fixture-source.tar.gz"
+            source_archive.write_bytes(b"pinned fixture upstream")
+            manifest["upstream_archives"] = [{
+                "filename": source_archive.name, "lane": "standard",
+                "sha256": hashlib.sha256(source_archive.read_bytes()).hexdigest(),
+            }]
+            tar = work / "release.tar.gz"
+            with patch.object(bundle_tool, "check_manifest", return_value=[]):
+                bundle_tool.package_source_bundle(
+                    root, manifest, tar, include_qa=True, revision=revision, upstream_dir=upstream,
+                )
+
+            with tarfile.open(tar, "r:gz") as archive:
+                contents = {
+                    member.name.removeprefix(bundle_tool.BUNDLE_PREFIX):
+                        (member, archive.extractfile(member).read())
+                    for member in archive
+                }
+            index_name = "CORRESPONDING-SOURCE-INDEX.json"
+            for replacement in (b"altered source\n", None):
+                with self.subTest(replacement=replacement):
+                    adjusted = dict(contents)
+                    index = json.loads(contents[index_name][1])
+                    if replacement is None:
+                        del adjusted[source_path]
+                        del index["files"][source_path]
+                        index["file_count"] -= 1
+                    else:
+                        adjusted[source_path] = (contents[source_path][0], replacement)
+                        index["files"][source_path] = {
+                            "bytes": len(replacement), "sha256": hashlib.sha256(replacement).hexdigest(),
+                        }
+                    adjusted[index_name] = (contents[index_name][0], json.dumps(index).encode())
+                    sums = "".join(
+                        f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                        for name, (_, data) in sorted(adjusted.items()) if name != "SHA256SUMS"
+                    ).encode()
+                    adjusted["SHA256SUMS"] = (contents["SHA256SUMS"][0], sums)
+                    tampered = work / "tampered.tar.gz"
+                    with tarfile.open(tampered, "w:gz") as archive:
+                        for info, data in adjusted.values():
+                            member = tarfile.TarInfo(info.name)
+                            member.mode = info.mode
+                            member.size = len(data)
+                            archive.addfile(member, io.BytesIO(data))
+                    errors = bundle_tool.verify_source_bundle(
+                        tampered, include_qa=True, manifest=manifest, root=root, revision=revision,
+                    )
+                    self.assertIn(f"bundle repository source differs from the Git revision: {source_path}", errors)
+                    self.assertFalse(any("SHA256SUMS inventory" in error for error in errors), errors)
+
     def test_real_repo_check_and_render_table_pass(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "check", "--root", str(REPO_ROOT), "--manifest", str(MANIFEST)],
@@ -110,6 +192,18 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
             self.assertEqual(0, verify_ok.returncode, verify_ok.stdout + verify_ok.stderr)
             self.assertIn("UML_SOURCE_BUNDLE_VERIFIED", verify_ok.stdout)
 
+            strict_verify = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT), "verify-bundle", "--tar", str(tar_a),
+                    "--include-qa", "--require-complete", "--revision", "a" * 40,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(0, strict_verify.returncode)
+            self.assertIn("does not contain release corresponding source", strict_verify.stderr)
+
             # Negative 1: tamper 1 byte in a packaged source member -> fail closed.
             tampered_tar = root / "tampered.tar.gz"
             with tarfile.open(tar_a, "r:gz") as zin, tarfile.open(tampered_tar, "w:gz") as zout:
@@ -184,9 +278,13 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
             # Negative A: stripping OPEN: markers from NOTICE.UML while manifest still marks OPEN.
             notice = clone / "app/src/main/assets/NOTICE.UML"
             orig_notice = notice.read_text(encoding="utf-8")
-            notice.write_text(orig_notice.replace("OPEN:", "CLOSED:"), encoding="utf-8")
+            stale_manifest = Path(tmp) / "stale-manifest.json"
+            manifest_data["open_items"]["open_1_linux_fast_cross_path"].update(
+                status="OPEN", notice_marker="OPEN: test marker that should have been preserved",
+            )
+            stale_manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
             res_open = subprocess.run(
-                [sys.executable, "-B", str(SCRIPT), "check", "--root", str(clone), "--manifest", str(MANIFEST)],
+                [sys.executable, "-B", str(SCRIPT), "check", "--root", str(clone), "--manifest", str(stale_manifest)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -198,7 +296,9 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
             # Negative B: mutating 1 hex char in UmlKernelAssets.java PIN_MANIFEST -> fail closed.
             java_file = clone / "app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java"
             orig_java = java_file.read_text(encoding="utf-8")
-            java_file.write_text(orig_java.replace("21e1c3f9", "31e1c3f9", 1), encoding="utf-8")
+            old_pin = next(a["sha256"] for a in manifest_data["artifacts"] if a["artifact_id"] == "linux-fast")
+            new_pin = ("0" if old_pin[0] != "0" else "1") + old_pin[1:]
+            java_file.write_text(orig_java.replace(old_pin, new_pin, 1), encoding="utf-8")
             res_pin = subprocess.run(
                 [sys.executable, "-B", str(SCRIPT), "check", "--root", str(clone), "--manifest", str(MANIFEST)],
                 capture_output=True,

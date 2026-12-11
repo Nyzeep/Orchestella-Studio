@@ -58,7 +58,9 @@ jobs:
       - name: Install headless desktop smoke dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
-        run: apt-get install --yes --no-install-recommends labwc swaybg wayvnc
+        run: |
+          apt-get install -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 \
+            --yes --no-install-recommends labwc swaybg wayvnc
 
       - name: Run live Desktop smoke
         run: ./guest-assets/smoke/desktop-smoke.sh --mode=live

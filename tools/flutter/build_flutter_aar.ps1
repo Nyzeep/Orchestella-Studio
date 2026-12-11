@@ -17,7 +17,8 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
 
 # Windows impellerc crashes on non-ASCII paths (e.g. Chinese workspace directories).
 # Transparently mount an ASCII NTFS junction pointing to the exact same worktree.
-$asciiJunction = "D:\orchestella-local\wt-flutter"
+$localRoot = if ($env:ORCHESTELLA_LOCAL_ROOT) { $env:ORCHESTELLA_LOCAL_ROOT } else { Join-Path ([System.IO.Path]::GetPathRoot($scriptDir)) "orchestella-local" }
+$asciiJunction = Join-Path $localRoot "wt-flutter"
 if ($repoRoot -match "[^\x00-\x7F]") {
     if (-not (Test-Path $asciiJunction)) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $asciiJunction) | Out-Null

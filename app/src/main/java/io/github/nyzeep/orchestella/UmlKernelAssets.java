@@ -358,19 +358,19 @@ public final class UmlKernelAssets {
      * reconciliation layer as the launcher's three runtime assets — the
      * product-asset single source of the payload productization round. The
      * artifact names and digests come verbatim from the research manifest
-     * ({@code research/uml-fastboot/manifest.md} §3, ARM64 UP first build,
-     * 2026-11-10); {@link #PIN_MANIFEST} spells them in the repo's
+     * ({@code research/uml-fastboot/manifest.md} §7, W06-06 cross-path ARM64
+     * UP build); {@link #PIN_MANIFEST} spells them in the repo's
      * {@code <64-hex>␠␠<name>} manifest grammar so the build-side accounting
      * task parses the same constant this class serves at runtime.
      *
-     * <p><b>Honest pin provenance.</b> The {@code linux-fast} digest is the
-     * pinned-container build's pin. The wave2 device window proved the
-     * built-in-initramfs kernel does <i>not</i> reproduce that digest across
-     * build paths (difference isolated in the embedded initramfs segment; the
-     * no-initrd kernel, stub and initramfs do reproduce byte-for-byte) — that
-     * open item rides with the pin on purpose: an artifact that does not match
-     * the pin fails closed here, and the ACR must either bless one build path
-     * or publish the device-proven digest before a route switches on.
+     * <p><b>Honest pin provenance.</b> {@code build-fast.sh} stages the
+     * embedded initramfs at a build-directory-relative path with
+     * {@code -ffile-prefix-map} and fixed {@code KBUILD_BUILD_VERSION=1},
+     * reproducing {@code linux-fast}, {@code linux-fast-noinitrd},
+     * {@code stub_exe} (linked from {@code arch/um/kernel/skas/stub_exe.o}
+     * with {@code -nostdlib}, {@code GPL-2.0-only}), and
+     * {@code initramfs.cpio.gz} byte-for-byte across distinct build prefixes.
+     * An artifact that does not match the pin fails closed here.
      *
      * <p>This class only registers and judges — it never fabricates, downloads
      * or repairs an asset, and the binaries themselves stay git-ignored build
@@ -411,16 +411,16 @@ public final class UmlKernelAssets {
         /**
          * The pinned digests, in the manifest grammar, one line per artifact —
          * the single pin source for the runtime verification, the gradle
-         * build-time accounting and the contract tests. Values are the U1
-         * 2026-11-10 research manifest's ARM64 UP column. The artifact names
+         * build-time accounting and the contract tests. The ARM64 UP kernel
+         * digests come from the W06-06 cross-path build. The artifact names
          * are spelled as plain literals on purpose: the gradle accounting task
          * parses these same lines out of this file, and
          * {@code UmlKernelAssetsFastProfileTest} locks every literal against
          * the named constants so the two spellings cannot drift.
          */
         public static final String PIN_MANIFEST = String.join("\n",
-                "21e1c3f97269a831fa8bab5fd3ff0e8a0e9edc59554d17cce34913924f584389  linux-fast",
-                "a5efce2b9197071a2db89735e247fa3cf548644b7d036ea99bf688b14eff17fb  linux-fast-noinitrd",
+                "2ff3437173811020dc96198624474411ec57478815e15eafcb012a9725ddf8c9  linux-fast",
+                "472c4510c5e25365024f8ccf6630ddc5498effbf69effec494df31c6518d4554  linux-fast-noinitrd",
                 "87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12  stub_exe",
                 "7523c9a20b956a3104d04540559422a7b566ef630a592c9d4ca8fdb2e5bd8381  initramfs.cpio.gz",
                 "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489  alpine-minirootfs-3.22.2-aarch64.tar.gz");
