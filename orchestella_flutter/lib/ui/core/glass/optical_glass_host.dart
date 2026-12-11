@@ -48,7 +48,11 @@ class OrchestellaGlassHostController extends ChangeNotifier {
 
   void recordFrameTimings(List<ui.FrameTiming> timings) {
     for (final timing in timings) {
-      recordFrameDurationMs(timing.totalSpan.inMicroseconds / 1000.0);
+      // Flutter pipelines build and raster on separate threads. totalSpan
+      // measures latency (including vsync wait), not missed frame deadlines.
+      final build = timing.buildDuration.inMicroseconds;
+      final raster = timing.rasterDuration.inMicroseconds;
+      recordFrameDurationMs((build > raster ? build : raster) / 1000.0);
     }
   }
 
@@ -98,7 +102,13 @@ class OrchestellaGlassHostController extends ChangeNotifier {
 
   bool _captureInFlight = false;
   bool _pendingRecapture = false;
+  int _captureGeneration = 0;
   bool _disposed = false;
+
+  void _invalidateCapture() {
+    _captureGeneration++;
+    _pendingRecapture = false;
+  }
 
   void setRequestedTier(OpticalGlassTier tier) {
     if (_requestedTier == tier) return;
@@ -156,9 +166,13 @@ class OrchestellaGlassHostController extends ChangeNotifier {
     if (renderObject.size.isEmpty) return;
 
     _captureInFlight = true;
+    final generation = _captureGeneration;
     try {
       final image = await renderObject.toImage(pixelRatio: pixelRatio);
-      if (_disposed) {
+      if (_disposed ||
+          generation != _captureGeneration ||
+          _hotScrollActive ||
+          !renderObject.attached) {
         image.dispose();
         return;
       }
@@ -185,6 +199,7 @@ class OrchestellaGlassHostController extends ChangeNotifier {
   }
 
   void _releaseBackdrop() {
+    _invalidateCapture();
     _backdropImage?.dispose();
     _backdropImage = null;
   }
@@ -271,7 +286,7 @@ class OrchestellaGlassHost extends StatefulWidget {
   final OrchestellaGlassHostController controller;
   final Widget backdrop;
   final Widget overlay;
-  final int contentVersion;
+  final Object contentVersion;
   final bool reduceTransparency;
   final bool highContrast;
   final bool lowRamDevice;
@@ -288,7 +303,10 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
     debugLabel: 'optical_glass_backdrop',
   );
   bool _captureScheduled = false;
-  int _lastCapturedVersion = -1;
+  // The dock animates for 160 ms. Reuse the last texture during that window.
+  static const _settleDelay = Duration(milliseconds: 180);
+  Timer? _settleTimer;
+  bool _hasRequestedCapture = false;
   double _lastScrollPixels = 0;
   bool _mediaHighContrast = false;
   bool _imeVisible = false;
@@ -315,7 +333,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
         _imeVisible = nextImeVisible;
       });
       if (_shouldCapture) {
-        _scheduleCaptureIfNeeded(force: true);
+        _scheduleCaptureIfNeeded();
       }
     }
   }
@@ -348,8 +366,8 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
         _mediaHighContrast != nextHighContrast || _imeVisible != nextImeVisible;
     _mediaHighContrast = nextHighContrast;
     _imeVisible = nextImeVisible;
-    if (changed || _lastCapturedVersion == -1) {
-      _scheduleCaptureIfNeeded(force: true);
+    if (changed || !_hasRequestedCapture) {
+      _scheduleCaptureIfNeeded();
     }
   }
 
@@ -357,10 +375,26 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
   void didUpdateWidget(covariant OrchestellaGlassHost oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _settleTimer?.cancel();
+      _settleTimer = null;
+      oldWidget.controller._invalidateCapture();
       oldWidget.controller.removeListener(_onControllerChanged);
       widget.controller.addListener(_onControllerChanged);
       unawaited(widget.controller.ensureShaderLoaded());
-      _scheduleCaptureIfNeeded(force: true);
+      _scheduleCaptureIfNeeded();
+    } else if (oldWidget.contentVersion != widget.contentVersion) {
+      _settleTimer?.cancel();
+      _settleTimer = null;
+      widget.controller._invalidateCapture();
+      if (_shouldCapture) {
+        _settleTimer = Timer(_settleDelay, () {
+          _settleTimer = null;
+          if (!mounted || !_shouldCapture) return;
+          _scheduleCaptureIfNeeded();
+          // A post-frame callback alone cannot wake an idle scheduler.
+          SchedulerBinding.instance.ensureVisualUpdate();
+        });
+      }
     }
     if (oldWidget.autoAttachFrameMetrics != widget.autoAttachFrameMetrics) {
       if (widget.autoAttachFrameMetrics) {
@@ -369,11 +403,11 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
         _detachTimingsIfNeeded();
       }
     }
-    if (oldWidget.contentVersion != widget.contentVersion ||
-        oldWidget.reduceTransparency != widget.reduceTransparency ||
+    if (oldWidget.reduceTransparency != widget.reduceTransparency ||
         oldWidget.highContrast != widget.highContrast ||
-        oldWidget.lowRamDevice != widget.lowRamDevice) {
-      _scheduleCaptureIfNeeded(force: true);
+        oldWidget.lowRamDevice != widget.lowRamDevice ||
+        oldWidget.capturePixelRatio != widget.capturePixelRatio) {
+      _scheduleCaptureIfNeeded();
     }
   }
 
@@ -381,7 +415,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
     if (_shouldCapture &&
         widget.controller.shaderReady &&
         widget.controller.backdropImage == null) {
-      _scheduleCaptureIfNeeded(force: true);
+      _scheduleCaptureIfNeeded();
     }
   }
 
@@ -395,14 +429,13 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
       !_imeVisible &&
       !widget.lowRamDevice;
 
-  void _scheduleCaptureIfNeeded({bool force = false}) {
-    if (!_shouldCapture || _captureScheduled) return;
-    if (!force && _lastCapturedVersion == widget.contentVersion) return;
+  void _scheduleCaptureIfNeeded() {
+    if (!_shouldCapture || _captureScheduled || _settleTimer != null) return;
     _captureScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _captureScheduled = false;
-      if (!mounted || !_shouldCapture) return;
-      _lastCapturedVersion = widget.contentVersion;
+      if (!mounted || !_shouldCapture || _settleTimer != null) return;
+      _hasRequestedCapture = true;
       unawaited(
         widget.controller.captureBackdrop(
           _backdropKey,
@@ -433,7 +466,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
       if (!_shouldCapture) return false;
       _lastScrollPixels = notification.metrics.pixels;
       widget.controller.markBackdropDirty();
-      _scheduleCaptureIfNeeded(force: true);
+      _scheduleCaptureIfNeeded();
       return false;
     }
     if (!_shouldCapture) return false;
@@ -443,7 +476,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
       if ((pixels - _lastScrollPixels).abs() >= 1.5) {
         _lastScrollPixels = pixels;
         widget.controller.markBackdropDirty();
-        _scheduleCaptureIfNeeded(force: true);
+        _scheduleCaptureIfNeeded();
       }
     }
     return false;
@@ -451,6 +484,8 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
 
   @override
   void dispose() {
+    _settleTimer?.cancel();
+    widget.controller._invalidateCapture();
     WidgetsBinding.instance.removeObserver(this);
     _detachTimingsIfNeeded();
     widget.controller.removeListener(_onControllerChanged);
@@ -476,7 +511,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
             onNotification: (_) {
               if (_shouldCapture) {
                 widget.controller.markBackdropDirty();
-                _scheduleCaptureIfNeeded(force: true);
+                _scheduleCaptureIfNeeded();
               }
               return false;
             },
@@ -648,7 +683,9 @@ class _OpticalGlassPaneState extends State<OpticalGlassPane> {
                   ? Colors.white.withValues(alpha: 0.42)
                   : Colors.white.withValues(alpha: 0.78),
             ),
-            child: content,
+            // Dock selection and press animations must not repaint the
+            // fragment shader while the sampled backdrop is unchanged.
+            child: RepaintBoundary(child: content),
           ),
         );
       case OpticalGlassTier.light:
