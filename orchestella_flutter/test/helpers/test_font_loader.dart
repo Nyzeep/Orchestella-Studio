@@ -44,12 +44,16 @@ Future<void> ensureReadableTestFonts() async {
       [fontsDir, 'msyh.ttc'].join(sep),
       [fontsDir, 'segoeui.ttf'].join(sep),
     ] else ...[
-      '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
-      '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
-      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-      '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
-      if (materialFontsDir != null)
+      if (materialFontsDir != null) ...[
         [materialFontsDir, 'roboto-regular.ttf'].join(sep),
+        [materialFontsDir, 'roboto-medium.ttf'].join(sep),
+        [materialFontsDir, 'roboto-bold.ttf'].join(sep),
+      ],
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
+      '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+      '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+      '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
       '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     ],
   ];
@@ -75,8 +79,8 @@ Future<void> ensureReadableTestFonts() async {
       [fontsDir, 'msyh.ttc'].join(sep),
     ] else ...[
       '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
-      '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
       '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+      '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
     ],
   ];
   final monoBytes = <ByteData>[];
