@@ -128,12 +128,17 @@ def find_android_tool(name: str, explicit: Optional[str]) -> str:
 
 
 def run(command: list[str]) -> str:
-    completed = subprocess.run(command, check=False, text=True, capture_output=True)
+    actual = command
+    if os.name == "nt" and command and command[0].lower().endswith(".bat"):
+        actual = ["cmd", "/c", *command]
+    completed = subprocess.run(
+        actual, check=False, text=True, encoding="utf-8", errors="replace", capture_output=True
+    )
     if completed.returncode != 0:
         raise RuntimeError(
-            "command failed (%d): %s\n%s" % (completed.returncode, " ".join(command), completed.stderr.strip())
+            "command failed (%d): %s\n%s" % (completed.returncode, " ".join(command), (completed.stderr or "").strip())
         )
-    return completed.stdout
+    return completed.stdout or ""
 
 
 def parse_badging(output: str) -> tuple[str, str, str]:
@@ -143,12 +148,42 @@ def parse_badging(output: str) -> tuple[str, str, str]:
     return match.group(1), match.group(2), match.group(3)
 
 
-def parse_certificate(output: str) -> str:
+def parse_certificates(output: str) -> list[dict[str, str]]:
+    """Parse all signer certificate DN and SHA-256 digests from apksigner output."""
+    signers: list[dict[str, str]] = []
+    current: dict[str, str] = {}
     for line in output.splitlines():
-        marker = "certificate DN:"
-        if marker in line:
-            return line.split(marker, 1)[1].strip()
-    return ""
+        if "certificate DN:" in line:
+            dn = line.split("certificate DN:", 1)[1].strip()
+            if current.get("dn") or (current.get("cert_sha256") and "dn" in current):
+                signers.append(current)
+                current = {}
+            current["dn"] = dn
+        elif "certificate SHA-256 digest:" in line:
+            sha = line.split("certificate SHA-256 digest:", 1)[1].strip().lower()
+            current["cert_sha256"] = sha
+            if "dn" in current:
+                signers.append(current)
+                current = {}
+    if current:
+        signers.append(current)
+    for item in signers:
+        item.setdefault("dn", "")
+        item.setdefault("cert_sha256", "")
+    return signers
+
+
+def parse_certificate(output: str) -> str:
+    certs = parse_certificates(output)
+    return certs[0]["dn"] if certs else ""
+
+
+def verify_apksigner_certs(apksigner: str, apk_path: Path) -> tuple[bool, str]:
+    try:
+        out = run([apksigner, "verify", "--verbose", "--print-certs", str(apk_path)])
+        return True, out
+    except (OSError, RuntimeError) as exc:
+        return False, str(exc)
 
 
 def verify_apk(
@@ -179,9 +214,14 @@ def verify_apk(
         errors.append(str(failure))
     try:
         certificates = run([find_android_tool("apksigner", apksigner), "verify", "--print-certs", str(apk)])
-        certificate = parse_certificate(certificates)
+        parsed_certs = parse_certificates(certificates)
+        certificate = parsed_certs[0]["dn"] if parsed_certs else ""
         details["certificateDn"] = certificate
-        errors.extend(validate_certificate(certificate))
+        if not parsed_certs:
+            errors.extend(validate_certificate(""))
+        else:
+            for item in parsed_certs:
+                errors.extend(validate_certificate(item["dn"]))
     except (OSError, RuntimeError) as failure:
         errors.append(str(failure))
     return errors, details

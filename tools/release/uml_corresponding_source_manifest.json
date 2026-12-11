@@ -1,0 +1,284 @@
+{
+  "schema": 1,
+  "description": "W05-13 1-to-1 corresponding-source, license, build-command, DT_NEEDED, and stub_exe attribution manifest for Orchestella UML and QA GPU/SHM artifacts.",
+  "historical_9_of_12_boundary": {
+    "historical_receipt": "app/src/main/assets/UML-BUILD-INPUTS",
+    "historical_receipt_sha256": "87e109c36b64ce8b626c6c4ee525c33c0999d97d3227ce60aff90250f2b2a0ca",
+    "note": "Historical 2026-11-24 receipt remains untouched (9/12 match). The 3 diffs reflect newer candidate uml_pty_jni.cpp (cf16e83bcf4b4eef68fdbe3b0b9b16e74d230da143622e6ad2b82888b2617caf vs historical b3b979ceda06823761f89bb86085e8cb5ebccb990969051b6c33fb486e339169) and LF vs CRLF CMakeLists.txt (fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb vs historical CRLF projection 399a5fe0023d3f15c1fda3f7a2d9de41fcd0bf196743886276609481eed9fef2).",
+    "candidate_current_source_sha256": {
+      "app/src/main/cpp/CMakeLists.txt": "fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb",
+      "app/src/main/cpp/uml_pty_jni.cpp": "cf16e83bcf4b4eef68fdbe3b0b9b16e74d230da143622e6ad2b82888b2617caf",
+      "app/src/main/cpp/uml_shm_jni.cpp": "b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d"
+    }
+  },
+  "open_items": {
+    "open_1_linux_fast_cross_path": {
+      "status": "OPEN",
+      "notice_marker": "OPEN: the device-window build of `linux-fast`",
+      "pinned_sha256": "21e1c3f97269a831fa8bab5fd3ff0e8a0e9edc59554d17cce34913924f584389",
+      "observed_cross_path_prefix": "572c3433",
+      "root_cause": "research/uml-fastboot/build-fast.sh passes absolute $OUT/initramfs-arm64-up.cpio into CONFIG_INITRAMFS_SOURCE with CONFIG_IKCONFIG=y; linux-fast-noinitrd, stub_exe, and initramfs.cpio.gz are cross-path byte-identical, while research/uml-full/build-full.sh avoids this via relative INITRAMFS_SOURCE and -ffile-prefix-map."
+    },
+    "open_2_stub_exe_attribution": {
+      "status": "OPEN",
+      "notice_marker": "OPEN: the final licensing-attribution ruling",
+      "artifact_sha256": "87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12",
+      "artifact_bytes": 2056,
+      "current_distribution_license": "GPL-3.0-or-later",
+      "file_level_provenance": {
+        "upstream_kernel_sources": {
+          "repo": "Raymer8639/linux-um-arm64",
+          "tag": "um-arm64-v0.3.0",
+          "commit": "169b17ff3f66d507cb137b770ceb1fd9f4547a32",
+          "tarball_sha256": "08578a494412125dfc6b8f203e984b68d20e313173319d6a6c115e2875e0116c",
+          "spdx": "GPL-2.0-only",
+          "kbuild_files": [
+            "arch/um/kernel/skas/Makefile",
+            "arch/um/kernel/skas/stub_exe.c",
+            "arch/um/os-Linux/skas/",
+            "arch/arm64/um/stub_segv.c"
+          ]
+        },
+        "project_build_control_recipe": {
+          "path": "research/uml-kernel-build/build-stub-16k.sh",
+          "sha256": "522bb30c160bde38c024efb72a77b37bdb0812546a499503112342798e3fb508",
+          "spdx": "GPL-3.0-or-later",
+          "ldflags": "-Wl,--no-rosegment -static -Wl,-z,max-page-size=16384"
+        }
+      },
+      "maintainer_decision_note": "Compiled object code originates from Linux UML GPL-2.0-only skas stub sources; project owns only the 16 KB relink build-control recipe. Keep OPEN marker in NOTICE.UML until maintainer signs off final attribution."
+    },
+    "open_3_release_corresponding_source_delivery": {
+      "status": "OPEN",
+      "notice_marker": "OPEN: one-to-one release corresponding-source",
+      "note": "Offline packaging and verification tooling implemented in tools/release/uml_corresponding_source.py; public tag and source release publication remain gated on Release Maintainer sign-off."
+    }
+  },
+  "notices_and_offers": [
+    "LICENSE",
+    "guest-assets/SOURCE-OFFER.txt",
+    "app/src/main/assets/NOTICE.UML",
+    "app/src/main/assets/UML-BUILD-INPUTS",
+    "app/src/main/assets/UML-GPL-SOURCES.md",
+    "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+  ],
+  "busybox_bzip2_notice": {
+    "asset_path": "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt",
+    "apk_entry": "assets/licenses/BusyBox-bzip2-LICENSE.txt",
+    "upstream_member": "busybox-1.37.0/archival/libarchive/bz/LICENSE",
+    "sha256": "b5a136ed67798e51fe2e0ca0b2a21cb01b904ff0c9f7d563a6292e276607e58f",
+    "bytes": 1999
+  },
+  "artifacts": [
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_kernel.so",
+      "artifact_id": "linux-fast",
+      "lane": "standard",
+      "java_pin_name": "linux-fast",
+      "sha256": "21e1c3f97269a831fa8bab5fd3ff0e8a0e9edc59554d17cce34913924f584389",
+      "size_bytes": 9517760,
+      "license": "GPL-2.0-only (kernel & busybox-static; bzip2 applet notice in BusyBox-bzip2-LICENSE.txt) + GPL-3.0-or-later (initramfs scripts)",
+      "upstream_source": "Raymer8639/linux-um-arm64@um-arm64-v0.3.0 (sha256 08578a494412125dfc6b8f203e984b68d20e313173319d6a6c115e2875e0116c) + Alpine 3.22 busybox-static 1.37.0-r20 (sha256 ee469aee2958feffd7f64dd96655704025ff60af614f77a1d7323dc237c34da2)",
+      "build_command": "SRC=/src NDK=/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64 TARGETS=arm64-up bash research/uml-fastboot/build-fast.sh",
+      "dt_needed": "static-no-dt-needed (execve UML kernel)",
+      "repo_sources": [
+        "research/uml-fastboot/build-fast.sh",
+        "research/uml-fastboot/defconfig-fast",
+        "research/uml-fastboot/defconfig-fast.fragment",
+        "research/uml-fastboot/initramfs/init",
+        "research/uml-fastboot/initramfs/um-command.sh",
+        "research/uml-fastboot/manifest.md",
+        "research/uml-kernel-build/build-stub-16k.sh",
+        "research/uml-kernel-build/check-16kb-kernel.sh",
+        "research/uml-kernel-build/defconfigs/linux-bionic.config",
+        "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_stub.so",
+      "artifact_id": "stub_exe",
+      "lane": "standard",
+      "java_pin_name": "stub_exe",
+      "sha256": "87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12",
+      "size_bytes": 2056,
+      "license": "GPL-3.0-or-later (current practice; OPEN attribution ruling on Linux GPL-2.0-only skas stub source vs 16 KB relink recipe)",
+      "upstream_source": "Raymer8639/linux-um-arm64@um-arm64-v0.3.0 (arch/um/kernel/skas/stub_exe.c)",
+      "build_command": "SRC=/src OUT=/out/build-stub16k NDK=/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64 bash research/uml-kernel-build/build-stub-16k.sh",
+      "dt_needed": "static-no-dt-needed (16 KB single PT_LOAD stub_exe)",
+      "repo_sources": [
+        "research/uml-kernel-build/build-stub-16k.sh",
+        "research/uml-kernel-build/check-16kb-kernel.sh",
+        "research/uml-kernel-build/defconfigs/linux-bionic.config"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_net.so",
+      "artifact_id": "umnet_bionic",
+      "lane": "standard",
+      "build_gradle_pin_name": "umnet_bionic",
+      "sha256": "858efb9b9e5ae6ba17207b93079bf7794283c954aa5d95e7ec458fc87d6367ae",
+      "license": "GPL-2.0-or-later",
+      "upstream_source": "passt-android v0.2.0 fork commits 25f9c1f+1a0c657 + loopback -t 127.0.0.1/3632 patch",
+      "build_command": "NDK r29 aarch64-linux-android30 -static -Wl,-z,max-page-size=16384 (passt-android umnet harness)",
+      "dt_needed": "static-no-dt-needed (16 KB static bionic)",
+      "repo_sources": [
+        "app/src/main/assets/NOTICE.UML",
+        "app/src/main/assets/UML-GPL-SOURCES.md"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_passt.so",
+      "artifact_id": "passt_bionic",
+      "lane": "standard",
+      "build_gradle_pin_name": "passt_bionic",
+      "sha256": "f42171416bc1e0d78029fd16cf3ec3cff53b642a62246b4507c1464fabf6f9f9",
+      "license": "GPL-2.0-or-later",
+      "upstream_source": "passt-android v0.2.0 fork commits 25f9c1f+1a0c657",
+      "build_command": "NDK r29 aarch64-linux-android30 -static -Wl,-z,max-page-size=16384 (passt-android passt)",
+      "dt_needed": "static-no-dt-needed (16 KB static bionic)",
+      "repo_sources": [
+        "app/src/main/assets/NOTICE.UML",
+        "app/src/main/assets/UML-GPL-SOURCES.md"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/liborchestella_uml_pty.so",
+      "artifact_id": "orchestella_uml_pty",
+      "lane": "standard",
+      "sha256": "built-per-apk-via-cmake",
+      "license": "GPL-3.0-or-later",
+      "upstream_source": "First-party JNI bridge (in-repo)",
+      "build_command": "AGP CMake 3.22.1 externalNativeBuild target orchestella_uml_pty (-Wl,-z,max-page-size=16384)",
+      "dt_needed": "liblog.so, libc.so, libm.so, libdl.so (NDK dynamic)",
+      "repo_sources": [
+        "app/src/main/cpp/uml_pty_jni.cpp",
+        "app/src/main/cpp/CMakeLists.txt"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/liborchestella_uml_shm.so",
+      "artifact_id": "orchestella_uml_shm",
+      "lane": "standard",
+      "sha256": "built-per-apk-via-cmake",
+      "license": "GPL-3.0-or-later",
+      "upstream_source": "First-party JNI bridge (in-repo)",
+      "build_command": "AGP CMake 3.22.1 externalNativeBuild target orchestella_uml_shm (-Wl,-z,max-page-size=16384)",
+      "dt_needed": "liblog.so, libc.so, libm.so, libdl.so (NDK dynamic)",
+      "repo_sources": [
+        "app/src/main/cpp/uml_shm_jni.cpp",
+        "app/src/main/cpp/CMakeLists.txt"
+      ]
+    },
+    {
+      "apk_entry": "alpine-minirootfs-3.22.2-aarch64.tar.gz",
+      "artifact_id": "uml-alpine-minirootfs",
+      "lane": "standard",
+      "java_pin_name": "alpine-minirootfs-3.22.2-aarch64.tar.gz",
+      "sha256": "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489",
+      "size_bytes": 3981043,
+      "license": "Alpine 3.22.2 upstream package licenses (apk db) + GPL-3.0-or-later injected launcher",
+      "upstream_source": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz",
+      "build_command": "Unmodified APK root java resource + runtime injection of research/uml-fastboot/initramfs/um-command.sh",
+      "dt_needed": "N/A (tar.gz archive)",
+      "repo_sources": [
+        "research/uml-fastboot/initramfs/um-command.sh"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_kernel_full.so",
+      "artifact_id": "linux-full",
+      "lane": "qa_optional",
+      "java_pin_name": "linux-full",
+      "sha256": "d1ef40e68cdf73cadfb235e746b878d011209f677d8751b888768fa387f3b47f",
+      "size_bytes": 14393208,
+      "license": "GPL-2.0-only (kernel & busybox-static; bzip2 notice in BusyBox-bzip2-LICENSE.txt) + GPL-3.0-or-later (initramfs scripts)",
+      "upstream_source": "Raymer8639/linux-um-arm64@um-arm64-v0.3.0 + Alpine 3.22 busybox-static 1.37.0-r20",
+      "build_command": "bash research/uml-full/build-full.sh && bash research/uml-full/verify-reproducible.sh",
+      "dt_needed": "static-no-dt-needed (16 KB guest/host)",
+      "repo_sources": [
+        "research/uml-full/build-full.sh",
+        "research/uml-full/verify-reproducible.sh",
+        "research/uml-full/defconfig-full",
+        "research/uml-full/defconfig-full.fragment",
+        "research/uml-full/initramfs/init",
+        "research/uml-full/initramfs/um-command.sh",
+        "research/uml-full/manifest.md",
+        "research/uml-kernel-build/defconfigs/linux-bionic-smp.config",
+        "tools/ci/check-elf-16kb.sh",
+        "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_stub_full.so",
+      "artifact_id": "stub_exe_full",
+      "lane": "qa_optional",
+      "java_pin_name": "stub_exe_full",
+      "sha256": "87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12",
+      "size_bytes": 2056,
+      "license": "GPL-3.0-or-later (current practice; same OPEN attribution ruling as stub_exe)",
+      "upstream_source": "Raymer8639/linux-um-arm64@um-arm64-v0.3.0 (arch/um/kernel/skas/stub_exe.c)",
+      "build_command": "bash research/uml-full/build-full.sh (STUB_EXE_LDFLAGS='-Wl,--no-rosegment -static -Wl,-z,max-page-size=16384')",
+      "dt_needed": "static-no-dt-needed (16 KB single PT_LOAD stub_exe)",
+      "repo_sources": [
+        "research/uml-full/build-full.sh",
+        "research/uml-kernel-build/build-stub-16k.sh"
+      ]
+    },
+    {
+      "apk_entry": "lib/arm64-v8a/libuml_vk_host.so",
+      "artifact_id": "uml-vk-host",
+      "lane": "qa_optional",
+      "java_pin_name": "uml-vk-host",
+      "sha256": "b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c",
+      "size_bytes": 148080,
+      "license": "GPL-3.0-or-later (build-time Khronos Vulkan-Headers v1.4.309 Apache-2.0 OR MIT)",
+      "upstream_source": "First-party C + KhronosGroup/Vulkan-Headers@v1.4.309 (registry/vk.xml sha256 26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82)",
+      "build_command": "bash tools/uml-vk-host/build-uml-vk-host.sh",
+      "dt_needed": "libc.so, libdl.so only (dlopen libvulkan.so; zero DT_NEEDED libvulkan.so; 16 KB PT_LOAD + RELRO + BIND_NOW)",
+      "repo_sources": [
+        "tools/uml-vk-host/uml-vk-host.lock.json",
+        "tools/uml-vk-host/build-uml-vk-host.sh",
+        "tools/uml-vk-host/codegen_vk_remoting.py",
+        "tools/ci/check-elf-16kb.sh"
+      ],
+      "repo_source_dirs": [
+        "tools/uml-vk-host/src",
+        "tools/uml-vk-host/generated"
+      ]
+    },
+    {
+      "apk_entry": "assets/uml-gpu-guest/libvulkan_orchestella.so",
+      "artifact_id": "uml-vk-guest-icd",
+      "lane": "qa_optional",
+      "sha256": "staged-per-qa-gpu-build",
+      "license": "GPL-3.0-or-later",
+      "upstream_source": "First-party C + Vulkan-Headers@v1.4.309",
+      "build_command": "bash tools/uml-vk-guest-icd/build-uml-vk-guest-icd.sh",
+      "dt_needed": "libc.so.6, libpthread.so.0, libdl.so.2, ld-linux-aarch64.so.1 (zero libwayland-client/libvulkan)",
+      "repo_sources": [
+        "tools/uml-vk-guest-icd/build-uml-vk-guest-icd.sh",
+        "tools/uml-vk-guest-icd/orchestella_icd.json",
+        "tools/uml-vk-host/src/vk_remoting_proto.h"
+      ],
+      "repo_source_dirs": [
+        "tools/uml-vk-guest-icd/src"
+      ]
+    },
+    {
+      "apk_entry": "assets/uml-display-guest/orchestella-shm-capture",
+      "artifact_id": "orchestella-shm-capture",
+      "lane": "qa_optional",
+      "sha256": "staged-per-qa-w04-build",
+      "license": "GPL-3.0-or-later",
+      "upstream_source": "First-party C (in-repo)",
+      "build_command": "bash tools/uml-shm-capture/build-uml-shm-capture.sh <asset_dir>",
+      "dt_needed": "libc.so.6, libdl.so.2, ld-linux-aarch64.so.1 (zero libwayland-client/libxkb)",
+      "repo_sources": [
+        "tools/uml-shm-capture/build-uml-shm-capture.sh"
+      ],
+      "repo_source_dirs": [
+        "tools/uml-shm-capture/src"
+      ]
+    }
+  ]
+}

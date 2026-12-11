@@ -62,6 +62,7 @@ def main():
             'app/src/main/java/io/github/nyzeep/orchestella/NetworkGatewayDaemon.java',
             'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceLauncher.java',
             'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceWiring.kt',
+            'app/src/main/java/io/github/nyzeep/orchestella/flutterbridge/AndroidWorkspaceHostPort.kt',
             'app/src/main/java/io/github/nyzeep/orchestella/NativeExecutableStore.java',
             'runtime/engine-qemu/src/main/java/io/github/nyzeep/orchestella/runtime/engineqemu/RuntimeArtifactManifest.java',
             'runtime/engine-qemu/src/main/java/io/github/nyzeep/orchestella/runtime/engineqemu/QemuProcessLauncher.java',
@@ -131,7 +132,15 @@ def main():
         res = run_policy(fixture, ['--require-apk'])
         assert res.returncode != 0 and '--require-apk' in res.stderr, res.stdout + res.stderr
 
-        print('APK_PACKAGING_POLICY_TEST_OK positives=1 negatives=7')
+        # Negative 8: reviewed AndroidWorkspaceHostPort introduces /bin/sh
+        ahp = fixture / 'app/src/main/java/io/github/nyzeep/orchestella/flutterbridge/AndroidWorkspaceHostPort.kt'
+        orig_ahp = ahp.read_text(encoding='utf-8')
+        ahp.write_text(orig_ahp.replace('"logcat", "-c"', '"/bin/sh", "-c"'), encoding='utf-8')
+        res = run_policy(fixture)
+        assert res.returncode != 0, res.stdout + res.stderr
+        ahp.write_text(orig_ahp, encoding='utf-8')
+
+        print('APK_PACKAGING_POLICY_TEST_OK positives=1 negatives=8')
 
 
 if __name__ == '__main__':
