@@ -846,8 +846,23 @@ def _eval_four_capability_tables(
             if not has_multi_viewport or not has_dynamic_rendering:
                 b_reasons.append("TIER1_MISSING_REQUIRED_FEATURES")
 
-            gl_ver = _parse_major_minor(egl.get("gl_version") or glx.get("gl_version") or hw_metrics.get("gpu_version"))
-            if gl_ver is None or gl_ver < (4, 3):
+            # eglinfo can return 1 for an unavailable platform even if Wayland
+            # works. Require a clean probe, and never accept a crash or timeout
+            # hidden by partial output, a sibling probe or Blender's VK version.
+            probes = [egl, glx] if glx.get("xwayland_display_available") is not False else [egl]
+            if any(
+                p.get("completed") is not True
+                or type(p.get("exit_code")) is not int
+                or not 0 <= p["exit_code"] < 124
+                for p in probes
+            ):
+                b_reasons.append("TIER1_ZINK_PROBE_FAILED")
+            if not any(
+                p.get("exit_code") == 0
+                and "zink" in str(p.get("gl_renderer")).lower()
+                and (_parse_major_minor(p.get("gl_version")) or (0, 0)) >= (4, 3)
+                for p in probes
+            ):
                 b_reasons.append("TIER1_GL_VERSION_BELOW_4_3")
 
             if (
@@ -1299,7 +1314,7 @@ def run_acceptance(
                         skip_stop=bool(getattr(args, "skip_stop", False)),
                     )
                     report["sections"] = evaluation["sections"]
-                    report["capability_tables"] = evaluation["capability_tables"]
+                    report["capability_tables"] = evaluation.get("capability_tables", {})
                     report["failure_reason"] = evaluation["failure_reason"]
                     exit_code = 0 if evaluation["passed"] else 1
             except Rejected as error:

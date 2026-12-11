@@ -649,6 +649,29 @@ class EndToEndRunnerTests(unittest.TestCase):
         self.assertEqual(table_b["status"], "pass")
         self.assertEqual(table_b["reason"], "TABLE_B_TIER1_HARDWARE_BLENDER_OK")
 
+    def test_table_b_rejects_zink_crash_even_after_partial_version_output(self) -> None:
+        for failed_probe in ("eglinfo", "glxinfo"):
+            with self.subTest(probe=failed_probe):
+                payload = make_green_probe_payload(run_token="d" * 32, hw_blender_blocked=False)
+                driver = payload["phases"]["driver_truth"]
+                driver["vulkaninfo"].update(
+                    api_version="1.4.295",
+                    raw_output="multiViewport = true\nVK_KHR_dynamic_rendering : extension revision 1\n",
+                )
+                for probe in ("eglinfo", "glxinfo"):
+                    driver[probe]["gl_version"] = "4.5 Mesa 25.0.7"
+                driver[failed_probe]["exit_code"] = 139
+                ev = runner.evaluate_acceptance(
+                    payload,
+                    {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+                    [],
+                    expected_run_token="d" * 32,
+                )
+                self.assertEqual(ev["capability_tables"]["table_a_basic_vulkan_zink"]["status"], "pass")
+                b = ev["capability_tables"]["table_b_tier1_hardware_blender"]
+                self.assertEqual(b["status"], "fail")
+                self.assertIn("TIER1_ZINK_PROBE_FAILED", b["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

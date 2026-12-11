@@ -228,7 +228,7 @@ ships lib/arm64-v8a/libuml_vk_host.so alongside the baseline components above:
     dlopen("libvulkan.so") with no DT_NEEDED dependency on libvulkan.so, and
     is linked with 16 KB PT_LOAD page alignment and GNU_RELRO.
   - Product pin (UmlKernelAssets.GpuBackend.PIN_MANIFEST):
-      lib/arm64-v8a/libuml_vk_host.so  (uml-vk-host)  b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c
+      lib/arm64-v8a/libuml_vk_host.so  (uml-vk-host)  d9e2442235b353e30879f80b13927c7daf894e6d99fc83b7e8a0c1115d803340
   - Accounting manifest: assets/uml-gpu-backend-v1.sha256.
   - Licensing status: libuml_vk_host.so is this project's own work under the
     root LICENSE (GPL-3.0-or-later); build-time protocol metadata is derived

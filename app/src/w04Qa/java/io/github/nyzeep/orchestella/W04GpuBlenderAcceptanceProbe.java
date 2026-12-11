@@ -235,7 +235,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             }
 
             if (runAll || "blender".equals(phase)) {
-                results.put("blender", runBlenderPhase());
+                runBlenderPhase(results);
             }
 
             if (runAll || "stress_fault".equals(phase)) {
@@ -578,6 +578,15 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 && !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(vkDeviceType)
                 && !UmlGpuCapabilityEvaluator.isSoftwareRendererToken(vkDeviceName);
 
+        W04GuestShell.CommandResult vkCapRes = guestShell.run(
+                asDesktopUserWithGfx(false,
+                        "timeout 30 vulkaninfo 2>&1 | grep -E 'multiViewport|VK_KHR_dynamic_rendering' | head -n 16 || true"),
+                35_000L);
+        String vkCapRaw = sanitizeText(vkCapRes.output(), 2048);
+        boolean vkMultiViewport = Pattern.compile("\\bmultiViewport\\s*=\\s*(true|1)\\b", Pattern.CASE_INSENSITIVE)
+                .matcher(vkCapRaw).find();
+        boolean vkDynamicRendering = vkCapRaw.contains("VK_KHR_dynamic_rendering");
+
         JSONObject vulkanInfoObj = new JSONObject()
                 .put("completed", vkRes.completed())
                 .put("exit_code", vkRes.exitCode())
@@ -585,6 +594,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 .put("device_type", vkDeviceType)
                 .put("device_name", vkDeviceName)
                 .put("non_cpu_confirmed", vkNonCpu)
+                .put("multi_viewport", vkMultiViewport)
+                .put("dynamic_rendering", vkDynamicRendering)
                 .put("raw_output", vkRaw);
 
         // Run eglinfo -B with GALLIUM_DRIVER=zink and MESA_GL_VERSION_OVERRIDE explicitly unset.
@@ -960,7 +971,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     // ------------------------------------------------------------------ 5. Phase 3: blender
 
-    private JSONObject runBlenderPhase() throws Exception {
+    private void runBlenderPhase(JSONObject results) throws Exception {
         stage = "blender_install";
         ensureDesktopForegroundAndConnected();
 
@@ -987,13 +998,30 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         int depCount = parseIntSafe(depCountRes.output().trim(), 0);
 
         // Step 2: Honest hardware probes (NEVER set MESA_GL_VERSION_OVERRIDE!).
+        // Schedule quit via bpy.app.timers with window override so Blender 4.3+
+        // exits cleanly after WM_main initializes its Wayland/GL context.
         stage = "blender_hw_probes";
+        String probeScriptPath = "/tmp/w04-09-probe-quit.py";
+        String probeScriptBody =
+                "import bpy, gpu, os\n"
+                        + "tag = os.environ.get('ORCHESTELLA_PROBE_TAG', 'BLENDER_GL_INFO')\n"
+                        + "print(tag + ':', gpu.platform.renderer_get(), '|', gpu.platform.version_get(), flush=True)\n"
+                        + "def _q():\n"
+                        + "    try:\n"
+                        + "        w = bpy.context.window_manager.windows[0]\n"
+                        + "        with bpy.context.temp_override(window=w):\n"
+                        + "            bpy.ops.wm.quit_blender()\n"
+                        + "    except Exception:\n"
+                        + "        bpy.ops.wm.quit_blender()\n"
+                        + "    return None\n"
+                        + "bpy.app.timers.register(_q, first_interval=1.0)\n";
+        stageGuestTextFile(probeScriptPath, probeScriptBody);
         W04GuestShell.CommandResult zinkProbe = guestShell.run(
                 asDesktopUserWithGfx(false,
-                        "timeout 30 env -u MESA_GL_VERSION_OVERRIDE -u MESA_GLES_VERSION_OVERRIDE "
-                                + "GALLIUM_DRIVER=zink blender --factory-startup --debug-gpu "
-                                + "--python-expr \"import bpy,gpu; print('BLENDER_GL_INFO:', gpu.platform.renderer_get(), '|', gpu.platform.version_get()); bpy.ops.wm.quit_blender()\" 2>&1"),
-                45_000L);
+                        "timeout 60 env -u MESA_GL_VERSION_OVERRIDE -u MESA_GLES_VERSION_OVERRIDE "
+                                + "ORCHESTELLA_PROBE_TAG=BLENDER_GL_INFO GALLIUM_DRIVER=zink "
+                                + "blender --factory-startup --debug-gpu --python " + probeScriptPath + " 2>&1"),
+                75_000L);
         String zinkOut = sanitizeText(zinkProbe.output(), MAX_RAW_TEXT_CHARS);
         boolean zinkHwOk = zinkProbe.completed()
                 && zinkProbe.exitCode() == 0
@@ -1004,8 +1032,9 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         W04GuestShell.CommandResult vkProbe = guestShell.run(
                 asDesktopUserWithGfx(false,
                         "timeout 30 env -u MESA_GL_VERSION_OVERRIDE -u MESA_GLES_VERSION_OVERRIDE "
-                                + "blender --factory-startup --gpu-backend vulkan --debug-gpu "
-                                + "--python-expr \"import bpy,gpu; print('BLENDER_VK_INFO:', gpu.platform.renderer_get(), '|', gpu.platform.version_get()); bpy.ops.wm.quit_blender()\" 2>&1"),
+                                + "ORCHESTELLA_PROBE_TAG=BLENDER_VK_INFO "
+                                + "blender --factory-startup --gpu-backend vulkan --debug-gpu --python "
+                                + probeScriptPath + " 2>&1"),
                 45_000L);
         String vkOut = sanitizeText(vkProbe.output(), MAX_RAW_TEXT_CHARS);
         boolean vkHwOk = vkProbe.completed()
@@ -1039,23 +1068,26 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 .put("hw_blender_blocked_by_host_tier2", hwBlockedByTier2)
                 .put("hw_block_diagnostic_reason", hwBlockReason);
 
+        // Preserve both probes if a later render or restart fails.
+        results.put("blender", result);
         // Step 3: Execute 4-step Blender productivity loop honestly.
         if (!hwBlockedByTier2) {
             String hwBackend = vkHwOk ? "vulkan" : "zink";
-            result.put("hardware_workflow", runBlenderFourStepWorkflow(hwBackend, false, true));
-            result.put("software_llvmpipe_workflow", runBlenderFourStepWorkflow("llvmpipe", true, false));
+            result.put("hardware_workflow", runBlenderFourStepWorkflow(hwBackend, false, true, true));
+            result.put("software_llvmpipe_workflow", runBlenderFourStepWorkflow("llvmpipe", true, true, false));
         } else {
-            result.put("software_llvmpipe_workflow", runBlenderFourStepWorkflow("llvmpipe", true, true));
+            result.put("software_llvmpipe_workflow", runBlenderFourStepWorkflow("llvmpipe", true, true, true));
         }
 
-        return result;
     }
 
     private JSONObject runBlenderFourStepWorkflow(
             String modeLabel,
             boolean softwareLlvmpipe,
-            boolean runPersistenceAndPullArtifacts) throws Exception {
-        String workDir = "/" + "home" + "/orchestella/w04-09-blender";
+            boolean runPersistence,
+            boolean pullArtifacts) throws Exception {
+        // A timed out run must not inherit a previous backend's metrics.
+        String workDir = "/" + "home" + "/orchestella/w04-09-blender/" + modeLabel + "-" + System.currentTimeMillis();
         String envPrefix = softwareLlvmpipe
                 ? "env -u MESA_GL_VERSION_OVERRIDE -u MESA_GLES_VERSION_OVERRIDE -u VK_ICD_FILENAMES "
                         + "ORCHESTELLA_GPU_DISABLED=1 GALLIUM_DRIVER=llvmpipe "
@@ -1105,7 +1137,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
         AtomicBoolean guiShotSaved = new AtomicBoolean(false);
         Thread guiShotThread = null;
-        if (runPersistenceAndPullArtifacts) {
+        if (pullArtifacts) {
             guiShotThread = new Thread(() -> {
                 SystemClock.sleep(16_000L);
                 guiShotSaved.set(captureScreenshot(SHOT_BLENDER_GUI));
@@ -1131,7 +1163,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             }
         }
         long coldStartMs = SystemClock.elapsedRealtime() - guiStartMs;
-        if (runPersistenceAndPullArtifacts) {
+        if (pullArtifacts) {
             JSONObject grimShotInfo = inspectGuestPng(guiShotGuestPath);
             if (grimShotInfo.optBoolean("valid_png", false)) {
                 boolean pulled = pullGuestBinaryToAppFiles(
@@ -1232,6 +1264,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                         + "            space = view_area.spaces.active\n"
                         + "            r3d = space.region_3d\n"
                         + "            for mode in ('SOLID', 'MATERIAL'):\n"
+                        + "                print('WF_STAGE: viewport_' + mode, flush=True)\n"
                         + "                try:\n"
                         + "                    space.shading.type = mode\n"
                         + "                    t_mode = time.monotonic()\n"
@@ -1249,9 +1282,11 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                         + "                        'avg_frame_ms': round(dt_ms / steps, 2),\n"
                         + "                        'fps': round(steps / (dt_ms / 1000.0), 2),\n"
                         + "                    }\n"
+                        + "                    print('WF_STAGE: viewport_' + mode + '_done', viewport_timings[mode], flush=True)\n"
                         + "                except Exception as vp_exc:\n"
                         + "                    viewport_timings[mode] = {'error': type(vp_exc).__name__}\n"
                         + "        metrics['viewport'] = viewport_timings\n"
+                        + "        print('WF_STAGE: save_blend', flush=True)\n"
                         + "        with bpy.context.temp_override(window=win, area=view_area, region=view_region):\n"
                         + "            bpy.ops.wm.save_as_mainfile(filepath=BLEND_PATH)\n"
                         + "        scene.render.resolution_x = 640\n"
@@ -1261,6 +1296,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                         + "        eevee_engine = None\n"
                         + "        eevee_ms = 0\n"
                         + "        for cand in ('BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE'):\n"
+                        + "            print('WF_STAGE: render_' + cand, flush=True)\n"
                         + "            try:\n"
                         + "                scene.render.engine = cand\n"
                         + "                if hasattr(scene, 'eevee') and hasattr(scene.eevee, 'taa_render_samples'):\n"
@@ -1271,6 +1307,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                         + "                    bpy.ops.render.render(write_still=True)\n"
                         + "                eevee_ms = int((time.monotonic() - t_r) * 1000)\n"
                         + "                eevee_engine = cand\n"
+                        + "                print('WF_STAGE: render_' + cand + '_done_ms', eevee_ms, flush=True)\n"
                         + "                break\n"
                         + "            except Exception:\n"
                         + "                continue\n"
@@ -1278,6 +1315,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                         + "            raise RuntimeError('EEVEE render engine unavailable (refusing silent Workbench fallback)')\n"
                         + "        metrics['eevee_engine_used'] = eevee_engine\n"
                         + "        metrics['eevee_render_ms'] = eevee_ms\n"
+                        + "        print('WF_STAGE: render_CYCLES', flush=True)\n"
                         + "        scene.render.engine = 'CYCLES'\n"
                         + "        scene.cycles.device = 'CPU'\n"
                         + "        scene.cycles.use_denoising = False\n"
@@ -1314,10 +1352,13 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         W04GuestShell.CommandResult metricsCat = guestShell.run(
                 "cat " + workDir + "/workflow_metrics.json 2>/dev/null || true", 10_000L);
         JSONObject wfMetrics = tryParseJsonObject(metricsCat.output());
+        String rawWfOut = wfRes.output() == null ? "" : wfRes.output();
+        String tailWfOut = rawWfOut.length() > 1400 ? rawWfOut.substring(rawWfOut.length() - 1400) : rawWfOut;
         String wfErrDetail = wfMetrics != null
                 ? wfMetrics.optString("error", wfMetrics.optString("status", "unknown"))
-                : ("rc=" + wfRes.exitCode() + " out=" + sanitizeText(wfRes.output(), 180));
-        require(wfMetrics != null && "ok".equals(wfMetrics.optString("status")),
+                : ("rc=" + wfRes.exitCode() + " tail=" + sanitizeText(tailWfOut, 1400));
+        require(wfRes.completed() && wfRes.exitCode() == 0
+                        && wfMetrics != null && "ok".equals(wfMetrics.optString("status")),
                 "blender_workflow_failed_" + modeLabel + "_" + wfErrDetail);
 
         JSONObject blendInfo = inspectGuestFile(workDir + "/suzanne_scene.blend");
@@ -1326,7 +1367,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
         boolean eeveePulled = false;
         boolean cyclesPulled = false;
-        if (runPersistenceAndPullArtifacts) {
+        if (pullArtifacts) {
             eeveePulled = pullGuestBinaryToAppFiles(
                     workDir + "/suzanne_eevee.png", SHOT_SUZANNE_EEVEE, eeveeInfo.optString("sha256"));
             cyclesPulled = pullGuestBinaryToAppFiles(
@@ -1348,7 +1389,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 .put("cycles_pulled_to_app_files", cyclesPulled);
 
         // (iv) Persistence across full UML instance restart.
-        if (runPersistenceAndPullArtifacts) {
+        if (runPersistence) {
             stage = "blender_persistence_restart";
             guestShell.run("sync", 10_000L);
             String preBlendSha = blendInfo.optString("sha256");
