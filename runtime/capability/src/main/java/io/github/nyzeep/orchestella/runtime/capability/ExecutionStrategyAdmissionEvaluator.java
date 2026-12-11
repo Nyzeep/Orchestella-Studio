@@ -309,6 +309,21 @@ public final class ExecutionStrategyAdmissionEvaluator {
         if (umlPreflight == null || umlPreflight.status() != StandalonePreflightStatus.READY) {
             return preflightFallbackVerdict(existing, existingCapabilities, umlMatrix, umlPreflight);
         }
+        if (umlPreflight.hostPageSizeBytes() <= 0
+                || !evidence.verifiedHostPageSizes().contains(umlPreflight.hostPageSizeBytes())) {
+            String detail = umlPreflight.hostPageSizeBytes() <= 0
+                    ? "宿主页大小探测未知（" + umlPreflight.hostPageSizeBytes() + " B）"
+                    : "当前宿主页桶位（" + umlPreflight.hostPageSizeBytes() + " B）尚未通过真机验证";
+            return preflightFallbackVerdict(
+                    existing,
+                    existingCapabilities,
+                    umlMatrix,
+                    new StandaloneUmlPreflight(
+                            StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
+                            umlPreflight.hostPageSizeBytes(),
+                            umlPreflight.elapsedMs(),
+                            detail));
+        }
 
         // 5. All gates passed, capability intersection matched, and standalone preflight ready.
         if (allowConditionalRecommendation) {

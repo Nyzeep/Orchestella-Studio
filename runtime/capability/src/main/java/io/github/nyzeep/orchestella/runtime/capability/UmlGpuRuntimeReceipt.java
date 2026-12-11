@@ -178,7 +178,7 @@ public record UmlGpuRuntimeReceipt(
         return null;
     }
 
-    private static boolean meetsMinVersion(String versionText, int minMajor, int minMinor) {
+    public static boolean meetsMinVersion(String versionText, int minMajor, int minMinor) {
         if (versionText == null || versionText.isBlank()) {
             return false;
         }

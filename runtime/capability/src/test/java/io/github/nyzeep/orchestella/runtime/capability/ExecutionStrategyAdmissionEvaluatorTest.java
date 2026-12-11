@@ -27,6 +27,7 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
         retainsExistingStrategyWithReasonWhenUmlPreflightIncompleteOrTimedOut();
         retainsExistingStrategyWhenWorkloadRequiresUnverifiedCapabilities();
         locksRecommendationWhenRevokedWithoutBlockingFloorCreation();
+        enforcesHostPageSizeMatrixFailClosedFor4k16kAndUnknown();
     }
 
     private static DeviceCapabilityEvaluator.Assessment supportedDevice() {
@@ -401,6 +402,85 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
                 "revocation restores existing default");
         assertTrue(hasBlocker(revoked, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.RECOMMENDATION_REVOKED),
                 "revoked blocker recorded");
+    }
+
+    private static void enforcesHostPageSizeMatrixFailClosedFor4k16kAndUnknown() {
+        // 1. Unknown host page size (-1 or 0) MUST fail-closed even if preflight status is READY
+        //    and promotion evidence is otherwise all-green.
+        for (int unknownPageSize : new int[] {-1, 0, 8192}) {
+            ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight unknownPreflight =
+                    new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                            unknownPageSize,
+                            12L,
+                            "host page probe " + unknownPageSize);
+            ExecutionStrategyAdmissionEvaluator.AdmissionVerdict unknownVerdict =
+                    ExecutionStrategyAdmissionEvaluator.evaluate(
+                            supportedDevice(),
+                            FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                            allGreenEvidence(),
+                            unknownPreflight,
+                            alpineCliWorkload(),
+                            true,
+                            false);
+            assertTrue(unknownVerdict.canCreateInstance(), "unknown page size falls back to QEMU");
+            assertEquals(
+                    ExecutionStrategyAdmissionEvaluator.OfferMode.LOCKED,
+                    unknownVerdict.offerMode(),
+                    "unknown page size " + unknownPageSize + " must lock UML");
+            assertFalse(
+                    unknownVerdict.umlSelectable(),
+                    "unknown page size " + unknownPageSize + " must not allow UML selection");
+            assertEquals(
+                    FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                    unknownVerdict.defaultStrategy(),
+                    "unknown page size " + unknownPageSize + " defaults to QEMU");
+            assertTrue(
+                    hasBlocker(unknownVerdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.HOST_PAGE_SIZE_NOT_VERIFIED),
+                    "unknown page size " + unknownPageSize + " records HOST_PAGE_SIZE_NOT_VERIFIED");
+        }
+
+        // 2. 16 KB host page size with 4 KB-only signoff (signoff_16kb_allowed == false)
+        //    must fall back honestly to QEMU.
+        ExecutionStrategyAdmissionEvaluator.PromotionEvidence only4kEvidence =
+                new ExecutionStrategyAdmissionEvaluator.PromotionEvidence(
+                        true,
+                        true,
+                        false,
+                        true,
+                        "ACR-20261123",
+                        true,
+                        true,
+                        Set.of(4096),
+                        allGreenEvidence().coldProvisioned(),
+                        allGreenEvidence().warmBoot());
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight ready16k =
+                new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                        ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                        16384,
+                        20L,
+                        "16 KB host detected");
+        ExecutionStrategyAdmissionEvaluator.AdmissionVerdict verdict16k =
+                ExecutionStrategyAdmissionEvaluator.evaluate(
+                        supportedDevice(),
+                        FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                        only4kEvidence,
+                        ready16k,
+                        alpineCliWorkload(),
+                        true,
+                        false);
+        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.LOCKED, verdict16k.offerMode(), "16k without signoff locks");
+        assertFalse(verdict16k.umlSelectable(), "16k without signoff must not select UML");
+        assertEquals(
+                FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                verdict16k.defaultStrategy(),
+                "16k without signoff defaults to QEMU");
+        assertTrue(
+                hasBlocker(verdict16k, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.HOST_16K_MATRIX_MISSING),
+                "16k missing blocker");
+        assertTrue(
+                hasBlocker(verdict16k, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.HOST_PAGE_SIZE_NOT_VERIFIED),
+                "16k page size not verified blocker");
     }
 
     private static boolean hasBlocker(
