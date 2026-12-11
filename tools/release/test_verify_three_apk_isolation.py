@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -303,24 +304,33 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
         qa_test = _write_apk(self.root / "qa-w04-test.apk", self._qa_test_entries(qa_sha))
         return std, qa, qa_test
 
+    def _run_structure_check(self, *args: str) -> subprocess.CompletedProcess[str]:
+        # These fixtures are synthetic, unsigned APKs for the structure checks.
+        # Keep auto-discovered host SDK tools out of this CLI test. The production
+        # CI job requires both tools on the real APKs.
+        env = os.environ.copy()
+        env.pop("ANDROID_HOME", None)
+        env.pop("ANDROID_SDK_ROOT", None)
+        env["PATH"] = str(self.root)
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+            env=env,
+        )
+
     def test_positive_valid_trio_passes(self) -> None:
         std, qa, qa_test = self._build_trio()
         out_json = self.root / "receipt.json"
-        res = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(SCRIPT),
-                "--standard-apk", str(std),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(qa_test),
-                "--require-standard-payload",
-                "--require-qa-payload",
-                "--json", str(out_json),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        res = self._run_structure_check(
+            "--standard-apk", str(std),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(qa_test),
+            "--require-standard-payload",
+            "--require-qa-payload",
+            "--json", str(out_json),
         )
         self.assertEqual(0, res.returncode, res.stdout + res.stderr)
         self.assertIn("STD_DEBUG_ZERO_QA_LEAKAGE_OK", res.stdout)
@@ -338,14 +348,10 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
         std = _write_apk(self.root / "std-dex-leak.apk", std_entries)
         qa = _write_apk(self.root / "qa-w04.apk", self._qa_app_entries())
         qa_test = _write_apk(self.root / "qa-w04-test.apk", self._qa_test_entries(_sha(qa.read_bytes())))
-        res = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(qa_test),
-            ],
-            capture_output=True, text=True, check=False,
+        res = self._run_structure_check(
+            "--standard-apk", str(std),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(qa_test),
         )
         self.assertNotEqual(0, res.returncode)
         self.assertIn("QA_DEX_PROBE_LEAK", res.stdout + res.stderr)
@@ -353,14 +359,10 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
         std_bin_entries = self._standard_entries()
         std_bin_entries["lib/arm64-v8a/libuml_vk_host.so"] = self.elf_ok
         std_bin = _write_apk(self.root / "std-bin-leak.apk", std_bin_entries)
-        res2 = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std_bin),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(qa_test),
-            ],
-            capture_output=True, text=True, check=False,
+        res2 = self._run_structure_check(
+            "--standard-apk", str(std_bin),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(qa_test),
         )
         self.assertNotEqual(0, res2.returncode)
         self.assertIn("GPU_BACKEND_FORBIDDEN", res2.stdout + res2.stderr)
@@ -368,14 +370,10 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
     def test_neg_qa_target_sha_mismatch_and_duplicate_probe_rejected(self) -> None:
         std, qa, _ = self._build_trio()
         wrong_test = _write_apk(self.root / "wrong-sha.apk", self._qa_test_entries("0" * 64))
-        res = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(wrong_test),
-            ],
-            capture_output=True, text=True, check=False,
+        res = self._run_structure_check(
+            "--standard-apk", str(std),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(wrong_test),
         )
         self.assertNotEqual(0, res.returncode)
         self.assertIn("QA_VERSION_BINDING_MISMATCH", res.stdout + res.stderr)
@@ -391,14 +389,10 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
                 ],
             ),
         )
-        res_dup = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(dup_test),
-            ],
-            capture_output=True, text=True, check=False,
+        res_dup = self._run_structure_check(
+            "--standard-apk", str(std),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(dup_test),
         )
         self.assertNotEqual(0, res_dup.returncode)
         self.assertIn("PROBE_SET_MISMATCH", res_dup.stdout + res_dup.stderr)
@@ -409,14 +403,10 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
         std = _write_apk(self.root / "std-nobz.apk", std_nobz)
         qa = _write_apk(self.root / "qa.apk", self._qa_app_entries())
         qa_test = _write_apk(self.root / "qa-test.apk", self._qa_test_entries(_sha(qa.read_bytes())))
-        res_bz = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(qa_test),
-            ],
-            capture_output=True, text=True, check=False,
+        res_bz = self._run_structure_check(
+            "--standard-apk", str(std),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(qa_test),
         )
         self.assertNotEqual(0, res_bz.returncode)
         self.assertIn("BusyBox-bzip2-LICENSE.txt", res_bz.stdout + res_bz.stderr)
@@ -426,15 +416,11 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
         orig = std_tamper["lib/arm64-v8a/libuml_kernel.so"]
         std_tamper["lib/arm64-v8a/libuml_kernel.so"] = orig[:-1] + bytes([orig[-1] ^ 0xFF])
         std_t = _write_apk(self.root / "std-tamper.apk", std_tamper)
-        res_t = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std_t),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(qa_test),
-                "--require-standard-payload",
-            ],
-            capture_output=True, text=True, check=False,
+        res_t = self._run_structure_check(
+            "--standard-apk", str(std_t),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(qa_test),
+            "--require-standard-payload",
         )
         self.assertNotEqual(0, res_t.returncode)
         self.assertIn("SHA256_MISMATCH", res_t.stdout + res_t.stderr)
@@ -449,14 +435,10 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
             f"{_sha(b'rootfs')}  alpine-minirootfs-3.22.2-aarch64.tar.gz\n"
         ).encode("utf-8")
         std_4k = _write_apk(self.root / "std-4k.apk", std_4k_entries)
-        res_4k = subprocess.run(
-            [
-                sys.executable, "-B", str(SCRIPT),
-                "--standard-apk", str(std_4k),
-                "--qa-app-apk", str(qa),
-                "--qa-test-apk", str(qa_test),
-            ],
-            capture_output=True, text=True, check=False,
+        res_4k = self._run_structure_check(
+            "--standard-apk", str(std_4k),
+            "--qa-app-apk", str(qa),
+            "--qa-test-apk", str(qa_test),
         )
         self.assertNotEqual(0, res_4k.returncode)
         self.assertIn("ELF_16KB_UNALIGNED", res_4k.stdout + res_4k.stderr)

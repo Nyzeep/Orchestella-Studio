@@ -11,10 +11,20 @@ Future<void> ensureReadableTestFonts() async {
   if (_fontsLoaded) return;
   _fontsLoaded = true;
 
-  // Load MaterialIcons from Flutter SDK cache or unit_test_assets
-  final iconCandidates = [
-    r'build\unit_test_assets\fonts\MaterialIcons-Regular.otf',
-    r'D:\orchestella-local\flutter-3.50.2\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf',
+  // Load MaterialIcons from unit_test_assets or Flutter SDK cache
+  final sep = Platform.pathSeparator;
+  final flutterRoot = Platform.environment['FLUTTER_ROOT'];
+  final iconCandidates = <String>[
+    ['build', 'unit_test_assets', 'fonts', 'MaterialIcons-Regular.otf'].join(sep),
+    if (flutterRoot != null && flutterRoot.isNotEmpty)
+      [
+        flutterRoot,
+        'bin',
+        'cache',
+        'artifacts',
+        'material_fonts',
+        'MaterialIcons-Regular.otf',
+      ].join(sep),
   ];
   for (final path in iconCandidates) {
     final file = File(path);
@@ -27,9 +37,15 @@ Future<void> ensureReadableTestFonts() async {
   }
 
   // Load readable UI + CJK font for Roboto (Material default family in tests)
-  final textCandidates = [
-    r'C:\Windows\Fonts\msyh.ttc',
-    r'C:\Windows\Fonts\segoeui.ttf',
+  final winDir = Platform.environment['WINDIR'];
+  final fontsDir = (winDir != null && winDir.isNotEmpty)
+      ? [winDir, 'Fonts'].join(sep)
+      : null;
+  final textCandidates = <String>[
+    if (fontsDir != null) ...[
+      [fontsDir, 'msyh.ttc'].join(sep),
+      [fontsDir, 'segoeui.ttf'].join(sep),
+    ],
   ];
   final loadedBytes = <ByteData>[];
   for (final path in textCandidates) {
@@ -47,9 +63,11 @@ Future<void> ensureReadableTestFonts() async {
   }
 
   // Also register readable monospace + CJK fallback for terminal previews.
-  final monoCandidates = [
-    r'C:\Windows\Fonts\consola.ttf',
-    r'C:\Windows\Fonts\msyh.ttc',
+  final monoCandidates = <String>[
+    if (fontsDir != null) ...[
+      [fontsDir, 'consola.ttf'].join(sep),
+      [fontsDir, 'msyh.ttc'].join(sep),
+    ],
   ];
   final monoBytes = <ByteData>[];
   for (final path in monoCandidates) {

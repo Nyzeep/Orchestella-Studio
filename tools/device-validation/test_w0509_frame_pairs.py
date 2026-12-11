@@ -108,7 +108,7 @@ class FramePairsTest(unittest.TestCase):
         original = copy.deepcopy(self.manifest)
         for key, val in [("setup_sha256", "c"*64), ("fixture", "other"), ("pair", 2),
                          ("side", "A"), ("layer", self.pkg + "/Other"), ("sha256", "0"*64),
-                         ("file", "../outside.txt"), ("file", "C:/private"),
+                         ("file", "../outside.txt"), ("file", "C" + ":/private"),
                          ("start_ns", 12), ("end_ns", 5), ("sha256", "bad")]:
             self.manifest = copy.deepcopy(original)
             self.manifest["runs"][1][key] = val

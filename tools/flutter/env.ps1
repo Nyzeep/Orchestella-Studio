@@ -4,10 +4,15 @@
   Never mutates global Windows PATH or user profile environment variables.
 #>
 param(
-    [string]$FlutterRoot = "D:\orchestella-local\flutter-3.50.2",
-    [string]$PubCache = "D:\orchestella-local\pub-cache",
-    [string]$AsciiTemp = "D:\orchestella-local\tmp"
+    [string]$LocalRoot = $(if ($env:ORCHESTELLA_LOCAL_ROOT) { $env:ORCHESTELLA_LOCAL_ROOT } else { Join-Path ([System.IO.Path]::GetPathRoot($PSScriptRoot)) "orchestella-local" }),
+    [string]$FlutterRoot = "",
+    [string]$PubCache = "",
+    [string]$AsciiTemp = ""
 )
+
+if (-not $FlutterRoot) { $FlutterRoot = Join-Path $LocalRoot "flutter-3.50.2" }
+if (-not $PubCache) { $PubCache = Join-Path $LocalRoot "pub-cache" }
+if (-not $AsciiTemp) { $AsciiTemp = Join-Path $LocalRoot "tmp" }
 
 if (-not (Test-Path (Join-Path $FlutterRoot "bin\flutter.bat"))) {
     throw "Project-isolated Flutter SDK not found at $FlutterRoot. Install Flutter 3.50.2 first."

@@ -25,47 +25,42 @@ source" below).
 
   - Fork: Raymer8639/linux-um-arm64, public tag `um-arm64-v0.3.0`
     (Linux 7.2.0-rc4, commit 169b17ff3f66d507cb137b770ceb1fd9f4547a32).
-  - Source tarball sha256:
+  - Historical tagged source archive sha256:
     08578a494412125dfc6b8f203e984b68d20e313173319d6a6c115e2875e0116c
   - Product pins (ARM64 UP build, registry order):
-      linux-fast            21e1c3f97269a831fa8bab5fd3ff0e8a0e9edc59554d17cce34913924f584389
-      linux-fast-noinitrd   a5efce2b9197071a2db89735e247fa3cf548644b7d036ea99bf688b14eff17fb
+      linux-fast            2ff3437173811020dc96198624474411ec57478815e15eafcb012a9725ddf8c9
+      linux-fast-noinitrd   472c4510c5e25365024f8ccf6630ddc5498effbf69effec494df31c6518d4554
       stub_exe              87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12
       initramfs.cpio.gz     7523c9a20b956a3104d04540559422a7b566ef630a592c9d4ca8fdb2e5bd8381
     The single pin source is the PIN_MANIFEST constant in
     app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java — the
     build-time accounting, the runtime verification and the release gates all
-    read that one registry. OPEN: the device-window build of `linux-fast` (the
-    kernel variant with the initramfs embedded) did not reproduce the pinned
-    digest across build paths (observed 572c3433…, same size, difference
-    isolated to the embedded initramfs segment); the shipped pin is the
-    reproducible container-build artifact (21e1c3f9…), and the cross-path
-    variance is recorded here rather than papered over. An artifact that does
-    not match the shipped pin fails closed at runtime — the pin governs.
+    read that one registry. Kbuild stores the relative initramfs filename in
+    IKCONFIG and uses fixed build metadata and compiler prefix maps. Two clean
+    ARM64 UP builds in different source and output paths reproduced all six
+    outputs byte for byte. The compressed initramfs bytes match the earlier
+    build.
   - Configuration delivery: research/uml-fastboot/defconfig-fast plus
     research/uml-fastboot/defconfig-fast.fragment, derived from the pinned
     linux-bionic.config via olddefconfig; the final kernel.config and
     kernel-noinitrd.config digests are recorded in
-    research/uml-fastboot/manifest.md (§3). These out-of-tree control scripts
+    research/uml-fastboot/manifest.md (§7). These out-of-tree control scripts
     are part of the preferred form for modification (GPLv2 §2) and ship in the
     same public repository.
   - Build environment: research/uml-fastboot/build-fast.sh is the build
     entrypoint; Android NDK r29 (official zip sha256 4abbbcdc…08ecf); build
-    container Ubuntu 24.04 with GCC 13.3.0; KBUILD_BUILD_TIMESTAMP and
-    SOURCE_DATE_EPOCH are fixed. Two clean rebuilds on the same container
-    layout are byte-identical (the cross-path variance above is a separate,
-    recorded phenomenon). The 16 KB page-size stub relink recipe is
+    uses Ubuntu 24.04 with GCC 13.3.0. KBUILD_BUILD_TIMESTAMP,
+    KBUILD_BUILD_VERSION and SOURCE_DATE_EPOCH are fixed. The 16 KB page-size stub relink recipe is
     research/uml-kernel-build/build-stub-16k.sh; the 16 KB ELF checks are
     recorded in the build research, not here.
 
 stub_exe
 --------
-libuml_stub.so is this project's own work (a 16 KB-relinked helper, byte-
-identical to the release stub recipe). It is distributed under this
-project's root LICENSE (GPL-3.0-or-later). OPEN: the final licensing-attribution
-ruling for this artifact is reserved to the project's licensing decision
-record; this notice states the current practice without claiming a closed
-verdict.
+The 16 KB relinked libuml_stub.so is a Linux UML executable and is distributed
+under GPL-2.0-only. The optional full-profile stub has identical bytes. The pinned
+Linux SKAS build links its own stub_exe.o with -nostdlib. The project relink
+recipe and the separate JNI libraries are covered by the project LICENSE
+(GPL-3.0-or-later). See the attribution record in UML-GPL-SOURCES.md.
 
 initramfs content
 -----------------
@@ -100,28 +95,25 @@ same repository.
 
 um-command.sh launcher
 ----------------------
-The provisioner injects a project-owned launcher script
-(research/uml-fastboot/initramfs/um-command.sh is its source of record)
-into the extracted rootfs. It is this project's work, distributed under
-this project's root LICENSE (GPL-3.0-or-later), and is a launch-chain
-preparation, not a capability promise.
+The provisioner injects its UM_COMMAND_LAUNCHER into the extracted rootfs.
+The source is app/src/main/java/io/github/nyzeep/orchestella/UmlRootfsProvisioner.java.
+The distinct embedded initramfs launcher is
+research/uml-fastboot/initramfs/um-command.sh. Both use the project
+LICENSE (GPL-3.0-or-later).
 
 umnet/passt network helpers
 ---------------------------
-libuml_net.so (the umnet supervisor, built from the passt-android fork's
-umnet harness with this project's loopback-only inbound forward patch) and
+libuml_net.so (the umnet supervisor, built from the Linux UML fork's
+GPL-2.0-only harness with the loopback-only forwarding change) and
 libuml_passt.so (passt, built from the passt-android fork at its v0.2.0
 pin) are statically linked bionic executables carrying a .so name for the
-jniLibs packaging convention. passt is GPL-2.0-or-later (see its upstream
-source); the umnet harness and the forwarding patch are distributed with
-the same public repository as the rest of the corresponding source. The
+jniLibs packaging convention. passt is GPL-2.0-or-later. The matching
+source archive includes the harness and the forwarding change. The
 inbound forward of the umnet compile helper binds 127.0.0.1:3632 and
 serves the guest's distccd compile route.
 
-  - Fork/source pin: passt-android fork commits 25f9c1f+1a0c657
-    (passt-android v0.2.0 baseline + umnet harness with loopback-only
-    `-t 127.0.0.1/3632` inbound forward patch; pinned in
-    app/build.gradle.kts `umlNetHelperPins`).
+  - Source pins: the Linux UML commit above for umnet and passt-android
+    v0.2.0 for passt. The binary pins come from app/build.gradle.kts.
   - Product pins (ARM64 static bionic, 16 KB page aligned):
       libuml_net.so    (umnet_bionic)  858efb9b9e5ae6ba17207b93079bf7794283c954aa5d95e7ec458fc87d6367ae
       libuml_passt.so  (passt_bionic)  f42171416bc1e0d78029fd16cf3ec3cff53b642a62246b4507c1464fabf6f9f9
@@ -159,11 +151,12 @@ notice as app/src/main/assets/UML-BUILD-INPUTS and
 app/src/main/assets/UML-GPL-SOURCES.md. The written-offer text for the
 guest-runtime assets is guest-assets/SOURCE-OFFER.txt (the template this
 project distributes with the QEMU lane); the UML components ride the same
-written-offer channel. OPEN: one-to-one release corresponding-source
-tarball packaging and public release-tag source publication remain process
-items owned by the Release Maintainer before any public binary release; the
-pin registries in this repository and UML-BUILD-INPUTS are the binding
-identity record in the meantime.
+written-offer channel. The release corresponding-source archive uses the
+same Git commit as the APK build and includes the verified upstream source
+archives, project build scripts, and an internal SHA-256 inventory. Obtain
+the matching archive and its checksum alongside the corresponding public
+release or use the written-offer channel. The release gate must verify the
+archive before public binary distribution.
 
 Upgrade discipline
 ------------------
@@ -197,9 +190,8 @@ baseline components above:
       lib/arm64-v8a/libuml_stub_full.so   (stub_exe_full)  87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12
       initramfs-full.cpio.gz                               ee1b03084b60eb846a3d1a2fd854904af9a4cd0fb3446ebbc5140439f4da7496
   - Accounting manifest: assets/uml-full-profile-v1.sha256.
-  - Licensing status: libuml_kernel_full.so follows GPL-2.0-only;
-    libuml_stub_full.so carries the same open licensing-attribution ruling
-    recorded under `stub_exe` above without claiming a closed verdict.
+  - Licensing status: libuml_kernel_full.so and libuml_stub_full.so
+    follow GPL-2.0-only as described under `stub_exe` above.
 
 uml-vk-host-arm64 optional QA GPU backend (staged via -Porchestella.uml.gpuBackendDir)
 --------------------------------------------------------------------------------------

@@ -17,6 +17,7 @@ SPEC.loader.exec_module(verify_apk)
 
 RELEASE_ID = "io.github.nyzeep.orchestella"
 VALID_SHA = "a" * 64
+PUBLIC_RELEASE_CERT = "c7c2c7dba97dab583991f7c970c5da87ca367b63953f8f939dfecb912caa833e"
 
 
 class IdentityTests(unittest.TestCase):
@@ -111,11 +112,30 @@ class ApkTamperAndCertTests(unittest.TestCase):
                 "package: name='io.github.nyzeep.orchestella' "
                 "versionCode='700' versionName='0.7.0'\n"
             )
-            certs = "Signer #1 certificate DN: CN=Orchestella Release,O=Nyzeep,C=CN\n"
+            certs = (
+                "Signer #1 certificate DN: CN=Orchestella Release,O=Nyzeep,C=CN\n"
+                f"Signer #1 certificate SHA-256 digest: {PUBLIC_RELEASE_CERT}\n"
+                "Source Stamp Signer certificate DN: CN=Store Stamp\n"
+                f"Source Stamp Signer certificate SHA-256 digest: {VALID_SHA}\n"
+            )
             with mock.patch.object(verify_apk, "run", side_effect=[badging, certs]):
                 errors, details = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
             self.assertEqual([], errors)
             self.assertEqual("0.7.0", details["versionName"])
+            self.assertEqual(PUBLIC_RELEASE_CERT, details["certificateSha256"])
+
+    def test_unapproved_signer_cannot_inherit_release_identity_from_the_dn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "wrong-signer.apk"
+            apk.write_bytes(b"synthetic-apk-wrong-signer")
+            badging = "package: name='io.github.nyzeep.orchestella' versionCode='700' versionName='0.7.0'\n"
+            certs = (
+                "Signer #1 certificate DN: CN=Orchestella Release,O=Nyzeep,C=CN\n"
+                f"Signer #1 certificate SHA-256 digest: {VALID_SHA}\n"
+            )
+            with mock.patch.object(verify_apk, "run", side_effect=[badging, certs]):
+                errors, _ = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
+            self.assertTrue(any("release certificate SHA-256 mismatch" in error for error in errors), errors)
 
     def test_one_byte_tampered_apk_rejected_when_apksigner_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

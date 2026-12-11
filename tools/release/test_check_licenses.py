@@ -488,18 +488,16 @@ class LicenseCheckTests(unittest.TestCase):
         )
         self.assertEqual(res_cand.returncode, 0, res_cand.stdout + res_cand.stderr)
 
-    def test_real_repo_historical_vs_candidate_receipt(self) -> None:
+    def test_real_repo_packaged_and_candidate_receipts_pass(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
-        res_hist = subprocess.run(
+        res_packaged = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--root", str(repo_root)],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertNotEqual(0, res_hist.returncode)
-        self.assertIn("SUMMARY: 117 passed, 3 failed", res_hist.stdout)
-        for key in ("uml_pty_jni_source", "uml_pty_jni_cmake", "uml_shm_jni_cmake"):
-            self.assertIn(f"FAIL  UML source receipt {key} matches raw source bytes", res_hist.stdout)
+        self.assertEqual(0, res_packaged.returncode, res_packaged.stdout + res_packaged.stderr)
+        self.assertIn("SUMMARY: 120 passed, 0 failed", res_packaged.stdout)
 
         res_cand = subprocess.run(
             [

@@ -91,7 +91,7 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           sdk_ok=0
           for attempt in 1 2 3; do
-            if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"; then
+            if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
               sdk_ok=1
               break
             fi
@@ -99,12 +99,15 @@ jobs:
             sleep 10
           done
           if [ "$sdk_ok" != 1 ]; then
-            echo "::error::sdkmanager could not install platforms;android-36 and build-tools;36.1.0 after 3 attempts"
+            echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973 after 3 attempts"
             exit 1
           fi
 
       - name: Make gradlew executable
         run: chmod +x gradlew
+
+      - name: Build the Flutter debug AAR
+        run: bash tools/ci/prepare-flutter-android.sh debug
 
       - name: Run engine-fastlane tests and compile androidTest sources
         # Host-only compile gate: androidTest compilation pulls :app:preBuild,

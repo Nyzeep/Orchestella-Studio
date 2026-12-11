@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""1-to-1 UML corresponding-source, stub_exe provenance & deterministic bundle tool (W05-13).
+"""Check UML provenance and package the pinned corresponding source offline.
 
-Standard library only; no network; never uploads or modifies historical 9/12 receipts.
+Supply --upstream-dir and --revision together for a release source bundle.
+Without them, package produces the repository-only inventory for local audit.
 """
 
 from __future__ import annotations
@@ -12,10 +13,12 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 _RELEASE_DIR = Path(__file__).resolve().parent
 if str(_RELEASE_DIR) not in sys.path:
@@ -24,6 +27,7 @@ if str(_RELEASE_DIR) not in sys.path:
 import check_licenses  # noqa: E402
 
 DEFAULT_MANIFEST = Path(__file__).with_name("uml_corresponding_source_manifest.json")
+BUNDLE_PREFIX = "orchestella-uml-corresponding-source/"
 JAVA_REGISTRY_REL = "app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java"
 GRADLE_BUILD_REL = "app/build.gradle.kts"
 GPU_LOCK_REL = "tools/uml-vk-host/uml-vk-host.lock.json"
@@ -33,6 +37,8 @@ UML_GPL_SOURCES_REL = "app/src/main/assets/UML-GPL-SOURCES.md"
 
 _JAVA_PIN_RE = re.compile(r'"([0-9a-f]{64})  ([A-Za-z0-9._\-]+)"')
 _GRADLE_PIN_RE = re.compile(r'"(umnet_bionic|passt_bionic)"\s+to\s+"([0-9a-f]{64})"')
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class _QuietLicenseChecker(check_licenses.Checker):
@@ -53,6 +59,35 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _sha256_stream(source: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _is_bundle_path(name: str) -> bool:
+    return not any(char in name for char in "\\:\r\n") and all(
+        part not in {"", ".", ".."} for part in name.split("/")
+    )
+
+
+def _upstream_pins(manifest: dict[str, Any], *, include_qa: bool) -> dict[str, dict[str, Any]]:
+    pins: dict[str, dict[str, Any]] = {}
+    for record in manifest.get("upstream_archives", []):
+        filename = record["filename"]
+        lane = record["lane"]
+        if (not _is_bundle_path(filename) or "/" in filename
+                or not _DIGEST_RE.fullmatch(record["sha256"])
+                or lane not in {"standard", "qa_optional"}):
+            raise ValueError(f"invalid pinned upstream archive: {filename}")
+        path = f"upstream/{filename}"
+        if path in pins:
+            raise ValueError(f"duplicate pinned upstream archive: {filename}")
+        pins[path] = record
+    return {path: pin for path, pin in pins.items() if include_qa or pin["lane"] == "standard"}
+
+
 def _parse_java_pins(text: str) -> dict[str, str]:
     pins: dict[str, str] = {}
     for m in _JAVA_PIN_RE.finditer(text):
@@ -67,22 +102,31 @@ def _parse_gradle_net_pins(text: str) -> dict[str, str]:
     return pins
 
 
-def _collect_repo_files(root: Path, manifest: dict[str, Any], *, include_qa: bool) -> list[str]:
-    paths: set[str] = set(manifest["notices_and_offers"])
+def _repo_source_paths(manifest: dict[str, Any], *, include_qa: bool) -> tuple[set[str], set[str]]:
+    files = set(manifest["notices_and_offers"])
+    dirs: set[str] = set()
     for art in manifest["artifacts"]:
         if not include_qa and art.get("lane") != "standard":
             continue
-        for rel in art.get("repo_sources", []):
-            paths.add(rel)
-        for d in art.get("repo_source_dirs", []):
-            dir_path = root / d
-            if not dir_path.is_dir() or dir_path.is_symlink():
-                raise ValueError(f"missing or symlinked source directory: {d}")
-            for fp in sorted(dir_path.iterdir()):
-                if fp.is_symlink():
-                    raise ValueError(f"symlink disallowed in source dir: {fp}")
-                if fp.is_file():
-                    paths.add(fp.relative_to(root).as_posix())
+        files.update(art.get("repo_sources", []))
+        dirs.update(art.get("repo_source_dirs", []))
+    for path in files | dirs:
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", path) or not _is_bundle_path(path):
+            raise ValueError(f"invalid repository source path: {path}")
+    return files, dirs
+
+
+def _collect_repo_files(root: Path, manifest: dict[str, Any], *, include_qa: bool) -> list[str]:
+    paths, dirs = _repo_source_paths(manifest, include_qa=include_qa)
+    for directory in dirs:
+        dir_path = root / directory
+        if not dir_path.is_dir() or dir_path.is_symlink():
+            raise ValueError(f"missing or symlinked source directory: {directory}")
+        for fp in sorted(dir_path.rglob("*")):
+            if fp.is_symlink():
+                raise ValueError(f"symlink disallowed in source dir: {fp}")
+            if fp.is_file():
+                paths.add(fp.relative_to(root).as_posix())
     return sorted(paths)
 
 
@@ -109,15 +153,22 @@ def check_manifest(root: Path, manifest: dict[str, Any]) -> list[str]:
     except (OSError, ValueError) as exc:
         return [f"cannot read {UML_GPL_SOURCES_REL}: {exc}"]
 
-    # 1. Verify OPEN markers remain honestly preserved in NOTICE.UML until maintainer signoff.
+    # 1. Match the current notice against the disposition recorded for each item.
     normalized_notice = re.sub(r"\s+", " ", notice_text)
+    expected_open_count = 0
     for key, item in manifest.get("open_items", {}).items():
-        if item.get("status") == "OPEN":
-            marker = item.get("notice_marker", "")
-            if marker not in normalized_notice:
+        status = item.get("status")
+        marker = item.get("notice_marker", "")
+        if status == "OPEN":
+            expected_open_count += 1
+            if not marker.startswith("OPEN:") or marker not in normalized_notice:
                 errors.append(
-                    f"OPEN item {key} marker absent from {NOTICE_UML_REL} (must not strip OPEN: without signoff)"
+                    f"OPEN item {key} marker absent from {NOTICE_UML_REL}"
                 )
+        elif status != "CLOSED" or not item.get("closure_evidence"):
+            errors.append(f"item {key} lacks a valid disposition and supporting evidence")
+    if len(re.findall(r"\bOPEN:", notice_text)) != expected_open_count:
+        errors.append(f"unexpected OPEN item count in {NOTICE_UML_REL}")
 
     # 2. Verify stub_exe provenance decision package against repo recipe.
     stub_pkg = manifest.get("open_items", {}).get("open_2_stub_exe_attribution", {})
@@ -213,6 +264,11 @@ def check_manifest(root: Path, manifest: dict[str, Any]) -> list[str]:
                 f"candidate current source sha256 drift for {rel}: expected={expected_sha} actual={file_digests[rel]}"
             )
 
+    try:
+        _upstream_pins(manifest, include_qa=True)
+    except (KeyError, ValueError) as exc:
+        errors.append(str(exc))
+
     return errors
 
 
@@ -223,28 +279,54 @@ def package_source_bundle(
     *,
     include_qa: bool,
     out_index: Path | None = None,
+    revision: str | None = None,
+    upstream_dir: Path | None = None,
 ) -> dict[str, Any]:
+    if (revision is None) != (upstream_dir is None):
+        raise ValueError("release packaging requires both --revision and --upstream-dir")
     errors = check_manifest(root, manifest)
     if errors:
         raise ValueError("pre-package manifest check failed: " + "; ".join(errors))
 
     files = _collect_repo_files(root, manifest, include_qa=include_qa)
-    file_records: dict[str, dict[str, Any]] = {}
-    raw_blobs: dict[str, bytes] = {}
-    for rel in files:
-        data = check_licenses.reviewed_path(root, rel).read_bytes()
-        raw_blobs[rel] = data
-        file_records[rel] = {"bytes": len(data), "sha256": _sha256_bytes(data)}
+    if revision is None:
+        raw_blobs = {rel: check_licenses.reviewed_path(root, rel).read_bytes() for rel in files}
+        modes = {rel: 0o755 if rel.endswith(".sh") else 0o644 for rel in files}
+    else:
+        if not _COMMIT_RE.fullmatch(revision):
+            raise ValueError("--revision must be a full lowercase Git commit SHA")
+        raw_blobs, modes = _committed_files(root, revision, manifest, include_qa=include_qa, check_worktree=True)
+    file_records = {
+        rel: {"bytes": len(data), "sha256": _sha256_bytes(data)} for rel, data in raw_blobs.items()
+    }
+
+    upstream: dict[str, Path] = {}
+    upstream_pins: dict[str, dict[str, Any]] = {}
+    if upstream_dir is not None:
+        upstream_pins = _upstream_pins(manifest, include_qa=include_qa)
+        if not upstream_pins:
+            raise ValueError("release bundle has no pinned upstream source archives")
+        for rel, pin in upstream_pins.items():
+            path = check_licenses.reviewed_path(upstream_dir, pin["filename"])
+            with path.open("rb") as source:
+                digest = _sha256_stream(source)
+            if digest != pin["sha256"]:
+                raise ValueError(f"upstream sha256 mismatch for {rel}")
+            file_records[rel] = {"bytes": path.stat().st_size, "sha256": digest}
+            upstream[rel] = path
 
     included_artifacts = [
         art for art in manifest["artifacts"] if include_qa or art.get("lane") == "standard"
     ]
     index_payload = {
-        "schema": 1,
+        "schema": 2,
+        "bundle_kind": "release" if revision is not None else "inventory-only",
+        "source_commit": revision,
         "scope": "standard+qa" if include_qa else "standard",
         "artifact_count": len(included_artifacts),
-        "file_count": len(files),
+        "file_count": len(file_records),
         "artifacts": included_artifacts,
+        "upstream_archives": list(upstream_pins.values()),
         "open_items": manifest["open_items"],
         "historical_9_of_12_boundary": manifest["historical_9_of_12_boundary"],
         "files": file_records,
@@ -252,69 +334,149 @@ def package_source_bundle(
     index_bytes = (json.dumps(index_payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     raw_blobs["CORRESPONDING-SOURCE-INDEX.json"] = index_bytes
 
-    sums_lines = [
-        f"{_sha256_bytes(raw_blobs[name])}  {name}\n"
-        for name in sorted(raw_blobs)
-    ]
+    digests = {name: row["sha256"] for name, row in file_records.items()}
+    digests["CORRESPONDING-SOURCE-INDEX.json"] = _sha256_bytes(index_bytes)
+    sums_lines = [f"{digests[name]}  {name}\n" for name in sorted(digests)]
     raw_blobs["SHA256SUMS"] = "".join(sums_lines).encode("utf-8")
 
     out_tar.parent.mkdir(parents=True, exist_ok=True)
-    prefix = "orchestella-uml-corresponding-source/"
-    with out_tar.open("wb") as raw_fh:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz:
-            with tarfile.open(fileobj=gz, mode="w") as tf:
-                for rel in sorted(raw_blobs):
-                    data = raw_blobs[rel]
-                    info = tarfile.TarInfo(name=prefix + rel)
-                    info.size = len(data)
-                    info.mtime = 0
-                    info.mode = 0o755 if rel.endswith(".sh") else 0o644
-                    info.uid = 0
-                    info.gid = 0
-                    info.uname = "root"
-                    info.gname = "root"
-                    tf.addfile(info, io.BytesIO(data))
+    with tempfile.NamedTemporaryFile(dir=out_tar.parent, suffix=".tar.gz", delete=False) as handle:
+        temp_tar = Path(handle.name)
+    try:
+        with temp_tar.open("wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w") as tf:
+                    for rel in sorted(raw_blobs.keys() | upstream.keys()):
+                        info = tarfile.TarInfo(name=BUNDLE_PREFIX + rel)
+                        info.mode = modes.get(rel, 0o644)
+                        info.uname = "root"
+                        info.gname = "root"
+                        if rel in upstream:
+                            info.size = file_records[rel]["bytes"]
+                            with upstream[rel].open("rb") as source:
+                                tf.addfile(info, source)
+                        else:
+                            data = raw_blobs[rel]
+                            info.size = len(data)
+                            tf.addfile(info, io.BytesIO(data))
+        verification = verify_source_bundle(
+            temp_tar, include_qa=include_qa, manifest=manifest, root=root, revision=revision,
+        )
+        if verification:
+            raise ValueError("packaged source verification failed: " + "; ".join(verification))
+        temp_tar.replace(out_tar)
+    finally:
+        temp_tar.unlink(missing_ok=True)
 
     if out_index is not None:
         out_index.parent.mkdir(parents=True, exist_ok=True)
         out_index.write_bytes(index_bytes)
 
-    return {
-        "tar": str(out_tar),
-        "tar_sha256": _sha256_bytes(out_tar.read_bytes()),
-        "file_count": len(raw_blobs),
-        "artifact_count": len(included_artifacts),
-    }
+    with out_tar.open("rb") as source:
+        return {
+            "tar": str(out_tar),
+            "tar_sha256": _sha256_stream(source),
+            "file_count": len(raw_blobs) + len(upstream),
+            "artifact_count": len(included_artifacts),
+            "bundle_kind": index_payload["bundle_kind"],
+        }
 
 
-def verify_source_bundle(tar_path: Path, *, include_qa: bool) -> list[str]:
+def _committed_files(
+    root: Path, revision: str, manifest: dict[str, Any], *, include_qa: bool, check_worktree: bool = False,
+) -> tuple[dict[str, bytes], dict[str, int]]:
+    if not _COMMIT_RE.fullmatch(revision):
+        raise ValueError("repository source snapshot requires a full lowercase commit SHA")
+    files, dirs = _repo_source_paths(manifest, include_qa=include_qa)
+    revision_type = subprocess.run(
+        ["git", "cat-file", "-t", revision],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+    )
+    if revision_type.stdout.strip() != b"commit":
+        raise ValueError("requested source commit is unavailable locally")
+    paths = sorted(files | dirs)
+    if check_worktree:
+        differences = subprocess.run(
+            ["git", "diff", "--quiet", revision, "--", *paths],
+            cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        if differences.returncode:
+            raise ValueError("the reviewed worktree files do not match --revision")
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", "--name-only", revision, "--", *paths],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if listed.returncode:
+        raise ValueError("cannot list the reviewed source paths from --revision")
+    expected = set(listed.stdout.decode("utf-8").split("\0")) - {""}
+    result = subprocess.run(
+        ["git", "archive", "--format=tar", revision, "--", *paths],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode:
+        raise ValueError("cannot read the reviewed source paths from --revision")
+    blobs: dict[str, bytes] = {}
+    modes: dict[str, int] = {}
+    with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise ValueError(f"committed source is not a regular file: {member.name}")
+            source = archive.extractfile(member)
+            assert source is not None
+            blobs[member.name] = source.read()
+            modes[member.name] = 0o755 if member.mode & 0o111 else 0o644
+    if set(blobs) != expected or not files <= expected:
+        raise ValueError("selected source inventory differs from --revision")
+    return blobs, modes
+
+
+def verify_source_bundle(
+    tar_path: Path, *, include_qa: bool, manifest: dict[str, Any], root: Path,
+    revision: str | None = None,
+    require_complete: bool = False,
+) -> list[str]:
     errors: list[str] = []
     if not tar_path.is_file():
         return [f"bundle tarball missing: {tar_path}"]
 
-    members: dict[str, bytes] = {}
+    members: dict[str, dict[str, Any]] = {}
+    modes: dict[str, int] = {}
+    metadata: dict[str, bytes] = {}
+    metadata_paths = {"SHA256SUMS", "CORRESPONDING-SOURCE-INDEX.json"}
     with tarfile.open(tar_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
+        for member in tf:
+            rel = member.name.removeprefix(BUNDLE_PREFIX)
+            if not member.isfile() or rel == member.name or not _is_bundle_path(rel):
+                errors.append(f"invalid source bundle member: {member.name}")
                 continue
-            rel = member.name.split("/", 1)[1] if member.name.startswith("orchestella-uml-corresponding-source/") else member.name
             if rel in members:
                 errors.append(f"duplicate tar member: {rel}")
                 continue
             extracted = tf.extractfile(member)
             assert extracted is not None
-            members[rel] = extracted.read()
+            if rel in metadata_paths:
+                if member.size > 1024 * 1024:
+                    return errors + [f"bundle metadata too large: {rel}"]
+                data = extracted.read()
+                metadata[rel] = data
+                digest = _sha256_bytes(data)
+            else:
+                digest = _sha256_stream(extracted)
+            members[rel] = {"bytes": member.size, "sha256": digest}
+            modes[rel] = member.mode
 
-    if "SHA256SUMS" not in members or "CORRESPONDING-SOURCE-INDEX.json" not in members:
+    if set(metadata) != metadata_paths:
         return errors + ["bundle missing SHA256SUMS or CORRESPONDING-SOURCE-INDEX.json"]
 
     # 1. Reconcile SHA256SUMS against every non-SHA256SUMS member.
     expected_sums: dict[str, str] = {}
-    for raw_line in members["SHA256SUMS"].decode("utf-8").splitlines():
+    for raw_line in metadata["SHA256SUMS"].decode("utf-8").splitlines():
         if not raw_line.strip():
             continue
         digest, sep, name = raw_line.partition("  ")
-        if not sep or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if not sep or not _DIGEST_RE.fullmatch(digest) or name in expected_sums:
             errors.append(f"malformed SHA256SUMS line: {raw_line!r}")
             continue
         expected_sums[name] = digest
@@ -327,17 +489,51 @@ def verify_source_bundle(tar_path: Path, *, include_qa: bool) -> list[str]:
 
     for name, expected in sorted(expected_sums.items()):
         if name in members:
-            actual = _sha256_bytes(members[name])
+            actual = members[name]["sha256"]
             if actual != expected:
                 errors.append(f"sha256 mismatch for {name}: expected={expected} actual={actual}")
 
     # 2. Reconcile index file digests & required files.
-    index = json.loads(members["CORRESPONDING-SOURCE-INDEX.json"].decode("utf-8"))
-    for rel, rec in index.get("files", {}).items():
+    index = json.loads(metadata["CORRESPONDING-SOURCE-INDEX.json"].decode("utf-8"))
+    indexed_files = index.get("files", {})
+    if set(indexed_files) != set(members) - metadata_paths:
+        errors.append("source index file inventory mismatch")
+    for rel, rec in indexed_files.items():
         if rel not in members:
             errors.append(f"index file missing from tarball: {rel}")
-        elif _sha256_bytes(members[rel]) != rec.get("sha256"):
-            errors.append(f"index sha256 mismatch for {rel}")
+        elif members[rel] != rec:
+            errors.append(f"index sha256 or size mismatch for {rel}")
+
+    scope = "standard+qa" if include_qa else "standard"
+    if index.get("scope") != scope:
+        errors.append(f"bundle scope does not match {scope}")
+    if index.get("bundle_kind") == "release":
+        commit = index.get("source_commit", "")
+        if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit) or (revision and commit != revision):
+            errors.append("bundle source_commit does not match the requested Git revision")
+        else:
+            blobs, git_modes = _committed_files(root, commit, manifest, include_qa=include_qa)
+            supplied_repo_paths = {name for name in indexed_files if not name.startswith("upstream/")}
+            if set(blobs) != supplied_repo_paths:
+                errors.append("bundle repository source inventory does not match the Git revision")
+            for name, blob in blobs.items():
+                expected = {"bytes": len(blob), "sha256": _sha256_bytes(blob)}
+                if members.get(name) != expected or modes.get(name) != git_modes[name]:
+                    errors.append(f"bundle repository source differs from the Git revision: {name}")
+        pinned = _upstream_pins(manifest, include_qa=include_qa)
+        supplied_paths = {name for name in indexed_files if name.startswith("upstream/")}
+        if not pinned or set(pinned) != supplied_paths or index.get("upstream_archives") != list(pinned.values()):
+            errors.append("bundle upstream source inventory does not match the pinned manifest")
+        expected_artifacts = [
+            artifact for artifact in manifest["artifacts"] if include_qa or artifact["lane"] == "standard"
+        ]
+        if index.get("artifacts") != expected_artifacts:
+            errors.append("bundle artifact bindings do not match the pinned manifest")
+        for name, pin in pinned.items():
+            if members.get(name, {}).get("sha256") != pin["sha256"]:
+                errors.append(f"bundle upstream sha256 mismatch: {name}")
+    elif require_complete or revision:
+        errors.append("bundle does not contain release corresponding source")
 
     for required in (
         "LICENSE",
@@ -402,10 +598,16 @@ def main(argv: list[str] | None = None) -> int:
     p_pkg.add_argument("--include-qa", action="store_true")
     p_pkg.add_argument("--out-tar", type=Path, required=True)
     p_pkg.add_argument("--out-index", type=Path, default=None)
+    p_pkg.add_argument("--revision", help="full Git commit SHA for release packaging")
+    p_pkg.add_argument("--upstream-dir", type=Path, help="directory containing the pinned upstream source archives")
 
     p_ver = sub.add_parser("verify-bundle")
     p_ver.add_argument("--tar", type=Path, required=True)
     p_ver.add_argument("--include-qa", action="store_true")
+    p_ver.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    p_ver.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    p_ver.add_argument("--revision", help="expected full Git commit SHA")
+    p_ver.add_argument("--require-complete", action="store_true", help="reject repository-only inventories")
 
     p_tbl = sub.add_parser("render-table")
     p_tbl.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
@@ -422,20 +624,34 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "package":
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-        summary = package_source_bundle(
-            args.root.resolve(),
-            manifest,
-            args.out_tar,
-            include_qa=args.include_qa,
-            out_index=args.out_index,
-        )
+        try:
+            summary = package_source_bundle(
+                args.root.resolve(),
+                manifest,
+                args.out_tar,
+                include_qa=args.include_qa,
+                out_index=args.out_index,
+                revision=args.revision,
+                upstream_dir=args.upstream_dir.resolve() if args.upstream_dir is not None else None,
+            )
+        except (OSError, ValueError, tarfile.TarError) as exc:
+            print(f"FAIL: {exc}", file=sys.stderr)
+            return 1
         print(
             f"UML_SOURCE_BUNDLE_PACKAGED files={summary['file_count']} "
-            f"artifacts={summary['artifact_count']} sha256={summary['tar_sha256']}"
+            f"artifacts={summary['artifact_count']} sha256={summary['tar_sha256']} "
+            f"kind={summary['bundle_kind']}"
         )
         return 0
     if args.command == "verify-bundle":
-        errors = verify_source_bundle(args.tar, include_qa=args.include_qa)
+        try:
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            errors = verify_source_bundle(
+                args.tar, include_qa=args.include_qa, manifest=manifest, root=args.root.resolve(), revision=args.revision,
+                require_complete=args.require_complete,
+            )
+        except (OSError, ValueError, tarfile.TarError) as exc:
+            errors = [str(exc)]
         if errors:
             for err in errors:
                 print(f"FAIL: {err}", file=sys.stderr)

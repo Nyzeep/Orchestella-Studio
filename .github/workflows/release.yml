@@ -1,7 +1,7 @@
 name: Release Build Gate
 
-# Manual only. This workflow builds and verifies a signed release candidate and
-# uploads the artifacts; it never creates a tag or a GitHub Release.
+# Manual only. A draft requires a complete verified bundle and a pre-existing
+# tag at the verified SHA.
 on:
   workflow_dispatch:
     inputs:
@@ -107,6 +107,9 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Build the pinned Flutter Android archives
+        run: bash tools/ci/prepare-flutter-android.sh debug-and-release
 
       - name: Materialize release keystore
         if: ${{ inputs.dry_run != 'yes' }}
@@ -254,6 +257,7 @@ jobs:
       - name: Verify release metadata fields and APK gate parser
         run: |
           python3 tools/release/check_release_fields.py
+          PYTHONPATH=tools/release python3 -B -c 'from verify_apk import load_release_certificate_sha256; load_release_certificate_sha256()'
           python3 -B -m unittest discover -s tools/release -p 'test_*.py'
           python3 tools/release/verify_three_apk_isolation.py --help >/dev/null
 
@@ -295,6 +299,20 @@ jobs:
           PY
           (cd release-bundle && sha256sum *.apk > SHA256SUMS)
           cat release-bundle/SHA256SUMS
+
+      - name: Package matching UML source from the release staging inputs
+        if: ${{ inputs.dry_run != 'yes' && inputs.publish == 'yes' }}
+        env:
+          UML_SOURCE_INPUTS: ${{ vars.UML_CORRESPONDING_SOURCE_INPUTS }}
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$UML_SOURCE_INPUTS" ]]; then
+            echo '::error::The packaging machine needs staged UML source inputs for a draft release.'
+            exit 1
+          fi
+          python3 tools/release/uml_corresponding_source.py package \
+            --revision "$GITHUB_SHA" --upstream-dir "$UML_SOURCE_INPUTS" \
+            --out-tar release-bundle/UML-corresponding-source.tar.gz
 
       - name: Upload release candidate artifacts
         if: ${{ inputs.dry_run != 'yes' }}
@@ -397,7 +415,7 @@ jobs:
         run: |
           set -euo pipefail
           APK=$(ls release-bundle/*.apk | head -1)
-          if ! python3 tools/release/check_uml_payload.py --apk "$APK" --fullpkg; then
+          if ! python3 tools/release/check_uml_payload.py --apk "$APK" --fullpkg --require-release-attribution-closed; then
             echo "::error::the bundle APK's UML payloads do not match their in-APK \
           accounting manifests (assets/uml-fast-profile-v1.sha256 and \
           assets/uml-net-helper-v1.sha256). Rebuild on the packaging machine with \
@@ -407,16 +425,31 @@ jobs:
             exit 1
           fi
 
-      - name: Create the draft release with the main APK and checksums
+      - name: Verify the matching UML corresponding source and release tag
+        run: |
+          set -euo pipefail
+          python3 tools/release/uml_corresponding_source.py verify-bundle \
+            --tar release-bundle/UML-corresponding-source.tar.gz \
+            --revision "$GITHUB_SHA" --require-complete
+          git fetch --no-tags --depth=1 origin "refs/tags/v${VERSION_NAME}"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+            echo '::error::The release tag does not point at the verified commit.'
+            exit 1
+          fi
+          (cd release-bundle && sha256sum *.apk UML-corresponding-source.tar.gz > SHA256SUMS)
+
+      - name: Create the draft release with the verified APK, source and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh release create "v${VERSION_NAME}" \
             --draft \
+            --verify-tag \
             --title "Orchestella Studio v${VERSION_NAME}" \
             --notes-file "$NOTES_FILE" \
             release-bundle/*.apk \
+            release-bundle/UML-corresponding-source.tar.gz \
             release-bundle/SHA256SUMS
           echo "::notice::Draft created. The single-package APK carries the QEMU, UML and \
           pVM engines; no accelerator extension APK is attached (the two-package split \

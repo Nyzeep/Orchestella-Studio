@@ -1,5 +1,6 @@
 {
   "schema": 1,
+  "release_signing_certificate_sha256": "c7c2c7dba97dab583991f7c970c5da87ca367b63953f8f939dfecb912caa833e",
   "description": "Repository-side license, NOTICE and corresponding-source files that must be present in a public release bundle. Build-generated files (LICENSE.musl, NOTICE.e2fsprogs, ATTRIBUTION.e2fsprogs-libcom_err, BUILD-INPUTS, SHA256SUMS) come from the verified guest-assets build output and must be added from that output.",
   "files": [
     "LICENSE",

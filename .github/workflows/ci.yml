@@ -42,7 +42,7 @@ jobs:
             # record; retry before failing the job.
             sdk_ok=0
             for attempt in 1 2 3; do
-              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"; then
+              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
                 sdk_ok=1
                 break
               fi
@@ -50,7 +50,7 @@ jobs:
               sleep 10
             done
             if [ "$sdk_ok" != 1 ]; then
-              echo "::error::sdkmanager could not install platforms;android-36 and build-tools;36.1.0 after 3 attempts"
+              echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973 after 3 attempts"
               exit 1
             fi
           fi
@@ -123,6 +123,9 @@ jobs:
 
       - name: Native lane zero-device tests
         run: python3 -B -m unittest discover -s tools/native-lane -p 'test_*.py'
+
+      - name: Analyze and test Flutter, then build the debug AAR
+        run: bash tools/ci/prepare-flutter-android.sh debug --verify
 
       # The provisioned-launch regression test used to get a dedicated step
       # here. It is a subset of :app:testDebugUnitTest in the gate below and
@@ -207,6 +210,9 @@ jobs:
 
       - name: Make gradlew executable
         run: chmod +x gradlew
+
+      - name: Build the Flutter debug AAR
+        run: bash tools/ci/prepare-flutter-android.sh debug
 
       - name: Run lint and assemble debug
         # This PR gate runs on a clean checkout with no QEMU runtime payload:

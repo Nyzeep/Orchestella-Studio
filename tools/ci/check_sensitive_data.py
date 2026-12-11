@@ -71,9 +71,9 @@ Calibration decisions
   icons under ``app/src/main/res/mipmap-*`` ship inside the APK, the branding
   sheet under ``docs/assets/branding/`` documents the app itself, and the
   maintainer-curated UI screenshots under ``docs/assets/screenshots/`` are the
-  README's interface showcase, so these must be tracked. The allowlist is three
-  literal path prefixes and nothing else — a screenshot dropped anywhere else
-  is still a finding.
+  README's interface showcase, so these must be tracked. The Flutter mascot
+  copy is allowed at its exact path only when it matches the approved artwork
+  digest.
 * A tracked ``gradle.properties`` is a finding only when it carries signing
   credential keys (store/key password, store file, key alias, keystore).
   The repository intentionally tracks a benign build-config
@@ -84,6 +84,7 @@ Calibration decisions
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import subprocess
 import tempfile
@@ -134,6 +135,11 @@ PRODUCT_MEDIA_PREFIXES = (
     "docs/assets/screenshots/",
     "app/src/test/screenshots/",
 )
+
+# tools/flutter/sync_vector_assets.py copies the approved Android mascot into
+# the Flutter module. Verify the exact bytes before exempting the copy.
+FLUTTER_MASCOT_PATH = "orchestella_flutter/assets/images/mascot_original.png"
+FLUTTER_MASCOT_SHA256 = "354150a31831c812d42c2889d33ee01d62e3fedfee6c7244b8db0b8c43269c55"
 
 KEY_SUFFIXES = (".jks", ".keystore", ".p12", ".pfx", ".pem", ".key")
 
@@ -383,13 +389,16 @@ def scan_text_lines(lines: Iterable[str]) -> dict[str, int]:
 
 
 def _path_categories(
-    path: str, read_text: Callable[[str], str]
+    path: str, read_blob: Callable[[str], bytes]
 ) -> tuple[str, ...]:
     lower = path.lower()
     basename = lower.rsplit("/", 1)[-1]
     categories: list[str] = []
     if lower.endswith(MEDIA_SUFFIXES) and not lower.startswith(PRODUCT_MEDIA_PREFIXES):
-        categories.append("tracked_media")
+        if path != FLUTTER_MASCOT_PATH or (
+            hashlib.sha256(read_blob(path)).hexdigest() != FLUTTER_MASCOT_SHA256
+        ):
+            categories.append("tracked_media")
     if lower.endswith(KEY_SUFFIXES):
         categories.append("key_material")
     if basename == ".env" or basename.endswith(".env"):
@@ -397,17 +406,17 @@ def _path_categories(
     elif basename == "local.properties":
         categories.append("env_file")
     elif basename == "gradle.properties":
-        if _GRADLE_SECRET_RE.search(read_text(path)):
+        if _GRADLE_SECRET_RE.search(read_blob(path).decode("utf-8", "replace")):
             categories.append("env_file")
     return tuple(categories)
 
 
 def scan_paths(
-    paths: Iterable[str], read_text: Callable[[str], str]
+    paths: Iterable[str], read_blob: Callable[[str], bytes]
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     for path in paths:
-        for category in _path_categories(path, read_text):
+        for category in _path_categories(path, read_blob):
             counts[category] = counts.get(category, 0) + 1
     return counts
 
@@ -595,10 +604,10 @@ def run_self_test() -> bool:
             if item.is_file()
         )
 
-        def read_text(relative: str) -> str:
-            return (root / relative).read_text(encoding="utf-8")
+        def read_blob(relative: str) -> bytes:
+            return (root / relative).read_bytes()
 
-        path_counts = scan_paths(relative_paths, read_text)
+        path_counts = scan_paths(relative_paths, read_blob)
         checks.append(path_counts.get("tracked_media", 0) == 2)
         checks.append(path_counts.get("key_material", 0) == 2)
         checks.append(path_counts.get("env_file", 0) == 4)
@@ -614,6 +623,17 @@ def run_self_test() -> bool:
                 )
             )
         )
+        original = (
+            Path(__file__).resolve().parents[2]
+            / "app/src/main/res/drawable-nodpi/mascot_original.png"
+        ).read_bytes()
+        checks.extend((
+            _path_categories(FLUTTER_MASCOT_PATH, lambda _: original) == (),
+            _path_categories(FLUTTER_MASCOT_PATH, lambda _: b"substituted") == ("tracked_media",),
+            _path_categories(
+                "orchestella_flutter/assets/images/copied.png", lambda _: original
+            ) == ("tracked_media",),
+        ))
 
     return bool(checks) and all(checks)
 
@@ -690,10 +710,8 @@ class GitRepo:
             if item
         ]
 
-    def _read_blob(self, revision: str, path: str) -> str:
-        return self._decode(
-            self._run(["show", f"{revision}:{path}"]).stdout
-        )
+    def _read_blob(self, revision: str, path: str) -> bytes:
+        return self._run(["show", f"{revision}:{path}"]).stdout
 
     def _log_messages(self, start: str, end: str) -> list[str]:
         raw = self._run(["log", "--format=%B", f"{start}..{end}"]).stdout
