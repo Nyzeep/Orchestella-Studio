@@ -35,25 +35,23 @@ Future<void> ensureReadableTestFonts() async {
   }
 
   // Load readable UI + CJK font for Roboto (Material default family in tests)
+  final overrideFont = Platform.environment['ORCHESTELLA_TEST_FONT_PATH'];
   final winDir = Platform.environment['WINDIR'];
   final fontsDir = (winDir != null && winDir.isNotEmpty)
       ? [winDir, 'Fonts'].join(sep)
       : null;
   final textCandidates = <String>[
-    if (fontsDir != null) ...[
+    if (overrideFont != null && overrideFont.isNotEmpty)
+      overrideFont
+    else if (fontsDir != null) ...[
       [fontsDir, 'msyh.ttc'].join(sep),
       [fontsDir, 'segoeui.ttf'].join(sep),
     ] else ...[
-      if (materialFontsDir != null) ...[
-        [materialFontsDir, 'roboto-regular.ttf'].join(sep),
-        [materialFontsDir, 'roboto-medium.ttf'].join(sep),
-        [materialFontsDir, 'roboto-bold.ttf'].join(sep),
-      ],
-      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
       '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
-      '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
       '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
-      '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+      if (materialFontsDir != null)
+        [materialFontsDir, 'roboto-regular.ttf'].join(sep),
       '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     ],
   ];
@@ -62,6 +60,9 @@ Future<void> ensureReadableTestFonts() async {
     final file = File(path);
     if (file.existsSync()) {
       loadedBytes.add(ByteData.sublistView(file.readAsBytesSync()));
+      if (fontsDir == null || (overrideFont != null && overrideFont.isNotEmpty)) {
+        break;
+      }
     }
   }
   if (loadedBytes.isNotEmpty) {
