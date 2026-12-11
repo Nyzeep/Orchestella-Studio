@@ -497,7 +497,7 @@ class LicenseCheckTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(0, res_hist.returncode)
-        self.assertIn("SUMMARY: 116 passed, 3 failed", res_hist.stdout)
+        self.assertIn("SUMMARY: 117 passed, 3 failed", res_hist.stdout)
         for key in ("uml_pty_jni_source", "uml_pty_jni_cmake", "uml_shm_jni_cmake"):
             self.assertIn(f"FAIL  UML source receipt {key} matches raw source bytes", res_hist.stdout)
 

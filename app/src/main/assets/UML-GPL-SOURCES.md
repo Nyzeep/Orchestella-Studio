@@ -172,7 +172,7 @@ repository.
   16 KB `PT_LOAD` aligned with `GNU_RELRO`.
 - Pinned product (`UmlKernelAssets.GpuBackend.PIN_MANIFEST`):
   - `lib/arm64-v8a/libuml_vk_host.so` (`uml-vk-host`):
-    `b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c` (148,080 bytes)
+    `d9e2442235b353e30879f80b13927c7daf894e6d99fc83b7e8a0c1115d803340` (160,096 bytes)
 
 ## 5. Corresponding Source Offer and Remaining Pre-Release Closure Items
 
