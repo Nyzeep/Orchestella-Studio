@@ -622,31 +622,12 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                     onTap: () => vm.setCustomAccent(null),
                   ),
                   for (final argb in ThemeStudioConstants.accentSwatches)
-                    GestureDetector(
+                    _AccentSwatchButton(
                       key: ValueKey('accent_swatch_${argb.toRadixString(16)}'),
-                      onTap: () => vm.setCustomAccent(argb),
-                      child: Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: Color(argb),
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color:
-                                customAccent != null &&
-                                    (customAccent & 0x00FFFFFF) ==
-                                        (argb & 0x00FFFFFF)
-                                ? theme.text
-                                : theme.rimBorder,
-                            width:
-                                customAccent != null &&
-                                    (customAccent & 0x00FFFFFF) ==
-                                        (argb & 0x00FFFFFF)
-                                ? 2.5
-                                : 1.0,
-                          ),
-                        ),
-                      ),
+                      argb: argb,
+                      selected: customAccent != null &&
+                          (customAccent & 0x00ffffff) == (argb & 0x00ffffff),
+                      onPressed: () => vm.setCustomAccent(argb),
                     ),
                 ],
               ),
@@ -1393,6 +1374,77 @@ class _GlassTierSegment extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Native button semantics, focus traversal and activation share the same
+/// 48dp hit target. The colored disk stays 36dp; the check is not color-only.
+class _AccentSwatchButton extends StatelessWidget {
+  const _AccentSwatchButton({
+    super.key,
+    required this.argb,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final int argb;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  static const _names = <int, (String, String)>{
+    0xff9b87c4: ('灰紫色', 'Dusty lavender'),
+    0xffbd93f9: ('亮紫色', 'Bright violet'),
+    0xff8be9fd: ('冰蓝色', 'Ice blue'),
+    0xffff79c6: ('玫粉色', 'Rose pink'),
+    0xff50fa7b: ('薄荷绿', 'Mint green'),
+    0xff61afef: ('天蓝色', 'Sky blue'),
+    0xfffe8019: ('琥珀橙', 'Amber orange'),
+    0xffd62828: ('猩红色', 'Scarlet'),
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final color = Color(argb);
+    final hex = (argb & 0xffffff).toRadixString(16).padLeft(6, '0').toUpperCase();
+    final chinese = View.of(context).platformDispatcher.locale.languageCode == 'zh';
+    final name = _names[argb] ?? ('自定义颜色', 'Custom color');
+    final label = chinese ? '强调色，${name.$1}，#$hex' : 'Accent color, ${name.$2}, #$hex';
+    return IconButton(
+        isSelected: selected,
+        onPressed: onPressed,
+        iconSize: 36,
+        style: IconButton.styleFrom(
+          padding: EdgeInsets.zero,
+          fixedSize: const Size.square(48),
+          minimumSize: const Size.square(48),
+          visualDensity: VisualDensity.standard,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith<BorderSide?>((states) =>
+              states.contains(WidgetState.focused)
+                ? BorderSide(color: theme.focusRing, width: 2)
+                : null),
+        ),
+        icon: Semantics(
+          label: label,
+          excludeSemantics: true,
+          child: Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: selected ? theme.text : theme.rimBorder,
+                width: selected ? 2.5 : 1,
+              ),
+            ),
+            child: selected ? Icon(Icons.check_rounded, size: 19,
+                color: color.computeLuminance() > 0.179 ? Colors.black : Colors.white) : null,
+          ),
+        ),
     );
   }
 }
