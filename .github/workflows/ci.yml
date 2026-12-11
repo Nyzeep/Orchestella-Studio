@@ -300,7 +300,11 @@ jobs:
           python3 -B tools/release/check_busybox_uml_notice.py \
             --standard "$RUNNER_TEMP/standard-debug.apk" \
             --qa "$audit/target.apk"
-          bt_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name zipalign | sort -V | tail -1)")
+          if [ -x "$ANDROID_HOME/build-tools/36.1.0/apksigner" ] && [ -x "$ANDROID_HOME/build-tools/36.1.0/zipalign" ]; then
+            bt_dir="$ANDROID_HOME/build-tools/36.1.0"
+          else
+            bt_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name zipalign | sort -V | tail -1)")
+          fi
           python3 -B tools/release/verify_three_apk_isolation.py \
             --standard-apk "$RUNNER_TEMP/standard-debug.apk" \
             --qa-app-apk "$audit/target.apk" \

@@ -168,6 +168,18 @@ class ApkTamperAndCertTests(unittest.TestCase):
                 errors, _ = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
             self.assertTrue(any("debug certificate" in e.lower() for e in errors), errors)
 
+    def test_sdk_range_signer_format_is_parsed_without_source_stamp(self) -> None:
+        certs = (
+            "Signer (minSdkVersion=26, maxSdkVersion=2147483647) certificate DN: CN=Orchestella Studio, O=Nyzeep, C=CN\n"
+            f"Signer (minSdkVersion=26, maxSdkVersion=2147483647) certificate SHA-256 digest: {PUBLIC_RELEASE_CERT}\n"
+            "Source Stamp Signer certificate DN: CN=Store Stamp\n"
+            f"Source Stamp Signer certificate SHA-256 digest: {VALID_SHA}\n"
+        )
+        parsed = verify_apk.parse_certificates(certs)
+        self.assertEqual(1, len(parsed))
+        self.assertEqual("CN=Orchestella Studio, O=Nyzeep, C=CN", parsed[0]["dn"])
+        self.assertEqual(PUBLIC_RELEASE_CERT, parsed[0]["cert_sha256"])
+
     def test_multi_signer_with_second_debug_cert_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             apk = Path(tmp) / "multi.apk"

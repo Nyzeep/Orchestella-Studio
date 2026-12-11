@@ -28,7 +28,9 @@ INTERNAL_MARKERS = ("dev", "qa", "dirty")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 DEBUG_CERT_MARKER = "CN=Android Debug"
 RELEASE_BUNDLE_MANIFEST = Path(__file__).with_name("release_bundle_manifest.json")
-SIGNER_FIELD = re.compile(r"^Signer #([1-9][0-9]*) certificate (DN|SHA-256 digest):\s*(.*)$")
+SIGNER_FIELD = re.compile(
+    r"^Signer\s+(?:#([1-9][0-9]*)|(\([^)]+\)))(?:\s+\([^)]+\))?\s+certificate\s+(DN|SHA-256 digest):\s*(.*)$"
+)
 PACKAGE_LINE = re.compile(
     r"^package:\s+name='([^']+)'\s+versionCode='([^']*)'\s+versionName='([^']*)'",
     re.MULTILINE,
@@ -159,18 +161,24 @@ def parse_badging(output: str) -> tuple[str, str, str]:
 
 
 def parse_certificates(output: str) -> list[dict[str, str]]:
-    """Read numbered APK signers from apksigner, excluding Source Stamp metadata."""
-    signers: dict[int, dict[str, str]] = {}
-    for line in output.splitlines():
+    """Read APK signers from apksigner (numbered or SDK-range), excluding Source Stamp metadata."""
+    signers: dict[tuple[int, int, str], dict[str, str]] = {}
+    order: list[tuple[int, int, str]] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
         match = SIGNER_FIELD.fullmatch(line)
         if match:
-            number, field, value = match.groups()
-            signer = signers.setdefault(int(number), {"dn": "", "cert_sha256": ""})
+            number, sdk_range, field, value = match.groups()
+            key = (0, int(number), "") if number else (1, 0, sdk_range or "")
+            if key not in signers:
+                signers[key] = {"dn": "", "cert_sha256": ""}
+                order.append(key)
             if field == "DN":
-                signer["dn"] = value.strip()
+                signers[key]["dn"] = value.strip()
             else:
-                signer["cert_sha256"] = value.strip().lower()
-    return [signers[number] for number in sorted(signers)]
+                signers[key]["cert_sha256"] = value.strip().lower()
+    ordered_keys = sorted((k for k in order if k[0] == 0)) + [k for k in order if k[0] == 1]
+    return [signers[key] for key in ordered_keys]
 
 
 def parse_certificate(output: str) -> str:

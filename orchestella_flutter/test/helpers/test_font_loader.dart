@@ -14,17 +14,15 @@ Future<void> ensureReadableTestFonts() async {
   // Load MaterialIcons from unit_test_assets or Flutter SDK cache
   final sep = Platform.pathSeparator;
   final flutterRoot = Platform.environment['FLUTTER_ROOT'];
+  final materialFontsDir = (flutterRoot != null && flutterRoot.isNotEmpty)
+      ? [flutterRoot, 'bin', 'cache', 'artifacts', 'material_fonts'].join(sep)
+      : null;
   final iconCandidates = <String>[
     ['build', 'unit_test_assets', 'fonts', 'MaterialIcons-Regular.otf'].join(sep),
-    if (flutterRoot != null && flutterRoot.isNotEmpty)
-      [
-        flutterRoot,
-        'bin',
-        'cache',
-        'artifacts',
-        'material_fonts',
-        'MaterialIcons-Regular.otf',
-      ].join(sep),
+    if (materialFontsDir != null) ...[
+      [materialFontsDir, 'materialicons-regular.otf'].join(sep),
+      [materialFontsDir, 'MaterialIcons-Regular.otf'].join(sep),
+    ],
   ];
   for (final path in iconCandidates) {
     final file = File(path);
@@ -45,6 +43,14 @@ Future<void> ensureReadableTestFonts() async {
     if (fontsDir != null) ...[
       [fontsDir, 'msyh.ttc'].join(sep),
       [fontsDir, 'segoeui.ttf'].join(sep),
+    ] else ...[
+      '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+      '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+      '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+      if (materialFontsDir != null)
+        [materialFontsDir, 'roboto-regular.ttf'].join(sep),
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     ],
   ];
   final loadedBytes = <ByteData>[];
@@ -67,6 +73,10 @@ Future<void> ensureReadableTestFonts() async {
     if (fontsDir != null) ...[
       [fontsDir, 'consola.ttf'].join(sep),
       [fontsDir, 'msyh.ttc'].join(sep),
+    ] else ...[
+      '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+      '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
     ],
   ];
   final monoBytes = <ByteData>[];
