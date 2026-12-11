@@ -151,6 +151,8 @@ class MainActivity : AppCompatActivity() {
     private var oe3BackStack: OeBackStack? = null
     private var wizardController: WizardController? = null
     private var fullyDrawnReported = false
+    private var directLaunchActive = false
+    private var pendingDirectLaunchInstanceId: String? = null
 
     // ==================== Oe3 页面状态（Compose 壳层的渲染输入） ====================
     // Activity 持有快照与动作，Compose 只读；所有页面的数据仍来自既有
@@ -316,6 +318,8 @@ class MainActivity : AppCompatActivity() {
         private const val THEME_STUDIO_DESTINATION_KEY = "theme-studio"
         private const val STATE_WIZARD_DRAFT = "creation_draft_v1"
         private const val STATE_SHELL_STACK = "shell_stack_v1"
+        private const val STATE_DIRECT_LAUNCH_ACTIVE = "direct_launch_active_v1"
+        private const val STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID = "pending_direct_launch_instance_id_v1"
     }
 
     private val dashboardHandler = Handler(Looper.getMainLooper())
@@ -431,7 +435,16 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
-        if (io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.shouldRedirectFromMainActivity(
+        val restoredPendingLaunchId = savedInstanceState
+            ?.getString(STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID)
+            ?.takeIf { it.isNotBlank() }
+        pendingDirectLaunchInstanceId = restoredPendingLaunchId
+        directLaunchActive =
+            savedInstanceState?.getBoolean(STATE_DIRECT_LAUNCH_ACTIVE, false) == true ||
+                restoredPendingLaunchId != null ||
+                io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.hasDirectLaunchExtra(intent)
+        if (!directLaunchActive &&
+            io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.shouldRedirectFromMainActivity(
                 this,
                 intent,
             )
@@ -1915,6 +1928,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.hasDirectLaunchExtra(intent)) {
+            directLaunchActive = true
+        }
         handleLaunchIntent(intent)
     }
 
@@ -2045,8 +2061,11 @@ class MainActivity : AppCompatActivity() {
         // UI3-12：Oe3 恢复 action_launch_instance_id（旧壳同语义：读实例并直接
         // 启动）；instanceStore 未初始化的守卫保留，避免装配槽未就绪时崩溃。
         val targetLaunchId = intent?.getStringExtra("action_launch_instance_id")
+            ?.takeIf { it.isNotBlank() }
+            ?: pendingDirectLaunchInstanceId?.takeIf { it.isNotBlank() }
         if (targetLaunchId != null && ::instanceStore.isInitialized) {
-            intent.removeExtra("action_launch_instance_id")
+            intent?.removeExtra("action_launch_instance_id")
+            pendingDirectLaunchInstanceId = targetLaunchId
             // 主线程卫生（Lane C）：实例元数据读取迁 operations executor；
             // launchInstance 仍回主线程触发，保持其内部 UI 写入线程不变。
             val store = instanceStore
@@ -2056,6 +2075,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (failure: Exception) {
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
+                        pendingDirectLaunchInstanceId = null
                         // ZD-W2：用户文案中性化（voice.md §5），异常详情写日志不进 UI；
                         // toast 与状态条仍共用同一份全文（583ec531 语义，不漂移成短句）。
                         android.util.Log.w("MainActivity", "instance read failed for launch intent", failure)
@@ -2068,6 +2088,7 @@ class MainActivity : AppCompatActivity() {
                 if (loaded != null) {
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
+                        pendingDirectLaunchInstanceId = null
                         launchInstance(loaded)
                     }
                 }
@@ -2197,6 +2218,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (isFinishing || !::themeStore.isInitialized) return
         refreshRuntimeRecommendations()
         oe3GlassGateResumed = true
         // Theme Studio 在壳内做的偏好改动随快照周期生效；返回前台先补一轮判定。
@@ -2246,6 +2268,10 @@ class MainActivity : AppCompatActivity() {
             val draft = Bundle()
             controller.saveDraft().forEach { (key, value) -> draft.putString(key, value) }
             outState.putBundle(STATE_WIZARD_DRAFT, draft)
+        }
+        outState.putBoolean(STATE_DIRECT_LAUNCH_ACTIVE, directLaunchActive)
+        pendingDirectLaunchInstanceId?.let {
+            outState.putString(STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID, it)
         }
         super.onSaveInstanceState(outState)
     }
