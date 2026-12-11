@@ -83,13 +83,16 @@ class _CompatExplanationScreenState extends State<CompatExplanationScreen> {
                         ),
                       ),
                       Expanded(
-                        child: Text(
-                          '兼容性与引擎说明',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w700,
-                              ),
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            '兼容性与引擎说明',
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
                         ),
                       ),
                     ],
@@ -139,7 +142,8 @@ class _CompatExplanationScreenState extends State<CompatExplanationScreen> {
                                                       .textTheme
                                                       .labelSmall
                                                       ?.copyWith(
-                                                        color: theme.primary,
+                                                        color: theme
+                                                            .primaryOnContainer,
                                                         fontWeight:
                                                             FontWeight.w700,
                                                       ),

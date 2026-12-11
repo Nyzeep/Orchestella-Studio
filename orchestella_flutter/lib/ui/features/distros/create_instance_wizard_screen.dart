@@ -185,13 +185,15 @@ class _CreateInstanceWizardScreenState
                               else
                                 Wrap(
                                   spacing: 8,
-                                  runSpacing: 4,
+                                  runSpacing: 8,
                                   children: [
                                     for (final e in _entries)
                                       ChoiceChip(
                                         key: ValueKey('wizard_distro_${e.id}'),
                                         label: Text(e.displayName),
                                         selected: _selected == e.id,
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.padded,
                                         onSelected: _opening || _checkInstances
                                             ? null
                                             : (_) => setState(() {
@@ -245,17 +247,27 @@ class _CreateInstanceWizardScreenState
                               ],
                               const SizedBox(height: 16),
                               if (!_loading && _entries.isEmpty)
-                                OutlinedButton(
-                                  onPressed: _load,
-                                  child: const Text('重新检查'),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minHeight: 48,
+                                  ),
+                                  child: OutlinedButton(
+                                    onPressed: _load,
+                                    child: const Text('重新检查'),
+                                  ),
                                 )
                               else if (_checkInstances)
-                                FilledButton(
-                                  onPressed: () {
-                                    widget.viewModel.selectTab('instances');
-                                    widget.onClose();
-                                  },
-                                  child: const Text('核对实例列表'),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minHeight: 48,
+                                  ),
+                                  child: FilledButton(
+                                    onPressed: () {
+                                      widget.viewModel.selectTab('instances');
+                                      widget.onClose();
+                                    },
+                                    child: const Text('核对实例列表'),
+                                  ),
                                 )
                               else if (!_loading && selected != null)
                                 ConstrainedBox(

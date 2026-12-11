@@ -190,7 +190,6 @@ class _InstancesScreenState extends State<InstancesScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = OpticalTheme.of(context);
     final vm = widget.viewModel;
     final allInstances = vm.snapshot?.instances ?? const <InstanceSummary>[];
     final filtered = _filtered(allInstances);
@@ -250,42 +249,10 @@ class _InstancesScreenState extends State<InstancesScreen> {
                               setState(() => _bannerMessage = null),
                         )
                       else
-                        OpticalSurfaceCard(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icSymInfo,
-                                size: 18,
-                                color: theme.primary,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  _bannerMessage!,
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(color: theme.text),
-                                ),
-                              ),
-                              SizedBox(
-                                width: 48,
-                                height: 48,
-                                child: IconButton(
-                                  tooltip: '关闭提示',
-                                  onPressed: () =>
-                                      setState(() => _bannerMessage = null),
-                                  icon: Icon(
-                                    Icons.close_rounded,
-                                    size: 18,
-                                    color: theme.textDim,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
+                        OpticalInfoBanner(
+                          message: _bannerMessage!,
+                          onDismiss: () =>
+                              setState(() => _bannerMessage = null),
                         ),
                     ],
                     const SizedBox(height: 12),
@@ -400,10 +367,13 @@ class _InstancesHeader extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              '实例管理',
-              style: Theme.of(context).textTheme.headlineSmall
-                  ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+            Semantics(
+              header: true,
+              child: Text(
+                '实例管理',
+                style: Theme.of(context).textTheme.headlineSmall
+                    ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+              ),
             ),
             const SizedBox(height: 2),
             Text(
@@ -497,6 +467,10 @@ class _SearchAndFilterBar extends StatelessWidget {
             decoration: InputDecoration(
               hintText: '搜索实例名、主机名或发行版…',
               prefixIcon: Icon(Icons.search_rounded, color: theme.textDim),
+              suffixIconConstraints: const BoxConstraints(
+                minWidth: 48,
+                minHeight: 48,
+              ),
               suffixIcon: query.isNotEmpty
                   ? IconButton(
                       tooltip: '清空搜索',
@@ -509,14 +483,13 @@ class _SearchAndFilterBar extends StatelessWidget {
                   : null,
               filled: true,
               fillColor: theme.surfaceRaised,
-              isDense: true,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
-                borderSide: BorderSide(color: theme.rimBorder),
+                borderSide: BorderSide(color: theme.controlBorder),
               ),
               enabledBorder: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(12),
-                borderSide: BorderSide(color: theme.rimBorder),
+                borderSide: BorderSide(color: theme.controlBorder),
               ),
             ),
           ),
@@ -540,7 +513,7 @@ class _SearchAndFilterBar extends StatelessWidget {
   }
 }
 
-class _FilterChipButton extends StatelessWidget {
+class _FilterChipButton extends StatefulWidget {
   const _FilterChipButton({
     super.key,
     required this.label,
@@ -553,25 +526,53 @@ class _FilterChipButton extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_FilterChipButton> createState() => _FilterChipButtonState();
+}
+
+class _FilterChipButtonState extends State<_FilterChipButton> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : theme.surfaceRaised,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : theme.surfaceRaised,
         borderRadius: BorderRadius.circular(12),
-        onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 48, minWidth: 64),
-          child: Padding(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: widget.onTap,
+          onFocusChange: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          focusColor: theme.focusRing.withValues(alpha: 0.14),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48, minWidth: 64),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.45)
+                    : theme.controlBorder,
+                width: _focused ? 2.0 : 1.0,
+              ),
+            ),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             child: Center(
               widthFactor: 1.0,
               child: Text(
-                label,
+                widget.label,
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: selected ? theme.primary : theme.textDim,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: widget.selected
+                      ? theme.primaryOnContainer
+                      : theme.textDim,
+                  fontWeight: widget.selected
+                      ? FontWeight.w700
+                      : FontWeight.w500,
                 ),
               ),
             ),
@@ -669,7 +670,7 @@ class _InstanceListCard extends StatelessWidget {
                               '当前焦点',
                               style: Theme.of(context).textTheme.labelSmall
                                   ?.copyWith(
-                                    color: theme.primary,
+                                    color: theme.primaryOnContainer,
                                     fontWeight: FontWeight.w700,
                                   ),
                             ),
@@ -710,7 +711,10 @@ class _InstanceListCard extends StatelessWidget {
                   vertical: 4,
                 ),
                 decoration: BoxDecoration(
-                  color: statusColor.withValues(alpha: 0.14),
+                  color: Color.alphaBlend(
+                    statusColor.withValues(alpha: 0.14),
+                    theme.surfaceRaised,
+                  ),
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
                     color: statusColor.withValues(alpha: 0.42),
@@ -719,7 +723,13 @@ class _InstanceListCard extends StatelessWidget {
                 child: Text(
                   '${instanceStatusGlyph(instance.status)} ${instanceStatusLabel(instance.status)}',
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: statusColor,
+                    color: OpticalThemeData.legibleOn(
+                      statusColor,
+                      Color.alphaBlend(
+                        statusColor.withValues(alpha: 0.14),
+                        theme.surfaceRaised,
+                      ),
+                    ),
                     fontWeight: FontWeight.w700,
                   ),
                 ),

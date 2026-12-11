@@ -39,6 +39,10 @@ OpticalGlassResolution resolveOpticalGlassTier({
   required bool lowRamDevice,
   required bool shaderReady,
   required bool nestedInsideGlass,
+  bool frameBudgetDowngraded = false,
+  bool hotPathActive = false,
+  String? hotPathReason,
+  bool contrastFallback = false,
 }) {
   if (nestedInsideGlass) {
     return OpticalGlassResolution(
@@ -61,6 +65,13 @@ OpticalGlassResolution resolveOpticalGlassTier({
       fallbackReason: 'high_contrast',
     );
   }
+  if (contrastFallback) {
+    return OpticalGlassResolution(
+      effectiveTier: OpticalGlassTier.solid,
+      requestedTier: requestedTier,
+      fallbackReason: 'contrast_fallback',
+    );
+  }
   if (requestedTier == OpticalGlassTier.solid) {
     return const OpticalGlassResolution(
       effectiveTier: OpticalGlassTier.solid,
@@ -73,6 +84,20 @@ OpticalGlassResolution resolveOpticalGlassTier({
       effectiveTier: OpticalGlassTier.solid,
       requestedTier: requestedTier,
       fallbackReason: 'low_ram_device',
+    );
+  }
+  if (frameBudgetDowngraded) {
+    return OpticalGlassResolution(
+      effectiveTier: OpticalGlassTier.solid,
+      requestedTier: requestedTier,
+      fallbackReason: 'frame_budget_exceeded',
+    );
+  }
+  if (hotPathActive) {
+    return OpticalGlassResolution(
+      effectiveTier: OpticalGlassTier.solid,
+      requestedTier: requestedTier,
+      fallbackReason: hotPathReason ?? 'hot_path_fallback',
     );
   }
   if (requestedTier == OpticalGlassTier.full && !shaderReady) {

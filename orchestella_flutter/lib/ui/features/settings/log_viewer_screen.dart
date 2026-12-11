@@ -140,20 +140,22 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              '诊断日志查看器',
-                              style: Theme.of(context).textTheme.titleMedium
-                                  ?.copyWith(
-                                    color: theme.text,
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                '诊断日志查看器',
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(
+                                      color: theme.text,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                              ),
                             ),
                             Text(
                               _snapshot?.sourceLabel ?? '读取中…',
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(color: theme.textDim),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                              softWrap: true,
                             ),
                           ],
                         ),
@@ -184,39 +186,42 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              ChoiceChip(
-                                key: const ValueKey('log_kind_guest'),
-                                label: const Text('Linux 控制台'),
-                                selected: _kind == 'guest',
-                                onSelected: (_) {
-                                  setState(() => _kind = 'guest');
-                                  _loadLogs();
-                                },
-                              ),
-                              const SizedBox(width: 8),
-                              ChoiceChip(
-                                key: const ValueKey('log_kind_app'),
-                                label: const Text('应用进程 Logcat'),
-                                selected: _kind == 'app',
-                                onSelected: (_) {
-                                  setState(() => _kind = 'app');
-                                  _loadLogs();
-                                },
-                              ),
-                              const SizedBox(width: 8),
-                              FilterChip(
-                                key: const ValueKey('log_wrap_toggle'),
-                                label: const Text('自动换行'),
-                                selected: _wrapLines,
-                                onSelected: (v) =>
-                                    setState(() => _wrapLines = v),
-                              ),
-                            ],
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ChoiceChip(
+                              key: const ValueKey('log_kind_guest'),
+                              label: const Text('Linux 控制台'),
+                              selected: _kind == 'guest',
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.padded,
+                              onSelected: (_) {
+                                setState(() => _kind = 'guest');
+                                _loadLogs();
+                              },
+                            ),
+                            ChoiceChip(
+                              key: const ValueKey('log_kind_app'),
+                              label: const Text('应用进程 Logcat'),
+                              selected: _kind == 'app',
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.padded,
+                              onSelected: (_) {
+                                setState(() => _kind = 'app');
+                                _loadLogs();
+                              },
+                            ),
+                            FilterChip(
+                              key: const ValueKey('log_wrap_toggle'),
+                              label: const Text('自动换行'),
+                              selected: _wrapLines,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.padded,
+                              onSelected: (v) =>
+                                  setState(() => _wrapLines = v),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 8),
                         TextField(
@@ -229,7 +234,6 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                               Icons.search_rounded,
                               color: theme.textDim,
                             ),
-                            isDense: true,
                             filled: true,
                             fillColor: theme.surfaceRaised,
                             border: OutlineInputBorder(
@@ -238,28 +242,27 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                           ),
                         ),
                         const SizedBox(height: 8),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              for (final lv in const [
-                                ('ALL', '全部'),
-                                ('E', '错误 E'),
-                                ('W', '警告 W'),
-                                ('I', '信息 I'),
-                                ('D', '调试 D'),
-                              ]) ...[
-                                ChoiceChip(
-                                  key: ValueKey('log_level_${lv.$1}'),
-                                  label: Text(lv.$2),
-                                  selected: _levelFilter == lv.$1,
-                                  onSelected: (_) =>
-                                      setState(() => _levelFilter = lv.$1),
-                                ),
-                                const SizedBox(width: 6),
-                              ],
-                            ],
-                          ),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final lv in const [
+                              ('ALL', '全部'),
+                              ('E', '错误 E'),
+                              ('W', '警告 W'),
+                              ('I', '信息 I'),
+                              ('D', '调试 D'),
+                            ])
+                              ChoiceChip(
+                                key: ValueKey('log_level_${lv.$1}'),
+                                label: Text(lv.$2),
+                                selected: _levelFilter == lv.$1,
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.padded,
+                                onSelected: (_) =>
+                                    setState(() => _levelFilter = lv.$1),
+                              ),
+                          ],
                         ),
                       ],
                     ),
@@ -269,10 +272,15 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                 if (_feedback != null)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                    child: Text(
-                      _feedback!,
-                      style: Theme.of(context).textTheme.bodySmall
-                          ?.copyWith(color: theme.primary),
+                    child: Semantics(
+                      container: true,
+                      liveRegion: true,
+                      child: Text(
+                        _feedback!,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: theme.primaryOnSurface,
+                        ),
+                      ),
                     ),
                   ),
 
@@ -297,26 +305,44 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                                 child: Text(
                                   '暂无匹配的日志记录。',
                                   style: TextStyle(
-                                    color: theme.terminalFg.withValues(
-                                      alpha: 0.72,
+                                    color: OpticalThemeData.legibleOn(
+                                      theme.terminalFg,
+                                      theme.terminalBg,
                                     ),
                                     fontFamily: 'monospace',
                                   ),
                                 ),
                               ),
                             )
-                          : ListView.builder(
+                          : SelectionArea(
+                              child: ListView.builder(
                               key: const ValueKey('log_entries_list'),
                               padding: const EdgeInsets.all(12),
                               itemCount: filtered.length,
                               itemBuilder: (context, idx) {
                                 final entry = filtered[idx];
+                                final errorSeed =
+                                    theme.terminalBg.computeLuminance() < 0.25
+                                    ? const Color(0xFFFFB4AB)
+                                    : const Color(0xFFBA1A1A);
+                                final warnSeed = theme.ansiColors.length > 11
+                                    ? theme.ansiColors[11]
+                                    : theme.statusBusy;
                                 final color = switch (entry.level) {
-                                  'E' => theme.statusError,
-                                  'W' => theme.statusBusy,
-                                  _ => theme.terminalFg,
+                                  'E' => OpticalThemeData.legibleOn(
+                                    errorSeed,
+                                    theme.terminalBg,
+                                  ),
+                                  'W' => OpticalThemeData.legibleOn(
+                                    warnSeed,
+                                    theme.terminalBg,
+                                  ),
+                                  _ => OpticalThemeData.legibleOn(
+                                    theme.terminalFg,
+                                    theme.terminalBg,
+                                  ),
                                 };
-                                final textWidget = SelectableText(
+                                final textWidget = Text(
                                   entry.message,
                                   style: TextStyle(
                                     fontFamily: 'monospace',
@@ -336,6 +362,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                                 );
                               },
                             ),
+                          ),
                     ),
                   ),
                 ),

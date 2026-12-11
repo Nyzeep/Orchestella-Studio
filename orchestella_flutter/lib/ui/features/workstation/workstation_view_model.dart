@@ -3,17 +3,38 @@ import 'package:flutter/foundation.dart';
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../data/repositories/workspace_repository.dart';
 import '../../core/backdrop/optical_dot_matrix_backdrop.dart';
+import '../../core/glass/optical_glass_frame_gate.dart';
 import '../../core/glass/optical_glass_tier.dart';
 import '../../core/theme/optical_tokens.dart';
 
 /// Presentation state and intent dispatcher for the Precision Optical Workbench.
 class WorkstationViewModel extends ChangeNotifier {
-  WorkstationViewModel({required WorkspaceRepository repository})
-    : _repository = repository {
+  WorkstationViewModel({
+    required WorkspaceRepository repository,
+    GlassDeviceCapPersistence? glassCapPersistence,
+  }) : _repository = repository,
+       _glassCapPersistence =
+           glassCapPersistence ?? InMemoryGlassDeviceCapPersistence() {
     _repository.addListener(_onRepositoryChanged);
   }
 
   final WorkspaceRepository _repository;
+  final GlassDeviceCapPersistence _glassCapPersistence;
+
+  bool get glassFrameBudgetDowngraded =>
+      _glassCapPersistence.isFrameBudgetDowngraded;
+
+  Future<void> recordGlassDeviceCapDowngrade() async {
+    if (_glassCapPersistence.isFrameBudgetDowngraded) return;
+    await _glassCapPersistence.markFrameBudgetDowngraded();
+    notifyListeners();
+  }
+
+  Future<void> clearGlassDeviceCapDowngrade() async {
+    if (!_glassCapPersistence.isFrameBudgetDowngraded) return;
+    await _glassCapPersistence.clearFrameBudgetDowngrade();
+    notifyListeners();
+  }
 
   bool _detailSheetOpen = false;
   bool get detailSheetOpen => _detailSheetOpen;

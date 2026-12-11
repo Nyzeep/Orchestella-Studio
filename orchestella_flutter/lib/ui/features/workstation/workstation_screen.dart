@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
@@ -54,8 +55,15 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _viewportKey = GlobalKey(debugLabel: 'workstation_viewport');
   final GlobalKey _primaryDeckKey = GlobalKey(debugLabel: 'primary_deck_box');
+  final GlobalKey _dockKey = GlobalKey(debugLabel: 'workstation_dock_bounds');
+  final FocusScopeNode _tabBodyFocusScope = FocusScopeNode(
+    debugLabel: 'workstation_tab_body_scope',
+  );
   bool _primaryDeckVisible = true;
   bool _visibilityCheckScheduled = false;
+  bool _hadOpenSubpage = false;
+  FocusNode? _subpageTriggerFocus;
+  FocusNode? _lastScrolledFocus;
 
   @override
   void initState() {
@@ -63,18 +71,109 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     if (widget.glassHostController != null) {
       _hostController = widget.glassHostController!;
       _ownsHostController = false;
+      if (widget.viewModel.glassFrameBudgetDowngraded &&
+          !_hostController.frameBudgetDowngraded) {
+        _hostController.latchFrameBudgetDowngrade();
+      }
     } else {
       _hostController = OrchestellaGlassHostController(
         requestedTier: widget.viewModel.requestedGlassTier,
+        initialFrameBudgetDowngraded:
+            widget.viewModel.glassFrameBudgetDowngraded,
+        onDeviceCapDowngraded: widget.viewModel.recordGlassDeviceCapDowngrade,
       );
       _ownsHostController = true;
     }
+    _hostController.addListener(_syncHostCapDowngrade);
     widget.viewModel.addListener(_syncGlassTier);
     _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
+    FocusManager.instance.addListener(_onPrimaryFocusChanged);
+  }
+
+  bool _isDescendantOf(FocusNode node, FocusScopeNode scope) {
+    FocusNode? cur = node.parent;
+    while (cur != null) {
+      if (identical(cur, scope)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  void _onPrimaryFocusChanged() {
+    if (!mounted || widget.viewModel.hasOpenSubpage) return;
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null ||
+        identical(focus, _lastScrolledFocus) ||
+        !_isDescendantOf(focus, _tabBodyFocusScope)) {
+      return;
+    }
+    _lastScrolledFocus = focus;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !focus.hasPrimaryFocus) return;
+      final focusCtx = focus.context;
+      if (focusCtx == null) return;
+      final focusRo = focusCtx.findRenderObject();
+      final dockRo = _dockKey.currentContext?.findRenderObject();
+      if (focusRo is! RenderBox || dockRo is! RenderBox) return;
+      if (!focusRo.attached || !dockRo.attached) return;
+      if (!focusRo.hasSize || !dockRo.hasSize) return;
+      final scrollable = Scrollable.maybeOf(focusCtx);
+      if (scrollable == null) return;
+      final focusedBottom = focusRo
+          .localToGlobal(Offset(0, focusRo.size.height))
+          .dy;
+      final dockTop = dockRo.localToGlobal(Offset.zero).dy;
+      const clearance = 8.0;
+      if (focusedBottom > dockTop - clearance) {
+        final overlap = focusedBottom - (dockTop - clearance);
+        final next = (scrollable.position.pixels + overlap).clamp(
+          scrollable.position.minScrollExtent,
+          scrollable.position.maxScrollExtent,
+        );
+        if ((next - scrollable.position.pixels).abs() > 0.5) {
+          scrollable.position.jumpTo(next);
+        }
+      }
+    });
+  }
+
+  void _syncHostCapDowngrade() {
+    if (_hostController.frameBudgetDowngraded &&
+        !widget.viewModel.glassFrameBudgetDowngraded) {
+      widget.viewModel.recordGlassDeviceCapDowngrade();
+    }
   }
 
   void _syncGlassTier() {
     _hostController.setRequestedTier(widget.viewModel.requestedGlassTier);
+    final hasSubpage = widget.viewModel.hasOpenSubpage;
+    if (hasSubpage && !_hadOpenSubpage) {
+      _subpageTriggerFocus = FocusManager.instance.primaryFocus;
+    } else if (!hasSubpage && _hadOpenSubpage) {
+      final restore = _subpageTriggerFocus;
+      _subpageTriggerFocus = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (restore != null &&
+            restore.context != null &&
+            restore.canRequestFocus) {
+          restore.requestFocus();
+        }
+      });
+    }
+    _hadOpenSubpage = hasSubpage;
+  }
+
+  void _closeActiveSubpage() {
+    final vm = widget.viewModel;
+    if (vm.themeStudioOpen) {
+      vm.closeThemeStudio();
+    } else if (vm.wizardOpen) {
+      vm.closeWizard();
+    } else if (vm.settingsSubpage != null) {
+      vm.closeSettingsSubpage();
+    } else if (vm.detailInstanceId != null) {
+      vm.closeInstanceDetail();
+    }
   }
 
   void _schedulePrimaryDeckVisibilityCheck() {
@@ -108,6 +207,9 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
   @override
   void dispose() {
+    FocusManager.instance.removeListener(_onPrimaryFocusChanged);
+    _tabBodyFocusScope.dispose();
+    _hostController.removeListener(_syncHostCapDowngrade);
     _scrollController.removeListener(_schedulePrimaryDeckVisibilityCheck);
     _scrollController.dispose();
     widget.viewModel.removeListener(_syncGlassTier);
@@ -150,58 +252,90 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             },
             child: Scaffold(
               backgroundColor: theme.background,
-              body: vm.themeStudioOpen
-                  ? ThemeStudioScreen(
-                      key: const ValueKey('workstation_theme_studio_screen'),
-                      viewModel: vm,
-                      onClose: vm.closeThemeStudio,
-                      previewWallpaperAsset: widget.previewWallpaperAsset,
-                    )
-                  : vm.wizardOpen
-                  ? CreateInstanceWizardScreen(
-                      key: const ValueKey('create_instance_wizard_screen'),
-                      viewModel: vm,
-                      initialDistroId: vm.wizardInitialDistroId,
-                      onClose: vm.closeWizard,
-                    )
-                  : vm.settingsSubpage != null
-                  ? switch (vm.settingsSubpage) {
-                      'system' => SettingsSubScreen(
-                        key: const ValueKey('settings_sub_screen'),
-                        viewModel: vm,
-                        onClose: vm.closeSettingsSubpage,
+              body: vm.hasOpenSubpage
+                  ? Shortcuts(
+                      shortcuts: const <ShortcutActivator, Intent>{
+                        SingleActivator(LogicalKeyboardKey.escape):
+                            DismissIntent(),
+                      },
+                      child: Actions(
+                        actions: <Type, Action<Intent>>{
+                          DismissIntent: CallbackAction<DismissIntent>(
+                            onInvoke: (_) {
+                              _closeActiveSubpage();
+                              return null;
+                            },
+                          ),
+                        },
+                        child: FocusScope(
+                          autofocus: true,
+                          child: vm.themeStudioOpen
+                              ? ThemeStudioScreen(
+                                  key: const ValueKey(
+                                    'workstation_theme_studio_screen',
+                                  ),
+                                  viewModel: vm,
+                                  onClose: vm.closeThemeStudio,
+                                  previewWallpaperAsset:
+                                      widget.previewWallpaperAsset,
+                                )
+                              : vm.wizardOpen
+                              ? CreateInstanceWizardScreen(
+                                  key: const ValueKey(
+                                    'create_instance_wizard_screen',
+                                  ),
+                                  viewModel: vm,
+                                  initialDistroId: vm.wizardInitialDistroId,
+                                  onClose: vm.closeWizard,
+                                )
+                              : vm.settingsSubpage != null
+                              ? switch (vm.settingsSubpage) {
+                                  'system' => SettingsSubScreen(
+                                    key: const ValueKey('settings_sub_screen'),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  'guest_features' => GuestFeaturesScreen(
+                                    key: const ValueKey(
+                                      'guest_features_screen',
+                                    ),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  'compat' => CompatExplanationScreen(
+                                    key: const ValueKey(
+                                      'compat_explanation_screen',
+                                    ),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  'logs' => LogViewerScreen(
+                                    key: const ValueKey('log_viewer_screen'),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  _ => AboutScreen(
+                                    key: const ValueKey('about_screen'),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                }
+                              : InstanceDetailScreen(
+                                  key: ValueKey(
+                                    'instance_detail_${vm.detailInstanceId}',
+                                  ),
+                                  instanceId: vm.detailInstanceId!,
+                                  viewModel: vm,
+                                  onClose: vm.closeInstanceDetail,
+                                  onOpenLogs: () =>
+                                      vm.openSettingsSubpage('logs'),
+                                  onOpenGuestFeatures: () =>
+                                      vm.openSettingsSubpage('guest_features'),
+                                  onOpenCompat: () =>
+                                      vm.openSettingsSubpage('compat'),
+                                ),
+                        ),
                       ),
-                      'guest_features' => GuestFeaturesScreen(
-                        key: const ValueKey('guest_features_screen'),
-                        viewModel: vm,
-                        onClose: vm.closeSettingsSubpage,
-                      ),
-                      'compat' => CompatExplanationScreen(
-                        key: const ValueKey('compat_explanation_screen'),
-                        viewModel: vm,
-                        onClose: vm.closeSettingsSubpage,
-                      ),
-                      'logs' => LogViewerScreen(
-                        key: const ValueKey('log_viewer_screen'),
-                        viewModel: vm,
-                        onClose: vm.closeSettingsSubpage,
-                      ),
-                      _ => AboutScreen(
-                        key: const ValueKey('about_screen'),
-                        viewModel: vm,
-                        onClose: vm.closeSettingsSubpage,
-                      ),
-                    }
-                  : vm.detailInstanceId != null
-                  ? InstanceDetailScreen(
-                      key: ValueKey('instance_detail_${vm.detailInstanceId}'),
-                      instanceId: vm.detailInstanceId!,
-                      viewModel: vm,
-                      onClose: vm.closeInstanceDetail,
-                      onOpenLogs: () => vm.openSettingsSubpage('logs'),
-                      onOpenGuestFeatures: () =>
-                          vm.openSettingsSubpage('guest_features'),
-                      onOpenCompat: () => vm.openSettingsSubpage('compat'),
                     )
                   : LayoutBuilder(
                       key: _viewportKey,
@@ -449,63 +583,86 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                           ),
                         };
 
-                        final backdropContent = Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            OpticalWorkbenchBackdrop(
-                              mode: vm.backdropMode,
-                              wallpaperBlurSigma: vm.wallpaperBlurSigma,
-                              previewWallpaperAsset:
-                                  widget.previewWallpaperAsset,
+                        final backdropContent = ExcludeFocus(
+                          excluding: vm.detailSheetOpen,
+                          child: FocusTraversalOrder(
+                            order: const NumericFocusOrder(1),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                OpticalWorkbenchBackdrop(
+                                  mode: vm.backdropMode,
+                                  wallpaperBlurSigma: vm.wallpaperBlurSigma,
+                                  previewWallpaperAsset:
+                                      widget.previewWallpaperAsset,
+                                ),
+                                SafeArea(
+                                  bottom: false,
+                                  child: FocusScope(
+                                    node: _tabBodyFocusScope,
+                                    child: tabBody,
+                                  ),
+                                ),
+                              ],
                             ),
-                            SafeArea(bottom: false, child: tabBody),
-                          ],
+                          ),
                         );
 
                         final overlayChrome = Stack(
                           children: [
-                            IgnorePointer(
-                              ignoring: vm.detailSheetOpen,
-                              child: AnimatedOpacity(
-                                duration: const Duration(milliseconds: 160),
-                                opacity: vm.detailSheetOpen ? 0.0 : 1.0,
-                                child: SafeArea(
-                                  top: false,
-                                  child: Align(
-                                    alignment: Alignment.bottomCenter,
-                                    child: Padding(
-                                      padding: EdgeInsets.fromLTRB(
-                                        14,
-                                        0,
-                                        14,
-                                        isShortLandscape ? 6 : 12,
-                                      ),
-                                      child: FloatingGlassDock(
-                                        key: const ValueKey(
-                                          'workstation_floating_dock',
+                            ExcludeFocus(
+                              excluding: vm.detailSheetOpen,
+                              child: FocusTraversalOrder(
+                                order: const NumericFocusOrder(2),
+                                child: IgnorePointer(
+                                  ignoring: vm.detailSheetOpen,
+                                  child: AnimatedOpacity(
+                                    duration: const Duration(milliseconds: 160),
+                                    opacity: vm.detailSheetOpen ? 0.0 : 1.0,
+                                    child: SafeArea(
+                                      top: false,
+                                      child: Align(
+                                        alignment: Alignment.bottomCenter,
+                                        child: Padding(
+                                            padding: EdgeInsets.fromLTRB(
+                                              14,
+                                              0,
+                                              14,
+                                              isShortLandscape ? 6 : 12,
+                                            ),
+                                            child: KeyedSubtree(
+                                              key: _dockKey,
+                                              child: FloatingGlassDock(
+                                            key: const ValueKey(
+                                              'workstation_floating_dock',
+                                            ),
+                                            activeKey: vm.activeTab,
+                                            compact: isShortLandscape,
+                                            gpuRefractionEnabled:
+                                                vm.gpuRefractionEnabled,
+                                            onResolvedTier:
+                                                widget.onResolvedDockGlassTier,
+                                            onSelect: (routeKey) {
+                                              if (routeKey == 'workstation') {
+                                                if (vm.activeTab ==
+                                                    'workstation') {
+                                                  vm.refresh();
+                                                } else {
+                                                  vm.selectTab('workstation');
+                                                }
+                                              } else if (routeKey ==
+                                                      'instances' ||
+                                                  routeKey == 'hardware' ||
+                                                  routeKey == 'distros' ||
+                                                  routeKey == 'config') {
+                                                vm.selectTab(routeKey);
+                                              } else {
+                                                vm.openLegacyRoute(routeKey);
+                                              }
+                                            },
+                                            ),
+                                          ),
                                         ),
-                                        activeKey: vm.activeTab,
-                                        compact: isShortLandscape,
-                                        gpuRefractionEnabled:
-                                            vm.gpuRefractionEnabled,
-                                        onResolvedTier:
-                                            widget.onResolvedDockGlassTier,
-                                        onSelect: (routeKey) {
-                                          if (routeKey == 'workstation') {
-                                            if (vm.activeTab == 'workstation') {
-                                              vm.refresh();
-                                            } else {
-                                              vm.selectTab('workstation');
-                                            }
-                                          } else if (routeKey == 'instances' ||
-                                              routeKey == 'hardware' ||
-                                              routeKey == 'distros' ||
-                                              routeKey == 'config') {
-                                            vm.selectTab(routeKey);
-                                          } else {
-                                            vm.openLegacyRoute(routeKey);
-                                          }
-                                        },
                                       ),
                                     ),
                                   ),
@@ -534,14 +691,17 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                           ],
                         );
 
-                        return OrchestellaGlassHost(
-                          controller: _hostController,
-                          contentVersion: contentVersion,
-                          reduceTransparency: vm.reduceTransparency,
-                          highContrast: vm.highContrast,
-                          lowRamDevice: vm.lowRamDevice,
-                          backdrop: backdropContent,
-                          overlay: overlayChrome,
+                        return FocusTraversalGroup(
+                          policy: OrderedTraversalPolicy(),
+                          child: OrchestellaGlassHost(
+                            controller: _hostController,
+                            contentVersion: contentVersion,
+                            reduceTransparency: vm.reduceTransparency,
+                            highContrast: vm.highContrast,
+                            lowRamDevice: vm.lowRamDevice,
+                            backdrop: backdropContent,
+                            overlay: overlayChrome,
+                          ),
                         );
                       },
                     ),
@@ -575,41 +735,45 @@ class _ErrorBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.statusError.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: theme.statusError.withValues(alpha: 0.55),
-          width: 1,
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: theme.statusError.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: theme.statusError.withValues(alpha: 0.55),
+            width: 1,
+          ),
         ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Row(
-          children: [
-            OrchestellaIcon(
-              OrchestellaIconAssets.icSymWarning,
-              size: 20,
-              color: theme.statusError,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: theme.text),
-                softWrap: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              OrchestellaIcon(
+                OrchestellaIconAssets.icSymWarning,
+                size: 20,
+                color: theme.statusError,
               ),
-            ),
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
-              child: TextButton(
-                onPressed: onRetry,
-                child: Text('重试', style: TextStyle(color: theme.statusError)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  message,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.text),
+                  softWrap: true,
+                ),
               ),
-            ),
-          ],
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: TextButton(
+                  onPressed: onRetry,
+                  child: Text('重试', style: TextStyle(color: theme.statusError)),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -637,7 +801,7 @@ class _RecommendationFooterCard extends StatelessWidget {
             child: OrchestellaIcon(
               OrchestellaIconAssets.icSymInfo,
               size: 16,
-              color: theme.primary,
+              color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
             ),
           ),
           const SizedBox(width: 10),
@@ -799,6 +963,10 @@ class _InstanceDetailOverlayCardState
                         child: OutlinedButton(
                           key: const ValueKey('detail_sheet_open_native_btn'),
                           onPressed: _opening ? null : _openNativeDetail,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: theme.primaryOnSurface,
+                            side: BorderSide(color: theme.controlBorder),
+                          ),
                           child: const Text('旧版原生详情（退路）'),
                         ),
                       ),

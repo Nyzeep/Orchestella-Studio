@@ -93,74 +93,96 @@ class InstanceSwitcherSection extends StatelessWidget {
   }
 }
 
-class _InstanceRowTile extends StatelessWidget {
+class _InstanceRowTile extends StatefulWidget {
   const _InstanceRowTile({required this.instance, required this.onSelect});
 
   final InstanceSummary instance;
   final VoidCallback onSelect;
 
   @override
+  State<_InstanceRowTile> createState() => _InstanceRowTileState();
+}
+
+class _InstanceRowTileState extends State<_InstanceRowTile> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
+    final instance = widget.instance;
     final theme = OpticalTheme.of(context);
     final statusColor = theme.statusColor(instance.status);
     final statusText = instanceStatusLabel(instance.status);
     final glyph = instanceStatusGlyph(instance.status);
 
-    return Material(
-      color: theme.surfaceLow,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        key: ValueKey('switch_instance_${instance.id}'),
-        onTap: onSelect,
+    return MergeSemantics(
+      child: Material(
+        color: theme.surfaceLow,
         borderRadius: BorderRadius.circular(14),
-        focusColor: theme.focusRing.withValues(alpha: 0.25),
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: theme.rimBorder, width: 0.8),
-          ),
-          constraints: const BoxConstraints(minHeight: 54),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              DistroEmblemBadge(
-                key: ValueKey('switcher_distro_${instance.id}'),
-                distroId: instance.distroId,
-                boxSize: 38,
-                iconSize: 20,
+        child: InkWell(
+          key: ValueKey('switch_instance_${instance.id}'),
+          onTap: widget.onSelect,
+          onFocusChange: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          borderRadius: BorderRadius.circular(14),
+          focusColor: theme.focusRing.withValues(alpha: 0.14),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _focused ? theme.focusRing : theme.controlBorder,
+                width: _focused ? 2.0 : 0.8,
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      instance.name,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: theme.text,
-                        fontWeight: FontWeight.w600,
-                      ),
-                      softWrap: true,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$glyph $statusText · ${instance.engineLabel} · ${instance.cpuCores} vCPU',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: OpticalThemeData.legibleOn(
-                          statusColor,
-                          theme.surfaceLow,
-                        ),
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                      softWrap: true,
-                    ),
-                  ],
+            ),
+            constraints: const BoxConstraints(minHeight: 54),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                DistroEmblemBadge(
+                  key: ValueKey('switcher_distro_${instance.id}'),
+                  distroId: instance.distroId,
+                  boxSize: 38,
+                  iconSize: 20,
                 ),
-              ),
-              const SizedBox(width: 6),
-              Icon(Icons.chevron_right_rounded, size: 20, color: theme.textDim),
-            ],
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        instance.name,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: theme.text,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        softWrap: true,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '$glyph $statusText · ${instance.engineLabel} · ${instance.cpuCores} vCPU',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: OpticalThemeData.legibleOn(
+                            statusColor,
+                            theme.surfaceLow,
+                          ),
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                        softWrap: true,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ExcludeSemantics(
+                  child: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 20,
+                    color: theme.textDim,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

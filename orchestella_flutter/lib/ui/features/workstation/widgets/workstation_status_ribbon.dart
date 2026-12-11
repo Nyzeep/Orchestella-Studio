@@ -79,7 +79,7 @@ class WorkstationStatusRibbon extends StatelessWidget {
           color: theme.text,
           fontWeight: FontWeight.w700,
           letterSpacing: -0.4,
-          fontSize: largeNarrow ? 16 : (compact ? 18 : 24),
+          fontSize: compact ? 18 : 24,
           height: 1.15,
         );
         final statusFill = isConnected
@@ -116,12 +116,14 @@ class WorkstationStatusRibbon extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  color: dotColor,
-                  shape: BoxShape.circle,
+              ExcludeSemantics(
+                child: Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
+                  ),
                 ),
               ),
               const SizedBox(width: 8),
@@ -154,24 +156,37 @@ class WorkstationStatusRibbon extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Expanded(
-                  child: Semantics(
+            if (largeNarrow)
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  Semantics(
                     header: true,
-                    child: Text(
-                      largeNarrow ? '工作站' : '工作站',
-                      style: titleStyle,
-                      softWrap: false,
-                      overflow: TextOverflow.fade,
+                    child: Text('工作站', style: titleStyle),
+                  ),
+                  actions,
+                ],
+              )
+            else
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Semantics(
+                        header: true,
+                        child: Text('工作站', style: titleStyle),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 4),
-                actions,
-              ],
-            ),
+                  const SizedBox(width: 4),
+                  actions,
+                ],
+              ),
             SizedBox(height: largeNarrow ? 4 : 8),
             statusPill,
           ],
@@ -181,7 +196,7 @@ class WorkstationStatusRibbon extends StatelessWidget {
   }
 }
 
-class _CompactOpticalIconButton extends StatelessWidget {
+class _CompactOpticalIconButton extends StatefulWidget {
   const _CompactOpticalIconButton({
     super.key,
     required this.tooltip,
@@ -198,27 +213,41 @@ class _CompactOpticalIconButton extends StatelessWidget {
   final bool spinning;
 
   @override
+  State<_CompactOpticalIconButton> createState() =>
+      _CompactOpticalIconButtonState();
+}
+
+class _CompactOpticalIconButtonState extends State<_CompactOpticalIconButton> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    final bg = accented
+    final bg = widget.accented
         ? theme.primaryContainer
         : theme.surface.withValues(alpha: theme.isDark ? 0.90 : 0.94);
-    final iconColor = accented ? theme.primary : theme.text;
-    final borderColor = accented
+    final iconColor = widget.accented ? theme.primaryOnContainer : theme.text;
+    final borderColor = _focused
+        ? theme.focusRing
+        : widget.accented
         ? theme.primary.withValues(alpha: theme.isDark ? 0.36 : 0.28)
-        : theme.rimBorder;
+        : theme.controlBorder;
 
     return Tooltip(
-      message: tooltip,
+      message: widget.tooltip,
+      excludeFromSemantics: true,
       child: Semantics(
         button: true,
-        label: tooltip,
+        label: widget.tooltip,
         child: Material(
           type: MaterialType.transparency,
           child: InkWell(
-            onTap: onPressed,
+            onTap: widget.onPressed,
+            onFocusChange: (v) {
+              if (_focused != v) setState(() => _focused = v);
+            },
             borderRadius: BorderRadius.circular(14),
-            focusColor: theme.focusRing.withValues(alpha: 0.25),
+            focusColor: theme.focusRing.withValues(alpha: 0.14),
             child: SizedBox(
               width: 48,
               height: 48,
@@ -229,14 +258,17 @@ class _CompactOpticalIconButton extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: bg,
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: borderColor, width: 1),
+                    border: Border.all(
+                      color: borderColor,
+                      width: _focused ? 2.0 : 1.0,
+                    ),
                   ),
                   alignment: Alignment.center,
                   child: AnimatedOpacity(
                     duration: const Duration(milliseconds: 180),
-                    opacity: spinning ? 0.55 : 1.0,
+                    opacity: widget.spinning ? 0.55 : 1.0,
                     child: OrchestellaIcon(
-                      assetPath,
+                      widget.assetPath,
                       size: 19,
                       color: iconColor,
                     ),

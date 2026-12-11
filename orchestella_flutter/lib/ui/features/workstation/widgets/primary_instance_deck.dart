@@ -141,13 +141,16 @@ class PrimaryInstanceDeck extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Expanded(
-                  child: Text(
-                    eyebrow,
-                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: supportingInk,
-                      fontWeight: FontWeight.w500,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      eyebrow,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: supportingInk,
+                        fontWeight: FontWeight.w500,
+                      ),
+                      softWrap: true,
                     ),
-                    softWrap: true,
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -233,16 +236,24 @@ class PrimaryInstanceDeck extends StatelessWidget {
                 commandFeedback.message != null &&
                 commandFeedback.phase != CommandFeedbackPhase.idle) ...[
               const SizedBox(height: 8),
-              Text(
-                commandFeedback.message!,
-                key: const ValueKey('primary_command_feedback'),
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: commandFeedback.phase == CommandFeedbackPhase.failure
-                      ? theme.statusError
-                      : theme.primary,
-                  fontWeight: FontWeight.w600,
+              Semantics(
+                container: true,
+                liveRegion: true,
+                child: Text(
+                  commandFeedback.message!,
+                  key: const ValueKey('primary_command_feedback'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: commandFeedback.phase == CommandFeedbackPhase.failure
+                        ? theme.statusError
+                        : OpticalSurfaceCard.inkOnCard(
+                            context,
+                            theme.primary,
+                            hero: true,
+                          ),
+                    fontWeight: FontWeight.w600,
+                  ),
+                  softWrap: true,
                 ),
-                softWrap: true,
               ),
             ],
             SizedBox(height: tightVertical ? 10 : 14),
@@ -586,6 +597,11 @@ class _UtilityAction extends StatelessWidget {
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
     );
+    final iconInk = OpticalSurfaceCard.inkOnCard(
+      context,
+      theme.textDim,
+      hero: true,
+    );
     return Tooltip(
       message: hint,
       excludeFromSemantics: true,
@@ -596,11 +612,11 @@ class _UtilityAction extends StatelessWidget {
           label: hint,
           excludeSemantics: true,
           child: iconOnly
-              ? OrchestellaIcon(asset, size: 20, color: theme.textDim)
+              ? OrchestellaIcon(asset, size: 20, color: iconInk)
               : Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    OrchestellaIcon(asset, size: 18, color: theme.textDim),
+                    OrchestellaIcon(asset, size: 18, color: iconInk),
                     const SizedBox(width: 5),
                     Text(label),
                   ],

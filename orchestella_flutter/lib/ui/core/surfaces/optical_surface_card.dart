@@ -14,6 +14,7 @@ class OpticalSurfaceCard extends StatelessWidget {
     this.borderRadius,
     this.emphasized = false,
     this.heroHighlight = false,
+    this.focused = false,
     this.backgroundColor,
     this.hasBackdropArtwork = false,
   });
@@ -23,6 +24,7 @@ class OpticalSurfaceCard extends StatelessWidget {
   final double? borderRadius;
   final bool emphasized;
   final bool heroHighlight;
+  final bool focused;
   final Color? backgroundColor;
   final bool hasBackdropArtwork;
 
@@ -106,9 +108,13 @@ class OpticalSurfaceCard extends StatelessWidget {
           isDark: theme.isDark,
           pureBlack: theme.pureBlack,
           emphasized: emphasized,
-          borderColor: theme.rimBorder,
+          borderColor: focused ? theme.focusRing : theme.rimBorder,
+          focused: focused,
         ),
-        child: Padding(padding: padding, child: child),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Padding(padding: padding, child: child),
+        ),
       ),
     );
   }
@@ -168,6 +174,7 @@ class _OpticalDirectionalRimPainter extends CustomPainter {
     required this.pureBlack,
     required this.emphasized,
     required this.borderColor,
+    this.focused = false,
   });
 
   final double radius;
@@ -175,22 +182,23 @@ class _OpticalDirectionalRimPainter extends CustomPainter {
   final bool pureBlack;
   final bool emphasized;
   final Color borderColor;
+  final bool focused;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final rect = Offset.zero & size;
     final rrect = RRect.fromRectAndRadius(
-      rect.deflate(0.5),
-      Radius.circular(math.max(0.0, radius - 0.5)),
+      rect.deflate(focused ? 1.0 : 0.5),
+      Radius.circular(math.max(0.0, radius - (focused ? 1.0 : 0.5))),
     );
 
-    // Base hairline border.
+    // Base hairline border (or 2dp high-contrast WCAG focus ring when focused).
     canvas.drawRRect(
       rrect,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0
+        ..strokeWidth = focused ? 2.2 : 1.0
         ..color = borderColor,
     );
 
@@ -224,5 +232,6 @@ class _OpticalDirectionalRimPainter extends CustomPainter {
       oldDelegate.isDark != isDark ||
       oldDelegate.pureBlack != pureBlack ||
       oldDelegate.emphasized != emphasized ||
-      oldDelegate.borderColor != borderColor;
+      oldDelegate.borderColor != borderColor ||
+      oldDelegate.focused != focused;
 }

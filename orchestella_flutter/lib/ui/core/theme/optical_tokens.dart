@@ -43,6 +43,8 @@ class OpticalThemeData {
   });
 
   factory OpticalThemeData.fromTokens(ThemeTokens tokens) {
+    final normalizedThemeId =
+        OrchestellaThemeCatalog.migratedId(tokens.themeId) ?? tokens.themeId;
     final isDark = tokens.isDark;
     final pureBlack = tokens.pureBlack && isDark;
     final bg = pureBlack
@@ -82,27 +84,54 @@ class OpticalThemeData {
         minimum: 7.0,
       ),
     );
-    final textDim = Color(
+    var textDim = Color(
       OrchestellaColorMath.readableArgb(
         tokens.textDimArgb,
         surface.toARGB32(),
         minimum: 4.5,
       ),
     );
+    if (contrastRatio(textDim, surfaceRaised) < 4.5) {
+      textDim = Color(
+        OrchestellaColorMath.readableArgb(
+          textDim.toARGB32(),
+          surfaceRaised.toARGB32(),
+          minimum: 4.5,
+        ),
+      );
+      if (contrastRatio(textDim, surface) < 4.5) {
+        textDim = Color(
+          OrchestellaColorMath.readableArgb(
+            textDim.toARGB32(),
+            surface.toARGB32(),
+            minimum: 4.5,
+          ),
+        );
+      }
+    }
     final onPrimary = Color(
       OrchestellaColorMath.onColorArgb(primary.toARGB32()),
     );
-    final focusRing = Color(
+    var focusRing = Color(
       OrchestellaColorMath.readableArgb(
         primary.toARGB32(),
         surfaceFloating.toARGB32(),
         minimum: 3.0,
       ),
     );
+    if (contrastRatio(focusRing, surface) < 3.0) {
+      focusRing = Color(
+        OrchestellaColorMath.readableArgb(
+          focusRing.toARGB32(),
+          surface.toARGB32(),
+          minimum: 3.0,
+        ),
+      );
+    }
 
     final statusRunning = Color(
       OrchestellaColorMath.readableArgb(
-        isDark ? primary.toARGB32() : primary.toARGB32(),
+        primary.toARGB32(),
         surface.toARGB32(),
         minimum: 4.5,
       ),
@@ -114,9 +143,21 @@ class OpticalThemeData {
         minimum: 4.5,
       ),
     );
-    final statusError = isDark
-        ? const Color(0xFFFFB4AB)
-        : const Color(0xFFBA1A1A);
+    final statusError = Color(
+      OrchestellaColorMath.readableArgb(
+        isDark ? 0xFFFFB4AB : 0xFFBA1A1A,
+        surface.toARGB32(),
+        minimum: 4.5,
+      ),
+    );
+    final terminalBg = Color(tokens.terminalBgArgb);
+    final terminalFg = Color(
+      OrchestellaColorMath.readableArgb(
+        tokens.terminalFgArgb,
+        tokens.terminalBgArgb,
+        minimum: 4.5,
+      ),
+    );
 
     final resolvedAnsi = tokens.ansiColors.length == 16
         ? tokens.ansiColors.map(Color.new).toList(growable: false)
@@ -125,7 +166,7 @@ class OpticalThemeData {
               .toList(growable: false);
 
     return OpticalThemeData(
-      themeId: tokens.themeId,
+      themeId: normalizedThemeId,
       isDark: isDark,
       pureBlack: pureBlack,
       background: bg,
@@ -151,8 +192,8 @@ class OpticalThemeData {
       statusBusy: statusBusy,
       statusIdle: textDim,
       statusError: statusError,
-      terminalBg: Color(tokens.terminalBgArgb),
-      terminalFg: Color(tokens.terminalFgArgb),
+      terminalBg: terminalBg,
+      terminalFg: terminalFg,
       ansiColors: resolvedAnsi,
       cornerRadius: tokens.cornerRadiusDp.clamp(8, 24).toDouble(),
       surfaceOpacityPercent: tokens.surfaceOpacityPercent.clamp(55, 100),
@@ -272,20 +313,122 @@ class OpticalThemeData {
       (backgroundUri != null && backgroundUri!.isNotEmpty);
 
   /// Surface color adjusted by user's surfaceOpacityPercent while honoring
-  /// readability over solid vs wallpaper backdrops.
+  /// readability over solid vs wallpaper backdrops. Automatically steps up plate
+  /// opacity (to opaque if needed) whenever translucent blending would drop
+  /// [text] or [textDim] below WCAG 2.2 AA (4.5:1).
   Color effectiveCardSurface({bool hasBackdropArtwork = false}) {
     if (surfaceOpacityPercent >= 100) return surface;
-    final alpha = hasBackdropArtwork
+    final baseAlpha = hasBackdropArtwork
         ? (surfaceOpacityPercent / 100.0).clamp(0.55, 1.0)
         : (surfaceOpacityPercent / 100.0).clamp(0.78, 1.0);
-    return surface.withValues(alpha: alpha);
+    final scrim = background.withValues(
+      alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
+    );
+    final underPlates = <Color>[
+      background,
+      if (hasBackdropArtwork) Color.alphaBlend(scrim, Colors.white),
+      if (hasBackdropArtwork) Color.alphaBlend(scrim, Colors.black),
+      if (!hasBackdropArtwork && !pureBlack)
+        Color.alphaBlend(
+          primary.withValues(alpha: isDark ? 0.065 : 0.055),
+          background,
+        ),
+    ];
+
+    bool passesAt(double alpha) {
+      final fill = surface.withValues(alpha: alpha);
+      for (final under in underPlates) {
+        final composite = Color.alphaBlend(fill, under);
+        if (contrastRatio(text, composite) < 4.5 ||
+            contrastRatio(textDim, composite) < 4.5) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (passesAt(baseAlpha)) {
+      return surface.withValues(alpha: baseAlpha);
+    }
+    var low = baseAlpha;
+    var high = 1.0;
+    for (var i = 0; i < 10; i++) {
+      final mid = (low + high) * 0.5;
+      if (passesAt(mid)) {
+        high = mid;
+      } else {
+        low = mid;
+      }
+    }
+    final resolvedAlpha = passesAt(high) ? high : 1.0;
+    return resolvedAlpha >= 0.995
+        ? surface
+        : surface.withValues(alpha: resolvedAlpha);
   }
 
+  /// Checks whether translucent glass at [glassAlpha] preserves WCAG 2.2 AA
+  /// (>= 4.5:1) for text over the theme backdrop (and scrimmed wallpaper when
+  /// present). Also ensures [surfaceOpacityPercent] isn't below safe contrast
+  /// against contrasting backdrop extremes when translucent.
+  bool supportsTranslucentGlass({required double glassAlpha}) {
+    final underPlates = <Color>[
+      background,
+      surface,
+      if (surfaceOpacityPercent < 70 || hasWallpaper) ...[
+        Color.alphaBlend(
+          background.withValues(
+            alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
+          ),
+          Colors.white,
+        ),
+        Color.alphaBlend(
+          background.withValues(
+            alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
+          ),
+          Colors.black,
+        ),
+      ],
+    ];
+    final fill = surfaceFloating.withValues(alpha: glassAlpha);
+    for (final under in underPlates) {
+      final composite = Color.alphaBlend(fill, under);
+      if (contrastRatio(text, composite) < 4.5 ||
+          contrastRatio(textDim, composite) < 4.5) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// WCAG 2.2 AA (>= 4.5:1) primary ink on [primaryContainer].
+  Color get primaryOnContainer =>
+      legibleOn(primary, primaryContainer, minimum: 5.5);
+
+  /// WCAG 2.2 AA (>= 4.5:1) primary ink on [surface].
+  Color get primaryOnSurface => legibleOn(primary, surface);
+
+  /// WCAG 2.2 AA (>= 4.5:1) primary ink on [surfaceRaised].
+  Color get primaryOnRaised => legibleOn(primary, surfaceRaised);
+
+  /// WCAG 2.2 SC 1.4.11 (>= 3.0:1) UI control border against [surface].
+  Color get controlBorder => Color(
+    OrchestellaColorMath.readableArgb(
+      textDim.toARGB32(),
+      surface.toARGB32(),
+      minimum: 3.0,
+    ),
+  );
+
   /// Small text is evaluated against its painted plate, not the palette seed.
-  static Color legibleOn(Color preferred, Color opaquePlate) => Color(
+  static Color legibleOn(
+    Color preferred,
+    Color opaquePlate, {
+    double minimum = 4.5,
+  }) => Color(
     OrchestellaColorMath.readableArgb(
       preferred.toARGB32(),
       opaquePlate.toARGB32(),
+      minimum: minimum,
     ),
   );
 
@@ -312,7 +455,7 @@ class OpticalThemeData {
       onSurface: text,
       surfaceContainerHighest: surfaceRaised,
       onSurfaceVariant: textDim,
-      outline: rimBorder,
+      outline: controlBorder,
     );
     return ThemeData(
       useMaterial3: true,
@@ -320,7 +463,16 @@ class OpticalThemeData {
       colorScheme: scheme,
       scaffoldBackgroundColor: background,
       fontFamily: fontFamily,
-      focusColor: focusRing.withValues(alpha: 0.25),
+      focusColor: focusRing,
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(foregroundColor: primaryOnSurface),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: primaryOnSurface,
+          side: BorderSide(color: controlBorder),
+        ),
+      ),
       sliderTheme: SliderThemeData(
         activeTrackColor: primary,
         inactiveTrackColor: surfaceRaised,

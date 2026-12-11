@@ -247,8 +247,16 @@ class _DockActionButtonState extends State<_DockActionButton> {
     final theme = widget.theme;
     // Matches after-v2 + Ref-10: refined primary pill in dark, crisp high-contrast anchor in light.
     final fg = widget.selected
-        ? OpticalThemeData.legibleOn(theme.primary, theme.primaryContainer)
-        : OpticalThemeData.legibleOn(theme.textDim, theme.surfaceFloating);
+        ? OpticalThemeData.legibleOn(
+            theme.primary,
+            theme.primaryContainer,
+            minimum: 7.0,
+          )
+        : OpticalThemeData.legibleOn(
+            theme.textDim,
+            theme.surfaceFloating,
+            minimum: 7.0,
+          );
     final bg = widget.selected ? theme.primaryContainer : Colors.transparent;
 
     return Semantics(
@@ -351,6 +359,7 @@ class _DockActionButtonState extends State<_DockActionButton> {
                           style: Theme.of(context).textTheme.labelSmall
                               ?.copyWith(
                                 color: fg,
+                                fontSize: 12,
                                 fontWeight: widget.selected
                                     ? FontWeight.w700
                                     : FontWeight.w500,

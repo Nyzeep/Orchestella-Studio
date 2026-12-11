@@ -30,6 +30,7 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   String? _feedback;
   bool _feedbackError = false;
+  bool _themeBannerFocused = false;
 
   void _showFeedback(String message, {bool isError = false}) {
     if (!mounted) return;
@@ -62,13 +63,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(
-                      '配置与系统',
-                      style: Theme.of(context).textTheme.headlineSmall
-                          ?.copyWith(
-                            color: theme.text,
-                            fontWeight: FontWeight.w700,
-                          ),
+                    Semantics(
+                      header: true,
+                      child: Text(
+                        '配置与系统',
+                        style: Theme.of(context).textTheme.headlineSmall
+                            ?.copyWith(
+                              color: theme.text,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
                     ),
                     const SizedBox(height: 2),
                     Text(
@@ -84,91 +88,87 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onDismiss: () => setState(() => _feedback = null),
                         )
                       else
-                        OpticalSurfaceCard(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icSymInfo,
-                                size: 18,
-                                color: theme.primary,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  _feedback!,
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(color: theme.text),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+                        OpticalInfoBanner(message: _feedback!),
                     ],
                     const SizedBox(height: 12),
 
                     // Featured Theme & Material Studio Banner Card
-                    OpticalSurfaceCard(
-                      emphasized: true,
-                      heroHighlight: true,
-                      hasBackdropArtwork: theme.hasWallpaper,
-                      padding: const EdgeInsets.all(16),
-                      child: InkWell(
-                        key: const ValueKey('settings_open_theme_studio_btn'),
-                        borderRadius: BorderRadius.circular(theme.cornerRadius),
-                        onTap: vm.openThemeStudio,
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 48,
-                              height: 48,
-                              decoration: BoxDecoration(
-                                color: theme.primaryContainer,
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(
-                                  color: theme.primary.withValues(alpha: 0.4),
-                                ),
-                              ),
-                              child: Center(
-                                child: OrchestellaIcon(
-                                  OrchestellaIconAssets.icOePalette,
-                                  size: 24,
-                                  color: theme.primary,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '主题与材质工作室',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .titleMedium
-                                        ?.copyWith(
-                                          color: theme.text,
-                                          fontWeight: FontWeight.w700,
-                                        ),
+                    Semantics(
+                      button: true,
+                      child: OpticalSurfaceCard(
+                        emphasized: true,
+                        heroHighlight: true,
+                        focused: _themeBannerFocused,
+                        hasBackdropArtwork: theme.hasWallpaper,
+                        padding: EdgeInsets.zero,
+                        child: InkWell(
+                          key: const ValueKey('settings_open_theme_studio_btn'),
+                          borderRadius: BorderRadius.circular(
+                            theme.cornerRadius,
+                          ),
+                          onTap: vm.openThemeStudio,
+                          onFocusChange: (f) =>
+                              setState(() => _themeBannerFocused = f),
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 48,
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    color: theme.primaryContainer,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: theme.primary.withValues(
+                                        alpha: 0.4,
+                                      ),
+                                    ),
                                   ),
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    '当前主题：${theme.themeId} · 42 套预设、强调色、壁纸与三档液态玻璃实时预览',
-                                    style: Theme.of(context).textTheme.bodySmall
-                                        ?.copyWith(color: theme.textDim),
+                                  child: Center(
+                                    child: OrchestellaIcon(
+                                      OrchestellaIconAssets.icOePalette,
+                                      size: 24,
+                                      color: theme.primaryOnContainer,
+                                    ),
                                   ),
-                                ],
-                              ),
+                                ),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '主题与材质工作室',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleMedium
+                                            ?.copyWith(
+                                              color: theme.text,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        '当前主题：${theme.themeId} · 42 套预设、强调色、壁纸与三档液态玻璃实时预览',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(color: theme.textDim),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                ExcludeSemantics(
+                                  child: Icon(
+                                    Icons.chevron_right_rounded,
+                                    color: theme.primaryOnSurface,
+                                  ),
+                                ),
+                              ],
                             ),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              color: theme.primary,
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -288,6 +288,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ],
                       ),
                     ),
+
+                    const SizedBox(height: 12),
+
+                    // Group 4: Connection & Network (ConfigCatalog CONNECTION parity)
+                    OpticalSurfaceCard(
+                      padding: const EdgeInsets.all(14),
+                      hasBackdropArtwork: theme.hasWallpaper,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _GroupTitle(label: '连接与网络（SSH / 端口映射）'),
+                          _SettingsNavTile(
+                            key: const ValueKey('settings_nav_connections'),
+                            iconAsset: OrchestellaIconAssets.icOeSsh,
+                            title: 'SSH 连接与端口转发',
+                            subtitle: '管理本机回环 SSH 配置与 TCP 端口转发规则',
+                            onTap: () => vm.selectTab('hardware'),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -307,18 +328,23 @@ class _GroupTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.labelMedium
-            ?.copyWith(color: theme.primary, fontWeight: FontWeight.w700),
+    return Semantics(
+      header: true,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+        child: Text(
+          label,
+          style: Theme.of(context).textTheme.labelMedium?.copyWith(
+            color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
+            fontWeight: FontWeight.w700,
+          ),
+        ),
       ),
     );
   }
 }
 
-class _SettingsNavTile extends StatelessWidget {
+class _SettingsNavTile extends StatefulWidget {
   const _SettingsNavTile({
     super.key,
     required this.iconAsset,
@@ -333,30 +359,54 @@ class _SettingsNavTile extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_SettingsNavTile> createState() => _SettingsNavTileState();
+}
+
+class _SettingsNavTileState extends State<_SettingsNavTile> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Material(
-        color: theme.surfaceRaised,
-        borderRadius: BorderRadius.circular(14),
-        child: InkWell(
+    return MergeSemantics(
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Material(
+          color: theme.surfaceRaised,
           borderRadius: BorderRadius.circular(14),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 56),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: widget.onTap,
+            onFocusChange: (v) {
+              if (_focused != v) setState(() => _focused = v);
+            },
+            focusColor: theme.focusRing.withValues(alpha: 0.14),
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 56),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                border: _focused
+                    ? Border.all(color: theme.focusRing, width: 2.0)
+                    : null,
+              ),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
               child: Row(
                 children: [
-                  OrchestellaIcon(iconAsset, size: 20, color: theme.primary),
+                  OrchestellaIcon(
+                    widget.iconAsset,
+                    size: 20,
+                    color: theme.primaryOnRaised,
+                  ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          title,
+                          widget.title,
                           style: Theme.of(context).textTheme.bodyMedium
                               ?.copyWith(
                                 color: theme.text,
@@ -365,14 +415,19 @@ class _SettingsNavTile extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          subtitle,
+                          widget.subtitle,
                           style: Theme.of(context).textTheme.bodySmall
                               ?.copyWith(color: theme.textDim),
                         ),
                       ],
                     ),
                   ),
-                  Icon(Icons.chevron_right_rounded, color: theme.textDim),
+                  ExcludeSemantics(
+                    child: Icon(
+                      Icons.chevron_right_rounded,
+                      color: theme.textDim,
+                    ),
+                  ),
                 ],
               ),
             ),

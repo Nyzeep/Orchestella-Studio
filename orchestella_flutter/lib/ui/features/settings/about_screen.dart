@@ -112,13 +112,16 @@ class _AboutScreenState extends State<AboutScreen> {
                         ),
                       ),
                       Expanded(
-                        child: Text(
-                          '关于 Orchestella',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w700,
-                              ),
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            '关于 Orchestella',
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
                         ),
                       ),
                     ],
@@ -151,6 +154,7 @@ class _AboutScreenState extends State<AboutScreen> {
                                             width: 68,
                                             height: 68,
                                             fit: BoxFit.cover,
+                                            excludeFromSemantics: true,
                                           ),
                                         ),
                                         const SizedBox(width: 14),
@@ -177,7 +181,12 @@ class _AboutScreenState extends State<AboutScreen> {
                                                     .textTheme
                                                     .bodySmall
                                                     ?.copyWith(
-                                                      color: theme.primary,
+                                                      color: OpticalSurfaceCard
+                                                          .inkOnCard(
+                                                            context,
+                                                            theme.primary,
+                                                            hero: true,
+                                                          ),
                                                     ),
                                               ),
                                               const SizedBox(height: 2),
@@ -245,14 +254,22 @@ class _AboutScreenState extends State<AboutScreen> {
                                         ),
                                         if (_feedback != null) ...[
                                           const SizedBox(height: 8),
-                                          Text(
-                                            _feedback!,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .bodySmall
-                                                ?.copyWith(
-                                                  color: theme.primary,
-                                                ),
+                                          Semantics(
+                                            container: true,
+                                            liveRegion: true,
+                                            child: Text(
+                                              _feedback!,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall
+                                                  ?.copyWith(
+                                                    color: OpticalSurfaceCard
+                                                        .inkOnCard(
+                                                          context,
+                                                          theme.primary,
+                                                        ),
+                                                  ),
+                                            ),
                                           ),
                                         ],
                                         const SizedBox(height: 10),
@@ -346,15 +363,17 @@ class _AboutScreenState extends State<AboutScreen> {
                                         ),
                                         if (_showLicenses) ...[
                                           const SizedBox(height: 8),
-                                          SelectableText(
-                                            info.licensesText,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .bodySmall
-                                                ?.copyWith(
-                                                  color: theme.textDim,
-                                                  fontFamily: 'monospace',
-                                                ),
+                                          SelectionArea(
+                                            child: Text(
+                                              info.licensesText,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall
+                                                  ?.copyWith(
+                                                    color: theme.textDim,
+                                                    fontFamily: 'monospace',
+                                                  ),
+                                            ),
                                           ),
                                         ],
                                       ],
@@ -384,28 +403,59 @@ class _InfoLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 96,
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.textDim),
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stack = textScale >= 1.5 || constraints.maxWidth < 340;
+        if (stack) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.textDim),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: theme.text,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ],
             ),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 96,
+                child: Text(
+                  label,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.textDim),
+                ),
+              ),
+              Expanded(
+                child: Text(
+                  value,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: theme.text,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ),
+            ],
           ),
-          Expanded(
-            child: Text(
-              value,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.text, fontFamily: 'monospace'),
-            ),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

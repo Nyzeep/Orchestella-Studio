@@ -3,8 +3,10 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../theme/optical_tokens.dart';
+import 'optical_glass_frame_gate.dart';
 import 'optical_glass_tier.dart';
 
 /// Shared host state exposed to bounded [OpticalGlassPane] overlays.
@@ -13,10 +15,62 @@ class OrchestellaGlassHostController extends ChangeNotifier {
     OpticalGlassTier requestedTier = OpticalGlassTier.full,
     this.shaderAssetPath = 'shaders/optical_glass.frag',
     this.forceShaderUnavailable = false,
-  }) : _requestedTier = requestedTier;
+    this.frameBudgetMs = 16.67,
+    bool initialFrameBudgetDowngraded = false,
+    this.onDeviceCapDowngraded,
+  }) : _requestedTier = requestedTier,
+       _frameGate = OpticalGlassFrameGate(
+         frameBudgetMs: frameBudgetMs,
+         initialDowngraded: initialFrameBudgetDowngraded,
+       );
 
   final String shaderAssetPath;
   final bool forceShaderUnavailable;
+  final double frameBudgetMs;
+  final VoidCallback? onDeviceCapDowngraded;
+  final OpticalGlassFrameGate _frameGate;
+
+  bool _hotScrollActive = false;
+  bool get hotScrollActive => _hotScrollActive;
+  bool get frameBudgetDowngraded => _frameGate.isDowngraded;
+  OpticalGlassGateVerdict? get lastGateVerdict => _frameGate.lastVerdict;
+
+  void recordFrameDurationMs(double frameDurationMs) {
+    if (_disposed) return;
+    final wasDowngraded = _frameGate.isDowngraded;
+    _frameGate.onFrame(frameDurationMs);
+    if (!wasDowngraded && _frameGate.isDowngraded) {
+      _releaseBackdrop();
+      onDeviceCapDowngraded?.call();
+      notifyListeners();
+    }
+  }
+
+  void recordFrameTimings(List<ui.FrameTiming> timings) {
+    for (final timing in timings) {
+      recordFrameDurationMs(timing.totalSpan.inMicroseconds / 1000.0);
+    }
+  }
+
+  void setHotScrollActive(bool active) {
+    if (_disposed || _hotScrollActive == active) return;
+    _hotScrollActive = active;
+    notifyListeners();
+  }
+
+  void latchFrameBudgetDowngrade() {
+    if (_disposed || _frameGate.isDowngraded) return;
+    _frameGate.latchDowngrade();
+    _releaseBackdrop();
+    onDeviceCapDowngraded?.call();
+    notifyListeners();
+  }
+
+  void resetFrameBudgetDowngrade() {
+    if (_disposed) return;
+    _frameGate.reset();
+    notifyListeners();
+  }
 
   OpticalGlassTier _requestedTier;
   OpticalGlassTier get requestedTier => _requestedTier;
@@ -83,7 +137,12 @@ class OrchestellaGlassHostController extends ChangeNotifier {
     GlobalKey boundaryKey, {
     double pixelRatio = 0.5,
   }) async {
-    if (_disposed || _requestedTier != OpticalGlassTier.full) return;
+    if (_disposed ||
+        _requestedTier != OpticalGlassTier.full ||
+        _frameGate.isDowngraded ||
+        _hotScrollActive) {
+      return;
+    }
     if (_captureInFlight) {
       _pendingRecapture = true;
       return;
@@ -146,6 +205,7 @@ class _GlassHostInherited
     required this.reduceTransparency,
     required this.highContrast,
     required this.lowRamDevice,
+    required this.imeVisible,
     required super.child,
   }) : super(notifier: controller);
 
@@ -154,9 +214,18 @@ class _GlassHostInherited
   final bool reduceTransparency;
   final bool highContrast;
   final bool lowRamDevice;
+  final bool imeVisible;
 
   static _GlassHostInherited? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<_GlassHostInherited>();
+
+  @override
+  bool updateShouldNotify(covariant _GlassHostInherited oldWidget) =>
+      super.updateShouldNotify(oldWidget) ||
+      reduceTransparency != oldWidget.reduceTransparency ||
+      highContrast != oldWidget.highContrast ||
+      lowRamDevice != oldWidget.lowRamDevice ||
+      imeVisible != oldWidget.imeVisible;
 }
 
 /// Prevents nested glass panes from double-sampling each other.
@@ -196,6 +265,7 @@ class OrchestellaGlassHost extends StatefulWidget {
     this.highContrast = false,
     this.lowRamDevice = false,
     this.capturePixelRatio = 0.5,
+    this.autoAttachFrameMetrics = true,
   });
 
   final OrchestellaGlassHostController controller;
@@ -206,12 +276,14 @@ class OrchestellaGlassHost extends StatefulWidget {
   final bool highContrast;
   final bool lowRamDevice;
   final double capturePixelRatio;
+  final bool autoAttachFrameMetrics;
 
   @override
   State<OrchestellaGlassHost> createState() => _OrchestellaGlassHostState();
 }
 
-class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
+class _OrchestellaGlassHostState extends State<OrchestellaGlassHost>
+    with WidgetsBindingObserver {
   final GlobalKey _backdropKey = GlobalKey(
     debugLabel: 'optical_glass_backdrop',
   );
@@ -219,20 +291,63 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
   int _lastCapturedVersion = -1;
   double _lastScrollPixels = 0;
   bool _mediaHighContrast = false;
+  bool _imeVisible = false;
+  bool _timingsAttached = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerChanged);
+    _attachTimingsIfNeeded();
     unawaited(widget.controller.ensureShaderLoaded());
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!mounted) return;
+    final windowBottomInset = View.maybeOf(context)?.viewInsets.bottom ?? 0.0;
+    final mediaBottomInset =
+        MediaQuery.maybeViewInsetsOf(context)?.bottom ?? 0.0;
+    final nextImeVisible = windowBottomInset > 0 || mediaBottomInset > 0;
+    if (_imeVisible != nextImeVisible) {
+      setState(() {
+        _imeVisible = nextImeVisible;
+      });
+      if (_shouldCapture) {
+        _scheduleCaptureIfNeeded(force: true);
+      }
+    }
+  }
+
+  void _attachTimingsIfNeeded() {
+    if (!widget.autoAttachFrameMetrics || _timingsAttached) return;
+    _timingsAttached = true;
+    SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
+  }
+
+  void _detachTimingsIfNeeded() {
+    if (!_timingsAttached) return;
+    _timingsAttached = false;
+    SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
+  }
+
+  void _onFrameTimings(List<ui.FrameTiming> timings) {
+    if (!mounted) return;
+    widget.controller.recordFrameTimings(timings);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final nextHighContrast = MediaQuery.highContrastOf(context);
-    final changed = _mediaHighContrast != nextHighContrast;
+    final windowBottomInset = View.maybeOf(context)?.viewInsets.bottom ?? 0.0;
+    final nextImeVisible =
+        MediaQuery.viewInsetsOf(context).bottom > 0 || windowBottomInset > 0;
+    final changed =
+        _mediaHighContrast != nextHighContrast || _imeVisible != nextImeVisible;
     _mediaHighContrast = nextHighContrast;
+    _imeVisible = nextImeVisible;
     if (changed || _lastCapturedVersion == -1) {
       _scheduleCaptureIfNeeded(force: true);
     }
@@ -247,6 +362,13 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
       unawaited(widget.controller.ensureShaderLoaded());
       _scheduleCaptureIfNeeded(force: true);
     }
+    if (oldWidget.autoAttachFrameMetrics != widget.autoAttachFrameMetrics) {
+      if (widget.autoAttachFrameMetrics) {
+        _attachTimingsIfNeeded();
+      } else {
+        _detachTimingsIfNeeded();
+      }
+    }
     if (oldWidget.contentVersion != widget.contentVersion ||
         oldWidget.reduceTransparency != widget.reduceTransparency ||
         oldWidget.highContrast != widget.highContrast ||
@@ -256,7 +378,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
   }
 
   void _onControllerChanged() {
-    if (widget.controller.requestedTier == OpticalGlassTier.full &&
+    if (_shouldCapture &&
         widget.controller.shaderReady &&
         widget.controller.backdropImage == null) {
       _scheduleCaptureIfNeeded(force: true);
@@ -265,9 +387,12 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
 
   bool get _shouldCapture =>
       widget.controller.requestedTier == OpticalGlassTier.full &&
+      !widget.controller.frameBudgetDowngraded &&
+      !widget.controller.hotScrollActive &&
       !widget.reduceTransparency &&
       !widget.highContrast &&
       !_mediaHighContrast &&
+      !_imeVisible &&
       !widget.lowRamDevice;
 
   void _scheduleCaptureIfNeeded({bool force = false}) {
@@ -288,13 +413,34 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
   }
 
   bool _onScrollNotification(ScrollNotification notification) {
+    if (notification is ScrollStartNotification &&
+        notification.dragDetails != null) {
+      widget.controller.setHotScrollActive(true);
+      return false;
+    }
+    if (notification is UserScrollNotification) {
+      if (notification.direction != ScrollDirection.idle) {
+        widget.controller.setHotScrollActive(true);
+      }
+      // Keep hot-scroll active across UserScroll(idle) because finger lift may
+      // enter ballistic fling ScrollUpdates; clear only on ScrollEndNotification.
+      return false;
+    }
+    if (notification is ScrollEndNotification) {
+      if (widget.controller.hotScrollActive) {
+        widget.controller.setHotScrollActive(false);
+      }
+      if (!_shouldCapture) return false;
+      _lastScrollPixels = notification.metrics.pixels;
+      widget.controller.markBackdropDirty();
+      _scheduleCaptureIfNeeded(force: true);
+      return false;
+    }
     if (!_shouldCapture) return false;
-    if (notification is ScrollUpdateNotification ||
-        notification is ScrollEndNotification) {
+    if (notification is ScrollUpdateNotification) {
       final pixels = notification.metrics.pixels;
       // Snap updates to >= 1.5 logical px steps so tiny sub-pixel drift does not shimmer.
-      if ((pixels - _lastScrollPixels).abs() >= 1.5 ||
-          notification is ScrollEndNotification) {
+      if ((pixels - _lastScrollPixels).abs() >= 1.5) {
         _lastScrollPixels = pixels;
         widget.controller.markBackdropDirty();
         _scheduleCaptureIfNeeded(force: true);
@@ -305,6 +451,8 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _detachTimingsIfNeeded();
     widget.controller.removeListener(_onControllerChanged);
     super.dispose();
   }
@@ -320,6 +468,7 @@ class _OrchestellaGlassHostState extends State<OrchestellaGlassHost> {
       reduceTransparency: widget.reduceTransparency,
       highContrast: effectiveHighContrast,
       lowRamDevice: widget.lowRamDevice,
+      imeVisible: _imeVisible,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -417,6 +566,25 @@ class _OpticalGlassPaneState extends State<OpticalGlassPane> {
         host.controller.shaderReady &&
         host.controller.backdropImage != null;
 
+    final double? tierAlpha = switch (requested) {
+      OpticalGlassTier.full => theme.isDark ? 0.56 : 0.64,
+      OpticalGlassTier.light => theme.isDark ? 0.76 : 0.80,
+      OpticalGlassTier.solid => null,
+    };
+    final contrastFallback =
+        tierAlpha != null &&
+        !theme.supportsTranslucentGlass(glassAlpha: tierAlpha);
+
+    final windowBottomInset = View.maybeOf(context)?.viewInsets.bottom ?? 0.0;
+    final imeVisible =
+        host?.imeVisible ??
+        (MediaQuery.viewInsetsOf(context).bottom > 0 || windowBottomInset > 0);
+    final hotScrollActive = host?.controller.hotScrollActive ?? false;
+    final hotPathActive = imeVisible || hotScrollActive;
+    final hotPathReason = imeVisible
+        ? 'ime_window_fallback'
+        : (hotScrollActive ? 'hot_scroll_fallback' : null);
+
     final resolution = resolveOpticalGlassTier(
       requestedTier: requested,
       reduceTransparency:
@@ -427,6 +595,10 @@ class _OpticalGlassPaneState extends State<OpticalGlassPane> {
       lowRamDevice: host?.lowRamDevice ?? false,
       shaderReady: shaderAndBackdropReady,
       nestedInsideGlass: nested,
+      frameBudgetDowngraded: host?.controller.frameBudgetDowngraded ?? false,
+      hotPathActive: hotPathActive,
+      hotPathReason: hotPathReason,
+      contrastFallback: contrastFallback,
     );
 
     if (_lastReported?.effectiveTier != resolution.effectiveTier ||

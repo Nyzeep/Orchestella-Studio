@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../core/overlays/optical_overlays.dart';
 import '../../../core/theme/optical_tokens.dart';
 import '../../../core/theme/theme_catalog.dart';
 
@@ -62,23 +63,28 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
 
-    return AlertDialog(
-      backgroundColor: theme.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: BorderSide(color: theme.rimBorder),
-      ),
-      title: Text(
-        '编辑自定义槽位 ${widget.slotIndex + 1}',
-        style: TextStyle(color: theme.text, fontWeight: FontWeight.w700),
-      ),
-      content: SingleChildScrollView(
-        child: SizedBox(
-          width: 340,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+    return OpticalDialogShell(
+      child: AlertDialog(
+        backgroundColor: theme.surface,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: theme.rimBorder),
+        ),
+        title: Semantics(
+          header: true,
+          child: Text(
+            '编辑自定义槽位 ${widget.slotIndex + 1}',
+            style: TextStyle(color: theme.text, fontWeight: FontWeight.w700),
+          ),
+        ),
+        content: SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
               TextField(
                 key: const ValueKey('custom_slot_name_field'),
                 controller: _nameController,
@@ -94,22 +100,24 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
                 ),
               ),
               const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text('暗色调色板', style: TextStyle(color: theme.text)),
-                  ),
-                  Switch(
-                    value: _isDark,
-                    onChanged: (v) {
-                      setState(() {
-                        _isDark = v;
-                        _text = v ? 0xFFEFEAF5 : 0xFF1A1720;
-                        _textDim = v ? 0xFFA79FB5 : 0xFF5A5266;
-                      });
-                    },
-                  ),
-                ],
+              MergeSemantics(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text('暗色调色板', style: TextStyle(color: theme.text)),
+                    ),
+                    Switch(
+                      value: _isDark,
+                      onChanged: (v) {
+                        setState(() {
+                          _isDark = v;
+                          _text = v ? 0xFFEFEAF5 : 0xFF1A1720;
+                          _textDim = v ? 0xFFA79FB5 : 0xFF5A5266;
+                        });
+                      },
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(height: 8),
               _ColorPickerRow(
@@ -140,38 +148,45 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
         ),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text('取消', style: TextStyle(color: theme.textDim)),
-        ),
-        FilledButton(
-          key: const ValueKey('custom_slot_save_btn'),
-          onPressed: () {
-            Navigator.of(context).pop(
-              CustomThemeSlotData(
-                slotIndex: widget.slotIndex,
-                name: _nameController.text.trim().isEmpty
-                    ? '自定义 ${widget.slotIndex + 1}'
-                    : _nameController.text.trim(),
-                isDark: _isDark,
-                backgroundArgb: _bg,
-                surfaceArgb: _surface,
-                primaryArgb: _primary,
-                accentArgb: _accent,
-                textArgb: _text,
-                textDimArgb: _textDim,
-                terminalBgArgb: _termBg,
-                terminalFgArgb: _termFg,
-              ),
-            );
-          },
-          style: FilledButton.styleFrom(
-            backgroundColor: theme.primary,
-            foregroundColor: theme.onPrimary,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text('取消', style: TextStyle(color: theme.textDim)),
           ),
-          child: const Text('保存并应用'),
+        ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: FilledButton(
+            key: const ValueKey('custom_slot_save_btn'),
+            onPressed: () {
+              Navigator.of(context).pop(
+                CustomThemeSlotData(
+                  slotIndex: widget.slotIndex,
+                  name: _nameController.text.trim().isEmpty
+                      ? '自定义 ${widget.slotIndex + 1}'
+                      : _nameController.text.trim(),
+                  isDark: _isDark,
+                  backgroundArgb: _bg,
+                  surfaceArgb: _surface,
+                  primaryArgb: _primary,
+                  accentArgb: _accent,
+                  textArgb: _text,
+                  textDimArgb: _textDim,
+                  terminalBgArgb: _termBg,
+                  terminalFgArgb: _termFg,
+                ),
+              );
+            },
+            style: FilledButton.styleFrom(
+              backgroundColor: theme.primary,
+              foregroundColor: theme.onPrimary,
+            ),
+            child: const Text('保存并应用'),
+          ),
         ),
       ],
+    ),
     );
   }
 }
@@ -200,34 +215,86 @@ class _ColorPickerRow extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Wrap(
-          spacing: 8,
-          runSpacing: 8,
+          spacing: 4,
+          runSpacing: 4,
           children: [
             for (final swatch in ThemeStudioConstants.customSlotSwatches)
-              GestureDetector(
-                onTap: () => onSelect(swatch),
-                child: Container(
-                  width: 28,
-                  height: 28,
-                  decoration: BoxDecoration(
-                    color: Color(swatch),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color:
-                          (swatch & 0x00FFFFFF) == (selectedArgb & 0x00FFFFFF)
-                          ? theme.primary
-                          : theme.rimBorder,
-                      width:
-                          (swatch & 0x00FFFFFF) == (selectedArgb & 0x00FFFFFF)
-                          ? 2.5
-                          : 1.0,
-                    ),
-                  ),
-                ),
+              _SlotColorSwatchButton(
+                groupLabel: label,
+                swatch: swatch,
+                selected:
+                    (swatch & 0x00FFFFFF) == (selectedArgb & 0x00FFFFFF),
+                onPressed: () => onSelect(swatch),
               ),
           ],
         ),
       ],
+    );
+  }
+}
+
+class _SlotColorSwatchButton extends StatelessWidget {
+  const _SlotColorSwatchButton({
+    required this.groupLabel,
+    required this.swatch,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final String groupLabel;
+  final int swatch;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final hex = (swatch & 0x00FFFFFF)
+        .toRadixString(16)
+        .toUpperCase()
+        .padLeft(6, '0');
+    final color = Color(swatch);
+    return IconButton(
+      isSelected: selected,
+      onPressed: onPressed,
+      iconSize: 34,
+      style: IconButton.styleFrom(
+        padding: EdgeInsets.zero,
+        fixedSize: const Size.square(48),
+        minimumSize: const Size.square(48),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ).copyWith(
+        side: WidgetStateProperty.resolveWith<BorderSide?>(
+          (states) => states.contains(WidgetState.focused)
+              ? BorderSide(color: theme.focusRing, width: 2)
+              : null,
+        ),
+      ),
+      icon: Semantics(
+        label: '$groupLabel，颜色 #$hex',
+        excludeSemantics: true,
+        child: Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: color,
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: selected ? theme.text : theme.controlBorder,
+              width: selected ? 2.5 : 1.0,
+            ),
+          ),
+          child: selected
+              ? Icon(
+                  Icons.check_rounded,
+                  size: 18,
+                  color: color.computeLuminance() > 0.179
+                      ? Colors.black
+                      : Colors.white,
+                )
+              : null,
+        ),
+      ),
     );
   }
 }
