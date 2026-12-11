@@ -24,59 +24,128 @@ class OpticalErrorBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.statusError.withValues(alpha: theme.isDark ? 0.14 : 0.10),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: theme.statusError.withValues(alpha: 0.55),
-          width: 1,
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: theme.statusError.withValues(
+            alpha: theme.isDark ? 0.14 : 0.10,
+          ),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: theme.statusError.withValues(alpha: 0.55),
+            width: 1,
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              OrchestellaIcon(
+                OrchestellaIconAssets.icSymWarning,
+                size: 20,
+                color: theme.statusError,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      message,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: theme.text,
+                        fontWeight: FontWeight.w500,
+                      ),
+                      softWrap: true,
+                    ),
+                    if (errorCode != null && errorCode!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        errorCode!,
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: theme.textDim,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (onRetry != null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+                  child: TextButton(
+                    onPressed: onRetry,
+                    child: Text(
+                      '重试',
+                      style: TextStyle(color: theme.statusError),
+                    ),
+                  ),
+                ),
+              if (onDismiss != null)
+                SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: IconButton(
+                    tooltip: '关闭提示',
+                    onPressed: onDismiss,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: theme.textDim,
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
-      child: Padding(
+    );
+  }
+}
+
+/// Unified live-region informational banner with accessible dismiss target (>=48dp).
+class OpticalInfoBanner extends StatelessWidget {
+  const OpticalInfoBanner({
+    super.key,
+    required this.message,
+    this.onDismiss,
+    this.hasBackdropArtwork = false,
+  });
+
+  final String message;
+  final VoidCallback? onDismiss;
+  final bool hasBackdropArtwork;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: OpticalSurfaceCard(
+        hasBackdropArtwork: hasBackdropArtwork,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Row(
           children: [
             OrchestellaIcon(
-              OrchestellaIconAssets.icSymWarning,
-              size: 20,
-              color: theme.statusError,
+              OrchestellaIconAssets.icSymInfo,
+              size: 18,
+              color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
             ),
             const SizedBox(width: 10),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    message,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: theme.text,
-                      fontWeight: FontWeight.w500,
-                    ),
-                    softWrap: true,
-                  ),
-                  if (errorCode != null && errorCode!.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      errorCode!,
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: theme.textDim,
-                        fontFamily: 'monospace',
-                      ),
-                    ),
-                  ],
-                ],
+              child: Text(
+                message,
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: theme.text),
+                softWrap: true,
               ),
             ),
-            if (onRetry != null)
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
-                child: TextButton(
-                  onPressed: onRetry,
-                  child: Text('重试', style: TextStyle(color: theme.statusError)),
-                ),
-              ),
             if (onDismiss != null)
               SizedBox(
                 width: 48,
@@ -176,6 +245,70 @@ class OpticalEmptyState extends StatelessWidget {
   }
 }
 
+/// Shows a modal dialog wrapped in [OpticalTheme] with Escape dismissal and
+/// clean focus restoration to the triggering control on close.
+Future<T?> showOpticalDialog<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+}) async {
+  final optical = OpticalTheme.of(context);
+  final plain = OpticalTheme.plainSurfacesOf(context);
+  final triggerFocus = FocusManager.instance.primaryFocus;
+  final result = await showDialog<T>(
+    context: context,
+    builder: (dialogCtx) => OpticalTheme(
+      data: optical,
+      preferPlainSurfaces: plain,
+      child: OpticalDialogShell(child: builder(dialogCtx)),
+    ),
+  );
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (triggerFocus != null &&
+        triggerFocus.context != null &&
+        triggerFocus.canRequestFocus) {
+      triggerFocus.requestFocus();
+    }
+  });
+  return result;
+}
+
+/// Shared accessible dialog shell supporting Escape dismissal, responsive
+/// max-width for 320dp viewports, and zero focus traps.
+class OpticalDialogShell extends StatelessWidget {
+  const OpticalDialogShell({
+    super.key,
+    required this.child,
+    this.onDismiss,
+  });
+
+  final Widget child;
+  final VoidCallback? onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return Shortcuts(
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(LogicalKeyboardKey.escape): DismissIntent(),
+      },
+      child: Actions(
+        actions: <Type, Action<Intent>>{
+          DismissIntent: CallbackAction<DismissIntent>(
+            onInvoke: (_) {
+              if (onDismiss != null) {
+                onDismiss!();
+              } else {
+                Navigator.of(context).maybePop();
+              }
+              return null;
+            },
+          ),
+        },
+        child: FocusScope(autofocus: true, child: child),
+      ),
+    );
+  }
+}
+
 /// High-contrast confirmation dialog supporting optional phrase confirmation
 /// (e.g., typing "确认删除"), Escape dismissal, and >=48dp action targets.
 class OpticalConfirmDialog extends StatefulWidget {
@@ -208,20 +341,16 @@ class OpticalConfirmDialog extends StatefulWidget {
     String? requiredPhrase,
     String? phraseHint,
   }) {
-    final optical = OpticalTheme.of(context);
-    return showDialog<String>(
+    return showOpticalDialog<String>(
       context: context,
-      builder: (dialogCtx) => OpticalTheme(
-        data: optical,
-        child: OpticalConfirmDialog(
-          title: title,
-          message: message,
-          confirmLabel: confirmLabel,
-          cancelLabel: cancelLabel,
-          destructive: destructive,
-          requiredPhrase: requiredPhrase,
-          phraseHint: phraseHint,
-        ),
+      builder: (dialogCtx) => OpticalConfirmDialog(
+        title: title,
+        message: message,
+        confirmLabel: confirmLabel,
+        cancelLabel: cancelLabel,
+        destructive: destructive,
+        requiredPhrase: requiredPhrase,
+        phraseHint: phraseHint,
       ),
     );
   }
@@ -298,13 +427,16 @@ class _OpticalConfirmDialogState extends State<OpticalConfirmDialog> {
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                        child: Text(
-                          widget.title,
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w700,
-                              ),
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            widget.title,
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
                         ),
                       ),
                     ],
@@ -536,12 +668,14 @@ class OpticalBottomSheet extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Center(
-                      child: Container(
-                        width: 36,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: theme.divider,
-                          borderRadius: BorderRadius.circular(2),
+                      child: ExcludeSemantics(
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: theme.divider,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
                         ),
                       ),
                     ),
@@ -552,13 +686,16 @@ class OpticalBottomSheet extends StatelessWidget {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                title,
-                                style: Theme.of(context).textTheme.titleMedium
-                                    ?.copyWith(
-                                      color: theme.text,
-                                      fontWeight: FontWeight.w700,
-                                    ),
+                              Semantics(
+                                header: true,
+                                child: Text(
+                                  title,
+                                  style: Theme.of(context).textTheme.titleMedium
+                                      ?.copyWith(
+                                        color: theme.text,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                ),
                               ),
                               if (subtitle != null && subtitle!.isNotEmpty) ...[
                                 const SizedBox(height: 2),

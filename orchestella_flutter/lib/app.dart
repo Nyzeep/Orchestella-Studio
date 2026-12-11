@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'data/repositories/workspace_repository.dart';
 import 'data/services/workspace_bridge_service.dart';
+import 'ui/core/glass/optical_glass_frame_gate.dart';
 import 'ui/core/glass/optical_glass_host.dart';
 import 'ui/core/glass/optical_glass_tier.dart';
 import 'ui/features/workstation/workstation_screen.dart';
@@ -12,12 +13,14 @@ class OrchestellaFlutterApp extends StatefulWidget {
     super.key,
     this.bridgeService,
     this.glassHostController,
+    this.glassCapPersistence,
     this.onResolvedDockGlassTier,
     this.previewWallpaperAsset,
   });
 
   final WorkspaceBridgeService? bridgeService;
   final OrchestellaGlassHostController? glassHostController;
+  final GlassDeviceCapPersistence? glassCapPersistence;
   final void Function(OpticalGlassResolution resolution)?
   onResolvedDockGlassTier;
   final String? previewWallpaperAsset;
@@ -36,7 +39,10 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
     _repository = WorkspaceRepository(
       bridge: widget.bridgeService ?? PigeonWorkspaceBridgeService(),
     );
-    _viewModel = WorkstationViewModel(repository: _repository);
+    _viewModel = WorkstationViewModel(
+      repository: _repository,
+      glassCapPersistence: widget.glassCapPersistence,
+    );
     _viewModel.initialize();
   }
 

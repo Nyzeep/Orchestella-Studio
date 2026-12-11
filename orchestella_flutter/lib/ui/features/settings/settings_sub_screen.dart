@@ -2,8 +2,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/backdrop/optical_dot_matrix_backdrop.dart';
-import '../../core/icons/orchestella_icon_assets.g.dart';
-import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
@@ -150,13 +148,16 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                         ),
                       ),
                       Expanded(
-                        child: Text(
-                          '系统与镜像源设置',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w700,
-                              ),
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            '系统与镜像源设置',
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
                         ),
                       ),
                     ],
@@ -180,32 +181,8 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                         message: _statusMessage!,
                                       )
                                     else
-                                      OpticalSurfaceCard(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 14,
-                                          vertical: 10,
-                                        ),
-                                        child: Row(
-                                          children: [
-                                            OrchestellaIcon(
-                                              OrchestellaIconAssets.icSymInfo,
-                                              size: 18,
-                                              color: theme.primary,
-                                            ),
-                                            const SizedBox(width: 10),
-                                            Expanded(
-                                              child: Text(
-                                                _statusMessage!,
-                                                style: Theme.of(context)
-                                                    .textTheme
-                                                    .bodySmall
-                                                    ?.copyWith(
-                                                      color: theme.text,
-                                                    ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
+                                      OpticalInfoBanner(
+                                        message: _statusMessage!,
                                       ),
                                     const SizedBox(height: 12),
                                   ],
@@ -352,6 +329,9 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           ),
                                         ),
                                         SwitchListTile(
+                                          key: const ValueKey(
+                                            'settings_switch_bell_haptic',
+                                          ),
                                           contentPadding: EdgeInsets.zero,
                                           title: const Text('终端响铃触觉反馈'),
                                           value: s.terminalBellHaptic,
@@ -360,6 +340,9 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           ),
                                         ),
                                         SwitchListTile(
+                                          key: const ValueKey(
+                                            'settings_switch_bell_flash',
+                                          ),
                                           contentPadding: EdgeInsets.zero,
                                           title: const Text('终端响铃视觉闪烁'),
                                           value: s.terminalBellFlash,
@@ -368,6 +351,9 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           ),
                                         ),
                                         SwitchListTile(
+                                          key: const ValueKey(
+                                            'settings_switch_uml_shm',
+                                          ),
                                           contentPadding: EdgeInsets.zero,
                                           title: const Text(
                                             'UML 共享内存 (SHM) 显示',
@@ -381,6 +367,9 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           ),
                                         ),
                                         SwitchListTile(
+                                          key: const ValueKey(
+                                            'settings_switch_clipboard_sync',
+                                          ),
                                           contentPadding: EdgeInsets.zero,
                                           title: const Text('桌面双向剪贴板同步'),
                                           value: s.desktopClipboardSync,
@@ -436,6 +425,9 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           ),
                                         ),
                                         SwitchListTile(
+                                          key: const ValueKey(
+                                            'settings_switch_accelerator_lane',
+                                          ),
                                           contentPadding: EdgeInsets.zero,
                                           title: const Text('启用加速车道实验开关'),
                                           value: s.acceleratorLaneEnabled,
@@ -475,7 +467,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           CrossAxisAlignment.start,
                                       children: [
                                         Text(
-                                          '工作台卡片显示控制（同步落盘）',
+                                          '工作台卡片显示与排序控制（同步落盘）',
                                           style: Theme.of(context)
                                               .textTheme
                                               .titleSmall
@@ -485,37 +477,155 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                               ),
                                         ),
                                         const SizedBox(height: 8),
-                                        Wrap(
-                                          spacing: 8,
-                                          runSpacing: 8,
+                                        Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
                                           children: [
-                                            for (final cardId
-                                                in s.dashboardCardOrder)
-                                              FilterChip(
-                                                key: ValueKey(
-                                                  'settings_dash_card_$cardId',
-                                                ),
-                                                label: Text(_cardLabel(cardId)),
-                                                selected: !s
-                                                    .dashboardHiddenCards
-                                                    .contains(cardId),
-                                                onSelected: (visible) {
-                                                  final hidden =
-                                                      List<String>.from(
-                                                        s.dashboardHiddenCards,
-                                                      );
-                                                  if (visible) {
-                                                    hidden.remove(cardId);
-                                                  } else if (!hidden.contains(
+                                            for (
+                                              var i = 0;
+                                              i < s.dashboardCardOrder.length;
+                                              i++
+                                            )
+                                              Builder(
+                                                builder: (context) {
+                                                  final cardId =
+                                                      s.dashboardCardOrder[i];
+                                                  final label = _cardLabel(
                                                     cardId,
-                                                  )) {
-                                                    hidden.add(cardId);
-                                                  }
-                                                  _save(
-                                                    _copy(
-                                                      s,
-                                                      dashboardHiddenCards:
-                                                          hidden,
+                                                  );
+                                                  return Padding(
+                                                    padding:
+                                                        const EdgeInsets.only(
+                                                          bottom: 6,
+                                                        ),
+                                                    child: Row(
+                                                      children: [
+                                                        Expanded(
+                                                          child: FilterChip(
+                                                            key: ValueKey(
+                                                              'settings_dash_card_$cardId',
+                                                            ),
+                                                            label: Text(label),
+                                                            selected: !s
+                                                                .dashboardHiddenCards
+                                                                .contains(
+                                                                  cardId,
+                                                                ),
+                                                            onSelected: (visible) {
+                                                              final hidden =
+                                                                  List<
+                                                                    String
+                                                                  >.from(
+                                                                    s.dashboardHiddenCards,
+                                                                  );
+                                                              if (visible) {
+                                                                hidden.remove(
+                                                                  cardId,
+                                                                );
+                                                              } else if (!hidden
+                                                                  .contains(
+                                                                    cardId,
+                                                                  )) {
+                                                                hidden.add(
+                                                                  cardId,
+                                                                );
+                                                              }
+                                                              _save(
+                                                                _copy(
+                                                                  s,
+                                                                  dashboardHiddenCards:
+                                                                      hidden,
+                                                                ),
+                                                              );
+                                                            },
+                                                          ),
+                                                        ),
+                                                        IconButton(
+                                                          key: ValueKey(
+                                                            'settings_dash_up_$cardId',
+                                                          ),
+                                                          tooltip: '上移 $label',
+                                                          constraints:
+                                                              const BoxConstraints(
+                                                                minWidth: 48,
+                                                                minHeight: 48,
+                                                              ),
+                                                          onPressed: i > 0
+                                                              ? () {
+                                                                  final next =
+                                                                      List<
+                                                                        String
+                                                                      >.from(
+                                                                        s.dashboardCardOrder,
+                                                                      );
+                                                                  final item =
+                                                                      next.removeAt(
+                                                                        i,
+                                                                      );
+                                                                  next.insert(
+                                                                    i - 1,
+                                                                    item,
+                                                                  );
+                                                                  _save(
+                                                                    _copy(
+                                                                      s,
+                                                                      dashboardCardOrder:
+                                                                          next,
+                                                                    ),
+                                                                  );
+                                                                }
+                                                              : null,
+                                                          icon: const Icon(
+                                                            Icons
+                                                                .arrow_upward_rounded,
+                                                            size: 18,
+                                                          ),
+                                                        ),
+                                                        IconButton(
+                                                          key: ValueKey(
+                                                            'settings_dash_down_$cardId',
+                                                          ),
+                                                          tooltip: '下移 $label',
+                                                          constraints:
+                                                              const BoxConstraints(
+                                                                minWidth: 48,
+                                                                minHeight: 48,
+                                                              ),
+                                                          onPressed:
+                                                              i <
+                                                                  s.dashboardCardOrder.length -
+                                                                      1
+                                                              ? () {
+                                                                  final next =
+                                                                      List<
+                                                                        String
+                                                                      >.from(
+                                                                        s.dashboardCardOrder,
+                                                                      );
+                                                                  final item =
+                                                                      next.removeAt(
+                                                                        i,
+                                                                      );
+                                                                  next.insert(
+                                                                    i + 1,
+                                                                    item,
+                                                                  );
+                                                                  _save(
+                                                                    _copy(
+                                                                      s,
+                                                                      dashboardCardOrder:
+                                                                          next,
+                                                                    ),
+                                                                  );
+                                                                }
+                                                              : null,
+                                                          icon: const Icon(
+                                                            Icons
+                                                                .arrow_downward_rounded,
+                                                            size: 18,
+                                                          ),
+                                                        ),
+                                                      ],
                                                     ),
                                                   );
                                                 },

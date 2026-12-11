@@ -205,13 +205,18 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '硬件与连接',
-                                style: Theme.of(context).textTheme.headlineSmall
-                                    ?.copyWith(
-                                      color: theme.text,
-                                      fontWeight: FontWeight.w700,
-                                    ),
+                              Semantics(
+                                header: true,
+                                child: Text(
+                                  '硬件与连接',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .headlineSmall
+                                      ?.copyWith(
+                                        color: theme.text,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                ),
                               ),
                               const SizedBox(height: 2),
                               Text(
@@ -271,28 +276,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           onDismiss: () => setState(() => _feedback = null),
                         )
                       else
-                        OpticalSurfaceCard(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icSymInfo,
-                                size: 18,
-                                color: theme.primary,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  _feedback!,
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(color: theme.text),
-                                ),
-                              ),
-                            ],
-                          ),
+                        OpticalInfoBanner(
+                          message: _feedback!,
+                          onDismiss: () => setState(() => _feedback = null),
                         ),
                     ],
                     const SizedBox(height: 12),
@@ -358,14 +344,19 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   OrchestellaIcon(
                     OrchestellaIconAssets.icSymMemory,
                     size: 18,
-                    color: theme.primary,
+                    color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    '宿主硬件基线',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: theme.text,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        '宿主硬件基线',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: theme.text,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -384,7 +375,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     decoration: BoxDecoration(
                       color: theme.surfaceRaised,
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: theme.rimBorder),
+                      border: Border.all(color: theme.controlBorder),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -414,6 +405,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           child: LinearProgressIndicator(
                             value: storageUsedRatio,
                             minHeight: 6,
+                            semanticsLabel: '应用存储占用比例',
+                            semanticsValue:
+                                '${(storageUsedRatio * 100).round()}%',
                             backgroundColor: theme.surface,
                             color: theme.primary,
                           ),
@@ -497,14 +491,19 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   OrchestellaIcon(
                     OrchestellaIconAssets.icOeEngine,
                     size: 18,
-                    color: theme.primary,
+                    color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    '虚拟化与运行引擎能力矩阵',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: theme.text,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        '虚拟化与运行引擎能力矩阵',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: theme.text,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -523,7 +522,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     border: Border.all(
                       color: engine.recommended
                           ? theme.primary.withValues(alpha: 0.45)
-                          : theme.rimBorder,
+                          : theme.controlBorder,
                     ),
                   ),
                   child: Column(
@@ -558,7 +557,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                               style: Theme.of(context).textTheme.labelSmall
                                   ?.copyWith(
                                     color: engine.available
-                                        ? theme.primary
+                                        ? theme.primaryOnContainer
                                         : theme.textDim,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -598,14 +597,19 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   OrchestellaIcon(
                     OrchestellaIconAssets.icOeSsh,
                     size: 18,
-                    color: theme.primary,
+                    color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    'SSH 连接配置（${_sshProfiles.length}）',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: theme.text,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        'SSH 连接配置（${_sshProfiles.length}）',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: theme.text,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -629,7 +633,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     decoration: BoxDecoration(
                       color: theme.surfaceRaised,
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: theme.rimBorder),
+                      border: Border.all(color: theme.controlBorder),
                     ),
                     child: Row(
                       children: [
@@ -647,7 +651,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                                 profile.cliCommand,
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(
-                                      color: theme.primary,
+                                      color: theme.primaryOnRaised,
                                       fontFamily: 'monospace',
                                     ),
                               ),
@@ -672,7 +676,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
                             icon: OrchestellaIcon(
                               OrchestellaIconAssets.icSymContentCopy,
                               size: 17,
-                              color: theme.primary,
+                              color: OpticalSurfaceCard.inkOnCard(
+                                context,
+                                theme.primary,
+                              ),
                             ),
                           ),
                         ),
@@ -700,75 +707,80 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   ),
                 ],
               const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  SizedBox(
-                    width: 160,
-                    child: TextField(
-                      key: const ValueKey('ssh_label_input'),
-                      controller: _sshLabelCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '名称（可选）',
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 150,
-                    child: TextField(
-                      key: const ValueKey('ssh_host_input'),
-                      controller: _sshHostCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '主机',
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 96,
-                    child: TextField(
-                      key: const ValueKey('ssh_port_input'),
-                      controller: _sshPortCtrl,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: '端口',
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 120,
-                    child: TextField(
-                      key: const ValueKey('ssh_user_input'),
-                      controller: _sshUserCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '用户名',
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                  ),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 48),
-                    child: FilledButton(
-                      key: const ValueKey('ssh_save_btn'),
-                      onPressed: _addSshProfile,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: theme.primary,
-                        foregroundColor: theme.onPrimary,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+              LayoutBuilder(
+                builder: (context, box) {
+                  final compactScale =
+                      box.maxWidth < 340 ||
+                      MediaQuery.textScalerOf(context).scale(1.0) >= 1.5;
+                  double fieldWidth(double preferred) =>
+                      compactScale ? box.maxWidth : preferred.clamp(0.0, box.maxWidth);
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      SizedBox(
+                        width: fieldWidth(170),
+                        child: TextField(
+                          key: const ValueKey('ssh_label_input'),
+                          controller: _sshLabelCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '名称（可选）',
+                            border: OutlineInputBorder(),
+                          ),
                         ),
                       ),
-                      child: const Text('保存 SSH'),
-                    ),
-                  ),
-                ],
+                      SizedBox(
+                        width: fieldWidth(160),
+                        child: TextField(
+                          key: const ValueKey('ssh_host_input'),
+                          controller: _sshHostCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '主机',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: fieldWidth(120),
+                        child: TextField(
+                          key: const ValueKey('ssh_port_input'),
+                          controller: _sshPortCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: '端口',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      SizedBox(
+                        width: fieldWidth(140),
+                        child: TextField(
+                          key: const ValueKey('ssh_user_input'),
+                          controller: _sshUserCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '用户名',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: FilledButton(
+                          key: const ValueKey('ssh_save_btn'),
+                          onPressed: _addSshProfile,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: theme.primary,
+                            foregroundColor: theme.onPrimary,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: const Text('保存 SSH'),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ],
           ),
@@ -792,13 +804,18 @@ class _HardwareScreenState extends State<HardwareScreen> {
               OrchestellaIcon(
                 OrchestellaIconAssets.icOePort,
                 size: 18,
-                color: theme.primary,
+                color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
               ),
               const SizedBox(width: 8),
-              Text(
-                '实例端口转发管理',
-                style: Theme.of(context).textTheme.titleSmall
-                    ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    '实例端口转发管理',
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+                  ),
+                ),
               ),
             ],
           ),
@@ -840,7 +857,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 decoration: BoxDecoration(
                   color: theme.surfaceRaised,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: theme.rimBorder),
+                  border: Border.all(color: theme.controlBorder),
                 ),
                 child: Row(
                   children: [
@@ -864,18 +881,21 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         ],
                       ),
                     ),
-                    Switch(
-                      value: rule.enabled,
-                      onChanged: rule.canToggle && _selectedInstanceId != null
-                          ? (v) async {
-                              await widget.viewModel.togglePortForward(
-                                _selectedInstanceId!,
-                                rule.id,
-                                v,
-                              );
-                              await _loadData();
-                            }
-                          : null,
+                    Semantics(
+                      label: '启用或停用端口转发 ${rule.hostPort} 到 ${rule.guestPort}',
+                      child: Switch(
+                        value: rule.enabled,
+                        onChanged: rule.canToggle && _selectedInstanceId != null
+                            ? (v) async {
+                                await widget.viewModel.togglePortForward(
+                                  _selectedInstanceId!,
+                                  rule.id,
+                                  v,
+                                );
+                                await _loadData();
+                              }
+                            : null,
+                      ),
                     ),
                     SizedBox(
                       width: 48,
@@ -903,64 +923,70 @@ class _HardwareScreenState extends State<HardwareScreen> {
               ),
             ],
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              SizedBox(
-                width: 140,
-                child: TextField(
-                  key: const ValueKey('hw_pf_host_input'),
-                  controller: _pfHostCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '宿主端口 (1024+)',
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 130,
-                child: TextField(
-                  key: const ValueKey('hw_pf_guest_input'),
-                  controller: _pfGuestCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Guest 端口',
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 160,
-                child: TextField(
-                  key: const ValueKey('hw_pf_desc_input'),
-                  controller: _pfDescCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '备注',
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: FilledButton(
-                  key: const ValueKey('hw_pf_add_btn'),
-                  onPressed: _addPortForward,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: theme.primary,
-                    foregroundColor: theme.onPrimary,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
+          LayoutBuilder(
+            builder: (context, box) {
+              final compactScale =
+                  box.maxWidth < 340 ||
+                  MediaQuery.textScalerOf(context).scale(1.0) >= 1.5;
+              double fieldWidth(double preferred) =>
+                  compactScale ? box.maxWidth : preferred.clamp(0.0, box.maxWidth);
+              return Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  SizedBox(
+                    width: fieldWidth(150),
+                    child: TextField(
+                      key: const ValueKey('hw_pf_host_input'),
+                      controller: _pfHostCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: '宿主端口 (1024+)',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
                   ),
-                  child: const Text('新增规则'),
-                ),
-              ),
-            ],
+                  SizedBox(
+                    width: fieldWidth(140),
+                    child: TextField(
+                      key: const ValueKey('hw_pf_guest_input'),
+                      controller: _pfGuestCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Guest 端口',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: fieldWidth(170),
+                    child: TextField(
+                      key: const ValueKey('hw_pf_desc_input'),
+                      controller: _pfDescCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '备注',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: FilledButton(
+                      key: const ValueKey('hw_pf_add_btn'),
+                      onPressed: _addPortForward,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: theme.primary,
+                        foregroundColor: theme.onPrimary,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Text('新增规则'),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -984,10 +1010,13 @@ class _HardwareScreenState extends State<HardwareScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            'VM 硬件调优与原生本地编辑器',
-            style: Theme.of(context).textTheme.titleSmall
-                ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+          Semantics(
+            header: true,
+            child: Text(
+              'VM 硬件调优与原生本地编辑器',
+              style: Theme.of(context).textTheme.titleSmall
+                  ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+            ),
           ),
           const SizedBox(height: 6),
           Text(
@@ -1003,7 +1032,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
               decoration: BoxDecoration(
                 color: theme.surfaceRaised,
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: theme.rimBorder),
+                border: Border.all(color: theme.controlBorder),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1100,7 +1129,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
   }
 }
 
-class _HardwareSectionPill extends StatelessWidget {
+class _HardwareSectionPill extends StatefulWidget {
   const _HardwareSectionPill({
     super.key,
     required this.label,
@@ -1113,32 +1142,54 @@ class _HardwareSectionPill extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_HardwareSectionPill> createState() => _HardwareSectionPillState();
+}
+
+class _HardwareSectionPillState extends State<_HardwareSectionPill> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : theme.surface,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : theme.surface,
         borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 48),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: selected
-                  ? theme.primary.withValues(alpha: 0.45)
-                  : theme.rimBorder,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: widget.onTap,
+          onFocusChange: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          focusColor: theme.focusRing.withValues(alpha: 0.14),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.45)
+                    : theme.controlBorder,
+                width: _focused ? 2.0 : 1.0,
+              ),
             ),
-          ),
-          child: Center(
-            widthFactor: 1.0,
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: selected ? theme.primary : theme.textDim,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            child: Center(
+              widthFactor: 1.0,
+              child: Text(
+                widget.label,
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: widget.selected
+                      ? theme.primaryOnContainer
+                      : theme.textDim,
+                  fontWeight: widget.selected
+                      ? FontWeight.w700
+                      : FontWeight.w500,
+                ),
               ),
             ),
           ),
@@ -1168,7 +1219,7 @@ class _MetricBadge extends StatelessWidget {
       decoration: BoxDecoration(
         color: theme.surfaceRaised,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: theme.rimBorder),
+        border: Border.all(color: theme.controlBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1189,7 +1240,7 @@ class _MetricBadge extends StatelessWidget {
           Text(
             sub,
             style: Theme.of(context).textTheme.labelSmall
-                ?.copyWith(color: theme.primary),
+                ?.copyWith(color: theme.primaryOnRaised),
           ),
         ],
       ),

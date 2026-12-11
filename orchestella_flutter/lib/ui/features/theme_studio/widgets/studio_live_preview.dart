@@ -270,17 +270,25 @@ class _StudioLivePreviewState extends State<StudioLivePreview> {
                       ),
                     ),
                   ),
-                  Switch(
-                    key: const ValueKey('studio_preview_switch'),
-                    value: _sampleSwitch,
-                    onChanged: (v) => setState(() => _sampleSwitch = v),
+                  Semantics(
+                    label: '示例开关',
+                    child: Switch(
+                      key: const ValueKey('studio_preview_switch'),
+                      value: _sampleSwitch,
+                      onChanged: (v) => setState(() => _sampleSwitch = v),
+                    ),
                   ),
                   SizedBox(
                     width: 150,
-                    child: Slider(
-                      key: const ValueKey('studio_preview_slider'),
-                      value: _sampleSlider,
-                      onChanged: (v) => setState(() => _sampleSlider = v),
+                    child: Semantics(
+                      label: '示例滑动条',
+                      child: Slider(
+                        key: const ValueKey('studio_preview_slider'),
+                        value: _sampleSlider,
+                        divisions: 20,
+                        semanticFormatterCallback: (v) => '${(v * 100).round()}%',
+                        onChanged: (v) => setState(() => _sampleSlider = v),
+                      ),
                     ),
                   ),
                   Text(
@@ -371,7 +379,12 @@ class _StudioLivePreviewState extends State<StudioLivePreview> {
                     ),
                     TextSpan(
                       text: ' ▌',
-                      style: TextStyle(color: theme.primary),
+                      style: TextStyle(
+                        color: OpticalThemeData.legibleOn(
+                          theme.primary,
+                          theme.terminalBg,
+                        ),
+                      ),
                     ),
                   ],
                 ),

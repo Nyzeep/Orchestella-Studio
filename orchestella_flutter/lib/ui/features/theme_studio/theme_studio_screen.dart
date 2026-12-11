@@ -5,6 +5,7 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/backdrop/optical_dot_matrix_backdrop.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
+import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../../core/theme/theme_catalog.dart';
@@ -66,22 +67,29 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     final result = await widget.viewModel.exportThemeJson();
     if (!mounted) return;
     _setFeedback('已导出主题配置 JSON（Schema v${result.schemaVersion}）');
-    await showDialog<void>(
+    await showOpticalDialog<void>(
       context: context,
       builder: (ctx) {
         final theme = widget.viewModel.opticalTheme;
         return AlertDialog(
           backgroundColor: theme.surface,
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: 24,
+          ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(22),
             side: BorderSide(color: theme.rimBorder),
           ),
-          title: Text(
-            '导出主题参数（v${result.schemaVersion}）',
-            style: TextStyle(color: theme.text, fontWeight: FontWeight.w700),
+          title: Semantics(
+            header: true,
+            child: Text(
+              '导出主题参数（v${result.schemaVersion}）',
+              style: TextStyle(color: theme.text, fontWeight: FontWeight.w700),
+            ),
           ),
-          content: SizedBox(
-            width: 360,
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
             child: SingleChildScrollView(
               child: SelectableText(
                 result.jsonPayload,
@@ -95,21 +103,30 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ),
           ),
           actions: [
-            TextButton(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: result.jsonPayload));
-                Navigator.of(ctx).pop();
-                _setFeedback('已复制主题 JSON 到剪贴板');
-              },
-              child: Text('复制', style: TextStyle(color: theme.primary)),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              style: FilledButton.styleFrom(
-                backgroundColor: theme.primary,
-                foregroundColor: theme.onPrimary,
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: result.jsonPayload));
+                  Navigator.of(ctx).pop();
+                  _setFeedback('已复制主题 JSON 到剪贴板');
+                },
+                child: Text(
+                  '复制',
+                  style: TextStyle(color: theme.primaryOnSurface),
+                ),
               ),
-              child: const Text('完成'),
+            ),
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                style: FilledButton.styleFrom(
+                  backgroundColor: theme.primary,
+                  foregroundColor: theme.onPrimary,
+                ),
+                child: const Text('完成'),
+              ),
             ),
           ],
         );
@@ -118,12 +135,9 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   }
 
   Future<void> _handleImportJson() async {
-    final submitted = await showDialog<String>(
+    final submitted = await showOpticalDialog<String>(
       context: context,
-      builder: (_) => OpticalTheme(
-        data: widget.viewModel.opticalTheme,
-        child: const _ImportThemeJsonDialog(),
-      ),
+      builder: (_) => const _ImportThemeJsonDialog(),
     );
     if (submitted == null || !mounted) return;
     final res = await widget.viewModel.importThemeJson(submitted);
@@ -142,15 +156,12 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     int slotIndex,
     CustomThemeSlotData? current,
   ) async {
-    final saved = await showDialog<CustomThemeSlotData>(
+    final saved = await showOpticalDialog<CustomThemeSlotData>(
       context: context,
-      builder: (_) => OpticalTheme(
-        data: widget.viewModel.opticalTheme,
-        child: CustomSlotEditorDialog(
-          slotIndex: slotIndex,
-          initialSlot: current,
-          fallbackTheme: widget.viewModel.opticalTheme,
-        ),
+      builder: (_) => CustomSlotEditorDialog(
+        slotIndex: slotIndex,
+        initialSlot: current,
+        fallbackTheme: widget.viewModel.opticalTheme,
       ),
     );
     if (saved != null && mounted) {
@@ -193,32 +204,38 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                       if (_statusMessage != null)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                          child: Container(
-                            key: const ValueKey('theme_studio_feedback_banner'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _statusIsError
-                                  ? theme.statusError.withValues(alpha: 0.14)
-                                  : theme.primaryContainer,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: _statusIsError
-                                    ? theme.statusError.withValues(alpha: 0.45)
-                                    : theme.primary.withValues(alpha: 0.35),
+                          child: Semantics(
+                            container: true,
+                            liveRegion: true,
+                            child: Container(
+                              key: const ValueKey('theme_studio_feedback_banner'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
                               ),
-                            ),
-                            child: Text(
-                              _statusMessage!,
-                              style: Theme.of(context).textTheme.bodySmall
-                                  ?.copyWith(
-                                    color: _statusIsError
-                                        ? theme.statusError
-                                        : theme.text,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                              decoration: BoxDecoration(
+                                color: _statusIsError
+                                    ? theme.statusError.withValues(alpha: 0.14)
+                                    : theme.primaryContainer,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: _statusIsError
+                                      ? theme.statusError.withValues(
+                                          alpha: 0.45,
+                                        )
+                                      : theme.primary.withValues(alpha: 0.35),
+                                ),
+                              ),
+                              child: Text(
+                                _statusMessage!,
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: _statusIsError
+                                          ? theme.statusError
+                                          : theme.primaryOnContainer,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
                             ),
                           ),
                         ),
@@ -300,11 +317,14 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  '主题与材质工作室',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    color: theme.text,
-                    fontWeight: FontWeight.w700,
+                Semantics(
+                  header: true,
+                  child: Text(
+                    '主题与材质工作室',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: theme.text,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
                 Text(
@@ -315,19 +335,17 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
               ],
             ),
           ),
-          Tooltip(
-            message: '打开完整系统设置（旧版退路）',
-            child: SizedBox(
-              width: 48,
-              height: 48,
-              child: IconButton(
-                key: const ValueKey('theme_studio_legacy_settings_btn'),
-                onPressed: () => vm.openLegacyRoute('config'),
-                icon: OrchestellaIcon(
-                  OrchestellaIconAssets.icSymSettings,
-                  size: 20,
-                  color: theme.text,
-                ),
+          SizedBox(
+            width: 48,
+            height: 48,
+            child: IconButton(
+              key: const ValueKey('theme_studio_legacy_settings_btn'),
+              tooltip: '打开完整系统设置（旧版退路）',
+              onPressed: () => vm.openLegacyRoute('config'),
+              icon: OrchestellaIcon(
+                OrchestellaIconAssets.icSymSettings,
+                size: 20,
+                color: theme.text,
               ),
             ),
           ),
@@ -454,38 +472,40 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
               const SizedBox(height: 10),
               Divider(height: 1, color: theme.divider),
               const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'OLED 纯黑模式',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: theme.isDark
-                                    ? theme.text
-                                    : theme.textDim,
-                                fontWeight: FontWeight.w600,
-                              ),
-                        ),
-                        Text(
-                          theme.isDark
-                              ? '将页面背景压至纯黑 #000000，仅保留光学高光边'
-                              : '仅在深色模式下生效',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(color: theme.textDim),
-                        ),
-                      ],
+              MergeSemantics(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'OLED 纯黑模式',
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(
+                                  color: theme.isDark
+                                      ? theme.text
+                                      : theme.textDim,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          Text(
+                            theme.isDark
+                                ? '将页面背景压至纯黑 #000000，仅保留光学高光边'
+                                : '仅在深色模式下生效',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(color: theme.textDim),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Switch(
-                    key: const ValueKey('studio_pure_black_switch'),
-                    value: theme.pureBlack,
-                    onChanged: theme.isDark ? vm.setPureBlack : null,
-                  ),
-                ],
+                    Switch(
+                      key: const ValueKey('studio_pure_black_switch'),
+                      value: theme.pureBlack,
+                      onChanged: theme.isDark ? vm.setPureBlack : null,
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -514,7 +534,8 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
         const SizedBox(height: 8),
         LayoutBuilder(
           builder: (context, constraints) {
-            final twoCols = constraints.maxWidth >= 340;
+            final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+            final twoCols = constraints.maxWidth >= 380 && textScale < 1.5;
             final cardWidth = twoCols
                 ? (constraints.maxWidth - 10) / 2
                 : constraints.maxWidth;
@@ -603,7 +624,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                         ? '跟随主题'
                         : '#${(customAccent & 0x00FFFFFF).toRadixString(16).toUpperCase().padLeft(6, '0')}',
                     style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: theme.primary,
+                      color: theme.primaryOnSurface,
                       fontFamily: 'monospace',
                     ),
                   ),
@@ -709,19 +730,56 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                   Text(
                     '$opacityPct%',
                     style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: theme.primary,
+                      color: theme.primaryOnSurface,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
               ),
-              Slider(
-                key: const ValueKey('studio_surface_opacity_slider'),
-                value: opacityPct.toDouble().clamp(55, 100),
-                min: 55,
-                max: 100,
-                divisions: 45,
-                onChanged: (v) => vm.setSurfaceOpacityPercent(v.round()),
+              Row(
+                children: [
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      tooltip: '降低表面不透明度',
+                      onPressed: opacityPct > 55
+                          ? () => vm.setSurfaceOpacityPercent(
+                              (opacityPct - 5).clamp(55, 100),
+                            )
+                          : null,
+                      icon: Icon(Icons.remove_rounded, color: theme.text),
+                    ),
+                  ),
+                  Expanded(
+                    child: Semantics(
+                      label: '卡片表面不透明度',
+                      child: Slider(
+                        key: const ValueKey('studio_surface_opacity_slider'),
+                        value: opacityPct.toDouble().clamp(55, 100),
+                        min: 55,
+                        max: 100,
+                        divisions: 45,
+                        semanticFormatterCallback: (v) => '${v.round()}%',
+                        onChanged: (v) =>
+                            vm.setSurfaceOpacityPercent(v.round()),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      tooltip: '提高表面不透明度',
+                      onPressed: opacityPct < 100
+                          ? () => vm.setSurfaceOpacityPercent(
+                              (opacityPct + 5).clamp(55, 100),
+                            )
+                          : null,
+                      icon: Icon(Icons.add_rounded, color: theme.text),
+                    ),
+                  ),
+                ],
               ),
               Divider(height: 18, color: theme.divider),
               Text(
@@ -768,34 +826,36 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                 ],
               ),
               Divider(height: 20, color: theme.divider),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '终端光标闪烁',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w600,
-                              ),
-                        ),
-                        Text(
-                          '同步写入 orchestella_settings · 即时作用于原生终端',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(color: theme.textDim),
-                        ),
-                      ],
+              MergeSemantics(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '终端光标闪烁',
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          Text(
+                            '同步写入 orchestella_settings · 即时作用于原生终端',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(color: theme.textDim),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Switch(
-                    key: const ValueKey('studio_cursor_blink_switch'),
-                    value: cursorBlink,
-                    onChanged: vm.setCursorBlink,
-                  ),
-                ],
+                    Switch(
+                      key: const ValueKey('studio_cursor_blink_switch'),
+                      value: cursorBlink,
+                      onChanged: vm.setCursorBlink,
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -924,18 +984,56 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                   Text(
                     '$scrimPct%',
                     style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: theme.primary,
+                      color: theme.primaryOnSurface,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
               ),
-              Slider(
-                key: const ValueKey('studio_scrim_slider'),
-                value: theme.terminalScrimAlpha.toDouble(),
-                min: 64,
-                max: 240,
-                onChanged: (v) => vm.setTerminalScrimAlpha(v.round()),
+              Row(
+                children: [
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      tooltip: '降低壁纸压暗',
+                      onPressed: theme.terminalScrimAlpha > 64
+                          ? () => vm.setTerminalScrimAlpha(
+                              (theme.terminalScrimAlpha - 16).clamp(64, 240),
+                            )
+                          : null,
+                      icon: Icon(Icons.remove_rounded, color: theme.text),
+                    ),
+                  ),
+                  Expanded(
+                    child: Semantics(
+                      label: '壁纸对比保护压暗',
+                      child: Slider(
+                        key: const ValueKey('studio_scrim_slider'),
+                        value: theme.terminalScrimAlpha.toDouble(),
+                        min: 64,
+                        max: 240,
+                        divisions: 22,
+                        semanticFormatterCallback: (v) =>
+                            '${((v / 255.0) * 100).round()}%',
+                        onChanged: (v) => vm.setTerminalScrimAlpha(v.round()),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      tooltip: '提高壁纸压暗',
+                      onPressed: theme.terminalScrimAlpha < 240
+                          ? () => vm.setTerminalScrimAlpha(
+                              (theme.terminalScrimAlpha + 16).clamp(64, 240),
+                            )
+                          : null,
+                      icon: Icon(Icons.add_rounded, color: theme.text),
+                    ),
+                  ),
+                ],
               ),
               Row(
                 children: [
@@ -951,18 +1049,56 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                   Text(
                     '${vm.wallpaperBlurSigma.toStringAsFixed(1)} px',
                     style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: theme.primary,
+                      color: theme.primaryOnSurface,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
               ),
-              Slider(
-                key: const ValueKey('studio_blur_slider'),
-                value: vm.wallpaperBlurSigma,
-                min: 0,
-                max: 16,
-                onChanged: vm.setWallpaperBlurSigma,
+              Row(
+                children: [
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      tooltip: '减少背景模糊',
+                      onPressed: vm.wallpaperBlurSigma > 0
+                          ? () => vm.setWallpaperBlurSigma(
+                              (vm.wallpaperBlurSigma - 1.0).clamp(0.0, 16.0),
+                            )
+                          : null,
+                      icon: Icon(Icons.remove_rounded, color: theme.text),
+                    ),
+                  ),
+                  Expanded(
+                    child: Semantics(
+                      label: '背景柔化模糊',
+                      child: Slider(
+                        key: const ValueKey('studio_blur_slider'),
+                        value: vm.wallpaperBlurSigma,
+                        min: 0,
+                        max: 16,
+                        divisions: 32,
+                        semanticFormatterCallback: (v) =>
+                            '${v.toStringAsFixed(1)} px',
+                        onChanged: vm.setWallpaperBlurSigma,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      tooltip: '增加背景模糊',
+                      onPressed: vm.wallpaperBlurSigma < 16
+                          ? () => vm.setWallpaperBlurSigma(
+                              (vm.wallpaperBlurSigma + 1.0).clamp(0.0, 16.0),
+                            )
+                          : null,
+                      icon: Icon(Icons.add_rounded, color: theme.text),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -1002,7 +1138,9 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             children: [
               LayoutBuilder(
                 builder: (context, constraints) {
-                  final compactRow = constraints.maxWidth >= 330;
+              final compactRow =
+                      constraints.maxWidth >= 330 &&
+                      MediaQuery.textScalerOf(context).scale(1.0) < 1.5;
                   final presetPill = Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 11,
@@ -1016,12 +1154,14 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Container(
-                          width: 9,
-                          height: 9,
-                          decoration: BoxDecoration(
-                            color: theme.primary,
-                            shape: BoxShape.circle,
+                        ExcludeSemantics(
+                          child: Container(
+                            width: 9,
+                            height: 9,
+                            decoration: BoxDecoration(
+                              color: theme.primary,
+                              shape: BoxShape.circle,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 7),
@@ -1033,25 +1173,27 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                                   color: theme.text,
                                   fontWeight: FontWeight.w700,
                                 ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            softWrap: true,
                           ),
                         ),
                       ],
                     ),
                   );
                   final importBtn = ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 44),
+                    constraints: const BoxConstraints(
+                      minHeight: 48,
+                      minWidth: 48,
+                    ),
                     child: OutlinedButton(
                       key: const ValueKey('theme_studio_import_btn'),
                       onPressed: _handleImportJson,
                       style: OutlinedButton.styleFrom(
                         foregroundColor: theme.text,
                         backgroundColor: theme.surfaceRaised,
-                        side: BorderSide(color: theme.rimBorder),
+                        side: BorderSide(color: theme.controlBorder),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
+                          horizontal: 12,
+                          vertical: 10,
                         ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(13),
@@ -1072,17 +1214,20 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                     ),
                   );
                   final exportBtn = ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 44),
+                    constraints: const BoxConstraints(
+                      minHeight: 48,
+                      minWidth: 48,
+                    ),
                     child: OutlinedButton(
                       key: const ValueKey('theme_studio_export_btn'),
                       onPressed: _handleExportJson,
                       style: OutlinedButton.styleFrom(
                         foregroundColor: theme.text,
                         backgroundColor: theme.surfaceRaised,
-                        side: BorderSide(color: theme.rimBorder),
+                        side: BorderSide(color: theme.controlBorder),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
+                          horizontal: 12,
+                          vertical: 10,
                         ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(13),
@@ -1178,64 +1323,68 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           child: Column(
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '弹性状态动效',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w600,
-                              ),
-                        ),
-                        Text(
-                          '运行态呼吸边缘、绕形光弧与可打断抽屉过渡',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(color: theme.textDim),
-                        ),
-                      ],
+              MergeSemantics(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '弹性状态动效',
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          Text(
+                            '运行态呼吸边缘、绕形光弧与可打断抽屉过渡',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(color: theme.textDim),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Switch(
-                    key: const ValueKey('studio_elastic_motion_switch'),
-                    value: vm.elasticMotionEnabled,
-                    onChanged: vm.setElasticMotionEnabled,
-                  ),
-                ],
+                    Switch(
+                      key: const ValueKey('studio_elastic_motion_switch'),
+                      value: vm.elasticMotionEnabled,
+                      onChanged: vm.setElasticMotionEnabled,
+                    ),
+                  ],
+                ),
               ),
               Divider(height: 16, color: theme.divider),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '控件折射（GPU Shader）',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontWeight: FontWeight.w600,
-                              ),
-                        ),
-                        Text(
-                          '为悬浮底栏启用 Impeller SDF 边缘折射与色散',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(color: theme.textDim),
-                        ),
-                      ],
+              MergeSemantics(
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '控件折射（GPU Shader）',
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(
+                                  color: theme.text,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          Text(
+                            '为悬浮底栏启用 Impeller SDF 边缘折射与色散',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(color: theme.textDim),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Switch(
-                    key: const ValueKey('studio_gpu_refraction_switch'),
-                    value: vm.gpuRefractionEnabled,
-                    onChanged: vm.setGpuRefractionEnabled,
-                  ),
-                ],
+                    Switch(
+                      key: const ValueKey('studio_gpu_refraction_switch'),
+                      value: vm.gpuRefractionEnabled,
+                      onChanged: vm.setGpuRefractionEnabled,
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1266,27 +1415,30 @@ class _SectionHeading extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Row(
-      children: [
-        Expanded(
-          child: Text(
-            title,
-            style: Theme.of(context).textTheme.labelLarge
-                ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+    return Semantics(
+      header: true,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              style: Theme.of(context).textTheme.labelLarge
+                  ?.copyWith(color: theme.text, fontWeight: FontWeight.w700),
+            ),
           ),
-        ),
-        if (trailing != null)
-          Text(
-            trailing!,
-            style: Theme.of(context).textTheme.labelSmall
-                ?.copyWith(color: theme.textDim),
-          ),
-      ],
+          if (trailing != null)
+            Text(
+              trailing!,
+              style: Theme.of(context).textTheme.labelSmall
+                  ?.copyWith(color: theme.textDim),
+            ),
+        ],
+      ),
     );
   }
 }
 
-class _StudioSegmentChip extends StatelessWidget {
+class _StudioSegmentChip extends StatefulWidget {
   const _StudioSegmentChip({
     super.key,
     required this.label,
@@ -1299,31 +1451,49 @@ class _StudioSegmentChip extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_StudioSegmentChip> createState() => _StudioSegmentChipState();
+}
+
+class _StudioSegmentChipState extends State<_StudioSegmentChip> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : Colors.transparent,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        onTap: onTap,
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      inMutuallyExclusiveGroup: true,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : Colors.transparent,
         borderRadius: BorderRadius.circular(14),
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 40),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: selected
-                  ? theme.primary.withValues(alpha: 0.40)
-                  : Colors.transparent,
+        child: InkWell(
+          onTap: widget.onTap,
+          onFocusChange: (f) => setState(() => _focused = f),
+          borderRadius: BorderRadius.circular(14),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.40)
+                    : Colors.transparent,
+                width: _focused ? 2.0 : 1.0,
+              ),
             ),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: selected ? theme.primary : theme.textDim,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            alignment: Alignment.center,
+            child: Text(
+              widget.label,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: widget.selected
+                    ? theme.primaryOnContainer
+                    : theme.textDim,
+                fontWeight: widget.selected ? FontWeight.w700 : FontWeight.w500,
+              ),
             ),
           ),
         ),
@@ -1332,7 +1502,7 @@ class _StudioSegmentChip extends StatelessWidget {
   }
 }
 
-class _GlassTierSegment extends StatelessWidget {
+class _GlassTierSegment extends StatefulWidget {
   const _GlassTierSegment({
     super.key,
     required this.label,
@@ -1345,32 +1515,50 @@ class _GlassTierSegment extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_GlassTierSegment> createState() => _GlassTierSegmentState();
+}
+
+class _GlassTierSegmentState extends State<_GlassTierSegment> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : Colors.transparent,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        onTap: onTap,
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      inMutuallyExclusiveGroup: true,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : Colors.transparent,
         borderRadius: BorderRadius.circular(12),
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 44),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected
-                  ? theme.primary.withValues(alpha: 0.45)
-                  : Colors.transparent,
+        child: InkWell(
+          onTap: widget.onTap,
+          onFocusChange: (f) => setState(() => _focused = f),
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.45)
+                    : Colors.transparent,
+                width: _focused ? 2.0 : 1.0,
+              ),
             ),
-          ),
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: selected ? theme.primary : theme.textDim,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            child: Text(
+              widget.label,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: widget.selected
+                    ? theme.primaryOnContainer
+                    : theme.textDim,
+                fontWeight: widget.selected ? FontWeight.w700 : FontWeight.w500,
+              ),
+              textAlign: TextAlign.center,
             ),
-            textAlign: TextAlign.center,
           ),
         ),
       ),
@@ -1437,7 +1625,7 @@ class _AccentSwatchButton extends StatelessWidget {
               color: color,
               shape: BoxShape.circle,
               border: Border.all(
-                color: selected ? theme.text : theme.rimBorder,
+                color: selected ? theme.text : theme.controlBorder,
                 width: selected ? 2.5 : 1,
               ),
             ),
@@ -1449,7 +1637,7 @@ class _AccentSwatchButton extends StatelessWidget {
   }
 }
 
-class _ModeOptionChip extends StatelessWidget {
+class _ModeOptionChip extends StatefulWidget {
   const _ModeOptionChip({
     super.key,
     required this.label,
@@ -1462,30 +1650,45 @@ class _ModeOptionChip extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_ModeOptionChip> createState() => _ModeOptionChipState();
+}
+
+class _ModeOptionChipState extends State<_ModeOptionChip> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : theme.surfaceRaised,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        onTap: onTap,
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : theme.surfaceRaised,
         borderRadius: BorderRadius.circular(12),
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 42),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected
-                  ? theme.primary.withValues(alpha: 0.50)
-                  : theme.rimBorder,
+        child: InkWell(
+          onTap: widget.onTap,
+          onFocusChange: (f) => setState(() => _focused = f),
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.50)
+                    : theme.controlBorder,
+                width: _focused ? 2.0 : 1.0,
+              ),
             ),
-          ),
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: selected ? theme.primary : theme.text,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            child: Text(
+              widget.label,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: widget.selected ? theme.primaryOnContainer : theme.text,
+                fontWeight: widget.selected ? FontWeight.w700 : FontWeight.w500,
+              ),
             ),
           ),
         ),
@@ -1494,7 +1697,7 @@ class _ModeOptionChip extends StatelessWidget {
   }
 }
 
-class _MascotFeaturedCard extends StatelessWidget {
+class _MascotFeaturedCard extends StatefulWidget {
   const _MascotFeaturedCard({
     required this.group,
     required this.selected,
@@ -1506,79 +1709,93 @@ class _MascotFeaturedCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_MascotFeaturedCard> createState() => _MascotFeaturedCardState();
+}
+
+class _MascotFeaturedCardState extends State<_MascotFeaturedCard> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        key: const ValueKey('preset_family_mascot'),
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(theme.cornerRadius),
-        child: OpticalSurfaceCard(
-          emphasized: selected,
-          heroHighlight: selected,
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(14),
-                child: Image.asset(
-                  OrchestellaIconAssets.mascotOriginal,
-                  width: 58,
-                  height: 58,
-                  fit: BoxFit.cover,
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: OpticalSurfaceCard(
+        emphasized: widget.selected,
+        heroHighlight: widget.selected,
+        focused: _focused,
+        padding: EdgeInsets.zero,
+        child: InkWell(
+          key: const ValueKey('preset_family_mascot'),
+          onTap: widget.onTap,
+          onFocusChange: (f) => setState(() => _focused = f),
+          borderRadius: BorderRadius.circular(theme.cornerRadius),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.asset(
+                    OrchestellaIconAssets.mascotOriginal,
+                    width: 58,
+                    height: 58,
+                    fit: BoxFit.cover,
+                    excludeFromSemantics: true,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            group.title,
-                            style: Theme.of(context).textTheme.titleSmall
-                                ?.copyWith(
-                                  color: theme.text,
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              widget.group.title,
+                              style: Theme.of(context).textTheme.titleSmall
+                                  ?.copyWith(
+                                    color: theme.text,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                            ),
+                          ),
+                          if (widget.selected)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.primary,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '当前使用',
+                                style: TextStyle(
+                                  color: theme.onPrimary,
+                                  fontSize: 10.5,
                                   fontWeight: FontWeight.w700,
                                 ),
-                          ),
-                        ),
-                        if (selected)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: theme.primary,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              '当前使用',
-                              style: TextStyle(
-                                color: theme.onPrimary,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
                               ),
                             ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Orchestella 标志性淡紫工控配色（亮白 / 暗紫独立调校）',
-                      style: Theme.of(context).textTheme.bodySmall
-                          ?.copyWith(color: theme.textDim),
-                    ),
-                    const SizedBox(height: 8),
-                    _PaletteStripBar(colors: group.theme.stripColors),
-                  ],
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Orchestella 标志性淡紫工控配色（亮白 / 暗紫独立调校）',
+                        style: Theme.of(context).textTheme.bodySmall
+                            ?.copyWith(color: theme.textDim),
+                      ),
+                      const SizedBox(height: 8),
+                      _PaletteStripBar(colors: widget.group.theme.stripColors),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1586,7 +1803,7 @@ class _MascotFeaturedCard extends StatelessWidget {
   }
 }
 
-class _PresetFamilyCard extends StatelessWidget {
+class _PresetFamilyCard extends StatefulWidget {
   const _PresetFamilyCard({
     super.key,
     required this.group,
@@ -1599,53 +1816,69 @@ class _PresetFamilyCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_PresetFamilyCard> createState() => _PresetFamilyCardState();
+}
+
+class _PresetFamilyCardState extends State<_PresetFamilyCard> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : theme.surface,
         borderRadius: BorderRadius.circular(16),
-        child: Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: selected ? theme.primaryContainer : theme.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: selected
-                  ? theme.primary.withValues(alpha: 0.65)
-                  : theme.rimBorder,
-              width: selected ? 1.5 : 1.0,
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      group.title,
-                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                        color: theme.text,
-                        fontWeight: FontWeight.w700,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (selected)
-                    Icon(
-                      Icons.check_circle_rounded,
-                      size: 16,
-                      color: theme.primary,
-                    ),
-                ],
+        child: InkWell(
+          onTap: widget.onTap,
+          onFocusChange: (f) => setState(() => _focused = f),
+          borderRadius: BorderRadius.circular(16),
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.65)
+                    : theme.controlBorder,
+                width: _focused ? 2.0 : (widget.selected ? 1.5 : 1.0),
               ),
-              const SizedBox(height: 8),
-              _PaletteStripBar(colors: group.theme.stripColors),
-            ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.group.title,
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(
+                              color: widget.selected
+                                  ? theme.primaryOnContainer
+                                  : theme.text,
+                              fontWeight: FontWeight.w700,
+                            ),
+                        softWrap: true,
+                      ),
+                    ),
+                    if (widget.selected)
+                      Icon(
+                        Icons.check_circle_rounded,
+                        size: 16,
+                        color: theme.primaryOnContainer,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _PaletteStripBar(colors: widget.group.theme.stripColors),
+              ],
+            ),
           ),
         ),
       ),
@@ -1683,7 +1916,7 @@ class _PaletteStripBar extends StatelessWidget {
   }
 }
 
-class _CustomSlotRow extends StatelessWidget {
+class _CustomSlotRow extends StatefulWidget {
   const _CustomSlotRow({
     required this.slotIndex,
     required this.slot,
@@ -1701,74 +1934,129 @@ class _CustomSlotRow extends StatelessWidget {
   final VoidCallback onClear;
 
   @override
+  State<_CustomSlotRow> createState() => _CustomSlotRowState();
+}
+
+class _CustomSlotRowState extends State<_CustomSlotRow> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
+    final slot = widget.slot;
     final configured = slot != null;
-    return Row(
-      children: [
-        Expanded(
-          child: InkWell(
-            onTap: configured ? onApply : onEdit,
-            borderRadius: BorderRadius.circular(10),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
+    final primaryAction = Semantics(
+      button: true,
+      selected: widget.selected,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: configured ? widget.onApply : widget.onEdit,
+          onFocusChange: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          borderRadius: BorderRadius.circular(10),
+          focusColor: theme.focusRing.withValues(alpha: 0.14),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: _focused
+                  ? Border.all(color: theme.focusRing, width: 2.0)
+                  : null,
+            ),
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      slot?.name ?? '自定义槽位 ${widget.slotIndex + 1}（未配置）',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: configured ? theme.text : theme.textDim,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (widget.selected)
                       Text(
-                        slot?.name ?? '自定义槽位 ${slotIndex + 1}（未配置）',
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: configured ? theme.text : theme.textDim,
-                          fontWeight: FontWeight.w600,
+                        '· 当前',
+                        style: TextStyle(
+                          color: theme.primaryOnSurface,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
-                      if (selected) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          '· 当前',
-                          style: TextStyle(
-                            color: theme.primary,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
+                  ],
+                ),
+                if (configured) ...[
+                  const SizedBox(height: 6),
+                  _PaletteStripBar(
+                    colors: [
+                      Color(slot.backgroundArgb),
+                      Color(slot.surfaceArgb),
+                      Color(slot.primaryArgb),
+                      Color(slot.accentArgb),
                     ],
                   ),
-                  if (configured) ...[
-                    const SizedBox(height: 6),
-                    _PaletteStripBar(
-                      colors: [
-                        Color(slot!.backgroundArgb),
-                        Color(slot!.surfaceArgb),
-                        Color(slot!.primaryArgb),
-                        Color(slot!.accentArgb),
-                      ],
-                    ),
-                  ],
                 ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    final trailingActions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+          child: TextButton(
+            key: ValueKey('custom_slot_edit_${widget.slotIndex}'),
+            onPressed: widget.onEdit,
+            child: Text(
+              configured ? '编辑' : '新建',
+              style: TextStyle(color: theme.primaryOnSurface),
+            ),
+          ),
+        ),
+        if (configured)
+          SizedBox(
+            width: 48,
+            height: 48,
+            child: IconButton(
+              tooltip: '清空槽位',
+              onPressed: widget.onClear,
+              icon: OrchestellaIcon(
+                OrchestellaIconAssets.icSymDelete,
+                size: 18,
+                color: theme.textDim,
               ),
             ),
           ),
-        ),
-        TextButton(
-          key: ValueKey('custom_slot_edit_$slotIndex'),
-          onPressed: onEdit,
-          child: Text(configured ? '编辑' : '新建'),
-        ),
-        if (configured)
-          IconButton(
-            tooltip: '清空槽位',
-            onPressed: onClear,
-            icon: OrchestellaIcon(
-              OrchestellaIconAssets.icSymDelete,
-              size: 18,
-              color: theme.textDim,
-            ),
-          ),
       ],
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final stackVert =
+            box.maxWidth < 340 ||
+            MediaQuery.textScalerOf(context).scale(1.0) >= 1.5;
+        if (stackVert) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [primaryAction, trailingActions],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: primaryAction),
+            trailingActions,
+          ],
+        );
+      },
     );
   }
 }
@@ -1794,16 +2082,20 @@ class _ImportThemeJsonDialogState extends State<_ImportThemeJsonDialog> {
     final theme = OpticalTheme.of(context);
     return AlertDialog(
       backgroundColor: theme.surface,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(22),
         side: BorderSide(color: theme.rimBorder),
       ),
-      title: Text(
-        '导入主题参数（JSON）',
-        style: TextStyle(color: theme.text, fontWeight: FontWeight.w700),
+      title: Semantics(
+        header: true,
+        child: Text(
+          '导入主题参数（JSON）',
+          style: TextStyle(color: theme.text, fontWeight: FontWeight.w700),
+        ),
       ),
-      content: SizedBox(
-        width: 360,
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
         child: TextField(
           key: const ValueKey('theme_import_json_field'),
           controller: _controller,
@@ -1823,18 +2115,24 @@ class _ImportThemeJsonDialogState extends State<_ImportThemeJsonDialog> {
         ),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text('取消', style: TextStyle(color: theme.textDim)),
-        ),
-        FilledButton(
-          key: const ValueKey('theme_import_confirm_btn'),
-          onPressed: () => Navigator.of(context).pop(_controller.text),
-          style: FilledButton.styleFrom(
-            backgroundColor: theme.primary,
-            foregroundColor: theme.onPrimary,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text('取消', style: TextStyle(color: theme.textDim)),
           ),
-          child: const Text('校验并导入'),
+        ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48),
+          child: FilledButton(
+            key: const ValueKey('theme_import_confirm_btn'),
+            onPressed: () => Navigator.of(context).pop(_controller.text),
+            style: FilledButton.styleFrom(
+              backgroundColor: theme.primary,
+              foregroundColor: theme.onPrimary,
+            ),
+            child: const Text('校验并导入'),
+          ),
         ),
       ],
     );

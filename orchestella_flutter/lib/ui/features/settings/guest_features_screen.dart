@@ -5,6 +5,7 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/backdrop/optical_dot_matrix_backdrop.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
+import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
@@ -93,13 +94,16 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              '访客增强特性',
-                              style: Theme.of(context).textTheme.titleMedium
-                                  ?.copyWith(
-                                    color: theme.text,
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                '访客增强特性',
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(
+                                      color: theme.text,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                              ),
                             ),
                             if (data != null)
                               Text(
@@ -125,19 +129,7 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
                                   if (_feedback != null) ...[
-                                    OpticalSurfaceCard(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                        vertical: 10,
-                                      ),
-                                      child: Text(
-                                        _feedback!,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(color: theme.primary),
-                                      ),
-                                    ),
+                                    OpticalInfoBanner(message: _feedback!),
                                     const SizedBox(height: 12),
                                   ],
                                   OpticalSurfaceCard(
@@ -167,12 +159,14 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                               12,
                                             ),
                                           ),
-                                          child: SelectableText(
-                                            data.toolchainCommand,
-                                            style: TextStyle(
-                                              fontFamily: 'monospace',
-                                              color: theme.terminalFg,
-                                              fontSize: 12.5,
+                                          child: SelectionArea(
+                                            child: Text(
+                                              data.toolchainCommand,
+                                              style: TextStyle(
+                                                fontFamily: 'monospace',
+                                                color: theme.terminalFg,
+                                                fontSize: 12.5,
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -304,7 +298,8 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                       .labelSmall
                                                       ?.copyWith(
                                                         color: item.available
-                                                            ? theme.primary
+                                                            ? theme
+                                                                  .primaryOnContainer
                                                             : theme.textDim,
                                                       ),
                                                 ),

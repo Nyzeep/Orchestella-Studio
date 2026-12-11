@@ -145,13 +145,16 @@ class _DistrosScreenState extends State<DistrosScreen> {
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              '发行版目录',
-                              style: Theme.of(context).textTheme.headlineSmall
-                                  ?.copyWith(
-                                    color: theme.text,
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                '发行版目录',
+                                style: Theme.of(context).textTheme.headlineSmall
+                                    ?.copyWith(
+                                      color: theme.text,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                              ),
                             ),
                             const SizedBox(height: 2),
                             Text(
@@ -199,9 +202,12 @@ class _DistrosScreenState extends State<DistrosScreen> {
                             if (!_loading &&
                                 (_entries.isEmpty ||
                                     _entries.any((entry) => !entry.creatable)))
-                              OutlinedButton(
-                                onPressed: _loadCatalog,
-                                child: const Text('重新检查'),
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(minHeight: 48),
+                                child: OutlinedButton(
+                                  onPressed: _loadCatalog,
+                                  child: const Text('重新检查'),
+                                ),
                               ),
                             if (!_loading &&
                                 _entries.any((entry) => entry.creatable))
@@ -253,10 +259,17 @@ class _DistrosScreenState extends State<DistrosScreen> {
                               ),
                               filled: true,
                               fillColor: theme.surfaceRaised,
-                              isDense: true,
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide(color: theme.rimBorder),
+                                borderSide: BorderSide(
+                                  color: theme.controlBorder,
+                                ),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide(
+                                  color: theme.controlBorder,
+                                ),
                               ),
                             ),
                           ),
@@ -311,28 +324,9 @@ class _DistrosScreenState extends State<DistrosScreen> {
                           onDismiss: () => setState(() => _banner = null),
                         )
                       else
-                        OpticalSurfaceCard(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              OrchestellaIcon(
-                                OrchestellaIconAssets.icSymInfo,
-                                size: 18,
-                                color: theme.primary,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  _banner!,
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(color: theme.text),
-                                ),
-                              ),
-                            ],
-                          ),
+                        OpticalInfoBanner(
+                          message: _banner!,
+                          onDismiss: () => setState(() => _banner = null),
                         ),
                     ],
                     const SizedBox(height: 12),
@@ -380,7 +374,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
   }
 }
 
-class _DistroFilterPill extends StatelessWidget {
+class _DistroFilterPill extends StatefulWidget {
   const _DistroFilterPill({
     super.key,
     required this.label,
@@ -393,29 +387,53 @@ class _DistroFilterPill extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_DistroFilterPill> createState() => _DistroFilterPillState();
+}
+
+class _DistroFilterPillState extends State<_DistroFilterPill> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     return Semantics(
       button: true,
-      selected: selected,
+      selected: widget.selected,
       child: Material(
-        color: selected ? theme.primaryContainer : theme.surfaceRaised,
+        color: widget.selected ? theme.primaryContainer : theme.surfaceRaised,
         borderRadius: BorderRadius.circular(12),
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
+          onTap: widget.onTap,
+          onFocusChange: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          focusColor: theme.focusRing.withValues(alpha: 0.14),
+          child: Container(
             constraints: const BoxConstraints(minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              child: Center(
-                widthFactor: 1.0,
-                child: Text(
-                  label,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: selected ? theme.primary : theme.textDim,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.45)
+                    : theme.controlBorder,
+                width: _focused ? 2.0 : 1.0,
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Center(
+              widthFactor: 1.0,
+              child: Text(
+                widget.label,
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: widget.selected
+                      ? theme.primaryOnContainer
+                      : theme.textDim,
+                  fontWeight: widget.selected
+                      ? FontWeight.w700
+                      : FontWeight.w500,
                 ),
               ),
             ),
@@ -480,21 +498,18 @@ class _DistroCatalogCard extends StatelessWidget {
                         if (entry.localAssetReady)
                           Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 2,
+                              horizontal: 9,
+                              vertical: 4,
                             ),
                             decoration: BoxDecoration(
                               color: theme.primaryContainer,
                               borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: theme.primary.withValues(alpha: 0.4),
-                              ),
                             ),
                             child: Text(
                               '镜像已缓存',
                               style: Theme.of(context).textTheme.labelSmall
                                   ?.copyWith(
-                                    color: theme.primary,
+                                    color: theme.primaryOnContainer,
                                     fontWeight: FontWeight.w700,
                                   ),
                             ),
@@ -505,8 +520,9 @@ class _DistroCatalogCard extends StatelessWidget {
                     Text(
                       '${entry.architecture} · $sizeLabel · SHA ${entry.sha256Prefix}',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: theme.textDim,
-                        fontFamily: 'monospace',
+                        color: theme.text,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ],
@@ -591,7 +607,7 @@ class _EngineTag extends StatelessWidget {
       child: Text(
         label,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: primary ? theme.primary : theme.textDim,
+          color: primary ? theme.primaryOnContainer : theme.textDim,
           fontWeight: FontWeight.w600,
         ),
       ),

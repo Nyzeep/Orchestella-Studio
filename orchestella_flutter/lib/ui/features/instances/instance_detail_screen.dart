@@ -256,23 +256,24 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              detail?.summary.name ?? '实例详情',
-                              style: Theme.of(context).textTheme.titleMedium
-                                  ?.copyWith(
-                                    color: theme.text,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                detail?.summary.name ?? '实例详情',
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(
+                                      color: theme.text,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                softWrap: true,
+                              ),
                             ),
                             if (detail != null)
                               Text(
                                 '${detail.summary.hostname} · ${detail.summary.engineLabel}',
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(color: theme.textDim),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                softWrap: true,
                               ),
                           ],
                         ),
@@ -298,26 +299,23 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                 // Segmented section bar
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (final tab in const [
-                          (_DetailSection.overview, '概览与卷', 'overview'),
-                          (_DetailSection.hardware, '硬件配额', 'hardware'),
-                          (_DetailSection.network, 'SSH 与端口', 'network'),
-                          (_DetailSection.diagnostics, '诊断与兼容', 'diagnostics'),
-                        ]) ...[
-                          _DetailTabChip(
-                            key: ValueKey('detail_tab_${tab.$3}'),
-                            label: tab.$2,
-                            selected: _section == tab.$1,
-                            onTap: () => setState(() => _section = tab.$1),
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                      ],
-                    ),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final tab in const [
+                        (_DetailSection.overview, '概览与卷', 'overview'),
+                        (_DetailSection.hardware, '硬件配额', 'hardware'),
+                        (_DetailSection.network, 'SSH 与端口', 'network'),
+                        (_DetailSection.diagnostics, '诊断与兼容', 'diagnostics'),
+                      ])
+                        _DetailTabChip(
+                          key: ValueKey('detail_tab_${tab.$3}'),
+                          label: tab.$2,
+                          selected: _section == tab.$1,
+                          onTap: () => setState(() => _section = tab.$1),
+                        ),
+                    ],
                   ),
                 ),
 
@@ -358,35 +356,11 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                                         ),
                                       )
                                     else
-                                      OpticalSurfaceCard(
+                                      OpticalInfoBanner(
                                         key: const ValueKey(
                                           'detail_info_banner',
                                         ),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 14,
-                                          vertical: 10,
-                                        ),
-                                        child: Row(
-                                          children: [
-                                            OrchestellaIcon(
-                                              OrchestellaIconAssets.icSymInfo,
-                                              size: 18,
-                                              color: theme.primary,
-                                            ),
-                                            const SizedBox(width: 10),
-                                            Expanded(
-                                              child: Text(
-                                                _statusMessage!,
-                                                style: Theme.of(context)
-                                                    .textTheme
-                                                    .bodySmall
-                                                    ?.copyWith(
-                                                      color: theme.text,
-                                                    ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
+                                        message: _statusMessage!,
                                       ),
                                     const SizedBox(height: 12),
                                   ],
@@ -441,7 +415,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                   vertical: 4,
                 ),
                 decoration: BoxDecoration(
-                  color: statusColor.withValues(alpha: 0.16),
+                  color: Color.alphaBlend(
+                    statusColor.withValues(alpha: 0.16),
+                    theme.surfaceRaised,
+                  ),
                   borderRadius: BorderRadius.circular(10),
                   border: Border.all(
                     color: statusColor.withValues(alpha: 0.45),
@@ -450,7 +427,13 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                 child: Text(
                   '${instanceStatusGlyph(summary.status)} ${instanceStatusLabel(summary.status)}',
                   style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: statusColor,
+                    color: OpticalThemeData.legibleOn(
+                      statusColor,
+                      Color.alphaBlend(
+                        statusColor.withValues(alpha: 0.16),
+                        theme.surfaceRaised,
+                      ),
+                    ),
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -701,6 +684,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                 child: LinearProgressIndicator(
                   value: usedRatio,
                   minHeight: 8,
+                  semanticsLabel: '根卷物理占用比例',
+                  semanticsValue: '${(usedRatio * 100).round()}%',
                   backgroundColor: theme.surfaceRaised,
                   color: theme.primary,
                 ),
@@ -940,14 +925,16 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                   OrchestellaIcon(
                     OrchestellaIconAssets.icOeSsh,
                     size: 18,
-                    color: theme.primary,
+                    color: theme.primaryOnSurface,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    'SSH 快速接入命令',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: theme.text,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Text(
+                      'SSH 快速接入命令',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: theme.text,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 ],
@@ -1002,14 +989,16 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                   OrchestellaIcon(
                     OrchestellaIconAssets.icOePort,
                     size: 18,
-                    color: theme.primary,
+                    color: theme.primaryOnSurface,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    '本机 TCP 端口转发（${_portRules.length}）',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      color: theme.text,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Text(
+                      '本机 TCP 端口转发（${_portRules.length}）',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: theme.text,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 ],
@@ -1061,25 +1050,29 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                             ],
                           ),
                         ),
-                        Switch(
-                          key: ValueKey('detail_pf_toggle_${rule.id}'),
-                          value: rule.enabled,
-                          onChanged: rule.canToggle
-                              ? (v) async {
-                                  final res = await widget.viewModel
-                                      .togglePortForward(
-                                        widget.instanceId,
-                                        rule.id,
-                                        v,
-                                      );
-                                  _setFeedback(
-                                    res.message ?? '已更新转发监听',
-                                    isError:
-                                        res.status != CommandStatus.completed,
-                                  );
-                                  await _loadAll();
-                                }
-                              : null,
+                        Semantics(
+                          label:
+                              '启用或停用端口转发 ${rule.hostPort} 到 ${rule.guestPort}',
+                          child: Switch(
+                            key: ValueKey('detail_pf_toggle_${rule.id}'),
+                            value: rule.enabled,
+                            onChanged: rule.canToggle
+                                ? (v) async {
+                                    final res = await widget.viewModel
+                                        .togglePortForward(
+                                          widget.instanceId,
+                                          rule.id,
+                                          v,
+                                        );
+                                    _setFeedback(
+                                      res.message ?? '已更新转发监听',
+                                      isError:
+                                          res.status != CommandStatus.completed,
+                                    );
+                                    await _loadAll();
+                                  }
+                                : null,
+                          ),
                         ),
                         SizedBox(
                           width: 48,
@@ -1115,40 +1108,46 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  SizedBox(
-                    width: 140,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 120,
+                      maxWidth: 200,
+                    ),
                     child: TextField(
                       key: const ValueKey('detail_pf_host_input'),
                       controller: _hostPortCtrl,
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
                         labelText: '宿主端口 (1024+)',
-                        isDense: true,
                         border: OutlineInputBorder(),
                       ),
                     ),
                   ),
-                  SizedBox(
-                    width: 130,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 120,
+                      maxWidth: 200,
+                    ),
                     child: TextField(
                       key: const ValueKey('detail_pf_guest_input'),
                       controller: _guestPortCtrl,
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
                         labelText: 'Guest 端口',
-                        isDense: true,
                         border: OutlineInputBorder(),
                       ),
                     ),
                   ),
-                  SizedBox(
-                    width: 180,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 140,
+                      maxWidth: 240,
+                    ),
                     child: TextField(
                       key: const ValueKey('detail_pf_desc_input'),
                       controller: _pfDescCtrl,
                       decoration: const InputDecoration(
                         labelText: '用途备注（可选）',
-                        isDense: true,
                         border: OutlineInputBorder(),
                       ),
                     ),
@@ -1267,7 +1266,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
   }
 }
 
-class _DetailTabChip extends StatelessWidget {
+class _DetailTabChip extends StatefulWidget {
   const _DetailTabChip({
     super.key,
     required this.label,
@@ -1280,32 +1279,54 @@ class _DetailTabChip extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_DetailTabChip> createState() => _DetailTabChipState();
+}
+
+class _DetailTabChipState extends State<_DetailTabChip> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Material(
-      color: selected ? theme.primaryContainer : theme.surface,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: Material(
+        color: widget.selected ? theme.primaryContainer : theme.surface,
         borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 48),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: selected
-                  ? theme.primary.withValues(alpha: 0.45)
-                  : theme.rimBorder,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: widget.onTap,
+          onFocusChange: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          focusColor: theme.focusRing.withValues(alpha: 0.14),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _focused
+                    ? theme.focusRing
+                    : widget.selected
+                    ? theme.primary.withValues(alpha: 0.45)
+                    : theme.controlBorder,
+                width: _focused ? 2.0 : 1.0,
+              ),
             ),
-          ),
-          child: Center(
-            widthFactor: 1.0,
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: selected ? theme.primary : theme.textDim,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            child: Center(
+              widthFactor: 1.0,
+              child: Text(
+                widget.label,
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: widget.selected
+                      ? theme.primaryOnContainer
+                      : theme.textDim,
+                  fontWeight: widget.selected
+                      ? FontWeight.w700
+                      : FontWeight.w500,
+                ),
               ),
             ),
           ),
@@ -1329,30 +1350,58 @@ class _KeyValueRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 118,
-            child: Text(
-              label,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.textDim),
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (textScale >= 1.5 || constraints.maxWidth < 340) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.textDim),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  value,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: theme.text,
+                    fontFamily: monospace ? 'monospace' : null,
+                  ),
+                ),
+              ],
             ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: theme.text,
-                fontFamily: monospace ? 'monospace' : null,
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 118,
+                child: Text(
+                  label,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.textDim),
+                ),
               ),
-            ),
+              Expanded(
+                child: Text(
+                  value,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: theme.text,
+                    fontFamily: monospace ? 'monospace' : null,
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -1395,17 +1444,22 @@ class _QuotaSliderRow extends StatelessWidget {
             ),
             Text(
               valueLabel,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.primary),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
+              ),
             ),
           ],
         ),
-        Slider(
-          value: value.clamp(min, max),
-          min: min,
-          max: max <= min ? min + 1 : max,
-          divisions: divisions,
-          onChanged: enabled && max > min ? onChanged : null,
+        Semantics(
+          label: label,
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max <= min ? min + 1 : max,
+            divisions: divisions,
+            semanticFormatterCallback: (_) => valueLabel,
+            onChanged: enabled && max > min ? onChanged : null,
+          ),
         ),
       ],
     );
