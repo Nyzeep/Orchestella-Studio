@@ -10,6 +10,8 @@ import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.time.Clock
 import org.junit.Assert.*
 import org.junit.Test
@@ -82,6 +84,87 @@ class NativeDetailHandoffTest {
                 assertEquals("ID: ${selected.id()} · root@detail-second",
                     detail.findViewById<TextView>(R.id.detail_instance_id).text.toString())
             }
+        }
+    }
+
+    @Test fun absentLegacyInstanceListsAndReadsDetailWithoutRewritingProperties() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { source ->
+            val activity = source.get()
+            val files = activity.filesDir.toPath()
+            val instancesDir = files.resolve("instances")
+            val store = InstanceLifecycle.FileStore(instancesDir)
+            val id = "00000000-0000-4000-8000-000000000002"
+            val propsPath = instancesDir.resolve("$id.properties")
+            val rawProps = """
+                # Synthetic legacy schema 0 metadata (no execution.strategy)
+                id=$id
+                distroId=alpine
+                distroVersion=3.22.2
+                rootVolume=${files.resolve("legacy-v0.raw").toString().replace("\\", "\\\\")}
+                bridgeToken=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+                runtimeClass=FULL_LINUX
+                state=STOPPED
+                createdAtMillis=1700000000000
+                updatedAtMillis=1700000001000
+            """.trimIndent() + "\n"
+            Files.write(propsPath, rawProps.toByteArray(StandardCharsets.UTF_8))
+            val beforeBytes = Files.readAllBytes(propsPath)
+
+            val host = port(activity, store)
+            val listed = host.listInstances()
+            assertEquals(1, listed.size)
+            assertEquals(id, listed[0].id)
+            assertEquals("software_virtualization", listed[0].engineId)
+            assertEquals("引擎待确认", listed[0].engineLabel)
+
+            val detail = requireNotNull(host.readInstanceDetail(id))
+            assertEquals(id, detail.summary.id)
+            assertEquals("software_virtualization", detail.summary.engineId)
+            assertEquals("引擎待确认", detail.summary.engineLabel)
+            assertArrayEquals(beforeBytes, Files.readAllBytes(propsPath))
+        }
+    }
+
+    @Test fun unknownExecutionStrategyInstanceListsAndReadsDetailSafely() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { source ->
+            val activity = source.get()
+            val files = activity.filesDir.toPath()
+            val instancesDir = files.resolve("instances")
+            val store = InstanceLifecycle.FileStore(instancesDir)
+            val id = "00000000-0000-4000-8000-000000000003"
+            val propsPath = instancesDir.resolve("$id.properties")
+            val rawProps = """
+                metadata.schemaVersion=1
+                id=$id
+                distroId=debian
+                distroVersion=13
+                rootVolume=${files.resolve("future.raw").toString().replace("\\", "\\\\")}
+                bridgeToken=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+                runtimeClass=FULL_LINUX
+                state=STOPPED
+                createdAtMillis=1700000000000
+                updatedAtMillis=1700000001000
+                hardware.cpuCores=2
+                hardware.ramMegabytes=2048
+                hardware.diskCapacityBytes=8589934592
+                hardware.gpuAccelerationEnabled=false
+                execution.strategy=UNKNOWN_FUTURE_MODE
+            """.trimIndent() + "\n"
+            Files.write(propsPath, rawProps.toByteArray(StandardCharsets.UTF_8))
+            val beforeBytes = Files.readAllBytes(propsPath)
+
+            val host = port(activity, store)
+            val listed = host.listInstances()
+            assertEquals(1, listed.size)
+            assertEquals(id, listed[0].id)
+            assertEquals("unknown", listed[0].engineId)
+            assertEquals("未知引擎", listed[0].engineLabel)
+
+            val detail = requireNotNull(host.readInstanceDetail(id))
+            assertEquals(id, detail.summary.id)
+            assertEquals("unknown", detail.summary.engineId)
+            assertEquals("未知引擎", detail.summary.engineLabel)
+            assertArrayEquals(beforeBytes, Files.readAllBytes(propsPath))
         }
     }
 }
