@@ -36,10 +36,15 @@ curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --loca
 )
 
 export FLUTTER_SUPPRESS_ANALYTICS=true
+export FLUTTER_ROOT="$work_dir/flutter"
 flutter="$work_dir/flutter/bin/flutter"
 cd "$repo_root/orchestella_flutter"
 "$flutter" pub get --enforce-lockfile
 if [[ "${2:-}" == --verify ]]; then
+  if [[ ! -f /usr/share/fonts/truetype/wqy/wqy-microhei.ttc && ! -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ]] && command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fonts-wqy-microhei
+  fi
   "$flutter" analyze --no-pub
   "$flutter" test --no-pub
 fi
@@ -53,6 +58,8 @@ sed -i -E \
 grep -Eq '^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*36[[:space:]]*$' "$generated_gradle"
 grep -Eq '^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"27\.0\.12077973"[[:space:]]*$' "$generated_gradle"
 
-"$flutter" build aar --no-pub --target-platform android-arm64 --no-tree-shake-icons \
+# Omit --no-pub so Flutter regenerates GeneratedPluginRegistrant.java per build mode
+# (excluding dev_dependencies such as integration_test from release AAR compilation).
+"$flutter" build aar --target-platform android-arm64 --no-tree-shake-icons \
   --debug --no-profile "${release_args[@]}"
 git diff --exit-code -- pubspec.lock
