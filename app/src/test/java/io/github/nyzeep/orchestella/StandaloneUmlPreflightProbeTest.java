@@ -344,4 +344,71 @@ public final class StandaloneUmlPreflightProbeTest {
                 badStub.status());
         assertTrue(badStub.detail().contains("STUB_CONFIG_MISMATCH"));
     }
+
+    @Test
+    public void handles16kbAndUnsupportedHostPageSizesWithHonestStatus() throws IOException {
+        File libDir = tmp.newFolder("preflight-16kb");
+        File fullKernel = new File(libDir, "libuml_kernel_full.so");
+        File fullStub = new File(libDir, "libuml_stub_full.so");
+        Files.write(fullKernel.toPath(), "full-k".getBytes(StandardCharsets.UTF_8));
+        Files.write(fullStub.toPath(), "full-s".getBytes(StandardCharsets.UTF_8));
+        assertTrue(fullKernel.setExecutable(true));
+        assertTrue(fullStub.setExecutable(true));
+        Map<String, String> pins = Map.of(
+                "libuml_kernel_full.so", UmlKernelAssets.sha256Hex(fullKernel),
+                "libuml_stub_full.so", UmlKernelAssets.sha256Hex(fullStub));
+
+        // 16384 is recognized as a valid Android page size for Debian/Ubuntu preflight probe,
+        // while 4 KB-only candidate distros (e.g. arch) refuse 16384 explicitly.
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight debian16k =
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        "debian",
+                        16384,
+                        libDir,
+                        pins,
+                        pins,
+                        true);
+        assertEquals(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                debian16k.status());
+        assertEquals(16384, debian16k.hostPageSizeBytes());
+
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight arch16k =
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        "arch",
+                        16384,
+                        libDir,
+                        pins,
+                        pins,
+                        true,
+                        true,
+                        true);
+        assertEquals(16384, arch16k.hostPageSizeBytes());
+        assertEquals(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
+                arch16k.status());
+
+        // Non-standard page sizes (8192, -1, 0) fail closed with UNSUPPORTED_HOST_PAGE_SIZE.
+        for (int badPageSize : new int[] {8192, -1, 0}) {
+            ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight unsupported =
+                    StandaloneUmlPreflightProbe.evaluateProfilePreflight(
+                            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                            badPageSize,
+                            libDir,
+                            pins,
+                            pins,
+                            true);
+            assertEquals(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus
+                            .UNSUPPORTED_HOST_PAGE_SIZE,
+                    unsupported.status());
+            assertEquals(badPageSize, unsupported.hostPageSizeBytes());
+        }
+
+        // Repository release evidence keeps 16 KB sign-off false until real physical 16 KB validation.
+        assertFalse(UmlReleaseEvidenceCatalog.current().host16kMatrixPassed());
+        assertFalse(UmlReleaseEvidenceCatalog.current().verifiedHostPageSizes().contains(16384));
+    }
 }

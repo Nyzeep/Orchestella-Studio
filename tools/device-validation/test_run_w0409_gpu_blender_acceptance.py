@@ -517,6 +517,138 @@ class EndToEndRunnerTests(unittest.TestCase):
         self.assertEqual(ev["sections"]["blender"]["status"], "fail")
         self.assertIn("BLENDER_EEVEE_ENGINE_INVALID", ev["sections"]["blender"]["reason"])
 
+    def test_four_table_separation_and_frozen_blender_artifact_spec(self) -> None:
+        spec = runner.FROZEN_BLENDER_ARTIFACT_SPEC
+        self.assertEqual(spec["artifact_id"], "w05-suzanne-subsurf-metallic-v1")
+        self.assertFalse(spec["contains_user_privacy_data"])
+        self.assertTrue(runner.validate_frozen_blender_artifact_spec(spec))
+
+        # Tier 2 device (Vulkan 1.1.128, llvmpipe Blender fallback) -> Table A & C pass, Table B & D blocked.
+        payload = make_green_probe_payload(run_token="6" * 32, hw_blender_blocked=True)
+        ev = runner.evaluate_acceptance(
+            payload,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="6" * 32,
+        )
+        self.assertTrue(ev["passed"])
+        tables = ev["capability_tables"]
+        self.assertEqual(tables["table_a_basic_vulkan_zink"]["status"], "pass")
+        self.assertEqual(tables["table_b_tier1_hardware_blender"]["status"], "blocked")
+        self.assertEqual(tables["table_c_software_fallback_llvmpipe"]["status"], "pass")
+        self.assertFalse(tables["table_c_software_fallback_llvmpipe"]["counts_toward_table_b"])
+        self.assertEqual(tables["table_d_avf_hardware_virtualization"]["status"], "blocked")
+        self.assertIn("尚未证实", tables["table_b_tier1_hardware_blender"]["public_claim"])
+
+    def test_rejects_llvmpipe_or_vulkan_11_spoofing_table_b_hardware_blender(self) -> None:
+        # 1. Vulkan 1.1.128 claiming hw_blender_blocked=False (hardware_workflow) MUST FAIL Table B.
+        vk11_spoof = make_green_probe_payload(run_token="7" * 32, hw_blender_blocked=False)
+        vk11_spoof["phases"]["driver_truth"]["vulkaninfo"]["api_version"] = "1.1.128"
+        ev_vk11 = runner.evaluate_acceptance(
+            vk11_spoof,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="7" * 32,
+        )
+        self.assertFalse(ev_vk11["passed"])
+        self.assertEqual(ev_vk11["capability_tables"]["table_b_tier1_hardware_blender"]["status"], "fail")
+        self.assertIn(
+            "TIER1_VK_VERSION_BELOW_1_2",
+            ev_vk11["capability_tables"]["table_b_tier1_hardware_blender"]["reason"],
+        )
+
+        # 2. GL_RENDERER = "llvmpipe ..." claiming Table B hardware_workflow MUST FAIL Table B.
+        llvmpipe_spoof = make_green_probe_payload(run_token="8" * 32, hw_blender_blocked=False)
+        llvmpipe_spoof["phases"]["driver_truth"]["vulkaninfo"]["api_version"] = "1.3.275"
+        llvmpipe_spoof["phases"]["driver_truth"]["eglinfo"]["gl_renderer"] = "llvmpipe (LLVM 19.1.7)"
+        llvmpipe_spoof["phases"]["blender"]["hardware_workflow"]["metrics"]["gpu_renderer"] = "llvmpipe (LLVM 19.1.7)"
+        ev_llvmpipe = runner.evaluate_acceptance(
+            llvmpipe_spoof,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="8" * 32,
+        )
+        self.assertFalse(ev_llvmpipe["passed"])
+        self.assertEqual(ev_llvmpipe["capability_tables"]["table_b_tier1_hardware_blender"]["status"], "fail")
+        self.assertIn(
+            "TIER1_SOFTWARE_RENDERER_REJECTED",
+            ev_llvmpipe["capability_tables"]["table_b_tier1_hardware_blender"]["reason"],
+        )
+
+    def test_avf_preflight_pass_never_marks_table_d_passed_without_real_guest_boot(self) -> None:
+        payload = make_green_probe_payload(run_token="9" * 32, hw_blender_blocked=True)
+        payload["avf_preflight_passed"] = True
+        payload["avf_guest_boot_verified"] = False
+        ev = runner.evaluate_acceptance(
+            payload,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="9" * 32,
+        )
+        table_d = ev["capability_tables"]["table_d_avf_hardware_virtualization"]
+        self.assertEqual(table_d["status"], "blocked")
+        self.assertEqual(table_d["reason"], "BLOCKED_AVF_DEVICE_REQUIRED")
+
+    def test_table_b_requires_gl43_even_when_native_vulkan_succeeds(self) -> None:
+        payload = make_green_probe_payload(run_token="a" * 32, hw_blender_blocked=False)
+        payload["phases"]["driver_truth"]["vulkaninfo"]["api_version"] = "1.3.275"
+        payload["phases"]["driver_truth"]["vulkaninfo"]["raw_output"] = (
+            "apiVersion = 1.3.275\nmultiViewport = true\nVK_KHR_dynamic_rendering\n"
+        )
+        payload["phases"]["driver_truth"]["eglinfo"]["gl_version"] = "3.1 Mesa 25.0"
+        payload["phases"]["driver_truth"]["glxinfo"]["gl_version"] = "3.1 Mesa 25.0"
+        payload["phases"]["blender"]["probe_native_vulkan"]["hardware_succeeded"] = True
+        ev = runner.evaluate_acceptance(
+            payload,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="a" * 32,
+        )
+        self.assertFalse(ev["passed"])
+        table_b = ev["capability_tables"]["table_b_tier1_hardware_blender"]
+        self.assertEqual(table_b["status"], "fail")
+        self.assertIn("TIER1_GL_VERSION_BELOW_4_3", table_b["reason"])
+
+    def test_table_b_requires_positive_multiviewport_and_dynamic_rendering_in_vulkaninfo(self) -> None:
+        payload = make_green_probe_payload(run_token="b" * 32, hw_blender_blocked=False)
+        payload["phases"]["driver_truth"]["vulkaninfo"]["api_version"] = "1.3.275"
+        payload["phases"]["driver_truth"]["vulkaninfo"]["raw_output"] = "apiVersion = 1.3.275\n"
+        payload["phases"]["driver_truth"]["eglinfo"]["gl_version"] = "4.5 Mesa 25.0"
+        payload["phases"]["driver_truth"]["glxinfo"]["gl_version"] = "4.5 Mesa 25.0"
+        payload["phases"]["blender"]["probe_native_vulkan"]["hardware_succeeded"] = True
+        ev = runner.evaluate_acceptance(
+            payload,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="b" * 32,
+        )
+        self.assertFalse(ev["passed"])
+        table_b = ev["capability_tables"]["table_b_tier1_hardware_blender"]
+        self.assertEqual(table_b["status"], "fail")
+        self.assertIn("TIER1_MISSING_REQUIRED_FEATURES", table_b["reason"])
+
+    def test_table_b_passes_only_when_all_positive_gates_hold(self) -> None:
+        payload = make_green_probe_payload(run_token="c" * 32, hw_blender_blocked=False)
+        payload["phases"]["driver_truth"]["vulkaninfo"]["api_version"] = "1.3.275"
+        payload["phases"]["driver_truth"]["vulkaninfo"]["raw_output"] = (
+            "apiVersion = 1.3.275\n"
+            "deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
+            "multiViewport = true\n"
+            "VK_KHR_dynamic_rendering : extension revision 1\n"
+        )
+        payload["phases"]["driver_truth"]["eglinfo"]["gl_version"] = "4.5 Mesa 25.0"
+        payload["phases"]["driver_truth"]["glxinfo"]["gl_version"] = "4.5 Mesa 25.0"
+        ev = runner.evaluate_acceptance(
+            payload,
+            {"anr_count": 0, "fatal_exception_count": 0, "fatal_signal_count": 0},
+            [],
+            expected_run_token="c" * 32,
+        )
+        self.assertTrue(ev["passed"])
+        table_b = ev["capability_tables"]["table_b_tier1_hardware_blender"]
+        self.assertEqual(table_b["status"], "pass")
+        self.assertEqual(table_b["reason"], "TABLE_B_TIER1_HARDWARE_BLENDER_OK")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import argparse
 import base64
 from contextlib import suppress
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -100,6 +101,54 @@ _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _INSTANCE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+SOFTWARE_RENDERER_TOKENS = (
+    "llvmpipe",
+    "lavapipe",
+    "softpipe",
+    "swiftshader",
+    "swrast",
+    "pixman",
+    "software",
+    "cpu",
+)
+_FROZEN_BLENDER_ARTIFACT_CORE = {
+    "artifact_id": "w05-suzanne-subsurf-metallic-v1",
+    "source": "blender_builtin_primitive_monkey",
+    "license": "CC0-1.0 / GPL-3.0-or-later (procedural built-in mesh)",
+    "contains_user_privacy_data": False,
+    "blender_min_version": "4.3",
+    "render_resolution": [640, 360],
+    "render_percentage": 100,
+    "file_format": "PNG",
+    "eevee_allowed_engines": ["BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"],
+    "cycles_device": "CPU",
+    "cycles_samples": 8,
+    "viewport_modes": ["SOLID", "MATERIAL"],
+    "persistence_checks": [
+        "blend_sha256_matched",
+        "eevee_sha256_matched",
+        "cycles_sha256_matched",
+        "reopen_ok",
+    ],
+}
+FROZEN_BLENDER_ARTIFACT_SPEC: dict[str, Any] = {
+    **_FROZEN_BLENDER_ARTIFACT_CORE,
+    "spec_sha256": hashlib.sha256(
+        json.dumps(_FROZEN_BLENDER_ARTIFACT_CORE, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest(),
+}
+
+
+def validate_frozen_blender_artifact_spec(spec: dict[str, Any] | None) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("contains_user_privacy_data") is not False:
+        return False
+    core = {k: spec.get(k) for k in _FROZEN_BLENDER_ARTIFACT_CORE}
+    expected = hashlib.sha256(
+        json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return spec.get("spec_sha256") == expected and core == _FROZEN_BLENDER_ARTIFACT_CORE
 
 
 class Rejected(Exception):
@@ -622,6 +671,242 @@ def _eval_paired_bench(phases: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _eval_blender_workflow_block(wf: Any) -> list[str]:
+    if not isinstance(wf, dict):
+        return ["BLENDER_WORKFLOW_MISSING"]
+    reasons: list[str] = []
+    if wf.get("gui_ready") is not True:
+        reasons.append("BLENDER_GUI_NOT_READY")
+    metrics = wf.get("metrics") if isinstance(wf.get("metrics"), dict) else {}
+    if metrics.get("status") != "ok":
+        reasons.append("BLENDER_SCENE_RENDER_FAILED")
+    eevee_engine = str(metrics.get("eevee_engine_used") or "")
+    if eevee_engine not in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+        reasons.append("BLENDER_EEVEE_ENGINE_INVALID")
+    pers = wf.get("persistence") if isinstance(wf.get("persistence"), dict) else {}
+    if not (
+        pers.get("blend_sha256_matched") is True
+        and pers.get("eevee_sha256_matched") is True
+        and pers.get("cycles_sha256_matched") is True
+        and pers.get("reopen_ok") is True
+    ):
+        reasons.append("BLENDER_PERSISTENCE_FAILED")
+    return reasons
+
+
+def _parse_major_minor(version_text: Any) -> tuple[int, int] | None:
+    if not isinstance(version_text, str):
+        return None
+    m = re.search(r"(\d+)\.(\d+)", version_text)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _is_software_renderer(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    lowered = text.strip().lower()
+    return any(tok in lowered for tok in SOFTWARE_RENDERER_TOKENS)
+
+
+def _has_positive_vk_capability(
+    vk: dict[str, Any],
+    driver_sec: dict[str, Any],
+    *,
+    bool_key: str,
+    token: str,
+    list_keys: tuple[str, ...],
+    missing_caps: list[Any],
+    diag_text: str,
+) -> bool:
+    token_lower = token.lower()
+    if any(token_lower in str(item).lower() for item in missing_caps):
+        return False
+    if token_lower in diag_text:
+        return False
+    if bool_key in vk:
+        if vk.get(bool_key) is False:
+            return False
+        if vk.get(bool_key) is True:
+            return True
+
+    gpu_probe = driver_sec.get("gpu_probe_json") if isinstance(driver_sec.get("gpu_probe_json"), dict) else {}
+    for container in (vk, gpu_probe):
+        for lk in list_keys:
+            items = container.get(lk)
+            if isinstance(items, (list, tuple, set)):
+                for item in items:
+                    if token_lower in str(item).lower():
+                        return True
+
+    raw_out = vk.get("raw_output")
+    if isinstance(raw_out, str) and raw_out.strip():
+        if re.search(rf"\b{re.escape(token)}\b\s*(?:=|:)\s*(?:false|0)\b", raw_out, re.IGNORECASE):
+            return False
+        if re.search(rf"\b{re.escape(token)}\b", raw_out):
+            return True
+    return False
+
+
+def _eval_four_capability_tables(
+    probe_payload: dict[str, Any],
+    phases: dict[str, Any],
+    sections: dict[str, Any],
+) -> dict[str, Any]:
+    driver_sec = phases.get("driver_truth") if isinstance(phases.get("driver_truth"), dict) else {}
+    vk = driver_sec.get("vulkaninfo") if isinstance(driver_sec.get("vulkaninfo"), dict) else {}
+    egl = driver_sec.get("eglinfo") if isinstance(driver_sec.get("eglinfo"), dict) else {}
+    glx = driver_sec.get("glxinfo") if isinstance(driver_sec.get("glxinfo"), dict) else {}
+    blender_sec = phases.get("blender") if isinstance(phases.get("blender"), dict) else {}
+
+    # Table A: Base Vulkan >= 1.1 / Zink 3D
+    a_parts = [k for k in ("driver_truth", "paired_bench", "stress_fault") if k in sections]
+    if not a_parts:
+        table_a = {"status": "not_run", "reason": "TABLE_A_NOT_RUN"}
+    else:
+        a_reasons = [
+            f"{k}:{sections[k].get('reason')}"
+            for k in a_parts
+            if sections[k].get("status") != "pass"
+        ]
+        vk_ver = _parse_major_minor(vk.get("api_version"))
+        if "driver_truth" in sections and (vk_ver is None or vk_ver < (1, 1)):
+            a_reasons.append("VULKAN_API_BELOW_1_1")
+        dt = sections.get("driver_truth", {})
+        pb = sections.get("paired_bench", {})
+        sf = sections.get("stress_fault", {})
+        table_a = {
+            "status": "pass" if not a_reasons else "fail",
+            "reason": "TABLE_A_BASIC_VULKAN_OK" if not a_reasons else ",".join(a_reasons),
+            "vulkan_api_version": dt.get("vulkan_api_version"),
+            "vulkan_device_type": dt.get("vulkan_device_type"),
+            "hw_es2_score": pb.get("hw_es2_score"),
+            "sw_es2_score": pb.get("sw_es2_score"),
+            "speedup_ratio": pb.get("speedup_ratio"),
+            "fallback_transition_ms": sf.get("fallback_transition_ms"),
+        }
+
+    # Table B: Tier 1 Hardware Blender (Vulkan >= 1.2 + multiViewport + VK_KHR_dynamic_rendering + GL >= 4.3)
+    if "blender" not in sections:
+        table_b = {
+            "status": "not_run",
+            "reason": "TABLE_B_NOT_RUN",
+            "public_claim": "硬件 Blender 尚未证实",
+        }
+    else:
+        hw_wf = blender_sec.get("hardware_workflow")
+        hw_blocked = blender_sec.get("hw_blender_blocked_by_host_tier2") is True
+        claimed_hw = (not hw_blocked) or isinstance(hw_wf, dict)
+        if not claimed_hw:
+            table_b = {
+                "status": "blocked",
+                "reason": "BLOCKED_TIER1_HARDWARE_REQUIRED",
+                "public_claim": "硬件 Blender 尚未证实",
+                "diagnostic_reason": blender_sec.get("hw_block_diagnostic_reason"),
+            }
+        else:
+            b_reasons: list[str] = []
+            vk_ver = _parse_major_minor(vk.get("api_version"))
+            if vk_ver is None or vk_ver < (1, 2):
+                b_reasons.append("TIER1_VK_VERSION_BELOW_1_2")
+
+            hw_metrics = hw_wf.get("metrics") if isinstance(hw_wf, dict) and isinstance(hw_wf.get("metrics"), dict) else {}
+            renderer_candidates = [
+                egl.get("gl_renderer"),
+                glx.get("gl_renderer"),
+                hw_metrics.get("gpu_renderer"),
+                hw_wf.get("mode") if isinstance(hw_wf, dict) else None,
+            ]
+            if any(_is_software_renderer(cand) for cand in renderer_candidates):
+                b_reasons.append("TIER1_SOFTWARE_RENDERER_REJECTED")
+
+            missing_caps = list(driver_sec.get("missing_capabilities") or []) + list(
+                blender_sec.get("missing_capabilities") or []
+            )
+            diag_text = str(blender_sec.get("hw_block_diagnostic_reason") or "").lower()
+            has_multi_viewport = _has_positive_vk_capability(
+                vk,
+                driver_sec,
+                bool_key="multi_viewport",
+                token="multiViewport",
+                list_keys=("features", "supported_features", "required_features"),
+                missing_caps=missing_caps,
+                diag_text=diag_text,
+            )
+            has_dynamic_rendering = _has_positive_vk_capability(
+                vk,
+                driver_sec,
+                bool_key="dynamic_rendering",
+                token="VK_KHR_dynamic_rendering",
+                list_keys=("extensions", "supported_extensions", "device_extensions"),
+                missing_caps=missing_caps,
+                diag_text=diag_text,
+            )
+            if not has_multi_viewport or not has_dynamic_rendering:
+                b_reasons.append("TIER1_MISSING_REQUIRED_FEATURES")
+
+            gl_ver = _parse_major_minor(egl.get("gl_version") or glx.get("gl_version") or hw_metrics.get("gpu_version"))
+            if gl_ver is None or gl_ver < (4, 3):
+                b_reasons.append("TIER1_GL_VERSION_BELOW_4_3")
+
+            if (
+                blender_sec.get("mesa_gl_version_override_unset") is not True
+                or driver_sec.get("mesa_gl_version_override_unset") is not True
+            ):
+                b_reasons.append("MESA_GL_VERSION_OVERRIDE_SET")
+            b_reasons.extend(_eval_blender_workflow_block(hw_wf))
+
+            table_b = {
+                "status": "pass" if not b_reasons else "fail",
+                "reason": "TABLE_B_TIER1_HARDWARE_BLENDER_OK" if not b_reasons else ",".join(dict.fromkeys(b_reasons)),
+                "public_claim": "Tier 1 硬件加速 Blender 已实测" if not b_reasons else "硬件 Blender 尚未证实",
+                "vulkan_api_version": vk.get("api_version"),
+            }
+
+    # Table C: Software Fallback (llvmpipe) — strictly decoupled from Table B
+    if "blender" not in sections:
+        table_c = {
+            "status": "not_run",
+            "reason": "TABLE_C_NOT_RUN",
+            "counts_toward_table_b": False,
+        }
+    else:
+        c_reasons: list[str] = []
+        if blender_sec.get("mesa_gl_version_override_unset") is not True:
+            c_reasons.append("MESA_GL_VERSION_OVERRIDE_SET")
+        c_reasons.extend(_eval_blender_workflow_block(blender_sec.get("software_llvmpipe_workflow")))
+        table_c = {
+            "status": "pass" if not c_reasons else "fail",
+            "reason": "TABLE_C_SOFTWARE_FALLBACK_OK" if not c_reasons else ",".join(dict.fromkeys(c_reasons)),
+            "counts_toward_table_b": False,
+            "public_claim": "软件渲染回退 (llvmpipe)",
+        }
+
+    # Table D: AVF Hardware Virtualization Sub-Matrix (platform preflight != product support)
+    avf_guest_verified = (
+        probe_payload.get("avf_guest_boot_verified") is True
+        and probe_payload.get("avf_graceful_shutdown_verified") is True
+        and probe_payload.get("avf_preflight_only") is not True
+    )
+    table_d = {
+        "status": "pass" if avf_guest_verified else "blocked",
+        "reason": "AVF_REAL_GUEST_VERIFIED" if avf_guest_verified else "BLOCKED_AVF_DEVICE_REQUIRED",
+        "public_claim": (
+            "AVF 硬件虚拟化已真机实测"
+            if avf_guest_verified
+            else "AVF 真机支持待独立验证（平台预检不等同于产品支持）"
+        ),
+    }
+
+    return {
+        "table_a_basic_vulkan_zink": table_a,
+        "table_b_tier1_hardware_blender": table_b,
+        "table_c_software_fallback_llvmpipe": table_c,
+        "table_d_avf_hardware_virtualization": table_d,
+    }
+
+
 def _eval_blender(phases: dict[str, Any]) -> dict[str, Any]:
     sec = phases.get("blender")
     if not isinstance(sec, dict):
@@ -634,25 +919,7 @@ def _eval_blender(phases: dict[str, Any]) -> dict[str, Any]:
 
     hw_blocked = sec.get("hw_blender_blocked_by_host_tier2") is True
     primary_wf = sec.get("software_llvmpipe_workflow") if hw_blocked else sec.get("hardware_workflow")
-    if not isinstance(primary_wf, dict):
-        reasons.append("BLENDER_WORKFLOW_MISSING")
-    else:
-        if primary_wf.get("gui_ready") is not True:
-            reasons.append("BLENDER_GUI_NOT_READY")
-        metrics = primary_wf.get("metrics") if isinstance(primary_wf.get("metrics"), dict) else {}
-        if metrics.get("status") != "ok":
-            reasons.append("BLENDER_SCENE_RENDER_FAILED")
-        eevee_engine = str(metrics.get("eevee_engine_used") or "")
-        if eevee_engine not in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
-            reasons.append("BLENDER_EEVEE_ENGINE_INVALID")
-        pers = primary_wf.get("persistence") if isinstance(primary_wf.get("persistence"), dict) else {}
-        if not (
-            pers.get("blend_sha256_matched") is True
-            and pers.get("eevee_sha256_matched") is True
-            and pers.get("cycles_sha256_matched") is True
-            and pers.get("reopen_ok") is True
-        ):
-            reasons.append("BLENDER_PERSISTENCE_FAILED")
+    reasons.extend(_eval_blender_workflow_block(primary_wf))
     ok = not reasons
     return {
         "status": "pass" if ok else "fail",
@@ -770,14 +1037,20 @@ def evaluate_acceptance(
     if phase in ("all", "stress_fault"):
         sections["stress_fault"] = _eval_stress_fault(phases)
     sections["clean_shutdown"] = _eval_clean_shutdown(phases, logcat_info, residual_after, skip_stop=skip_stop)
+    capability_tables = _eval_four_capability_tables(probe_payload, phases, sections)
 
     failed = [name for name, item in sections.items() if item.get("status") != "pass"]
+    for table_name, table_item in capability_tables.items():
+        if table_item.get("status") == "fail" and table_name not in failed:
+            failed.append(table_name)
     if probe_payload.get("status") != "ok" and "PROBE_STATUS_ERROR" not in failed:
         failed.append("PROBE_STATUS_ERROR")
     return {
         "passed": len(failed) == 0,
         "failure_reason": None if not failed else ",".join(failed),
         "sections": sections,
+        "capability_tables": capability_tables,
+        "blender_artifact_spec": FROZEN_BLENDER_ARTIFACT_SPEC,
     }
 
 
@@ -829,6 +1102,8 @@ def run_acceptance(
         "tokens_recorded": False,
         "preconditions": preconditions,
         "sections": {},
+        "capability_tables": {},
+        "blender_artifact_spec": FROZEN_BLENDER_ARTIFACT_SPEC,
         "pulled_pngs": [],
         "residual_process_count": None,
         "residual_processes": [],
@@ -1024,6 +1299,7 @@ def run_acceptance(
                         skip_stop=bool(getattr(args, "skip_stop", False)),
                     )
                     report["sections"] = evaluation["sections"]
+                    report["capability_tables"] = evaluation["capability_tables"]
                     report["failure_reason"] = evaluation["failure_reason"]
                     exit_code = 0 if evaluation["passed"] else 1
             except Rejected as error:
