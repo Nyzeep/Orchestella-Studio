@@ -130,7 +130,7 @@ class AndroidWorkspaceHostPort(
                 defaultUser = instance.defaultUser(),
                 bridgeToken = instance.bridgeToken(),
                 status = status,
-                engineId = instance.executionIdentity().strategy().strategy().name.lowercase(),
+                engineId = resolveEngineId(instance, identity),
                 engineLabel = identity.compactLabel,
                 cpuCores = (hw?.cpuCores() ?: 2).toLong(),
                 ramMb = (hw?.ramMegabytes() ?: 2048).toLong(),
@@ -413,7 +413,7 @@ class AndroidWorkspaceHostPort(
             hostname = instance.hostname(),
             distroId = distroId,
             status = status,
-            engineId = instance.executionIdentity().strategy().strategy().name.lowercase(),
+            engineId = resolveEngineId(instance, identity),
             engineLabel = identity.compactLabel,
             cpuCores = hw.cpuCores().toLong(),
             ramMb = hw.ramMegabytes().toLong(),
@@ -1248,5 +1248,15 @@ class AndroidWorkspaceHostPort(
         private const val GIB = 1024L * 1024L * 1024L
         private const val MAX_LOG_CHARS = 65536
         private const val MAX_LOG_LINES = 400
+        private fun resolveEngineId(
+            instance: InstanceLifecycle.Instance,
+            identity: ExecutionStrategyPresentation.RuntimeIdentity,
+        ): String =
+            identity.strategy?.name?.lowercase()
+                ?: if (instance.executionIdentity().strategy().isUnknown) {
+                    "unknown"
+                } else {
+                    "software_virtualization"
+                }
     }
 }
