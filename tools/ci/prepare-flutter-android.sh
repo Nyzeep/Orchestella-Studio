@@ -41,9 +41,9 @@ flutter="$work_dir/flutter/bin/flutter"
 cd "$repo_root/orchestella_flutter"
 "$flutter" pub get --enforce-lockfile
 if [[ "${2:-}" == --verify ]]; then
-  if [[ ! -f /usr/share/fonts/truetype/wqy/wqy-microhei.ttc && ! -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ]] && command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+  if [[ ! -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ]] && command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fonts-wqy-microhei
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fonts-noto-cjk
   fi
   "$flutter" analyze --no-pub
   "$flutter" test --no-pub
