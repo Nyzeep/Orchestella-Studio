@@ -22,9 +22,19 @@ NOTICE_UML = (
     "UML engine components ship in the main APK. The written-offer text for "
     "the guest-runtime assets is guest-assets/SOURCE-OFFER.txt; the UML "
     "components ride the same written-offer channel.\n"
+    "BusyBox bzip2 notice: licenses/BusyBox-bzip2-LICENSE.txt (verbatim upstream file).\n"
     "Optional QA GPU backend: lib/arm64-v8a/libuml_vk_host.so using "
     "KhronosGroup/Vulkan-Headers v1.4.309 (Apache-2.0 OR MIT).\n"
 )
+UML_GPL_SOURCES_MD = (
+    NOTICE_UML
+    + "Archive member: busybox-1.37.0/archival/libarchive/bz/LICENSE, SHA-256 "
+    + "b5a136ed67798e51fe2e0ca0b2a21cb01b904ff0c9f7d563a6292e276607e58f.\n"
+)
+REAL_BZIP2_LICENSE = (
+    Path(__file__).resolve().parents[2]
+    / "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+).read_bytes()
 UML_BUILD_INPUTS = (
     "schema=uml-build-inputs-1\n"
     "gpu_backend_host_apk_entry=lib/arm64-v8a/libuml_vk_host.so\n"
@@ -81,6 +91,7 @@ MANIFEST_FILES = [
     "LICENSE",
     "app/src/main/assets/NOTICE.QEMU",
     "app/src/main/assets/NOTICE.UML",
+    "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt",
     "app/src/main/assets/UML-BUILD-INPUTS",
     "app/src/main/assets/UML-GPL-SOURCES.md",
     "app/src/main/assets/NOTICE.GUEST-RUNTIME",
@@ -119,8 +130,11 @@ class LicenseCheckTests(unittest.TestCase):
         )
         write(self.root, "app/src/main/assets/NOTICE.QEMU", NOTICE_QEMU)
         write(self.root, "app/src/main/assets/NOTICE.UML", NOTICE_UML)
+        bzip2_lic = self.root / "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+        bzip2_lic.parent.mkdir(parents=True, exist_ok=True)
+        bzip2_lic.write_bytes(REAL_BZIP2_LICENSE)
         write(self.root, "app/src/main/assets/UML-BUILD-INPUTS", UML_BUILD_INPUTS)
-        write(self.root, "app/src/main/assets/UML-GPL-SOURCES.md", NOTICE_UML)
+        write(self.root, "app/src/main/assets/UML-GPL-SOURCES.md", UML_GPL_SOURCES_MD)
         write(self.root, "app/src/main/assets/NOTICE.GUEST-RUNTIME", NOTICE_GUEST)
         write(self.root, "app/src/main/assets/QEMU-GPL-SOURCES.md", NOTICE_QEMU)
         write(
@@ -425,6 +439,84 @@ class LicenseCheckTests(unittest.TestCase):
             self.run_check(),
             "FAIL  app/src/main/assets/NOTICE.UML declares libuml_vk_host.so and Vulkan-Headers v1.4.309",
         )
+
+    def test_busybox_bzip2_license_tamper_fails(self) -> None:
+        bzip2_lic = self.root / "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+        bzip2_lic.write_bytes(b"X" + REAL_BZIP2_LICENSE[1:])
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  BusyBox-bzip2-LICENSE.txt matches pinned upstream bytes",
+        )
+
+    def test_busybox_bzip2_notice_reference_missing_fails(self) -> None:
+        text = (self.root / "app/src/main/assets/NOTICE.UML").read_text(encoding="utf-8")
+        (self.root / "app/src/main/assets/NOTICE.UML").write_text(
+            text.replace("licenses/BusyBox-bzip2-LICENSE.txt", "licenses/old.txt"),
+            encoding="utf-8",
+        )
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  app/src/main/assets/NOTICE.UML references licenses/BusyBox-bzip2-LICENSE.txt",
+        )
+
+    def test_candidate_build_inputs_override_leaves_historical_untouched(self) -> None:
+        hist = self.root / "app/src/main/assets/UML-BUILD-INPUTS"
+        hist_text = hist.read_text(encoding="utf-8")
+        cand = self.root / "candidate-inputs.txt"
+        cand.write_text(hist_text, encoding="utf-8")
+        # Break the historical receipt while keeping the candidate receipt intact.
+        key = "uml_pty_jni_source_sha256="
+        i = hist_text.index(key) + len(key)
+        hist.write_text(
+            hist_text[:i] + ("1" if hist_text[i] == "0" else "0") + hist_text[i + 1 :],
+            encoding="utf-8",
+        )
+        res_hist = self.run_check()
+        self.assertNotEqual(res_hist.returncode, 0)
+        res_cand = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--root",
+                str(self.root),
+                "--uml-build-inputs",
+                "candidate-inputs.txt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cand.returncode, 0, res_cand.stdout + res_cand.stderr)
+
+    def test_real_repo_historical_vs_candidate_receipt(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        res_hist = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--root", str(repo_root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, res_hist.returncode)
+        self.assertIn("SUMMARY: 116 passed, 3 failed", res_hist.stdout)
+        for key in ("uml_pty_jni_source", "uml_pty_jni_cmake", "uml_shm_jni_cmake"):
+            self.assertIn(f"FAIL  UML source receipt {key} matches raw source bytes", res_hist.stdout)
+
+        res_cand = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT),
+                "--root",
+                str(repo_root),
+                "--uml-build-inputs",
+                "tools/release/candidate-uml-build-inputs.txt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, res_cand.returncode, res_cand.stdout + res_cand.stderr)
+        self.assertIn("0 failed", res_cand.stdout)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,9 @@
 import io
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_w04_instrumentation import APP_PACKAGE, PROBE_NAMES, QA_PACKAGE, check_manifest, check_pair
 

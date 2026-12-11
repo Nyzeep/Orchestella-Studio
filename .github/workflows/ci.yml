@@ -271,6 +271,7 @@ jobs:
             exit 1
           fi
           python3 -B -m unittest discover -s tools/ci -p 'test_check_w04_instrumentation.py'
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/standard-debug.apk"
           # Assemble both APKs because the test manifest binds the app APK digest.
           ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest \
             -Porchestella.buildChannel=qa -Porchestella.buildPurpose=w04 \
@@ -290,6 +291,18 @@ jobs:
           "$apkanalyzer" manifest print "$audit/test.apk" 2>/dev/null \
             | python3 -B tools/ci/check_w04_instrumentation.py --kind qa-pair --public-errors \
                 --qa-app-xml "$audit/target.xml" --qa-apk-sha256 "$digest"
+          python3 -B tools/release/check_busybox_uml_notice.py \
+            --standard "$RUNNER_TEMP/standard-debug.apk" \
+            --qa "$audit/target.apk"
+          bt_dir=$(dirname "$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name zipalign | sort -V | tail -1)")
+          python3 -B tools/release/verify_three_apk_isolation.py \
+            --standard-apk "$RUNNER_TEMP/standard-debug.apk" \
+            --qa-app-apk "$audit/target.apk" \
+            --qa-test-apk "$audit/test.apk" \
+            --require-apksigner \
+            --require-zipalign \
+            --apksigner "$bt_dir/apksigner" \
+            --zipalign "$bt_dir/zipalign"
 
   release-metadata:
     name: Release Metadata Gate

@@ -254,10 +254,17 @@ jobs:
       - name: Verify release metadata fields and APK gate parser
         run: |
           python3 tools/release/check_release_fields.py
-          python3 tools/release/test_verify_apk.py
+          python3 -B -m unittest discover -s tools/release -p 'test_*.py'
+          python3 tools/release/verify_three_apk_isolation.py --help >/dev/null
 
       - name: Verify license, NOTICE and source-offer bundle
-        run: python3 tools/release/check_licenses.py
+        run: |
+          python3 tools/release/check_licenses.py --uml-build-inputs tools/release/candidate-uml-build-inputs.txt
+          python3 tools/release/uml_corresponding_source.py check
+          python3 tools/release/check_busybox_uml_notice.py --apk app/build/outputs/apk/debug/app-debug.apk
+          if [ "${{ inputs.dry_run }}" != "yes" ]; then
+            python3 tools/release/check_busybox_uml_notice.py --apk "$APK_PATH"
+          fi
 
       - name: Guard against sensitive developer data
         run: |

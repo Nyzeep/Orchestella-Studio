@@ -43,8 +43,8 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Check-Valid-Until=false update
-apt-get install --yes --no-install-recommends \
+apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update
+apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 install --yes --no-install-recommends \
   bc \
   binutils-aarch64-linux-gnu \
   bison \

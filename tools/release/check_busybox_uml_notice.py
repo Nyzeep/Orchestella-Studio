@@ -54,13 +54,24 @@ def verify(archive: zipfile.ZipFile) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--standard", required=True, type=Path)
-    parser.add_argument("--qa", required=True, type=Path)
+    parser.add_argument("--apk", type=Path, help="verify a single APK")
+    parser.add_argument("--standard", type=Path)
+    parser.add_argument("--qa", type=Path)
     args = parser.parse_args()
-    if args.standard.resolve() == args.qa.resolve():
-        parser.error("supply two distinct prevalidated variant paths")
+    targets: list[tuple[str, Path]]
+    if args.apk is not None:
+        if args.standard is not None or args.qa is not None:
+            parser.error("--apk cannot be combined with --standard/--qa")
+        targets = [("apk", args.apk)]
+    else:
+        if args.standard is None or args.qa is None:
+            parser.error("supply either --apk or both --standard and --qa")
+        if args.standard.resolve() == args.qa.resolve():
+            parser.error("supply two distinct prevalidated variant paths")
+        targets = [("standard", args.standard), ("qa", args.qa)]
+
     failed = False
-    for label, path in (("standard", args.standard), ("qa", args.qa)):
+    for label, path in targets:
         try:
             with zipfile.ZipFile(path) as archive:
                 errors = verify(archive)

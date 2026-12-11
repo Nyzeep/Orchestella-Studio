@@ -33,6 +33,28 @@ download_checked() {
     return 0
   fi
 
+  local fetcher="$REPOSITORY_DIR/tools/release/fetch_pinned_asset.py"
+  if command -v python3 >/dev/null 2>&1 && [[ -f "$fetcher" ]]; then
+    local -a fetch_args=(
+      "$fetcher"
+      --url "$url"
+      --expected-sha256 "$expected"
+      --output "$destination"
+    )
+    if [[ -n "${ORCHESTELLA_ASSET_MIRROR_URLS:-}" ]]; then
+      local mirror_url
+      for mirror_url in ${ORCHESTELLA_ASSET_MIRROR_URLS}; do
+        fetch_args+=(--mirror-url "$mirror_url")
+      done
+    fi
+    if [[ -n "${ORCHESTELLA_ALLOW_LOOPBACK_HTTP_FOR_TEST:-}" ]]; then
+      fetch_args+=(--allow-loopback-http-for-test)
+    fi
+    python3 "${fetch_args[@]}"
+    verify_sha256 "$destination" "$expected"
+    return $?
+  fi
+
   rm -f -- "$partial"
   curl --fail --location --proto '=https' --tlsv1.2 \
     --retry 3 --retry-delay 2 --output "$partial" "$url"

@@ -35,6 +35,7 @@ REQUIRED_FILES = (
     # W3-05 (R-05): UML corresponding-source manifest and build-input pin record.
     "app/src/main/assets/UML-BUILD-INPUTS",
     "app/src/main/assets/UML-GPL-SOURCES.md",
+    "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt",
 )
 
 REFERENCE_DOCS = (
@@ -76,7 +77,14 @@ MANIFEST_REQUIRED_BASENAMES = (
     # W3-05 (R-05): UML build inputs and corresponding-source manifest.
     "UML-BUILD-INPUTS",
     "UML-GPL-SOURCES.md",
+    "BusyBox-bzip2-LICENSE.txt",
 )
+
+BUSYBOX_BZIP2_LICENSE_REL = "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+BUSYBOX_BZIP2_NOTICE_LINK = "licenses/BusyBox-bzip2-LICENSE.txt"
+BUSYBOX_BZIP2_UPSTREAM_MEMBER = "busybox-1.37.0/archival/libarchive/bz/LICENSE"
+BUSYBOX_BZIP2_EXPECTED_SIZE = 1999
+BUSYBOX_BZIP2_EXPECTED_SHA256 = "b5a136ed67798e51fe2e0ca0b2a21cb01b904ff0c9f7d563a6292e276607e58f"
 
 
 class Checker:
@@ -129,6 +137,12 @@ def reviewed_path(root: Path, relative: str) -> Path:
         current=current/part
         if current.is_symlink() or getattr(current.lstat(),"st_file_attributes",0)&0x400:
             raise ValueError("link/reparse point in reviewed source path")
+    resolved_root = root.resolve()
+    resolved_target = current.resolve()
+    try:
+        resolved_target.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError("path escapes repository root") from exc
     if not current.is_file():
         raise ValueError("not a regular file")
     return current
@@ -154,11 +168,14 @@ def check_uml_registry_digests(checker, fields):
         except (ValueError,OSError,UnicodeError) as exc:
             checker.check("UML registry digests "+path,False,str(exc))
 
-def check_uml_source_receipt(checker: Checker) -> None:
+def check_uml_source_receipt(
+    checker: Checker,
+    uml_build_inputs_rel: str = "app/src/main/assets/UML-BUILD-INPUTS",
+) -> None:
     """Bind declared source paths AND raw bytes. This is not a source-bundle or licence ruling."""
     fields = {}
     try:
-        path = reviewed_path(checker.root,"app/src/main/assets/UML-BUILD-INPUTS")
+        path = reviewed_path(checker.root, uml_build_inputs_rel)
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line or line.startswith("#"):
                 continue
@@ -439,6 +456,40 @@ def check_phase5_notice(checker: Checker) -> None:
     )
 
 
+def check_busybox_bzip2_notice_files(checker: Checker) -> None:
+    try:
+        lic = reviewed_path(checker.root, BUSYBOX_BZIP2_LICENSE_REL)
+        raw = lic.read_bytes()
+        ok = (
+            len(raw) == BUSYBOX_BZIP2_EXPECTED_SIZE
+            and hashlib.sha256(raw).hexdigest() == BUSYBOX_BZIP2_EXPECTED_SHA256
+        )
+        checker.check(
+            "BusyBox-bzip2-LICENSE.txt matches pinned upstream bytes",
+            ok,
+            f"bytes={len(raw)} sha256={hashlib.sha256(raw).hexdigest()}",
+        )
+    except (OSError, ValueError) as exc:
+        checker.check("BusyBox-bzip2-LICENSE.txt matches pinned upstream bytes", False, str(exc))
+
+    ref_re = re.compile(r"(?<![\w./-])" + re.escape(BUSYBOX_BZIP2_NOTICE_LINK) + r"(?![\w./-])")
+    for rel in ("app/src/main/assets/NOTICE.UML", "app/src/main/assets/UML-GPL-SOURCES.md"):
+        if not checker.exists(rel):
+            continue
+        text = checker.read(rel)
+        checker.check(
+            f"{rel} references {BUSYBOX_BZIP2_NOTICE_LINK}",
+            bool(ref_re.search(text)),
+            f"missing exact reference to {BUSYBOX_BZIP2_NOTICE_LINK}",
+        )
+        if rel.endswith("UML-GPL-SOURCES.md"):
+            checker.check(
+                f"{rel} cites BusyBox bzip2 upstream member and SHA-256",
+                BUSYBOX_BZIP2_UPSTREAM_MEMBER in text and BUSYBOX_BZIP2_EXPECTED_SHA256 in text,
+                f"missing {BUSYBOX_BZIP2_UPSTREAM_MEMBER} or {BUSYBOX_BZIP2_EXPECTED_SHA256}",
+            )
+
+
 def check_project_spdx(checker: Checker) -> None:
     checked: set[str] = set()
     for rel in PROJECT_SPDX_FILES:
@@ -558,17 +609,23 @@ def main(argv: list[str] | None = None) -> int:
         default=str(Path(__file__).resolve().parents[2]),
         help="repository root to check (default: the checkout containing this script)",
     )
+    parser.add_argument(
+        "--uml-build-inputs",
+        default="app/src/main/assets/UML-BUILD-INPUTS",
+        help="repo-relative UML-BUILD-INPUTS receipt to verify (for candidate verification without mutating historical receipts)",
+    )
     args = parser.parse_args(argv)
 
     checker = Checker(Path(args.root).resolve())
     print(f"License consistency check: {checker.root}")
     check_root_license(checker)
     check_required_files(checker)
-    check_uml_source_receipt(checker)
+    check_uml_source_receipt(checker, args.uml_build_inputs)
     check_notice_musl(checker)
     check_gpl_sources_musl(checker)
     check_project_spdx(checker)
     check_gpu_backend_lock_and_attribution(checker)
+    check_busybox_bzip2_notice_files(checker)
     check_phase5_notice(checker)
     check_references(checker)
     check_release_manifest(checker)

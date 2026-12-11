@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 MODULE_PATH = Path(__file__).with_name("verify_apk.py")
 SPEC = importlib.util.spec_from_file_location("verify_apk", MODULE_PATH)
@@ -98,6 +100,71 @@ class BadgingTests(unittest.TestCase):
             "versionName='0.5.3' platformBuildVersionName='16'\n"
         )
         self.assertEqual((RELEASE_ID, "503", "0.5.3"), verify_apk.parse_badging(line))
+
+
+class ApkTamperAndCertTests(unittest.TestCase):
+    def test_valid_apk_passes_with_release_cert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "app-release.apk"
+            apk.write_bytes(b"synthetic-apk-bytes")
+            badging = (
+                "package: name='io.github.nyzeep.orchestella' "
+                "versionCode='700' versionName='0.7.0'\n"
+            )
+            certs = "Signer #1 certificate DN: CN=Orchestella Release,O=Nyzeep,C=CN\n"
+            with mock.patch.object(verify_apk, "run", side_effect=[badging, certs]):
+                errors, details = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
+            self.assertEqual([], errors)
+            self.assertEqual("0.7.0", details["versionName"])
+
+    def test_one_byte_tampered_apk_rejected_when_apksigner_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "tampered.apk"
+            apk.write_bytes(b"synthetic-apk-tampered")
+            badging = (
+                "package: name='io.github.nyzeep.orchestella' "
+                "versionCode='700' versionName='0.7.0'\n"
+            )
+
+            def fake_run(cmd):
+                if "aapt2" in cmd[0]:
+                    return badging
+                raise RuntimeError("command failed (1): apksigner verify\nDOES NOT VERIFY")
+
+            with mock.patch.object(verify_apk, "run", side_effect=fake_run):
+                errors, _ = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
+            self.assertTrue(any("DOES NOT VERIFY" in e for e in errors), errors)
+
+    def test_debug_signed_apk_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "debug.apk"
+            apk.write_bytes(b"synthetic-debug-apk")
+            badging = (
+                "package: name='io.github.nyzeep.orchestella' "
+                "versionCode='700' versionName='0.7.0'\n"
+            )
+            certs = "Signer #1 certificate DN: CN=Android Debug,O=Android,C=US\n"
+            with mock.patch.object(verify_apk, "run", side_effect=[badging, certs]):
+                errors, _ = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
+            self.assertTrue(any("debug certificate" in e.lower() for e in errors), errors)
+
+    def test_multi_signer_with_second_debug_cert_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "multi.apk"
+            apk.write_bytes(b"synthetic-multi-apk")
+            badging = (
+                "package: name='io.github.nyzeep.orchestella' "
+                "versionCode='700' versionName='0.7.0'\n"
+            )
+            certs = (
+                "Signer #1 certificate DN: CN=Orchestella Release,O=Nyzeep,C=CN\n"
+                "Signer #1 certificate SHA-256 digest: " + ("a" * 64) + "\n"
+                "Signer #2 certificate DN: CN=Android Debug,O=Android,C=US\n"
+                "Signer #2 certificate SHA-256 digest: " + ("3" * 64) + "\n"
+            )
+            with mock.patch.object(verify_apk, "run", side_effect=[badging, certs]):
+                errors, _ = verify_apk.verify_apk(apk, RELEASE_ID, "0.7.0", "aapt2", "apksigner")
+            self.assertTrue(any("debug certificate" in e.lower() for e in errors), errors)
 
 
 if __name__ == "__main__":
