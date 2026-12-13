@@ -1,5 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.distros
 
+import io.github.nyzeep.orchestella.ui.screens.wizard.AvailabilityTier
+import io.github.nyzeep.orchestella.ui.screens.wizard.DecisionAvailability
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
@@ -24,10 +26,12 @@ internal object DistrosPreviewStates {
             kernelProfile = "full-smp-arm64",
         ),
         reason = "4 KB 物理设备与当前启动选项通过隔离 QA 验证。",
+        availability = DecisionAvailability(AvailabilityTier.Verified, "本地镜像校验通过，配置预算充足。"),
     )
     private val compatibility = DistroRuntimeRecommendation(
         identity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION),
         reason = "此发行版的完整档尚未通过验收。新建实例建议使用兼容策略。",
+        availability = DecisionAvailability(AvailabilityTier.Compatibility, "软件模拟；速度可能低于原生执行。"),
     )
     private val publicRecommendation = compatibility.copy(
         reason = "当前设备在公开通道使用兼容策略。完整档仅在 4 KB 物理设备的隔离 QA 通道开放。",

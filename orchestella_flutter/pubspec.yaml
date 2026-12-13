@@ -1,0 +1,63 @@
+name: orchestella_flutter
+description: "Orchestella Studio Android workstation with Prism UI."
+
+# The following defines the version and build number for your application.
+# A version number is three numbers separated by dots, like 1.2.43
+# followed by an optional build number separated by a +.
+# Both the version and the builder number may be overridden in flutter
+# build by specifying --build-name and --build-number, respectively.
+# In Android, build-name is used as versionName while build-number used as versionCode.
+# Read more about Android versioning at https://developer.android.com/studio/publish/versioning
+# In iOS, build-name is used as CFBundleShortVersionString while build-number used as CFBundleVersion.
+# Read more about iOS versioning at
+# https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
+#
+# This version is used _only_ for the Runner app, which is used if you just do
+# a `flutter run`. It has no impact on any other native host app that you embed
+# your Flutter project into.
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.0.0
+  prism_ui: ^0.1.3
+
+  flutter_svg: ^2.5.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  pigeon: ^25.5.0
+
+# For information on the generic Dart part of this file, see the
+# following page: https://dart.dev/tools/pub/pubspec
+
+flutter:
+  # The following line ensures that the Material Icons font is
+  # included with your application, so that you can use the icons in
+  # the material Icons class.
+  uses-material-design: true
+  # Prism registers its own shaders; do not include a second renderer.
+  assets:
+    - assets/icons/
+    - assets/images/
+    - assets/licenses/prism_ui-NOTICE.txt
+    - assets/licenses/prism_ui-THIRD-PARTY.txt
+
+  # This section identifies your Flutter project as a module meant for
+  # embedding in a native host app.  These identifiers should _not_ ordinarily
+  # be changed after generation - they are used to ensure that the tooling can
+  # maintain consistency when adding or modifying assets and plugins.
+  # They also do not have any bearing on your native host application's
+  # identifiers, which may be completely independent or the same as these.
+  module:
+    androidX: true
+    androidPackage: io.github.nyzeep.orchestella.orchestella_flutter
+    iosBundleIdentifier: io.github.nyzeep.orchestella.orchestellaFlutter

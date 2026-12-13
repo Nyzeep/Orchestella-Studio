@@ -17,10 +17,13 @@ on:
       - "app/src/main/java/io/github/nyzeep/orchestella/*Activity*.java"
       - "app/src/main/res/**"
       - "app/src/test/**"
+      - "app/src/testDebug/**"
+      - "orchestella_flutter/**"
       - "app/build.gradle.kts"
       - "gradle.properties"
       - "gradle/libs.versions.toml"
       - "tools/ci/check_motion_literals.py"
+      - "tools/ci/prepare-flutter-android.sh"
       - ".github/workflows/ui-verify.yml"
   workflow_dispatch:
 
@@ -66,7 +69,7 @@ jobs:
             yes | "$SDKMANAGER" --licenses || true
             sdk_ok=0
             for attempt in 1 2 3; do
-              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0"; then
+              if "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;27.0.12077973"; then
                 sdk_ok=1
                 break
               fi
@@ -74,13 +77,16 @@ jobs:
               sleep 10
             done
             if [ "$sdk_ok" != 1 ]; then
-              echo "::error::sdkmanager could not install platforms;android-36 and build-tools;36.1.0 after 3 attempts"
+              echo "::error::sdkmanager could not install platforms;android-36, build-tools;36.1.0 and ndk;27.0.12077973 after 3 attempts"
               exit 1
             fi
           fi
 
       - name: Make gradlew executable
         run: chmod +x gradlew
+
+      - name: Build the Flutter debug AAR
+        run: bash tools/ci/prepare-flutter-android.sh debug
 
       # W1-02 (A4-M1/M6): the motion-literal gate joins CI. The scanner is
       # self-contained (stdlib only) and carries its own self-test.

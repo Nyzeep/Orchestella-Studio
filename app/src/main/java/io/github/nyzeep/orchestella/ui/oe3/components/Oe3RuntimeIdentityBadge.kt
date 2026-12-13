@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.ui.design.components.TerminalChrome
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
@@ -39,10 +40,12 @@ fun Oe3RuntimeIdentityBadge(
     identity: RuntimeIdentity,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    emphasized: Boolean = true,
 ) {
     val colors = Oe3ThemeValues.colors
-    val fill = runtimeBadgeFill(identity, colors, ContextCompat.getColor(LocalContext.current, R.color.status_running))
-    val ink = ThemeColors.onColor(fill).oe3Color()
+    val identityColor = runtimeBadgeFill(identity, colors, ContextCompat.getColor(LocalContext.current, R.color.status_running))
+    val fill = if (emphasized) identityColor else ThemeColors.blend(colors.surfaceRaised, identityColor, 0.16f)
+    val ink = if (emphasized) ThemeColors.onColor(fill) else ThemeColors.readable(colors.onSurface, fill)
     Column(
         modifier = modifier
             .background(fill.oe3Color(), RuntimeIdentityBadgeSpec.shape)
@@ -53,13 +56,13 @@ fun Oe3RuntimeIdentityBadge(
         Text(
             text = if (compact) identity.compactLabel else identity.label,
             style = Oe3Typography.style(Oe3TextRole.BodyStrong),
-            color = ink,
+            color = ink.oe3Color(),
         )
         if (identity.graphicsLabel != null) {
             Text(
                 text = identity.graphicsLabel,
                 style = Oe3Typography.style(Oe3TextRole.Caption),
-                color = ink,
+                color = if (emphasized) ink.oe3Color() else ThemeColors.readable(colors.onSurfaceVariant, fill).oe3Color(),
             )
         }
     }
@@ -68,16 +71,18 @@ fun Oe3RuntimeIdentityBadge(
 /** Native rendering for the detail and terminal headers. Callers own the text layout. */
 object Oe3RuntimeIdentityView {
     @JvmStatic
-    fun bind(view: TextView, identity: RuntimeIdentity, text: String = identity.label) {
-        val store = ThemeStore(view.context)
-        val colors = Oe3Colors.resolve(store.resolve(), store.uiPureBlack())
+    @JvmOverloads
+    fun bind(view: TextView, identity: RuntimeIdentity, text: String = identity.label, chrome: TerminalChrome? = null) {
+        val colors = chrome?.colors ?: ThemeStore(view.context).let { Oe3Colors.resolve(it.resolve(), it.uiPureBlack()) }
         val fill = runtimeBadgeFill(identity, colors, ContextCompat.getColor(view.context, R.color.status_running))
+        val ink = ThemeColors.onColor(fill)
+        val radius = view.resources.getDimension(R.dimen.oe_btn_pill_radius)
         ThemeApplier.setRole(view, ThemeApplier.Role.PRESERVE)
-        view.background = GradientDrawable().apply {
-            cornerRadius = view.resources.getDimension(R.dimen.oe_btn_pill_radius)
+        view.background = chrome?.surface(fill, radius, ink) ?: GradientDrawable().apply {
+            cornerRadius = radius
             setColor(fill)
         }
-        view.setTextColor(ThemeColors.onColor(fill))
+        view.setTextColor(ink)
         view.text = text
     }
 }

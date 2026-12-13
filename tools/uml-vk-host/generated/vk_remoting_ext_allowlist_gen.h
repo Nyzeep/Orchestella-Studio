@@ -20,15 +20,11 @@ static const char *const VKREM_ALLOWED_DEVICE_EXTS[] = {
     "VK_EXT_4444_formats",
     "VK_EXT_blend_operation_advanced",
     "VK_EXT_border_color_swizzle",
-    "VK_EXT_color_write_enable",
-    "VK_EXT_conditional_rendering",
     "VK_EXT_custom_border_color",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_extended_dynamic_state",
-    "VK_EXT_extended_dynamic_state2",
-    "VK_EXT_extended_dynamic_state3",
     "VK_EXT_host_query_reset",
     "VK_EXT_image_2d_view_of_3d",
     "VK_EXT_image_robustness",
@@ -58,7 +54,6 @@ static const char *const VKREM_ALLOWED_DEVICE_EXTS[] = {
     "VK_EXT_texel_buffer_alignment",
     "VK_EXT_transform_feedback",
     "VK_EXT_vertex_attribute_divisor",
-    "VK_EXT_vertex_input_dynamic_state",
     "VK_KHR_16bit_storage",
     "VK_KHR_8bit_storage",
     "VK_KHR_bind_memory2",
@@ -101,7 +96,7 @@ static const char *const VKREM_ALLOWED_DEVICE_EXTS[] = {
     "VK_KHR_vulkan_memory_model",
     "VK_KHR_zero_initialize_workgroup_memory",
 };
-#define VKREM_ALLOWED_DEVICE_EXTS_COUNT (83u)
+#define VKREM_ALLOWED_DEVICE_EXTS_COUNT (78u)
 
 static inline bool vkrem_sorted_str_contains(const char *const *tbl, size_t n, const char *needle) {
     if (!needle || n == 0) return false;

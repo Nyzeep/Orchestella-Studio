@@ -376,6 +376,50 @@ public final class UmlGpuBackendSupervisorTest {
         UmlGpuBackendSupervisor.StopEvidence postCrashStop = supervisor.stop(50L);
         assertEquals(UmlGpuBackendSupervisor.StopResult.ALREADY_STOPPED, postCrashStop.result());
         assertEquals(0, postCrashStop.residualProcessCount());
+
+        // Restarting after SIGKILL crash preserves exact UmlGpuQuotaPolicy limits without relaxation.
+        List<List<String>> recoveryArgvs = Collections.synchronizedList(new ArrayList<>());
+        FakeGpuProcess recoveredDaemon = new FakeGpuProcess(8890L, 0, true, "");
+        recoveredDaemon.exitOnDestroy = true;
+        UmlGpuBackendSupervisor recoverySupervisor =
+                new UmlGpuBackendSupervisor(
+                        (argv, env, wd) -> {
+                            recoveryArgvs.add(List.copyOf(argv));
+                            if (argv.contains("--probe")) {
+                                Path probeOut = Path.of(argValue(argv, "--probe-out"));
+                                Files.writeString(
+                                        probeOut, HARDWARE_PROBE_JSON, StandardCharsets.UTF_8);
+                                return new FakeGpuProcess(8889L, 0, false, "");
+                            }
+                            Path readyFile = Path.of(argValue(argv, "--ready-file"));
+                            Files.writeString(
+                                    readyFile, "READY 65356 8890\n", StandardCharsets.UTF_8);
+                            return recoveredDaemon;
+                        },
+                        null,
+                        100L);
+        UmlGpuBackendSupervisor.StartOutcome recovered =
+                recoverySupervisor.start(
+                        new UmlGpuBackendSupervisor.StartRequest(
+                                "inst-crash",
+                                "gen-recover",
+                                runtimeDir,
+                                fakeBinary,
+                                65356,
+                                VALID_TOKEN,
+                                quota,
+                                false,
+                                500L,
+                                500L));
+        assertEquals(UmlGpuBackendSupervisor.State.RUNNING, recovered.state());
+        List<String> daemonArgv = recoveryArgvs.get(1);
+        assertEquals(Long.toString(quota.vramQuotaBytes()), argValue(daemonArgv, "--quota-bytes"));
+        assertEquals(
+                Long.toString(quota.maxSingleAllocBytes()),
+                argValue(daemonArgv, "--max-single-alloc-bytes"));
+        assertEquals(Integer.toString(quota.maxAllocCount()), argValue(daemonArgv, "--max-alloc-count"));
+        assertEquals(Integer.toString(quota.maxHandles()), argValue(daemonArgv, "--max-handles"));
+        assertEquals(UmlGpuBackendSupervisor.StopResult.CONFIRMED, recoverySupervisor.stop(50L).result());
     }
 
     @Test

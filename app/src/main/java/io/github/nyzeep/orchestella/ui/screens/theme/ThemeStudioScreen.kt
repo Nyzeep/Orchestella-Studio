@@ -99,7 +99,9 @@ fun ThemeStudioScreen(
                 pureBlack = state.pureBlack,
                 cornerDp = state.cornerDp,
                 surfaceOpacityPercent = state.surfaceOpacityPercent,
-                glass = state.glass,
+                // Match the running shell's effective Off/Auto/Always + legacy level, not the
+                // raw legacy preference. No extra preference, second theme or font-scale multiplier.
+                glass = GlassOption.entries.first { it.level == Oe3ThemeValues.info.glassLevel },
                 navStyle = state.navStyle,
                 fontFamily = fontFamily,
                 reduceMotion = reduceMotion,

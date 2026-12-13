@@ -505,10 +505,22 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
     case OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES: {
         VkExtensionProperties ep;
         memset(&ep, 0, sizeof(ep));
-        snprintf(ep.extensionName, sizeof(ep.extensionName), "%s", VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        /* An older peer can report host-only dynamic state. Mesa 25.0.7
+         * calls both commands unconditionally during context creation. */
+        const char *names[] = {
+            VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
+            VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+            VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+            VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+            VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
+            VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
+        };
         ep.specVersion = 1u;
-        rb_u32(resp, 1u);
-        rb_write(resp, &ep, sizeof(ep));
+        rb_u32(resp, sizeof(names) / sizeof(names[0]));
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            snprintf(ep.extensionName, sizeof(ep.extensionName), "%s", names[i]);
+            rb_write(resp, &ep, sizeof(ep));
+        }
         return VK_SUCCESS;
     }
     case OP_CREATE_DEVICE: {
@@ -645,6 +657,22 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         m->seen_destroy_tpl++;
         return VK_SUCCESS;
 
+    case OP_CREATE_GRAPHICS_PIPELINES: {
+        (void)rr_u64(&r);
+        (void)rr_u64(&r);
+        assert(rr_u32(&r) == 1u);
+        assert(req_flags & VKREM_FLAG_PIPELINE_RENDERING);
+        assert(rr_u32(&r) == 1u);
+        assert(rr_u32(&r) == 3u); /* view mask */
+        assert(rr_u32(&r) == 2u);
+        assert(rr_u32(&r) == VK_FORMAT_R8G8B8A8_UNORM);
+        assert(rr_u32(&r) == VK_FORMAT_UNDEFINED);
+        assert(rr_u32(&r) == VK_FORMAT_D24_UNORM_S8_UINT);
+        assert(rr_u32(&r) == VK_FORMAT_D24_UNORM_S8_UINT);
+        assert(!r.err);
+        rb_u64(resp, m->next_handle++);
+        return VK_SUCCESS;
+    }
     case OP_ALLOC_COMMAND_BUFFERS: {
         (void)rr_u64(&r); (void)rr_u64(&r); (void)rr_u32(&r);
         uint32_t cnt = rr_u32(&r);
@@ -703,7 +731,7 @@ static void *mock_host_thread(void *arg) {
         VkRemAuthResp aresp = {
             .magic = VKREM_MAGIC,
             .status = VKREM_AUTH_FAILED,
-            .flags = m->enable_hostfs ? VKREM_FLAG_HOSTFS : 0u,
+            .flags = (m->enable_hostfs ? VKREM_FLAG_HOSTFS : 0u) | VKREM_FLAG_PIPELINE_RENDERING,
             .reserved = VKREM_PROTO_VERSION,
         };
         if (areq.magic == VKREM_MAGIC &&
@@ -1008,6 +1036,9 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     assert(fn_dev_exts(pd, NULL, &dec, NULL) == VK_SUCCESS);
     assert(dec == 2u);
     VkExtensionProperties dexts[4];
+    uint32_t one = 1u;
+    assert(fn_dev_exts(pd, NULL, &one, dexts) == VK_INCOMPLETE);
+    assert(one == 1u && strcmp(dexts[0].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0);
     assert(fn_dev_exts(pd, NULL, &dec, dexts) == VK_SUCCESS);
     bool has_swapchain = false, has_dyn_rend = false;
     for (uint32_t i = 0; i < dec; ++i) {
@@ -1031,6 +1062,12 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         .enabledExtensionCount = 2u, .ppEnabledExtensionNames = dev_exts,
     };
     VkDevice dev = VK_NULL_HANDLE;
+    const char *unsupported = VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME;
+    VkDeviceCreateInfo bad_dci = dci;
+    bad_dci.enabledExtensionCount = 1u;
+    bad_dci.ppEnabledExtensionNames = &unsupported;
+    assert(fn_create_dev(pd, &bad_dci, NULL, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    assert(dev == VK_NULL_HANDLE);
     assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_SUCCESS);
     assert(valid_loader_magic_value(dev));
     assert(!mock.saw_wsi_dev_ext);
@@ -1039,6 +1076,24 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     PFN_vkGetDeviceProcAddr fn_gdpa =
         (PFN_vkGetDeviceProcAddr)vk_icdGetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
     assert(fn_gdpa != NULL);
+
+    /* Zink dynamic rendering with a gap in the color attachment array. */
+    PFN_vkCreateGraphicsPipelines fn_gp = (PFN_vkCreateGraphicsPipelines)fn_gdpa(dev, "vkCreateGraphicsPipelines");
+    VkFormat colors[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED };
+    VkPipelineRenderingCreateInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .viewMask = 3u, .colorAttachmentCount = 2u, .pColorAttachmentFormats = colors,
+        .depthAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+        .stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+    };
+    VkGraphicsPipelineCreateInfo gp = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering,
+    };
+    VkPipeline pipe = VK_NULL_HANDLE;
+    assert(fn_gp(dev, VK_NULL_HANDLE, 1u, &gp, NULL, &pipe) == VK_SUCCESS);
+    assert(pipe != VK_NULL_HANDLE);
+    rendering.colorAttachmentCount = VKREM_MAX_ATTACHMENTS + 1u;
+    assert(fn_gp(dev, VK_NULL_HANDLE, 1u, &gp, NULL, &pipe) == VK_ERROR_INITIALIZATION_FAILED);
 
     /* OP_GET_DEVICE_QUEUE2 + loader magic */
     PFN_vkGetDeviceQueue2 fn_gdq2 = (PFN_vkGetDeviceQueue2)fn_gdpa(dev, "vkGetDeviceQueue2");

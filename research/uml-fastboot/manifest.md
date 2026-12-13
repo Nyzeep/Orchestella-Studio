@@ -102,7 +102,7 @@ OUT=$PWD/out bash build-rootfs.sh aarch64
 | `kernel.config` | `8b854fe2…6051` | `8b854fe2…6051` | 逐字节一致 |
 | `kernel-noinitrd.config` | `863de65f…bd26e` | `863de65f…bd26e` | 逐字节一致 |
 
-复现条件：同一源码 tar（`08578a49…e0116c`）、同一 NDK r29、同一容器路径 `/src` 与 `/work/research/uml-fastboot/out`、`KBUILD_BUILD_TIMESTAMP` 固定、initramfs cpio mtime 固定为 0。**跨不同构建路径**时 `CONFIG_INITRAMFS_SOURCE` 的绝对路径会进入 `kernel.config`，内核本体与 initramfs 仍预期一致；未做跨路径验证。
+历史复现条件为同一源码 tar（`08578a49…e0116c`）、同一 NDK r29、同一容器路径 `/src` 与 `/work/research/uml-fastboot/out`、固定 `KBUILD_BUILD_TIMESTAMP` 和 initramfs cpio mtime。W06-06 的跨路径验证和现行 pin 见第 7 节。
 
 ### ARM64 SMP（同 config + `CONFIG_SMP=y` + `NR_CPUS=8`）
 
@@ -123,3 +123,20 @@ SMP 内核比 UP 大 837,744 B（+8.8%）；stub 与 initramfs 相同。ARM64 SM
 - 16 KB 宿主：`not-tested`。
 - x86_64 宿主参考：见 `bench-matrix.example.result.md`；宿主为 Linux 5.4，`close_range` 不存在 → SECCOMP 探测失败，参考运行在 **ptrace** 模式（`seccomp=auto`），不是 ARM64 设备上的 SECCOMP 快路径；不得外推。
 - fast profile 不承诺 systemd/Docker/网络；`cgroup2` 挂载 ≠ Docker 可用。
+
+## 7. W06-06 ARM64 UP 跨路径复现与现行 pin
+
+两份干净的 Linux 源码副本和构建输出使用不同长度的路径。统一使用 Ubuntu 24.04、NDK r29、GCC 13.3.0、GNU Make 4.3 和 GNU ld 2.42。
+
+旧构建将绝对的 `CONFIG_INITRAMFS_SOURCE` 写入 IKCONFIG，两个路径由此产生不同的内核字节。旧、新构建的压缩 cpio 完全一致。现行构建把 cpio 放在 Kbuild 输出目录，以相对文件名配置，固定构建版本并映射源码和输出路径。两份产物均通过逐字节比较。
+
+| 产物 | 大小 (B) | 两路径 SHA-256 |
+| --- | ---: | --- |
+| `linux-fast` | 9,517,760 | `2ff3437173811020dc96198624474411ec57478815e15eafcb012a9725ddf8c9` |
+| `linux-fast-noinitrd` | 8,862,400 | `472c4510c5e25365024f8ccf6630ddc5498effbf69effec494df31c6518d4554` |
+| `stub_exe` | 2,056 | `87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12` |
+| `initramfs.cpio.gz` | 661,899 | `7523c9a20b956a3104d04540559422a7b566ef630a592c9d4ca8fdb2e5bd8381` |
+| `kernel.config` | 30,676 | `aceb44805b2628fa480463a74b8cb38e731f4e091e25bbcf3203b628f2f567c5` |
+| `kernel-noinitrd.config` | 30,506 | `863de65f04ab18d141f98867b3cf20591e88acf57f3a3cc4d2e8ea416d0bd26e` |
+
+两份内核与 stub 的 16 KB ELF 静态门均通过。真机结论由候选设备收据记录。

@@ -7,7 +7,7 @@ import androidx.annotation.RequiresApi
 
 /**
  * RuntimeShader 编译池（W2-05 净室增量 A）：按 key 缓存 `(source, RuntimeShader)`
- * 二元组，让 AGSL 源串在同一进程里只编译一次。
+ * 二元组，让 AGSL 源串在同一挂载的玻璃表面中只编译一次。
  *
  * == 借鉴声明（净室重写）==
  *
@@ -30,12 +30,8 @@ import androidx.annotation.RequiresApi
  *
  * == 契约 ==
  *
- * - **前提：单消费点**（W2-05 审查轴二 P2-2）：每个 key 当前只有一个消费方
- *   （[Oe3LiquidGlass]，生产组合中同时只有一个 L2 表面）。共享实例的 uniform
- *   在 RenderEffect 创建时快照，此后互不传播——因此两个**不同 shape/size 的
- *   并存消费点**会各写各的 uniform 再各建快照，互踩仅发生在「快照前的窗口」；
- *   当前单消费点下不存在并发写。若未来出现第二个并存消费点，必须按消费点
- *   扩 key（或改回 per-scope 发放），不得直接复用本池单槽。
+ * - 多个选择器与导航栏可同时挂载；每个 [Scope] 只由一个表面持有，
+ *   不共享写入中的 uniform。作用域由组合记住，离开页面即可以回收。
  * - 命中且 source 逐字一致 → 返回**同一实例**（调用方直接复用）。
  * - key 命中但 source 不同 → 重新编译并覆盖该槽；不同 key 同 source → 各自
  *   独立实例（不跨 key 共享）。
@@ -55,9 +51,13 @@ import androidx.annotation.RequiresApi
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal object Oe3RuntimeShaderPool {
 
-    private class Entry(val source: String, val shader: RuntimeShader)
+    internal class Entry(val source: String, val shader: RuntimeShader)
 
-    private val cache = HashMap<String, Entry>()
+    internal class Scope {
+        internal val cache = HashMap<String, Entry>()
+    }
+
+    private val shared = Scope()
 
     /**
      * 取（或新建）key 对应的 [RuntimeShader]。命中且 [source] 逐字一致时复用
@@ -67,8 +67,8 @@ internal object Oe3RuntimeShaderPool {
      * （[Oe3LiquidGlass.effectFor] 本就全量 set，天然满足）。
      */
     @Synchronized
-    fun obtain(key: String, source: String): RuntimeShader? {
-        cache[key]?.let { entry ->
+    fun obtain(key: String, source: String, scope: Scope = shared): RuntimeShader? {
+        scope.cache[key]?.let { entry ->
             if (entry.source == source) return entry.shader
         }
         val shader = try {
@@ -80,7 +80,7 @@ internal object Oe3RuntimeShaderPool {
             Log.w("Oe3Glass", "RuntimeShader unavailable for $key, refraction falls back", failure)
             return null
         }
-        cache[key] = Entry(source, shader)
+        scope.cache[key] = Entry(source, shader)
         return shader
     }
 }

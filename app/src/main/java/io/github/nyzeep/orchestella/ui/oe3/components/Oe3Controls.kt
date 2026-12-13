@@ -27,6 +27,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
@@ -35,11 +37,16 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassEnabled
+import io.github.nyzeep.orchestella.ui.oe3.glass.rememberOe3GlassGuard
+import io.github.nyzeep.orchestella.ui.oe3.theme.LocalOe3CornerRadius
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
@@ -218,6 +225,9 @@ private fun Oe3ButtonContent(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressScale = rememberPressScale(interaction, enabled = enabled)
+    val info = Oe3ThemeValues.info
+    val sheen = enabled && paint.fill.alpha > 0f && !info.pureBlack && !info.reducedMotion &&
+        info.glassLevel != Oe3GlassLevel.None && LocalOe3GlassEnabled.current && !rememberOe3GlassGuard().requiresSolid
 
     Row(
         modifier = modifier
@@ -235,10 +245,17 @@ private fun Oe3ButtonContent(
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(paint.shape)
+            .clip(LocalOe3CornerRadius.current?.let { RoundedCornerShape(it) } ?: paint.shape)
             .background(
                 paint.fill.copy(alpha = if (enabled) paint.fill.alpha else paint.fill.alpha * 0.4f),
             )
+            .then(if (!sheen) Modifier else Modifier.drawWithCache {
+                val highlight = Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = if (info.isDark) .10f else .16f), Color.Transparent),
+                    endY = this.size.height * .69f,
+                )
+                onDrawBehind { drawRect(highlight) }
+            })
             .indication(interaction, LocalIndication.current)
             .heightIn(min = size.visualHeight)
             .padding(horizontal = size.horizontalPadding),
@@ -252,6 +269,7 @@ private fun Oe3ButtonContent(
         Text(
             text = text,
             style = Oe3Typography.style(Oe3TextRole.BodyStrong),
+            textAlign = TextAlign.Center,
             color = paint.ink.copy(alpha = if (enabled) 1f else 0.5f),
             maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,

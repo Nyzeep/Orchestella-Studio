@@ -769,13 +769,187 @@ public final class DesktopSessionCoordinatorTest {
         coordinator.onForeground();
 
         coordinator.confirmFrame(frameOf(1920, 1080)); // no evidence observed yet: begin() returns null
+        assertFalse(coordinator.hasConfirmedPresentation());
         assertFalse(client.requests().contains("CONFIRM-FRAME"));
 
         coordinator.pollOnce(); // observe generation A
+        channel.connected = true;
+        assertFalse(coordinator.hasConfirmedPresentation());
         // The frame must postdate the observation: the gate stamps notBeforeNs at observe.
         coordinator.confirmFrame(frameOf(1920, 1080)); // now the ticket flows through to the bridge
         assertTrue(client.requests()
                 .contains("ORCHESTELLA/FEATURES 1 CONFIRM-FRAME desktop-labwc " + GENERATION_A));
+        assertTrue(coordinator.hasConfirmedPresentation());
+        session.desktopTransportEpoch++;
+        assertFalse(coordinator.hasConfirmedPresentation());
+        coordinator.onBackground();
+        assertFalse(coordinator.hasConfirmedPresentation());
+    }
+
+    @Test
+    public void manualRecoveryIsSingleFlightAndCannotRunAfterItsEpochOrForeground() throws Exception {
+        FakeSession session = registeredSession();
+        session.channel = new FakeChannel();
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "awaiting-frame"));
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DirectExecutor executor = new DirectExecutor();
+        executor.deferExecutions = true;
+        var coordinator = coordinator(session, new FakeHost(), new RecordingFailureSink(), executor);
+        assertFalse(coordinator.requestDisplayRecovery());
+        coordinator.onForeground();
+        assertTrue(coordinator.requestDisplayRecovery());
+        assertFalse(coordinator.requestDisplayRecovery());
+        session.desktopTransportEpoch++;
+        executor.deferredCommands.remove(0).run();
+        assertTrue(session.reconnectCalls.isEmpty());
+        assertTrue(coordinator.requestDisplayRecovery());
+        coordinator.onBackground();
+        executor.deferredCommands.remove(0).run();
+        assertTrue(session.reconnectCalls.isEmpty());
+        coordinator.onForeground();
+        assertTrue(coordinator.requestDisplayRecovery());
+        executor.deferredCommands.remove(0).run();
+        assertEquals(1, session.reconnectCalls.size());
+        assertFalse(coordinator.hasConfirmedPresentation());
+    }
+
+    @Test
+    public void sameGenerationRecoveryRequiresFreshNonPlaceholderWithoutAnyNewRuntimeCommand() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        session.channel = channel;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.desktopTransportEpoch = 7;
+        String json = evidencePayload(GENERATION_A, "ready").replace("1920", "16").replace("1080", "8");
+        String status = "ORCHESTELLA/OK features " + json;
+        ScriptedClient wire = new ScriptedClient(status, status, "ORCHESTELLA/ERROR not-ready", status, status, status);
+        session.client = wire.client;
+        assertTrue(wire.client.handshake(TOKEN).accepted());
+        DirectExecutor executor = new DirectExecutor();
+        var c = coordinator(session, new FakeHost(), new RecordingFailureSink(), executor);
+        c.onForeground();
+        c.pollOnce();
+        channel.connected = true;
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue(c.hasConfirmedPresentation());
+        var stale = frameOf(16, 8).withCaptureGeneration(GENERATION_A);
+        int reconnects = session.reconnectCalls.size();
+        channel.connected = false;
+        c.onStreamDiscontinuity();
+        channel.connected = true;
+        c.confirmFrame(stale);
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.pollOnce(); // rejected STATUS cannot arm an observational gate
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.pollOnce();
+        c.confirmFrame(stale);
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.confirmFrame(new DisplayChannel.FrameData(16, 8, 64, DisplayChannel.FrameData.FORMAT_RGBA_8888,
+                new byte[512], 2L, System.nanoTime()).withCaptureGeneration(GENERATION_A));
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_B));
+        assertFalse(c.hasCurrentPresentationEvidence());
+        ScriptedClient other = new ScriptedClient();
+        assertTrue(other.client.handshake(TOKEN).accepted());
+        session.client = other.client;
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertFalse("still-ready old bridge cannot complete a local observer", c.hasCurrentPresentationEvidence());
+        session.client = wire.client;
+        assertFalse("frame from the wrong bridge was never accepted", c.hasCurrentPresentationEvidence());
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertFalse("a retired observer cannot revive on identity reuse", c.hasCurrentPresentationEvidence());
+        c.pollOnce();
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue("HUD can now report a newly presented frame", c.hasCurrentPresentationEvidence());
+        assertFalse("local observation must not masquerade as a fresh runtime receipt", c.hasConfirmedPresentation());
+        c.pollOnce();
+        assertTrue(c.hasCurrentPresentationEvidence());
+        assertEquals(reconnects, session.reconnectCalls.size());
+        assertEquals("no new handshake or CONFIRM-FRAME", 1, wire.requests().split("CONFIRM-FRAME", -1).length - 1);
+        assertEquals(0L, c.latestResizeTelemetry().generation());
+        session.client = other.client;
+        assertFalse("old local proof must not survive bridge replacement", c.hasCurrentPresentationEvidence());
+        session.client = wire.client;
+        session.desktopTransportEpoch++;
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.onBackground();
+        assertFalse(c.hasCurrentPresentationEvidence());
+    }
+
+    @Test
+    public void serverProofBindsBridgeDisplayAndVerifiedRelayButReentryCanProveNewLink() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel first = new FakeChannel();
+        FakeChannel second = new FakeChannel();
+        first.connected = second.connected = true;
+        session.channel = first;
+        session.requiresVerifiedCaptureGeneration = true;
+        session.desktopTransportEpoch = 7;
+        String status = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready")
+                .replace("1920", "16").replace("1080", "8");
+        ScriptedClient a = new ScriptedClient(status, status);
+        ScriptedClient b = new ScriptedClient(status, status);
+        assertTrue(a.client.handshake(TOKEN).accepted()); assertTrue(b.client.handshake(TOKEN).accepted());
+        session.client = a.client;
+        var old = coordinator(session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        old.onForeground(); old.pollOnce(); old.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue(old.hasConfirmedPresentation());
+        session.client = b.client;
+        assertTrue(a.client.isReady());
+        assertFalse("same epoch, wrong bridge", old.hasCurrentPresentationEvidence());
+        session.client = a.client;
+        session.desktopTransportEpoch = 0;
+        assertFalse(old.hasCurrentPresentationEvidence());
+        session.desktopTransportEpoch = 7;
+        session.channel = second;
+        assertFalse("old channel still online is not authority for replacement", old.hasCurrentPresentationEvidence());
+        first.connected = false;
+        assertFalse(old.hasCurrentPresentationEvidence());
+        old.onBackground();
+        session.client = b.client;
+        var current = coordinator(session, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        current.onForeground(); current.pollOnce();
+        assertFalse(current.hasCurrentPresentationEvidence());
+        current.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue(current.hasConfirmedPresentation());
+    }
+
+    @Test
+    public void verifiedUmlCannotUseZeroEpochEvenWhenItNeverChanges() throws Exception {
+        FakeSession s = registeredSession();
+        FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
+        s.requiresVerifiedCaptureGeneration = true;
+        String status = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready")
+                .replace("1920", "16").replace("1080", "8");
+        ScriptedClient wire = new ScriptedClient(status, status); s.client = wire.client;
+        assertTrue(wire.client.handshake(TOKEN).accepted());
+        var c = coordinator(s, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        c.onForeground(); c.pollOnce(); c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertFalse(c.hasCurrentPresentationEvidence());
+    }
+
+    @Test
+    public void explicitRecoveryProtectsPendingModeButCanRescueAnAcceptedResizeWithoutAFrame() throws Exception {
+        FakeSession s = registeredSession(); FakeChannel ch = new FakeChannel(); s.channel = ch;
+        ScriptedClient wire = new ScriptedClient("ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready"));
+        s.client = wire.client; assertTrue(wire.client.handshake(TOKEN).accepted());
+        AtomicLong time = new AtomicLong(1);
+        var c = new DesktopSessionCoordinator(s, instanceId, ch, 360, 640, 1, new FakeHost(),
+                new RecordingFailureSink(), new DirectExecutor(), t -> DesktopControlClient.of(t.bridgeClient()), time::get);
+        c.onForeground();
+        long gen = c.enqueueResize(640, 480, 1);
+        assertFalse(c.requestDisplayRecovery());
+        assertTrue(c.onResizeCompositorApplied(gen, true));
+        assertFalse(c.requestDisplayRecovery());
+        time.addAndGet(TimeUnit.SECONDS.toNanos(3));
+        assertTrue(c.requestDisplayRecovery());
+        assertEquals(1, s.reconnectCalls.size());
+        assertEquals(gen, c.latestResizeTelemetry().generation());
+        assertFalse(c.latestResizeTelemetry().isFirstFramePresented());
+        assertFalse(c.hasConfirmedPresentation());
     }
 
     @Test

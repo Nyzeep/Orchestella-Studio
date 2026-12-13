@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.ui.screens.distros
 
+import io.github.nyzeep.orchestella.ui.screens.wizard.DecisionAvailability
 import androidx.annotation.StringRes
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.R
@@ -100,6 +101,7 @@ data class DistroCardUi(
 data class DistroRuntimeRecommendation(
     val identity: RuntimeIdentity,
     val reason: String? = null,
+    val availability: DecisionAvailability = DecisionAvailability.unknown(),
 )
 
 /**

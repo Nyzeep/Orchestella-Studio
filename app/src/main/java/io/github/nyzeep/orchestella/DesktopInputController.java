@@ -368,6 +368,11 @@ public final class DesktopInputController {
      * when the activity must fall through to {@code super.dispatchKeyEvent}.
      */
     public Boolean dispatchKeyEvent(KeyEvent event) {
+        return dispatchKeyEvent(event, ch -> true, ch -> {});
+    }
+
+    Boolean dispatchKeyEvent(KeyEvent event, java.util.function.Predicate<DisplayChannel> maySend,
+            java.util.function.Consumer<DisplayChannel> delivered) {
         if (event == null) {
             return null;
         }
@@ -378,11 +383,16 @@ public final class DesktopInputController {
                 }
             }
         }
-        return dispatchKey(event.getKeyCode(), event.getAction(), event.getMetaState());
+        return dispatchKey(event.getKeyCode(), event.getAction(), event.getMetaState(), maySend, delivered);
     }
 
     /** Pure-JVM testable seam for key mapping and virtual modifier merging. */
     Boolean dispatchKey(int androidKeyCode, int action, int androidMetaState) {
+        return dispatchKey(androidKeyCode, action, androidMetaState, ch -> true, ch -> {});
+    }
+
+    private Boolean dispatchKey(int androidKeyCode, int action, int androidMetaState,
+            java.util.function.Predicate<DisplayChannel> maySend, java.util.function.Consumer<DisplayChannel> delivered) {
         DisplayChannel dispatchChannel = resolveDispatchChannel();
         if (dispatchChannel != null && virtualKeyBar.getChannel() != dispatchChannel) {
             virtualKeyBar.setChannel(dispatchChannel);
@@ -396,7 +406,9 @@ public final class DesktopInputController {
             io.github.nyzeep.orchestella.runtime.contract.KeyEvent input = action == KeyEvent.ACTION_DOWN
                     ? io.github.nyzeep.orchestella.runtime.contract.KeyEvent.press(linuxCode, modifiers, System.nanoTime())
                     : io.github.nyzeep.orchestella.runtime.contract.KeyEvent.release(linuxCode, modifiers, System.nanoTime());
+            if (!maySend.test(dispatchChannel)) return false;
             boolean sent = dispatchChannel.sendInputEvent(input);
+            if (sent) delivered.accept(dispatchChannel);
             if (action == KeyEvent.ACTION_DOWN && virtualMods != 0 && !DesktopKeyMapper.isModifierKey(linuxCode)) {
                 virtualKeyBar.getStateMachine().onNonModifierKeyPressed();
                 postUpdateModifierButtons();
@@ -463,12 +475,15 @@ public final class DesktopInputController {
         }
         final String[] options = SENSITIVITY_OPTIONS;
         int selectedIndex = sensitivityIndexFor(mapper.getDampingFactor());
-        OeDialogs.choose(activity, activity.getString(R.string.trackpad_sensitivity_title), options, which -> {
+        java.util.function.IntConsumer select = which -> {
             mapper.setDampingFactor(SENSITIVITY_FACTORS[which]);
             Toast.makeText(
                     activity,
                     activity.getString(R.string.trackpad_sensitivity_updated, options[which]),
                     Toast.LENGTH_SHORT).show();
-        });
+        };
+        String title = activity.getString(R.string.trackpad_sensitivity_title);
+        if (activity instanceof DesktopActivity desktop) desktop.chooseDesktopAction(title, options, select);
+        else OeDialogs.choose(activity, title, options, select);
     }
 }

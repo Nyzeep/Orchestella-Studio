@@ -105,6 +105,7 @@ class ConnectionPagesActivity : AppCompatActivity() {
         val theme: AppTheme = ThemeCatalog.default,
         val pureBlack: Boolean = false,
         val textScale: Float = 1f,
+        val cornerRadiusDp: Int? = null,
         val reduceMotion: Boolean = false,
         val surfaceAlpha: Float = 1f,
         val backgroundUri: String? = null,
@@ -122,6 +123,7 @@ class ConnectionPagesActivity : AppCompatActivity() {
             theme = theme,
             pureBlack = theme.isDark && themeStore.uiPureBlack(),
             textScale = themeStore.textScaleFactor(),
+            cornerRadiusDp = themeStore.cornerRadiusDpOrNull(),
             reduceMotion = !ValueAnimator.areAnimatorsEnabled(),
             surfaceAlpha = OeAppBackgroundSpec.surfaceAlpha(themeStore.uiSurfaceOpacityPercent()),
             backgroundUri = themeStore.backgroundUri(),
@@ -233,6 +235,7 @@ class ConnectionPagesActivity : AppCompatActivity() {
                 theme = current.theme,
                 pureBlack = current.pureBlack,
                 textScale = current.textScale,
+                cornerRadiusDp = current.cornerRadiusDp,
                 reduceMotion = current.reduceMotion,
             ) {
                 val isDark = current.theme.isDark

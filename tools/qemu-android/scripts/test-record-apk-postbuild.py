@@ -180,6 +180,7 @@ def main():
     rc, out, err = run(['emit', '--apk', apk_path, '--lock', lock_path,
                         '--signing-cert-sha256', cert_sha,
                         '--signature-verified', 'true',
+                        '--source-commit', '1' * 40,
                         '--signing-identity-kind', 'pinned-baseline',
                         '--out', record_path])
     check('emit-positive', rc == 0 and 'APK_POSTBUILD_RECORD_EMITTED' in out,
@@ -203,8 +204,9 @@ def main():
     rc, out, err = run(['verify', '--record', record_path,
                         '--expectations', exp_path,
                         '--require-lock-sha256',
-                        '--require-signing-baseline'])
-    check('verify-positive', rc == 0 and 'APK_POSTBUILD_RECORD_VERIFIED' in out,
+                        '--require-signing-baseline', '--candidate-commit', '1' * 40])
+    # This legacy fixture derives its policy from the producer. It is not an independent approval.
+    check('neg:producer-only-pinned-policy', rc == 65 and 'approval-binding-invalid' in err,
           err or out)
 
     def verify_negative(label, record_mut=None, exp_mut=None, expect=None):

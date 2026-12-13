@@ -250,3 +250,9 @@ fun InstancesEmptyBlackLargePreview() {
 fun InstancesProgressDarkLargePreview() {
     InstancesPreview(ThemeCatalog.moonshotDark, pureBlack = false, textScale = 1.3f, state = previewWithProgress)
 }
+
+@Preview(name = "100 instances · Expanded · 130%", group = "instances", widthDp = 840, heightDp = 650)
+@Composable fun InstancesWidePreview() = InstancesPreview(ThemeCatalog.moonshotDark, true, 1.3f,
+    InstancesUiState(listOf(InstanceGroupUi(InstanceGroup.Stopped, List(100) { index ->
+        previewStopped.copy(id = "preview-$index", name = "Debian $index")
+    })), totalCount = 100, runningCount = 0))

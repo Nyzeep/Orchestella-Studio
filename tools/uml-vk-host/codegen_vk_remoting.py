@@ -65,6 +65,9 @@ CURATED_INSTANCE_EXTENSIONS: frozenset[str] = frozenset({
 })
 
 # Curated proxy-supported device extensions for Vulkan 1.0-1.3 / Zink / Blender 4.5.
+# Only advertise extensions with a complete guest recording and host replay
+# path. In particular Zink calls ColorWriteEnable and PatchControlPoints at
+# context creation, before any draw. Host support alone is insufficient.
 CURATED_DEVICE_EXTENSIONS: frozenset[str] = frozenset({
     "VK_KHR_16bit_storage",
     "VK_KHR_8bit_storage",
@@ -110,15 +113,11 @@ CURATED_DEVICE_EXTENSIONS: frozenset[str] = frozenset({
     "VK_EXT_4444_formats",
     "VK_EXT_blend_operation_advanced",
     "VK_EXT_border_color_swizzle",
-    "VK_EXT_color_write_enable",
-    "VK_EXT_conditional_rendering",
     "VK_EXT_custom_border_color",
     "VK_EXT_depth_clip_control",
     "VK_EXT_depth_clip_enable",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_extended_dynamic_state",
-    "VK_EXT_extended_dynamic_state2",
-    "VK_EXT_extended_dynamic_state3",
     "VK_EXT_host_query_reset",
     "VK_EXT_image_2d_view_of_3d",
     "VK_EXT_image_robustness",
@@ -148,7 +147,6 @@ CURATED_DEVICE_EXTENSIONS: frozenset[str] = frozenset({
     "VK_EXT_texel_buffer_alignment",
     "VK_EXT_transform_feedback",
     "VK_EXT_vertex_attribute_divisor",
-    "VK_EXT_vertex_input_dynamic_state",
 })
 
 # Curated POD pNext structs (validated against vk.xml for strict zero-nested-pointer POD).
@@ -158,15 +156,11 @@ CURATED_FEATURE_STRUCTS: frozenset[str] = frozenset({
     "VkPhysicalDevice8BitStorageFeatures",
     "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT",
     "VkPhysicalDeviceBufferDeviceAddressFeatures",
-    "VkPhysicalDeviceColorWriteEnableFeaturesEXT",
-    "VkPhysicalDeviceConditionalRenderingFeaturesEXT",
     "VkPhysicalDeviceCustomBorderColorFeaturesEXT",
     "VkPhysicalDeviceDepthClipControlFeaturesEXT",
     "VkPhysicalDeviceDepthClipEnableFeaturesEXT",
     "VkPhysicalDeviceDescriptorIndexingFeatures",
     "VkPhysicalDeviceDynamicRenderingFeatures",
-    "VkPhysicalDeviceExtendedDynamicState2FeaturesEXT",
-    "VkPhysicalDeviceExtendedDynamicState3FeaturesEXT",
     "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT",
     "VkPhysicalDeviceHostQueryResetFeatures",
     "VkPhysicalDeviceImage2DViewOf3DFeaturesEXT",
@@ -202,7 +196,6 @@ CURATED_FEATURE_STRUCTS: frozenset[str] = frozenset({
     "VkPhysicalDeviceUniformBufferStandardLayoutFeatures",
     "VkPhysicalDeviceVariablePointersFeatures",
     "VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT",
-    "VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT",
     "VkPhysicalDeviceVulkan11Features",
     "VkPhysicalDeviceVulkan12Features",
     "VkPhysicalDeviceVulkan13Features",
@@ -216,7 +209,6 @@ CURATED_PROPERTY_STRUCTS: frozenset[str] = frozenset({
     "VkPhysicalDeviceDepthStencilResolveProperties",
     "VkPhysicalDeviceDescriptorIndexingProperties",
     "VkPhysicalDeviceDriverProperties",
-    "VkPhysicalDeviceExtendedDynamicState3PropertiesEXT",
     "VkPhysicalDeviceFloatControlsProperties",
     "VkPhysicalDeviceIDProperties",
     "VkPhysicalDeviceInlineUniformBlockProperties",

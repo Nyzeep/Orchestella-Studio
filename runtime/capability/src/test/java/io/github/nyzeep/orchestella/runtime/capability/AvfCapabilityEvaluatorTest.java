@@ -242,6 +242,8 @@ public final class AvfCapabilityEvaluatorTest {
         assertTrue(readiness.wizardEligible(), "ready device needs no wizard but is eligible");
         assertEquals("完整 Linux · 权限预检满足（启动待验证）", readiness.performanceBadge(),
                 "preflight badge must not claim hardware execution");
+        assertTrue(readiness.performanceBadge().contains("启动待验证"),
+                "AVF preflight pass must never claim product support without real guest boot");
     }
 
     private static void sdkBelowAndroid13IsRefusedWithoutWizard() {

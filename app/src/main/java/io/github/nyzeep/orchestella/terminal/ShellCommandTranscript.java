@@ -37,6 +37,23 @@ final class ShellCommandTranscript {
     private int rows;
     private boolean enabled;
     private Phase phase = Phase.BETWEEN;
+    // Optional guest-reported status, never an authorization or a PTY/process liveness signal.
+    private Integer reportedExitCode;
+
+    TerminalScreenModel.ReportedShellStatus reportedShellStatus() {
+        return new TerminalScreenModel.ReportedShellStatus(phase == Phase.OUTPUT, reportedExitCode);
+    }
+
+    private static Integer exitCode(String marker) {
+        if (!marker.startsWith("133;D;") || marker.length() < 7 || marker.length() > 9) return null;
+        int code = 0;
+        for (int i = 6; i < marker.length(); i++) {
+            char digit = marker.charAt(i);
+            if (digit < '0' || digit > '9') return null;
+            code = 10 * code + digit - '0';
+        }
+        return code <= 255 ? code : null;
+    }
     private TerminalScreenModel pane;
     /** Identity of {@link #pane}: bumped on every replacement so cache keys survive version collisions. */
     private long paneGeneration;
@@ -80,6 +97,7 @@ final class ShellCommandTranscript {
             if (eraseGrid) clearContinuations();
             return;
         }
+        reportedExitCode = null;
         clearContinuations();
         pane = replacePane(); prompt = new ArrayList<>(); submitted = null; phase = Phase.BETWEEN;
         bufferedOutput.setLength(0);
@@ -108,7 +126,10 @@ final class ShellCommandTranscript {
                 // The only consumer of the caller's snapshot; fetched lazily so the
                 // enabling OSC itself never pays for a full-history projection.
                 addCompleted(trim(original.get().spans), -1);
-            } else if (phase == Phase.OUTPUT) finishOutput();
+            } else if (phase == Phase.OUTPUT) {
+                reportedExitCode = null; // replacement prompt without a matching D
+                finishOutput();
+            }
             prompt = new ArrayList<>(); submitted = null;
             pane = replacePane(); phase = Phase.PROMPT;
             clearContinuations();
@@ -147,6 +168,7 @@ final class ShellCommandTranscript {
             continuationStart = -1;
         } else if (value.equals("133;C") || value.startsWith("133;C;cmd=")) {
             if (phase != Phase.INPUT) return false;
+            reportedExitCode = null;
             submitted = value.startsWith("133;C;cmd=") ? decode(value.substring(10)) : null;
             if (submitted != null) {
                 // Validate and strip PS2 ranges on the UNTRIMMED pane text: a trailing
@@ -219,6 +241,7 @@ final class ShellCommandTranscript {
             clearContinuations();
             pane = replacePane(); phase = Phase.OUTPUT;
         } else if (value.startsWith("133;D")) {
+            reportedExitCode = phase == Phase.OUTPUT ? exitCode(value) : null;
             if (phase == Phase.OUTPUT) finishOutput();
             else if (phase == Phase.BETWEEN && pane != null) addCompleted(trim(paneSnapshot().spans), -1);
             // Ctrl+C and empty input have no C payload. Discard unsubmitted echo.

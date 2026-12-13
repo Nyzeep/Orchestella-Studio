@@ -327,6 +327,14 @@ def check_log_viewer(code):
     if total_exec != 2 or len(exec_calls) != 2:
         fail(f'LogViewerActivity must contain exactly 2 fixed logcat array exec calls (found total={total_exec}, logcat={len(exec_calls)})')
 
+def check_android_workspace_host_port(code):
+    if re.search(r'\bProcessBuilder\b', code) or SHELL_RE.search(code):
+        fail('AndroidWorkspaceHostPort must not use ProcessBuilder or a shell')
+    exec_calls = re.findall(r'Runtime\.getRuntime\(\)\.exec\(\s*arrayOf\(\s*"logcat"', code)
+    total_exec = count_matches(r'Runtime\.getRuntime\(\)\.exec\(', code)
+    if total_exec != 2 or len(exec_calls) != 2:
+        fail(f'AndroidWorkspaceHostPort must contain exactly 2 fixed logcat array exec calls (found total={total_exec}, logcat={len(exec_calls)})')
+
 def check_network_gateway(code):
     if 'NativeExecutableStore.ensure(context, "libgvproxy.so")' not in code or '"-config"' not in code:
         fail('NetworkGatewayDaemon must spawn packaged libgvproxy.so with fixed -config flag')
@@ -365,6 +373,7 @@ reviewed_exec_sites = {
     'app/src/main/java/io/github/nyzeep/orchestella/NetworkGatewayDaemon.java': check_network_gateway,
     'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceLauncher.java': check_uml_face_launcher,
     'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceWiring.kt': check_uml_face_wiring,
+    'app/src/main/java/io/github/nyzeep/orchestella/flutterbridge/AndroidWorkspaceHostPort.kt': check_android_workspace_host_port,
 }
 
 nes_rel = 'app/src/main/java/io/github/nyzeep/orchestella/NativeExecutableStore.java'

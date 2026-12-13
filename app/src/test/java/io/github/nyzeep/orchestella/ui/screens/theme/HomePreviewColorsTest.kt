@@ -1,7 +1,9 @@
 package io.github.nyzeep.orchestella.ui.screens.theme
 
+import io.github.nyzeep.orchestella.ui.oe3.components.workspaceHeroHighlight
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Colors
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -11,6 +13,21 @@ class HomePreviewColorsTest {
 
     private val dark = ThemeCatalog.constructivistWorkstation
     private val light = ThemeCatalog.constructivistWorkstationLight
+
+    @Test
+    fun heroLightUsesTheWeakerPureBlackTintAndGuardsBothTextRoles() {
+        val black = 0xFF000000.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        assertEquals(ThemeColors.blend(black, white, 0.20f), workspaceHeroHighlight(black, white, white, white, false))
+        assertEquals(ThemeColors.blend(black, white, 0.10f), workspaceHeroHighlight(black, white, white, white, true))
+
+        // A custom palette may only just pass on the surface. Test each ink independently.
+        val marginal = 0xFF757575.toInt()
+        assertTrue(ThemeColors.contrast(marginal, white) >= 4.5)
+        assertTrue(ThemeColors.contrast(marginal, ThemeColors.blend(white, black, 0.20f)) < 4.5)
+        assertEquals(white, workspaceHeroHighlight(white, black, marginal, black, false))
+        assertEquals(white, workspaceHeroHighlight(white, black, black, marginal, false))
+    }
 
     @Test
     fun darkThemeMapsEveryRoleFromTheResolvedPalette() {

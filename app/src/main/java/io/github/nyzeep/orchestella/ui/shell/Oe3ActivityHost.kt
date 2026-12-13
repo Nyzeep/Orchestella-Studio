@@ -1,8 +1,10 @@
 package io.github.nyzeep.orchestella.ui.shell
 
 import android.animation.ValueAnimator
+import android.app.ActivityManager
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
@@ -21,8 +23,15 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassDeviceCap
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassMode
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3ControlBackdrop
+import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassStrategy
+import io.github.nyzeep.orchestella.ui.oe3.glass.oe3GlassSource
+import io.github.nyzeep.orchestella.ui.oe3.glass.rememberOe3GlassState
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 
@@ -33,18 +42,26 @@ private data class HostAppearance(
     val textScale: Float,
     val reduceMotion: Boolean,
     val cornerRadiusDp: Int?,
+    val glassLevel: Oe3GlassLevel,
     val surfaceAlpha: Float,
     val backgroundUri: String?,
 )
 
-private fun readAppearance(store: ThemeStore): HostAppearance {
+private fun ComponentActivity.readAppearance(store: ThemeStore): HostAppearance {
     val theme = store.resolve()
+    val mode = GlassMode.fromKey(store.uiGlassMode())
+    val still = !ValueAnimator.areAnimatorsEnabled()
+    val constrained = still || getSystemService(PowerManager::class.java)?.isPowerSaveMode == true ||
+        getSystemService(ActivityManager::class.java)?.isLowRamDevice == true ||
+        (mode != GlassMode.Always && GlassDeviceCap.fromKey(store.uiGlassDeviceCap()) == GlassDeviceCap.L0)
     return HostAppearance(
         theme = theme,
         pureBlack = theme.isDark && store.uiPureBlack(),
         monoBody = store.uiFontChoice() == "mono",
         textScale = store.textScaleFactor(),
-        reduceMotion = !ValueAnimator.areAnimatorsEnabled(),
+        reduceMotion = still,
+        glassLevel = if (constrained) Oe3GlassLevel.None else
+            Oe3GlassStrategy.resolveLevel(mode, store.uiGlassLevelKeyOrNull()),
         cornerRadiusDp = store.cornerRadiusDpOrNull(),
         surfaceAlpha = OeAppBackgroundSpec.surfaceAlpha(store.uiSurfaceOpacityPercent()),
         backgroundUri = store.backgroundUri(),
@@ -98,6 +115,7 @@ internal fun ComponentActivity.setOe3HostContent(
             textScale = current.textScale,
             reduceMotion = current.reduceMotion,
             cornerRadiusDp = current.cornerRadiusDp,
+            glassLevel = current.glassLevel,
         ) {
             val isDark = current.theme.isDark
             DisposableEffect(isDark) {
@@ -106,12 +124,17 @@ internal fun ComponentActivity.setOe3HostContent(
                 controller.isAppearanceLightNavigationBars = !isDark
                 onDispose {}
             }
+            // Only the wallpaper/tonal field is a source. Never sample the
+            // wizard content itself or the text fields above this sibling.
+            val backdrop = if (current.glassLevel == Oe3GlassLevel.None) null else rememberOe3GlassState()
             CompositionLocalProvider(
+                LocalOe3ControlBackdrop provides backdrop,
                 LocalOe3PageBottomPadding provides 0.dp,
                 LocalOeSurfaceAlpha provides current.surfaceAlpha,
             ) {
                 Box(Modifier.fillMaxSize()) {
                     OeAppBackground(
+                        modifier = Modifier.oe3GlassSource(backdrop),
                         mode = OeAppBackgroundSpec.resolve(current.backgroundUri, current.pureBlack),
                     )
                     Box(Modifier.fillMaxSize().navigationBarsPadding()) {

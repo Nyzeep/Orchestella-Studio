@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -20,9 +22,19 @@ NOTICE_UML = (
     "UML engine components ship in the main APK. The written-offer text for "
     "the guest-runtime assets is guest-assets/SOURCE-OFFER.txt; the UML "
     "components ride the same written-offer channel.\n"
+    "BusyBox bzip2 notice: licenses/BusyBox-bzip2-LICENSE.txt (verbatim upstream file).\n"
     "Optional QA GPU backend: lib/arm64-v8a/libuml_vk_host.so using "
     "KhronosGroup/Vulkan-Headers v1.4.309 (Apache-2.0 OR MIT).\n"
 )
+UML_GPL_SOURCES_MD = (
+    NOTICE_UML
+    + "Archive member: busybox-1.37.0/archival/libarchive/bz/LICENSE, SHA-256 "
+    + "b5a136ed67798e51fe2e0ca0b2a21cb01b904ff0c9f7d563a6292e276607e58f.\n"
+)
+REAL_BZIP2_LICENSE = (
+    Path(__file__).resolve().parents[2]
+    / "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+).read_bytes()
 UML_BUILD_INPUTS = (
     "schema=uml-build-inputs-1\n"
     "gpu_backend_host_apk_entry=lib/arm64-v8a/libuml_vk_host.so\n"
@@ -79,6 +91,7 @@ MANIFEST_FILES = [
     "LICENSE",
     "app/src/main/assets/NOTICE.QEMU",
     "app/src/main/assets/NOTICE.UML",
+    "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt",
     "app/src/main/assets/UML-BUILD-INPUTS",
     "app/src/main/assets/UML-GPL-SOURCES.md",
     "app/src/main/assets/NOTICE.GUEST-RUNTIME",
@@ -101,6 +114,11 @@ def write(root: Path, rel: str, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+_S = importlib.util.spec_from_file_location("candidate_licenses", SCRIPT)
+_MODULE = importlib.util.module_from_spec(_S)
+_S.loader.exec_module(_MODULE)
+
+
 class LicenseCheckTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -112,8 +130,11 @@ class LicenseCheckTests(unittest.TestCase):
         )
         write(self.root, "app/src/main/assets/NOTICE.QEMU", NOTICE_QEMU)
         write(self.root, "app/src/main/assets/NOTICE.UML", NOTICE_UML)
+        bzip2_lic = self.root / "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+        bzip2_lic.parent.mkdir(parents=True, exist_ok=True)
+        bzip2_lic.write_bytes(REAL_BZIP2_LICENSE)
         write(self.root, "app/src/main/assets/UML-BUILD-INPUTS", UML_BUILD_INPUTS)
-        write(self.root, "app/src/main/assets/UML-GPL-SOURCES.md", NOTICE_UML)
+        write(self.root, "app/src/main/assets/UML-GPL-SOURCES.md", UML_GPL_SOURCES_MD)
         write(self.root, "app/src/main/assets/NOTICE.GUEST-RUNTIME", NOTICE_GUEST)
         write(self.root, "app/src/main/assets/QEMU-GPL-SOURCES.md", NOTICE_QEMU)
         write(
@@ -207,6 +228,52 @@ class LicenseCheckTests(unittest.TestCase):
             "tools/release/release_bundle_manifest.json",
             json.dumps({"schema": 1, "files": MANIFEST_FILES}),
         )
+
+        # Synthetic known-good sources only; never rewrite the real receipt.
+        fields=[]
+        for key, canonical in _MODULE.UML_SOURCE_FIELDS.items():
+            p=self.root/canonical
+            if not p.exists():
+                write(self.root,canonical,"# SPDX-License-Identifier: GPL-3.0-or-later\n")
+            fields.extend([key+"="+canonical,key+"_sha256="+hashlib.sha256(p.read_bytes()).hexdigest()])
+        artifact={k:hashlib.sha256(("fixture-only:"+k).encode()).hexdigest()
+                  for k in set(_MODULE.NOTICE_PIN_SEQUENCE+_MODULE.JAVA_PIN_SEQUENCE)}
+        for key in sorted(artifact):
+            if key!="full_config_from_manifest":fields.append(key+"_sha256="+artifact[key])
+        write(self.root,"app/src/main/assets/NOTICE.UML",NOTICE_UML+"\n".join(artifact[k] for k in _MODULE.NOTICE_PIN_SEQUENCE)+"\n")
+        write(self.root,_MODULE.JAVA_REGISTRY,"// SPDX-License-Identifier: GPL-3.0-or-later\n"+"\n".join(artifact[k] for k in _MODULE.JAVA_PIN_SEQUENCE)+"\n")
+        fc=artifact["full_config_from_manifest"]
+        write(self.root,"research/uml-full/manifest.md","| "+chr(96)+"kernel-full.config"+chr(96)+" | 5 | "+fc+" | "+fc+" |\n")
+        write(self.root,"app/src/main/assets/UML-BUILD-INPUTS",UML_BUILD_INPUTS+"\n".join(fields)+"\n")
+
+    def mutate_test_digest(self,relative,original):
+        p=self.root/relative;s=p.read_text(encoding="utf8")
+        self.assertIn(original,s)
+        p.write_text(s.replace(original,("0" if original[0]!="0" else "1")+original[1:],1),encoding="utf8")
+    def test_notice_one_digit(self):
+        self.mutate_test_digest("app/src/main/assets/NOTICE.UML",hashlib.sha256(b"fixture-only:uml_kernel").hexdigest())
+        self.assert_failure(self.run_check(),"FAIL  UML registry digests app/src/main/assets/NOTICE.UML")
+    def test_java_one_digit(self):
+        self.mutate_test_digest(_MODULE.JAVA_REGISTRY,hashlib.sha256(b"fixture-only:uml_kernel").hexdigest())
+        self.assert_failure(self.run_check(),"FAIL  UML registry digests "+_MODULE.JAVA_REGISTRY)
+    def test_build_receipt_product_one_digit(self):
+        self.mutate_test_digest("app/src/main/assets/UML-BUILD-INPUTS",hashlib.sha256(b"fixture-only:uml_kernel").hexdigest())
+        self.assert_failure(self.run_check(),"FAIL  UML registry digests app/src/main/assets/NOTICE.UML")
+
+    def test_source_receipt_single_digest_digit(self) -> None:
+        rec=self.root/"app/src/main/assets/UML-BUILD-INPUTS"
+        text=rec.read_text(encoding="utf-8"); key="uml_pty_jni_source_sha256="
+        i=text.index(key)+len(key); rec.write_text(text[:i]+("1" if text[i]=="0" else "0")+text[i+1:],encoding="utf-8")
+        self.assert_failure(self.run_check(),"FAIL  UML source receipt uml_pty_jni_source matches raw source bytes")
+
+    def test_source_receipt_duplicate(self) -> None:
+        with (self.root/"app/src/main/assets/UML-BUILD-INPUTS").open("a",encoding="utf8") as f: f.write("schema=another\n")
+        self.assert_failure(self.run_check(),"FAIL  UML source receipt is readable and unambiguous")
+
+    def test_source_receipt_path_substitution(self) -> None:
+        rec=self.root/"app/src/main/assets/UML-BUILD-INPUTS";text=rec.read_text(encoding="utf8")
+        rec.write_text(text.replace("uml_pty_jni_source=app/","uml_pty_jni_source=../",1),encoding="utf8")
+        self.assert_failure(self.run_check(),"FAIL  UML source receipt uml_pty_jni_source matches the required path")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -372,6 +439,82 @@ class LicenseCheckTests(unittest.TestCase):
             self.run_check(),
             "FAIL  app/src/main/assets/NOTICE.UML declares libuml_vk_host.so and Vulkan-Headers v1.4.309",
         )
+
+    def test_busybox_bzip2_license_tamper_fails(self) -> None:
+        bzip2_lic = self.root / "app/src/main/assets/licenses/BusyBox-bzip2-LICENSE.txt"
+        bzip2_lic.write_bytes(b"X" + REAL_BZIP2_LICENSE[1:])
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  BusyBox-bzip2-LICENSE.txt matches pinned upstream bytes",
+        )
+
+    def test_busybox_bzip2_notice_reference_missing_fails(self) -> None:
+        text = (self.root / "app/src/main/assets/NOTICE.UML").read_text(encoding="utf-8")
+        (self.root / "app/src/main/assets/NOTICE.UML").write_text(
+            text.replace("licenses/BusyBox-bzip2-LICENSE.txt", "licenses/old.txt"),
+            encoding="utf-8",
+        )
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  app/src/main/assets/NOTICE.UML references licenses/BusyBox-bzip2-LICENSE.txt",
+        )
+
+    def test_candidate_build_inputs_override_leaves_historical_untouched(self) -> None:
+        hist = self.root / "app/src/main/assets/UML-BUILD-INPUTS"
+        hist_text = hist.read_text(encoding="utf-8")
+        cand = self.root / "candidate-inputs.txt"
+        cand.write_text(hist_text, encoding="utf-8")
+        # Break the historical receipt while keeping the candidate receipt intact.
+        key = "uml_pty_jni_source_sha256="
+        i = hist_text.index(key) + len(key)
+        hist.write_text(
+            hist_text[:i] + ("1" if hist_text[i] == "0" else "0") + hist_text[i + 1 :],
+            encoding="utf-8",
+        )
+        res_hist = self.run_check()
+        self.assertNotEqual(res_hist.returncode, 0)
+        res_cand = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--root",
+                str(self.root),
+                "--uml-build-inputs",
+                "candidate-inputs.txt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cand.returncode, 0, res_cand.stdout + res_cand.stderr)
+
+    def test_real_repo_packaged_and_candidate_receipts_pass(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        res_packaged = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--root", str(repo_root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, res_packaged.returncode, res_packaged.stdout + res_packaged.stderr)
+        self.assertIn("SUMMARY: 120 passed, 0 failed", res_packaged.stdout)
+
+        res_cand = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT),
+                "--root",
+                str(repo_root),
+                "--uml-build-inputs",
+                "tools/release/candidate-uml-build-inputs.txt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, res_cand.returncode, res_cand.stdout + res_cand.stderr)
+        self.assertIn("0 failed", res_cand.stdout)
 
 
 if __name__ == "__main__":

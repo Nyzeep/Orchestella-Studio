@@ -25,7 +25,7 @@ public class DesktopHudOverlay {
         this.capabilityMatrix = capabilityMatrix;
         if (capabilityMatrix != null) {
             this.runtimeContext = DesktopHudFormatter.resolveRuntimeContext(
-                    null, capabilityMatrix, "Raw", capabilityMatrix.supportsGpuAcceleration());
+                    null, capabilityMatrix, "—", capabilityMatrix.supportsGpuAcceleration());
         }
 
         if (this.containerView != null) {

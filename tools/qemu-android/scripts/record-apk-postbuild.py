@@ -20,6 +20,7 @@ packaging identity. Lock/APK identity changes still follow policy section 7.
 """
 import argparse
 import hashlib
+import io
 import json
 import posixpath
 import re
@@ -45,6 +46,51 @@ class Rejected(ValueError):
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def read_unique_json(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise Rejected('duplicate-json-field')
+            result[key] = value
+        return result
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+
+
+def check_zip_names(names):
+    seen = set()
+    for name in names:
+        if name in seen:
+            raise Rejected('duplicate-zip-member')
+        seen.add(name)
+    manifests = seen.intersection(('runtime-artifacts-v1.sha256', 'assets/runtime-artifacts-v1.sha256'))
+    if not manifests:
+        raise Rejected('runtime-artifacts-manifest-missing')
+    if len(manifests) != 1:
+        raise Rejected('ambiguous-runtime-artifacts-manifest')
+
+
+def manifest_member(names, target, manifest_name, seen):
+    matches = [name for name in (target, 'assets/' + target) if name in names]
+    if manifest_name in matches:
+        raise Rejected('manifest-self-referencing')
+    if not matches:
+        raise Rejected('manifest-member-missing:' + target)
+    if len(matches) != 1 or matches[0] in seen:
+        raise Rejected('ambiguous-manifest-member')
+    seen.add(matches[0])
+    return matches[0]
+
+
+def native_by_path(entries):
+    result = {}
+    for entry in entries:
+        if entry['path'] in result:
+            raise Rejected('duplicate-native-path')
+        result[entry['path']] = entry
+    return result
 
 
 def parse_elf64(data):
@@ -122,13 +168,13 @@ def _validate_hex64(value, reason):
     upper = value.strip().upper()
     if upper in PLACEHOLDER_TOKENS or upper.startswith('<'):
         raise Rejected('unapproved-or-placeholder:' + reason)
-    if not HEX64_RE.match(value):
+    if not HEX64_RE.fullmatch(value):
         raise Rejected('invalid-sha256:' + reason)
     return value
 
 
 def emit(apk_path, lock_path, signing_cert_sha256=None, signature_verified=None,
-         signing_identity_kind=None):
+         signing_identity_kind=None, source_commit=None):
     import os
     if os.path.islink(apk_path) or not os.path.isfile(apk_path):
         raise Rejected('missing-or-indirect-apk:' + apk_path)
@@ -138,7 +184,8 @@ def emit(apk_path, lock_path, signing_cert_sha256=None, signature_verified=None,
         signing_cert_sha256 = _validate_hex64(signing_cert_sha256.lower(), 'signing_cert_sha256')
     if signing_identity_kind is not None and signing_identity_kind not in SIGNING_IDENTITY_KINDS:
         raise Rejected('invalid-signing-identity-kind:' + str(signing_identity_kind))
-    lock_bytes = open(lock_path, 'rb').read()
+    with open(lock_path, 'rb') as lock:
+        lock_bytes = lock.read()
     pins = read_lock_pins(lock_bytes.decode('utf-8'))
     with open(apk_path, 'rb') as f:
         apk_bytes = f.read()
@@ -152,6 +199,8 @@ def emit(apk_path, lock_path, signing_cert_sha256=None, signature_verified=None,
         'lock_pins': {k: pins[k] for k in
                       ('apk_abi', 'apk_entry', 'apk_packaging_mode', 'runtime_data')},
     }
+    if source_commit is not None:
+        record['source_commit'] = check_source_commit(source_commit, 'record-commit-invalid')
     if signing_cert_sha256 is not None:
         record['signing_cert_sha256'] = signing_cert_sha256
     if signature_verified is not None:
@@ -161,13 +210,16 @@ def emit(apk_path, lock_path, signing_cert_sha256=None, signature_verified=None,
     entries = {}
     manifest_name = None
     manifest_lines = []
-    with zipfile.ZipFile(apk_path) as z:
+    # Hashing and ZIP/ELF parsing share exactly the same immutable measured bytes.
+    # The external signing verifier must also be bound to this digest before release.
+    with zipfile.ZipFile(io.BytesIO(apk_bytes)) as z:
         infos = z.infolist()
+        check_zip_names(info.filename for info in infos)
         for info in infos:
             name = info.filename
             if name.endswith('/'):
                 continue
-            data = z.read(name)
+            data = z.read(info)
             if name in ('runtime-artifacts-v1.sha256', 'assets/runtime-artifacts-v1.sha256'):
                 manifest_name = name
                 for line in data.decode('utf-8').splitlines():
@@ -212,16 +264,10 @@ def emit(apk_path, lock_path, signing_cert_sha256=None, signature_verified=None,
             raise Rejected('mixed-native-entry-storage')
         record['manifest_name'] = manifest_name
         namelist = set(z.namelist())
+        seen_members = set()
         for row in manifest_lines:
             target_name = row['name']
-            if target_name == manifest_name or ('assets/' + target_name) == manifest_name:
-                raise Rejected('manifest-self-referencing')
-            if target_name in namelist:
-                member = z.read(target_name)
-            elif ('assets/' + target_name) in namelist:
-                member = z.read('assets/' + target_name)
-            else:
-                raise Rejected('manifest-member-missing:' + target_name)
+            member = z.read(manifest_member(namelist, target_name, manifest_name, seen_members))
             if sha256_bytes(member) != row['sha256']:
                 raise Rejected('manifest-entry-digest-mismatch:' + target_name)
         record['manifest_entries'] = manifest_lines
@@ -236,7 +282,51 @@ def require(mapping, key, why):
     return mapping[key]
 
 
-def verify(record, expectations, require_lock_sha256=False, require_signing_baseline=False):
+def check_source_commit(value, code):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{40}', value):
+        raise Rejected(code)
+    return value
+
+
+def check_record_fields(record):
+    """Only recognized metadata can enter the pinned gate; never echo field values."""
+    def fields(obj, allowed):
+        if not isinstance(obj, dict) or obj.keys() - set(allowed):
+            raise Rejected('unexpected-record-field')
+
+    fields(record, (*RECORD_KEYS, 'dt_needed_closure', 'signature_verified',
+                    'signing_cert_sha256', 'signing_identity_kind', 'source_commit'))
+    fields(record['lock_pins'], ('apk_abi', 'apk_entry', 'apk_packaging_mode', 'runtime_data'))
+    fields(record['dt_needed_closure'], ('packaged', 'unpackaged', 'needed'))
+    for entry in record['native_entries']:
+        fields(entry, ('path', 'bytes', 'sha256', 'stored', 'elf'))
+        fields(entry['elf'], ('etype', 'machine', 'dt_needed'))
+    for entry in record['manifest_entries']:
+        fields(entry, ('name', 'sha256'))
+
+
+def check_approval_binding(record, candidate_commit, approved_policy_binding, policy_digest):
+    """The caller supplies the trigger and a holder-controlled, out-of-band approval pair.
+
+    Identical strings do not authenticate a source. Never derive the approval pair
+    from this checkout, this job's receipt, or a policy calculated on the fly.
+    """
+    check_source_commit(candidate_commit, 'candidate-commit-invalid')
+    checkout = check_source_commit(record.get('source_commit'), 'record-commit-invalid')
+    if checkout != candidate_commit:
+        raise Rejected('record-candidate-mismatch')
+    if not isinstance(approved_policy_binding, str) or not re.fullmatch(
+            r'[0-9a-f]{40}:[0-9a-f]{64}', approved_policy_binding):
+        raise Rejected('approval-binding-invalid')
+    approved_candidate, digest = approved_policy_binding.split(':')
+    if approved_candidate != candidate_commit:
+        raise Rejected('approval-candidate-mismatch')
+    if digest != policy_digest:
+        raise Rejected('approval-policy-digest-mismatch')
+
+
+def verify(record, expectations, require_lock_sha256=False, require_signing_baseline=False,
+           *, candidate_commit=None, approved_policy_binding=None, policy_digest=None):
     if any(k in expectations for k in RAW_RECORD_ONLY_KEYS):
         raise Rejected('expectations-must-be-independent-not-raw-record')
     enforce_signing_baseline = bool(
@@ -244,9 +334,9 @@ def verify(record, expectations, require_lock_sha256=False, require_signing_base
     )
     if enforce_signing_baseline:
         if expectations.get('approval_status') != 'approved':
-            raise Rejected('expectations-not-approved:' + str(expectations.get('approval_status')))
+            raise Rejected('expectations-not-approved')
     elif 'approval_status' in expectations and expectations['approval_status'] != 'approved':
-        raise Rejected('expectations-not-approved:' + str(expectations['approval_status']))
+        raise Rejected('expectations-not-approved')
     if require(record, 'schema_version', 'record-incomplete') != SCHEMA:
         raise Rejected('record-schema-unknown')
     if expectations.get('schema_version') not in (None, SCHEMA):
@@ -265,7 +355,7 @@ def verify(record, expectations, require_lock_sha256=False, require_signing_base
         if key not in expectations:
             raise Rejected('missing-expected-value:' + key)
     expected_apk_sha = _validate_hex64(expectations['expected_apk_sha256'], 'expected_apk_sha256')
-    if require_lock_sha256 or 'expected_prebuild_lock_sha256' in expectations:
+    if enforce_signing_baseline or require_lock_sha256 or 'expected_prebuild_lock_sha256' in expectations:
         expected_lock_sha = _validate_hex64(
             require(expectations, 'expected_prebuild_lock_sha256', 'missing-expected-value'),
             'expected_prebuild_lock_sha256',
@@ -311,8 +401,8 @@ def verify(record, expectations, require_lock_sha256=False, require_signing_base
         actual_cert = record.get('signing_cert_sha256')
         if not actual_cert or actual_cert.lower() != expected_cert:
             raise Rejected('signing-cert-sha256-mismatch')
-    expected_entries = {e['path']: e for e in expectations['expected_native_entries']}
-    actual_entries = {e['path']: e for e in record['native_entries']}
+    expected_entries = native_by_path(expectations['expected_native_entries'])
+    actual_entries = native_by_path(record['native_entries'])
     if expectations['expected_apk_entry'] not in actual_entries:
         raise Rejected('apk-entry-mismatch')
     for path in sorted(set(expected_entries) - set(actual_entries)):
@@ -356,6 +446,15 @@ def verify(record, expectations, require_lock_sha256=False, require_signing_base
     for name, expected_digest in sorted(expected_by_name.items()):
         if actual_by_name[name] != expected_digest:
             raise Rejected('manifest-entry-sha256-mismatch:' + name)
+    if enforce_signing_baseline:
+        check_approval_binding(record, candidate_commit, approved_policy_binding, policy_digest)
+        check_record_fields(record)
+        # Production identity uses repo-relative paths; workstation paths belong in neither policy nor receipt.
+        if record['prebuild_lock_path'] != 'tools/qemu-android/qemu-jni.lock':
+            raise Rejected('invalid-public-artifact-path')
+        parts = record['apk_output_path'].split('/')
+        if any(not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', part) for part in parts):
+            raise Rejected('invalid-public-artifact-path')
     return True
 
 
@@ -365,6 +464,7 @@ def main():
                     'against approved expectations (fail closed, RC 65).')
     sub = parser.add_subparsers(dest='command', required=True)
     p_emit = sub.add_parser('emit')
+    p_emit.add_argument('--source-commit', help='measured full checkout commit')
     p_emit.add_argument('--apk', required=True)
     p_emit.add_argument('--lock', required=True)
     p_emit.add_argument('--out', required=True)
@@ -372,10 +472,16 @@ def main():
     p_emit.add_argument('--signature-verified', choices=('true', 'false'), default=None)
     p_emit.add_argument('--signing-identity-kind', choices=SIGNING_IDENTITY_KINDS, default=None)
     p_verify = sub.add_parser('verify')
+    p_verify.add_argument('--candidate-commit', help='full candidate commit from the trusted trigger')
+    p_verify.add_argument('--approved-policy-binding',
+                          help='out-of-band holder-approved candidate-commit:policy-file-sha256')
     p_verify.add_argument('--record', required=True)
     p_verify.add_argument('--expectations', required=True)
     p_verify.add_argument('--require-lock-sha256', action='store_true')
     p_verify.add_argument('--require-signing-baseline', action='store_true')
+    for subparser in (p_emit, p_verify):
+        subparser.add_argument('--public-errors', action='store_true',
+                               help='log fixed reason codes only; omit paths and raw input values')
     args = parser.parse_args()
     try:
         if args.command == 'emit':
@@ -383,24 +489,48 @@ def main():
             record = emit(args.apk, args.lock,
                           signing_cert_sha256=args.signing_cert_sha256,
                           signature_verified=sig_verified,
-                          signing_identity_kind=args.signing_identity_kind)
+                          signing_identity_kind=args.signing_identity_kind, source_commit=args.source_commit)
             with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
                 json.dump(record, f, sort_keys=True, indent=1)
                 f.write('\n')
             print('APK_POSTBUILD_RECORD_EMITTED apk_sha256=%s native_entries=%d'
                   % (record['apk_sha256'], len(record['native_entries'])))
         else:
-            with open(args.record, 'r', encoding='utf-8') as f:
-                record = json.load(f)
-            with open(args.expectations, 'r', encoding='utf-8') as f:
-                expectations = json.load(f)
+            with open(args.record, 'rb') as f:
+                record = read_unique_json(f.read())
+            with open(args.expectations, 'rb') as f:
+                policy_bytes = f.read()
+            expectations = read_unique_json(policy_bytes)
             verify(record, expectations,
                    require_lock_sha256=args.require_lock_sha256,
-                   require_signing_baseline=args.require_signing_baseline)
-            print('APK_POSTBUILD_RECORD_VERIFIED')
+                   require_signing_baseline=args.require_signing_baseline,
+                   candidate_commit=args.candidate_commit,
+                   approved_policy_binding=args.approved_policy_binding,
+                   policy_digest=sha256_bytes(policy_bytes))
+            if args.require_signing_baseline or expectations.get('require_pinned_signing_baseline'):
+                print('PINNED_COMPARISON_MATCHED not-release-signoff')
+            else:
+                print('APK_POSTBUILD_RECORD_COMPARED not-release-signoff')
+    except (TypeError, AttributeError):
+        print('APK_POSTBUILD_REJECTED invalid-field-type', file=sys.stderr)
+        return 65
     except (Rejected, OSError, UnicodeError, zipfile.BadZipFile,
             KeyError, ValueError) as error:
-        print('APK_POSTBUILD_REJECTED ' + str(error), file=sys.stderr)
+        if args.public_errors:
+            # Every public token is a literal. Other errors are deliberately generic.
+            reason = str(error).partition(':')[0] if isinstance(error, Rejected) else ''
+            safe = {'expectations-not-approved', 'candidate-commit-invalid', 'record-commit-invalid',
+                    'record-candidate-mismatch', 'approval-binding-invalid', 'approval-candidate-mismatch',
+                    'approval-policy-digest-mismatch', 'unexpected-record-field', 'missing-expected-value',
+                    'ephemeral-debug-signing-not-pinned-baseline', 'signing-identity-kind-not-pinned-baseline',
+                    'signing-cert-sha256-mismatch', 'apk-signature-not-verified', 'apk-sha256-mismatch',
+                    'record-incomplete', 'prebuild-lock-sha256-mismatch', 'invalid-sha256', 'invalid-public-artifact-path',
+                    'duplicate-json-field', 'duplicate-zip-member', 'ambiguous-runtime-artifacts-manifest',
+                    'ambiguous-manifest-member', 'runtime-artifacts-manifest-missing', 'duplicate-native-path'}
+            detail = reason if reason in safe else 'invalid-postbuild-input'
+        else:
+            detail = str(error)
+        print('APK_POSTBUILD_REJECTED ' + detail, file=sys.stderr)
         return 65
     return 0
 
