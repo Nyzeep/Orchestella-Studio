@@ -149,11 +149,11 @@ void main() {
       expect(bridge.dockerCalls, [
         ('inst-debian', DockerEngineAction.status, null),
         ('inst-debian', DockerEngineAction.install, 'selected-boot'),
-        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.status, 'selected-boot'),
         ('inst-debian', DockerEngineAction.start, 'selected-boot'),
-        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.status, 'selected-boot'),
         ('inst-debian', DockerEngineAction.stop, 'selected-boot'),
-        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.status, 'selected-boot'),
       ]);
       expect(bridge.selectInstanceCalls, isEmpty);
     },
@@ -199,9 +199,95 @@ void main() {
       expect(bridge.dockerCalls, [
         ('inst-debian', DockerEngineAction.status, null),
         ('inst-debian', DockerEngineAction.cancel, 'selected-boot'),
-        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.status, 'selected-boot'),
         ('inst-debian', DockerEngineAction.status, null),
       ]);
+    },
+  );
+
+  DockerEngineSnapshot ambiguousRead() =>
+      docker('unavailable', reason: 'features-unavailable')
+        ..message = '请求结果未确认（features-unavailable），请先刷新状态。';
+
+  testWidgets('late install status recovers without resending installation', (
+    tester,
+  ) async {
+    final bridge = await launch(tester);
+    await openDebianDiagnostics(tester);
+    bridge.replies.addAll([
+      docker('planned'),
+      docker('installing', phase: 'configuration'),
+      ambiguousRead(),
+      docker('installed', installed: true, phase: 'complete'),
+    ]);
+    await tap(tester, 'detail_open_guest_features_btn');
+    await tap(tester, 'docker_install_btn');
+    await tap(tester, 'confirm_dialog_confirm_btn');
+    await poll(tester);
+    expect(find.textContaining('正在重新查询'), findsOneWidget);
+    expect(find.textContaining('上次进度：正在配置'), findsOneWidget);
+    for (final action in ['start', 'install', 'cancel', 'stop']) {
+      expect(workspaceTarget('docker_${action}_btn'), findsNothing);
+    }
+    await poll(tester);
+    expect(find.textContaining('上次进度'), findsNothing);
+    expect(workspaceTarget('docker_start_btn'), findsOneWidget);
+    expect(bridge.dockerCalls, [
+      ('inst-debian', DockerEngineAction.status, null),
+      ('inst-debian', DockerEngineAction.install, 'selected-boot'),
+      ('inst-debian', DockerEngineAction.status, 'selected-boot'),
+      ('inst-debian', DockerEngineAction.status, 'selected-boot'),
+    ]);
+  });
+
+  testWidgets(
+    'ambiguous reads back off twice, then require an explicit refresh',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll(List.generate(4, (_) => ambiguousRead()));
+      await tap(tester, 'detail_open_guest_features_btn');
+      await poll(tester);
+      expect(bridge.dockerCalls, hasLength(2));
+      await poll(tester);
+      expect(bridge.dockerCalls, hasLength(2));
+      await poll(tester);
+      expect(bridge.dockerCalls, hasLength(3));
+      expect(find.textContaining('正在重新查询'), findsNothing);
+      expect(find.textContaining('features-unavailable'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 15));
+      expect(bridge.dockerCalls, hasLength(3));
+      await tap(tester, 'docker_status_btn');
+      await tester.pump(const Duration(seconds: 15));
+      expect(bridge.dockerCalls, hasLength(4));
+    },
+  );
+
+  testWidgets(
+    'a replaced boot clears progress; uncertain actions are never retried',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll([
+        docker('starting', phase: 'container-run'),
+        ambiguousRead(),
+        docker('ready', installed: true)..sessionGeneration = 'other-boot',
+        docker('installed', installed: true),
+        ambiguousRead()..sessionGeneration = null,
+      ]);
+      await tap(tester, 'detail_open_guest_features_btn');
+      await poll(tester);
+      expect(find.textContaining('上次进度'), findsOneWidget);
+      await poll(tester);
+      expect(find.textContaining('上次进度'), findsNothing);
+      expect(find.textContaining('未能确认所选实例'), findsOneWidget);
+      expect(workspaceTarget('docker_stop_btn'), findsNothing);
+      await tap(tester, 'docker_status_btn');
+      await tap(tester, 'docker_start_btn');
+      await tester.pump(const Duration(seconds: 15));
+      expect(find.textContaining('features-unavailable'), findsOneWidget);
+      expect(bridge.dockerCalls, hasLength(5));
+      expect(bridge.dockerCalls.last.$2, DockerEngineAction.start);
     },
   );
 

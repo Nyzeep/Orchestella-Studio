@@ -64,7 +64,11 @@ internal object DockerEngineControl {
             !InstanceLaunchGuard.isSuperseded(instanceId, generation) &&
             ExecutionSessionRegistry.stopIntent(instanceId, session) == StopIntent.NONE
 
-        if ((action != DockerEngineAction.STATUS && sessionGeneration != generation) || !current()) {
+        val reading = action == DockerEngineAction.STATUS
+        // The first read may discover the boot. Follow-up polls pin it, too.
+        if ((!reading && sessionGeneration == null) ||
+            (sessionGeneration != null && sessionGeneration != generation) || !current()
+        ) {
             return unavailable(CHANGED)
         }
         val response = try {
@@ -77,7 +81,13 @@ internal object DockerEngineControl {
         }
         if (!current()) return unavailable(CHANGED)
         if (!response.accepted()) {
-            return unavailable(GuestFeatureSessionPolicy.formatBridgeRejection(response.responseKind(), false))
+            val kind = response.responseKind()
+            val rejected = unavailable(GuestFeatureSessionPolicy.formatBridgeRejection(kind, false))
+            // Only an ambiguous read can be rechecked. A mutation might already
+            // have taken effect even though the helper failed to return a result.
+            return if (reading && kind == "features-unavailable") {
+                rejected.copy(reason = kind, sessionGeneration = generation)
+            } else rejected
         }
         return try {
             val payload = requireNotNull(response.payload())
