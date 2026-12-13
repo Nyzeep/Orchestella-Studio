@@ -265,6 +265,16 @@ python -B -m unittest discover -s tools/pvm-compiler -p 'test_*.py'
 
 ## AXP1 token 的口径（PVM-09 结论）
 
+同时提供两个 Gradle 输入 `orchestella.pvmCompiler.libDir` 和
+`orchestella.fastlane.payloadLibDir` 时，宿主与扩展各自在自己的
+`stagePvmPairing<Variant>` 任务生成 `assets/accel_token`。不修改 staging，
+不接受 staging 里预置的 token。标记取 SHA-256 前 32 位小写十六进制，输入含
+协议域、包名、版本号、版本名、variant、Git HEAD、已核对库摘要的 manifest 和
+编译入口载荷的摘要。同一组输入可复现，宿主必须从实际加载编译载荷的那个 APK 读取，
+不能混用两个 APK 的标记。FAKE、空库清单和已知占位引擎均不生成；真实引擎清单、
+架构、链接依赖或库摘要不符合预期则中止构建。未提供编译器输入时无此任务。
+这不替代扩展签名/版本、平台能力与授权校验，也不自动开启用户加速选项。
+
 token 的读取顺序是 `ORCHESTELLA_ACCEL_TOKEN`（env）→ `<apkContents>/assets/accel_token`
 （见 `fastlane-payload/src/pvm_compiler_payload_main.cpp` 的 `read_token_from_apk_contents`）。
 这条兜底不是权宜之计，因为**不存在**把 per-run 秘密送进 protected VM 的合规通道：
