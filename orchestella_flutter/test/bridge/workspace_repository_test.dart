@@ -189,6 +189,8 @@ void main() {
       );
       expect(repo.commandFeedback.phase, CommandFeedbackPhase.success);
 
+      expect(repo.commandFeedback.message, '实例已启动运行');
+
       // Stale refresh response (lower version 6) must NOT regress version 7
       bridge.pushHostSnapshot(
         buildSampleSnapshot(version: 6, primaryStatus: InstanceStatus.stopped),

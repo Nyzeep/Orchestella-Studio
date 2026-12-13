@@ -659,7 +659,7 @@ class WorkspaceRepository extends ChangeNotifier {
           phase: CommandFeedbackPhase.success,
           instanceId: targetId,
           action: action,
-          message: '实例已就绪运行',
+          message: '实例已启动运行',
         );
       } else if (target.status == InstanceStatus.error ||
           target.status == InstanceStatus.disconnected ||
@@ -708,7 +708,7 @@ class WorkspaceRepository extends ChangeNotifier {
           phase: CommandFeedbackPhase.success,
           instanceId: targetId,
           action: action,
-          message: '实例已重启就绪',
+          message: '实例已重新启动',
         );
       } else if (target.status == InstanceStatus.stopped &&
           incoming.pendingCommand == null) {
@@ -770,7 +770,7 @@ class WorkspaceRepository extends ChangeNotifier {
   }
 
   String _pendingCopy(String action) => switch (action) {
-    'start' => '已向宿主提交启动请求，等待实例就绪…',
+    'start' => '已向宿主提交启动请求，等待实例启动…',
     'stop' || 'force_stop' => '已向宿主提交停止请求…',
     'open_terminal' => '正在连接原生终端…',
     'open_desktop' => '正在检查桌面入口策略…',
