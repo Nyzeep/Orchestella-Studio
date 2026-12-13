@@ -10,9 +10,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-TEST_FRAGMENT="$REJECTION_ROOT/disable-ext4.fragment"
+TEST_FRAGMENT="$REJECTION_ROOT/disable-required.fragment"
 BUILD_LOG="$REJECTION_ROOT/build.log"
-printf '# CONFIG_EXT4_FS is not set\n' > "$TEST_FRAGMENT"
+printf '# %s is not set\n' CONFIG_EXT4_FS CONFIG_NFT_MASQ > "$TEST_FRAGMENT"
 
 set +e
 GUEST_ASSETS_WORK_DIR="$REJECTION_ROOT/work" \
@@ -28,15 +28,18 @@ if [[ "$BUILD_EXIT" -ne 1 ]]; then
   cat -- "$BUILD_LOG" >&2
   exit 1
 fi
-if ! grep --fixed-strings --line-regexp \
-    'CONFIG_EXT4_FS: expected y but was n' "$BUILD_LOG" >/dev/null; then
-  printf 'config-rejection build did not identify CONFIG_EXT4_FS\n' >&2
-  cat -- "$BUILD_LOG" >&2
-  exit 1
-fi
+for symbol in CONFIG_EXT4_FS CONFIG_NFT_MASQ; do
+  if ! grep --fixed-strings --line-regexp \
+      "$symbol: expected y but was n" "$BUILD_LOG" >/dev/null; then
+    printf 'config-rejection build did not identify %s\n' "$symbol" >&2
+    cat -- "$BUILD_LOG" >&2
+    exit 1
+  fi
+done
 if [[ -e "$REJECTION_ROOT/out/Image" ]]; then
   printf 'config-rejection build unexpectedly produced Image\n' >&2
   exit 1
 fi
 
 printf 'DROIDLAYER_CONFIG_REJECTION_OK symbol=CONFIG_EXT4_FS\n'
+printf 'DROIDLAYER_CONFIG_REJECTION_OK symbol=CONFIG_NFT_MASQ\n'

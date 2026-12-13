@@ -64,17 +64,25 @@ update, not an automatic upstream follow.
 The final kernel configuration is produced by `defconfig`, merged with
 `kernel/droidlayer.fragment`, resolved by `olddefconfig`, then checked against
 every entry of `kernel/required.config`. A mismatch lists every bad symbol and
-terminates before `Image` is built. The controlled negative-build harness adds
-a temporary final fragment that really sets `CONFIG_EXT4_FS=n` and verifies
-that the complete build stops at this gate:
+terminates before `Image` is built. After linking, the kernel's embedded
+configuration is extracted and compared with the verified configuration.
+The controlled negative-build harness adds a temporary final fragment that
+disables both `CONFIG_EXT4_FS` and `CONFIG_NFT_MASQ`:
 
 ```bash
 ./guest-assets/run-in-builder.sh negative-config
 ```
 
-The harness succeeds only after observing the inner build exit with status `1`,
-the exact diagnostic `CONFIG_EXT4_FS: expected y but was n`, and no generated
-`Image`.
+The harness requires exit status `1`, an `expected y but was n` diagnostic
+for each symbol, and no generated `Image`.
+
+Docker's default bridge needs masquerading separately from ordinary NAT.
+Build both native nft expressions and the xt matches/targets used by
+`iptables-nft` into the kernel: no matching module tree is shipped. Do not
+switch the guest to legacy rules or disable Docker's firewall. This producer
+does **not** update the Android payload pinned to the historical Ticket 25
+build. A new payload requires a separately verified reproducible build, a
+matching source offer, updated artifact pins and on-device bridge acceptance.
 
 ## Provisioning and token boundary
 

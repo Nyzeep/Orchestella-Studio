@@ -14,7 +14,7 @@ DOWNLOAD_CACHE="${GUEST_ASSETS_DOWNLOAD_CACHE:-$GUEST_ASSETS_DIR/.work/downloads
 MAKE_JOBS="${GUEST_ASSETS_MAKE_JOBS:-$(nproc)}"
 
 for command in aarch64-linux-gnu-gcc aarch64-linux-gnu-readelf aarch64-linux-gnu-strip \
-    bison cpio curl flex gzip java make realpath sha256sum tar xz; do
+    bison cmp cpio curl flex gzip java make realpath sha256sum tar xz; do
   command -v "$command" >/dev/null 2>&1 || {
     printf 'required build command is unavailable: %s\n' "$command" >&2
     exit 69
@@ -127,6 +127,17 @@ make -C "$KERNEL_SOURCE" O="$KERNEL_BUILD" ARCH=arm64 \
   KCFLAGS="-fdebug-prefix-map=$WORK_DIR=. -ffile-prefix-map=$WORK_DIR=. -fdebug-prefix-map=$REPOSITORY_DIR=. -ffile-prefix-map=$REPOSITORY_DIR=." \
   KCPPFLAGS="-fdebug-prefix-map=$WORK_DIR=. -ffile-prefix-map=$WORK_DIR=. -fdebug-prefix-map=$REPOSITORY_DIR=. -ffile-prefix-map=$REPOSITORY_DIR=." \
   -j "$MAKE_JOBS" Image
+
+# A passing sidecar config must describe the exact kernel we are packaging.
+# In particular, an older Image with nft NAT but without MASQUERADE still boots.
+"$KERNEL_SOURCE/scripts/extract-ikconfig" "$KERNEL_BUILD/arch/arm64/boot/Image" \
+  > "$KERNEL_BUILD/embedded.config"
+java -jar "$TOOLS_JAR" verify-config \
+  "$KERNEL_BUILD/embedded.config" "$GUEST_ASSETS_DIR/kernel/required.config"
+cmp -- "$KERNEL_BUILD/.config" "$KERNEL_BUILD/embedded.config" || {
+  printf 'embedded kernel configuration differs from the verified configuration\n' >&2
+  exit 1
+}
 
 MUSL_SYSROOT="$WORK_DIR/musl-sysroot"
 MUSL_TOOLS="$WORK_DIR/musl-tools"
