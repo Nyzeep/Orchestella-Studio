@@ -45,15 +45,15 @@ class CheckApkTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _apk(self, *, with_qemu: bool = True, with_gvproxy: bool = True, qemu_bytes: bytes | None = None) -> Path:
+    def _apk(self, *, with_qemu: bool = True, gvproxy_bytes: bytes | None = b"gvproxy-bytes", qemu_bytes: bytes | None = None) -> Path:
         apk = self.root / "app-release.apk"
         with zipfile.ZipFile(apk, "w") as archive:
             archive.writestr("assets/Image", self.kernel)
             archive.writestr("initramfs.cpio.gz", self.initramfs)
             if with_qemu:
                 archive.writestr("lib/arm64-v8a/libdroidlayer_qemu.so", qemu_bytes if qemu_bytes is not None else self.qemu)
-            if with_gvproxy:
-                archive.writestr("lib/arm64-v8a/libgvproxy.so", b"gvproxy-bytes")
+            if gvproxy_bytes is not None:
+                archive.writestr("lib/arm64-v8a/libgvproxy.so", gvproxy_bytes)
         return apk
 
     def _manifest(self) -> dict[str, str]:
@@ -79,10 +79,19 @@ class CheckApkTest(unittest.TestCase):
         self.assertEqual(1, len(problems))
         self.assertIn("!=", problems[0].reason)
 
-    def test_missing_gvproxy_only_warns(self) -> None:
-        problems, warnings = gate.check_apk(self._apk(with_gvproxy=False), self._manifest())
-        self.assertEqual([], problems)
-        self.assertEqual("lib/arm64-v8a/libgvproxy.so", warnings[0].entry)
+    def test_missing_or_empty_gvproxy_fails_with_other_assets_present(self) -> None:
+        for gateway_bytes, reason in [(None, "missing"), (b"", "empty")]:
+            with self.subTest(gateway_bytes=gateway_bytes):
+                apk = self._apk(gvproxy_bytes=gateway_bytes)
+                problems, warnings = gate.check_apk(apk, self._manifest())
+                self.assertEqual([], warnings)
+                self.assertEqual(1, len(problems))
+                self.assertEqual("lib/arm64-v8a/libgvproxy.so", problems[0].entry)
+                self.assertIn(reason, problems[0].reason)
+                manifest = self.root / "m.sha256"
+                manifest.write_text("".join(f"{digest}  {name}\n" for name, digest in self._manifest().items()),
+                                    encoding="utf-8")
+                self.assertEqual(1, gate.main(["--apk", str(apk), "--manifest", str(manifest)]))
 
 
 class CommandLineTest(unittest.TestCase):
