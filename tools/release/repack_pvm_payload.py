@@ -52,6 +52,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -211,13 +212,17 @@ def rewrite(apk: Path, output: Path) -> None:
             clone.compress_type = zipfile.ZIP_STORED if info.filename in {
                 LIB_PREFIX + name for name in PAYLOAD_SOS
             } else info.compress_type
-            clone.external_attr = info.external_attr
             clone.internal_attr = info.internal_attr
             clone.create_system = info.create_system
             clone.comment = info.comment
             with src.open(info) as reader:
                 with dst.open(clone, "w") as writer:
                     shutil.copyfileobj(reader, writer, 1024 * 1024)
+            # zipfile replaces zero external attributes with Unix 0600 when
+            # opening the writer. Restore the original value before the ZIP
+            # central directory is emitted. AGP mode 0 means zipfuse default
+            # for bin/*; an explicit mode must survive unchanged as well.
+            clone.external_attr = info.external_attr
 
 
 def postverify(apk: Path, output: Path, sources: dict[str, Path]) -> None:
@@ -232,6 +237,9 @@ def postverify(apk: Path, output: Path, sources: dict[str, Path]) -> None:
         for name in src_names:
             before = src.getinfo(name)
             after = out.getinfo(name)
+            if (before.create_system, before.external_attr) != (after.create_system, after.external_attr):
+                fail(f"{name}: ZIP platform or external attributes changed during the rewrite")
+                raise SystemExit(EXIT_FAIL)
             stored = name in {LIB_PREFIX + n for n in PAYLOAD_SOS}
             expected_method = zipfile.ZIP_STORED if stored else before.compress_type
             if after.compress_type != expected_method:
@@ -251,20 +259,75 @@ def postverify(apk: Path, output: Path, sources: dict[str, Path]) -> None:
                 raise SystemExit(EXIT_FAIL)
 
 
+def verify_aligned(apk: Path) -> dict[str, int]:
+    """Check all five local file data offsets; zipalign skips deflated entries."""
+    offsets: dict[str, int] = {}
+    with zipfile.ZipFile(apk) as archive, apk.open("rb") as stream:
+        names = archive.namelist()
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate ZIP entry")
+        for lib in PAYLOAD_SOS:
+            entry = LIB_PREFIX + lib
+            if entry not in names:
+                raise ValueError(f"{entry}: missing payload")
+            info = archive.getinfo(entry)
+            if (info.compress_type != zipfile.ZIP_STORED or info.file_size == 0
+                    or info.compress_size != info.file_size):
+                raise ValueError(f"{entry}: expected non-empty STORED entry")
+            stream.seek(info.header_offset)
+            header = stream.read(30)
+            if len(header) != 30 or header[:4] != b"PK\x03\x04":
+                raise ValueError(f"{entry}: invalid local header")
+            flags, method = struct.unpack_from("<HH", header, 6)
+            name_size, extra_size = struct.unpack_from("<HH", header, 26)
+            if (flags != info.flag_bits or flags & 1 or method != zipfile.ZIP_STORED
+                    or stream.read(name_size) != entry.encode("ascii")):
+                raise ValueError(f"{entry}: local header mismatch")
+            # zipalign's padding belongs to the local extra field; the central
+            # directory may contain a different extra field.
+            data_offset = stream.tell() + extra_size
+            if data_offset % 16384:
+                raise ValueError(f"{entry}: data offset {data_offset} is not 16 KB aligned")
+            # Validate local data boundaries (including overlap with the next
+            # entry) without decompressing or substituting for the SHA gate.
+            with archive.open(info):
+                pass
+            offsets[entry] = data_offset
+    return offsets
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apk", type=Path, help="packaged (pre-repack) APK")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--apk", type=Path, help="input APK (aligned APK for --verify-aligned)")
     parser.add_argument("--output", type=Path, help="repacked APK to write")
     parser.add_argument("--payload-lib-dir", type=Path,
                         help="staging dir carrying arm64-v8a/{libfastlane_payload,libpvm_compiler_payload}.so")
     parser.add_argument("--compiler-lib-dir", type=Path,
                         help="staging dir carrying arm64-v8a/{libLLVM,libclang-cpp,libc++_shared}.so and assets/PVM-COMPILER-MANIFEST")
-    parser.add_argument("--selftest", action="store_true",
-                        help="run the built-in synthetic fixture cases and exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-aligned", action="store_true",
+                      help="check final APK five-library storage/alignment only (read-only)")
+    mode.add_argument("--selftest", action="store_true",
+                      help="run the built-in synthetic fixture cases and exit")
     args = parser.parse_args(argv)
 
+    staging_args = (args.output, args.payload_lib_dir, args.compiler_lib_dir)
     if args.selftest:
+        if args.apk or any(staging_args):
+            parser.error("--selftest does not accept APK or staging arguments")
         return run_selftest()
+    if args.verify_aligned:
+        if any(staging_args):
+            parser.error("--verify-aligned is read-only and only accepts --apk")
+        if not args.apk:
+            parser.error("--verify-aligned requires --apk")
+        try:
+            offsets = verify_aligned(args.apk)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+            fail(str(exc))
+            return EXIT_FAIL
+        print("PVM_LAYOUT_OK STORED aligned offsets: " + json.dumps(offsets, sort_keys=True))
+        return EXIT_OK
     for required in ("apk", "output", "payload_lib_dir", "compiler_lib_dir"):
         if getattr(args, required) is None:
             parser.error(f"--{required.replace('_', '-')} is required (or use --selftest)")
