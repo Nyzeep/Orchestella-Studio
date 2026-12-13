@@ -295,6 +295,12 @@ public final class FabricOrchestrator {
         evicted.remove(Objects.requireNonNull(face, "face"));
     }
 
+    /** A bound worker is not evidence that a compile job has succeeded. */
+    synchronized boolean hasNativeCompiler() {
+        return fabricDispatchEnabled && workers.containsKey(FabricWidthDecision.Face.HOST_NATIVE)
+                && !evicted.contains(FabricWidthDecision.Face.HOST_NATIVE);
+    }
+
     private EnumMap<FabricWidthDecision.Face, Integer> availableWidths() {
         Map<FabricWidthDecision.Face, Integer> budget = widthSource.budgetWidths();
         EnumMap<FabricWidthDecision.Face, Integer> available =

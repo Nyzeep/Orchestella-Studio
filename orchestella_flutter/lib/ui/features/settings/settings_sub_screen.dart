@@ -30,6 +30,9 @@ class SettingsSubScreen extends StatefulWidget {
 class _SettingsSubScreenState extends State<SettingsSubScreen> {
   AppSettingsData? _settings;
   bool _loading = true;
+  bool _saving = false;
+  String? _acceleratorStatus;
+  int _probe = 0;
   String? _statusMessage;
   bool _statusError = false;
 
@@ -47,6 +50,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
         _settings = data;
         _loading = false;
       });
+      if (data.acceleratorLaneEnabled) _refreshAccelerator();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -57,7 +61,29 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
     }
   }
 
+  Future<void> _refreshAccelerator() async {
+    final probe = ++_probe;
+    String? label;
+    try {
+      final host = await widget.viewModel.getHostHardwareInfo();
+      for (final engine in host.engines) {
+        if (engine.engineId == 'avf') label = engine.statusLabel;
+      }
+    } catch (_) {
+      // A failed capability read must not turn a saved request into success.
+    }
+    if (!mounted || probe != _probe || _settings?.acceleratorLaneEnabled != true) {
+      return;
+    }
+    setState(() => _acceleratorStatus = label ?? '暂时无法确认编译条件');
+  }
+
   Future<void> _save(AppSettingsData next) async {
+    // This form writes all fields together. Never carry an unconfirmed pVM
+    // toggle into a later, unrelated edit if a host write fails.
+    if (_saving) return;
+    _saving = true;
+    final previous = _settings;
     setState(() => _settings = next);
     try {
       final saved = await widget.viewModel.updateAppSettings(next);
@@ -67,12 +93,19 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
         _statusMessage = '设置已保存';
         _statusError = false;
       });
+      if (previous?.acceleratorLaneEnabled != saved.acceleratorLaneEnabled) {
+        _acceleratorStatus = null;
+        if (saved.acceleratorLaneEnabled) _refreshAccelerator();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
+        _settings = previous;
         _statusMessage = '保存设置失败：$e';
         _statusError = true;
       });
+    } finally {
+      _saving = false;
     }
   }
 
@@ -373,7 +406,14 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           key: const ValueKey(
                                             'settings_switch_accelerator_lane',
                                           ),
-                                          title: const Text('启用加速车道实验开关'),
+                                          title: const Text('pVM 编译加速（实验）'),
+                                          subtitle: Text(
+                                            s.acceleratorLaneEnabled
+                                                ? '${_acceleratorStatus ?? '正在检查条件'}。下次冷启动 QEMU 时尝试，'
+                                                      '在「硬件」查看 distcc 提交方式。'
+                                                : '默认关闭。只用于 QEMU 内的 distcc 编译，'
+                                                      '不可用时仍可本地编译，不影响 UML。',
+                                          ),
                                           value: s.acceleratorLaneEnabled,
                                           onChanged: (v) => _save(
                                             _copy(s, acceleratorLaneEnabled: v),

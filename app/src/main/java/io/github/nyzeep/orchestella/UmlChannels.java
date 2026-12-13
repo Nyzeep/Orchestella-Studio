@@ -35,6 +35,12 @@ public final class UmlChannels {
     private UmlChannels() {
     }
 
+    /** Transport-neutral byte pump shared by UML-TCP and the protected AXP1 worker. */
+    static void pumpDistcc(DistccTcpVsockBridge.ChannelFactory channels,
+            FabricOrchestrator.WorkItem item) throws UmlChannel.UmlChannelException {
+        TcpLaneChannel.transfer(channels, item);
+    }
+
     /**
      * The recording stub: an honest dry-run channel that follows the full
      * lifecycle contract (open/execute/close, fixed refusal details) and
@@ -210,6 +216,11 @@ public final class UmlChannels {
                     throw new UmlChannelException(CLOSED_DETAIL);
                 }
             }
+            transfer(laneChannels, item);
+        }
+
+        private static void transfer(DistccTcpVsockBridge.ChannelFactory laneChannels,
+                FabricOrchestrator.WorkItem item) throws UmlChannelException {
             if (!(item instanceof FabricCompileItem)) {
                 throw new IllegalArgumentException(
                         "the UML-TCP lane pumps a FabricCompileItem byte pipe, got: "
@@ -248,7 +259,7 @@ public final class UmlChannels {
          * grant — stay outstanding exactly as long as the connection does, the
          * same honesty the bridge's own active-connection accounting runs by.
          */
-        private void pump(FabricCompileItem item, FastLaneChannel lane)
+        private static void pump(FabricCompileItem item, FastLaneChannel lane)
                 throws UmlChannelException {
             Pump pump = new Pump(item, lane);
             Thread upstream = new Thread(pump::requestDirection, "uml-lane-request");

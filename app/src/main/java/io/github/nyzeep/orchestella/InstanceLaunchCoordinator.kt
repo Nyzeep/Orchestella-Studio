@@ -6,6 +6,7 @@ import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFactProvider
+import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFacts
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.CompileBackend
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.PvmCompilerManifest
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -90,6 +91,15 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
         fun setLastActiveInstanceId(instanceId: String)
         fun batteryPolicy(): BatteryPolicy
         fun isAcceleratorLaneEnabled(): Boolean
+    }
+
+    /** Android retains the old companion choice; it never grants pVM permission. */
+    interface CompanionSettings : LaunchSettings {
+        fun isUmlCompileFaceEnabled(): Boolean
+    }
+
+    private data class CompileGates(val uml: Boolean, val pvm: Boolean) {
+        val assembly get() = uml || pvm
     }
 
     /** Foreground service binding seam (OrchestellaForegroundService handle). */
@@ -426,16 +436,18 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                     filesDir.resolve("avf-degradations.txt").toPath(),
                 ).record(failure)
             }
-            // Runtime switch on the accelerator decision point: off keeps
-            // today's launch path silently (no toast, no fact reads).
-            // The build flag stays a hard gate so a build without the
-            // accelerator components never assembles the lane. The ride-along
-            // UML face consumes this exact same double-gate value below.
-            val laneGate = settings.isAcceleratorLaneEnabled() && BuildConfig.ACCELERATOR_LANE_ENABLED
+            // Capture one consent snapshot per launch. A legacy UML companion can
+            // still run without probing a protected VM or opening a payload.
+            val build = BuildConfig.ACCELERATOR_LANE_ENABLED
+            val requested = build && settings.isAcceleratorLaneEnabled()
+            val gates = CompileGates(
+                uml = build && ((settings as? CompanionSettings)?.isUmlCompileFaceEnabled() ?: requested),
+                pvm = requested && BuildConfig.UML_COMPILE_BRIDGE,
+            )
             val dispatchResult = dispatchByExecutionPolicy(
                 instance,
                 preflight,
-                laneGate,
+                gates,
                 parameters,
                 strategyLauncher,
             ) { consumed -> consumedCleanupResult = consumed }
@@ -444,24 +456,11 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 diagnostics.logAcceleratorSnapshot(
                     "backend=${dispatchResult.backend} ${dispatchResult.decisionJson}",
                 )
-                // PVM-09: the declared compiler identity next to the
-                // decision. The decision JSON stays a stable contract, so
-                // this observability lives in the log; the handshake-
-                // measured version joins when compile work lands in
-                // DV-PVM-02b. Flag-on only: this read must not happen
-                // while the lane is off.
-                val payload = payloadManifestSource.read()
-                diagnostics.logAcceleratorSnapshot(
-                    if (payload.isPresent) {
-                        val manifest = payload.get()
-                        "payload-compiler present=true" +
-                            " version=${manifest.compilerVersion()}" +
-                            " triple=${manifest.targetTriple()}"
-                    } else {
-                        "payload-compiler present=false"
-                    },
-                )
-                armRideAlongUmlFace(instance.id(), laneGate, dispatchResult)
+                if (gates.pvm) {
+                    val payload = runCatching { payloadManifestSource.read() }.getOrNull()
+                    diagnostics.logAcceleratorSnapshot("payload-compiler present=" + (payload?.isPresent == true))
+                }
+                armRideAlongUmlFace(instance.id(), gates, dispatchResult)
             }
             val outcome = dispatchResult.outcome
             if (outcome.degradationReason != null) {
@@ -574,76 +573,60 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
         }
     }
 
-    /**
-     * The ride-along UML face window (Lane A, 2026-11-13): a successful
-     * flag-on dispatch arms the face through the assembly slot with the same
-     * double-gate value the dispatch consumed, then constructs the fabric
-     * orchestration over it — the three-face ledger snapshot is logged once,
-     * and the orchestrator is published to the lane (Gate 1 compile bridge:
-     * the submitter dispatches through it until disarm; a no-op on a flag-off
-     * build). No dispatch loop runs here — work enters only through the
-     * submitter's listener, which nothing connects to until the compile
-     * bridge's guest side is up (Gate 2). A refused arm
-     * (GATE_DISABLED / MISSING_ASSET / SPAWN_FAILED / backend declined) is an
-     * honest log line with width 0 and zero side effects; the disarm rides
-     * the accelerator coordinator's three close points below.
-     */
+    /** Submit only to actual workers. A protected lane reuses the one
+     * existing compile bridge even when the companion UML face is absent. */
     private fun armRideAlongUmlFace(
         instanceId: String,
-        laneGate: Boolean,
+        gates: CompileGates,
         dispatchResult: AcceleratorLaunchDispatcher.Dispatch,
     ) {
-        val assemblyResult = dispatchResult.assemblyResult
-        val umlFace = umlFaceLane.arm(instanceId, laneGate)
-        if (umlFace == null || assemblyResult == null) {
-            return
+        val assembly = dispatchResult.assemblyResult ?: return
+        val owner = assembly.coordinator()
+        val uml = if (gates.uml) umlFaceLane.arm(instanceId, true) else null
+        val workers = mutableMapOf<FabricWidthDecision.Face, FabricOrchestrator.FaceWorker>()
+        if (gates.pvm && dispatchResult.backend == CompileBackend.PVM_PAYLOAD) {
+            val compiler = owner.protectedCompiler()
+            PvmCompileGate.onAttempt(compiler != null)
+            if (compiler != null) workers[FabricWidthDecision.Face.HOST_NATIVE] = compiler
         }
-        AcceleratorLaneAssembly.fabricOrchestrator(
-            laneGate,
-            assemblyResult,
-            dispatchResult.qemuFaceWidth,
-            dispatchResult.nativeFaceWidth,
-            umlFace,
-            emptyMap(),
-        ).also {
-            // Gate 1 (compile bridge): the lane's submitter dispatches through
-            // this launch's orchestrator until disarm — a no-op on a flag-off
-            // build or a lane without the compile bridge.
-            umlFaceLane.bindFabric(it)
-            val widths = FabricOrchestrator.ledgerBackedWidths(
-                assemblyResult.coordinator().ledger(),
-                dispatchResult.qemuFaceWidth,
-                dispatchResult.nativeFaceWidth,
-                umlFace.widthSupplier(),
-            ).budgetWidths()
-            diagnostics.logAcceleratorSnapshot(
-                "fabric orchestrator constructed: " +
-                    "host-native=${widths[FabricWidthDecision.Face.HOST_NATIVE]}" +
-                    " uml=${widths[FabricWidthDecision.Face.UML]}" +
-                    " qemu=${widths[FabricWidthDecision.Face.QEMU_TCG]}" +
-                    " sum=${widths.values.sum()}" +
-                    " ledger-budget=${assemblyResult.coordinator().ledger().budget().cpuCores()}",
-            )
-        }
+        if (uml == null && workers.isEmpty()) return
+        if (uml != null) workers[FabricWidthDecision.Face.UML] = uml.faceWorker()
+        val width = uml?.widthSupplier() ?: java.util.function.IntSupplier { 0 }
+        val fabric = AcceleratorLaneAssembly.fabricOrchestrator(
+            gates.assembly, assembly, dispatchResult.qemuFaceWidth,
+            dispatchResult.nativeFaceWidth, width, workers,
+        )
+        umlFaceLane.bindFabric(fabric)
+        val widths = FabricOrchestrator.ledgerBackedWidths(
+            owner.ledger(), dispatchResult.qemuFaceWidth, dispatchResult.nativeFaceWidth, width,
+        ).budgetWidths()
+        diagnostics.logAcceleratorSnapshot(
+            "fabric orchestrator constructed: " +
+                "workers=${workers.keys} " +
+                "host-native=${widths[FabricWidthDecision.Face.HOST_NATIVE]}" +
+                " uml=${widths[FabricWidthDecision.Face.UML]}" +
+                " qemu=${widths[FabricWidthDecision.Face.QEMU_TCG]}" +
+                " sum=${widths.values.sum()} ledger-budget=${owner.ledger().budget().cpuCores()}",
+        )
     }
 
     private fun dispatchByExecutionPolicy(
         instance: InstanceLifecycle.Instance,
         preflight: ExecutionPolicyContract.LaunchDiagnostic,
-        laneGate: Boolean,
+        gates: CompileGates,
         parameters: InstanceStrategyLauncher.LaunchParameters,
         strategyLauncher: InstanceStrategyLauncher,
         onCleanupConsumed: (RuntimeProcessSupervisor.StopResult?) -> Unit,
     ): AcceleratorLaunchDispatcher.Dispatch {
         val strategyDecl = instance.executionIdentity().strategy()
         if (strategyDecl.isAbsent) {
-            return dispatchWithAcceleratorGate(laneGate, instance.id(), parameters) {
+            return dispatchWithAcceleratorGate(gates, instance.id(), parameters) {
                 strategyLauncher.launch(parameters, preferAvf.asBoolean)
             }
         }
         return when (strategyDecl.strategy()) {
             FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION ->
-                dispatchWithAcceleratorGate(laneGate, instance.id(), parameters) {
+                dispatchWithAcceleratorGate(gates, instance.id(), parameters) {
                     strategyLauncher.launch(parameters, false)
                 }
             FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION -> {
@@ -750,7 +733,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                     onCleanupConsumed(null)
                     // Atomic fallback to QEMU: persisted executionIdentity stays untouched,
                     // and the fallback reason is explicitly surfaced in the outcome and diagnostics.
-                    val fallbackDispatch = dispatchWithAcceleratorGate(laneGate, instance.id(), parameters) {
+                    val fallbackDispatch = dispatchWithAcceleratorGate(gates, instance.id(), parameters) {
                         strategyLauncher.launch(parameters, false)
                     }
                     val fallbackOutcome = InstanceStrategyLauncher.Outcome(
@@ -775,20 +758,21 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
     }
 
     private fun dispatchWithAcceleratorGate(
-        laneGate: Boolean,
+        gates: CompileGates,
         instanceId: String,
         parameters: InstanceStrategyLauncher.LaunchParameters,
         legacyStrategyLaunch: () -> InstanceStrategyLauncher.Outcome,
     ): AcceleratorLaunchDispatcher.Dispatch =
         AcceleratorLaunchDispatcher.dispatch(
-            laneGate,
+            gates.assembly,
             parameters,
             { params -> qemuLaunch.launch(params) },
             AcceleratorLaunchDispatcher.AccelBackends(
                 customVm = { customVmBackend.create(instanceId) },
                 pvmPayload = { pvmPayloadBackend.create(instanceId) },
             ),
-            factsSource.create(),
+            if (gates.pvm) AcceleratorFactProvider { factsSource.create().read() }
+            else AcceleratorFactProvider { AcceleratorFacts.unknown() },
             { ExecutionSessionRegistry.get(instanceId) },
             AcceleratorLaunchDispatcher.GUEST_COMPILER_TRIPLE,
             laneClock,
@@ -800,9 +784,11 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
         coord: DualLaneCoordinator?,
         instanceId: String,
     ) {
-        coord?.close()
-        if (coord != null) {
+        if (coord == null) return
+        try {
             umlFaceLane.disarm(instanceId)
+        } finally {
+            coord.close()
         }
     }
 
