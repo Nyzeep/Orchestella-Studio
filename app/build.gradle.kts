@@ -152,16 +152,9 @@ val missingSigningProperties: List<String> = buildList {
 }
 val releaseSigningConfigured: Boolean = missingSigningProperties.isEmpty()
 
-// The accelerator lane is on by default. AX-08 made it a build-time opt-in
-// (default off) while the lane was an unreleased experiment; since the
-// two-package split the pVM payload ships as a separate extension APK, so an
-// off-by-default lane makes the published build permanently unable to
-// accelerate — the extension installs, resolves and then is never consulted.
-// Enabling the lane only makes the assembly ask AcceleratorPolicy: a QEMU_ONLY
-// verdict (no extension, version mismatch, unsupported platform, thermal or
-// battery refusal) still refuses the lane and falls back to plain QEMU
-// compilation, so the failure mode stays fail-closed. Pass
-// -Porchestella.acceleratorLane=false to reproduce the historical QEMU-only build.
+// Build capability only. Shipping the compiler bridge (and the existing UML
+// companion) is never a user's consent to launch a protected compiler VM.
+// -Porchestella.acceleratorLane=false still excludes the whole assembly.
 val acceleratorLaneEnabled: Boolean = providers.gradleProperty("orchestella.acceleratorLane")
     .orNull
     ?.trim()

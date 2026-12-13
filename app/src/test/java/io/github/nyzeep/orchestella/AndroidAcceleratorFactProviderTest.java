@@ -56,15 +56,30 @@ public final class AndroidAcceleratorFactProviderTest {
     }
 
     @Test
-    public void modeUnsupportedIsProtectedOnlyAndNeverAnAccelerator() {
+    public void absentNonProtectedVmDoesNotProveTheProtectedMode() {
         AcceleratorFacts facts = facts(AvfStatus.MODE_UNSUPPORTED);
-
         assertTrue(facts.avfPresent());
-        assertTrue(facts.protectedOnly());
+        assertFalse(facts.protectedOnly());
         assertFalse(facts.nonProtectedSupported());
-        // PVM-01: the protected-only verdict is positive evidence for the
-        // payload backend's candidacy.
-        assertTrue(facts.protectedVmSupported());
+        assertFalse(facts.protectedVmSupported());
+    }
+
+    @Test
+    public void onlyExplicitProtectedModeAndAuthorizationPermitThePayload() {
+        for (VmSupport mode : VmSupport.values()) {
+            for (PermissionState manage : PermissionState.values()) {
+                var host = new AvfCapabilityEvaluator.AvfHostFacts.Builder(
+                        35, List.of("arm64-v8a"), "true", true, manage, PermissionState.GRANTED)
+                        .modeFacts(new AvfModeFacts(mode, VmSupport.UNSUPPORTED,
+                                "unit", "unit", 0L, "unit")).build();
+                var facts = new AndroidAcceleratorFactProvider(
+                        () -> host, Optional::empty, () -> true,
+                        () -> ThermalState.NOMINAL, () -> BatteryState.OK, () -> PAYLOAD).read();
+                boolean authorized = mode == VmSupport.SUPPORTED && manage == PermissionState.GRANTED;
+                assertEquals(authorized, facts.protectedVmSupported());
+                assertEquals(authorized, facts.protectedOnly());
+            }
+        }
     }
 
     @Test
@@ -312,7 +327,7 @@ public final class AndroidAcceleratorFactProviderTest {
                 ThermalState.NOMINAL, BatteryState.OK, PAYLOAD);
 
         assertFalse(ready.protectedVmSupported());
-        assertTrue(protectedOnly.protectedVmSupported());
+        assertFalse(protectedOnly.protectedVmSupported());
     }
 
     @Test

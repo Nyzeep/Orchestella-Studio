@@ -265,10 +265,9 @@ object AcceleratorLaunchDispatcher {
             result.decisionBackend(),
             assemblyResult = result,
             qemuFaceWidth = qemuRequest.cpuCores,
-            nativeFaceWidth = when (result.decisionBackend()) {
-                CompileBackend.PVM_PAYLOAD, CompileBackend.CUSTOM_VM -> ACCEL_REQUEST.cpuCores
-                else -> 0
-            },
+            // The verdict may name a *refused* candidate or the starter may
+            // have failed. Neither owns a width in the budget ledger.
+            nativeFaceWidth = if (result.coordinator().hasLease(LaneId.ACCEL)) ACCEL_REQUEST.cpuCores else 0,
         )
     }
 
