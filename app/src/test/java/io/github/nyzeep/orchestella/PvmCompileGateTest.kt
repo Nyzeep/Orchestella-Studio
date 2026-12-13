@@ -104,7 +104,12 @@ class PvmRouteHarness(private val ready: Boolean) : FastLaneVirtualMachineApi, A
         log = {},
     )
 
-    fun starter(id: String) = PvmPayloadLaneStarter(id, manifest, TRIPLE, this, 200L, 200L, null, marker)
+    private var owner = "probe"
+
+    fun starter(id: String): PvmPayloadLaneStarter {
+        owner = id
+        return PvmPayloadLaneStarter(id, manifest, TRIPLE, this, 200L, 200L, null, marker)
+    }
 
     override fun start(spec: FastLaneLaunchSpec): FastLaneHandle {
         starts.incrementAndGet()
@@ -137,6 +142,10 @@ class PvmRouteHarness(private val ready: Boolean) : FastLaneVirtualMachineApi, A
     fun verifySubmission() {
         assertEquals(1, starts.get())
         assertTrue(port > 0)
+        // A late watcher or a concurrent second request must neither tear
+        // down the current listener nor redirect its next job.
+        lane.disarm("other-instance")
+        lane.bindFabric("other-instance", FabricOrchestrator(false, { emptyMap() }, emptyMap()))
         val request = "job bytes".toByteArray()
         val response = "reply bytes".toByteArray()
         val served = CountDownLatch(1)
@@ -177,7 +186,7 @@ class PvmRouteHarness(private val ready: Boolean) : FastLaneVirtualMachineApi, A
     }
 
     override fun close() {
-        lane.disarm("probe")
+        lane.disarm(owner)
         peer.close()
     }
 }
