@@ -86,6 +86,12 @@ sed -i '/^[[:space:]]*mavenCentral()[[:space:]]*$/i\        maven { url = uri("h
   "$FLUTTER_ROOT/packages/integration_test/android/build.gradle.kts" \
   .android/settings.gradle .android/build.gradle
 
+# The pinned engine AARs exist only in Flutter's own Maven repository. Put
+# that repository before Central in the generated project so a rate-limited
+# Central lookup cannot block Gradle before it reaches the engine artifacts.
+sed -i '/^[[:space:]]*repositories[[:space:]]*{/a\        maven { url = uri("https://storage.googleapis.com/download.flutter.io"); content { includeGroup("io.flutter") } }' \
+  .android/build.gradle
+
 # Omit --no-pub so Flutter regenerates GeneratedPluginRegistrant.java per build mode
 # (excluding dev_dependencies such as integration_test from release AAR compilation).
 # Retry transient Maven Central HTTP 429 rate limits when multiple CI workflows run concurrently.
