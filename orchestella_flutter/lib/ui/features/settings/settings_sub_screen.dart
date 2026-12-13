@@ -411,7 +411,8 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                             s.acceleratorLaneEnabled
                                                 ? '${_acceleratorStatus ?? '正在检查条件'}。下次冷启动 QEMU 时尝试，'
                                                       '在「硬件」查看 distcc 提交方式。'
-                                                : '默认关闭。只用于 QEMU 内的 distcc 编译，'
+                                                : '默认关闭，只用于 QEMU 内的 distcc 编译。'
+                                                      '更改在下次冷启动时生效。'
                                                       '不可用时仍可本地编译，不影响 UML。',
                                           ),
                                           value: s.acceleratorLaneEnabled,
