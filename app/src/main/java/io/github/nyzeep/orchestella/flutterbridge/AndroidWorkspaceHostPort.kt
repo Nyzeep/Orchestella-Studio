@@ -35,6 +35,7 @@ import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.LocalEditorActivity
 import io.github.nyzeep.orchestella.PortForwardingRuleValidator
+import io.github.nyzeep.orchestella.QemuInstanceLauncher
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
 import io.github.nyzeep.orchestella.TerminalActivity
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
@@ -78,6 +79,23 @@ internal fun projectedInstanceStatus(state: InstanceLifecycle.State, live: Boole
         InstanceLifecycle.State.CRASHED -> InstanceStatus.ERROR
     }
 
+/** VM lifecycle status means the emulator is alive, not that a guest command can run. */
+internal fun qemuTerminalStatusDetail(shellReady: Boolean, provisioned: Boolean): String = when {
+    shellReady -> "终端已就绪，可输入命令"
+    provisioned -> "虚拟机已启动，等待终端提示符"
+    else -> "虚拟机已启动，正在准备 Linux"
+}
+
+private fun qemuTerminalStatusDetail(
+    live: ExecutionSessionRegistry.LiveSession?,
+    provisioned: Boolean,
+): String? {
+    if (live == null || live.rawSession() !is QemuInstanceLauncher.Session) return null
+    // Read the same holder used for liveness. A replaced session must not inherit
+    // the first prompt from the preceding boot, and merely opening it is not proof.
+    return qemuTerminalStatusDetail(live.holder().screenModel.hasObservedShellPrompt(), provisioned)
+}
+
 /**
  * Production Android host adapter binding [FlutterWorkspaceController] to
  * Orchestella's authoritative Java/Kotlin instance store, live sessions,
@@ -115,8 +133,9 @@ class AndroidWorkspaceHostPort(
             return emptyList()
         }
         return instances.map { instance ->
-            val session = ExecutionSessionRegistry.get(instance.id())
-            val liveAlive = ExecutionSessionRegistry.getLiveSession(instance.id())?.isAlive == true
+            val live = ExecutionSessionRegistry.getLiveSession(instance.id())
+            val session = live?.rawSession()
+            val liveAlive = live?.isAlive == true
             val identity = ExecutionStrategyPresentation.forInstance(instance, session)
             val hw = instance.hardwareConfig()
             val distroId = instance.distro().id()
@@ -146,6 +165,7 @@ class AndroidWorkspaceHostPort(
                 blocked = false,
                 statusDetail = when (status) {
                     InstanceStatus.PREPARING -> if (launching) "正在启动 Linux，终端就绪后可连接" else null
+                    InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
                     InstanceStatus.DISCONNECTED -> "运行会话已中断，请检查或重新启动实例"
                     InstanceStatus.ERROR -> "实例上次运行异常中断，建议检查日志后重启"
                     else -> null
@@ -377,8 +397,9 @@ class AndroidWorkspaceHostPort(
             null
         } ?: return null
 
-        val session = ExecutionSessionRegistry.get(instance.id())
-        val liveAlive = ExecutionSessionRegistry.getLiveSession(instance.id())?.isAlive == true
+        val live = ExecutionSessionRegistry.getLiveSession(instance.id())
+        val session = live?.rawSession()
+        val liveAlive = live?.isAlive == true
         val launching = InstanceLaunchGuard.isInFlight(instance.id())
         val hw = instance.hardwareConfig() ?: VmHardwareConfig.defaultConfig()
         val identity = ExecutionStrategyPresentation.forInstance(instance, session)
@@ -413,6 +434,7 @@ class AndroidWorkspaceHostPort(
                 status == InstanceStatus.DISCONNECTED,
             statusDetail = when (status) {
                 InstanceStatus.PREPARING -> if (launching) "正在启动 Linux，终端就绪后可连接" else null
+                InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
                 InstanceStatus.DISCONNECTED -> "运行会话已中断，请复位状态或重新启动"
                 InstanceStatus.ERROR -> "实例上次运行异常中断，建议查看日志或复位"
                 else -> null
@@ -819,7 +841,7 @@ class AndroidWorkspaceHostPort(
             HostActionOutcome(
                 accepted = true,
                 completed = true,
-                message = if (applied) "端口转发规则已即时启用" else "规则已保存，将在会话启动时生效",
+                message = if (applied) "转发规则已应用，尚未验证目标服务" else "规则已保存，将在会话启动时生效",
             )
         } catch (ex: Exception) {
             HostActionOutcome(
