@@ -47,6 +47,7 @@ import io.github.nyzeep.orchestella.terminal.TerminalScreenModel.Snapshot.Comman
 import io.github.nyzeep.orchestella.terminal.TerminalScrollState;
 import io.github.nyzeep.orchestella.terminal.TerminalSelectionGeometry;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
+import io.github.nyzeep.orchestella.ui.design.components.TerminalChrome;
 
 /** Selectable, bounded VT screen with a single input path for IME, hardware and extra keys. */
 public class ModernTerminalView extends ScrollView {
@@ -1269,6 +1270,11 @@ public class ModernTerminalView extends ScrollView {
 
     public void applyTheme(io.github.nyzeep.orchestella.ui.theme.AppTheme theme,
             int fontSizeSp, float letterSpacingEm, float lineSpacingExtraPx) {
+        applyTheme(theme, fontSizeSp, letterSpacingEm, lineSpacingExtraPx, TerminalChrome.resolve(getContext(), theme));
+    }
+
+    void applyTheme(io.github.nyzeep.orchestella.ui.theme.AppTheme theme,
+            int fontSizeSp, float letterSpacingEm, float lineSpacingExtraPx, TerminalChrome chrome) {
         float previousTextSize = transcriptView.getTextSize();
         boolean spacingChanged = transcriptView.getLetterSpacing() != letterSpacingEm
                 || transcriptView.getLineSpacingExtra() != lineSpacingExtraPx;
@@ -1281,6 +1287,14 @@ public class ModernTerminalView extends ScrollView {
         transcriptView.setBackgroundColor(hasBackgroundImage ? android.graphics.Color.TRANSPARENT
                 : theme.getTerminalBackground());
         transcriptView.setTextColor(theme.getTerminalForeground());
+        transcriptView.setHighlightColor(chrome.getSelectionColor());
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            // Preserve the platform handle shapes and their RTL-aware hit regions.
+            android.graphics.drawable.Drawable left = transcriptView.getTextSelectHandleLeft();
+            android.graphics.drawable.Drawable right = transcriptView.getTextSelectHandleRight();
+            if (left != null) left.mutate().setTint(chrome.getHandleColor());
+            if (right != null) right.mutate().setTint(chrome.getHandleColor());
+        }
         transcriptView.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp);
         transcriptView.setLetterSpacing(letterSpacingEm);
         transcriptView.setLineSpacing(lineSpacingExtraPx, 1f);
@@ -1289,7 +1303,10 @@ public class ModernTerminalView extends ScrollView {
         canvasRenderer.configure(OeLegacyViewStyle.monoTypeface(getContext()),
                 TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, getResources().getDisplayMetrics()),
                 letterSpacingEm, lineSpacingExtraPx,
-                canvasSelectionColor(), DraculaPalette.themedForeground(), theme.getAccent());
+                chrome.getSelectionColor(), DraculaPalette.themedForeground(), theme.getAccent());
+        canvasRenderer.setSelectionHandleStyle(chrome.getHandleColor(), chrome.isGlass()
+                ? chrome.surface(chrome.getHandleColor(), dpToPx(getContext(), SELECTION_HANDLE_RADIUS_DP),
+                        theme.getTerminalBackground()) : null);
         if (spacingChanged || transcriptView.getTextSize() != previousTextSize) {
             canvasGridSizing = canvasRenderingEnabled;
         }

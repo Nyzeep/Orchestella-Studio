@@ -1,7 +1,9 @@
 package io.github.nyzeep.orchestella;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -51,11 +53,7 @@ public final class TestProcesses {
             Path argfile = Files.createTempFile("orchestella-test-cp", ".args");
             argfile.toFile().deleteOnExit();
             String classpath = System.getProperty("java.class.path");
-            String quoted = '"' + classpath
-                    .replace("\\", "\\\\")
-                    .replace("\"", "\\\"") + '"';
-            Files.write(argfile,
-                    ("-cp " + quoted + "\n").getBytes(StandardCharsets.UTF_8));
+            writeWindowsClasspath(argfile, classpath);
             command.add("@" + argfile.toAbsolutePath());
         } else {
             command.add("-cp");
@@ -64,6 +62,23 @@ public final class TestProcesses {
         command.add(mainClass);
         for (String argument : args) command.add(argument);
         return command;
+    }
+
+    static void writeWindowsClasspath(Path argfile, String classpath) throws IOException {
+        // The Windows java launcher decodes @files before the JVM processes file.encoding.
+        String nativeEncoding = System.getProperty("native.encoding");
+        if (nativeEncoding == null || nativeEncoding.isEmpty()) {
+            throw new IOException("Windows Java launcher did not report its native encoding");
+        }
+        String quoted = '"' + classpath
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"") + '"';
+        // CharsetEncoder defaults to REPORT, never silently substituting a '?' in a path.
+        ByteBuffer bytes = Charset.forName(nativeEncoding).newEncoder()
+                .encode(CharBuffer.wrap("-cp " + quoted + "\n"));
+        byte[] content = new byte[bytes.remaining()];
+        bytes.get(content);
+        Files.write(argfile, content);
     }
 
     private static Process javaChild(String mainClass) throws IOException {

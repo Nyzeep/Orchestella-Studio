@@ -27,6 +27,9 @@ public final class ResilientDownloadEngineContractTest {
         testProgressAndEtaReporting();
         testAlreadyDownloadedSkip();
         testMirrorPriorityList();
+        testPinnedMirrorRejectionsPreserveResume();
+        testPinnedPublisherMissingWinsOverProxyFailure();
+        testPinnedSameSizeCorruptionStillFailsClosed();
 
         System.out.println("RESILIENT_DOWNLOAD_ENGINE_CONTRACT_TEST_OK");
     }
@@ -34,6 +37,78 @@ public final class ResilientDownloadEngineContractTest {
     private static void check(boolean condition, String message) {
         if (!condition) {
             throw new AssertionError("Assertion failed: " + message);
+        }
+    }
+
+    private static void testPinnedMirrorRejectionsPreserveResume() throws Exception {
+        Path tempDir = Files.createTempDirectory("pinned-mirrors");
+        try {
+            byte[] payload = createDeterministicPayload(6_000);
+            Path dest = tempDir.resolve("rootfs.tar.gz");
+            Files.write(tempDir.resolve("rootfs.tar.gz.part"), Arrays.copyOf(payload, 2_000));
+            try (MockHttpServer html = new MockHttpServer(payload);
+                 MockHttpServer wrongSize = new MockHttpServer(createDeterministicPayload(7_000));
+                 MockHttpServer publisher = new MockHttpServer(payload)) {
+                html.setMode(MockHttpServer.Mode.RETURN_HTML);
+                List<Long> backoff = new ArrayList<>();
+                var engine = new ResilientDownloadEngine(2000, 2000, 3, 1000, backoff::add, HttpConnectionFactory.SYSTEM);
+                engine.downloadPinned(List.of(html.url(), wrongSize.url(), publisher.url()), dest,
+                        sha256Hex(payload), payload.length, publisher.url(), null);
+                check(Arrays.equals(payload, Files.readAllBytes(dest)), "Pinned bytes restored from publisher");
+                check(backoff.isEmpty(), "HTML and wrong size should not consume a retry");
+                check("bytes=2000-".equals(publisher.getReceivedHeaders().get(0).get("range")),
+                        "Unrelated mirror failures must not clobber a resumable prefix");
+            }
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testPinnedPublisherMissingWinsOverProxyFailure() throws Exception {
+        Path tempDir = Files.createTempDirectory("pinned-missing");
+        try {
+            byte[] payload = createDeterministicPayload(1024);
+            Path dest = tempDir.resolve("rootfs.tar.gz");
+            try (MockHttpServer publisher = new MockHttpServer(payload);
+                 MockHttpServer proxy = new MockHttpServer(payload)) {
+                publisher.setMode(MockHttpServer.Mode.RETURN_404);
+                proxy.setMode(MockHttpServer.Mode.RETURN_500);
+                var engine = new ResilientDownloadEngine(2000, 2000, 0, 0, Sleeper.NO_OP, HttpConnectionFactory.SYSTEM);
+                try {
+                    engine.downloadPinned(List.of(publisher.url(), proxy.url()), dest,
+                            sha256Hex(payload), payload.length, publisher.url(), null);
+                    throw new AssertionError("Missing archive was reported as success");
+                } catch (PublishedArtifactUnavailableException missing) {
+                    check(missing.getCause().getMessage().startsWith("HTTP 404"), "Preserve publisher status");
+                    check(missing.getSuppressed().length == 1, "Preserve proxy failure for diagnostics");
+                    check(!Files.exists(dest), "Never publish an unverified archive");
+                }
+            }
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testPinnedSameSizeCorruptionStillFailsClosed() throws Exception {
+        Path tempDir = Files.createTempDirectory("pinned-digest");
+        try {
+            byte[] payload = createDeterministicPayload(1024);
+            byte[] other = payload.clone();
+            other[0] ^= 1;
+            Path dest = tempDir.resolve("rootfs.tar.gz");
+            try (MockHttpServer corrupt = new MockHttpServer(other);
+                 MockHttpServer publisher = new MockHttpServer(payload)) {
+                var engine = new ResilientDownloadEngine(2000, 2000, 0, 0, Sleeper.NO_OP, HttpConnectionFactory.SYSTEM);
+                try {
+                    engine.downloadPinned(List.of(corrupt.url(), publisher.url()), dest,
+                            sha256Hex(payload), payload.length, publisher.url(), null);
+                    throw new AssertionError("Corrupt archive was reported as success");
+                } catch (ChecksumMismatchException rejected) {
+                    check(publisher.getRequestCount() == 0 && !Files.exists(dest), "Fail closed on digest mismatch");
+                }
+            }
+        } finally {
+            deleteRecursively(tempDir);
         }
     }
 

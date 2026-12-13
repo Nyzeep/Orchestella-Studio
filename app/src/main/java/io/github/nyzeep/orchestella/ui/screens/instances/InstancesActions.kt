@@ -11,7 +11,7 @@ data class InstancesActions(
     val openTerminal: (String) -> Unit = {},
     /** 启动已停止/已创建/中断的实例。 */
     val launch: (String) -> Unit = {},
-    /** 恢复已挂起实例（InstancePowerController.resume）。 */
+    /** 已挂起实例的既有路由，目前打开详情，不承诺恢复成功。 */
     val resume: (String) -> Unit = {},
     /** 进入实例详情或诊断；卡片整体点击走这里。 */
     val openInstance: (String) -> Unit = {},
@@ -31,4 +31,5 @@ data class InstancesActions(
     val exportInstance: (String) -> Unit = {},
     /** 删除实例。 */
     val deleteInstance: (String) -> Unit = {},
+    val launchWithReceipt: ((String, (String?) -> Unit) -> Unit)? = null,
 )

@@ -34,6 +34,7 @@
 #include "uml_vk_handles.h"
 #include "uml_vk_probe.h"
 #include "uml_vk_quota.h"
+#include "uml_vk_spirv.inc"
 #include "vk_remoting_proto.h"
 
 /* -------------------------------------------------------------------------
@@ -285,6 +286,7 @@ typedef struct HostDevice {
     VkPhysicalDevice                 phys;
     VkPhysicalDeviceMemoryProperties mem_props;
     uint64_t                         non_coherent_atom_size;
+    bool                             pack_fragment_split_inputs;
     HostDevFns                       fn;
     uint32_t                         in_flight_ops;
     bool                             destroying;
@@ -466,6 +468,18 @@ static void sanitize_prop_pnext_node(VkBaseOutStructure *node) {
         memcpy(p11->driverUUID, ANON_UUID, VK_UUID_SIZE);
         memset(p11->deviceLUID, 0, VK_LUID_SIZE);
         p11->deviceLUIDValid = VK_FALSE;
+        if (g_quota_cfg.max_single_alloc_bytes > 0u &&
+            p11->maxMemoryAllocationSize > g_quota_cfg.max_single_alloc_bytes) {
+            p11->maxMemoryAllocationSize = g_quota_cfg.max_single_alloc_bytes;
+        }
+        break;
+    }
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: {
+        VkPhysicalDeviceMaintenance3Properties *m3 = (VkPhysicalDeviceMaintenance3Properties *)node;
+        if (g_quota_cfg.max_single_alloc_bytes > 0u &&
+            m3->maxMemoryAllocationSize > g_quota_cfg.max_single_alloc_bytes) {
+            m3->maxMemoryAllocationSize = g_quota_cfg.max_single_alloc_bytes;
+        }
         break;
     }
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
@@ -1571,6 +1585,9 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
                 if (props.limits.nonCoherentAtomSize > 0u) {
                     hd->non_coherent_atom_size = props.limits.nonCoherentAtomSize;
                 }
+                /* Adreno Vulkan compiler rejects split-component Fragment inputs
+                 * when the preceding stage emits a packed vector at that Location. */
+                hd->pack_fragment_split_inputs = (props.vendorID == 0x5143u);
             }
             if (s->ifn.vkGetPhysicalDeviceMemoryProperties) {
                 s->ifn.vkGetPhysicalDeviceMemoryProperties(pd, &hd->mem_props);
@@ -2376,12 +2393,24 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         uint32_t *aligned = (uint32_t *)malloc(code_size);
         if (!aligned) return VK_ERROR_OUT_OF_HOST_MEMORY;
         memcpy(aligned, code, code_size);
+        uint32_t *rewritten = NULL;
+        size_t rewritten_words = 0u;
+        const uint32_t *final_code = aligned;
+        size_t final_code_size = code_size;
+        if (hd->pack_fragment_split_inputs &&
+            uml_vk_spirv_pack_split_varyings(
+                aligned, code_size / 4u, VKREM_MAX_SHADER_CODE_BYTES / 4u,
+                &rewritten, &rewritten_words)) {
+            final_code = rewritten;
+            final_code_size = rewritten_words * 4u;
+        }
         VkShaderModuleCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .flags = flags, .codeSize = code_size, .pCode = aligned,
+            .flags = flags, .codeSize = final_code_size, .pCode = final_code,
         };
         VkShaderModule sm = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateShaderModule(hd->dev, &ci, NULL, &sm);
+        free(rewritten);
         free(aligned);
         if (vr == VK_SUCCESS) {
             uint64_t id = session_ht_insert(s, UML_VK_HT_SHADER_MODULE, hd->id, (uint64_t)sm, NULL);
@@ -3298,6 +3327,8 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         uint32_t cnt = rr_u32(&r);
         if (r.err || cnt == 0u || cnt > VKREM_MAX_PIPELINE_BATCH) return VK_ERROR_OUT_OF_HOST_MEMORY;
         VkGraphicsPipelineCreateInfo gpcis[VKREM_MAX_PIPELINE_BATCH];
+        VkPipelineRenderingCreateInfo rendering[VKREM_MAX_PIPELINE_BATCH] = {0};
+        VkFormat colors[VKREM_MAX_PIPELINE_BATCH][VKREM_MAX_ATTACHMENTS];
         memset(gpcis, 0, sizeof(gpcis));
         TempArena ta = {0};
         bool ok = true;
@@ -3305,6 +3336,23 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         for (uint32_t i = 0u; i < cnt && ok; ++i) {
             VkGraphicsPipelineCreateInfo *g = &gpcis[i];
             g->sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            if ((req_flags & VKREM_FLAG_PIPELINE_RENDERING) && rr_u32(&r)) {
+                /* Rebuild from values only. No guest pointers reach the driver. */
+                VkPipelineRenderingCreateInfo *ri = &rendering[i];
+                ri->sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+                ri->viewMask = rr_u32(&r);
+                ri->colorAttachmentCount = rr_u32(&r);
+                if (r.err || ri->colorAttachmentCount > VKREM_MAX_ATTACHMENTS) {
+                    ok = false;
+                    break;
+                }
+                for (uint32_t j = 0; j < ri->colorAttachmentCount; ++j)
+                    colors[i][j] = (VkFormat)rr_u32(&r);
+                ri->pColorAttachmentFormats = ri->colorAttachmentCount ? colors[i] : NULL;
+                ri->depthAttachmentFormat = (VkFormat)rr_u32(&r);
+                ri->stencilAttachmentFormat = (VkFormat)rr_u32(&r);
+                g->pNext = ri;
+            }
             g->flags = rr_u32(&r);
             uint32_t sc = rr_u32(&r);
             if (r.err || sc > VKREM_MAX_PIPELINE_STAGES) { ok = false; break; }
@@ -4335,6 +4383,7 @@ static void *client_thread(void *arg) {
         return NULL;
     }
     aresp.status = VKREM_AUTH_OK;
+    if (areq.version >= 2u) aresp.flags |= VKREM_FLAG_PIPELINE_RENDERING;
     if (!sock_send_all(cfd, &aresp, sizeof(aresp))) {
         close(cfd);
         mark_client_slot_exited(slot_idx);

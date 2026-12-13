@@ -5,6 +5,7 @@ import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfEngineException
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneStartException
+import io.github.nyzeep.orchestella.runtime.network.download.PublishedArtifactUnavailableException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -70,6 +71,35 @@ class ErrorCopyTest {
         val entry = ErrorCopy.resolve(SSLHandshakeException("handshake failed"))
         assertEquals(ErrorCopy.CODE_NET_TLS, entry.code)
         assertEquals(R.string.error_net_tls, headline(entry))
+    }
+
+    @Test
+    fun exhaustedMirrorsPreserveTypedNetworkCause() {
+        val tls = ErrorCopy.resolve(IOException(
+            "All mirrors exhausted", SSLHandshakeException("connection closed")))
+        assertEquals(ErrorCopy.CODE_NET_TLS, tls.code)
+        assertEquals(R.string.error_net_tls, headline(tls))
+        val timeout = ErrorCopy.resolve(IOException("download failed",
+            IOException("mirror exhausted", SocketTimeoutException("read timed out"))))
+        assertEquals(ErrorCopy.CODE_NET_TIMEOUT, timeout.code)
+    }
+
+    @Test
+    fun absentPublisherAssetIsNotReportedAsLastProxyTlsFailure() {
+        val missing = PublishedArtifactUnavailableException("rootfs.tar.gz", IOException("HTTP 404"))
+        missing.addSuppressed(SSLHandshakeException("proxy closed connection"))
+        val entry = ErrorCopy.resolve(missing)
+        assertEquals(ErrorCopy.CODE_NET_ARTIFACT_MISSING, entry.code)
+        assertEquals(R.string.error_hint_artifact_missing, hint(entry))
+    }
+
+    @Test
+    fun wrappedDiskFailureStaysStorageFullAndUnclassifiedIoStaysGeneric() {
+        val disk = ErrorCopy.resolve(IOException(
+            "could not write cache", IOException("ENOSPC")))
+        assertEquals(ErrorCopy.CODE_STORAGE_FULL, disk.code)
+        val other = ErrorCopy.resolve(IOException("I/O failed", java.io.EOFException()))
+        assertEquals(ErrorCopy.CODE_IO_GENERIC, other.code)
     }
 
     @Test

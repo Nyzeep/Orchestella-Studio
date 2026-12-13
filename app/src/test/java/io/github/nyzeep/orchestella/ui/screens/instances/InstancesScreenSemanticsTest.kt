@@ -10,6 +10,10 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
@@ -218,9 +222,9 @@ class InstancesScreenSemanticsTest {
 
         compose.onNodeWithTag("instances-list")
             .performScrollToNode(hasTestTag("instances-primary-prov-3"))
-        // 装配中：主操作存在但禁用。
+        // 装配中：详情可用，不发起第二个启动。
         compose.onNodeWithTag("instances-primary-prov-3")
-            .assertIsNotEnabled()
+            .assertIsEnabled()
             .also(::assertTouchTarget)
 
         compose.onNodeWithTag("instances-list")
@@ -250,8 +254,34 @@ class InstancesScreenSemanticsTest {
         compose.onNodeWithTag("instances-sheet-delete").assertIsNotEnabled()
     }
 
+    @Test fun openSheetIsModalAndClosingAAllowsBToOwnTheNextSheet() {
+        var stoppedActions = 0
+        val two = state.copy(groups = listOf(InstanceGroupUi(InstanceGroup.Running,
+            listOf(running, running.copy(id = "B", name = "Guest B")))))
+        compose.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = false) {
+                InstancesScreen(two, InstancesActions(powerOff = { if (it == "B") stoppedActions++ }))
+            }
+        }
+        compose.onNodeWithTag("instances-more-running-1").performClick()
+        compose.onNodeWithTag("instances-sheet-power").assertExists()
+        compose.onNodeWithTag("instances-create").assertDoesNotExist()
+        compose.onNodeWithTag("instances-more-B").assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("关闭").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("instances-sheet-power").assertDoesNotExist()
+        compose.onNodeWithTag("instances-more-B").performClick()
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithTag("instances-sheet-power").performClick()
+        assertEquals(1, stoppedActions)
+        compose.onNodeWithTag("instances-create").assertExists()
+    }
+
     @Test
-    fun suspendedCardOffersResumeInsteadOfStart() {
+    fun suspendedCardRoutesToDetailsWithoutClaimingToResume() {
+        val calls = mutableListOf<String>()
         val suspended = row(
             id = "suspended-4",
             name = "openSUSE 24.04",
@@ -268,7 +298,8 @@ class InstancesScreenSemanticsTest {
                         totalCount = 1,
                         runningCount = 0,
                     ),
-                    actions = InstancesActions(),
+                    actions = InstancesActions(resume = { calls += "details:$it" },
+                        launch = { calls += "launch" }, openTerminal = { calls += "terminal" }),
                 )
             }
         }
@@ -276,7 +307,9 @@ class InstancesScreenSemanticsTest {
         compose.onNodeWithTag("instances-primary-suspended-4")
             .assertIsEnabled()
             .also(::assertTouchTarget)
-        compose.onNodeWithText("继续", useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription("openSUSE 24.04：查看详情").performClick()
+        compose.onNodeWithText("继续", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(listOf("details:suspended-4"), calls)
     }
 
     @Test
@@ -299,6 +332,54 @@ class InstancesScreenSemanticsTest {
 
         assertEquals(1, created)
         compose.onNodeWithTag("instances-card-running-1").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-w840dp-h790dp-mdpi")
+    fun searchAndFilterSurviveRecreationOnWideLayoutWithoutDispatching() {
+        val restoration = androidx.compose.ui.test.junit4.StateRestorationTester(compose)
+        var terminal = 0
+        restoration.setContent {
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, textScale = 1.3f, reduceMotion = true) {
+                InstancesScreen(state, InstancesActions(openTerminal = { terminal++ }))
+            }
+        }
+        compose.onNodeWithTag("instances:side-controls").assertExists()
+        compose.onNodeWithText("运行中 (1)").performClick()
+        compose.onNodeWithTag("instances:search").performTextInput("Ubuntu")
+        restoration.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("运行中 (1)").assertIsSelected()
+        compose.onNodeWithTag("instances-card-running-1").assertExists()
+        compose.onNodeWithTag("instances-card-stopped-2").assertDoesNotExist()
+        assertEquals(0, terminal)
+        compose.onNodeWithTag("instances-primary-running-1").performClick()
+        assertEquals(1, terminal)
+    }
+
+    @Test fun insertAboveFocusedRowKeepsItsIdAndViewportInHundredItemList() {
+        val group = InstanceGroup.Stopped
+        val original = List(100) { index -> stopped.copy(id = "vm-$index", name = "Debian $index") }
+        val rows = androidx.compose.runtime.mutableStateOf(original)
+        var opened = ""
+        lateinit var inputMode: androidx.compose.ui.input.InputModeManager
+        compose.setContent {
+            inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
+            Oe3Theme(theme = ThemeCatalog.moonshotDark, reduceMotion = true) {
+                InstancesScreen(InstancesUiState(listOf(InstanceGroupUi(group, rows.value)), rows.value.size, 0),
+                    InstancesActions(openInstance = { opened = it }))
+            }
+        }
+        compose.onNodeWithTag("instances-list").performScrollToNode(hasTestTag("instances-card-vm-74"))
+        compose.runOnIdle { inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        val anchor = compose.onNodeWithTag("instances-card-vm-74")
+        anchor.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        anchor.assertIsFocused()
+        val before = anchor.fetchSemanticsNode().positionInRoot.y
+        compose.runOnIdle { rows.value = listOf(stopped.copy(id = "inserted")) + original }
+        anchor.assertIsFocused()
+        assertEquals(before, anchor.fetchSemanticsNode().positionInRoot.y, 1f)
+        anchor.performClick()
+        assertEquals("vm-74", opened)
     }
 
     private fun containsDescription(part: String) = SemanticsMatcher(

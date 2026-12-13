@@ -26,7 +26,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -35,6 +37,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -42,10 +45,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassEnabled
+import io.github.nyzeep.orchestella.ui.oe3.glass.rememberOe3GlassGuard
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 import kotlin.math.roundToInt
 
 private const val RestingGlowPhase = 0.35f
@@ -53,7 +61,8 @@ private const val RestingGlowPhase = 0.35f
 /**
  * The one slider of the app: a 16dp capsule with a theme-derived
  * `primary → accent` fill, a slow 4s light sweep, eight drifting dots and a
- * 24dp white thumb. Hand-drawn on [Canvas] instead of forking Material's
+ * 24dp thumb. With glass enabled, use a raised capsule and a fine optical
+ * rim without sampling the moving fill. Hand-drawn instead of forking Material's
  * `Slider`, whose internal layout reserves room for tick marks and a taller
  * thumb that cannot be overridden cleanly.
  *
@@ -74,12 +83,23 @@ fun OeSlider(
 ) {
     val colors = Oe3ThemeValues.colors
     val themeInfo = Oe3ThemeValues.info
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val glass = enabled && themeInfo.glassLevel != Oe3GlassLevel.None &&
+        !themeInfo.reducedMotion && !themeInfo.pureBlack && LocalOe3GlassEnabled.current &&
+        !rememberOe3GlassGuard().requiresSolid
     val pressMotion = Oe3ThemeValues.motion.press
     val haptics = LocalHapticFeedback.current
 
     val primary = remember(colors.primary) { Color(colors.primary) }
     val accent = remember(colors.accent) { Color(colors.accent) }
     val surfaceHigh = remember(colors.surfaceHigh) { Color(colors.surfaceHigh) }
+    val grip = remember(colors) { Color(ThemeColors.readable(colors.primary, colors.surfaceFloating)) }
+    val rim = remember(themeInfo.isDark) {
+        Brush.verticalGradient(listOf(
+            Color.White.copy(alpha = if (themeInfo.isDark) .45f else .85f),
+            Color.Black.copy(alpha = .15f),
+        ))
+    }
 
     var widthPx by remember { mutableFloatStateOf(0f) }
     var pressed by remember { mutableStateOf(false) }
@@ -132,7 +152,7 @@ fun OeSlider(
 
     val density = LocalDensity.current
     val trackHeightPx = with(density) { OeSliderSpec.TrackHeightDp.dp.toPx() }
-    val thumbRadiusPx = with(density) { (OeSliderSpec.ThumbDiameterDp / 2f).dp.toPx() }
+    val thumbRadiusPx = with(density) { (if (glass) 17f else OeSliderSpec.ThumbDiameterDp / 2f).dp.toPx() }
     val dotRadiusPx = with(density) { (OeSliderSpec.DotDiameterDp / 2f).dp.toPx() }
     val bandPx = with(density) { OeSliderSpec.GlowBandDp.dp.toPx() }
     val controlHeightPx = with(density) { 48.dp.toPx() }
@@ -205,7 +225,7 @@ fun OeSlider(
                     disabled()
                 }
             }
-            .pointerInput(enabled, valueRange, steps, thumbRadiusPx, haptics) {
+            .pointerInput(enabled, valueRange, steps, thumbRadiusPx, haptics, rtl) {
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -217,7 +237,7 @@ fun OeSlider(
                         val travel = (size.width - 2f * thumbRadiusPx).coerceAtLeast(1f)
                         val target = OeSliderSpec.snap(
                             OeSliderSpec.valueAt(
-                                ((x - thumbRadiusPx) / travel).coerceIn(0f, 1f),
+                                (((if (rtl) size.width - x else x) - thumbRadiusPx) / travel).coerceIn(0f, 1f),
                                 valueRange,
                             ),
                             valueRange,
@@ -249,61 +269,75 @@ fun OeSlider(
                 }
             },
     ) {
-        val phaseValue = if (glowRunning) phase.value else RestingGlowPhase
-        val glowAlpha = OeSliderSpec.glowAlpha(phaseValue)
-        val trackTop = (size.height - trackHeightPx) / 2f
-        val centerY = size.height / 2f
-        val thumbTravel = (size.width - 2f * thumbRadiusPx).coerceAtLeast(1f)
-        val thumbX = thumbRadiusPx + fraction * thumbTravel
-        val filledWidth = thumbX.coerceAtLeast(0f)
+        scale(scaleX = if (rtl) -1f else 1f, scaleY = 1f) {
+            val phaseValue = if (glowRunning) phase.value else RestingGlowPhase
+            val glowAlpha = OeSliderSpec.glowAlpha(phaseValue)
+            val trackTop = (size.height - trackHeightPx) / 2f
+            val centerY = size.height / 2f
+            val thumbTravel = (size.width - 2f * thumbRadiusPx).coerceAtLeast(1f)
+            val thumbX = thumbRadiusPx + fraction * thumbTravel
+            val filledWidth = thumbX.coerceAtLeast(0f)
 
-        drawPath(trackPath, color = surfaceHigh, alpha = controlAlpha)
+            drawPath(trackPath, color = surfaceHigh, alpha = controlAlpha)
 
-        if (filledWidth > 0f) {
-            drawRoundRect(
-                brush = filledBrush,
-                topLeft = Offset(0f, trackTop),
-                size = Size(filledWidth.coerceAtLeast(trackHeightPx), trackHeightPx),
-                cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f),
+            if (filledWidth > 0f) {
+                drawRoundRect(
+                    brush = filledBrush,
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(filledWidth.coerceAtLeast(trackHeightPx), trackHeightPx),
+                    cornerRadius = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f),
+                    alpha = controlAlpha,
+                )
+            }
+
+            clipPath(trackPath) {
+                val glowLeft = phaseValue * (size.width + bandPx) - bandPx
+                translate(left = glowLeft) {
+                    drawRect(
+                        brush = glowBrush,
+                        topLeft = Offset(0f, trackTop),
+                        size = Size(bandPx, trackHeightPx),
+                        alpha = glowAlpha * controlAlpha,
+                    )
+                }
+                val maxJitter = ((trackHeightPx - 2f * dotRadiusPx) / 2f) * 0.6f
+                repeat(OeSliderSpec.DotCount) { index ->
+                    val dotX = OeSliderSpec.dotPhase(phaseValue, index) * size.width
+                    val dotY = centerY + jitter[index] * maxJitter
+                    drawCircle(
+                        color = Color.White,
+                        radius = dotRadiusPx,
+                        center = Offset(dotX, dotY),
+                        alpha = OeSliderSpec.DotAlpha * controlAlpha,
+                    )
+                }
+            }
+
+            drawCircle(
+                brush = shadowBrush,
+                radius = thumbRadiusPx * 1.35f * pressedScale,
+                center = Offset(thumbX, centerY + 1.dp.toPx()),
                 alpha = controlAlpha,
             )
-        }
-
-        clipPath(trackPath) {
-            val glowLeft = phaseValue * (size.width + bandPx) - bandPx
-            translate(left = glowLeft) {
-                drawRect(
-                    brush = glowBrush,
-                    topLeft = Offset(0f, trackTop),
-                    size = Size(bandPx, trackHeightPx),
-                    alpha = glowAlpha * controlAlpha,
-                )
-            }
-            val maxJitter = ((trackHeightPx - 2f * dotRadiusPx) / 2f) * 0.6f
-            repeat(OeSliderSpec.DotCount) { index ->
-                val dotX = OeSliderSpec.dotPhase(phaseValue, index) * size.width
-                val dotY = centerY + jitter[index] * maxJitter
+            if (glass) {
+                val half = thumbRadiusPx * pressedScale
+                val height = 13.dp.toPx() * pressedScale
+                val origin = Offset(thumbX - half, centerY - height)
+                val extent = Size(half * 2, height * 2)
+                val radius = CornerRadius(height)
+                drawRoundRect(Color(colors.surfaceFloating), origin, extent, radius, alpha = if (pressed) .68f else .92f)
+                drawRoundRect(rim, origin, extent, radius, style = Stroke(1.dp.toPx()))
+                drawRoundRect(grip, Offset(thumbX - 1.5.dp.toPx(), centerY - 6.dp.toPx()),
+                    Size(3.dp.toPx(), 12.dp.toPx()), CornerRadius(1.5.dp.toPx()))
+            } else {
                 drawCircle(
                     color = Color.White,
-                    radius = dotRadiusPx,
-                    center = Offset(dotX, dotY),
-                    alpha = OeSliderSpec.DotAlpha * controlAlpha,
+                    radius = thumbRadiusPx * pressedScale,
+                    center = Offset(thumbX, centerY),
+                    alpha = controlAlpha,
                 )
             }
         }
-
-        drawCircle(
-            brush = shadowBrush,
-            radius = thumbRadiusPx * 1.35f * pressedScale,
-            center = Offset(thumbX, centerY + 1.dp.toPx()),
-            alpha = controlAlpha,
-        )
-        drawCircle(
-            color = Color.White,
-            radius = thumbRadiusPx * pressedScale,
-            center = Offset(thumbX, centerY),
-            alpha = controlAlpha,
-        )
     }
 }
 

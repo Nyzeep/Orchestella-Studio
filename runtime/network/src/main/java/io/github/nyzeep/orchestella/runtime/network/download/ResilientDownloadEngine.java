@@ -15,7 +15,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import javax.net.ssl.SSLHandshakeException;
 
 /**
  * Resilient multi-mirror download engine with HTTP Range resumption, exponential backoff,
@@ -81,6 +83,23 @@ public class ResilientDownloadEngine implements DownloadEngine {
             String expectedSha256,
             DownloadProgressCallback callback)
             throws IOException {
+        downloadInternal(mirrorUrls, destination, expectedSha256, -1, null, callback);
+    }
+
+    /** Downloads an immutable catalog file; a successful HTTP response alone is not evidence. */
+    public void downloadPinned(
+            List<String> mirrorUrls, Path destination, String expectedSha256, long expectedSize,
+            String publisherUrl, DownloadProgressCallback callback) throws IOException {
+        if (expectedSize <= 0 || expectedSha256 == null || !expectedSha256.matches("[0-9a-fA-F]{64}")
+                || publisherUrl == null || mirrorUrls == null || !mirrorUrls.contains(publisherUrl)) {
+            throw new IllegalArgumentException("Pinned artifact requires a size, digest and publisher candidate");
+        }
+        downloadInternal(mirrorUrls, destination, expectedSha256, expectedSize, publisherUrl, callback);
+    }
+
+    private void downloadInternal(
+            List<String> mirrorUrls, Path destination, String expectedSha256, long expectedSize,
+            String publisherUrl, DownloadProgressCallback callback) throws IOException {
         Objects.requireNonNull(destination, "destination cannot be null");
         DownloadProgressCallback cb = callback != null ? callback : (d, t, s, eta, m) -> {};
 
@@ -91,13 +110,14 @@ public class ResilientDownloadEngine implements DownloadEngine {
         // Fast-path: Check if destination already exists and matches expected SHA-256
         if (expectedSha256 != null && !expectedSha256.trim().isEmpty() && Files.exists(destination)) {
             try {
-                String existingSha256 = calculateFileSha256(destination);
-                if (existingSha256.equalsIgnoreCase(expectedSha256.trim())) {
+                String existingSha256 = calculateFileSha256(destination, cb);
+                    if ((expectedSize < 0 || Files.size(destination) == expectedSize)
+                            && existingSha256.equalsIgnoreCase(expectedSha256.trim())) {
                     long size = Files.size(destination);
                     cb.onProgress(size, size, 0.0, 0L, mirrorUrls.get(0));
                     return;
                 }
-            } catch (Exception ignored) {
+            } catch (IOException ignored) {
                 // If checking fails, proceed with downloading to overwrite
             }
         }
@@ -109,14 +129,19 @@ public class ResilientDownloadEngine implements DownloadEngine {
 
         Path partPath = destination.resolveSibling(destination.getFileName().toString() + ".part");
         IOException lastError = null;
+        IOException publisherMissing = null;
+        if (expectedSize >= 0 && Files.exists(partPath) && Files.size(partPath) > expectedSize) {
+            Files.delete(partPath);
+        }
 
         for (int mIndex = 0; mIndex < mirrorUrls.size(); mIndex++) {
             String currentMirror = mirrorUrls.get(mIndex);
             int attempt = 0;
 
             while (attempt <= maxRetriesPerMirror) {
+                cb.checkpoint();
                 try {
-                    downloadFromMirror(currentMirror, partPath, destination, expectedSha256, cb);
+                    downloadFromMirror(currentMirror, partPath, destination, expectedSha256, expectedSize, cb);
                     return; // Download succeeded!
                 } catch (ChecksumMismatchException cme) {
                     // Fail-fast on checksum mismatch - tampering or unrecoverable corruption
@@ -124,6 +149,9 @@ public class ResilientDownloadEngine implements DownloadEngine {
                 } catch (PermanentHttpStatusException permanent) {
                     // This mirror will not serve the artifact; skip straight to the next one.
                     lastError = permanent;
+                    if (currentMirror.equals(publisherUrl) && (permanent.code == 404 || permanent.code == 410)) {
+                        publisherMissing = permanent;
+                    }
                     String nextMirror = (mIndex + 1 < mirrorUrls.size()) ? mirrorUrls.get(mIndex + 1) : null;
                     cb.onMirrorFailover(currentMirror, nextMirror, permanent);
                     break;
@@ -131,7 +159,13 @@ public class ResilientDownloadEngine implements DownloadEngine {
                     Thread.currentThread().interrupt();
                     throw new IOException("Download interrupted for " + destination.getFileName(), ie);
                 } catch (IOException e) {
+                    cb.checkpoint();
                     lastError = e;
+                    if (publisherUrl != null && e instanceof SSLHandshakeException) {
+                        String nextMirror = (mIndex + 1 < mirrorUrls.size()) ? mirrorUrls.get(mIndex + 1) : null;
+                        cb.onMirrorFailover(currentMirror, nextMirror, e);
+                        break;
+                    }
                     if (attempt < maxRetriesPerMirror) {
                         long backoff = backoffBaseMillis * (1L << attempt);
                         cb.onRetry(currentMirror, attempt + 1, backoff, e);
@@ -152,6 +186,11 @@ public class ResilientDownloadEngine implements DownloadEngine {
             }
         }
 
+        if (publisherMissing != null) {
+            var missing = new PublishedArtifactUnavailableException(destination.getFileName().toString(), publisherMissing);
+            if (lastError != null && lastError != publisherMissing) missing.addSuppressed(lastError);
+            throw missing;
+        }
         throw new IOException(
                 "All " + mirrorUrls.size() + " mirrors exhausted for " + destination.getFileName()
                         + ". Last error: " + (lastError != null ? lastError.getMessage() : "unknown"),
@@ -166,7 +205,11 @@ public class ResilientDownloadEngine implements DownloadEngine {
     private static final class PermanentHttpStatusException extends IOException {
         private static final long serialVersionUID = 1L;
 
-        PermanentHttpStatusException(String message) { super(message); }
+        final int code;
+        PermanentHttpStatusException(int code, String message) {
+            super(message);
+            this.code = code;
+        }
     }
 
     private static boolean isPermanentlyUnavailable(int code) {
@@ -180,6 +223,7 @@ public class ResilientDownloadEngine implements DownloadEngine {
             Path partPath,
             Path destination,
             String expectedSha256,
+            long expectedSize,
             DownloadProgressCallback callback)
             throws IOException, InterruptedException {
 
@@ -187,7 +231,7 @@ public class ResilientDownloadEngine implements DownloadEngine {
         HttpURLConnection conn = null;
 
         try {
-            conn = openConnectionWithRedirects(mirrorUrl, existingLength);
+            conn = openConnectionWithRedirects(mirrorUrl, existingLength, expectedSize >= 0);
             int responseCode = conn.getResponseCode();
 
             // Handle HTTP 416 Range Not Satisfiable: reset part file and reconnect
@@ -195,7 +239,7 @@ public class ResilientDownloadEngine implements DownloadEngine {
                 conn.disconnect();
                 Files.deleteIfExists(partPath);
                 existingLength = 0L;
-                conn = openConnectionWithRedirects(mirrorUrl, 0L);
+                conn = openConnectionWithRedirects(mirrorUrl, 0L, expectedSize >= 0);
                 responseCode = conn.getResponseCode();
             }
 
@@ -203,8 +247,16 @@ public class ResilientDownloadEngine implements DownloadEngine {
             if (responseCode != HttpURLConnection.HTTP_OK && responseCode != HttpURLConnection.HTTP_PARTIAL) {
                 String message = "HTTP " + responseCode + " " + conn.getResponseMessage() + " for " + mirrorUrl;
                 throw isPermanentlyUnavailable(responseCode)
-                        ? new PermanentHttpStatusException(message)
+                        ? new PermanentHttpStatusException(responseCode, message)
                         : new IOException(message);
+            }
+
+            String contentType = conn.getContentType();
+            if (expectedSize >= 0 && contentType != null) {
+                String type = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+                if (type.equals("text/html") || type.equals("application/xhtml+xml")) {
+                    throw new PermanentHttpStatusException(responseCode, "Mirror returned a web page, not a pinned archive");
+                }
             }
 
             boolean isPartial = (responseCode == HttpURLConnection.HTTP_PARTIAL);
@@ -216,6 +268,9 @@ public class ResilientDownloadEngine implements DownloadEngine {
                 // HTTP 206 Partial Content: append mode
                 openOption = StandardOpenOption.APPEND;
                 String contentRange = conn.getHeaderField("Content-Range");
+                if (expectedSize >= 0 && !validPinnedContentRange(contentRange, existingLength, expectedSize)) {
+                    throw new PermanentHttpStatusException(responseCode, "Mirror returned an invalid resume range");
+                }
                 long parsedTotal = parseTotalFromContentRange(contentRange);
                 if (parsedTotal > 0) {
                     totalBytes = parsedTotal;
@@ -231,6 +286,7 @@ public class ResilientDownloadEngine implements DownloadEngine {
                         long remaining = existingLength;
                         int r;
                         while (remaining > 0 && (r = partIn.read(preBuf, 0, (int) Math.min(preBuf.length, remaining))) != -1) {
+                            callback.checkpoint();
                             digest.update(preBuf, 0, r);
                             remaining -= r;
                         }
@@ -243,6 +299,10 @@ public class ResilientDownloadEngine implements DownloadEngine {
                 totalBytes = conn.getContentLengthLong();
                 digest.reset();
             }
+            if (expectedSize >= 0 && totalBytes >= 0 && totalBytes != expectedSize) {
+                throw new PermanentHttpStatusException(responseCode, "Mirror returned a different archive size");
+            }
+            if (expectedSize >= 0) totalBytes = expectedSize;
 
             long currentDownloaded = existingLength;
             long lastReportTime = System.currentTimeMillis();
@@ -257,6 +317,10 @@ public class ResilientDownloadEngine implements DownloadEngine {
                 int bytesRead;
 
                 while ((bytesRead = in.read(buffer)) != -1) {
+                    callback.checkpoint();
+                    if (expectedSize >= 0 && bytesRead > expectedSize - currentDownloaded) {
+                        throw new OversizedStreamException();
+                    }
                     out.write(buffer, 0, bytesRead);
                     digest.update(buffer, 0, bytesRead);
                     currentDownloaded += bytesRead;
@@ -275,8 +339,12 @@ public class ResilientDownloadEngine implements DownloadEngine {
                     }
                 }
                 out.flush();
+            } catch (OversizedStreamException oversized) {
+                Files.deleteIfExists(partPath);
+                throw new PermanentHttpStatusException(responseCode, "Mirror stream exceeds pinned archive size");
             }
 
+            callback.checkpoint();
             // Validate total size if known
             if (totalBytes > 0 && currentDownloaded != totalBytes) {
                 throw new IOException("Stream ended prematurely: expected " + totalBytes + " bytes, received " + currentDownloaded);
@@ -314,7 +382,7 @@ public class ResilientDownloadEngine implements DownloadEngine {
         }
     }
 
-    private HttpURLConnection openConnectionWithRedirects(String urlString, long rangeOffset)
+    private HttpURLConnection openConnectionWithRedirects(String urlString, long rangeOffset, boolean pinned)
             throws IOException {
         String targetUrl = urlString;
         int redirectCount = 0;
@@ -326,6 +394,7 @@ public class ResilientDownloadEngine implements DownloadEngine {
             conn.setReadTimeout(readTimeoutMillis);
             conn.setInstanceFollowRedirects(false); // Manual redirect handling across protocols
             conn.setRequestProperty("User-Agent", "Orchestella-Studio/0.4.0");
+            if (pinned) conn.setRequestProperty("Accept-Encoding", "identity");
 
             if (rangeOffset > 0) {
                 conn.setRequestProperty("Range", "bytes=" + rangeOffset + "-");
@@ -342,6 +411,10 @@ public class ResilientDownloadEngine implements DownloadEngine {
                     throw new IOException("Too many redirects (limit " + MAX_REDIRECTS + ")");
                 }
                 URL resolved = new URL(url, location);
+                if (pinned && "https".equalsIgnoreCase(url.getProtocol())
+                        && !"https".equalsIgnoreCase(resolved.getProtocol())) {
+                    throw new PermanentHttpStatusException(responseCode, "Pinned mirror attempted HTTPS downgrade");
+                }
                 targetUrl = resolved.toString();
                 continue;
             }
@@ -355,6 +428,25 @@ public class ResilientDownloadEngine implements DownloadEngine {
                 || code == HttpURLConnection.HTTP_SEE_OTHER
                 || code == 307
                 || code == 308;
+    }
+
+    private static boolean validPinnedContentRange(String range, long offset, long size) {
+        if (range == null || !range.startsWith("bytes ")) return false;
+        int dash = range.indexOf('-', 6);
+        int slash = range.indexOf('/', 6);
+        if (dash <= 6 || slash <= dash + 1) return false;
+        try {
+            long start = Long.parseLong(range.substring(6, dash));
+            long end = Long.parseLong(range.substring(dash + 1, slash));
+            return start == offset && end < size && end >= start
+                    && Long.parseLong(range.substring(slash + 1)) == size;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static final class OversizedStreamException extends IOException {
+        private static final long serialVersionUID = 1L;
     }
 
     private static long parseTotalFromContentRange(String contentRange) {
@@ -382,12 +474,13 @@ public class ResilientDownloadEngine implements DownloadEngine {
         }
     }
 
-    private static String calculateFileSha256(Path file) throws IOException {
+    private static String calculateFileSha256(Path file, DownloadProgressCallback callback) throws IOException {
         MessageDigest digest = createSha256Digest();
         try (InputStream in = Files.newInputStream(file)) {
             byte[] buf = new byte[BUFFER_SIZE];
             int r;
             while ((r = in.read(buf)) != -1) {
+                callback.checkpoint();
                 digest.update(buf, 0, r);
             }
         }

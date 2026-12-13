@@ -6,6 +6,9 @@ package io.github.nyzeep.orchestella.runtime.network.download;
 @FunctionalInterface
 public interface DownloadProgressCallback {
 
+    /** Called also during hashing. An unchecked cancellation escapes without retry or failover. */
+    default void checkpoint() {}
+
     /**
      * Periodically reports download progress.
      *

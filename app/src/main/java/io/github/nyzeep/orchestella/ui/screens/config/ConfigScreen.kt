@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.ui.screens.config
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -32,6 +33,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -60,6 +62,7 @@ import io.github.nyzeep.orchestella.ui.shell.OeScaffold
 import io.github.nyzeep.orchestella.ui.shell.oeCardShape
 import io.github.nyzeep.orchestella.ui.shell.oeScrollOffsetPx
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 
 /** Live values the page needs besides [ConfigOptions]. */
 @Immutable
@@ -124,7 +127,10 @@ fun ConfigScreen(
             }
             ConfigCatalog.groups().forEach { spec ->
                 item(key = "config-header:${spec.group.name}") {
-                    Oe3SectionHeader(title = stringResource(spec.group.titleRes))
+                    Oe3SectionHeader(
+                        title = stringResource(spec.group.titleRes),
+                        modifier = Modifier.semantics { heading() },
+                    )
                 }
                 item(key = "config-card:${spec.group.name}") {
                     Oe3Card(
@@ -135,18 +141,29 @@ fun ConfigScreen(
                         spec.entries.forEachIndexed { index, entry ->
                             ConfigRow(
                                 entry = entry,
+                                group = spec.group,
                                 state = state,
                                 showDivider = index < spec.entries.lastIndex || spec.group.hasOptions,
                                 onClick = { onRoute(entry.route) },
                             )
                         }
                         if (spec.group.hasOptions) {
-                            OptionLabel()
-                            GroupOptions(
-                                group = spec.group,
-                                options = state.options,
-                                onOptionsChange = onOptionsChange,
-                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(Oe3Spacing.xxs)
+                                    .background(
+                                        color = Oe3ThemeValues.colors.surfaceRaised.oe3Color(),
+                                        shape = RoundedCornerShape(Oe3Shapes.md),
+                                    ),
+                            ) {
+                                OptionLabel()
+                                GroupOptions(
+                                    group = spec.group,
+                                    options = state.options,
+                                    onOptionsChange = onOptionsChange,
+                                )
+                            }
                         }
                     }
                 }
@@ -166,8 +183,6 @@ private fun ConfigPageHeader(meta: String) {
         text = meta,
         style = Oe3Typography.style(Oe3TextRole.Meta),
         color = colors.onSurfaceVariant.oe3Color(),
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = Oe3Spacing.xs, bottom = Oe3Spacing.xxs),
@@ -177,12 +192,19 @@ private fun ConfigPageHeader(meta: String) {
 @Composable
 private fun ConfigRow(
     entry: ConfigEntry,
+    group: ConfigGroup,
     state: ConfigScreenState,
     showDivider: Boolean,
     onClick: () -> Unit,
 ) {
     val title = stringResource(entry.titleRes)
     val colors = Oe3ThemeValues.colors
+    val tint = when (group) {
+        ConfigGroup.APPEARANCE, ConfigGroup.RUNTIME -> colors.primary
+        ConfigGroup.CONNECTION, ConfigGroup.DATA -> colors.accent
+        ConfigGroup.ABOUT -> colors.onSurfaceVariant
+    }
+    val well = ThemeColors.blend(colors.surfaceRaised, tint, 0.14f)
     Oe3ListRow(
         title = title,
         modifier = Modifier.testTag("config:route:${entry.route.id}"),
@@ -193,12 +215,19 @@ private fun ConfigRow(
             else -> entry.subtitleRes?.let { stringResource(it) }
         },
         leading = {
-            Icon(
-                painter = painterResource(entry.iconRes),
-                contentDescription = null,
-                tint = colors.primary.oe3Color(),
-                modifier = Modifier.size(Oe3Sizes.icon),
-            )
+            Box(
+                modifier = Modifier
+                    .size(Oe3Sizes.icon)
+                    .background(well.oe3Color(), RoundedCornerShape(Oe3Shapes.sm)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(entry.iconRes),
+                    contentDescription = null,
+                    tint = ThemeColors.readable(tint, well, 3.0).oe3Color(),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         },
         trailing = {
             Row(
@@ -365,22 +394,28 @@ private fun ChoiceRow(
     onClick: () -> Unit,
 ) {
     val colors = Oe3ThemeValues.colors
+    val inlineValue = Oe3ThemeValues.info.fontScale < 1.5f
     Oe3ListRow(
         title = title,
         modifier = Modifier.testTag("config:option:$tag"),
-        subtitle = description,
+        subtitle = if (inlineValue) description else listOfNotNull(value, description).joinToString(" · "),
         trailing = {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
             ) {
-                Text(
-                    text = value,
-                    style = Oe3Typography.style(Oe3TextRole.Meta),
-                    color = colors.onSurfaceVariant.oe3Color(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (inlineValue) {
+                    Text(
+                        text = value,
+                        style = Oe3Typography.style(Oe3TextRole.Meta),
+                        color = ThemeColors.readable(colors.onSurface, colors.surfaceHigh).oe3Color(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .background(colors.surfaceHigh.oe3Color(), Oe3Shapes.pill)
+                            .padding(horizontal = Oe3Spacing.xs, vertical = Oe3Spacing.xxs),
+                    )
+                }
                 ConfigChevron(title)
             }
         },

@@ -18,6 +18,19 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.graphics.drawable.GradientDrawable;
+import android.view.MotionEvent;
+import android.view.accessibility.AccessibilityManager;
+import android.widget.Toast;
+import androidx.core.graphics.ColorUtils;
+import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion;
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassMode;
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassTier;
+import io.github.nyzeep.orchestella.ui.oe3.glass.GlassDeviceCap;
+import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassStrategy;
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel;
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MaterialRole;
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore;
 import androidx.activity.ComponentActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -59,10 +72,145 @@ public class DesktopActivity extends ComponentActivity
     private DesktopHudController hudController;
     private DesktopInputController inputController;
     private DesktopPeripheralController peripheralController;
-    private DisplayChannel observedDisplayChannel;
+    private volatile DisplayChannel observedDisplayChannel;
     private DisplayChannel.StateListener encodingStateListener;
     private Button btnSwitchTerminal;
     private int recreateRequestCount;
+    private DesktopGlassControlPill pill;
+    private View tools, keys;
+    private Button touchMode, clipboard;
+    private boolean layoutAwaitingFrame;
+    private long layoutResizeGeneration;
+    private boolean collapsed;
+    private Object activeHostDialog;
+    private boolean desktopForeground;
+    private androidx.activity.OnBackPressedCallback tinyBack;
+    private record PhysicalKey(int device, int scan, int code) {}
+    private record Route(ExecutionSession owner, DisplayChannel link, long epoch) {}
+    private final java.util.Set<PhysicalKey> consumed = new java.util.HashSet<>();
+    private final java.util.Set<PhysicalKey> nativeKeys = new java.util.HashSet<>();
+    private final java.util.Map<PhysicalKey, Route> guestKeys = new java.util.HashMap<>();
+    private final Runnable idleCollapse = () -> {
+        AccessibilityManager a11y = getSystemService(AccessibilityManager.class);
+        if (hasWindowFocus() && pill != null && !pill.hasFocus() && !pill.pointerInside
+                && (a11y == null || !a11y.isTouchExplorationEnabled())) setCollapsed(true, false);
+    };
+
+    /** Static L0 material on a bounded sibling of SurfaceView. Never reads or copies guest pixels. */
+    private final class DesktopGlassControlPill extends LinearLayout {
+        final Oe3MaterialRole role = Oe3MaterialRole.EmphasizedOverlay;
+        final Oe3GlassLevel level;
+        Boolean lastSolid;
+        boolean pointerInside;
+        boolean compact, tiny, showKeys;
+        DesktopGlassControlPill() {
+            super(DesktopActivity.this);
+            setClipToPadding(false); // the compact line occupies all 48dp; cutout sides are positioned explicitly
+            ThemeApplier.setRole(this, ThemeApplier.Role.PRESERVE);
+            ThemeStore theme = new ThemeStore(getContext());
+            level = Oe3GlassStrategy.INSTANCE.resolveLevel(GlassMode.Companion.fromKey(theme.uiGlassMode()),
+                    theme.uiGlassLevelKeyOrNull());
+            material(false);
+        }
+        void material(boolean resize) {
+            AccessibilityManager am = getSystemService(AccessibilityManager.class);
+            android.app.UiModeManager mode = getSystemService(android.app.UiModeManager.class);
+            boolean contrast = (Build.VERSION.SDK_INT >= 36 && am != null && am.isHighContrastTextEnabled())
+                    || (Build.VERSION.SDK_INT >= 34 && mode != null && mode.getContrast() > 0f);
+            boolean solid = Oe3GlassStrategy.INSTANCE.resolveTier(level, false, Build.VERSION.SDK_INT, false,
+                    GlassDeviceCap.L0, true, role, resize, contrast, false) == GlassTier.Solid;
+            if (Boolean.valueOf(solid).equals(lastSolid)) return;
+            lastSolid = solid;
+            int fill = resolveThemeColor(com.google.android.material.R.attr.colorSurface);
+            int ink = resolveThemeColor(com.google.android.material.R.attr.colorOnSurface);
+            int edge = ColorUtils.blendARGB(fill, ink, 0.65f);
+            int top = solid ? fill : ColorUtils.blendARGB(fill, ink, 0.10f);
+            GradientDrawable shell = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{top, solid ? fill : ColorUtils.setAlphaComponent(fill, 245)});
+            shell.setCornerRadius(dp(16));
+            shell.setStroke(Math.max(1, dp(1)), edge);
+            setBackground(shell);
+        }
+        @Override protected void onMeasure(int width, int height) {
+            int limit = Math.min(dp(680), MeasureSpec.getSize(width));
+            int h = MeasureSpec.getSize(height), target = dp(48);
+            compact = getChildCount() == 3 && MeasureSpec.getMode(height) != MeasureSpec.UNSPECIFIED && h < dp(208);
+            tiny = compact && (h < target || limit - getPaddingLeft() - getPaddingRight() < target);
+            if (tinyBack != null) tinyBack.setEnabled(tiny);
+            if (getChildCount() == 3) {
+                int keyPad = keys.getPaddingLeft();
+                int verticalPad = compact ? 0 : keyPad;
+                if (keys.getPaddingTop() != verticalPad) keys.setPadding(keyPad, verticalPad, keyPad, verticalPad);
+                View a = getChildAt(1);
+                a.setImportantForAccessibility(tiny ? IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                        : IMPORTANT_FOR_ACCESSIBILITY_YES);
+                hudController.setNarrow(compact);
+                tools.setVisibility(!collapsed && (!compact || !showKeys) && !tiny ? VISIBLE : GONE);
+                keys.setVisibility(!collapsed && (!compact || showKeys) && !tiny ? VISIBLE : GONE);
+            }
+            if (!compact) {
+                super.onMeasure(MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST), height);
+                return;
+            }
+            int usable = Math.max(0, limit - getPaddingLeft() - getPaddingRight());
+            int anchor = tiny ? 0 : target;
+            int strip = collapsed || tiny ? 0 : Math.max(0, usable - anchor);
+            getChildAt(1).measure(exact(anchor), exact(anchor));
+            View row = showKeys ? keys : tools;
+            if (strip > 0) row.measure(exact(strip), exact(Math.min(h, target + (showKeys ? dp(12) : 0))));
+            setMeasuredDimension(tiny ? 0 : getPaddingLeft() + anchor + strip + getPaddingRight(),
+                    tiny ? 0 : Math.max(anchor, strip == 0 ? 0 : row.getMeasuredHeight()));
+        }
+        private int exact(int n) { return MeasureSpec.makeMeasureSpec(n, MeasureSpec.EXACTLY); }
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            if (!compact) {
+                super.onLayout(changed, l, t, r, b);
+                return;
+            }
+            int x = tiny ? 0 : getPaddingLeft(), anchor = tiny ? 0 : dp(48);
+            getChildAt(1).layout(x, 0, x + anchor, anchor);
+            x += anchor;
+            layoutStrip(tools, x);
+            layoutStrip(keys, x);
+        }
+        private void layoutStrip(View row, int x) {
+            if (tiny || row.getVisibility() != VISIBLE) row.layout(0, 0, 0, 0);
+            else row.layout(x, 0, x + row.getMeasuredWidth(), row.getMeasuredHeight());
+        }
+        @Override public boolean dispatchTouchEvent(MotionEvent event) {
+            resetIdle();
+            return super.dispatchTouchEvent(event);
+        }
+        @Override public boolean dispatchHoverEvent(MotionEvent event) {
+            pointerInside = event.getActionMasked() != MotionEvent.ACTION_HOVER_EXIT;
+            resetIdle();
+            return super.dispatchHoverEvent(event);
+        }
+    }
+
+    private void resetIdle() {
+        uiHandler.removeCallbacks(idleCollapse);
+        if (!collapsed && hasWindowFocus()) uiHandler.postDelayed(idleCollapse, 5000L);
+    }
+
+    private void setCollapsed(boolean value, boolean keyboardFocus) {
+        collapsed = value;
+        if (pill == null) return;
+        pill.showKeys = false;
+        boolean restore = keyboardFocus || (value && pill.hasFocus());
+        tools.setVisibility(value ? View.GONE : View.VISIBLE);
+        keys.setVisibility(value ? View.GONE : View.VISIBLE);
+        hudController.setPillCollapsed(value);
+        if (restore) hudController.hudContainer().requestFocus();
+        // Business state and hit testing change immediately; only the painted transition animates.
+        View label = hudController.hudTextView();
+        float offset = value ? dp(2) : 0;
+        label.animate().cancel();
+        if (android.animation.ValueAnimator.areAnimatorsEnabled())
+            label.animate().translationX(offset).setDuration(OeMotion.DURATION_MICRO_MS).start();
+        else label.setTranslationX(offset);
+        resetIdle();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -121,9 +269,33 @@ public class DesktopActivity extends ComponentActivity
         root.addView(surface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         root.addView(buildTopBar(), new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
-        root.addView(inputController.buildKeyBar(), new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        root.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, oright, ob) -> {
+            if (oright > ol && ob > ot && (r - l != oright - ol || b - t != ob - ot)) {
+                layoutResizeGeneration = sessionCoordinator.latestResizeTelemetry().generation();
+                layoutAwaitingFrame = true;
+                pill.material(true);
+            }
+        });
+        hudController.bindRecovery(this::readRecoverySignals,
+                pendingResize -> pill.material(pendingResize || layoutAwaitingFrame));
+        hudController.hudContainer().setOnClickListener(v -> setCollapsed(!collapsed, false));
+        // If the IME leaves less than one real target, the canvas stays unobstructed.
+        ViewCompat.addAccessibilityAction(surface, "收拢桌面控制", (v, args) -> { setCollapsed(true, false); return true; });
+        ViewCompat.addAccessibilityAction(surface, "桌面工具", (v, args) -> { showMore(); return true; });
+        ViewCompat.addAccessibilityAction(surface, "返回终端", (v, args) -> btnSwitchTerminal.performClick());
+        tinyBack = new androidx.activity.OnBackPressedCallback(false) {
+            @Override public void handleOnBackPressed() {
+                setCollapsed(true, false);
+                var controller = ViewCompat.getWindowInsetsController(surface);
+                if (controller != null) controller.hide(WindowInsetsCompat.Type.ime());
+                showMore();
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, tinyBack);
+        pill.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> resetIdle());
+        setCollapsed(false, false);
         peripheralController.attachFileDropTargets(root, surface);
         return root;
     }
@@ -135,7 +307,8 @@ public class DesktopActivity extends ComponentActivity
      * multi-line text wraps cleanly inside screen bounds and respects display cutouts.
      */
     View buildTopBar() {
-        LinearLayout topBarRoot = new LinearLayout(this);
+        pill = new DesktopGlassControlPill();
+        LinearLayout topBarRoot = pill;
         topBarRoot.setOrientation(LinearLayout.VERTICAL);
         int barPad = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
         int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
@@ -143,7 +316,12 @@ public class DesktopActivity extends ComponentActivity
         topBarRoot.setPadding(barPad, barPad, barPad, barPad);
         ViewCompat.setOnApplyWindowInsetsListener(topBarRoot, (v, insets) -> {
             Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+            Insets bottom = insets.getInsets(WindowInsetsCompat.Type.ime() | WindowInsetsCompat.Type.systemBars());
             v.setPadding(barPad + cutout.left, barPad + cutout.top, barPad + cutout.right, barPad);
+            if (v.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
+                int margin = Math.max(cutout.bottom, bottom.bottom);
+                if (lp.bottomMargin != margin) { lp.bottomMargin = margin; v.setLayoutParams(lp); }
+            }
             return insets;
         });
 
@@ -155,9 +333,12 @@ public class DesktopActivity extends ComponentActivity
         btnSwitchTerminal = topBarButton(R.string.desktop_open_terminal, false);
         Button btnPointerCapture = topBarButton(R.string.mouse_capture, true);
         Button btnToggleTouchMode = topBarButton(R.string.touch_mode_trackpad_label, false);
+        touchMode = btnToggleTouchMode;
 
-        btnSwitchTerminal.setOnClickListener(v ->
-                DualModeNavigation.navigateToTerminal(DesktopActivity.this, instanceId, bridgeToken));
+        btnSwitchTerminal.setOnClickListener(v -> {
+            settleWindowKeys();
+            DualModeNavigation.navigateToTerminal(DesktopActivity.this, instanceId, bridgeToken);
+        });
         inputController.attachPointerCaptureButton(btnPointerCapture);
         inputController.attachTouchModeButton(btnToggleTouchMode);
 
@@ -169,10 +350,17 @@ public class DesktopActivity extends ComponentActivity
         controlsRow.addView(btnSwitchTerminal, switchParams);
         controlsRow.addView(btnPointerCapture, gapParams);
         controlsRow.addView(btnToggleTouchMode, gapParams);
+        addAction(controlsRow, "屏幕键盘", () -> inputController.virtualKeyBar().toggleSoftKeyboard());
+        clipboard = addAction(controlsRow, "", this::toggleClipboard);
+        updateClipboardLabel();
+        addAction(controlsRow, "刷新 / 重连", this::requestRecovery);
+        addAction(controlsRow, "更多设置", this::showMore);
+        addAction(controlsRow, "安全离开", this::leaveDesktop);
 
         HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
         controlsScroll.setHorizontalScrollBarEnabled(false);
         controlsScroll.setFillViewport(true);
+        tools = controlsScroll;
         controlsScroll.addView(controlsRow);
         topBarRoot.addView(controlsScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -181,7 +369,114 @@ public class DesktopActivity extends ComponentActivity
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         hudParams.topMargin = gap;
         topBarRoot.addView(hudController.hudContainer(), hudParams);
+        keys = inputController.buildKeyBar();
+        topBarRoot.addView(keys);
         return topBarRoot;
+    }
+
+    private Button addAction(LinearLayout row, String name, Runnable action) {
+        MaterialButton b = topBarButton(R.string.dialog_close, false);
+        b.setText(name);
+        b.setMinHeight(dp(48));
+        b.setOnClickListener(v -> action.run());
+        row.addView(b);
+        return b;
+    }
+
+    private void toggleClipboard() {
+        boolean next = !peripheralController.isClipboardSyncEnabled();
+        new SettingsManager(this).setDesktopClipboardSyncEnabled(next);
+        peripheralController.setClipboardSyncEnabled(next);
+        updateClipboardLabel();
+    }
+    private void updateClipboardLabel() {
+        clipboard.setText(peripheralController.isClipboardSyncEnabled() ? "剪贴板同步：开" : "剪贴板同步：关");
+    }
+    private void requestRecovery() {
+        if (sessionCoordinator.needsNewDisplayBinding()) {
+            leaveDesktop();
+            return;
+        }
+        boolean force = hudController.needsRecovery();
+        boolean queued = sessionCoordinator.requestDisplayRecovery(force);
+        Toast.makeText(this, queued ? (force ? "已请求刷新，等待已确认的新帧" : "已请求核对画面状态")
+                        : "暂不能发起刷新或已有请求，请查看状态",
+                Toast.LENGTH_SHORT).show();
+    }
+    private void leaveDesktop() {
+        boolean replaced = sessionCoordinator.needsNewDisplayBinding();
+        String explanation = replaced ? "新显示通道需要新窗口。安全离开旧桌面后，请从终端重新打开。"
+                + "Guest 不会停止；若同一实例的其他桌面不再更新 GPU 状态，可重新打开对应窗口。"
+                : "关闭此桌面窗口，不停止 Guest。";
+        confirmDesktopAction(replaced ? "安全离开旧桌面？" : "离开桌面？", explanation, "安全离开", "取消", this::finish);
+    }
+
+    private Object beginHostDialog() {
+        settleWindowKeys();
+        Object token = new Object();
+        activeHostDialog = token;
+        return token;
+    }
+
+    private void endHostDialog(Object token) {
+        if (activeHostDialog == token) activeHostDialog = null;
+    }
+
+    private void confirmDesktopAction(String title, String message, String ok, String cancel, Runnable action) {
+        if (isFinishing() || isDestroyed()) return;
+        Object token = beginHostDialog();
+        var handle = OeDialogs.confirm(this, title, message, ok, cancel, false, false, action,
+                ignored -> endHostDialog(token));
+        if (handle == null || !handle.isShowing()) endHostDialog(token);
+    }
+
+    // OeDialogHost is a sibling overlay, not a new Android window. Its own dismissal/replace
+    // receipt (rather than focus or alpha) decides when new physical keys can return to Guest.
+    void chooseDesktopAction(String title, String[] options, java.util.function.IntConsumer pick) {
+        var host = io.github.nyzeep.orchestella.ui.design.components.OeDialogHost.of(this);
+        if (host == null || isFinishing() || isDestroyed()) return;
+        Object token = beginHostDialog();
+        host.show(new io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec(
+                title, null, java.util.Arrays.asList(options), which -> { pick.accept(which); return kotlin.Unit.INSTANCE; },
+                null, null, null, null, null, true, null, false,
+                ignored -> { endHostDialog(token); return kotlin.Unit.INSTANCE; }));
+    }
+
+    private void showMore() {
+        chooseDesktopAction("桌面控制", new String[]{"恢复详情", "触控板灵敏度", "安全离开", "返回终端", "虚拟按键", "收拢桌面控制"}, which -> {
+            if (which == 0) confirmDesktopAction("恢复详情", hudController.recoveryDetail(),
+                    getString(R.string.dialog_close), null, () -> {});
+            if (which == 1) touchMode.performLongClick();
+            if (which == 2) leaveDesktop();
+            if (which == 3) btnSwitchTerminal.performClick();
+            if (which == 4) {
+                var controller = ViewCompat.getWindowInsetsController(pill);
+                if (controller != null) controller.hide(WindowInsetsCompat.Type.ime());
+                setCollapsed(false, false); pill.showKeys = true; pill.requestLayout();
+            }
+            if (which == 5) setCollapsed(true, false);
+        });
+    }
+
+    private DesktopHudController.Signals readRecoverySignals() {
+        DisplayChannel channel = observedDisplayChannel;
+        UmlDisplaySession uml = channel instanceof UmlDisplaySession u ? u : null;
+        long events = uml != null ? uml.acceptedInputCount()
+                : channel instanceof RfbDisplaySession r ? r.statistics().inputEvents() : 0;
+        if (layoutAwaitingFrame) {
+            var resize = sessionCoordinator.latestResizeTelemetry();
+            if (resize.generation() > layoutResizeGeneration && resize.isFirstFramePresented())
+                layoutAwaitingFrame = false;
+        }
+        return new DesktopHudController.Signals(sessionCoordinator.hasCurrentPresentationEvidence(),
+                session instanceof RuntimeOwnedSession r && r.isRuntimeAlive(),
+                session == null ? 0 : session.desktopTransportEpoch(),
+                session == null ? null : session.networkDiagnostic(),
+                uml != null && uml.wasShmFallbackTriggered() && uml.activeTransport() == UmlDisplaySession.ActiveTransport.RFB,
+                uml == null ? null : uml.lastFallbackReason(), events, sessionCoordinator.isWaitingForResizeFrame(),
+                sessionCoordinator.needsNewDisplayBinding() ? "DISPLAY_CHANNEL_REPLACED"
+                        : channel == null ? "NO_DISPLAY_CHANNEL" : channel.state() == DisplayChannel.ConnectionState.ERROR
+                        ? (uml != null ? uml.message() : "DISPLAY_CHANNEL_ERROR") : "DISPLAY_CHANNEL_CLOSED");
     }
 
     /**
@@ -219,9 +514,9 @@ public class DesktopActivity extends ComponentActivity
     /** Headless instances cannot host the desktop; offer the terminal hand-off instead. */
     private void showHeadlessRedirectIfNeeded() {
         if (!sessionCoordinator.isHeadlessInstance()) return;
-        OeDialogs.confirm(this, getString(R.string.desktop_headless_title),
+        confirmDesktopAction(getString(R.string.desktop_headless_title),
                 getString(R.string.desktop_headless_message), getString(R.string.instance_open_terminal),
-                getString(R.string.dialog_close), false, () -> {
+                getString(R.string.dialog_close), () -> {
                     DualModeNavigation.navigateToTerminal(DesktopActivity.this, instanceId, bridgeToken);
                     finish();
                 });
@@ -279,7 +574,7 @@ public class DesktopActivity extends ComponentActivity
         if (channel instanceof RfbDisplaySession) {
             return ((RfbDisplaySession) channel).isExperimentalZrleEnabled() ? "ZRLE" : "Raw";
         }
-        return "Raw";
+        return "—";
     }
 
     private void observeDisplayEncoding(DisplayChannel channel) {
@@ -287,15 +582,23 @@ public class DesktopActivity extends ComponentActivity
             observedDisplayChannel.removeStateListener(encodingStateListener);
         }
         observedDisplayChannel = channel;
+        sessionCoordinator.forgetPresentation();
         if (channel == null) {
             encodingStateListener = null;
             return;
         }
-        encodingStateListener = (state, detail) -> uiHandler.post(() -> {
-            if (!isFinishing() && !isDestroyed() && hudController != null) {
-                hudController.setEncodingLabel(resolveEncodingLabel());
-            }
-        });
+        var lastStream = new java.util.concurrent.atomic.AtomicReference<String>();
+        encodingStateListener = (state, detail) -> {
+            if (channel != observedDisplayChannel) return;
+            String next = state != DisplayChannel.ConnectionState.CONNECTED ? null :
+                    channel instanceof UmlDisplaySession u ? u.activeTransport().name() : "RFB";
+            String previous = lastStream.getAndSet(next);
+            if (previous != null && !previous.equals(next)) sessionCoordinator.onStreamDiscontinuity();
+            uiHandler.post(() -> {
+                if (channel == observedDisplayChannel && !isFinishing() && !isDestroyed() && hudController != null)
+                    hudController.setEncodingLabel(resolveEncodingLabel());
+            });
+        };
         channel.addStateListener(encodingStateListener);
     }
 
@@ -353,6 +656,7 @@ public class DesktopActivity extends ComponentActivity
         // Order preserved from the pre-split activity: guard re-arm first, then the
         // per-foreground-entry negotiation thread.
         sessionCoordinator.onForeground();
+        desktopForeground = true;
         sessionCoordinator.runStartupNegotiation();
         enableImmersiveMode();
         surfaceController.onResume();
@@ -374,6 +678,9 @@ public class DesktopActivity extends ComponentActivity
 
     @Override
     protected void onPause() {
+        uiHandler.removeCallbacks(idleCollapse);
+        settleWindowKeys();
+        desktopForeground = false;
         sessionCoordinator.onBackground();
         hudController.stop();
         peripheralController.onBackground();
@@ -404,18 +711,92 @@ public class DesktopActivity extends ComponentActivity
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) settleWindowKeys();
         if (hasFocus) {
             enableImmersiveMode();
+            resetIdle();
         }
-        peripheralController.onWindowFocusChanged(hasFocus);
+        if (peripheralController != null) peripheralController.onWindowFocusChanged(hasFocus);
     }
 
-    // 事件路由语义自 DesktopActivity 原实现逐字保留（G-03）；ComponentActivity 场景下
-    // super.dispatchKeyEvent 对 app 层是 RestrictedApi 误报类限制，有意抑制。
+    private boolean currentRoute(Route r, DisplayChannel ch) {
+        return desktopForeground && r.owner() != null && r.owner() == session && ExecutionSessionRegistry.get(instanceId) == r.owner()
+                && ch != null && ch == r.link() && ch == session.displayChannel() && ch.isConnected()
+                && r.epoch() == session.desktopTransportEpoch() && (!session.requiresVerifiedCaptureGeneration() || r.epoch() > 0);
+    }
+
+    private void settleWindowKeys() {
+        consumed.clear();
+        nativeKeys.clear();
+        if (guestKeys.isEmpty()) return;
+        var owned = new java.util.HashMap<>(guestKeys);
+        guestKeys.clear(); // losing focus, pausing and the real late UP can all follow
+        long now = android.os.SystemClock.uptimeMillis();
+        owned.forEach((id, target) -> {
+            // Release only keys actually delivered. Old meta bits would synthesize phantom
+            // modifiers in RFB after the physical modifiers have been released.
+            KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, id.code(), 0, 0, id.device(), id.scan());
+            inputController.dispatchKeyEvent(up, ch -> currentRoute(target, ch), ch -> {});
+        });
+    }
+
+    // Preserve physical-key ownership across focus moves; native handling is not a guest receipt.
     @SuppressLint("RestrictedApi")
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        Boolean handled = inputController.dispatchKeyEvent(event);
+        int key = event.getKeyCode();
+        PhysicalKey id = new PhysicalKey(event.getDeviceId(), event.getScanCode(), key);
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN, up = event.getAction() == KeyEvent.ACTION_UP;
+        if (!down && !up) return super.dispatchKeyEvent(event);
+        if (activeHostDialog != null) {
+            if (down) nativeKeys.add(id); else nativeKeys.remove(id);
+            return super.dispatchKeyEvent(event);
+        }
+        if (consumed.contains(id)) { if (up) consumed.remove(id); return true; }
+        if (nativeKeys.contains(id)) { if (up) nativeKeys.remove(id); return super.dispatchKeyEvent(event); }
+        Route owner = up ? guestKeys.remove(id) : guestKeys.get(id);
+        if (owner != null) {
+            inputController.dispatchKeyEvent(event, ch -> currentRoute(owner, ch), ch -> {});
+            return true;
+        }
+        if (up || event.getRepeatCount() > 0) return super.dispatchKeyEvent(event);
+        if (key == KeyEvent.KEYCODE_MENU && pill != null && pill.tiny) {
+            consumed.add(id); showMore(); return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN && DesktopKeyMapper.hostShortcut(event)) {
+            if (event.getRepeatCount() == 0) {
+                consumed.add(id);
+                switch (key) {
+                    case KeyEvent.KEYCODE_H -> setCollapsed(!collapsed, true);
+                    case KeyEvent.KEYCODE_T -> btnSwitchTerminal.performClick();
+                    case KeyEvent.KEYCODE_R -> requestRecovery();
+                    case KeyEvent.KEYCODE_K -> inputController.virtualKeyBar().toggleSoftKeyboard();
+                    case KeyEvent.KEYCODE_C -> toggleClipboard();
+                    case KeyEvent.KEYCODE_P -> touchMode.performClick();
+                    case KeyEvent.KEYCODE_COMMA -> showMore();
+                    case KeyEvent.KEYCODE_X -> leaveDesktop();
+                    default -> { }
+                }
+            }
+            return true;
+        }
+        if (pill != null && pill.hasFocus()) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_ESCAPE && !collapsed) {
+                consumed.add(id);
+                setCollapsed(true, true);
+                return true;
+            }
+            // Native focus traversal and button activation must not fall through to guest input.
+            nativeKeys.add(id);
+            return super.dispatchKeyEvent(event);
+        }
+        Route route = new Route(session, session == null ? null : session.displayChannel(),
+                session == null ? -1 : session.desktopTransportEpoch());
+        Boolean handled = inputController.dispatchKeyEvent(event, ch -> currentRoute(route, ch),
+                ch -> guestKeys.put(id, route));
+        if (!guestKeys.containsKey(id)) {
+            if (Boolean.TRUE.equals(handled)) consumed.add(id); else nativeKeys.add(id);
+        }
         return handled != null ? handled : super.dispatchKeyEvent(event);
     }
 

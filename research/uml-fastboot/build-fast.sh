@@ -9,8 +9,8 @@
 #
 # Every artifact is recorded in out/manifest.sha256 together with the effective
 # .config, the initramfs archive and the toolchain identity.  Builds are
-# deterministic for a fixed source pin, NDK r29 and container path layout:
-# KBUILD_BUILD_TIMESTAMP and the initramfs cpio mtimes are pinned.
+# deterministic for a fixed source pin and toolchain across Linux build paths.
+# The build identity and initramfs cpio mtimes are pinned.
 #
 # Usage (inside a build container; the `--container` wrapper is below):
 #   SRC=/src NDK=/ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64 \
@@ -40,6 +40,7 @@ JOBS=${JOBS:-$(nproc)}
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 BUILD_STAMP=${BUILD_STAMP:-"Thu Jan 1 00:00:00 UTC 1970"}
 BUILD_IMAGE=${BUILD_IMAGE:-u1-build:24.04}
+INITRAMFS_REL_NAME="orchestella-initramfs-fast.cpio"
 
 BUSYBOX_VERSION="1.37.0-r20"
 BUSYBOX_BASE=${BUSYBOX_BASE:-"https://dl-cdn.alpinelinux.org/alpine/v3.22/main"}
@@ -167,10 +168,12 @@ make_common() {
     # make_common <out-dir> <subarch> — prints arguments one per line
     out=$1
     subarch=$2
+    local prefix_flags="-ffile-prefix-map=$SRC=. -ffile-prefix-map=$out=."
     printf '%s\n' "ARCH=um" "SUBARCH=$subarch" "O=$out" \
         "HOSTCC=gcc" "HOSTCXX=g++" \
         "KBUILD_BUILD_TIMESTAMP=$BUILD_STAMP" \
-        "KBUILD_BUILD_USER=orchestella" "KBUILD_BUILD_HOST=u1-fastboot"
+        "KBUILD_BUILD_USER=orchestella" "KBUILD_BUILD_HOST=u1-fastboot" \
+        "KBUILD_BUILD_VERSION=1" "KCFLAGS=$prefix_flags" "KAFLAGS=$prefix_flags"
     if [ "$subarch" = arm64 ]; then
         [ -n "${NDK:-}" ] || die "NDK is required for ARM64 builds"
         [ -x "$NDK/bin/clang" ] || die "missing NDK clang: $NDK/bin/clang"
@@ -284,14 +287,16 @@ build_one() {
     stage="$OUT/initramfs-$target"
     mkdir -p "$out"
     stage_initramfs "$arch" "$stage"
-    stage_cpio="$stage.cpio"
+    cp "$stage.cpio" "$out/$INITRAMFS_REL_NAME"
 
     if [ "$subarch" = arm64 ]; then
         generate_arm64_config "$out" "$profile"
     else
         generate_x86_config "$out" "$profile"
     fi
-    set_initramfs_source "$out/.config" "$stage_cpio"
+    # Kbuild resolves this path from O=. IKCONFIG embeds the effective config in
+    # the ELF, so storing the absolute build path here changes the kernel bytes.
+    set_initramfs_source "$out/.config" "$INITRAMFS_REL_NAME"
 
     readarray_make_args "$out" "$subarch"
     make "${MAKE_ARGS[@]}" olddefconfig
@@ -300,10 +305,6 @@ build_one() {
     mkdir -p "$out/artifacts"
     cp "$out/linux" "$out/artifacts/linux-fast"
     cp "$out/arch/um/kernel/skas/stub_exe" "$out/artifacts/stub_exe"
-    cp "$out/usr/initramfs_inc_data" "$out/artifacts/initramfs.cpio.gz" 2>/dev/null || true
-    if [ "$subarch" = arm64 ]; then
-        "$NDK/bin/llvm-strip" --strip-debug "$out/artifacts/linux-fast"
-    fi
     chmod 755 "$out/artifacts/linux-fast" "$out/artifacts/stub_exe"
 
     if [ "$subarch" = arm64 ]; then
@@ -317,9 +318,9 @@ build_one() {
         cp "$out/linux" "$out/artifacts/linux-fast"
         "$NDK/bin/llvm-strip" --strip-debug "$out/artifacts/linux-fast"
         chmod 755 "$out/artifacts/stub_exe" "$out/artifacts/linux-fast"
-        cp "$out/usr/initramfs_inc_data" "$out/artifacts/initramfs.cpio.gz" 2>/dev/null || true
     fi
 
+    cp "$out/usr/initramfs_inc_data" "$out/artifacts/initramfs.cpio.gz"
     cp "$out/.config" "$out/artifacts/kernel.config"
 
     # External-root comparison kernel: same config, no built-in initramfs.
@@ -398,7 +399,8 @@ main() {
     SRC=${SRC:-/src}
     OUT=${OUT:-"$HERE/out"}
     mkdir -p "$OUT"
-    OUT=$(cd "$OUT" && pwd)
+    OUT=$(cd "$OUT" && pwd -P)
+    SRC=$(cd "$SRC" && pwd -P)
     export SRC OUT
 
     if [ "$regen" = 1 ]; then

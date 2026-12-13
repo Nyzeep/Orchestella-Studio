@@ -29,6 +29,7 @@ public final class MockHttpServer implements Closeable {
         NO_RANGE_SUPPORT,  // Always returns 200 OK even if Range header requested
         RETURN_416,        // Returns 416 Range Not Satisfiable
         RETURN_404,        // Returns 404 Not Found
+        RETURN_HTML,       // Proxy interstitial with a misleading HTTP 200
         RETURN_500,        // Returns 500 Internal Server Error
         DROP_AFTER_BYTES   // Sends specified bytes then forcibly drops connection
     }
@@ -118,6 +119,13 @@ public final class MockHttpServer implements Closeable {
             byte[] currentPayload = this.payload;
 
             switch (currentMode) {
+                case RETURN_HTML -> {
+                    String header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\n"
+                            + "Content-Length: " + currentPayload.length + "\r\nConnection: close\r\n\r\n";
+                    out.write(header.getBytes(StandardCharsets.US_ASCII));
+                    out.write(currentPayload);
+                    out.flush();
+                }
                 case RETURN_404 -> {
                     byte[] body = "Not Found".getBytes(StandardCharsets.UTF_8);
                     String header = "HTTP/1.1 404 Not Found\r\n"

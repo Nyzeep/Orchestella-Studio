@@ -321,6 +321,7 @@
     <string name="error_net_refused">无法连接到服务器</string>
     <string name="error_net_dns">无法解析服务器地址</string>
     <string name="error_net_tls">安全连接 (TLS) 建立失败</string>
+    <string name="error_net_artifact_missing">发布源缺少此版本的镜像</string>
     <string name="error_file_missing">所需文件缺失或不可读</string>
     <string name="error_storage_full">存储空间不足</string>
     <string name="error_io_generic">数据读写失败</string>
@@ -349,6 +350,11 @@
     <string name="error_hint_check_network">请检查网络连接后重试</string>
     <string name="error_hint_check_mirror">请检查网络，或返回上一步更换镜像源</string>
     <string name="error_hint_check_clock">请检查系统时间是否正确后重试</string>
+    <string name="error_hint_artifact_missing">可使用已校验的本地镜像，或先改用其他发行版（如 Debian 13）。</string>
+    <string name="error_local_rootfs_mismatch">本地镜像与所选发行版不匹配</string>
+    <string name="error_hint_local_rootfs_mismatch">请选择与该发行版及运行策略匹配的原始 rootfs 压缩包；改文件名不会通过校验。</string>
+    <string name="wizard_pick_local_rootfs">选用本地镜像并部署</string>
+    <string name="wizard_checking_local_rootfs">正在校验所选本地镜像…</string>
     <string name="error_hint_check_storage">请清理存储空间后重试</string>
     <string name="error_hint_retry">请重试；若持续失败请查看应用运行日志</string>
     <string name="error_hint_recheck_config">请返回检查所选配置后重试</string>

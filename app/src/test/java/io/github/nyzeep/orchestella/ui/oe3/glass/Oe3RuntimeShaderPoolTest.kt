@@ -32,6 +32,18 @@ class Oe3RuntimeShaderPoolTest {
         "uniform float2 extent; half4 main(float2 p) { return half4(0.0, 1.0, 0.0, 1.0); }"
 
     @Test
+    fun concurrentLensesNeverShareMutableUniforms() {
+        val first = Oe3RuntimeShaderPool.Scope()
+        val second = Oe3RuntimeShaderPool.Scope()
+        val lens = Oe3RuntimeShaderPool.obtain("lens", validSource, first)
+        val sibling = Oe3RuntimeShaderPool.obtain("lens", validSource, second)
+        assertNotNull(lens)
+        assertNotNull(sibling)
+        assertNotSame(lens, sibling)
+        assertSame(lens, Oe3RuntimeShaderPool.obtain("lens", validSource, first))
+    }
+
+    @Test
     fun sameKeySameSourceReturnsTheSameInstance() {
         // 命中且 source 逐字一致 → 复用同一实例（assertSame）。
         val first = Oe3RuntimeShaderPool.obtain("pool-test.same-key", validSource)

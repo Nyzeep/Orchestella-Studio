@@ -18,6 +18,7 @@ import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.children
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -154,22 +155,27 @@ class LegacyButtonLayoutTest {
 
             val keycaps = descendantsOf(keybar).filterIsInstance<Button>().toList()
             val ctrl = keycaps.single { it.text == "CTRL" }
-            fun keyFill(key: Button): Int {
-                val face = (key.background as InsetDrawable).drawable as GradientDrawable
+            fun keyStops(key: Button): List<Int> {
+                val face = (key.background as InsetDrawable).drawable!!.current as GradientDrawable
+                face.colors?.let { return it.toList() }
                 val colors = requireNotNull(face.color)
-                return colors.getColorForState(key.drawableState, colors.defaultColor)
+                return listOf(colors.getColorForState(key.drawableState, colors.defaultColor))
             }
-            val releasedFill = keyFill(ctrl)
+            val releasedFill = keyStops(ctrl)
             assertTrue(ctrl.performClick())
             assertTrue(ctrl.isSelected)
-            assertNotEquals(releasedFill, keyFill(ctrl))
+            assertNotEquals(releasedFill, keyStops(ctrl))
             for (key in keycaps) {
                 assertEquals(key.text.toString(), 48, key.height)
                 assertTrue("${key.text} has only ${key.width}dp touch width", key.width >= 48)
                 val inset = Rect()
                 key.background.getPadding(inset)
                 assertEquals(key.text.toString(), 36, key.height - inset.top - inset.bottom)
-                val ratio = ThemeColors.contrast(key.currentTextColor, keyFill(key))
+                val ratio = keyStops(key).minOf { stop ->
+                    listOf(Color.BLACK, Color.WHITE).minOf { backdrop ->
+                        ThemeColors.contrast(key.currentTextColor, ColorUtils.compositeColors(stop, backdrop))
+                    }
+                }
                 assertTrue("${key.text} contrast is $ratio in $mode", ratio >= 4.5)
             }
             captureView(activity, keybar).captureRoboImage("src/test/screenshots/legacy/auxiliary-keys-$mode.png")
