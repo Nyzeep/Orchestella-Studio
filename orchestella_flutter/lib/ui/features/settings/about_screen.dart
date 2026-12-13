@@ -300,6 +300,10 @@ class _InfoLine extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final valueStyle = Theme.of(context).textTheme.bodyMedium?.copyWith(
+      color: OpticalSurfaceCard.inkOnCard(context, theme.text),
+      fontWeight: FontWeight.w700,
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
         final stack = textScale >= 1.5 || constraints.maxWidth < 340;
@@ -315,11 +319,7 @@ class _InfoLine extends StatelessWidget {
                       ?.copyWith(color: theme.textDim),
                 ),
                 const SizedBox(height: 2),
-                Text(
-                  value,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.text, fontFamily: 'monospace'),
-                ),
+                Text(value, style: valueStyle),
               ],
             ),
           );
@@ -337,13 +337,7 @@ class _InfoLine extends StatelessWidget {
                       ?.copyWith(color: theme.textDim),
                 ),
               ),
-              Expanded(
-                child: Text(
-                  value,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.text, fontFamily: 'monospace'),
-                ),
-              ),
+              Expanded(child: Text(value, style: valueStyle)),
             ],
           ),
         );
