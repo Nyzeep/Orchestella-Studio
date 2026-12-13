@@ -79,8 +79,12 @@ GRADLE
   } > "$work_dir/flutter-gradle-settings.kts"
   mv -- "$work_dir/flutter-gradle-settings.kts" "$sdk_gradle_settings"
 fi
+# integration_test has its own buildscript classpath and does not inherit
+# either settings repository list. Scope the mirror to the CI SDK and host.
 sed -i '/^[[:space:]]*mavenCentral()[[:space:]]*$/i\        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }' \
-  "$sdk_gradle_settings" .android/settings.gradle
+  "$sdk_gradle_settings" \
+  "$FLUTTER_ROOT/packages/integration_test/android/build.gradle.kts" \
+  .android/settings.gradle .android/build.gradle
 
 # Omit --no-pub so Flutter regenerates GeneratedPluginRegistrant.java per build mode
 # (excluding dev_dependencies such as integration_test from release AAR compilation).
