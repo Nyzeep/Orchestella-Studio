@@ -89,14 +89,15 @@ apk_abi=arm64-v8a
 apk_entry=lib/arm64-v8a/libdroidlayer_qemu.so
 apk_packaging_mode=extractNativeLibs:true
 runtime_data=none
-# Guest assets shipped alongside (Ticket 25, read-only verified 12/12; the
-# initramfs is the Ticket 25 archive with four members substituted from this
-# ticket's narrow exception: init (630fc18da7ad0a6307f8bd5be21d1838046c74e2ada387643fd7217369a9bfb8),
-# opt/droidlayer/guest-agent (471315886f95ddf21abccf61235e5904e7c5b3ac204e7a1affcdeae379114cc1,
-# built from guest-assets/agent/guest-agent.c with NDK r28c clang-19
-# --target=aarch64-linux-android26 -static, stripped), and the two openrc
-# service files from guest-assets/initramfs/openrc/; deterministic substitution
-# per evidence/repack-initramfs-newinit-20260926.py; the base archive remains
-# the Ticket 25 asset 92766a6f927124d8046348fc4622aa93a842b3eccc279c6ae913f97d8313d7ec)
+# QEMU engine inputs above are distinct from the guest payload below.
+# The W02-04 guest-agent reproduction and provenance supersede the historical
+# Ticket 26/Phase 5 guest digests, not the engine's own build records.
 guest_kernel_image_sha256=d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5
-guest_initramfs_sha256=35fd6a06f4b954c59c82e92ceb7d372c414d8fd4621a7b196ad3a0ade0cbd5d3
+guest_initramfs_sha256=cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974
+guest_agent_sha256=e39fe5af20d9ca0b8e186803fadf890dafc869f42ca8cafee0d5fbd019955577
+guest_agent_bytes=663560
+guest_agent_source_commit=464b7437c997cc049252df5aeed2fabc302e0449
+guest_agent_source_sha256=e4c7c194894045e427bd158ebc0cf66c017a76eaf2df3c9b0d8475a5613949c9
+guest_agent_source_path=guest-assets/agent/guest-agent.c
+guest_agent_reproduced_libc=glibc 2.39-0ubuntu8cross1
+guest_agent_reproduced_compiler=GCC 13.3.0-6ubuntu2~24.04.1cross1

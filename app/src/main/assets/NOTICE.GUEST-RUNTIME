@@ -1,30 +1,37 @@
-Orchestella guest control agent
+Orchestella guest control agent (bundled QEMU initramfs)
 
-The agent is original Orchestella project code under GPL-3.0-or-later (root
-LICENSE; docs/adr/0014-licensing.md). It is statically linked with musl
-1.2.6-r2 (upstream musl 1.2.6, Alpine aarch64 package) and LLVM compiler
-runtime arithmetic builtins supplied by Android NDK r27. It targets Linux
-AArch64 and does not use Android Bionic.
+The executable at opt/droidlayer/guest-agent is project code under
+GPL-3.0-or-later. It is NOT built from the current checkout's guest-agent.c.
+An independent rebuild of the following historical source and a separate
+relink both reproduced the packaged ELF byte for byte. These are verified
+reproduction inputs, not a claim about the original builder's environment.
 
-Musl pin for this agent: tools/phase5/guest-agent-inputs.lock.json records the
-Alpine musl package 1.2.6-r2 (musl-dev 1.2.6-r2) and linux-headers 7.0.0-r1.
-This is the APK guest agent only. The initramfs produced by
-guest-assets/build.sh is a separate artifact pinned by
-guest-assets/inputs/inputs.lock with MUSL_VERSION=1.2.5; do not merge the two
-versions.
+Source commit: 464b7437c997cc049252df5aeed2fabc302e0449
+Source path: guest-assets/agent/guest-agent.c
+Source SHA-256: e4c7c194894045e427bd158ebc0cf66c017a76eaf2df3c9b0d8475a5613949c9
+Agent SHA-256: e39fe5af20d9ca0b8e186803fadf890dafc869f42ca8cafee0d5fbd019955577
+Agent bytes: 663560
+Initramfs SHA-256: cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974
+Reproduced libc: glibc 2.39-0ubuntu8cross1
+Reproduced compiler: GCC 13.3.0-6ubuntu2~24.04.1cross1
+Reproduced linker: GNU binutils 2.42-4ubuntu2.11
+Rebuild: aarch64-linux-gnu-gcc -static -s -Os -o guest-agent guest-agent.c
 
-Integrated source: guest-assets/agent/guest-agent.c
-Source SHA-256: f1250967916612da9680526a51fa99973c711b21ed6b4044cbd2468dff1c5fb5
-Agent SHA-256: 6c6470872f2bc45c56729bb4d9848f0f0b5e559f79dc8b3e64e3ba4c643893e1
-Agent bytes: 477400
-Producer: tools/phase5/build-guest-agent.py
-Build inputs: tools/phase5/guest-agent-inputs.lock.json
-ELF64 little-endian AArch64; no PT_INTERP/PT_DYNAMIC; non-executable stack.
-HELLO, authenticated POWER, FEATURES1 and DISPLAY share this single agent.
-Host process fixtures do not certify Android or real guest execution.
+The static AArch64 executable contains GNU C Library and GCC runtime code.
+See licenses/LGPL-2.1.txt for glibc (primarily LGPL-2.1-or-later; additional
+file-level notices apply), licenses/GPL-3.0.txt for the project and libgcc,
+and licenses/GCC-Runtime-Exception-3.1.txt for applicable GCC runtime files.
+The exact Ubuntu source packages and component copyright records, project
+source, relinkable object and rebuild recipe belong in the corresponding
+source delivery. See QEMU-GPL-SOURCES.md and the source offer. This notice
+does not certify that delivery or authorize a public release.
 
-Musl upstream: https://musl.libc.org/releases/musl-1.2.6.tar.gz
-Compiler runtime: https://github.com/llvm/llvm-project/tree/llvmorg-18.1.8/compiler-rt
+Historical attribution only (not the current guest-agent)
+The old Phase 5 agent used musl 1.2.6-r2 and LLVM compiler-rt. Its historical
+lock is tools/phase5/guest-agent-inputs.lock.json. Its notices are retained
+below for provenance. The separate base initramfs recipe still has
+MUSL_VERSION=1.2.5 in guest-assets/inputs/inputs.lock. Neither musl version
+identifies the currently bundled guest control agent.
 
 --- musl copyright and licenses ---
 

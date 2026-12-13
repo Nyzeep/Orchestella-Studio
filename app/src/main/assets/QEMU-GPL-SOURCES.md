@@ -78,20 +78,25 @@ distributed in the APK.
 
 - `Image` (Linux kernel, GPL-2.0): SHA-256 `d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5`
 - `initramfs.cpio.gz`: SHA-256 `cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974`
-  (quality / Phase 5 integration, 2026-10-14). The input bundle was
-  `0caf5f9a6e2334ce3608fb745b69983b2328b15fcee0b31b9a2eca5685636fba`.
-  `guest-assets/scripts/repack-guest-agent.py` replaced only the unique
-  `opt/droidlayer/guest-agent`, preserving the other 428 entries and modes.
-  The integrated agent SHA-256 is
-  `6c6470872f2bc45c56729bb4d9848f0f0b5e559f79dc8b3e64e3ba4c643893e1`
-  (477400 bytes), built from `guest-assets/agent/guest-agent.c`, source SHA-256
-  `f1250967916612da9680526a51fa99973c711b21ed6b4044cbd2468dff1c5fb5`.
-  The producer is `tools/phase5/build-guest-agent.py`; its complete consumed
-  header/link/tool inputs are pinned in `tools/phase5/guest-agent-inputs.lock.json`.
-  This ELF targets Linux AArch64 with musl and compiler-rt, has no interpreter
-  or dynamic segment, and declares a non-executable stack. Matching source
-  and licenses are recorded in `NOTICE.GUEST-RUNTIME`. The separate
-  `guest_init` resource is regenerated from the canonical runtime, provision,
+  (W02-04). The previous archive was
+  `c96fe6e6d95b097b7b7509a669b8aaf19acf73de4541d4b4e069795213540361`. A replay of
+  `guest-assets/scripts/repack-guest-agent.py` from the source revision below
+  preserved the 428 non-agent entries and reproduced the current archive.
+- Exact packaged agent source: `guest-assets/agent/guest-agent.c` from Git commit
+  `464b7437c997cc049252df5aeed2fabc302e0449`, SHA-256
+  `e4c7c194894045e427bd158ebc0cf66c017a76eaf2df3c9b0d8475a5613949c9`. The C file at HEAD
+  differs; shipping HEAD by itself does not provide this source.
+  The ELF at `opt/droidlayer/guest-agent` is 663560 bytes, SHA-256
+  `e39fe5af20d9ca0b8e186803fadf890dafc869f42ca8cafee0d5fbd019955577`.
+- Independent byte-identical rebuild: `aarch64-linux-gnu-gcc -static -s -Os -o guest-agent guest-agent.c`.
+  The linked GNU C Library and GCC runtime require their own notices. For
+  the Ubuntu reproduction pins and redistributable relink inputs see
+  `tools/release/guest_agent_runtime.json` and `NOTICE.GUEST-RUNTIME`. The
+  historical musl/NDK Phase 5 lock does not identify this executable.
+- The source delivery must contain the historical C source, scripts, linker
+  inputs or a verified relinkable object, and matching upstream source and
+  notices. This record describes the artifacts, not completed delivery.
+- The separate `guest_init` resource is regenerated from the canonical runtime, provision,
   shell, profile and display sources by `sync-guest-init.py`; it is validated
   independently from the unchanged non-agent bundle entries.
 - Provenance, licenses, and corresponding-source records: the Ticket 25 asset

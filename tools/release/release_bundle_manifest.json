@@ -24,6 +24,10 @@
     "app/src/main/assets/third-party-notices.txt",
     "app/src/main/assets/LICENSE.APACHE-2.0",
     "app/src/main/assets/LICENSE.DESUGAR-JDK-LIBS",
-    "app/src/main/assets/ASSEMBLY_EXCEPTION.DESUGAR-JDK-LIBS"
+    "app/src/main/assets/ASSEMBLY_EXCEPTION.DESUGAR-JDK-LIBS",
+    "tools/release/guest_agent_runtime.json",
+    "app/src/main/assets/licenses/LGPL-2.1.txt",
+    "app/src/main/assets/licenses/GPL-3.0.txt",
+    "app/src/main/assets/licenses/GCC-Runtime-Exception-3.1.txt"
   ]
 }
