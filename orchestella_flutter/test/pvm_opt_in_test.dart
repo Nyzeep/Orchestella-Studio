@@ -64,6 +64,7 @@ void main() {
       await tapVisible(label);
       expect(bridge.appSettings.acceleratorLaneEnabled, isFalse);
       expect(find.textContaining('设备未开放 pVM'), findsNothing);
+      expect(find.textContaining('更改在下次冷启动时生效'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
