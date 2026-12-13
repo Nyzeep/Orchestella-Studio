@@ -1580,6 +1580,10 @@ ThemeTokens _copyTheme(
     cursorBlink: cursorBlink ?? src.cursorBlink,
     customSlots: customSlots ?? src.customSlots,
     ansiColors: src.ansiColors,
+    terminalFontSizeSp: src.terminalFontSizeSp,
+    terminalLetterSpacingEm: src.terminalLetterSpacingEm,
+    terminalLineSpacingPx: src.terminalLineSpacingPx,
+    terminalBackgroundFilePath: src.terminalBackgroundFilePath,
   );
 }
 
@@ -1621,6 +1625,10 @@ ThemeTokens buildThemeTokens({
   String? backgroundUri,
   String? backgroundFilePath,
   int terminalScrimAlpha = 0xB0,
+  int? terminalFontSizeSp,
+  double? terminalLetterSpacingEm,
+  double? terminalLineSpacingPx,
+  String? terminalBackgroundFilePath,
   bool cursorBlink = true,
   List<CustomThemeSlotData?> customSlots = const <CustomThemeSlotData?>[
     null,
@@ -1674,6 +1682,10 @@ ThemeTokens buildThemeTokens({
     cursorBlink: cursorBlink,
     customSlots: customSlots,
     ansiColors: preset.ansiArgb,
+    terminalFontSizeSp: terminalFontSizeSp,
+    terminalLetterSpacingEm: terminalLetterSpacingEm,
+    terminalLineSpacingPx: terminalLineSpacingPx,
+    terminalBackgroundFilePath: terminalBackgroundFilePath,
   );
 }
 

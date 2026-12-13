@@ -1233,6 +1233,8 @@ class FlutterWorkspaceController(
 
         val bgUri = themeStore.backgroundUri()
         val bgPath = hostPort.resolveWallpaperFilePath(bgUri)
+        val terminalUri = themeStore.resolvedTerminalWallpaperUri()
+        val terminalPath = if (terminalUri == bgUri) bgPath else hostPort.resolveWallpaperFilePath(terminalUri)
         val slots = themeStore.customSlots().mapIndexed { idx, slot ->
             slot?.let {
                 CustomThemeSlotData(
@@ -1280,6 +1282,10 @@ class FlutterWorkspaceController(
             backgroundUri = bgUri,
             backgroundFilePath = bgPath,
             terminalScrimAlpha = themeStore.terminalScrimAlpha().toLong(),
+            terminalFontSizeSp = themeStore.terminalFontSizeSp().toLong(),
+            terminalLetterSpacingEm = themeStore.terminalLetterSpacingEm().toDouble(),
+            terminalLineSpacingPx = themeStore.terminalLineSpacingPx().toDouble(),
+            terminalBackgroundFilePath = terminalPath,
             cursorBlink = settingsManager.isTerminalCursorBlinkEnabled,
             customSlots = slots,
             ansiColors = appTheme.ansi.map { it.toLong() and 0xFFFFFFFFL },

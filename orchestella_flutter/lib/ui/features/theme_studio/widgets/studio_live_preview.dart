@@ -1,15 +1,18 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
+import '../../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../core/backdrop/workbench_backdrop.dart';
 import '../../../core/glass/prism_controls.dart';
 import '../../../core/glass/optical_glass_host.dart';
 import '../../../core/glass/optical_glass_tier.dart';
 import '../../../core/icons/orchestella_icon_assets.g.dart';
 import '../../../core/icons/orchestella_icons.dart';
+import '../../../core/overlays/optical_overlays.dart';
 import '../../../core/surfaces/optical_surface_card.dart';
 import '../../../core/theme/optical_tokens.dart';
 import '../../workstation/widgets/floating_glass_dock.dart';
+import 'studio_terminal_preview.dart';
 
 /// Inline live interactive preview for the Theme & Material Studio (combining
 /// Ref-05 interactive controls + Orchestella HomePreview & TerminalPalette).
@@ -23,7 +26,7 @@ class StudioLivePreview extends StatelessWidget {
     required this.wallpaperBlurSigma,
     required this.glassTier,
     required this.gpuRefractionEnabled,
-    required this.cursorBlink,
+    this.terminalTokens,
     this.capped = false,
     this.previewWallpaperAsset,
   });
@@ -32,7 +35,7 @@ class StudioLivePreview extends StatelessWidget {
   final double wallpaperBlurSigma;
   final OpticalGlassTier glassTier;
   final bool gpuRefractionEnabled;
-  final bool cursorBlink;
+  final ThemeTokens? terminalTokens;
   final bool capped;
   final String? previewWallpaperAsset;
 
@@ -227,125 +230,7 @@ class StudioLivePreview extends StatelessWidget {
         const _InteractivePreview(),
         const SizedBox(height: 12),
 
-        // 3. Authentic 16-Color Terminal Palette Preview
-        Container(
-          key: const ValueKey('studio_terminal_palette_preview'),
-          decoration: BoxDecoration(
-            color: theme.terminalBg,
-            borderRadius: BorderRadius.circular(theme.cardCornerRadius),
-            border: glassTier == OpticalGlassTier.solid
-                ? null
-                : Border.all(color: theme.rimBorder, width: 1),
-          ),
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  OrchestellaIcon(
-                    OrchestellaIconAssets.icSymTerminal,
-                    size: 14,
-                    color: theme.ansiColors[6],
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      '终端配色预览 · 16 色 ANSI',
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: theme.terminalFg.withValues(alpha: 0.80),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    cursorBlink ? '光标闪烁' : '常亮光标',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: theme.ansiColors[2],
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text.rich(
-                TextSpan(
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 12,
-                    height: 1.4,
-                    color: theme.terminalFg,
-                  ),
-                  children: [
-                    TextSpan(
-                      text: 'ubuntu@orchestella',
-                      style: TextStyle(
-                        color: theme.ansiColors[2],
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const TextSpan(text: ':'),
-                    TextSpan(
-                      text: '~/workspace',
-                      style: TextStyle(color: theme.ansiColors[4]),
-                    ),
-                    const TextSpan(text: r'$ uname -sr'),
-                    const TextSpan(text: '\nLinux 6.12.0-uml-arm64  '),
-                    TextSpan(
-                      text: 'OK',
-                      style: TextStyle(
-                        color: theme.ansiColors[10],
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    TextSpan(
-                      text: ' ▌',
-                      style: TextStyle(
-                        color: OpticalThemeData.legibleOn(
-                          theme.primary,
-                          theme.terminalBg,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  for (var i = 0; i < 8 && i < theme.ansiColors.length; i++)
-                    Expanded(
-                      child: Container(
-                        height: 8,
-                        margin: EdgeInsets.only(right: i == 7 ? 0 : 3),
-                        decoration: BoxDecoration(
-                          color: theme.ansiColors[i],
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 3),
-              Row(
-                children: [
-                  for (var i = 8; i < 16 && i < theme.ansiColors.length; i++)
-                    Expanded(
-                      child: Container(
-                        height: 8,
-                        margin: EdgeInsets.only(right: i == 15 ? 0 : 3),
-                        decoration: BoxDecoration(
-                          color: theme.ansiColors[i],
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
+        StudioTerminalPreview(tokens: terminalTokens, glassTier: glassTier),
       ],
     );
   }
@@ -426,9 +311,29 @@ class _InteractivePreview extends StatefulWidget {
 }
 
 class _InteractivePreviewState extends State<_InteractivePreview> {
-  bool _sampleSwitch = true;
-  double _sampleSlider = 0.54;
-  int _samplePressCount = 0;
+  static const _initialSwitch = true;
+  static const _initialSlider = 0.54;
+  bool _sampleSwitch = _initialSwitch;
+  double _sampleSlider = _initialSlider;
+  bool? _resetConfirmed;
+
+  Future<void> _previewReset() async {
+    final result = await OpticalConfirmDialog.show(
+      context,
+      title: '重置示例控件？',
+      message: '开关和滑块将恢复到初始状态。此操作只影响预览，不会更改主题设置。',
+      confirmLabel: '重置',
+    );
+    if (!mounted) return;
+    final confirmed = result != null;
+    setState(() {
+      _resetConfirmed = confirmed;
+      if (confirmed) {
+        _sampleSwitch = _initialSwitch;
+        _sampleSlider = _initialSlider;
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -455,17 +360,13 @@ class _InteractivePreviewState extends State<_InteractivePreview> {
                 constraints: const BoxConstraints(minHeight: 48),
                 child: prism.TextButton(
                   key: const ValueKey('studio_preview_button'),
-                  onPressed: () {
-                    setState(() => _samplePressCount++);
-                  },
+                  onPressed: _previewReset,
                   style: prism.ButtonStyle.from(
                     foregroundColor: theme.text,
                     backgroundColor: theme.surfaceRaised,
                     shape: theme.roundedActionShape,
                   ),
-                  child: Text(
-                    _samplePressCount == 0 ? '按钮' : '按钮 · $_samplePressCount',
-                  ),
+                  child: const Text('重置示例'),
                 ),
               ),
               SizedBox(
@@ -474,7 +375,10 @@ class _InteractivePreviewState extends State<_InteractivePreview> {
                   semanticLabel: '示例开关',
                   key: const ValueKey('studio_preview_switch'),
                   value: _sampleSwitch,
-                  onChanged: (v) => setState(() => _sampleSwitch = v),
+                  onChanged: (v) => setState(() {
+                    _sampleSwitch = v;
+                    _resetConfirmed = null;
+                  }),
                 ),
               ),
               SizedBox(
@@ -487,7 +391,10 @@ class _InteractivePreviewState extends State<_InteractivePreview> {
                     value: _sampleSlider,
                     divisions: 20,
                     label: percentText,
-                    onChanged: (v) => setState(() => _sampleSlider = v),
+                    onChanged: (v) => setState(() {
+                      _sampleSlider = v;
+                      _resetConfirmed = null;
+                    }),
                   ),
                 ),
               ),
@@ -500,6 +407,17 @@ class _InteractivePreviewState extends State<_InteractivePreview> {
               ),
             ],
           ),
+          if (_resetConfirmed case final confirmed?) ...[
+            const SizedBox(height: 8),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                confirmed ? '示例已重置' : '已取消，保留当前示例',
+                style: Theme.of(context).textTheme.labelMedium
+                    ?.copyWith(color: theme.textDim),
+              ),
+            ),
+          ],
         ],
       ),
     );

@@ -671,6 +671,57 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun terminalPreviewProjectsNativePreferencesAndWallpaperPrecedence() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val store = ThemeStore(InMemorySharedPreferences())
+        val workspace = "content://test/workspace"
+        val terminal = "content://test/terminal"
+        var overrideDecoded = true
+        var systemDark = true
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun isSystemDark(): Boolean = systemDark
+            override fun resolveWallpaperFilePath(uriString: String?): String? = when (uriString) {
+                workspace -> "/tmp/workspace.jpg"
+                terminal -> if (overrideDecoded) "/tmp/terminal.jpg" else null
+                else -> null
+            }
+        }
+        val controller = FlutterWorkspaceController(port, settings, store)
+        store.setBackgroundUri(workspace)
+        store.setTerminalFontSizeSp(21)
+        store.setTerminalLetterSpacingEm(0.125f)
+        store.setTerminalLineSpacingPx(6f)
+        store.setTerminalScrimAlpha(140)
+        settings.isTerminalCursorBlinkEnabled = false
+        val inherited = controller.getWorkspaceSnapshot().theme
+        assertEquals("/tmp/workspace.jpg", inherited.terminalBackgroundFilePath)
+        assertEquals(21L, inherited.terminalFontSizeSp)
+        assertEquals(0.125, inherited.terminalLetterSpacingEm!!, 0.0)
+        assertEquals(6.0, inherited.terminalLineSpacingPx!!, 0.0)
+        assertEquals(140L, inherited.terminalScrimAlpha)
+        assertFalse(inherited.cursorBlink)
+        for (dark in listOf(true, false)) {
+            systemDark = dark
+            // Both Activity and bridge use application configuration; a context-free
+            // ThemeStore.resolve() would instead infer night mode from the stored preset.
+            val nativeTheme = store.resolveForMode(dark)
+            val projectedTheme = controller.refreshWorkspace().theme
+            assertEquals(nativeTheme.terminalForeground.toLong() and 0xFFFFFFFFL, projectedTheme.terminalFgArgb)
+            assertEquals(nativeTheme.terminalBackground.toLong() and 0xFFFFFFFFL, projectedTheme.terminalBgArgb)
+            assertEquals(nativeTheme.ansi.map { it.toLong() and 0xFFFFFFFFL }, projectedTheme.ansiColors)
+        }
+
+        store.setTerminalBackgroundUri(terminal)
+        val explicit = controller.refreshWorkspace().theme
+        assertEquals("/tmp/workspace.jpg", explicit.backgroundFilePath)
+        assertEquals("/tmp/terminal.jpg", explicit.terminalBackgroundFilePath)
+        overrideDecoded = false
+        assertNull(controller.refreshWorkspace().theme.terminalBackgroundFilePath)
+        store.setTerminalBackgroundUri(null)
+        assertEquals("/tmp/workspace.jpg", controller.refreshWorkspace().theme.terminalBackgroundFilePath)
+    }
+
+    @Test
     fun themeStudioBridgeMutationsPersistToThemeStoreAndSettingsManager() {
         val settings = SettingsManager(InMemorySharedPreferences())
         val themeStore = ThemeStore(InMemorySharedPreferences())

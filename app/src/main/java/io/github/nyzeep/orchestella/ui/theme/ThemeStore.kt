@@ -213,6 +213,10 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
 
     fun terminalBackgroundUri(): String? = prefs.getString(KEY_TERMINAL_BACKGROUND_URI, null)
 
+    /** Keep explicit terminal wallpaper precedence, even when access was revoked. */
+    fun resolvedTerminalWallpaperUri(): String? =
+        (terminalBackgroundUri() ?: backgroundUri())?.takeIf { it.startsWith("content://") }
+
     fun setTerminalBackgroundUri(uri: String?) {
         require(uri == null || uri.startsWith("content://")) { "Terminal background must be a picked content URI" }
         prefs.edit().apply {
