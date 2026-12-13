@@ -66,46 +66,33 @@ public final class PvmPayloadLaneStarter {
         LOAD_FAILED
     }
 
-    /**
-     * Production wiring: the compiler manifest comes from the accelerator
-     * extension package when it is installed and admissible (two-package
-     * split); otherwise it falls back to this APK's own asset, the packaged
-     * payload shape that QA builds still use. In both cases the engine gate
-     * has already filtered non-clang manifests, so the returned starter — if
-     * any — describes a payload this runtime actually admits. Empty means no
-     * admissible payload compiler: the same conservative answer the facts
-     * give, so the policy has already refused the lane before a caller could
-     * start it.
-     */
+    /** A protected compiler is startable only from a complete, paired APK.
+     * Resolve again at start: an extension may have changed since preflight. */
     public static Optional<PvmPayloadLaneStarter> createIfInstalled(
             Context context,
             String instanceId,
             String requiredTargetTriple,
             long readyTimeoutMs,
             long stopGraceMs) {
-        Objects.requireNonNull(context, "context");
-        Context application = context.getApplicationContext();
-        AccelExtensionResolver.Resolution extension =
-                new AccelExtensionResolver(application).resolve();
-        if (extension.getOk()) {
+        Context app = context.getApplicationContext();
+        try {
+            AccelExtensionResolver resolver = new AccelExtensionResolver(app);
+            AccelExtensionResolver.Resolution resolved = resolver.resolve();
+            PvmCompilerManifest manifest = resolved.getManifest();
+            if (!resolved.getOk() || manifest == null
+                    || manifest.memoryMiB() > AcceleratorLaunchDispatcher.INSTANCE
+                            .getACCEL_REQUEST().ramMiB()) {
+                return Optional.empty();
+            }
+            String marker = resolver.pairingMarker(resolved);
+            if (marker == null) return Optional.empty();
             return Optional.of(new PvmPayloadLaneStarter(
-                    instanceId,
-                    extension.getManifest(),
-                    requiredTargetTriple,
-                    new ReflectiveFastLaneApi(application, application.getClassLoader()),
-                    readyTimeoutMs,
-                    stopGraceMs,
-                    extension.getPayloadApkPath()));
+                    instanceId, manifest, requiredTargetTriple,
+                    new ReflectiveFastLaneApi(app, app.getClassLoader()),
+                    readyTimeoutMs, stopGraceMs, resolved.getPayloadApkPath(), marker));
+        } catch (Exception unreadable) {
+            return Optional.empty();
         }
-        return AndroidAcceleratorFactProvider.readPayloadManifest(application)
-                .map(manifest -> new PvmPayloadLaneStarter(
-                        instanceId,
-                        manifest,
-                        requiredTargetTriple,
-                        new ReflectiveFastLaneApi(application, application.getClassLoader()),
-                        readyTimeoutMs,
-                        stopGraceMs,
-                        null));
     }
 
     /**
@@ -130,6 +117,7 @@ public final class PvmPayloadLaneStarter {
     private final long stopGraceMs;
     /** Nullable: the extension APK path when the payload is two-package. */
     private final String payloadApkPath;
+    private final String pairingMarker;
 
     /**
      * Legacy-shaped constructor: the payload rides this app's own APK.
@@ -168,6 +156,20 @@ public final class PvmPayloadLaneStarter {
             long readyTimeoutMs,
             long stopGraceMs,
             String payloadApkPath) {
+        this(instanceId, manifest, requiredTargetTriple, api, readyTimeoutMs, stopGraceMs,
+                payloadApkPath, null);
+    }
+
+    PvmPayloadLaneStarter(
+            String instanceId,
+            PvmCompilerManifest manifest,
+            String requiredTargetTriple,
+            FastLaneVirtualMachineApi api,
+            long readyTimeoutMs,
+            long stopGraceMs,
+            String payloadApkPath,
+            String pairingMarker) {
+        this.pairingMarker = pairingMarker;
         this.instanceId = Objects.requireNonNull(instanceId, "instanceId");
         this.manifest = Objects.requireNonNull(manifest, "manifest");
         this.requiredTargetTriple = Objects.requireNonNull(requiredTargetTriple, "requiredTargetTriple");
@@ -194,20 +196,12 @@ public final class PvmPayloadLaneStarter {
         FastLaneLaunchSpec spec = launchSpec();
         try {
             FastLaneHandle handle = api.start(spec);
-            return new ProtectedLaneRuntime(new FastLaneSession(api, handle, spec));
+            return new ProtectedLaneRuntime(
+                    new FastLaneSession(api, handle, spec), pairingMarker, requiredTargetTriple);
         } catch (FastLaneException failure) {
-            // Session 19 (T-A.4): keep the platform's own words on the device log.
-            // The UI only ever sees the fixed code, but "which stage refused" must
-            // not be a guess; the message is a short platform string, never a path.
-            android.util.Log.w("OrchestellaAccel",
-                    "lane start failed reason=" + failure.reason()
-                            + " message=" + trimForLog(failure.getMessage())
-                            + " cause=" + causeChain(failure));
+            // Platform messages can include the payload path. Expose fixed codes only.
             throw new LaneStartException(mapStartFailure(failure.reason()));
         } catch (RuntimeException failure) {
-            android.util.Log.w("OrchestellaAccel",
-                    "lane start threw " + failure.getClass().getSimpleName()
-                            + " message=" + trimForLog(failure.getMessage()));
             throw new LaneStartException(PAYLOAD_LOAD_FAILED);
         }
     }
@@ -285,31 +279,6 @@ public final class PvmPayloadLaneStarter {
         return payloadApkPath == null
                 ? ownApkSpec
                 : ownApkSpec.withPayloadApkPath(payloadApkPath);
-    }
-
-    /** Platform messages are short; cap them anyway so a stray long string cannot flood the log. */
-    private static String trimForLog(String message) {
-        if (message == null) return "null";
-        return message.length() <= 200 ? message : message.substring(0, 200) + "…";
-    }
-
-    /**
-     * The platform's own words live in the cause chain: FastLaneException's
-     * message is our fixed stage wrapper, while VirtualMachineException carries
-     * the actual refusal (for example a rejected payload APK). Three levels is
-     * enough for the reflective layers and never walks user data.
-     */
-    private static String causeChain(Throwable failure) {
-        StringBuilder out = new StringBuilder();
-        Throwable current = failure.getCause();
-        for (int depth = 0; current != null && depth < 3; depth++) {
-            if (depth > 0) out.append(" <- ");
-            out.append(current.getClass().getSimpleName())
-                    .append(": ")
-                    .append(trimForLog(current.getMessage()));
-            current = current.getCause();
-        }
-        return out.length() == 0 ? "none" : out.toString();
     }
 
     /** Fixed-code mapping; an unknown reason is a load failure, never a guess. */

@@ -35,8 +35,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorMode
-import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorPolicy
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec
@@ -2228,24 +2226,9 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== 判定与徽章（引擎 chip 事实源） ====================
 
-    /**
-     * Whether the pVM compile-acceleration lane is ready right now, derived
-     * from the same facts + policy source the launch dispatcher consults —
-     * never from a static string. Session-18 W-B red line: when this returns
-     * false, no acceleration wording may appear anywhere on the pages.
-     */
-    private fun acceleratorLaneReady(): Boolean {
-        if (!settingsManager.isAcceleratorLaneEnabled() || !BuildConfig.ACCELERATOR_LANE_ENABLED) {
-            return false
-        }
-        return try {
-            val facts = AndroidAcceleratorFactProvider.create(this).read()
-            AcceleratorPolicy.decide(facts, AcceleratorLaunchDispatcher.GUEST_COMPILER_TRIPLE)
-                .mode() == AcceleratorMode.QEMU_PLUS_ACCEL
-        } catch (failure: RuntimeException) {
-            false
-        }
-    }
+    // A preference, manifest or listening socket is not a completed pVM job.
+    // The dashboard has no per-job proof; keep its success badge suppressed.
+    private fun acceleratorLaneReady(): Boolean = false
 
     // ==================== AVF 授权向导（既有对话框链） ====================
 

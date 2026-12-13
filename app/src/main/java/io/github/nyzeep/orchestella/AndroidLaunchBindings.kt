@@ -7,6 +7,7 @@ import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfVirtualMachineEngine
 import io.github.nyzeep.orchestella.runtime.engineavf.ReflectiveAvfVirtualMachineApi
+import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFactProvider
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneClock
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneEventSink
@@ -198,10 +199,14 @@ internal class AndroidLaunchBindings(
             }
         },
         factsSource = InstanceLaunchCoordinator.FactsSource {
-            AndroidAcceleratorFactProvider.create(context)
+            AcceleratorFactProvider {
+                val check = PvmCompileGate.inspect(context, settingsManager.isAcceleratorLaneEnabled)
+                launchDiagnostics.logAcceleratorSnapshot("pvm-preflight=${check.status}")
+                check.facts
+            }
         },
         payloadManifestSource = InstanceLaunchCoordinator.PayloadManifestSource {
-            AndroidAcceleratorFactProvider.readPayloadManifest(context.applicationContext)
+            java.util.Optional.ofNullable(AccelExtensionResolver.admissibleExtensionManifest(context))
         },
         laneEventSink = LaneEventSink { event ->
             android.util.Log.i(
@@ -224,12 +229,13 @@ internal class AndroidLaunchBindings(
         },
     )
 
-    private val launchSettings = object : InstanceLaunchCoordinator.LaunchSettings {
+    private val launchSettings = object : InstanceLaunchCoordinator.CompanionSettings {
         override fun setLastActiveInstanceId(instanceId: String) {
             settingsManager.lastActiveInstanceId = instanceId
         }
         override fun batteryPolicy(): BatteryPolicy = settingsManager.batteryPolicy
         override fun isAcceleratorLaneEnabled(): Boolean = settingsManager.isAcceleratorLaneEnabled()
+        override fun isUmlCompileFaceEnabled(): Boolean = settingsManager.isUmlCompileFaceEnabled()
     }
 
     private val launchForeground = object : InstanceLaunchCoordinator.ForegroundServiceHandle {

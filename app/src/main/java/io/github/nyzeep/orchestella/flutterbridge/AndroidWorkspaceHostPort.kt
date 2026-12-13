@@ -20,6 +20,8 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.time.Clock
 import io.github.nyzeep.orchestella.BuildConfig
+import io.github.nyzeep.orchestella.PvmCompileGate
+import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.DesktopLaunchIntent
@@ -664,6 +666,7 @@ class AndroidWorkspaceHostPort(
 
         val umlFast = BuildConfig.UML_BUNDLED_FAST_PROFILE
         val umlFull = BuildConfig.UML_BUNDLED_FULL_PROFILE
+        val pvm = PvmCompileGate.display(appContext, SettingsManager(appContext).isAcceleratorLaneEnabled)
         val engines = listOf(
             EngineCapabilityEntry(
                 engineId = "uml_fast",
@@ -695,11 +698,13 @@ class AndroidWorkspaceHostPort(
             ),
             EngineCapabilityEntry(
                 engineId = "avf",
-                title = "Android AVF / pVM 硬件加速",
-                available = Build.VERSION.SDK_INT >= 34 && BuildConfig.ACCELERATOR_LANE_ENABLED,
+                title = "AVF / pVM 编译加速（实验）",
+                // This is never a selectable main-instance engine. A bound
+                // listener is not a successful compile or a usable AVF OS.
+                available = false,
                 recommended = false,
-                statusLabel = if (Build.VERSION.SDK_INT >= 34) "需系统权限校验" else "当前系统不支持",
-                detail = "需 Android 14+ 设备及厂商开启受保护虚拟机（pVM）支持。",
+                statusLabel = pvm.label,
+                detail = pvm.detail(),
             ),
         )
         return HostHardwareInfoData(
@@ -1115,7 +1120,7 @@ class AndroidWorkspaceHostPort(
         CompatSectionData(
             title = "为什么部分设备无法开启 pVM / AVF 硬件虚拟化？",
             badge = "AVF / pVM",
-            body = "Android Virtualization Framework（AVF）要求 Android 14+ 系统且设备厂商在内核与引导层开放受保护虚拟机（pVM）权限。部分量产机型未开放该能力，Orchestella 会自动保持用户态内核或标准虚拟化路径。",
+            body = "仅凭 Android 版本无法判断可用性。pVM 编译默认关闭，需系统明确支持、具备授权且载荷匹配。开启后冷启动 QEMU，在「硬件」的 pVM 项查看编译桥状态和 distcc 示例。它不替代实例引擎，也不会让普通命令自动加速。",
         ),
         CompatSectionData(
             title = "UML 快速档与 4 KB / 16 KB 页大小兼容性",

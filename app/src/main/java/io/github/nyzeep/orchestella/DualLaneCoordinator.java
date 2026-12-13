@@ -250,6 +250,20 @@ public final class DualLaneCoordinator implements Closeable {
         }
     }
 
+    /** Never export the handle or create a second VM. A failed start, an
+     * unpaired payload or any other backend has no compiler worker. */
+    FabricOrchestrator.FaceWorker protectedCompiler() {
+        lock.lock();
+        try {
+            if (stopRequested || !accelLease || !(accelRuntime instanceof ProtectedLaneRuntime lane)) {
+                return null;
+            }
+            return lane.compileWorker(this);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** QEMU first, accelerator second; never the reverse. */
     public StopReport stopAll(long graceMs) {
         lock.lock();

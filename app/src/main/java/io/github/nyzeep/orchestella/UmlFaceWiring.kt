@@ -539,6 +539,7 @@ class UmlFaceRideAlong(
 
     private val lifecycleLock = Any()
     private var armedGeneration: String? = null
+    private var compilerOnly = false
 
     override fun arm(instanceId: String, gateEnabled: Boolean): UmlFaceLauncher? {
         synchronized(lifecycleLock) {
@@ -588,11 +589,17 @@ class UmlFaceRideAlong(
 
     override fun disarm(instanceId: String) {
         synchronized(lifecycleLock) {
+            if (compilerOnly) {
+                compilerOnly = false
+                compileBridge?.disarm()
+                return
+            }
+            val generation = armedGeneration ?: return
             val bound = UmlFaceStatusRegistry.current() ?: return
             if (bound.instanceId != instanceId) {
                 return
             }
-            if (armedGeneration != null && bound.generation != armedGeneration) {
+            if (bound.generation != generation) {
                 return
             }
             bound.face.stop()
@@ -606,7 +613,10 @@ class UmlFaceRideAlong(
     }
 
     override fun bindFabric(orchestrator: FabricOrchestrator?) {
-        compileBridge?.bindFabric(orchestrator)
+        synchronized(lifecycleLock) {
+            compilerOnly = orchestrator != null && armedGeneration == null
+            compileBridge?.bindFabric(orchestrator)
+        }
     }
 }
 
@@ -710,8 +720,10 @@ class UmlCompileBridgeWiring(
             return
         }
         synchronized(lock) {
+            PvmCompileGate.onClose(this.orchestrator)
             this.orchestrator = orchestrator
             if (submitter?.isRunning() == true) {
+                PvmCompileGate.onBind(orchestrator, true)
                 return
             }
             val started = FabricCompileSubmitter(
@@ -729,9 +741,11 @@ class UmlCompileBridgeWiring(
             try {
                 started.start(LOOPBACK_V4)
                 submitter = started
+                PvmCompileGate.onBind(orchestrator, true)
                 log("fabric submitter listening 127.0.0.1:${started.port()}")
             } catch (bindFailure: IOException) {
-                log("fabric submitter start refused: ${bindFailure.message}")
+                PvmCompileGate.onBind(orchestrator, false)
+                log("fabric submitter start refused: BIND_FAILED")
             }
         }
     }
@@ -746,6 +760,7 @@ class UmlCompileBridgeWiring(
                 runCatching { armed.channel.close() }
                 session = null
             }
+            PvmCompileGate.onClose(orchestrator)
             submitter?.let { running ->
                 runCatching { running.close() }
                 submitter = null

@@ -502,7 +502,7 @@
 
     <!-- 设置页「加速与性能」副文案（正式化轮补门控联动：同一总开关同时
          门控 UML 编译面，MainActivity 双门对话框引用的就是此开关）。 -->
-    <string name="settings_accel_lane_subtitle">QEMU 车道内的 pVM 编译加速；关闭后实例始终走普通编译，UML 编译面同受此开关控制。</string>
+    <string name="settings_accel_lane_subtitle">默认关闭。下次冷启动 QEMU 时尝试使用受保护的 distcc 编译服务，不影响 UML。</string>
 
     <!-- 05/配置 tab 入口分组行（UI 重新设计轮）：行标题沿用原三枚入口按钮
          文案逐字不改，跳转目标不变（ConnectionPagesActivity / SettingsActivity /
