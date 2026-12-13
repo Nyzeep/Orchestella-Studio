@@ -1,11 +1,35 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/motion/optical_breathing_rim.dart';
 
 import '../helpers/workspace_finder.dart';
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
+
+class _PortBridge extends FakeWorkspaceBridgeService {
+  _PortBridge()
+    : super(initialSnapshot: buildSampleSnapshot(reduceMotion: true)) {
+    portForwards['inst-ubuntu']!.clear();
+  }
+
+  Completer<void>? delayAdd;
+
+  @override
+  Future<CommandResult> addPortForward(
+    PortForwardMutationRequest request,
+  ) async {
+    final result = await super.addPortForward(request);
+    await delayAdd?.future;
+    if (result.status == CommandStatus.completed) {
+      result.message = '转发规则已应用，尚未验证目标服务';
+    }
+    return result;
+  }
+}
 
 void main() {
   setUpAll(() async {
@@ -14,6 +38,67 @@ void main() {
   });
 
   group('Stage 2A: Instances, Instance Detail & Hardware / Connections', () {
+    Future<void> tap(WidgetTester tester, Finder target) async {
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    Future<_PortBridge> openPorts(WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 892));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final bridge = _PortBridge();
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      await tap(tester, workspaceTarget('dock_item_hardware'));
+      await tap(tester, workspaceTarget('hardware_tab_ports'));
+      return bridge;
+    }
+
+    Future<void> addRule(WidgetTester tester) async {
+      await tester.enterText(workspaceTarget('hw_pf_host_input'), '2222');
+      await tester.enterText(workspaceTarget('hw_pf_guest_input'), '22');
+      await tap(tester, workspaceTarget('hw_pf_add_btn'));
+    }
+
+    testWidgets(
+      'hardware ports replace the applied banner on last deletion and refresh',
+      (tester) async {
+        await openPorts(tester);
+        await addRule(tester);
+        expect(find.text('转发规则已应用，尚未验证目标服务'), findsOneWidget);
+        await tap(tester, find.byTooltip('删除转发规则'));
+        expect(find.text('当前实例暂无端口转发规则。'), findsOneWidget);
+        expect(find.textContaining('转发规则已应用'), findsNothing);
+        expect(find.text('端口转发规则已删除'), findsOneWidget);
+        await tap(tester, workspaceTarget('hardware_refresh_btn'));
+        expect(find.text('端口转发规则已删除'), findsNothing);
+        expect(find.textContaining('转发规则已应用'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'hardware ports never carry an applied banner into a different target',
+      (tester) async {
+        final bridge = await openPorts(tester);
+        await addRule(tester);
+        await tap(tester, workspaceTarget('pf_pick_instance_inst-debian'));
+        expect(find.textContaining('转发规则已应用'), findsNothing);
+        expect(workspaceTarget('hw_pf_rule_pf-deb-2223'), findsOneWidget);
+        expect(find.textContaining('已保存，启动会话后应用'), findsOneWidget);
+        await tap(tester, workspaceTarget('pf_pick_instance_inst-ubuntu'));
+        bridge.delayAdd = Completer<void>();
+        await tester.enterText(workspaceTarget('hw_pf_host_input'), '2244');
+        await tester.enterText(workspaceTarget('hw_pf_guest_input'), '22');
+        await tap(tester, workspaceTarget('hw_pf_add_btn'));
+        await tap(tester, workspaceTarget('pf_pick_instance_inst-debian'));
+        bridge.delayAdd!.complete();
+        await tester.pumpAndSettle();
+        expect(find.textContaining('转发规则已应用'), findsNothing);
+        expect(workspaceTarget('hw_pf_rule_pf-deb-2223'), findsOneWidget);
+      },
+    );
+
     for (final viaSheet in [true, false]) {
       testWidgets('Detail stays in Flutter, via session sheet: $viaSheet', (
         tester,
