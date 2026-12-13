@@ -235,6 +235,7 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_WIZARD_DRAFT = "creation_draft_v1"
         private const val STATE_SHELL_STACK = "shell_stack_v1"
         private const val STATE_DIRECT_LAUNCH_ACTIVE = "direct_launch_active_v1"
+        private const val STATE_LAUNCH_ONLY = "launch_only_v1"
         private const val STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID = "pending_direct_launch_instance_id_v1"
     }
 
@@ -358,20 +359,31 @@ class MainActivity : AppCompatActivity() {
         directLaunchActive =
             savedInstanceState?.getBoolean(STATE_DIRECT_LAUNCH_ACTIVE, false) == true ||
                 restoredPendingLaunchId != null ||
-                io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.hasDirectLaunchExtra(intent)
+                FlutterShellConfig.hasDirectLaunchExtra(intent)
         // The native shell exists only for legacy JVM fixtures and explicit
         // isolated QA scenarios. A terminal shortcut must not expose it on
         // the way into a session, after a failed launch, or on recreation.
-        val nativeFixture = FlutterShellConfig.isRobolectricRuntime() ||
-            (BuildConfig.IS_ISOLATED_QA_BUILD && FlutterShellConfig.hasQaAction(intent))
+        val qaFixture = BuildConfig.IS_ISOLATED_QA_BUILD && FlutterShellConfig.hasQaAction(intent)
+        val nativeFixture = FlutterShellConfig.isRobolectricRuntime() || qaFixture
+        // QA policy overrides alone do not make an instance shortcut a visual
+        // fixture. Keep dedicated QA routes and explicitly requested legacy
+        // fixtures on their existing paths.
+        val qaInstanceShortcut = qaFixture &&
+            !FlutterShellConfig.hasSpecializedQaRoute(intent) &&
+            !intent.getBooleanExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, false)
         val redirect = FlutterShellConfig.shouldRedirectFromMainActivity(this, intent)
-        launchOnly = !nativeFixture &&
-            (restoredPendingLaunchId != null || !intent.getStringExtra("action_launch_instance_id").isNullOrBlank())
+        val hasInstanceTarget = restoredPendingLaunchId != null ||
+            FlutterShellConfig.directLaunchInstanceId(intent) != null
+        launchOnly = savedInstanceState?.getBoolean(STATE_LAUNCH_ONLY, false) == true ||
+            (hasInstanceTarget && (!nativeFixture || qaInstanceShortcut))
+        if (launchOnly && !hasInstanceTarget) {
+            openPrismWorkspace()
+            return
+        }
         if (!launchOnly && (!nativeFixture || (!directLaunchActive && redirect))) {
             openPrismWorkspace()
             return
         }
-        setContentView(R.layout.activity_main)
         settingsManager = SettingsManager(this)
         themeStore = ThemeStore(this)
 
@@ -385,6 +397,7 @@ class MainActivity : AppCompatActivity() {
             intent.removeExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE)
             window.decorView.setBackgroundColor(themeStore.resolve().background)
         } else {
+            setContentView(R.layout.activity_main)
             check(Oe3Feature.enabled())
             mountOe3Shell(savedInstanceState)
         }
@@ -1827,7 +1840,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (launchOnly && intent.getStringExtra("action_launch_instance_id").isNullOrBlank()) {
+        if (launchOnly && FlutterShellConfig.directLaunchInstanceId(intent) == null) {
             openPrismWorkspace()
             return
         }
@@ -1876,7 +1889,7 @@ class MainActivity : AppCompatActivity() {
                     intent.getBooleanExtra("qa_enable_desktop_entry", false),
                 )
                 intent.removeExtra("qa_enable_desktop_entry")
-                if (::instanceStore.isInitialized) {
+                if (!launchOnly && ::instanceStore.isInitialized) {
                     loadDashboardSnapshot()
                 }
             }
@@ -1893,6 +1906,7 @@ class MainActivity : AppCompatActivity() {
                 intent.removeExtra("qa_force_raw_fallback")
             }
             val targetDesktopId = intent.getStringExtra("qa_open_desktop_instance_id")
+                ?.takeIf { it.isNotBlank() }
             if (targetDesktopId != null && ::instanceStore.isInitialized) {
                 intent.removeExtra("qa_open_desktop_instance_id")
                 if (DesktopEntryPolicy.isQaDesktopEntryEnabled()) {
@@ -1962,8 +1976,7 @@ class MainActivity : AppCompatActivity() {
         }
         // UI3-12：Oe3 恢复 action_launch_instance_id（旧壳同语义：读实例并直接
         // 启动）；instanceStore 未初始化的守卫保留，避免装配槽未就绪时崩溃。
-        val targetLaunchId = intent?.getStringExtra("action_launch_instance_id")
-            ?.takeIf { it.isNotBlank() }
+        val targetLaunchId = FlutterShellConfig.directLaunchInstanceId(intent)
             ?: pendingDirectLaunchInstanceId?.takeIf { it.isNotBlank() }
         if (targetLaunchId != null && ::instanceStore.isInitialized) {
             intent?.removeExtra("action_launch_instance_id")
@@ -2180,6 +2193,7 @@ class MainActivity : AppCompatActivity() {
             outState.putBundle(STATE_WIZARD_DRAFT, draft)
         }
         outState.putBoolean(STATE_DIRECT_LAUNCH_ACTIVE, directLaunchActive)
+        outState.putBoolean(STATE_LAUNCH_ONLY, launchOnly)
         pendingDirectLaunchInstanceId?.let {
             outState.putString(STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID, it)
         }
