@@ -1,0 +1,264 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../core/overlays/optical_overlays.dart';
+import '../../core/surfaces/optical_page_bar.dart';
+import '../../core/surfaces/optical_surface_card.dart';
+import '../../core/theme/optical_tokens.dart';
+import '../workstation/workstation_view_model.dart';
+
+/// Guest-owned jobs outlive the page. Only observe them while it is visible.
+class DockerEngineCard extends StatefulWidget {
+  const DockerEngineCard({
+    super.key,
+    required this.viewModel,
+    required this.instanceId,
+    required this.instanceName,
+  });
+
+  final WorkstationViewModel viewModel;
+  final String instanceId;
+  final String instanceName;
+
+  @override
+  State<DockerEngineCard> createState() => _DockerEngineCardState();
+}
+
+class _DockerEngineCardState extends State<DockerEngineCard>
+    with WidgetsBindingObserver {
+  DockerEngineSnapshot? _status;
+  Timer? _poll;
+  bool _visible = true;
+  DockerEngineAction? _sending;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _request(DockerEngineAction.status);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _visible = state == AppLifecycleState.resumed;
+    _poll?.cancel();
+    if (_visible) _request(DockerEngineAction.status);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _request(DockerEngineAction action) async {
+    if (_sending != null || !_visible) return;
+    final reading = action == DockerEngineAction.status;
+    final generation = reading ? null : _status?.sessionGeneration;
+    if (!reading && generation == null) return;
+    _poll?.cancel();
+    setState(() => _sending = action);
+    DockerEngineSnapshot result;
+    try {
+      result = await widget.viewModel.dockerEngine(
+        widget.instanceId,
+        action,
+        generation,
+      );
+      if (result.instanceId != widget.instanceId ||
+          (generation != null &&
+              result.sessionGeneration != null &&
+              result.sessionGeneration != generation)) {
+        throw StateError('Mismatched Docker session');
+      }
+    } catch (_) {
+      result = DockerEngineSnapshot(
+        instanceId: widget.instanceId,
+        state: 'unavailable',
+        installed: false,
+        message: '未能确认所选实例的 Docker 状态，请刷新后再操作。',
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _sending = null;
+      _status = result;
+    });
+    if (_visible && result.inProgress) {
+      _poll = Timer(
+        const Duration(milliseconds: 2500),
+        () => _request(DockerEngineAction.status),
+      );
+    }
+  }
+
+  Future<void> _act(DockerEngineAction action) async {
+    final before = _status;
+    if (action == DockerEngineAction.install ||
+        action == DockerEngineAction.stop) {
+      final install = action == DockerEngineAction.install;
+      final confirmed = await OpticalConfirmDialog.show(
+        context,
+        title: install ? '安装 Docker Engine' : '停止 Docker Engine',
+        message: install
+            ? '将在 ${widget.instanceName} 内联网安装软件包。请至少留出 1500 MiB 可用磁盘空间。'
+            : '将停止 ${widget.instanceName} 内的 Docker 服务，正在运行的容器可能中断。',
+        confirmLabel: install ? '安装' : '停止',
+        destructive: !install,
+      );
+      if (!mounted || confirmed == null || !identical(before, _status)) return;
+    }
+    await _request(action);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final status = _status;
+    final controls = status?.sessionGeneration != null;
+    final canCancel =
+        status != null &&
+        status.inProgress &&
+        status.phase != 'cancelling' &&
+        status.phase != 'stop';
+    final idle = status != null && !status.inProgress;
+    final failed = status?.state == 'failed';
+    final pending = switch (_sending) {
+      DockerEngineAction.install => '正在提交安装请求…',
+      DockerEngineAction.start => '正在提交启动请求…',
+      DockerEngineAction.stop => '正在提交停止请求…',
+      DockerEngineAction.cancel => '正在提交取消请求…',
+      _ => null,
+    };
+    Widget button(
+      DockerEngineAction action,
+      String text, {
+      bool primary = false,
+    }) {
+      final key = ValueKey('docker_${action.name}_btn');
+      final tap = _sending != null ? null : () => _act(action);
+      return ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: primary
+            ? FilledButton(key: key, onPressed: tap, child: Text(text))
+            : OutlinedButton(key: key, onPressed: tap, child: Text(text)),
+      );
+    }
+
+    return OpticalSurfaceCard(
+      key: const ValueKey('guest_docker_panel'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const OpticalSectionHeading(
+            icon: Icons.layers_outlined,
+            title: 'Docker Engine',
+          ),
+          const SizedBox(height: 8),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              pending ?? status?.description ?? '正在查询 Docker 状态…',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: failed && pending == null
+                    ? theme.statusError
+                    : theme.text,
+              ),
+            ),
+          ),
+          if (status?.engineVersion case final version?) ...[
+            const SizedBox(height: 4),
+            Text(
+              'docker.io $version',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: theme.textDim),
+            ),
+          ],
+          if (status != null && status.state != 'unsupported') ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (controls && idle && (!status.installed || failed))
+                  button(
+                    DockerEngineAction.install,
+                    failed ? '重试安装' : '安装',
+                    primary: !status.installed,
+                  ),
+                if (controls &&
+                    idle &&
+                    status.installed &&
+                    status.state != 'ready')
+                  button(DockerEngineAction.start, '启动', primary: true),
+                if (controls &&
+                    idle &&
+                    status.installed &&
+                    (status.state == 'ready' || failed))
+                  button(DockerEngineAction.stop, '停止'),
+                if (controls && canCancel)
+                  button(DockerEngineAction.cancel, '取消任务'),
+                button(DockerEngineAction.status, '刷新状态'),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+extension on DockerEngineSnapshot {
+  bool get inProgress =>
+      state == 'installing' ||
+      state == 'starting' ||
+      (state == 'cancelled' && phase == 'cancelling');
+
+  String get description {
+    if (message != null) return message!;
+    if (inProgress) {
+      return switch (phase) {
+        'cancelling' => '正在取消任务…',
+        'stop' => '正在停止 Docker 服务…',
+        'waiting-for-base' => '正在等待 Linux 基础环境就绪…',
+        'package-index' => '正在更新软件源索引…',
+        'packages' => '正在下载并安装软件包…',
+        'configuration' => '正在配置 Docker 服务…',
+        'docker-daemon' => '正在检查 Docker 守护进程…',
+        'container-run' => '正在验证容器启动…',
+        'container-dns-tls' => '正在验证容器网络…',
+        'container-volume' => '正在验证容器数据卷…',
+        'container-port' => '正在验证容器端口…',
+        _ => state == 'installing' ? '正在安装 Docker Engine…' : '正在启动 Docker 服务…',
+      };
+    }
+    return switch (state) {
+      'planned' => '尚未安装。安装后可在此实例中启动 Docker 服务。',
+      'installed' => '${phase == 'stopped' ? '服务已停止' : '已安装'}。启动时会联网验证容器运行环境。',
+      'ready' => '服务运行中，已通过容器运行验证。',
+      'cancelled' => '任务已取消。',
+      'failed' => '$_failureHint（${reason ?? 'unknown'}）',
+      _ => '状态未确认，请刷新后再操作。',
+    };
+  }
+
+  String get _failureHint => switch (reason) {
+    'interrupted' => '上次任务中断，请重试安装',
+    'busy' => '另一个安装任务正在运行，请稍后刷新',
+    'disk-full' => '可用磁盘空间不足，请清理后重试',
+    'package-index-failed' || 'package-install-failed' => '软件包获取失败，请检查实例网络和软件源',
+    'ordinary-user-action-required' ||
+    'ordinary-user-missing' ||
+    'unsafe-instance-identity' ||
+    'unsafe-ordinary-user' ||
+    'profile-identity-action-required' => '请先在终端配置实例的普通 Linux 用户',
+    'docker-daemon-unavailable' => 'Docker 守护进程未就绪',
+    'container-run-failed' => '容器启动验证失败，请检查实例能否下载镜像',
+    'container-network-failed' => '容器网络验证失败',
+    _ => 'Docker 任务失败',
+  };
+}

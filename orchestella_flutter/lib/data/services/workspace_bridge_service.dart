@@ -119,6 +119,12 @@ abstract class WorkspaceBridgeService {
 
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId);
 
+  Future<DockerEngineSnapshot> dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  );
+
   Future<List<CompatSectionData>> getCompatExplanations();
 
   Future<AppAboutInfoData> getAppAboutInfo();
@@ -420,6 +426,13 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   @override
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
       _hostApi.getGuestFeatures(instanceId);
+
+  @override
+  Future<DockerEngineSnapshot> dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  ) => _hostApi.dockerEngine(instanceId, action, sessionGeneration);
 
   @override
   Future<List<CompatSectionData>> getCompatExplanations() =>

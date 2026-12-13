@@ -11,6 +11,7 @@ import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
+import 'docker_engine_card.dart';
 
 /// Phase 2 Stage 2C — Guest Features Screen replacing `GuestFeaturesActivity`.
 class GuestFeaturesScreen extends StatefulWidget {
@@ -118,6 +119,15 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                 children: [
                                   if (_feedback != null) ...[
                                     OpticalInfoBanner(message: _feedback!),
+                                    const SizedBox(height: 12),
+                                  ],
+                                  if (data.instanceId != null) ...[
+                                    DockerEngineCard(
+                                      key: ValueKey(data.instanceId),
+                                      viewModel: widget.viewModel,
+                                      instanceId: data.instanceId!,
+                                      instanceName: data.instanceName,
+                                    ),
                                     const SizedBox(height: 12),
                                   ],
                                   OpticalSurfaceCard(

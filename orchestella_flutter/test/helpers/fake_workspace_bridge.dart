@@ -1452,6 +1452,18 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   );
 
   @override
+  Future<DockerEngineSnapshot> dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  ) async => DockerEngineSnapshot(
+    instanceId: instanceId,
+    state: 'unsupported',
+    installed: false,
+    message: '此实例不支持 Docker Engine。',
+  );
+
+  @override
   Future<List<CompatSectionData>> getCompatExplanations() async => [
     CompatSectionData(
       title: '为什么部分设备无法开启 pVM / AVF 硬件虚拟化？',

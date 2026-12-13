@@ -165,6 +165,11 @@ interface WorkspaceHostPort {
         desktopDisabledReason = "公开构建默认采用纯终端工作流，图形桌面入口受策略门控。",
         features = emptyList(),
     )
+    fun dockerEngine(
+        instanceId: String,
+        action: DockerEngineAction,
+        sessionGeneration: String?,
+    ): DockerEngineSnapshot = DockerEngineSnapshot(instanceId, "unsupported", false, message = "此设备未提供 Docker 管理。")
     fun readCompatExplanations(): List<CompatSectionData> = emptyList()
     fun readAppAboutInfo(): AppAboutInfoData = AppAboutInfoData(
         appName = "Orchestella",
@@ -1059,6 +1064,12 @@ class FlutterWorkspaceController(
 
     override fun getGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData =
         hostPort.readGuestFeatures(instanceId ?: settingsManager.lastActiveInstanceId)
+
+    override fun dockerEngine(
+        instanceId: String,
+        action: DockerEngineAction,
+        sessionGeneration: String?,
+    ): DockerEngineSnapshot = hostPort.dockerEngine(instanceId, action, sessionGeneration)
 
     override fun getCompatExplanations(): List<CompatSectionData> =
         hostPort.readCompatExplanations()
