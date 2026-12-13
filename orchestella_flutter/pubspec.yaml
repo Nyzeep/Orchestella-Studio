@@ -50,6 +50,11 @@ flutter:
     - assets/images/
     - assets/licenses/prism_ui-NOTICE.txt
     - assets/licenses/prism_ui-THIRD-PARTY.txt
+    - assets/licenses/JetBrainsMono-OFL-1.1.txt
+  fonts:
+    - family: JetBrains Mono NL
+      fonts:
+        - asset: assets/fonts/jetbrains_mono_regular.ttf
 
   # This section identifies your Flutter project as a module meant for
   # embedding in a native host app.  These identifiers should _not_ ordinarily

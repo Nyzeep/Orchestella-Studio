@@ -1845,6 +1845,10 @@ class ThemeTokens {
     required this.customSlots,
     required this.ansiColors,
     this.telemetryGlowArgb,
+    this.terminalFontSizeSp,
+    this.terminalLetterSpacingEm,
+    this.terminalLineSpacingPx,
+    this.terminalBackgroundFilePath,
   });
 
   String themeId;
@@ -1907,6 +1911,14 @@ class ThemeTokens {
 
   int? telemetryGlowArgb;
 
+  int? terminalFontSizeSp;
+
+  double? terminalLetterSpacingEm;
+
+  double? terminalLineSpacingPx;
+
+  String? terminalBackgroundFilePath;
+
   List<Object?> _toList() {
     return <Object?>[
       themeId,
@@ -1939,6 +1951,10 @@ class ThemeTokens {
       customSlots,
       ansiColors,
       telemetryGlowArgb,
+      terminalFontSizeSp,
+      terminalLetterSpacingEm,
+      terminalLineSpacingPx,
+      terminalBackgroundFilePath,
     ];
   }
 
@@ -1979,6 +1995,10 @@ class ThemeTokens {
       customSlots: (result[27] as List<Object?>?)!.cast<CustomThemeSlotData?>(),
       ansiColors: (result[28] as List<Object?>?)!.cast<int>(),
       telemetryGlowArgb: result[29] as int?,
+      terminalFontSizeSp: result[30] as int?,
+      terminalLetterSpacingEm: result[31] as double?,
+      terminalLineSpacingPx: result[32] as double?,
+      terminalBackgroundFilePath: result[33] as String?,
     );
   }
 

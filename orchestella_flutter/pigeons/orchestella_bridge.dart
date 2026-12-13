@@ -596,6 +596,10 @@ class ThemeTokens {
     required this.customSlots,
     required this.ansiColors,
     this.telemetryGlowArgb,
+    this.terminalFontSizeSp,
+    this.terminalLetterSpacingEm,
+    this.terminalLineSpacingPx,
+    this.terminalBackgroundFilePath,
   });
 
   final String themeId;
@@ -629,6 +633,11 @@ class ThemeTokens {
   final List<CustomThemeSlotData?> customSlots;
   final List<int> ansiColors;
   final int? telemetryGlowArgb;
+  // Native terminal preferences and the resolved cache path (override wins).
+  final int? terminalFontSizeSp;
+  final double? terminalLetterSpacingEm;
+  final double? terminalLineSpacingPx;
+  final String? terminalBackgroundFilePath;
 }
 
 class HostCapabilities {

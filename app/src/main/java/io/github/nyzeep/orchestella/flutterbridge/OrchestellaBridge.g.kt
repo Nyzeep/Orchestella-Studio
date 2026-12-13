@@ -1314,7 +1314,11 @@ data class ThemeTokens (
   val cursorBlink: Boolean,
   val customSlots: List<CustomThemeSlotData?>,
   val ansiColors: List<Long>,
-  val telemetryGlowArgb: Long? = null
+  val telemetryGlowArgb: Long? = null,
+  val terminalFontSizeSp: Long? = null,
+  val terminalLetterSpacingEm: Double? = null,
+  val terminalLineSpacingPx: Double? = null,
+  val terminalBackgroundFilePath: String? = null
 )
  {
   companion object {
@@ -1349,7 +1353,11 @@ data class ThemeTokens (
       val customSlots = pigeonVar_list[27] as List<CustomThemeSlotData?>
       val ansiColors = pigeonVar_list[28] as List<Long>
       val telemetryGlowArgb = pigeonVar_list[29] as Long?
-      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors, telemetryGlowArgb)
+      val terminalFontSizeSp = pigeonVar_list[30] as Long?
+      val terminalLetterSpacingEm = pigeonVar_list[31] as Double?
+      val terminalLineSpacingPx = pigeonVar_list[32] as Double?
+      val terminalBackgroundFilePath = pigeonVar_list[33] as String?
+      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors, telemetryGlowArgb, terminalFontSizeSp, terminalLetterSpacingEm, terminalLineSpacingPx, terminalBackgroundFilePath)
     }
   }
   fun toList(): List<Any?> {
@@ -1384,6 +1392,10 @@ data class ThemeTokens (
       customSlots,
       ansiColors,
       telemetryGlowArgb,
+      terminalFontSizeSp,
+      terminalLetterSpacingEm,
+      terminalLineSpacingPx,
+      terminalBackgroundFilePath,
     )
   }
   override fun equals(other: Any?): Boolean {

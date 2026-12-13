@@ -64,6 +64,64 @@ void main() {
     await ensureReadableTestFonts();
   });
 
+  testWidgets('Studio preview reset confirms locally and preserves on cancel', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(412, 892));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = FakeWorkspaceBridgeService(
+      initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+    );
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    Finder by(String key) => find.byKey(ValueKey(key));
+
+    await tester.tap(by('workstation_theme_studio_btn'));
+    await tester.pumpAndSettle();
+    await tester.tap(by('studio_tab_material'));
+    await tester.pumpAndSettle();
+
+    final snapshot = bridge.currentSnapshot;
+    final preview = by('studio_interactive_controls_preview');
+    final slider = by('studio_preview_slider');
+    final sampleSwitch = by('studio_preview_switch');
+    final reset = by('studio_preview_button');
+    Finder inPreview(String value) =>
+        find.descendant(of: preview, matching: find.text(value));
+
+    await _revealStudioItem(tester, slider);
+    expect(inPreview('54%'), findsOneWidget);
+    expect(tester.widget<prism.Switch>(sampleSwitch).value, isTrue);
+    await tester.tap(sampleSwitch);
+    await tester.tapAt(tester.getTopRight(slider) + const Offset(-18, 24));
+    await tester.pumpAndSettle();
+    expect(inPreview('54%'), findsNothing);
+    expect(tester.widget<prism.Switch>(sampleSwitch).value, isFalse);
+
+    Future<void> openReset() async {
+      await tester.tap(reset);
+      await tester.pumpAndSettle();
+      expect(find.byType(prism.AlertDialog), findsOneWidget);
+      expect(find.text('重置示例控件？'), findsOneWidget);
+    }
+
+    await openReset();
+    await tester.tap(by('confirm_dialog_cancel_btn'));
+    await tester.pumpAndSettle();
+    expect(inPreview('已取消，保留当前示例'), findsOneWidget);
+    expect(inPreview('54%'), findsNothing);
+    expect(tester.widget<prism.Switch>(sampleSwitch).value, isFalse);
+
+    await openReset();
+    await tester.tap(by('confirm_dialog_confirm_btn'));
+    await tester.pumpAndSettle();
+    expect(find.byType(prism.AlertDialog), findsNothing);
+    expect(inPreview('示例已重置'), findsOneWidget);
+    expect(inPreview('54%'), findsOneWidget);
+    expect(tester.widget<prism.Switch>(sampleSwitch).value, isTrue);
+    expect(bridge.currentSnapshot, same(snapshot));
+  });
+
   testWidgets(
     'material preferences survive reopening the workspace and use different render paths',
     (tester) async {
@@ -543,14 +601,18 @@ void main() {
         await tester.pumpAndSettle();
         expect(bridge.currentSnapshot.theme.glassTier, GlassTierValue.full);
 
-        // Interactive button in Ref-05 preview responds live
+        // The preview opens the actual Prism confirmation component.
         await tester.ensureVisible(
           find.byKey(const ValueKey('studio_preview_button')),
         );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('studio_preview_button')));
-        await tester.pump();
-        expect(find.text('按钮 · 1'), findsOneWidget);
+        await tester.pumpAndSettle();
+        expect(find.byType(prism.AlertDialog), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('confirm_dialog_cancel_btn')),
+        );
+        await tester.pumpAndSettle();
 
         // Scroll back to top and verify Export JSON dialog
         await tester.drag(

@@ -772,9 +772,7 @@ public class TerminalActivity extends ComponentActivity {
 
     /** A terminal-specific pick wins, otherwise inherit the studio wallpaper without copying either preference. */
     static String terminalWallpaper(ThemeStore store) {
-        String override = store.terminalBackgroundUri();
-        String uri = override != null ? override : store.backgroundUri();
-        return uri != null && uri.startsWith("content://") ? uri : null;
+        return store.resolvedTerminalWallpaperUri();
     }
 
     private void applyTerminalBackground(ThemeStore store, AppTheme theme) {
