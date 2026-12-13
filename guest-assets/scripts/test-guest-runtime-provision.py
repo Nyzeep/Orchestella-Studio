@@ -1133,7 +1133,7 @@ printf 'repaired\\n' >> "$ORCHESTELLA_PROVISION_ROOT/sysusers-calls"
 [ ! -f "$ORCHESTELLA_PROVISION_ROOT/sysusers-failed" ] || exit 15
 printf 'sshd:x:211:65534:sshd user:/run/sshd:/usr/sbin/nologin\\n' >> "$ORCHESTELLA_PROVISION_ROOT/etc/passwd"
 """)
-write(root / "etc/passwd", "other:x:300:300:other:/home/other:/bin/sh\n")
+write(root / "etc/passwd", "other:x:300:300:other:/nonexistent:/bin/sh\n")
 write(root / "usr/lib/sysusers.d/openssh-server.conf", 'u sshd -:nogroup "sshd user" /run/sshd\n')
 write(root / "etc/ssh/sshd_config", "# private user config\nPasswordAuthentication no\n")
 vendor_config = root / "etc/ssh/sshd_config"
