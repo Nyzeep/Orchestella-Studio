@@ -367,6 +367,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
             textDimArgb: slot.textDimArgb,
             terminalBgArgb: slot.terminalBgArgb,
             terminalFgArgb: slot.terminalFgArgb,
+            telemetryGlowArgb: cur.telemetryGlowArgb,
             customAccentArgb: null,
             customTextArgb: null,
             backgroundUri: cur.backgroundUri,
@@ -391,6 +392,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         pureBlack: cur.pureBlack && preset.isDark,
         glassTier: cur.glassTier,
         glassMode: cur.glassMode,
+        telemetryGlowArgb: cur.telemetryGlowArgb,
         surfaceOpacityPercent: cur.surfaceOpacityPercent,
         cornerRadiusDp: cur.cornerRadiusDp,
         fontChoice: cur.fontChoice,
@@ -422,6 +424,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         glassTier: cur.glassTier,
         glassMode: cur.glassMode,
         customAccentArgb: cur.customAccentArgb,
+        telemetryGlowArgb: cur.telemetryGlowArgb,
         surfaceOpacityPercent: cur.surfaceOpacityPercent,
         cornerRadiusDp: cur.cornerRadiusDp,
         fontChoice: cur.fontChoice,
@@ -463,6 +466,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         glassTier: cur.glassTier,
         glassMode: cur.glassMode,
         customAccentArgb: cur.customAccentArgb,
+        telemetryGlowArgb: cur.telemetryGlowArgb,
         surfaceOpacityPercent: cur.surfaceOpacityPercent,
         cornerRadiusDp: cur.cornerRadiusDp,
         fontChoice: cur.fontChoice,
@@ -489,6 +493,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         glassTier: cur.glassTier,
         glassMode: cur.glassMode,
         customAccentArgb: argb,
+        telemetryGlowArgb: cur.telemetryGlowArgb,
         surfaceOpacityPercent: cur.surfaceOpacityPercent,
         cornerRadiusDp: cur.cornerRadiusDp,
         fontChoice: cur.fontChoice,
@@ -498,6 +503,18 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         cursorBlink: cur.cursorBlink,
         customSlots: cur.customSlots,
       ),
+    );
+    return _snapshot;
+  }
+
+  final telemetryGlowCalls = <int?>[];
+
+  @override
+  Future<WorkspaceSnapshot> setTelemetryGlow(int? argb) async {
+    telemetryGlowCalls.add(argb);
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: _copyTheme(_snapshot.theme, telemetryGlow: (argb,)),
     );
     return _snapshot;
   }
@@ -1512,6 +1529,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
 
 ThemeTokens _copyTheme(
   ThemeTokens src, {
+  (int?,)? telemetryGlow,
   GlassModeValue? glassMode,
   GlassTierValue? glassTier,
   int? surfaceOpacityPercent,
@@ -1547,6 +1565,9 @@ ThemeTokens _copyTheme(
     textDimArgb: src.textDimArgb,
     terminalBgArgb: src.terminalBgArgb,
     terminalFgArgb: src.terminalFgArgb,
+    telemetryGlowArgb: telemetryGlow == null
+        ? src.telemetryGlowArgb
+        : telemetryGlow.$1,
     customAccentArgb: src.customAccentArgb,
     customTextArgb: src.customTextArgb,
     backgroundUri: clearBackgroundUri
@@ -1593,6 +1614,7 @@ ThemeTokens buildThemeTokens({
   GlassTierValue glassTier = GlassTierValue.full,
   GlassModeValue glassMode = GlassModeValue.always,
   int? customAccentArgb,
+  int? telemetryGlowArgb,
   int surfaceOpacityPercent = 100,
   int cornerRadiusDp = 18,
   String fontChoice = 'system',
@@ -1645,6 +1667,7 @@ ThemeTokens buildThemeTokens({
     terminalBgArgb: preset.terminalBgArgb,
     terminalFgArgb: preset.terminalFgArgb,
     customAccentArgb: customAccentArgb,
+    telemetryGlowArgb: telemetryGlowArgb,
     backgroundUri: backgroundUri,
     backgroundFilePath: backgroundFilePath,
     terminalScrimAlpha: terminalScrimAlpha,

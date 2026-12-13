@@ -234,6 +234,18 @@ class WorkspaceRepository extends ChangeNotifier {
     }
   }
 
+  Future<bool> setTelemetryGlow(int? argb) async {
+    try {
+      final snap = await _bridge.setTelemetryGlow(argb);
+      _applySnapshot(snap);
+      return true;
+    } catch (e) {
+      _connectionError = '更新遥测发光色失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
   Future<void> setSurfaceOpacityPercent(int percent) async {
     try {
       final snap = await _bridge.setSurfaceOpacityPercent(percent);

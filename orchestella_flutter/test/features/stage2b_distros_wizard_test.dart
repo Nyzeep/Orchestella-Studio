@@ -39,7 +39,7 @@ void main() {
           findsOneWidget,
         );
         Finder cell(int i) => workspaceTarget('catalog_image_$i');
-        final accent = OpticalTheme.of(tester.element(dial)).positive;
+        final accent = OpticalTheme.of(tester.element(dial)).telemetryGlow;
         for (var i = 0; i < total; i++) {
           final decoration =
               tester.widget<DecoratedBox>(cell(i)).decoration as BoxDecoration;

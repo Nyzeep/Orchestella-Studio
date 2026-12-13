@@ -137,7 +137,7 @@ class _ResourceActivityState extends State<ResourceActivity> {
                     painter: _ActivityPainter(
                       samples: recent,
                       ink: theme.text,
-                      tint: theme.signal,
+                      tint: theme.telemetryGlow,
                       bars: true,
                       glow: !OpticalTheme.plainSurfacesOf(context),
                     ),
@@ -189,7 +189,7 @@ class _ResourceActivityState extends State<ResourceActivity> {
                 ),
                 painter: _ActivityPainter(
                   ink: theme.text,
-                  tint: theme.signal,
+                  tint: theme.telemetryGlow,
                   samples: _timeline ? samples : const [],
                   capacity: _timeline ? null : current,
                 ),

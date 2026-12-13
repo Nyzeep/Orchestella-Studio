@@ -7,7 +7,7 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 
 /**
  * Versioned JSON export/import codec backed strictly by Android [ThemeStore]
- * (all 50 flattened keys: 20 top-level settings + 3 custom slots x 10 fields).
+ * (all 51 flattened keys: 21 top-level settings + 3 custom slots x 10 fields).
  *
  * Uses a self-contained pure-Kotlin RFC 8259 JSON serializer/parser so it runs
  * identically in Android runtime and pure-JVM unit tests without depending on
@@ -40,6 +40,7 @@ object ThemeJsonCodec {
             ThemeStore.KEY_TERMINAL_LETTER_SPACING to store.terminalLetterSpacingEm().toDouble(),
             ThemeStore.KEY_TERMINAL_LINE_SPACING to store.terminalLineSpacingPx().toDouble(),
             ThemeStore.KEY_CUSTOM_ACCENT to store.customAccent(),
+            ThemeStore.KEY_TELEMETRY_GLOW to store.telemetryGlow(),
             ThemeStore.KEY_CUSTOM_TEXT to store.customText(),
             ThemeStore.KEY_BACKGROUND_URI to store.backgroundUri(),
             ThemeStore.KEY_TERMINAL_BACKGROUND_URI to store.terminalBackgroundUri(),
@@ -186,6 +187,17 @@ object ThemeJsonCodec {
             val accent = (root[ThemeStore.KEY_CUSTOM_ACCENT] as? Number)?.toInt()
             store.setCustomAccent(accent)
             if (accent != null) restoredKeys++
+        }
+        // Absent in older/partial imports: keep the local override. Explicit
+        // null represents follow-accent, not a transparent color.
+        if (root.containsKey(ThemeStore.KEY_TELEMETRY_GLOW)) {
+            when (val glow = root[ThemeStore.KEY_TELEMETRY_GLOW]) {
+                null -> { store.setTelemetryGlow(null); restoredKeys++ }
+                is Long -> if (glow in Int.MIN_VALUE.toLong()..0xFFFFFFFFL) {
+                    store.setTelemetryGlow(glow.toInt())
+                    restoredKeys++
+                }
+            }
         }
         if (root.containsKey(ThemeStore.KEY_CUSTOM_TEXT)) {
             val text = (root[ThemeStore.KEY_CUSTOM_TEXT] as? Number)?.toInt()

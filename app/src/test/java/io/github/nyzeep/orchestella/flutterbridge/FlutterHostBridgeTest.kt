@@ -298,6 +298,41 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun telemetryGlowBridgePersistsIndependentlyAndRoundTripsThroughThemeJson() {
+        val prefs = InMemorySharedPreferences()
+        val store = ThemeStore(prefs)
+        val controller = FlutterWorkspaceController(
+            FakeHostPort(),
+            SettingsManager(InMemorySharedPreferences()),
+            store,
+        )
+        assertNull(controller.getWorkspaceSnapshot().theme.telemetryGlowArgb)
+
+        val chosen = controller.setTelemetryGlow(0x0079C6D4)
+        val opaque = 0xFF79C6D4L
+        assertEquals(opaque, chosen.theme.telemetryGlowArgb)
+        assertEquals(opaque.toInt(), ThemeStore(prefs).telemetryGlow())
+        assertEquals(opaque, controller.setThemeId("mascot-light").theme.telemetryGlowArgb)
+        assertNull(controller.getWorkspaceSnapshot().theme.customAccentArgb)
+
+        val target = ThemeStore(InMemorySharedPreferences())
+        assertTrue(ThemeJsonCodec.importJson(target, ThemeJsonCodec.exportJson(store)).applied)
+        assertEquals(opaque.toInt(), target.telemetryGlow())
+
+        val oldExport = """{"schemaVersion":1,"theme_id":"mascot-dark"}"""
+        assertTrue(ThemeJsonCodec.importJson(target, oldExport).applied)
+        assertEquals(opaque.toInt(), target.telemetryGlow())
+        val malformedGlow = """{"schemaVersion":1,"telemetry_glow":"not a color"}"""
+        assertTrue(ThemeJsonCodec.importJson(target, malformedGlow).applied)
+        assertEquals(opaque.toInt(), target.telemetryGlow())
+
+        assertNull(controller.setTelemetryGlow(null).theme.telemetryGlowArgb)
+        assertNull(ThemeStore(prefs).telemetryGlow())
+        assertTrue(ThemeJsonCodec.importJson(target, ThemeJsonCodec.exportJson(store)).applied)
+        assertNull(target.telemetryGlow())
+    }
+
+    @Test
     fun malformedOrUnsafeThemeJsonIsRejectedWithoutMutatingStore() {
         val prefs = InMemorySharedPreferences()
         val store = ThemeStore(prefs)

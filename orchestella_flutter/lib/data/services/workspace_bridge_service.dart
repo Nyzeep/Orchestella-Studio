@@ -29,6 +29,7 @@ abstract class WorkspaceBridgeService {
   Future<WorkspaceSnapshot> setPureBlack(bool enabled);
 
   Future<WorkspaceSnapshot> setCustomAccent(int? argb);
+  Future<WorkspaceSnapshot> setTelemetryGlow(int? argb);
 
   Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent);
 
@@ -224,6 +225,10 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   @override
   Future<WorkspaceSnapshot> setCustomAccent(int? argb) =>
       _hostApi.setCustomAccent(argb);
+
+  @override
+  Future<WorkspaceSnapshot> setTelemetryGlow(int? argb) =>
+      _hostApi.setTelemetryGlow(argb);
 
   @override
   Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent) =>

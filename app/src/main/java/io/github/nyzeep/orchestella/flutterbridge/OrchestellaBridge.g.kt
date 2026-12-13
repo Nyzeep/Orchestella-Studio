@@ -1313,7 +1313,8 @@ data class ThemeTokens (
   val terminalScrimAlpha: Long,
   val cursorBlink: Boolean,
   val customSlots: List<CustomThemeSlotData?>,
-  val ansiColors: List<Long>
+  val ansiColors: List<Long>,
+  val telemetryGlowArgb: Long? = null
 )
  {
   companion object {
@@ -1347,7 +1348,8 @@ data class ThemeTokens (
       val cursorBlink = pigeonVar_list[26] as Boolean
       val customSlots = pigeonVar_list[27] as List<CustomThemeSlotData?>
       val ansiColors = pigeonVar_list[28] as List<Long>
-      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors)
+      val telemetryGlowArgb = pigeonVar_list[29] as Long?
+      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors, telemetryGlowArgb)
     }
   }
   fun toList(): List<Any?> {
@@ -1381,6 +1383,7 @@ data class ThemeTokens (
       cursorBlink,
       customSlots,
       ansiColors,
+      telemetryGlowArgb,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -2064,6 +2067,7 @@ interface OrchestellaHostApi {
   fun setGlassMode(mode: GlassModeValue): WorkspaceSnapshot
   fun setPureBlack(enabled: Boolean): WorkspaceSnapshot
   fun setCustomAccent(argb: Long?): WorkspaceSnapshot
+  fun setTelemetryGlow(argb: Long?): WorkspaceSnapshot
   fun setSurfaceOpacityPercent(percent: Long): WorkspaceSnapshot
   fun setCornerRadiusDp(dp: Long): WorkspaceSnapshot
   fun setFontChoice(choice: String): WorkspaceSnapshot
@@ -2324,6 +2328,23 @@ interface OrchestellaHostApi {
             val argbArg = args[0] as Long?
             val wrapped: List<Any?> = try {
               listOf(api.setCustomAccent(argbArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTelemetryGlow$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val argbArg = args[0] as Long?
+            val wrapped: List<Any?> = try {
+              listOf(api.setTelemetryGlow(argbArg))
             } catch (exception: Throwable) {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }

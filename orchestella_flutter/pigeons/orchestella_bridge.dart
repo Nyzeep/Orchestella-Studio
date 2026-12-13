@@ -595,6 +595,7 @@ class ThemeTokens {
     required this.cursorBlink,
     required this.customSlots,
     required this.ansiColors,
+    this.telemetryGlowArgb,
   });
 
   final String themeId;
@@ -627,6 +628,7 @@ class ThemeTokens {
   final bool cursorBlink;
   final List<CustomThemeSlotData?> customSlots;
   final List<int> ansiColors;
+  final int? telemetryGlowArgb;
 }
 
 class HostCapabilities {
@@ -780,6 +782,8 @@ abstract class OrchestellaHostApi {
 
   WorkspaceSnapshot setCustomAccent(int? argb);
 
+  WorkspaceSnapshot setTelemetryGlow(int? argb);
+
   WorkspaceSnapshot setSurfaceOpacityPercent(int percent);
 
   WorkspaceSnapshot setCornerRadiusDp(int dp);
@@ -850,7 +854,10 @@ abstract class OrchestellaHostApi {
   List<DistroCatalogEntryData> listDistroCatalog();
 
   @async
-  CreateInstanceResultData openNativeInstaller(String requestId, String distroId);
+  CreateInstanceResultData openNativeInstaller(
+    String requestId,
+    String distroId,
+  );
 
   // Historical API: unsupported by the host; unverified file input is not offered.
   CommandResult pickCustomRootfs();

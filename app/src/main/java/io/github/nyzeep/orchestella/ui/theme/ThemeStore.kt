@@ -180,6 +180,16 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
         }.apply()
     }
 
+    /** Null follows the active theme accent. An override survives preset changes. */
+    fun telemetryGlow(): Int? =
+        if (prefs.contains(KEY_TELEMETRY_GLOW)) prefs.getInt(KEY_TELEMETRY_GLOW, 0) else null
+
+    fun setTelemetryGlow(argb: Int?) {
+        prefs.edit().apply {
+            if (argb == null) remove(KEY_TELEMETRY_GLOW) else putInt(KEY_TELEMETRY_GLOW, argb or 0xFF000000.toInt())
+        }.apply()
+    }
+
     fun customText(): Int? =
         if (prefs.contains(KEY_CUSTOM_TEXT)) prefs.getInt(KEY_CUSTOM_TEXT, 0) else null
 
@@ -493,6 +503,7 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
         const val KEY_THEME_ID = "theme_id"
         const val KEY_THEME_MODE = "theme_mode"
         const val KEY_CUSTOM_ACCENT = "custom_accent"
+        const val KEY_TELEMETRY_GLOW = "telemetry_glow"
         const val KEY_CUSTOM_TEXT = "custom_text"
         const val KEY_BACKGROUND_URI = "background_uri"
         const val KEY_TERMINAL_FONT_SP = "terminal_font_sp"
