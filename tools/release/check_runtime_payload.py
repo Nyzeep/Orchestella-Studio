@@ -13,7 +13,8 @@ before QEMU is ever spawned.
 The payload is gitignored on purpose (132 MB binary, licensing), so a clean checkout —
 including CI — builds a package that cannot boot. This gate is the missing piece: it
 reads `assets/runtime-artifacts-v1.sha256` and proves, byte for byte, that the three
-runtime-critical entries are present in the APK. Run it before uploading anything.
+manifest-pinned entries are present in the APK. It also requires the packaged
+network gateway, which QEMU starts before booting the guest. Run it before uploading anything.
 
 Standard library only; no network.
 """
@@ -40,11 +41,9 @@ REQUIRED_ENTRIES: tuple[tuple[str, str], ...] = (
     ("lib/arm64-v8a/libdroidlayer_qemu.so", "lib/arm64-v8a/libdroidlayer_qemu.so"),
 )
 
-# Needed for port forwarding; the guest still boots without it, so it is reported as a
-# warning rather than a hard failure.
-AUXILIARY_ENTRIES: tuple[tuple[str, str], ...] = (
-    ("lib/arm64-v8a/libgvproxy.so", ""),
-)
+# QemuInstanceLauncher waits for this gateway before spawning QEMU. The gateway
+# is not pinned by the runtime digest manifest; refuse missing or empty APK entries.
+REQUIRED_GATEWAY_ENTRY = "lib/arm64-v8a/libgvproxy.so"
 
 
 @dataclass(frozen=True)
@@ -95,9 +94,13 @@ def check_apk(apk: Path, manifest: dict[str, str]) -> tuple[list[Problem], list[
                 problems.append(Problem(entry, f"no digest for {key!r} in the manifest"))
             elif actual != expected:
                 problems.append(Problem(entry, f"sha256 {actual[:16]}… != manifest {expected[:16]}…"))
-        for entry, _ in AUXILIARY_ENTRIES:
-            if sha256_of(archive, entry) is None:
-                warnings.append(Problem(entry, "missing from the APK (port forwarding will fail)"))
+        try:
+            gateway = archive.getinfo(REQUIRED_GATEWAY_ENTRY)
+        except KeyError:
+            problems.append(Problem(REQUIRED_GATEWAY_ENTRY, "missing from the APK (QEMU cannot start)"))
+        else:
+            if gateway.file_size == 0:
+                problems.append(Problem(REQUIRED_GATEWAY_ENTRY, "empty APK entry (QEMU cannot start)"))
     return problems, warnings
 
 
@@ -132,7 +135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     ok = not problems
     if ok:
-        print("PAYLOAD_GATE_OK kernel, initramfs and the QEMU native library are present and match the manifest")
+        print("PAYLOAD_GATE_OK kernel, initramfs and QEMU match the manifest; network gateway is present")
     else:
         print(
             "PAYLOAD_GATE_HINT the QEMU payload is gitignored, so a clean checkout cannot build a bootable APK. "
