@@ -22,6 +22,7 @@ class OpticalThemeData {
     required this.primaryContainer,
     required this.onPrimary,
     required this.accent,
+    required this.telemetryGlowSeed,
     required this.text,
     required this.textDim,
     required this.divider,
@@ -185,6 +186,7 @@ class OpticalThemeData {
       primaryContainer: primaryContainer,
       onPrimary: onPrimary,
       accent: accent,
+      telemetryGlowSeed: Color(tokens.telemetryGlowArgb ?? tokens.accentArgb),
       text: text,
       textDim: textDim,
       divider: text.withValues(alpha: isDark ? 0.12 : 0.10),
@@ -296,6 +298,16 @@ class OpticalThemeData {
   final Color primaryContainer;
   final Color onPrimary;
   final Color accent;
+
+  /// Decorative data marks, separate from actions and semantic states.
+  final Color telemetryGlowSeed;
+  late final Color telemetryGlow = Color(
+    OrchestellaColorMath.readableArgb(
+      telemetryGlowSeed.toARGB32(),
+      (isDark ? surfaceRaised : surfaceLow).toARGB32(),
+      minimum: 3,
+    ),
+  );
   final Color text;
   final Color textDim;
   final Color divider;
@@ -335,7 +347,7 @@ class OpticalThemeData {
       ? critical
       : fraction >= .75
       ? caution
-      : positive;
+      : telemetryGlow;
 
   late final Color _fieldLimit = [background, fieldStart, fieldEnd, fieldLight]
       .reduce(

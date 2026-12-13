@@ -13,6 +13,7 @@ import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
+import '../../core/surfaces/optical_dial.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_signature.dart';
@@ -47,6 +48,8 @@ class ThemeStudioScreen extends StatefulWidget {
 class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   late ThemeStudioTab _activeTab;
   final TextEditingController _hexController = TextEditingController();
+  final TextEditingController _glowHexController = TextEditingController();
+  bool _savingGlow = false;
   String? _statusMessage;
   bool _statusIsError = false;
 
@@ -59,6 +62,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   @override
   void dispose() {
     _hexController.dispose();
+    _glowHexController.dispose();
     super.dispose();
   }
 
@@ -525,6 +529,142 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     );
   }
 
+  Future<void> _saveGlow(int? argb) async {
+    if (_savingGlow) return;
+    setState(() => _savingGlow = true);
+    final saved = await widget.viewModel.setTelemetryGlow(argb);
+    if (!mounted) return;
+    setState(() => _savingGlow = false);
+    if (saved) _glowHexController.clear();
+    _setFeedback(
+      saved
+          ? argb == null
+                ? '遥测发光色已恢复跟随主题强调色'
+                : '已应用遥测发光色 ${_glowHex(argb)}'
+          : '遥测发光色未保存，请重试',
+      isError: !saved,
+    );
+  }
+
+  String _glowHex(int argb) =>
+      '#${(argb & 0xFFFFFF).toRadixString(16).toUpperCase().padLeft(6, '0')}';
+
+  Widget _buildGlowCard(OpticalThemeData theme, int? argb) {
+    void applyHex() {
+      final input = _glowHexController.text.trim();
+      if (!RegExp(r'^#?[0-9A-Fa-f]{6}$').hasMatch(input)) {
+        _setFeedback('请输入 6 位十六进制颜色，例如 #9B87C4', isError: true);
+        return;
+      }
+      _saveGlow(0xFF000000 | int.parse(input.replaceFirst('#', ''), radix: 16));
+    }
+
+    return OpticalSurfaceCard(
+      key: const ValueKey('telemetry_glow_card'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          _StudioLabel(
+            '遥测发光色',
+            style: (styles) => styles.titleSmall?.copyWith(
+              color: theme.text,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          _StudioLabel(
+            '用于资源图表、CPU 核心方格和容量条；不改变成功、警告和错误状态。',
+            style: (styles) => styles.bodySmall?.copyWith(color: theme.textDim),
+          ),
+          OpticalMeter(
+            key: const ValueKey('telemetry_glow_preview'),
+            label: '遥测发光色预览',
+            fraction: .58,
+            color: theme.telemetryGlow,
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              PreferenceChoice(
+                key: const ValueKey('telemetry_glow_follow'),
+                label: const Text('跟随主题强调色'),
+                selected: argb == null,
+                onSelected: _savingGlow || argb == null
+                    ? null
+                    : (_) => _saveGlow(null),
+              ),
+              _StudioLabel(
+                _glowHex(argb ?? theme.accent.toARGB32()),
+                style: (styles) => styles.labelMedium?.copyWith(
+                  color: theme.textDim,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ],
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final swatch in ThemeStudioConstants.accentSwatches)
+                _AccentSwatchButton(
+                  key: ValueKey(
+                    'telemetry_glow_swatch_${swatch.toRadixString(16)}',
+                  ),
+                  argb: swatch,
+                  selected: argb == swatch,
+                  telemetryGlow: true,
+                  onPressed: _savingGlow ? null : () => _saveGlow(swatch),
+                ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: MergeSemantics(
+                  child: Semantics(
+                    label: '遥测发光色，六位十六进制颜色',
+                    child: prism.TextField(
+                      key: const ValueKey('telemetry_glow_hex_input'),
+                      controller: _glowHexController,
+                      style: TextStyle(
+                        color: theme.text,
+                        fontFamily: 'monospace',
+                      ),
+                      decoration: prism.InputDecoration(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        hintText: '#9B87C4',
+                        hintStyle: TextStyle(color: theme.textDim),
+                        filled: true,
+                        fillColor: theme.surfaceRaised,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: prism.FilledButton(
+                  key: const ValueKey('telemetry_glow_hex_apply'),
+                  onPressed: _savingGlow ? null : applyHex,
+                  style: prism.ButtonStyle.from(
+                    backgroundColor: theme.primary,
+                    foregroundColor: theme.onPrimary,
+                  ),
+                  child: const Text('应用', semanticsLabel: '应用遥测发光色'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildAccentTab(
     OpticalThemeData theme,
     ThemeTokens? tokens,
@@ -748,6 +888,8 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ],
           ),
         ),
+        const SizedBox(height: 12),
+        _buildGlowCard(theme, tokens?.telemetryGlowArgb),
       ],
     );
   }
@@ -1190,11 +1332,13 @@ class _AccentSwatchButton extends StatelessWidget {
     required this.argb,
     required this.selected,
     required this.onPressed,
+    this.telemetryGlow = false,
   });
 
   final int argb;
   final bool selected;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
+  final bool telemetryGlow;
 
   static const _names = <int, (String, String)>{
     0xff9b87c4: ('灰紫色', 'Dusty lavender'),
@@ -1219,8 +1363,8 @@ class _AccentSwatchButton extends StatelessWidget {
         View.of(context).platformDispatcher.locale.languageCode == 'zh';
     final name = _names[argb] ?? ('自定义颜色', 'Custom color');
     final label = chinese
-        ? '强调色，${name.$1}，#$hex'
-        : 'Accent color, ${name.$2}, #$hex';
+        ? '${telemetryGlow ? '遥测发光色' : '强调色'}，${name.$1}，#$hex'
+        : '${telemetryGlow ? 'Telemetry glow' : 'Accent color'}, ${name.$2}, #$hex';
     return prism.IconButton(
       isSelected: selected,
       onPressed: onPressed,

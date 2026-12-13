@@ -145,19 +145,9 @@ class OpticalMeter extends StatelessWidget {
     final theme = OpticalTheme.of(context);
     final active = fraction.clamp(0.0, 1.0);
     final plain = OpticalTheme.plainSurfacesOf(context);
-    final start = color ?? theme.primary;
+    final start = color ?? theme.telemetryGlow;
     final end = plain ? start : Color.lerp(start, Colors.white, .22)!;
-    final origin = plain
-        ? start
-        : Color.lerp(
-            start,
-            active >= .90
-                ? theme.caution
-                : active >= .75
-                ? theme.positive
-                : const Color(0xff00ddbb),
-            .52,
-          )!;
+    final origin = plain ? start : Color.lerp(start, theme.surface, .25)!;
     final glass = OrchestellaGlassHost.admitsTrack(context);
     final light = theme.isDark && !theme.pureBlack && !plain;
     return Semantics(

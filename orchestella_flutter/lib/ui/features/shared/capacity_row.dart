@@ -35,7 +35,7 @@ class CapacityRow extends StatelessWidget {
     final type = Theme.of(context).textTheme;
     Color ink(Color c) => OpticalSurfaceCard.inkOnCard(context, c, hero: hero);
     final muted = ink(theme.textDim);
-    final accent = theme.positive;
+    final accent = theme.telemetryGlow;
     final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
     final caption = Row(
       mainAxisSize: MainAxisSize.min,
@@ -154,7 +154,7 @@ class UnitLightGrid extends StatelessWidget {
     if (count <= 0 || count > 512) return const SizedBox.shrink();
     final theme = OpticalTheme.of(context);
     final plain = OpticalTheme.plainSurfacesOf(context);
-    final color = assigned == null ? theme.signal : theme.positive;
+    final color = theme.telemetryGlow;
     final lit = BoxDecoration(
       color: color,
       borderRadius: BorderRadius.circular(2.5),

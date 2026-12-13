@@ -666,6 +666,9 @@ class WorkstationViewModel extends ChangeNotifier {
 
   Future<void> setCustomAccent(int? argb) => _repository.setCustomAccent(argb);
 
+  Future<bool> setTelemetryGlow(int? argb) =>
+      _repository.setTelemetryGlow(argb);
+
   Future<void> setSurfaceOpacityPercent(int percent) =>
       _repository.setSurfaceOpacityPercent(percent);
 

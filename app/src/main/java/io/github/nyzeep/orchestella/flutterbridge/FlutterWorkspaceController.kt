@@ -597,6 +597,11 @@ class FlutterWorkspaceController(
         return buildAndPublishSnapshot()
     }
 
+    override fun setTelemetryGlow(argb: Long?): WorkspaceSnapshot {
+        themeStore.setTelemetryGlow(argb?.toInt())
+        return buildAndPublishSnapshot()
+    }
+
     override fun setSurfaceOpacityPercent(percent: Long): WorkspaceSnapshot {
         themeStore.setUiSurfaceOpacityPercent(percent.toInt())
         return buildAndPublishSnapshot()
@@ -1269,6 +1274,7 @@ class FlutterWorkspaceController(
             textDimArgb = oe3.onSurfaceVariant.toLong() and 0xFFFFFFFFL,
             terminalBgArgb = appTheme.terminalBackground.toLong() and 0xFFFFFFFFL,
             terminalFgArgb = appTheme.terminalForeground.toLong() and 0xFFFFFFFFL,
+            telemetryGlowArgb = themeStore.telemetryGlow()?.let { it.toLong() and 0xFFFFFFFFL },
             customAccentArgb = themeStore.customAccent()?.let { it.toLong() and 0xFFFFFFFFL },
             customTextArgb = themeStore.customText()?.let { it.toLong() and 0xFFFFFFFFL },
             backgroundUri = bgUri,

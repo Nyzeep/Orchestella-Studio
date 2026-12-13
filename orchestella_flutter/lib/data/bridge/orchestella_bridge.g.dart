@@ -1844,6 +1844,7 @@ class ThemeTokens {
     required this.cursorBlink,
     required this.customSlots,
     required this.ansiColors,
+    this.telemetryGlowArgb,
   });
 
   String themeId;
@@ -1904,6 +1905,8 @@ class ThemeTokens {
 
   List<int> ansiColors;
 
+  int? telemetryGlowArgb;
+
   List<Object?> _toList() {
     return <Object?>[
       themeId,
@@ -1935,6 +1938,7 @@ class ThemeTokens {
       cursorBlink,
       customSlots,
       ansiColors,
+      telemetryGlowArgb,
     ];
   }
 
@@ -1974,6 +1978,7 @@ class ThemeTokens {
       cursorBlink: result[26]! as bool,
       customSlots: (result[27] as List<Object?>?)!.cast<CustomThemeSlotData?>(),
       ansiColors: (result[28] as List<Object?>?)!.cast<int>(),
+      telemetryGlowArgb: result[29] as int?,
     );
   }
 
@@ -3059,6 +3064,38 @@ class OrchestellaHostApi {
   Future<WorkspaceSnapshot> setCustomAccent(int? argb) async {
     final String pigeonVar_channelName =
         'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCustomAccent$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel =
+        BasicMessageChannel<Object?>(
+          pigeonVar_channelName,
+          pigeonChannelCodec,
+          binaryMessenger: pigeonVar_binaryMessenger,
+        );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
+      <Object?>[argb],
+    );
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setTelemetryGlow(int? argb) async {
+    final String pigeonVar_channelName =
+        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTelemetryGlow$pigeonVar_messageChannelSuffix';
     final BasicMessageChannel<Object?> pigeonVar_channel =
         BasicMessageChannel<Object?>(
           pigeonVar_channelName,

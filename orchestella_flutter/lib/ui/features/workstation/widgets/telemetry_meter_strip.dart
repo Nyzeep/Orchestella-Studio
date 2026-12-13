@@ -54,7 +54,7 @@ class TelemetryMeterStrip extends StatelessWidget {
             ? '未分配'
             : '未采样',
         value: cores > 0 ? '$cores 核' : '—',
-        color: theme.positive,
+        color: theme.telemetryGlow,
         semantics: cpu == null
             ? null
             : 'CPU 分配，当前实例 ${t.cpuAllocatedCores} 核，宿主共 $cores 核，非实时负载',
