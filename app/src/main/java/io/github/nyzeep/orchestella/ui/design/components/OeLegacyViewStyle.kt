@@ -6,8 +6,10 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.util.TypedValue
+import android.view.Gravity
 import android.widget.Button
 import android.widget.TextView
 import androidx.annotation.ColorInt
@@ -30,6 +32,7 @@ object OeLegacyViewStyle {
     enum class ButtonSize(@DimenRes internal val inset: Int, @DimenRes internal val radius: Int) {
         STANDARD(R.dimen.oe_btn_visual_inset, R.dimen.oe_btn_pill_radius),
         COMPACT(R.dimen.oe_btn_section_visual_inset, R.dimen.oe_corner_md),
+        TERMINAL(R.dimen.oe_btn_section_visual_inset, R.dimen.oe_btn_compact_pill_radius),
     }
 
     /**
@@ -80,6 +83,8 @@ object OeLegacyViewStyle {
     fun action(view: TextView, size: ButtonSize = ButtonSize.STANDARD) {
         text(view, OeTypeRole.BodyStrong)
         view.setAllCaps(false)
+        view.gravity = Gravity.CENTER
+        view.includeFontPadding = false
         val resources = view.resources
         val minTarget = resources.getDimensionPixelSize(R.dimen.oe_btn_h_secondary)
         val inset = resources.getDimensionPixelSize(size.inset)
@@ -90,6 +95,7 @@ object OeLegacyViewStyle {
 
         when (view) {
             is MaterialButton -> {
+                view.iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
                 view.insetTop = inset
                 view.insetBottom = inset
                 val radius = resources.getDimensionPixelSize(size.radius)
@@ -121,7 +127,31 @@ object OeLegacyViewStyle {
         paintNativeButton(view, size, fill, foreground, stroke)
     }
 
-    private fun paintNativeButton(view: Button, size: ButtonSize, fill: Int, foreground: Int, stroke: Int) {
+    /** A quiet 36dp face inside the existing 48dp terminal action target. */
+    @JvmStatic
+    @JvmOverloads
+    fun terminalAction(
+        view: Button,
+        chrome: TerminalChrome,
+        @ColorInt fill: Int,
+        @ColorInt ink: Int,
+        icon: Int = 0,
+        size: ButtonSize = ButtonSize.TERMINAL,
+    ) {
+        ThemeApplier.setRole(view, ThemeApplier.Role.PRESERVE)
+        paintNativeButton(view, size, fill, ink, Color.TRANSPARENT, chrome)
+        if (icon == 0) return
+        val mark = view.context.getDrawable(icon)?.mutate() ?: return
+        val iconSize = view.resources.getDimensionPixelSize(R.dimen.oe_btn_icon)
+        mark.setBounds(0, 0, iconSize, iconSize)
+        mark.setTintList(view.textColors)
+        view.compoundDrawablePadding = view.resources.getDimensionPixelSize(R.dimen.oe_space_xs)
+        view.setCompoundDrawablesRelative(mark, null, null, null)
+    }
+
+    private fun paintNativeButton(
+        view: Button, size: ButtonSize, fill: Int, foreground: Int, stroke: Int, chrome: TerminalChrome? = null,
+    ) {
         val normalInk = ThemeColors.readable(foreground, fill)
         val activeFill = ThemeColors.pressedFill(fill, normalInk)
         val activeInk = ThemeColors.readable(normalInk, activeFill)
@@ -133,10 +163,23 @@ object OeLegacyViewStyle {
             intArrayOf(),
         )
         val resources = view.resources
-        val face = GradientDrawable().apply {
-            cornerRadius = resources.getDimension(size.radius)
+        val radius = chrome?.radiusPx ?: resources.getDimension(size.radius)
+        val face = if (chrome?.isGlass == true) StateListDrawable().apply {
+            addState(states[1], chrome.surface(activeFill, radius, activeInk).apply { setStroke(0, Color.TRANSPARENT) })
+            addState(states[2], chrome.surface(activeFill, radius, activeInk).apply {
+                setStroke(resources.getDimensionPixelSize(R.dimen.oe_stroke_hairline), activeInk)
+            })
+            addState(states[3], chrome.surface(fill, radius, normalInk).apply { setStroke(0, Color.TRANSPARENT) })
+        } else GradientDrawable().apply {
+            cornerRadius = radius
             setColor(ColorStateList(states, intArrayOf(fill, activeFill, activeFill, fill)))
-            if (Color.alpha(stroke) > 0) {
+            if (chrome != null) {
+                val outline = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()),
+                    intArrayOf(normalInk, Color.TRANSPARENT),
+                )
+                setStroke(resources.getDimensionPixelSize(R.dimen.oe_stroke_hairline), outline)
+            } else if (Color.alpha(stroke) > 0) {
                 setStroke(resources.getDimensionPixelSize(R.dimen.oe_stroke_hairline), stroke)
             }
         }

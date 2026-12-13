@@ -231,6 +231,18 @@ object OeMotion {
      */
     const val NAV_PILL_SETTLE_MAX_VELOCITY_PX_PER_SEC = 8000f
 
+    // Wave 05 interaction physics: dedicated lens travel, shared page/sheet flow.
+    const val SHEET_RUBBER_BAND_FACTOR = 0.18f
+    const val SHEET_FLING_VELOCITY_THRESHOLD_DP = 125f
+    const val SHEET_PEEK_VISIBLE_FRACTION = 0.20f
+    const val HOLD_PREVIEW_SCALE = 1.02f
+    const val HOLD_CONFIRM_MS = 500
+    const val HERO_HIGHLIGHT_ALPHA = 0.12f
+    const val LIVE_PULSE_PERIOD_MS = 1600
+    const val LIVE_PULSE_MIN_ALPHA = 0.45f
+    const val LIVE_PULSE_MAX_DP = 8
+    const val LENS_TRAVEL_STIFFNESS = 400f
+
     val standardEasing: Easing =
         CubicBezierEasing(STANDARD_X1, STANDARD_Y1, STANDARD_X2, STANDARD_Y2)
 

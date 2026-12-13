@@ -5,6 +5,8 @@ import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfEngineException
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneStartException
+import io.github.nyzeep.orchestella.runtime.network.download.PublishedArtifactUnavailableException
+import io.github.nyzeep.orchestella.ui.screens.wizard.WizardRootfsImport
 import java.io.IOException
 
 /**
@@ -43,15 +45,8 @@ object ErrorCopy {
     fun resolve(error: Throwable?): Entry {
         if (error == null) return Entry(
             R.string.error_unknown, CODE_UNKNOWN, R.string.error_hint_see_log)
+        (error as? IOException)?.let { networkEntry(it) }?.let { return it }
         return when (error) {
-            is java.net.SocketTimeoutException -> Entry(
-                R.string.error_net_timeout, CODE_NET_TIMEOUT, R.string.error_hint_check_network)
-            is java.net.ConnectException -> Entry(
-                R.string.error_net_refused, CODE_NET_REFUSED, R.string.error_hint_check_mirror)
-            is java.net.UnknownHostException -> Entry(
-                R.string.error_net_dns, CODE_NET_DNS, R.string.error_hint_check_mirror)
-            is javax.net.ssl.SSLException -> Entry(
-                R.string.error_net_tls, CODE_NET_TLS, R.string.error_hint_check_clock)
             is java.io.FileNotFoundException, is java.nio.file.NoSuchFileException -> Entry(
                 R.string.error_file_missing, CODE_FILE_MISSING, R.string.error_hint_retry)
             // InterruptedIOException extends IOException: it must be matched
@@ -83,7 +78,7 @@ object ErrorCopy {
             is java.io.IOException -> when {
                 looksLikeDiskFull(error) -> Entry(
                     R.string.error_storage_full, CODE_STORAGE_FULL, R.string.error_hint_check_storage)
-                else -> Entry(
+                else -> wrappedIoEntry(error) ?: Entry(
                     R.string.error_io_generic, CODE_IO_GENERIC, R.string.error_hint_retry)
             }
             // 2026-11-08 单源化（T1）：启动路径专用族（原 LaunchFailureCopy 代码
@@ -156,11 +151,43 @@ object ErrorCopy {
             message.contains("空间不足")
     }
 
+    private fun networkEntry(error: IOException): Entry? = when (error) {
+        is WizardRootfsImport.IncompatibleArchive -> Entry(
+            R.string.error_local_rootfs_mismatch, CODE_ROOTFS_MISMATCH, R.string.error_hint_local_rootfs_mismatch)
+        is PublishedArtifactUnavailableException -> Entry(
+            R.string.error_net_artifact_missing, CODE_NET_ARTIFACT_MISSING, R.string.error_hint_artifact_missing)
+        is java.net.SocketTimeoutException -> Entry(
+            R.string.error_net_timeout, CODE_NET_TIMEOUT, R.string.error_hint_check_network)
+        is java.net.ConnectException -> Entry(
+            R.string.error_net_refused, CODE_NET_REFUSED, R.string.error_hint_check_mirror)
+        is java.net.UnknownHostException -> Entry(
+            R.string.error_net_dns, CODE_NET_DNS, R.string.error_hint_check_mirror)
+        is javax.net.ssl.SSLException -> Entry(
+            R.string.error_net_tls, CODE_NET_TLS, R.string.error_hint_check_clock)
+        else -> null
+    }
+
+    // The mirror downloader wraps its last IOException after exhausting its
+    // sources. Recover typed network failures, not text-matched guesses.
+    private fun wrappedIoEntry(error: IOException): Entry? {
+        var next = error.cause as? IOException
+        repeat(8) {
+            val io = next ?: return null
+            if (looksLikeDiskFull(io)) return Entry(
+                R.string.error_storage_full, CODE_STORAGE_FULL, R.string.error_hint_check_storage)
+            networkEntry(io)?.let { return it }
+            next = io.cause as? IOException
+        }
+        return null
+    }
+
     // Fixed codes: stable contract for diagnostics and cross-lane reuse.
     const val CODE_NET_TIMEOUT = "E-NET-TIMEOUT"
     const val CODE_NET_REFUSED = "E-NET-REFUSED"
     const val CODE_NET_DNS = "E-NET-DNS"
     const val CODE_NET_TLS = "E-NET-TLS"
+    const val CODE_NET_ARTIFACT_MISSING = "E-NET-ARTIFACT-MISSING"
+    const val CODE_ROOTFS_MISMATCH = "E-ROOTFS-MISMATCH"
     const val CODE_FILE_MISSING = "E-FILE-MISSING"
     const val CODE_STORAGE_FULL = "E-STORAGE-FULL"
     const val CODE_IO_GENERIC = "E-IO-GENERIC"

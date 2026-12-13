@@ -25,6 +25,7 @@ public final class UmlGpuCapabilityEvaluatorTest {
         runtimeRejectsSpoofedSoftwareReceiptsAndReportsFallback();
         runtimeFailsClosedWhenGuestProbePendingOrPreLaunchUnavailable();
         userFacingCopyCompliesWithGlossaryVocabulary();
+        vulkan11AndZinkGl31StayTier2AndNeverLightTier1BlenderBadge();
     }
 
     private static void preLaunchAllowsTier1VulkanNativeAndZinkWhenAllGatesPass() {
@@ -356,6 +357,85 @@ public final class UmlGpuCapabilityEvaluatorTest {
             String lower = text.toLowerCase(java.util.Locale.ROOT);
             assertFalse(lower.contains("backend"), "GLOSSARY forbids 'backend' in user copy: " + text);
             assertFalse(lower.contains("engine"), "GLOSSARY forbids 'engine' in user copy: " + text);
+        }
+    }
+
+    private static void vulkan11AndZinkGl31StayTier2AndNeverLightTier1BlenderBadge() {
+        // 1. Pre-launch tokens explicitly indicating Vulkan 1.1 (such as device-4k 1.1.128) stay Tier 2.
+        for (String tier11Token : new String[] {
+                "vulkan-1.1.128",
+                "vulkan-native-1.1",
+                "zink Vulkan 1.1(Adreno (TM) 640)"
+        }) {
+            UmlGpuCapabilityEvaluator.Assessment vk11Pre =
+                    UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                            true, true, true, tier11Token, true, "Vulkan 1.1 cap");
+            assertTrue(vk11Pre.available(), tier11Token + " is still base-3D available");
+            assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D, vk11Pre.tier(), tier11Token + " -> BASIC_3D");
+            assertFalse(vk11Pre.productivityGl43OrVk12Ready(), tier11Token + " must not claim Tier 1 productivity");
+            assertEquals(UmlGpuCapabilityEvaluator.BADGE_BASIC_3D, vk11Pre.statusBadgeText(), tier11Token + " badge");
+        }
+
+        // 2. Guest receipt with Zink + OpenGL 3.1 + Vulkan 1.1.128 (device-4k reality) MUST stay Tier 2.
+        UmlGpuCapabilityEvaluator.Assessment basicPre =
+                UmlGpuCapabilityEvaluator.evaluatePreLaunch(
+                        true, true, true, "basic-3d", true, "Adreno Vulkan 1.1.128");
+        UmlGpuRuntimeReceipt device4kReceipt =
+                UmlGpuRuntimeReceipt.fromJson(
+                        "{\"renderer\":\"zink Vulkan 1.1(Adreno (TM) 640)\","
+                                + "\"gl_version\":\"3.1 Mesa 25.0.7\","
+                                + "\"vk_api_version\":\"1.1.128\","
+                                + "\"hardware_accelerated\":true}");
+        UmlGpuCapabilityEvaluator.RuntimeVerdict device4kVerdict =
+                UmlGpuCapabilityEvaluator.evaluateRuntime(basicPre, true, device4kReceipt);
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE, device4kVerdict.state(), "device-4k base 3D active");
+        assertTrue(device4kVerdict.hardwareAccelerated(), "device-4k base 3D hardware accelerated");
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D, device4kVerdict.tier(), "device-4k -> BASIC_3D");
+        assertFalse(device4kVerdict.productivityGl43OrVk12Ready(), "device-4k must not claim Tier 1 Blender");
+        assertEquals(UmlGpuCapabilityEvaluator.BADGE_BASIC_3D, device4kVerdict.statusBadgeText(), "device-4k Tier 2 badge");
+
+        // 3. Even if a receipt claims GL 4.3, Vulkan 1.1.128 (< 1.2) MUST NOT light Tier 1 Blender readiness.
+        UmlGpuRuntimeReceipt vk11OnlyGl43 =
+                new UmlGpuRuntimeReceipt("vulkan-zink", "4.3", "1.1.128", true, "", true, false);
+        UmlGpuCapabilityEvaluator.RuntimeVerdict vk11Verdict =
+                UmlGpuCapabilityEvaluator.evaluateRuntime(basicPre, true, vk11OnlyGl43);
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D, vk11Verdict.tier(), "VK 1.1.128 stays BASIC_3D");
+        assertFalse(vk11Verdict.productivityGl43OrVk12Ready(), "VK 1.1.128 cannot pass Tier 1 Blender gate");
+        assertEquals(UmlGpuCapabilityEvaluator.BADGE_BASIC_3D, vk11Verdict.statusBadgeText(), "VK 1.1.128 badge stays Tier 2");
+
+        // 4. llvmpipe with high GL version still falls back to Table C (LLVMPIPE).
+        UmlGpuRuntimeReceipt llvmpipeHighGl =
+                UmlGpuRuntimeReceipt.fromJson(
+                        "{\"renderer\":\"llvmpipe (LLVM 19.1.7, 128 bits)\","
+                                + "\"gl_version\":\"4.5 (Core Profile) Mesa 25.0.7\","
+                                + "\"vk_api_version\":\"1.1.128\","
+                                + "\"hardware_accelerated\":true}");
+        UmlGpuCapabilityEvaluator.RuntimeVerdict llvmpipeVerdict =
+                UmlGpuCapabilityEvaluator.evaluateRuntime(basicPre, true, llvmpipeHighGl);
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK, llvmpipeVerdict.state(), "llvmpipe -> FALLBACK");
+        assertFalse(llvmpipeVerdict.hardwareAccelerated(), "llvmpipe not hardware accelerated");
+        assertFalse(llvmpipeVerdict.productivityGl43OrVk12Ready(), "llvmpipe never passes Tier 1");
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.LLVMPIPE, llvmpipeVerdict.tier(), "llvmpipe -> Tier.LLVMPIPE");
+
+        // 5. Blank/empty vkApiVersion or glVersion must NEVER allow Tier 1 productivity even if flags claim true.
+        for (UmlGpuRuntimeReceipt missingVersion : new UmlGpuRuntimeReceipt[] {
+                new UmlGpuRuntimeReceipt("vulkan-zink", "", "", true, "", true, true),
+                new UmlGpuRuntimeReceipt("vulkan-zink", "4.5", "", true, "", true, true),
+                new UmlGpuRuntimeReceipt("vulkan-zink", "", "1.3.255", true, "", true, true)
+        }) {
+            UmlGpuCapabilityEvaluator.RuntimeVerdict downgraded =
+                    UmlGpuCapabilityEvaluator.evaluateRuntime(basicPre, true, missingVersion);
+            assertFalse(
+                    downgraded.productivityGl43OrVk12Ready(),
+                    "blank version receipt must not claim Tier 1 productivity");
+            assertEquals(
+                    UmlGpuCapabilityEvaluator.Tier.BASIC_3D,
+                    downgraded.tier(),
+                    "blank version receipt downgrades to BASIC_3D");
+            assertEquals(
+                    UmlGpuCapabilityEvaluator.BADGE_BASIC_3D,
+                    downgraded.statusBadgeText(),
+                    "blank version receipt keeps Tier 2 badge");
         }
     }
 

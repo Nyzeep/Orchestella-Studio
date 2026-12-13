@@ -12,6 +12,7 @@
 #include "src/uml_vk_handles.h"
 #include "src/uml_vk_probe.h"
 #include "src/uml_vk_quota.h"
+#include "src/uml_vk_spirv.inc"
 #include "src/vk_remoting_proto.h"
 
 static int g_failures = 0;
@@ -414,6 +415,147 @@ static void test_probe_classification(void) {
     CHECK(!cls.available && strcmp(cls.tier, "unavailable") == 0);
 }
 
+static void test_spirv_pack_fragment_inputs(void) {
+    /* 1. Valid Fragment shader with Location 1 split: vec3 @ comp 0 + float @ comp 3 (both Flat). */
+    const uint32_t split_fs[] = {
+        SPV_MAGIC_NUMBER, 0x00010000u, 0u, 20u, 0u,
+        (7u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_FRAGMENT, 4u, 0x6E69616Du, 0u, 10u, 11u,
+        (4u << 16) | SPV_OP_DECORATE, 10u, SPV_DEC_LOCATION, 1u,
+        (3u << 16) | SPV_OP_DECORATE, 10u, SPV_DEC_FLAT,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_LOCATION, 1u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_COMPONENT, 3u,
+        (3u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_FLAT,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 5u, 32u,
+        (4u << 16) | SPV_OP_TYPE_VECTOR, 6u, 5u, 3u,
+        (4u << 16) | SPV_OP_TYPE_POINTER, 7u, SPV_STORAGE_CLASS_INPUT, 6u,
+        (4u << 16) | SPV_OP_TYPE_POINTER, 8u, SPV_STORAGE_CLASS_INPUT, 5u,
+        (4u << 16) | SPV_OP_VARIABLE, 7u, 10u, SPV_STORAGE_CLASS_INPUT,
+        (4u << 16) | SPV_OP_VARIABLE, 8u, 11u, SPV_STORAGE_CLASS_INPUT,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (4u << 16) | SPV_OP_LOAD, 6u, 12u, 10u,
+        (4u << 16) | SPV_OP_LOAD, 5u, 13u, 11u,
+        (1u << 16) | 56u, /* OpFunctionEnd */
+    };
+    uint32_t *out = NULL;
+    size_t out_n = 0u;
+    CHECK(uml_vk_spirv_pack_split_varyings(split_fs, sizeof(split_fs) / 4u, 4096u, &out, &out_n));
+    CHECK(out != NULL && out_n > 5u);
+    bool saw_vec4 = false, saw_shuffle = false, saw_extract = false, saw_comp_dec = false, saw_var11 = false;
+    for (size_t pos = 5u; out && pos < out_n; ) {
+        uint32_t wc = out[pos] >> 16;
+        uint32_t op = out[pos] & 0xFFFFu;
+        CHECK(wc >= 1u && pos + wc <= out_n);
+        if (op == SPV_OP_TYPE_VECTOR && wc == 4u && out[pos + 2u] == 5u && out[pos + 3u] == 4u) saw_vec4 = true;
+        if (op == SPV_OP_VECTOR_SHUFFLE && wc == 8u && out[pos + 2u] == 12u &&
+            out[pos + 5u] == 0u && out[pos + 6u] == 1u && out[pos + 7u] == 2u) saw_shuffle = true;
+        if (op == SPV_OP_COMPOSITE_EXTRACT && wc == 5u && out[pos + 2u] == 13u && out[pos + 4u] == 3u) saw_extract = true;
+        if (op == SPV_OP_DECORATE && wc >= 3u && out[pos + 2u] == SPV_DEC_COMPONENT) saw_comp_dec = true;
+        if (op == SPV_OP_VARIABLE && wc == 4u && out[pos + 2u] == 11u) saw_var11 = true;
+        pos += wc;
+    }
+    CHECK(saw_vec4 && saw_shuffle && saw_extract && !saw_comp_dec && !saw_var11);
+    free(out);
+
+    /* 2. Single Input variable with non-zero Component 2 (vec2 @ comp 2 -> vec4 @ comp 0 + shuffle 2,3). */
+    const uint32_t single_nonzero_comp[] = {
+        SPV_MAGIC_NUMBER, 0x00010000u, 0u, 20u, 0u,
+        (6u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_FRAGMENT, 4u, 0x6E69616Du, 0u, 11u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_LOCATION, 2u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_COMPONENT, 2u,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 5u, 32u,
+        (4u << 16) | SPV_OP_TYPE_VECTOR, 6u, 5u, 2u,
+        (4u << 16) | SPV_OP_TYPE_POINTER, 8u, SPV_STORAGE_CLASS_INPUT, 6u,
+        (4u << 16) | SPV_OP_VARIABLE, 8u, 11u, SPV_STORAGE_CLASS_INPUT,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (4u << 16) | SPV_OP_LOAD, 6u, 13u, 11u,
+        (1u << 16) | 56u,
+    };
+    CHECK(uml_vk_spirv_pack_split_varyings(single_nonzero_comp, sizeof(single_nonzero_comp) / 4u, 4096u, &out, &out_n));
+    CHECK(out != NULL);
+    free(out);
+
+    /* 3. Valid Vertex shader with split Output Location 1 (vec2 @ 0 + vec2 @ 2 -> vec4 @ 0 via AccessChain+Store). */
+    const uint32_t split_vs_out[] = {
+        SPV_MAGIC_NUMBER, 0x00010000u, 0u, 20u, 0u,
+        (7u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_VERTEX, 4u, 0x6E69616Du, 0u, 10u, 11u,
+        (4u << 16) | SPV_OP_DECORATE, 10u, SPV_DEC_LOCATION, 1u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_LOCATION, 1u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_COMPONENT, 2u,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 5u, 32u,
+        (4u << 16) | SPV_OP_TYPE_VECTOR, 6u, 5u, 2u,
+        (4u << 16) | SPV_OP_TYPE_POINTER, 7u, SPV_STORAGE_CLASS_OUTPUT, 6u,
+        (4u << 16) | SPV_OP_VARIABLE, 7u, 10u, SPV_STORAGE_CLASS_OUTPUT,
+        (4u << 16) | SPV_OP_VARIABLE, 7u, 11u, SPV_STORAGE_CLASS_OUTPUT,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (3u << 16) | SPV_OP_STORE, 10u, 12u,
+        (3u << 16) | SPV_OP_STORE, 11u, 13u,
+        (1u << 16) | 56u,
+    };
+    CHECK(uml_vk_spirv_pack_split_varyings(split_vs_out, sizeof(split_vs_out) / 4u, 4096u, &out, &out_n));
+    CHECK(out != NULL);
+    {
+        uint32_t ac_cnt = 0u, st_cnt = 0u;
+        bool saw_comp_dec_vs = false;
+        for (size_t pos = 5u; out && pos < out_n; ) {
+            uint32_t wc = out[pos] >> 16;
+            uint32_t op = out[pos] & 0xFFFFu;
+            CHECK(wc >= 1u && pos + wc <= out_n);
+            if (op == SPV_OP_ACCESS_CHAIN) ac_cnt++;
+            if (op == SPV_OP_STORE) st_cnt++;
+            if (op == SPV_OP_DECORATE && wc >= 3u && out[pos + 2u] == SPV_DEC_COMPONENT) saw_comp_dec_vs = true;
+            pos += wc;
+        }
+        CHECK(ac_cnt == 4u && st_cnt == 4u && !saw_comp_dec_vs);
+    }
+    free(out);
+
+    /* 4. Negative: Vertex Input (vertex attributes) MUST NOT be rewritten. */
+    uint32_t vs_in_copy[sizeof(split_fs) / 4u];
+    memcpy(vs_in_copy, split_fs, sizeof(split_fs));
+    vs_in_copy[6] = SPV_EXEC_MODEL_VERTEX;
+    CHECK(!uml_vk_spirv_pack_split_varyings(vs_in_copy, sizeof(vs_in_copy) / 4u, 4096u, &out, &out_n));
+    CHECK(out == NULL);
+
+    /* 5. Negative: Fragment Output (color attachments) MUST NOT be rewritten. */
+    uint32_t fs_out_copy[sizeof(split_vs_out) / 4u];
+    memcpy(fs_out_copy, split_vs_out, sizeof(split_vs_out));
+    fs_out_copy[6] = SPV_EXEC_MODEL_FRAGMENT;
+    CHECK(!uml_vk_spirv_pack_split_varyings(fs_out_copy, sizeof(fs_out_copy) / 4u, 4096u, &out, &out_n));
+    CHECK(out == NULL);
+
+    /* 6. Negative: Mismatched interpolation (Flat vs NoPerspective) MUST NOT be rewritten. */
+    uint32_t mismatch_interp[sizeof(split_fs) / 4u];
+    memcpy(mismatch_interp, split_fs, sizeof(split_fs));
+    mismatch_interp[28] = SPV_DEC_NOPERSPECTIVE;
+    CHECK(!uml_vk_spirv_pack_split_varyings(mismatch_interp, sizeof(mismatch_interp) / 4u, 4096u, &out, &out_n));
+    CHECK(out == NULL);
+
+    /* 7. Negative: OpAccessChain use on split variable MUST NOT be rewritten. */
+    const uint32_t access_chain_fs[] = {
+        SPV_MAGIC_NUMBER, 0x00010000u, 0u, 20u, 0u,
+        (7u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_FRAGMENT, 4u, 0x6E69616Du, 0u, 10u, 11u,
+        (4u << 16) | SPV_OP_DECORATE, 10u, SPV_DEC_LOCATION, 1u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_LOCATION, 1u,
+        (4u << 16) | SPV_OP_DECORATE, 11u, SPV_DEC_COMPONENT, 3u,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 5u, 32u,
+        (4u << 16) | SPV_OP_TYPE_VECTOR, 6u, 5u, 3u,
+        (4u << 16) | SPV_OP_TYPE_POINTER, 7u, SPV_STORAGE_CLASS_INPUT, 6u,
+        (4u << 16) | SPV_OP_TYPE_POINTER, 8u, SPV_STORAGE_CLASS_INPUT, 5u,
+        (4u << 16) | SPV_OP_VARIABLE, 7u, 10u, SPV_STORAGE_CLASS_INPUT,
+        (4u << 16) | SPV_OP_VARIABLE, 8u, 11u, SPV_STORAGE_CLASS_INPUT,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (5u << 16) | SPV_OP_ACCESS_CHAIN, 8u, 14u, 10u, 15u,
+        (4u << 16) | SPV_OP_LOAD, 5u, 13u, 11u,
+        (1u << 16) | 56u,
+    };
+    CHECK(!uml_vk_spirv_pack_split_varyings(access_chain_fs, sizeof(access_chain_fs) / 4u, 4096u, &out, &out_n));
+    CHECK(out == NULL);
+
+    /* 8. Negative: Truncated / malformed SPIR-V MUST fail safely without crashing. */
+    CHECK(!uml_vk_spirv_pack_split_varyings(split_fs, 8u, 4096u, &out, &out_n));
+    CHECK(out == NULL);
+}
+
 int main(void) {
     test_quota_basic_and_boundaries();
     test_quota_overflow_single_count_handles_and_clamp();
@@ -421,6 +563,7 @@ int main(void) {
     test_handles_pool_eviction_and_cross_device_isolation();
     test_proto_buffers_overflow_and_ct_eq();
     test_probe_classification();
+    test_spirv_pack_fragment_inputs();
 
     if (g_failures != 0) {
         fprintf(stderr, "UNIT TESTS FAILED: %d failure(s)\n", g_failures);

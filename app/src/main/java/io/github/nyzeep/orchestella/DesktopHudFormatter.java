@@ -15,6 +15,20 @@ public final class DesktopHudFormatter {
 
     private DesktopHudFormatter() {}
 
+    enum Recovery { CONNECTING, LIVE, FALLBACK, RECONNECTING, STALE, DISCONNECTED }
+
+    /** Missing durations are -1. A static desktop without accepted input never becomes stale. */
+    static Recovery project(DisplayChannel.ConnectionState channel, boolean confirmed, boolean seen,
+            long reconnectMs, long unansweredMs, boolean fallback, boolean failed) {
+        if (failed) return Recovery.DISCONNECTED;
+        if (reconnectMs >= 0) return reconnectMs < 15_000L ? Recovery.RECONNECTING : Recovery.DISCONNECTED;
+        if (channel == DisplayChannel.ConnectionState.ERROR) return Recovery.DISCONNECTED;
+        if (channel == DisplayChannel.ConnectionState.DISCONNECTED && seen) return Recovery.DISCONNECTED;
+        if (channel != DisplayChannel.ConnectionState.CONNECTED || !confirmed) return Recovery.CONNECTING;
+        if (unansweredMs >= 3_000L) return Recovery.STALE;
+        return fallback ? Recovery.FALLBACK : Recovery.LIVE;
+    }
+
     /**
      * Immutable unified runtime badge context (engine · protocol · encoding · renderer).
      * Renderer label is strictly {@code 2D} unless GPU acceleration is genuinely verified.
@@ -45,7 +59,7 @@ public final class DesktopHudFormatter {
             this.displayProtocol = (displayProtocol == null || displayProtocol.trim().isEmpty())
                     ? "Wayland" : displayProtocol.trim();
             this.encodingLabel = (encodingLabel == null || encodingLabel.trim().isEmpty())
-                    ? "Raw" : encodingLabel.trim();
+                    ? "—" : encodingLabel.trim();
             this.umlGpuVerdict = umlGpuVerdict;
             if (umlGpuVerdict != null) {
                 this.gpuAccelerated = gpuAccelerated
@@ -68,6 +82,18 @@ public final class DesktopHudFormatter {
 
         public String encodingLabel() {
             return encodingLabel;
+        }
+
+        String controlTransportLabel() {
+            // This preference is observable; the wire encoding of each RFB rectangle is not.
+            return "ZRLE".equals(encodingLabel) ? "RFB（ZRLE 优先）" : encodingLabel;
+        }
+
+        String controlRendererLabel() {
+            if (umlGpuVerdict != null && gpuAccelerated) return rendererLabel();
+            if (umlGpuVerdict != null && (umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK
+                    || umlGpuVerdict.state() == UmlGpuCapabilityEvaluator.RuntimeState.DISABLED)) return "2D 软件回退";
+            return gpuAccelerated ? "GPU 能力已声明，运行未核实" : "2D（硬件未验证）";
         }
 
         public boolean gpuAccelerated() {
@@ -198,14 +224,15 @@ public final class DesktopHudFormatter {
             RuntimeContext context) {
         RuntimeContext safe = context != null
                 ? context
-                : new RuntimeContext("未知引擎", "Wayland", "Raw", false);
+                : new RuntimeContext("未知引擎", "Wayland", "—", false);
         int fps = info != null ? info.fps() : 0;
         return String.format(
                 Locale.ROOT,
                 "%s · %s · %s · %s · %s",
                 safe.engineLabel(),
                 safe.displayProtocol(),
-                safe.encodingLabel(),
+                info != null && info.connectionState() == DisplayChannel.ConnectionState.CONNECTED
+                        ? safe.encodingLabel() : "—",
                 safe.rendererLabel(),
                 formatFps(fps));
     }

@@ -98,6 +98,11 @@ public final class UmlGpuCapabilityEvaluator {
             if (norm.equals("unavailable") || norm.equals("disabled") || norm.equals("none")) {
                 return UNAVAILABLE;
             }
+            if (norm.contains("vulkan 1.1")
+                    || norm.contains("vulkan-1.1")
+                    || norm.contains("vulkan-native-1.1")) {
+                return BASIC_3D;
+            }
             if (norm.equals("vulkan-native-1.2")
                     || norm.equals("vulkan-zink-gl43")
                     || norm.equals("vulkan-zink")
@@ -352,20 +357,30 @@ public final class UmlGpuCapabilityEvaluator {
         if (guestReceipt.isHardwareAccelerated()
                 && !isSoftwareRendererToken(guestReceipt.renderer())
                 && guestTier.isHardwareAccelerated()) {
+            boolean vk12Allowed =
+                    UmlGpuRuntimeReceipt.meetsMinVersion(guestReceipt.vkApiVersion(), 1, 2);
+            boolean gl43Allowed =
+                    UmlGpuRuntimeReceipt.meetsMinVersion(guestReceipt.glVersion(), 4, 3);
             boolean productivityReady =
                     guestTier.isProductivityGl43OrVk12Ready()
-                            && (guestReceipt.blenderGl43Supported()
-                                    || guestReceipt.blenderVk12Supported());
+                            && vk12Allowed
+                            && gl43Allowed
+                            && guestReceipt.blenderGl43Supported()
+                            && guestReceipt.blenderVk12Supported();
+            Tier effectiveTier =
+                    (guestTier == Tier.VULKAN_ZINK && !productivityReady)
+                            ? Tier.BASIC_3D
+                            : guestTier;
             return new RuntimeVerdict(
                     RuntimeState.ACTIVE,
                     true,
-                    guestTier,
+                    effectiveTier,
                     productivityReady,
                     guestReceipt.renderer(),
                     guestReceipt.glVersion(),
                     guestReceipt.vkApiVersion(),
                     FALLBACK_REASON_NONE,
-                    guestTier.statusBadgeText());
+                    effectiveTier.statusBadgeText());
         }
 
         String reason = guestReceipt.fallbackReason();

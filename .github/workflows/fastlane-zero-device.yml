@@ -267,6 +267,9 @@ jobs:
             fi
           fi
 
+      - name: Build the Flutter debug AAR
+        run: bash tools/ci/prepare-flutter-android.sh debug
+
       - name: Build toolbox
         run: |
           python3 tools/fastlane-build/fastlane_build.py build \
@@ -392,7 +395,19 @@ jobs:
             exit 1
           fi
           yes | "$SDKMANAGER" --licenses || true
-          "$SDKMANAGER" "ndk;27.0.12077973"
+          sdk_ok=0
+          for attempt in 1 2 3; do
+            if "$SDKMANAGER" "ndk;27.0.12077973"; then
+              sdk_ok=1
+              break
+            fi
+            echo "::warning::sdkmanager attempt $attempt/3 failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$sdk_ok" != 1 ]; then
+            echo "::error::sdkmanager could not install ndk;27.0.12077973 after 3 attempts"
+            exit 1
+          fi
           test -f "$ANDROID_HOME/ndk/27.0.12077973/source.properties"
 
       # The hosted runner presets ANDROID_NDK_HOME to a newer NDK and

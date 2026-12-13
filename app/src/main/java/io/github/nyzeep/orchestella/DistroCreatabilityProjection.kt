@@ -223,7 +223,8 @@ object DistroCreatabilityProjection {
             }
     }
 
-    private fun verifyInputFile(
+    /** Read-only verification shared by the catalog, wizard and deployment admission display. */
+    internal fun verifyInputFile(
         file: Path,
         expectedSizeBytes: Long,
         expectedSha256: String,

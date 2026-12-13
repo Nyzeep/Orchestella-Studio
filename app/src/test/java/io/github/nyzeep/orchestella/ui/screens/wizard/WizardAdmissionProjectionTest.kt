@@ -737,4 +737,163 @@ class WizardAdmissionProjectionTest {
         assertFalse(regular.hardware.executionStrategy!!.umlSelectable)
         assertEquals("9.6", WizardController.resolveEffectiveManifest("rocky", regular.hardware.executionStrategy)?.version())
     }
+
+    @Test
+    fun w0510StrategyMatrixCovers4k16kUnknownByQaStandardNewAndLegacy() {
+        val qemu = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
+        val uml = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        val currentEvidence = UmlReleaseEvidenceCatalog.current()
+
+        // Public desktop and 16 KB sign-off remain fail-closed.
+        assertFalse(io.github.nyzeep.orchestella.DesktopEntryPolicy.supportsDesktop())
+        assertFalse(currentEvidence.host16kMatrixPassed())
+        assertFalse(currentEvidence.verifiedHostPageSizes().contains(16384))
+
+        // 1. 4096 + QA + New (Debian 13 & Ubuntu 24.04) -> UML full-profile recommended, QEMU still selectable.
+        for ((distroId, version) in listOf("debian" to "13", "ubuntu" to "24.04")) {
+            val model = InstanceCreationWizardModel(distroId, version, profile)
+            val qa4kFacts = WizardFacts(
+                availableBytes = 32L * 1024L * 1024L * 1024L,
+                deviceFloor = compliantFloor,
+                promotionEvidence = currentEvidence,
+                umlPreflight = readyPreflight,
+                isolatedQaFullProfileEnabled = true,
+                allowConditionalRecommendation = true,
+            )
+            val qa4kStrategy = WizardUiState.of(model, qa4kFacts).hardware.executionStrategy!!
+            assertEquals(uml, qa4kStrategy.defaultStrategy)
+            assertEquals(uml, qa4kStrategy.selectedStrategy)
+            assertTrue(qa4kStrategy.umlSelectable)
+            assertTrue(qemu in qa4kStrategy.selectableStrategies)
+            assertTrue(
+                io.github.nyzeep.orchestella.DesktopEntryPolicy.resolveChannelReady(
+                    isolatedQaBuild = true,
+                    qaSwitchEnabled = true,
+                    supportsRfbDisplay = true,
+                ),
+            )
+
+            // 2. 4096 + Standard + New -> fail-closed (QEMU default, UML not selectable, desktop closed).
+            val standard4kStrategy = WizardUiState.of(
+                model,
+                qa4kFacts.copy(isolatedQaFullProfileEnabled = false),
+            ).hardware.executionStrategy!!
+            assertFalse(standard4kStrategy.umlSelectable)
+            assertEquals(qemu, standard4kStrategy.defaultStrategy)
+            assertEquals(qemu, standard4kStrategy.selectedStrategy)
+            assertFalse(
+                io.github.nyzeep.orchestella.DesktopEntryPolicy.resolveChannelReady(
+                    isolatedQaBuild = false,
+                    qaSwitchEnabled = true,
+                    supportsRfbDisplay = true,
+                ),
+            )
+        }
+
+        // 3. 16384 + QA / Standard -> forced fail-closed fallback to QEMU with 16 KB explanation.
+        val preflight16k = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            16384,
+            15L,
+            "16 KB host detected",
+        )
+        for (qaEnabled in listOf(true, false)) {
+            for (distro in listOf("debian" to "13", "ubuntu" to "24.04", "alpine" to "3.22.2")) {
+                val model = InstanceCreationWizardModel(distro.first, distro.second, profile)
+                val strategy16k = WizardUiState.of(
+                    model,
+                    WizardFacts(
+                        availableBytes = 32L * 1024L * 1024L * 1024L,
+                        deviceFloor = compliantFloor,
+                        promotionEvidence = currentEvidence,
+                        umlPreflight = preflight16k,
+                        isolatedQaFullProfileEnabled = qaEnabled,
+                        allowConditionalRecommendation = true,
+                    ),
+                ).hardware.executionStrategy!!
+                assertFalse("${distro.first} qa=$qaEnabled 16k must not select UML", strategy16k.umlSelectable)
+                assertEquals(qemu, strategy16k.defaultStrategy)
+                assertEquals(qemu, strategy16k.selectedStrategy)
+                assertTrue(strategy16k.notice.isNotBlank())
+            }
+        }
+
+        // 4. unknown (-1 / 0) + QA / Standard (even if status=READY) -> forced fail-closed fallback to QEMU.
+        for (unknownSize in listOf(-1, 0)) {
+            val unknownPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                unknownSize,
+                10L,
+                "unknown page size",
+            )
+            for (qaEnabled in listOf(true, false)) {
+                val debian = InstanceCreationWizardModel("debian", "13", profile)
+                val strategyUnknown = WizardUiState.of(
+                    debian,
+                    WizardFacts(
+                        availableBytes = 32L * 1024L * 1024L * 1024L,
+                        deviceFloor = compliantFloor,
+                        promotionEvidence = currentEvidence,
+                        umlPreflight = unknownPreflight,
+                        isolatedQaFullProfileEnabled = qaEnabled,
+                        allowConditionalRecommendation = true,
+                    ),
+                ).hardware.executionStrategy!!
+                assertFalse("unknown=$unknownSize qa=$qaEnabled must lock UML", strategyUnknown.umlSelectable)
+                assertEquals(qemu, strategyUnknown.defaultStrategy)
+                assertEquals(qemu, strategyUnknown.selectedStrategy)
+                assertTrue(strategyUnknown.notice.isNotBlank())
+            }
+        }
+
+        // 5. Legacy (ABSENT_LEGACY & persisted explicit strategy) -> 100% preserved, zero silent rewrite.
+        val legacyIdentity = ExecutionPolicyContract.InstanceExecutionIdentity.legacyAbsent()
+        val legacyLaunch = ExecutionPolicyContract.evaluateLaunch(
+            legacyIdentity,
+            null,
+            setOf(qemu),
+            1_000L,
+        )
+        assertTrue(legacyLaunch.preflightVerdict().isAllowed)
+        assertEquals(ExecutionPolicyContract.PreflightCode.LEGACY_DEFAULT_ROUTE, legacyLaunch.preflightVerdict().code())
+        assertTrue(legacyIdentity.isLegacyAbsent)
+        assertNull(legacyLaunch.resolvedStrategy())
+
+        val explicitQemu = ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+            qemu,
+            io.github.nyzeep.orchestella.runtime.contract.StorageContract.RootVolumeFormat.RAW_SPARSE,
+        )
+        val explicitLaunch = ExecutionPolicyContract.evaluateLaunch(
+            explicitQemu,
+            null,
+            setOf(qemu),
+            1_000L,
+        )
+        assertTrue(explicitLaunch.preflightVerdict().isAllowed)
+        assertEquals(qemu, explicitLaunch.resolvedStrategy())
+
+        // 6. Platform AVF preflight READY does not equal AVF real-device product support.
+        val avfModel = InstanceCreationWizardModel("ubuntu", "24.04", profile).apply {
+            updateCpuCores(1)
+            selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION)
+        }
+        val ubuntuManifest = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu()
+        val avfReadyState = WizardUiState.of(
+            avfModel,
+            WizardFacts(
+                inputs = mapOf(
+                    ubuntuManifest.rootfsFileName() to
+                        io.github.nyzeep.orchestella.DistroCreatabilityProjection.VerificationState.VERIFIED_READY,
+                ),
+                availableBytes = 32L * 1024L * 1024L * 1024L,
+                deviceFloor = compliantFloor,
+                promotionEvidence = currentEvidence,
+                umlPreflight = readyPreflight,
+                isolatedQaFullProfileEnabled = false,
+                avf = WizardAvfFacts(AvfCapabilityEvaluator.AvfStatus.READY, "", "", ""),
+            ),
+        )
+        assertEquals(AvailabilityTier.Unavailable, avfReadyState.availability.tier)
+        assertTrue(avfReadyState.availability.reason.contains("不代表真机签收"))
+    }
 }

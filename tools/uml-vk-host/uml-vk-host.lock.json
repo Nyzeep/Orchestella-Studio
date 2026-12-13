@@ -25,7 +25,7 @@
     "forbidden_dt_needed": [
       "libvulkan.so"
     ],
-    "sha256": "b2bbb2e694c44f8598a93ad033c92f92cf40792fca33fd4685ac863704712f2c",
-    "size_bytes": 148080
+    "sha256": "d9e2442235b353e30879f80b13927c7daf894e6d99fc83b7e8a0c1115d803340",
+    "size_bytes": 160096
   }
 }

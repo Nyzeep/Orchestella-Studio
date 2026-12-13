@@ -237,26 +237,26 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
 
     // --- Global button corner radius token ---
 
-    /** 8/12/16 dp are offered; 16 is the default. 0 still means "keep the XML geometry". */
+    /** Legacy XML button fallback only. Never serialize this fallback as an explicit choice. */
     fun cornerRadiusDp(): Int = prefs.getInt(KEY_CORNER_RADIUS_DP, DEFAULT_CORNER_RADIUS_DP)
         .coerceIn(0, MAX_CORNER_RADIUS_DP)
+
+    /** Null only on the shipped default; a deliberately selected 16dp is still a preference. */
+    fun explicitCornerRadiusDp(): Int? =
+        if (prefs.contains(KEY_CORNER_RADIUS_DP)) cornerRadiusDp() else null
 
     fun setCornerRadiusDp(dp: Int) {
         prefs.edit().putInt(KEY_CORNER_RADIUS_DP, dp.coerceIn(0, MAX_CORNER_RADIUS_DP)).apply()
     }
 
-    /**
-     * Corner radius for Compose surfaces, or null while the user is still on the
-     * shipped default.
-     *
-     * [DEFAULT_CORNER_RADIUS_DP] predates the v4 card ladder: it is the legacy
-     * View button radius ("全局按钮圆角" in Settings). Compose page cards have
-     * their own authority (`Oe3Shape.xl` = 24dp, shape.md), so the default has
-     * to stay "no override" and only an explicit pick may move them (UI-02).
-     * Without this split a fresh install would render 16dp cards, silently
-     * contradicting the design system.
-     */
-    fun cornerRadiusDpOrNull(): Int? = cornerRadiusDp().takeIf { it != DEFAULT_CORNER_RADIUS_DP }
+    /** Don't turn a user's 16dp choice into an unset preference on native pages. */
+    fun cornerRadiusDpOrNull(): Int? = explicitCornerRadiusDp()
+
+    fun surfaceCornerRadiusDp(): Int = explicitCornerRadiusDp() ?: DEFAULT_SURFACE_RADIUS_DP
+
+    fun clearCornerRadius() {
+        prefs.edit().remove(KEY_CORNER_RADIUS_DP).apply()
+    }
 
     // --- Theme Studio presentation options (ticket 13: pure black / glass / bottom bar / app font) ---
 
@@ -512,6 +512,8 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
         const val KEY_UI_NAV_STYLE = "ui_nav_style"
         const val KEY_UI_FONT_CHOICE = "ui_font_choice"
         const val MAX_CORNER_RADIUS_DP = 24
+        /** Native Oe3Shapes.xl and the Flutter fallback share this surface default. */
+        const val DEFAULT_SURFACE_RADIUS_DP = 24
         /** Session 25: the product ships with rounded buttons, so the token is no longer opt-in. */
         const val DEFAULT_CORNER_RADIUS_DP = 16
         const val MIN_TERMINAL_FONT_SP = 10

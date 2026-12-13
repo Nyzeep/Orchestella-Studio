@@ -170,7 +170,8 @@ fun DashboardEditingDarkPreview() {
 private fun primaryWith(status: DashboardStatus) = previewWithInstances.copy(
     primary = previewWithInstances.primary!!.copy(
         status = status,
-        canOpenTerminal = status.canOpenTerminal,
+        canOpenTerminal = status.canOpenTerminal, workspace = status.workspace,
+        canLaunch = status == DashboardStatus.Stopped,
     ),
 )
 
@@ -185,3 +186,6 @@ fun DashboardStoppedDarkLargePreview() {
 fun DashboardCrashedDarkLargePreview() {
     DashboardPreview(ThemeCatalog.moonshotDark, pureBlack = false, textScale = 1.3f, state = primaryWith(DashboardStatus.Crashed))
 }
+
+@Preview(name = "Workspace · Expanded · 200%", group = "dashboard", widthDp = 840, heightDp = 650, fontScale = 2f)
+@Composable fun DashboardWidePreview() = DashboardPreview(ThemeCatalog.moonshotLight, false, 1f, previewWithInstances)

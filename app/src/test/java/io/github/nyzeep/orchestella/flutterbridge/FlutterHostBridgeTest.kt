@@ -1,0 +1,1018 @@
+package io.github.nyzeep.orchestella.flutterbridge
+
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.DesktopEntryPolicy
+import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
+import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35])
+class FlutterHostBridgeTest {
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val map = linkedMapOf<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
+        override fun getString(key: String?, defValue: String?): String? =
+            (map[key] as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            (map[key] as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = linkedMapOf<String, Any?>()
+            private val removals = linkedSetOf<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values?.toSet()
+            }
+
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) removals.add(key)
+            }
+
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearAll) map.clear()
+                removals.forEach { map.remove(it) }
+                pending.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) = Unit
+    }
+
+    private class FakeHostPort : WorkspaceHostPort {
+        var records: MutableList<HostInstanceRecord> = mutableListOf(
+            HostInstanceRecord(
+                id = "inst-ubuntu",
+                name = "Ubuntu 24.04 LTS",
+                hostname = "ubuntu-dev",
+                distroId = "ubuntu",
+                defaultUser = "ubuntu",
+                bridgeToken = "tok-ubuntu",
+                status = InstanceStatus.RUNNING,
+                engineId = "uml",
+                engineLabel = "UML · arm64",
+                cpuCores = 4L,
+                ramMb = 4096L,
+                diskGb = 16L,
+                liveSessionAlive = true,
+                supportsRfbDisplay = true,
+                blocked = false,
+            ),
+            HostInstanceRecord(
+                id = "inst-debian",
+                name = "Debian 12",
+                hostname = "debian-lab",
+                distroId = "debian",
+                defaultUser = "debian",
+                bridgeToken = "tok-debian",
+                status = InstanceStatus.STOPPED,
+                engineId = "qemu",
+                engineLabel = "QEMU · arm64",
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                liveSessionAlive = false,
+                supportsRfbDisplay = false,
+                blocked = false,
+            ),
+        )
+        var telemetry: TelemetrySnapshot = TelemetrySnapshot(
+            cpuKnown = false,
+            cpuHostCores = 0L,
+            cpuAllocatedCores = 0L,
+            cpuFraction = null,
+            ramKnown = false,
+            ramUsedBytes = 0L,
+            ramTotalBytes = 0L,
+            ramFraction = null,
+            storageKnown = false,
+            storageUsedBytes = 0L,
+            storageTotalBytes = 0L,
+            storageFraction = null,
+            sampledAtEpochMs = 1000L,
+        )
+        var capabilities = HostCapabilities(
+            supportsDesktopPublicEntry = DesktopEntryPolicy.supportsDesktop(),
+            reduceMotion = false,
+            reduceTransparency = false,
+            highContrast = false,
+            lowRamDevice = false,
+            legacyComposeShellAvailable = true,
+        )
+        val launchedTerminals = mutableListOf<HostInstanceRecord>()
+        val launchedDesktops = mutableListOf<HostInstanceRecord>()
+        val startedInstances = mutableListOf<String>()
+        val legacyRoutes = mutableListOf<String>()
+        val telemetryInstanceIds = mutableListOf<String?>()
+        var deferStartStatusTransition = false
+        var asyncStop = false
+
+        override fun listInstances(): List<HostInstanceRecord> = records.toList()
+        override fun readTelemetry(): TelemetrySnapshot = telemetry
+        override fun readTelemetry(activeInstanceId: String?): TelemetrySnapshot {
+            telemetryInstanceIds.add(activeInstanceId)
+            return telemetry
+        }
+        override fun readCapabilities(): HostCapabilities = capabilities
+        override fun isSystemDark(): Boolean = true
+
+        override fun requestStartInstance(instanceId: String): HostActionOutcome {
+            startedInstances.add(instanceId)
+            if (!deferStartStatusTransition) {
+                val idx = records.indexOfFirst { it.id == instanceId }
+                if (idx >= 0) {
+                    records[idx] = records[idx].copy(status = InstanceStatus.PREPARING)
+                }
+            }
+            return HostActionOutcome(accepted = true, completed = false, message = "启动请求已提交")
+        }
+
+        override fun requestStopInstance(instanceId: String, force: Boolean): HostActionOutcome {
+            if (asyncStop) {
+                return HostActionOutcome(accepted = true, completed = false, message = "已发送关机请求")
+            }
+            val idx = records.indexOfFirst { it.id == instanceId }
+            if (idx >= 0) {
+                records[idx] = records[idx].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
+            }
+            return HostActionOutcome(accepted = true, completed = true, message = "已停止")
+        }
+
+        override fun launchNativeTerminal(record: HostInstanceRecord): HostActionOutcome {
+            launchedTerminals.add(record)
+            return HostActionOutcome(accepted = true, completed = true)
+        }
+
+        override fun launchNativeDesktop(record: HostInstanceRecord): HostActionOutcome {
+            launchedDesktops.add(record)
+            return HostActionOutcome(accepted = true, completed = true)
+        }
+
+        override fun openLegacyRoute(routeKey: String): HostActionOutcome {
+            legacyRoutes.add(routeKey)
+            return HostActionOutcome(accepted = true, completed = true)
+        }
+    }
+
+    @Test
+    fun emptyRadiusRoundTripsAsDefaultAndOldNumericImportsRemainExplicit() {
+        val store = ThemeStore(InMemorySharedPreferences())
+        val unset = ThemeJsonCodec.exportJson(store)
+        store.setCornerRadiusDp(16)
+        val old = ThemeJsonCodec.exportJson(store)
+        assertTrue(ThemeJsonCodec.importJson(store, unset).applied)
+        assertEquals(null, store.explicitCornerRadiusDp())
+        assertEquals(24, store.surfaceCornerRadiusDp())
+        assertTrue(ThemeJsonCodec.importJson(store, old).applied)
+        assertEquals(16, store.explicitCornerRadiusDp())
+        assertEquals(16, store.surfaceCornerRadiusDp())
+    }
+
+    @Test
+    fun themeStore50KeysAndVersionedJsonExportImportRoundtrip() {
+        val sourcePrefs = InMemorySharedPreferences()
+        val sourceStore = ThemeStore(sourcePrefs)
+        sourceStore.setMode(ThemeStore.Mode.DARK)
+        sourceStore.setUiPureBlack(true)
+        sourceStore.setUiGlassMode("always")
+        sourceStore.setUiGlassLevel("ultra")
+        sourceStore.setUiGlassDeviceCap("unlimited")
+        sourceStore.setUiNavStyle("fixed")
+        sourceStore.setUiFontChoice("mono")
+        sourceStore.setUiSurfaceOpacityPercent(86)
+        sourceStore.setCornerRadiusDp(20)
+        sourceStore.setTextScale(OeTextScaleMode.Custom, 120)
+        sourceStore.setTerminalFontSizeSp(16)
+        sourceStore.setTerminalLetterSpacingEm(0.05f)
+        sourceStore.setTerminalLineSpacingPx(3f)
+        sourceStore.setTerminalScrimAlpha(190)
+        sourceStore.setBackgroundUri("content://com.example.docs/wallpaper")
+        sourceStore.setTerminalBackgroundUri("content://com.example.docs/term_bg")
+
+        for (slotIdx in 0 until CustomThemeSlot.SLOT_COUNT) {
+            sourceStore.setCustomSlot(
+                slotIdx,
+                CustomThemeSlot(
+                    name = "Optical-$slotIdx",
+                    isDark = slotIdx != 1,
+                    background = 0xFF0A0E14.toInt() + slotIdx,
+                    surface = 0xFF131B24.toInt() + slotIdx,
+                    primary = 0xFF38BDF8.toInt(),
+                    accent = 0xFF22D3EE.toInt(),
+                    text = 0xFFF1F5F9.toInt(),
+                    textDim = 0xFF94A3B8.toInt(),
+                    terminalBackground = 0xFF05070A.toInt(),
+                    terminalForeground = 0xFFE2E8F0.toInt(),
+                ),
+            )
+        }
+        sourceStore.setThemeId("custom:1")
+        sourceStore.setCustomAccent(0xFF0EA5E9.toInt())
+        sourceStore.setCustomText(0xFFFFFFFF.toInt())
+
+        val exportedJson = ThemeJsonCodec.exportJson(sourceStore)
+
+        val targetPrefs = InMemorySharedPreferences()
+        val targetStore = ThemeStore(targetPrefs)
+        val importResult = ThemeJsonCodec.importJson(targetStore, exportedJson)
+
+        assertTrue(importResult.applied)
+        assertTrue(importResult.restoredKeyCount >= 45L)
+        assertEquals("custom:1", targetStore.themeId())
+        assertTrue(targetStore.uiPureBlack())
+        assertEquals("always", targetStore.uiGlassMode())
+        assertEquals("ultra", targetStore.uiGlassLevel())
+        assertEquals("fixed", targetStore.uiNavStyle())
+        assertEquals("mono", targetStore.uiFontChoice())
+        assertEquals(86, targetStore.uiSurfaceOpacityPercent())
+        assertEquals(20, targetStore.cornerRadiusDp())
+        assertEquals(OeTextScaleMode.Custom, targetStore.textScaleMode())
+        assertEquals(120, targetStore.textScalePercent())
+        assertEquals(16, targetStore.terminalFontSizeSp())
+        assertEquals("content://com.example.docs/wallpaper", targetStore.backgroundUri())
+        assertEquals("content://com.example.docs/term_bg", targetStore.terminalBackgroundUri())
+        assertEquals("Optical-0", targetStore.customSlot(0)?.name)
+        assertEquals("Optical-1", targetStore.customSlot(1)?.name)
+        assertEquals("Optical-2", targetStore.customSlot(2)?.name)
+        assertEquals(0xFF0EA5E9.toInt(), targetStore.customAccent())
+        assertEquals(0xFFFFFFFF.toInt(), targetStore.customText())
+    }
+
+    @Test
+    fun malformedOrUnsafeThemeJsonIsRejectedWithoutMutatingStore() {
+        val prefs = InMemorySharedPreferences()
+        val store = ThemeStore(prefs)
+        store.setUiPureBlack(true)
+
+        val badSchema = ThemeJsonCodec.importJson(store, """{"schemaVersion":99,"ui_pure_black":false}""")
+        assertFalse(badSchema.applied)
+        assertEquals("UNSUPPORTED_SCHEMA", badSchema.errorCode)
+        assertTrue(store.uiPureBlack())
+
+        val badUri = ThemeJsonCodec.importJson(
+            store,
+            """{"schemaVersion":1,"background_uri":"file:///etc/passwd","ui_pure_black":false}""",
+        )
+        assertFalse(badUri.applied)
+        assertEquals("INVALID_URI", badUri.errorCode)
+        assertTrue(store.uiPureBlack())
+    }
+
+    @Test
+    fun bridgeEnforcesHonestStartDeduplicationTerminalRoundtripAndDesktopGate() {
+        val settingsPrefs = InMemorySharedPreferences()
+        val themePrefs = InMemorySharedPreferences()
+        val settings = SettingsManager(settingsPrefs)
+        val themeStore = ThemeStore(themePrefs)
+        val port = FakeHostPort()
+
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val initial = controller.getWorkspaceSnapshot()
+        assertEquals(1L, initial.version)
+        assertEquals("inst-ubuntu", initial.activeInstanceId)
+        assertFalse(initial.telemetry.cpuKnown)
+        assertNull(initial.telemetry.cpuFraction)
+
+        // Open native terminal passes exact credentials & persists activeInstanceId
+        val termResult = controller.openTerminal(
+            CommandRequest("req-term-1", "inst-ubuntu", initial.version, false),
+        )
+        assertEquals(CommandStatus.COMPLETED, termResult.status)
+        assertEquals(1, port.launchedTerminals.size)
+        assertEquals("tok-ubuntu", port.launchedTerminals.first().bridgeToken)
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+
+        // Duplicate requestId is deduplicated
+        val dupTerm = controller.openTerminal(
+            CommandRequest("req-term-1", "inst-ubuntu", initial.version, false),
+        )
+        assertEquals(CommandStatus.DEDUPLICATED, dupTerm.status)
+        assertEquals(1, port.launchedTerminals.size)
+
+        // Desktop entry strictly respects DesktopEntryPolicy (closed by default)
+        assertFalse(DesktopEntryPolicy.supportsDesktop())
+        val desktopResult = controller.openDesktop(
+            CommandRequest("req-desk-1", "inst-ubuntu", initial.version, false),
+        )
+        assertEquals(CommandStatus.REJECTED, desktopResult.status)
+        assertEquals("DESKTOP_GATE_CLOSED", desktopResult.errorCode)
+        assertTrue(port.launchedDesktops.isEmpty())
+
+        // Start stopped instance stays ACCEPTED + PREPARING, never optimistically RUNNING
+        val startResult = controller.startInstance(
+            CommandRequest("req-start-1", "inst-debian", initial.version, false),
+        )
+        assertEquals(CommandStatus.ACCEPTED, startResult.status)
+        val afterStart = controller.getWorkspaceSnapshot()
+        val debianSummary = afterStart.instances.first { it.id == "inst-debian" }
+        assertEquals(InstanceStatus.PREPARING, debianSummary.status)
+        assertFalse(debianSummary.canOpenTerminal)
+
+        // Process recreation / new controller restores exact persisted activeInstanceId
+        val recreated = FlutterWorkspaceController(port, settings, themeStore)
+        assertEquals("inst-debian", recreated.getWorkspaceSnapshot().activeInstanceId)
+    }
+
+    @Test
+    fun deadLiveSessionProjectsHonestlyAsDisconnectedNotRunning() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val port = FakeHostPort()
+        port.records[0] = port.records[0].copy(
+            status = InstanceStatus.RUNNING,
+            liveSessionAlive = false,
+        )
+
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val snap = controller.getWorkspaceSnapshot()
+        val ubuntu = snap.instances.first { it.id == "inst-ubuntu" }
+        assertEquals(InstanceStatus.DISCONNECTED, ubuntu.status)
+        assertFalse(ubuntu.canOpenTerminal)
+
+        // Attempting to open terminal on disconnected instance is rejected honestly
+        val term = controller.openTerminal(
+            CommandRequest("req-dead", "inst-ubuntu", snap.version, false),
+        )
+        assertEquals(CommandStatus.REJECTED, term.status)
+        assertEquals("INSTANCE_NOT_RUNNING", term.errorCode)
+    }
+
+    @Test
+    fun flutterShellConfigCoexistsSafelyWithSettingsManagerKeys() {
+        val prefs = InMemorySharedPreferences()
+        val settings = SettingsManager(prefs)
+        settings.lastActiveInstanceId = "inst-ubuntu"
+        settings.isTerminalKeepScreenOn = true
+
+        // Phase 3 default on ui/flutter-migration: Flutter shell is enabled by default.
+        assertTrue(FlutterShellConfig.isEnabled(prefs))
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = false,
+            ),
+        )
+        // Robolectric unit tests instantiating MainActivity directly stay on legacy Compose unless opted in.
+        assertFalse(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = true,
+            ),
+        )
+        // Retired legacy extras and persisted opt-outs cannot replace the workstation.
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = true,
+                hasLegacyRoute = false,
+                isRobolectric = false,
+            ),
+        )
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = true,
+                isRobolectric = false,
+            ),
+        )
+
+        FlutterShellConfig.setEnabled(prefs, false)
+        assertFalse(FlutterShellConfig.isEnabled(prefs))
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = false,
+            ),
+        )
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+        assertTrue(settings.isTerminalKeepScreenOn)
+
+        FlutterShellConfig.setEnabled(prefs, true)
+        assertTrue(FlutterShellConfig.isEnabled(prefs))
+        assertTrue(
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                prefs = prefs,
+                forceLegacy = false,
+                hasLegacyRoute = false,
+                isRobolectric = true,
+            ),
+        )
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun shouldRedirectFromMainActivityBypassesDirectLaunchAndQaExtrasButRedirectsPlainMain() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        FlutterShellConfig.setEnabled(context, true)
+
+        assertTrue(
+            "Plain ACTION_MAIN with no launch/QA extras must still redirect to Flutter",
+            FlutterShellConfig.shouldRedirectFromMainActivity(context, Intent(Intent.ACTION_MAIN)),
+        )
+        assertTrue(
+            "Blank action_launch_instance_id must not suppress Flutter redirect",
+            FlutterShellConfig.shouldRedirectFromMainActivity(
+                context,
+                Intent(Intent.ACTION_MAIN).putExtra("action_launch_instance_id", "   "),
+            ),
+        )
+
+        val directLaunchIntents = listOf(
+            "action_launch_instance_id" to Intent(Intent.ACTION_MAIN).putExtra("action_launch_instance_id", "inst-123"),
+            "qa_enable_desktop_entry=true" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_desktop_entry", true),
+            "qa_enable_desktop_entry=false" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_desktop_entry", false),
+            "qa_enable_experimental_zrle" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_experimental_zrle", true),
+            "qa_force_raw_fallback" to Intent(Intent.ACTION_MAIN).putExtra("qa_force_raw_fallback", true),
+            "qa_open_desktop_instance_id" to Intent(Intent.ACTION_MAIN).putExtra("qa_open_desktop_instance_id", "inst-123"),
+            "qa_launch_standalone_uml_alpine" to Intent(Intent.ACTION_MAIN).putExtra("qa_launch_standalone_uml_alpine", true),
+            "qa_launch_standalone_uml_debian" to Intent(Intent.ACTION_MAIN).putExtra("qa_launch_standalone_uml_debian", true),
+        )
+        for ((label, intent) in directLaunchIntents) {
+            assertEquals(label, label.startsWith("qa_"), FlutterShellConfig.hasQaAction(intent))
+            assertFalse(
+                "Direct launch/QA extra '$label' must bypass Flutter redirect",
+                FlutterShellConfig.shouldRedirectFromMainActivity(context, intent),
+            )
+        }
+    }
+
+    @Test
+    fun freshThemeJsonRoundtripPreservesAutoGlassAndClearsStaleOptionalKeys() {
+        // An unset AUTO preference opts into Prism on capable devices.
+        val freshStore = ThemeStore(InMemorySharedPreferences())
+        assertNull(freshStore.uiGlassLevelKeyOrNull())
+        val freshExport = ThemeJsonCodec.exportJson(freshStore)
+
+        // Target store starts with stale custom accent, wallpaper, and custom slot
+        val targetStore = ThemeStore(InMemorySharedPreferences())
+        targetStore.setCustomAccent(0xFFFF0000.toInt())
+        targetStore.setBackgroundUri("content://stale.provider/bg")
+        targetStore.setCustomSlot(
+            0,
+            CustomThemeSlot(
+                name = "Stale",
+                isDark = true,
+                background = 0xFF000000.toInt(),
+                surface = 0xFF111111.toInt(),
+                primary = 0xFF222222.toInt(),
+                accent = 0xFF333333.toInt(),
+                text = 0xFFFFFFFF.toInt(),
+                textDim = 0xFFAAAAAA.toInt(),
+                terminalBackground = 0xFF000000.toInt(),
+                terminalForeground = 0xFFFFFFFF.toInt(),
+            ),
+        )
+
+        val result = ThemeJsonCodec.importJson(targetStore, freshExport)
+        assertTrue(result.applied)
+        assertNull(targetStore.uiGlassLevelKeyOrNull())
+        assertNull(targetStore.customAccent())
+        assertNull(targetStore.backgroundUri())
+        assertNull(targetStore.customSlot(0))
+
+        // Explicit choices must continue to round-trip independently.
+        val controller = FlutterWorkspaceController(
+            FakeHostPort(),
+            SettingsManager(InMemorySharedPreferences()),
+            targetStore,
+        )
+        assertEquals(GlassTierValue.FULL, controller.getWorkspaceSnapshot().theme.glassTier)
+        assertEquals(GlassTierValue.LIGHT, controller.setGlassMode(GlassModeValue.AUTO).theme.glassTier)
+        assertEquals(GlassTierValue.SOLID, controller.setGlassMode(GlassModeValue.OFF).theme.glassTier)
+        assertEquals(GlassTierValue.FULL, controller.setGlassMode(GlassModeValue.ALWAYS).theme.glassTier)
+    }
+
+    @Test
+    fun deferredAsyncStartRetainsPendingCommandDeduplicatesRapidTapAndTracksActiveTelemetry() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val port = FakeHostPort().apply {
+            deferStartStatusTransition = true
+            asyncStop = true
+        }
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val initial = controller.getWorkspaceSnapshot()
+        assertEquals("inst-ubuntu", port.telemetryInstanceIds.last())
+
+        // Switch active instance -> telemetry queries active instance ID
+        controller.selectActiveInstance("inst-debian")
+        assertEquals("inst-debian", port.telemetryInstanceIds.last())
+
+        // Start stopped instance when backend stays STOPPED immediately after accepted
+        val firstStart = controller.startInstance(
+            CommandRequest("req-async-1", "inst-debian", initial.version, false),
+        )
+        assertEquals(CommandStatus.ACCEPTED, firstStart.status)
+        val pendingSnap = controller.getWorkspaceSnapshot()
+        assertEquals("req-async-1", pendingSnap.pendingCommand?.requestId)
+        assertEquals("start", pendingSnap.pendingCommand?.action)
+        assertEquals(InstanceStatus.PREPARING, pendingSnap.instances.first { it.id == "inst-debian" }.status)
+        assertFalse(pendingSnap.instances.first { it.id == "inst-debian" }.canStop)
+
+        // Rapid second tap with a NEW requestId is still deduplicated while start is pending
+        val secondStart = controller.startInstance(
+            CommandRequest("req-async-2", "inst-debian", pendingSnap.version, false),
+        )
+        assertEquals(CommandStatus.DEDUPLICATED, secondStart.status)
+        assertEquals(1, port.startedInstances.size)
+
+        // Returning from background during a cold launch must not enable another launch.
+        controller.reconcilePendingOnHostResume()
+        assertEquals("req-async-1", controller.refreshWorkspace().pendingCommand?.requestId)
+        val index = port.records.indexOfFirst { it.id == "inst-debian" }
+        port.records[index] = port.records[index].copy(status = InstanceStatus.RUNNING, liveSessionAlive = false)
+        val connecting = controller.refreshWorkspace()
+        assertEquals(InstanceStatus.PREPARING, connecting.instances.first { it.id == "inst-debian" }.status)
+        assertEquals("req-async-1", connecting.pendingCommand?.requestId)
+        port.records[index] = port.records[index].copy(
+            status = InstanceStatus.DISCONNECTED, statusDetail = "stale transport status",
+        )
+        val stillConnecting = controller.refreshWorkspace()
+        assertEquals(InstanceStatus.PREPARING, stillConnecting.instances.first { it.id == "inst-debian" }.status)
+        assertEquals("req-async-1", stillConnecting.pendingCommand?.requestId)
+        val earlyStop = controller.stopInstance(
+            CommandRequest("too-early-stop", "inst-debian", stillConnecting.version, false),
+        )
+        assertEquals("START_IN_PROGRESS", earlyStop.errorCode)
+        assertEquals("req-async-1", controller.getWorkspaceSnapshot().pendingCommand?.requestId)
+        port.records[index] = port.records[index].copy(status = InstanceStatus.RUNNING, liveSessionAlive = true)
+        assertNull(controller.refreshWorkspace().pendingCommand)
+
+        // Async stop keeps pendingCommand until backend confirms STOPPED
+        val stopRes = controller.stopInstance(
+            CommandRequest("req-stop-1", "inst-ubuntu", controller.getWorkspaceSnapshot().version, false),
+        )
+        assertEquals(CommandStatus.ACCEPTED, stopRes.status)
+        assertEquals("stop", controller.getWorkspaceSnapshot().pendingCommand?.action)
+        port.records[0] = port.records[0].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
+        assertNull(controller.refreshWorkspace().pendingCommand)
+    }
+
+    @Test
+    fun failedGuestLaunchReleasesOnlyTheMatchingRequestAndAllowsRetry() {
+        val controller = FlutterWorkspaceController(
+            FakeHostPort().apply { deferStartStatusTransition = true },
+            SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val start = CommandRequest("first", "inst-debian", controller.getWorkspaceSnapshot().version, false)
+        assertEquals(CommandStatus.ACCEPTED, controller.startInstance(start).status)
+        controller.finishStart("inst-debian", "stale", "old failure")
+        assertEquals("first", controller.refreshWorkspace().pendingCommand?.requestId)
+        controller.finishStart("inst-debian", "first", "请检查根盘")
+        val snapshot = controller.refreshWorkspace()
+        assertNull(snapshot.pendingCommand)
+        assertEquals("START_FAILED", snapshot.lastError?.code)
+        assertEquals("inst-debian", snapshot.lastError?.instanceId)
+        assertEquals(CommandStatus.ACCEPTED, controller.startInstance(
+            CommandRequest("second", "inst-debian", snapshot.version, false),
+        ).status)
+        assertNull(controller.refreshWorkspace().lastError)
+    }
+
+    @Test
+    fun themeStudioBridgeMutationsPersistToThemeStoreAndSettingsManager() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val controller = FlutterWorkspaceController(FakeHostPort(), settings, themeStore)
+
+        // Default flagship preset resolves to mascot-dark under dark system mode with 16 ANSI colors
+        val initial = controller.getWorkspaceSnapshot()
+        assertEquals("mascot-dark", initial.theme.themeId)
+        assertEquals(16, initial.theme.ansiColors.size)
+        assertEquals(-1L, initial.theme.cornerRadiusDp)
+        assertEquals(16, themeStore.cornerRadiusDp())
+        assertEquals(16L, controller.setCornerRadiusDp(16L).theme.cornerRadiusDp)
+
+        // Switch preset -> persisted in ThemeStore
+        val everforestSnap = controller.setThemeId("everforest")
+        assertEquals("everforest", themeStore.themeId())
+        assertEquals("everforest", everforestSnap.theme.themeId)
+
+        // Custom accent, opacity, corner radius, font, scrim, cursor blink
+        val accentSnap = controller.setCustomAccent(0xFF9B87C4L)
+        assertEquals(0xFF9B87C4.toInt(), themeStore.customAccent())
+        assertEquals(0xFF9B87C4L, accentSnap.theme.customAccentArgb)
+
+        val opacitySnap = controller.setSurfaceOpacityPercent(82L)
+        assertEquals(82, themeStore.uiSurfaceOpacityPercent())
+        assertEquals(82L, opacitySnap.theme.surfaceOpacityPercent)
+
+        val cornerSnap = controller.setCornerRadiusDp(20L)
+        assertEquals(20, themeStore.cornerRadiusDp())
+        assertEquals(20L, cornerSnap.theme.cornerRadiusDp)
+
+        val fontSnap = controller.setFontChoice("mono")
+        assertEquals("mono", themeStore.uiFontChoice())
+        assertEquals("mono", fontSnap.theme.fontChoice)
+
+        val scrimSnap = controller.setTerminalScrimAlpha(140L)
+        assertEquals(140, themeStore.terminalScrimAlpha())
+        assertEquals(140L, scrimSnap.theme.terminalScrimAlpha)
+
+        val blinkSnap = controller.setCursorBlink(false)
+        assertFalse(settings.isTerminalCursorBlinkEnabled)
+        assertFalse(blinkSnap.theme.cursorBlink)
+
+        // Save custom slot 0 & apply immediately -> resolves custom:1
+        val slot = CustomThemeSlotData(
+            slotIndex = 0L,
+            name = "Lavender Lab",
+            isDark = true,
+            backgroundArgb = 0xFF0E0C12L,
+            surfaceArgb = 0xFF1A1620L,
+            primaryArgb = 0xFF9B87C4L,
+            accentArgb = 0xFFB9A6DCL,
+            textArgb = 0xFFEFEAF5L,
+            textDimArgb = 0xFFA79FB5L,
+            terminalBgArgb = 0xFF0B0910L,
+            terminalFgArgb = 0xFFEFEAF5L,
+        )
+        val slotSnap = controller.saveCustomSlot(slot, true)
+        assertEquals("custom:1", themeStore.themeId())
+        assertEquals("Lavender Lab", themeStore.customSlot(0)?.name)
+        assertEquals("custom:1", slotSnap.theme.themeId)
+
+        // Clear active custom slot -> falls back safely to catalog default
+        val clearedSnap = controller.clearCustomSlot(0L)
+        assertNull(themeStore.customSlot(0))
+        assertTrue(clearedSnap.theme.themeId.startsWith("mascot-"))
+
+        // Clear background wallpaper
+        themeStore.setBackgroundUri("content://com.orchestella.test/wall.png")
+        val clearedBg = controller.clearBackgroundWallpaper()
+        assertNull(themeStore.backgroundUri())
+        assertNull(clearedBg.theme.backgroundUri)
+    }
+
+    @Test
+    fun stage2aGuardsDeletePhraseRunningHardwareEditAndPortForwardRange() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+
+        // Delete rejects wrong confirm phrase
+        val badPhrase = controller.deleteInstance(
+            InstanceDeleteRequest("del-1", "inst-debian", "wrong"),
+        )
+        assertEquals(CommandStatus.REJECTED, badPhrase.status)
+        assertEquals("DELETE_CONFIRM_MISMATCH", badPhrase.errorCode)
+
+        // Delete rejects running instance even with exact phrase
+        val delRunning = controller.deleteInstance(
+            InstanceDeleteRequest("del-2", "inst-ubuntu", FlutterWorkspaceController.DELETE_CONFIRM_PHRASE),
+        )
+        assertEquals(CommandStatus.REJECTED, delRunning.status)
+        assertEquals("DELETE_RUNNING_FORBIDDEN", delRunning.errorCode)
+
+        // Hardware edit rejects running instance and disk shrink
+        val hwRunning = controller.updateInstanceHardware(
+            InstanceHardwareUpdateRequest("hw-1", "inst-ubuntu", 4L, 2048L, 16L, false),
+        )
+        assertEquals(CommandStatus.REJECTED, hwRunning.status)
+        assertEquals("HARDWARE_EDIT_REQUIRES_STOPPED", hwRunning.errorCode)
+
+        val hwShrink = controller.updateInstanceHardware(
+            InstanceHardwareUpdateRequest("hw-2", "inst-debian", 2L, 2048L, 4L, false),
+        )
+        assertEquals(CommandStatus.REJECTED, hwShrink.status)
+        assertEquals("DISK_SHRINK_FORBIDDEN", hwShrink.errorCode)
+
+        // Port forward rejects privileged host port (<1024) and UDP protocol
+        val badPort = controller.addPortForward(
+            PortForwardMutationRequest("pf-1", "inst-ubuntu", null, PortProtocolValue.TCP, 80L, 80L, "http"),
+        )
+        assertEquals(CommandStatus.REJECTED, badPort.status)
+        assertEquals("INVALID_HOST_PORT", badPort.errorCode)
+
+        val badProto = controller.addPortForward(
+            PortForwardMutationRequest("pf-2", "inst-ubuntu", null, PortProtocolValue.UDP, 8080L, 8080L, "udp"),
+        )
+        assertEquals(CommandStatus.REJECTED, badProto.status)
+        assertEquals("UNSUPPORTED_PROTOCOL", badProto.errorCode)
+
+        // Cold backup rejects running instance
+        val backupRunning = controller.exportInstanceBackup(
+            CommandRequest("bk-1", "inst-ubuntu", 1L, false),
+        )
+        assertEquals(CommandStatus.REJECTED, backupRunning.status)
+        assertEquals("COLD_BACKUP_REQUIRES_STOPPED", backupRunning.errorCode)
+
+        // SSH save rejects invalid port
+        val badSsh = controller.saveSshProfile(
+            SshProfileData("s1", "bad", "127.0.0.1", 0L, "root", "PASSWORD", null, "", ""),
+        )
+        assertEquals(CommandStatus.REJECTED, badSsh.status)
+        assertEquals("INVALID_SSH_PORT", badSsh.errorCode)
+    }
+
+    @Test
+    fun stage2bCreateInstanceValidatesHostnameUsernameQuotaAndDeduplicates() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        val controller = FlutterWorkspaceController(FakeHostPort(), settings, themeStore)
+
+        val badHost = controller.createInstance(
+            CreateInstanceRequestData(
+                requestId = "wiz-1",
+                distroId = "ubuntu",
+                engineId = "uml",
+                mirrorSource = "TUNA",
+                useLocalRootfs = true,
+                customRootfsUri = null,
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                hostname = "-bad-host",
+                defaultUser = "ubuntu",
+                password = "",
+                enableSshForward = true,
+                sshHostPort = 2222L,
+                autoUpdateOnFirstBoot = false,
+            ),
+        )
+        assertEquals(CommandStatus.REJECTED, badHost.status)
+        assertEquals("INVALID_HOSTNAME", badHost.errorCode)
+
+        val badUser = controller.createInstance(
+            CreateInstanceRequestData(
+                requestId = "wiz-2",
+                distroId = "ubuntu",
+                engineId = "uml",
+                mirrorSource = "TUNA",
+                useLocalRootfs = true,
+                customRootfsUri = null,
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                hostname = "ubuntu-ok",
+                defaultUser = "1BadUser",
+                password = "",
+                enableSshForward = true,
+                sshHostPort = 2222L,
+                autoUpdateOnFirstBoot = false,
+            ),
+        )
+        assertEquals(CommandStatus.REJECTED, badUser.status)
+        assertEquals("INVALID_USERNAME", badUser.errorCode)
+
+        val dupReq = controller.createInstance(
+            CreateInstanceRequestData(
+                requestId = "wiz-2",
+                distroId = "ubuntu",
+                engineId = "uml",
+                mirrorSource = "TUNA",
+                useLocalRootfs = true,
+                customRootfsUri = null,
+                cpuCores = 2L,
+                ramMb = 2048L,
+                diskGb = 12L,
+                hostname = "ubuntu-ok",
+                defaultUser = "ubuntu",
+                password = "",
+                enableSshForward = true,
+                sshHostPort = 2222L,
+                autoUpdateOnFirstBoot = false,
+            ),
+        )
+        assertEquals(CommandStatus.DEDUPLICATED, dupReq.status)
+    }
+
+    @Test
+    fun stage2cSettingsRoundtripPersistsAllOrchestellaSettingsKeys() {
+        val prefs = InMemorySharedPreferences()
+        val settings = SettingsManager(prefs)
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+        var storedMotion = "standard"
+        var storedMirror = "MULTI_TIER"
+        var storedOrder = listOf("Primary", "Storage", "Metrics", "Recent")
+        var storedHidden = emptyList<String>()
+        var shellEnabled = true
+
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun readConfigPreferences() = Pair(storedMotion, storedMirror)
+            override fun writeConfigPreferences(sectionMotion: String, defaultMirror: String) {
+                storedMotion = sectionMotion
+                storedMirror = defaultMirror
+            }
+            override fun readDashboardLayout() = Pair(storedOrder, storedHidden)
+            override fun writeDashboardLayout(order: List<String>, hidden: List<String>) {
+                storedOrder = order
+                storedHidden = hidden
+            }
+            override fun isFlutterShellEnabled() = shellEnabled
+            override fun setFlutterShellEnabled(enabled: Boolean): HostActionOutcome {
+                shellEnabled = enabled
+                return HostActionOutcome(accepted = true, completed = true)
+            }
+        }
+        val controller = FlutterWorkspaceController(port, settings, themeStore)
+        val updated = controller.updateAppSettings(
+            AppSettingsData(
+                bootAutoStart = true,
+                updateCheckEnabled = false,
+                batteryPolicy = "PERFORMANCE",
+                terminalCursorBlink = false,
+                terminalKeepScreenOn = true,
+                terminalCanvasRenderer = false,
+                terminalBellHaptic = false,
+                terminalBellFlash = false,
+                acceleratorLaneEnabled = true,
+                stageTraceDiagnosticsEnabled = true,
+                desktopClipboardSync = false,
+                umlDisplayShmEnabled = false,
+                sectionMotion = "reduced",
+                defaultMirror = "TUNA",
+                dashboardCardOrder = listOf("Metrics", "Primary", "Storage", "Recent"),
+                dashboardHiddenCards = listOf("Recent"),
+                flutterShellEnabled = false,
+            ),
+        )
+
+        assertTrue(settings.isBootAutoStartEnabled)
+        assertFalse(settings.isUpdateCheckEnabled)
+        assertEquals("PERFORMANCE", settings.batteryPolicy.name)
+        assertFalse(settings.isTerminalCursorBlinkEnabled)
+        assertTrue(settings.isTerminalKeepScreenOn)
+        assertFalse(settings.isTerminalCanvasRendererEnabled)
+        assertFalse(settings.isTerminalBellHapticEnabled)
+        assertFalse(settings.isTerminalBellFlashEnabled)
+        assertTrue(settings.isAcceleratorLaneEnabled)
+        assertTrue(settings.isStageTraceDiagnosticsEnabled)
+        assertFalse(settings.isDesktopClipboardSyncEnabled)
+        assertFalse(settings.isUmlDisplayShmEnabled)
+        assertEquals("reduced", updated.sectionMotion)
+        assertEquals("TUNA", updated.defaultMirror)
+        assertEquals(listOf("Metrics", "Primary", "Storage", "Recent"), updated.dashboardCardOrder)
+        assertEquals(listOf("Recent"), updated.dashboardHiddenCards)
+        assertFalse(updated.flutterShellEnabled)
+    }
+
+    @Test
+    fun offlineStopReconcilerGuardsInFlightLaunchAndResetsDisconnectedAndSuspended() {
+        var reconciled = 0
+        var reset = 0
+        var refreshed = 0
+
+        // Must refuse metadata reset while cold launch is in flight (DW-09 invariant).
+        val inFlight = FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { InstanceLifecycle.State.RUNNING },
+            isLaunchInFlight = { true },
+            reconcileRunningOrSuspended = { reconciled++ },
+            resetInterruptedOrCrashed = { reset++ },
+            onStateReset = { refreshed++ },
+        )
+        assertFalse(inFlight.accepted)
+        assertEquals("LAUNCH_IN_FLIGHT", inFlight.errorCode)
+        assertEquals(0, reconciled)
+        assertEquals(0, refreshed)
+
+        // Missing instance fails cleanly without NPE.
+        val missing = FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { null },
+            isLaunchInFlight = { false },
+            reconcileRunningOrSuspended = { reconciled++ },
+            resetInterruptedOrCrashed = { reset++ },
+            onStateReset = { refreshed++ },
+        )
+        assertFalse(missing.accepted)
+        assertEquals("INSTANCE_NOT_FOUND", missing.errorCode)
+
+        // Disconnected RUNNING and SUSPENDED both reconcile atomically to STOPPED.
+        for (state in listOf(InstanceLifecycle.State.RUNNING, InstanceLifecycle.State.SUSPENDED)) {
+            val res = FlutterLifecycleDelegation.reconcileOfflineStop(
+                loadState = { state },
+                isLaunchInFlight = { false },
+                reconcileRunningOrSuspended = { reconciled++ },
+                resetInterruptedOrCrashed = { reset++ },
+                onStateReset = { refreshed++ },
+            )
+            assertTrue(res.accepted)
+            assertTrue(res.completed)
+        }
+        assertEquals(2, reconciled)
+        assertEquals(2, refreshed)
+
+        // CRASHED resets cleanly via resetToStopped.
+        val crashed = FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { InstanceLifecycle.State.CRASHED },
+            isLaunchInFlight = { false },
+            reconcileRunningOrSuspended = { reconciled++ },
+            resetInterruptedOrCrashed = { reset++ },
+            onStateReset = { refreshed++ },
+        )
+        assertTrue(crashed.accepted)
+        assertTrue(crashed.completed)
+        assertEquals(1, reset)
+        assertEquals(3, refreshed)
+    }
+
+    @Test
+    fun delegateRestartLaunchesImmediatelyAfterSynchronousOfflineResetAndPropagatesRefusal() {
+        var starts = 0
+
+        // Disconnected instance reset completes synchronously -> restart MUST launch immediately.
+        val disconnectedRestart = FlutterLifecycleDelegation.delegateRestart(
+            stopAction = { HostActionOutcome(accepted = true, completed = true, message = "已复位") },
+            startAction = {
+                starts++
+                HostActionOutcome(accepted = true, completed = false, message = "已启动")
+            },
+        )
+        assertTrue(disconnectedRestart.accepted)
+        assertEquals("已启动", disconnectedRestart.message)
+        assertEquals(1, starts)
+
+        // Failed/refused stop (e.g. LAUNCH_IN_FLIGHT) must propagate error without starting.
+        val refusedRestart = FlutterLifecycleDelegation.delegateRestart(
+            stopAction = {
+                HostActionOutcome(accepted = false, errorCode = "LAUNCH_IN_FLIGHT", message = "正在启动中")
+            },
+            startAction = {
+                starts++
+                HostActionOutcome(accepted = true, completed = false)
+            },
+        )
+        assertFalse(refusedRestart.accepted)
+        assertEquals("LAUNCH_IN_FLIGHT", refusedRestart.errorCode)
+        assertEquals(1, starts)
+
+        // Live async shutdown returns accepted wait outcome without double-starting prematurely.
+        val liveRestart = FlutterLifecycleDelegation.delegateRestart(
+            stopAction = { HostActionOutcome(accepted = true, completed = false, message = "关机中") },
+            startAction = {
+                starts++
+                HostActionOutcome(accepted = true, completed = false)
+            },
+        )
+        assertTrue(liveRestart.accepted)
+        assertFalse(liveRestart.completed)
+        assertEquals(1, starts)
+    }
+}

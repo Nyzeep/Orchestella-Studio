@@ -17,6 +17,16 @@ public final class DesktopKeyMapper {
             49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44};
     private DesktopKeyMapper() { }
 
+    /** Only exact physical Ctrl+Alt chords; ordinary guest keys and additional modifiers pass through. */
+    static boolean hostShortcut(KeyEvent event) {
+        if (!event.hasModifiers(KeyEvent.META_CTRL_ON | KeyEvent.META_ALT_ON)) return false;
+        return switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_H, KeyEvent.KEYCODE_T, KeyEvent.KEYCODE_R, KeyEvent.KEYCODE_K,
+                 KeyEvent.KEYCODE_P, KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_X -> true;
+            default -> false;
+        };
+    }
+
     public static int linuxCode(int androidCode) {
         if (androidCode >= 29 && androidCode <= 54) return LETTERS[androidCode - 29];
         if (androidCode == 7) return 11;

@@ -11,10 +11,10 @@ public final class UmlGpuQuotaPolicy {
     public static final long MIB = 1024L * 1024L;
     public static final double DEFAULT_HOST_RAM_RATIO = 0.25d;
     public static final long MIN_VRAM_QUOTA_BYTES = 64L * MIB;
-    public static final long DEFAULT_MAX_VRAM_QUOTA_BYTES = 1024L * MIB;
+    public static final long DEFAULT_MAX_VRAM_QUOTA_BYTES = 1536L * MIB;
     public static final long MAX_CONFIGURABLE_VRAM_QUOTA_BYTES = 2048L * MIB;
     public static final long MIN_SINGLE_ALLOC_BYTES = 16L * MIB;
-    public static final long DEFAULT_MAX_SINGLE_ALLOC_CAP_BYTES = 256L * MIB;
+    public static final long DEFAULT_MAX_SINGLE_ALLOC_CAP_BYTES = 640L * MIB;
     public static final int DEFAULT_MAX_ALLOC_COUNT = 4096;
     public static final int MIN_MAX_ALLOC_COUNT = 64;
     public static final int MAX_MAX_ALLOC_COUNT = 16384;
@@ -206,6 +206,9 @@ public final class UmlGpuQuotaPolicy {
     }
 
     public static long defaultMaxSingleAllocBytes(long vramQuotaBytes) {
+        if (vramQuotaBytes >= 1024L * MIB) {
+            return Math.min((vramQuotaBytes * 5L) / 8L, DEFAULT_MAX_SINGLE_ALLOC_CAP_BYTES);
+        }
         return Math.min(vramQuotaBytes / 2L, DEFAULT_MAX_SINGLE_ALLOC_CAP_BYTES);
     }
 

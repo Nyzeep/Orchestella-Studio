@@ -35,6 +35,13 @@ public class DistroInstanceCreator {
     private final Path privateDirectory;
     private final long rootVolumeBytes;
     private final StorageContract.StorageSpaceChecker spaceChecker;
+    private final CreationGuard guard;
+
+    /** A stop may abort verification, but it must never race volume or metadata creation. */
+    public interface CreationGuard {
+        default void checkpoint() {}
+        default void beforeCommit() {}
+    }
 
     public DistroInstanceCreator(
             DistroManifest manifest,
@@ -65,6 +72,17 @@ public class DistroInstanceCreator {
             Path privateDirectory,
             long rootVolumeBytes,
             StorageContract.StorageSpaceChecker spaceChecker) {
+        this(manifest, controller, privateDirectory, rootVolumeBytes, spaceChecker, new CreationGuard() {});
+    }
+
+    public DistroInstanceCreator(
+            DistroManifest manifest,
+            InstanceLifecycle.Controller controller,
+            Path privateDirectory,
+            long rootVolumeBytes,
+            StorageContract.StorageSpaceChecker spaceChecker,
+            CreationGuard guard) {
+        this.guard = Objects.requireNonNull(guard, "guard");
         this.manifest = Objects.requireNonNull(manifest, "manifest");
         this.controller = Objects.requireNonNull(controller, "controller");
         this.privateDirectory = Objects.requireNonNull(privateDirectory, "privateDirectory").toAbsolutePath().normalize();
@@ -187,15 +205,29 @@ public class DistroInstanceCreator {
                             System.currentTimeMillis());
             throw new ExecutionPolicyContract.ExecutionPolicyRefusalException(refusalDiagnostic);
         }
+        InputStream checked = new FilterInputStream(archive) {
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                guard.checkpoint();
+                return in.read(bytes, offset, length);
+            }
+
+            @Override
+            public int read() throws IOException {
+                guard.checkpoint();
+                return in.read();
+            }
+        };
         if (alreadyStaged) {
-            manifest.requireVerified(archive, declaredSize);
+            manifest.requireVerified(checked, declaredSize);
         } else {
-            stageVerifiedArchive(archive, declaredSize);
+            stageVerifiedArchive(checked, declaredSize);
         }
 
         Path volumes = privateDirectory.resolve("root-volumes");
         Files.createDirectories(volumes);
         StorageContract.StoragePreflight.checkCreationSpace(spaceChecker, volumes, rootVolumeBytes);
+        guard.beforeCommit();
         Path volume = volumes.resolve(UUID.randomUUID() + ".raw");
         try {
             try (SeekableByteChannel channel = Files.newByteChannel(volume, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {

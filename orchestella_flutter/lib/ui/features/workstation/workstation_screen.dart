@@ -1,0 +1,1088 @@
+import 'package:flutter/semantics.dart' show OrdinalSortKey;
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../core/backdrop/workbench_backdrop.dart';
+import '../../core/glass/optical_glass_host.dart';
+import '../../core/glass/optical_glass_tier.dart';
+import '../../core/icons/orchestella_icon_assets.g.dart';
+import '../../core/icons/orchestella_icons.dart';
+import '../../core/motion/interruptible_detail_sheet.dart';
+import '../../core/overlays/optical_overlays.dart';
+import '../../core/surfaces/optical_surface_card.dart';
+import '../../core/theme/optical_tokens.dart';
+import '../distros/create_instance_wizard_screen.dart';
+import '../distros/distros_screen.dart';
+import '../hardware/hardware_screen.dart';
+import '../instances/instance_detail_screen.dart';
+import '../instances/instances_screen.dart';
+import '../settings/about_screen.dart';
+import '../settings/compat_explanation_screen.dart';
+import '../settings/guest_features_screen.dart';
+import '../settings/log_viewer_screen.dart';
+import '../settings/settings_screen.dart';
+import '../settings/settings_sub_screen.dart';
+import '../theme_studio/theme_studio_screen.dart';
+import 'widgets/floating_glass_dock.dart';
+import 'widgets/instance_switcher_section.dart';
+import 'widgets/primary_instance_deck.dart';
+import 'widgets/resource_activity.dart';
+import 'widgets/telemetry_meter_strip.dart';
+import 'widgets/workstation_status_ribbon.dart';
+import 'widgets/workstation_transitions.dart';
+import 'workstation_view_model.dart';
+
+/// The five workstation tabs and their detail routes.
+class WorkstationScreen extends StatefulWidget {
+  const WorkstationScreen({
+    super.key,
+    required this.viewModel,
+    required this.glassHostController,
+    this.onResolvedDockGlassTier,
+    this.previewWallpaperAsset,
+  });
+
+  final WorkstationViewModel viewModel;
+  final OrchestellaGlassHostController glassHostController;
+  final void Function(OpticalGlassResolution resolution)?
+  onResolvedDockGlassTier;
+  final String? previewWallpaperAsset;
+
+  @override
+  State<WorkstationScreen> createState() => _WorkstationScreenState();
+}
+
+class _WorkstationScreenState extends State<WorkstationScreen> {
+  OrchestellaGlassHostController get _hostController =>
+      widget.glassHostController;
+  final ScrollController _scrollController = ScrollController();
+  final _resource = ValueNotifier<ResourceKind?>(null);
+  final GlobalKey _viewportKey = GlobalKey(debugLabel: 'workstation_viewport');
+  final GlobalKey _primaryDeckKey = GlobalKey(debugLabel: 'primary_deck_box');
+  final GlobalKey _dockKey = GlobalKey(debugLabel: 'workstation_dock_bounds');
+  final FocusScopeNode _tabBodyFocusScope = FocusScopeNode(
+    debugLabel: 'workstation_tab_body_scope',
+  );
+  bool _primaryDeckVisible = true;
+  bool _visibilityCheckScheduled = false;
+  bool _hadOpenSubpage = false;
+  String _previousTab = 'workstation';
+  int _contentRevision = 0;
+  int _catalogReset = 0;
+  Widget? _tabShell;
+  final _movingTabScrolls = <ScrollableState>{};
+  FocusNode? _subpageTriggerFocus;
+  FocusNode? _lastScrolledFocus;
+
+  @override
+  void initState() {
+    super.initState();
+    _hostController.addListener(_syncHostCapDowngrade);
+    widget.viewModel.addListener(_syncGlassTier);
+    _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
+    FocusManager.instance.addListener(_onPrimaryFocusChanged);
+  }
+
+  bool _isDescendantOf(FocusNode node, FocusScopeNode scope) {
+    FocusNode? cur = node.parent;
+    while (cur != null) {
+      if (identical(cur, scope)) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  void _onPrimaryFocusChanged() {
+    if (!mounted || widget.viewModel.hasOpenSubpage) return;
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null ||
+        identical(focus, _lastScrolledFocus) ||
+        !_isDescendantOf(focus, _tabBodyFocusScope)) {
+      return;
+    }
+    _lastScrolledFocus = focus;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !focus.hasPrimaryFocus) return;
+      final focusCtx = focus.context;
+      if (focusCtx == null) return;
+      final focusRo = focusCtx.findRenderObject();
+      final dockRo = _dockKey.currentContext?.findRenderObject();
+      if (focusRo is! RenderBox || dockRo is! RenderBox) return;
+      if (!focusRo.attached || !dockRo.attached) return;
+      if (!focusRo.hasSize || !dockRo.hasSize) return;
+      final scrollable = Scrollable.maybeOf(focusCtx);
+      if (scrollable == null) return;
+      final focusRect = focusRo.localToGlobal(Offset.zero) & focusRo.size;
+      final dockRect = dockRo.localToGlobal(Offset.zero) & dockRo.size;
+      if (focusRect.right <= dockRect.left ||
+          focusRect.left >= dockRect.right) {
+        return;
+      }
+      final focusedBottom = focusRect.bottom;
+      final dockTop = dockRect.top;
+      const clearance = 8.0;
+      if (focusedBottom > dockTop - clearance) {
+        final overlap = focusedBottom - (dockTop - clearance);
+        final next = (scrollable.position.pixels + overlap).clamp(
+          scrollable.position.minScrollExtent,
+          scrollable.position.maxScrollExtent,
+        );
+        if ((next - scrollable.position.pixels).abs() > 0.5) {
+          scrollable.position.jumpTo(next);
+        }
+      }
+    });
+  }
+
+  void _syncHostCapDowngrade() {
+    if (_hostController.frameBudgetDowngraded &&
+        !widget.viewModel.glassFrameBudgetDowngraded) {
+      widget.viewModel.recordGlassDeviceCapDowngrade();
+    }
+  }
+
+  bool _trackTabScroll(ScrollNotification event) {
+    if (event is! ScrollStartNotification && event is! ScrollEndNotification) {
+      return false;
+    }
+    final scroll = event.context?.findAncestorStateOfType<ScrollableState>();
+    if (scroll != null) {
+      if (event is ScrollStartNotification) {
+        _movingTabScrolls.add(scroll);
+      } else {
+        _movingTabScrolls.remove(scroll);
+      }
+    }
+    return false;
+  }
+
+  void _finishOutgoingScrolls() {
+    // A muted ticker would leave animateTo's Future pending until the tab is
+    // revisited. End only this tab's active scrolls at their current pixels.
+    for (final scroll in _movingTabScrolls.toList(growable: false)) {
+      if (!scroll.mounted) continue;
+      final p = scroll.position;
+      if (p.isScrollingNotifier.value &&
+          p.hasPixels &&
+          p.hasContentDimensions) {
+        p.jumpTo(p.pixels.clamp(p.minScrollExtent, p.maxScrollExtent));
+      }
+    }
+    _movingTabScrolls.clear();
+  }
+
+  void _syncGlassTier() {
+    _hostController.setRequestedTier(widget.viewModel.requestedGlassTier);
+    final hasSubpage = widget.viewModel.hasOpenSubpage;
+    // Only a pure tab switch can reuse the page's previous widget unchanged.
+    // Commands, snapshots and subpage edits invalidate inactive slots lazily.
+    if (_previousTab == widget.viewModel.activeTab || _hadOpenSubpage) {
+      _contentRevision++;
+    }
+    if (hasSubpage != _hadOpenSubpage ||
+        _previousTab != widget.viewModel.activeTab) {
+      if (!_hadOpenSubpage) _finishOutgoingScrolls();
+      _hostController.setHotScrollActive(false);
+      if (_previousTab != widget.viewModel.activeTab) _resource.value = null;
+      _previousTab = widget.viewModel.activeTab;
+    }
+    if (hasSubpage && !_hadOpenSubpage) {
+      _subpageTriggerFocus = FocusManager.instance.primaryFocus;
+    } else if (!hasSubpage && _hadOpenSubpage) {
+      final restore = _subpageTriggerFocus;
+      _subpageTriggerFocus = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (restore != null &&
+            restore.context != null &&
+            restore.canRequestFocus) {
+          restore.requestFocus();
+        }
+      });
+    }
+    _hadOpenSubpage = hasSubpage;
+  }
+
+  void _closeActiveSubpage() {
+    final vm = widget.viewModel;
+    if (vm.themeStudioOpen) {
+      vm.closeThemeStudio();
+    } else if (vm.wizardOpen) {
+      vm.closeWizard();
+    } else if (vm.settingsSubpage != null) {
+      vm.closeSettingsSubpage();
+    } else if (vm.detailInstanceId != null) {
+      vm.closeInstanceDetail();
+    }
+  }
+
+  void _schedulePrimaryDeckVisibilityCheck() {
+    if (_visibilityCheckScheduled || !mounted) return;
+    _visibilityCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilityCheckScheduled = false;
+      if (!mounted) return;
+      _updatePrimaryDeckVisibility();
+    });
+  }
+
+  void _updatePrimaryDeckVisibility() {
+    final deckRo = _primaryDeckKey.currentContext?.findRenderObject();
+    final viewportRo = _viewportKey.currentContext?.findRenderObject();
+    if (deckRo is! RenderBox || viewportRo is! RenderBox) return;
+    if (!deckRo.attached || !viewportRo.attached) return;
+    if (!deckRo.hasSize || !viewportRo.hasSize) return;
+    final topLeft = deckRo.localToGlobal(Offset.zero, ancestor: viewportRo);
+    final deckRect = topLeft & deckRo.size;
+    final viewportRect = Offset.zero & viewportRo.size;
+    final visible =
+        deckRect.bottom > viewportRect.top + 4 &&
+        deckRect.top < viewportRect.bottom - 4;
+    if (_primaryDeckVisible != visible && mounted) {
+      setState(() {
+        _primaryDeckVisible = visible;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    FocusManager.instance.removeListener(_onPrimaryFocusChanged);
+    _tabBodyFocusScope.dispose();
+    _hostController.removeListener(_syncHostCapDowngrade);
+    _scrollController.removeListener(_schedulePrimaryDeckVisibilityCheck);
+    _resource.dispose();
+    _scrollController.dispose();
+    widget.viewModel.removeListener(_syncGlassTier);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.viewModel,
+      builder: (context, _) {
+        final vm = widget.viewModel;
+        final active = vm.activeInstance;
+        final still =
+            vm.reduceMotion || MediaQuery.disableAnimationsOf(context);
+        final subpage = vm.hasOpenSubpage;
+        if (!subpage) _tabShell = _tabs(vm, active, still);
+        return PopScope(
+          canPop: !vm.detailSheetOpen && !vm.hasOpenSubpage,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) {
+              if (vm.themeStudioOpen) {
+                vm.closeThemeStudio();
+              } else if (vm.wizardOpen) {
+                vm.closeWizard();
+              } else if (vm.settingsSubpage != null) {
+                vm.closeSettingsSubpage();
+              } else if (vm.detailInstanceId != null) {
+                vm.closeInstanceDetail();
+              } else if (vm.detailSheetOpen) {
+                vm.closeDetailSheet();
+              }
+            }
+          },
+          child: PrismWorkbench(
+            body: WorkstationEntry(
+              target: (
+                vm.themeStudioOpen,
+                vm.wizardOpen,
+                vm.settingsSubpage,
+                vm.detailInstanceId,
+              ),
+              still: still,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Visibility(
+                    visible: !subpage,
+                    maintainState: true,
+                    child: _tabShell ?? const SizedBox.shrink(),
+                  ),
+                  if (subpage)
+                    Shortcuts(
+                      shortcuts: const <ShortcutActivator, Intent>{
+                        SingleActivator(LogicalKeyboardKey.escape):
+                            DismissIntent(),
+                      },
+                      child: Actions(
+                        actions: <Type, Action<Intent>>{
+                          DismissIntent: CallbackAction<DismissIntent>(
+                            onInvoke: (_) {
+                              _closeActiveSubpage();
+                              return null;
+                            },
+                          ),
+                        },
+                        child: FocusScope(
+                          autofocus: true,
+                          child: vm.themeStudioOpen
+                              ? ThemeStudioScreen(
+                                  key: const ValueKey(
+                                    'workstation_theme_studio_screen',
+                                  ),
+                                  viewModel: vm,
+                                  onClose: vm.closeThemeStudio,
+                                  previewWallpaperAsset:
+                                      widget.previewWallpaperAsset,
+                                )
+                              : vm.wizardOpen
+                              ? CreateInstanceWizardScreen(
+                                  key: const ValueKey(
+                                    'create_instance_wizard_screen',
+                                  ),
+                                  viewModel: vm,
+                                  initialDistroId: vm.wizardInitialDistroId,
+                                  previewWallpaperAsset:
+                                      widget.previewWallpaperAsset,
+                                  onClose: vm.closeWizard,
+                                )
+                              : vm.settingsSubpage != null
+                              ? switch (vm.settingsSubpage) {
+                                  'system' => SettingsSubScreen(
+                                    key: const ValueKey('settings_sub_screen'),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  'guest_features' => GuestFeaturesScreen(
+                                    key: const ValueKey(
+                                      'guest_features_screen',
+                                    ),
+                                    viewModel: vm,
+                                    instanceId: vm.settingsInstanceId,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  'compat' => CompatExplanationScreen(
+                                    key: const ValueKey(
+                                      'compat_explanation_screen',
+                                    ),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  'logs' => LogViewerScreen(
+                                    key: const ValueKey('log_viewer_screen'),
+                                    viewModel: vm,
+                                    instanceId: vm.settingsInstanceId,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                  _ => AboutScreen(
+                                    key: const ValueKey('about_screen'),
+                                    viewModel: vm,
+                                    onClose: vm.closeSettingsSubpage,
+                                  ),
+                                }
+                              : InstanceDetailScreen(
+                                  key: ValueKey(
+                                    'instance_detail_${vm.detailInstanceId}',
+                                  ),
+                                  instanceId: vm.detailInstanceId!,
+                                  viewModel: vm,
+                                  onClose: vm.closeInstanceDetail,
+                                  onOpenCompat: () =>
+                                      vm.openSettingsSubpage('compat'),
+                                ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _tabs(
+    WorkstationViewModel vm,
+    InstanceSummary? active,
+    bool still,
+  ) => LayoutBuilder(
+    key: _viewportKey,
+    builder: (context, constraints) {
+      final safePadding = MediaQuery.paddingOf(context);
+      final isShortLandscape =
+          constraints.maxHeight <= 440 && constraints.maxWidth >= 520;
+      final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+      final availableWidth = constraints.maxWidth - safePadding.horizontal;
+      final rail =
+          availableWidth >= 780 &&
+          constraints.maxHeight - safePadding.vertical >= 408;
+      final railInset = rail ? 92.0 : 0.0;
+      final isWide =
+          availableWidth - railInset >= 600 * textScale.clamp(1, 1.2);
+      final dockHeightReserve =
+          safePadding.bottom +
+          (rail
+              ? 0.0
+              : isShortLandscape
+              ? 72.0
+              : 108.0);
+
+      Widget buildTab() => switch (vm.activeTab) {
+        'instances' => KeyedSubtree(
+          key: ValueKey(_catalogReset),
+          child: InstancesScreen(
+            key: const ValueKey('shell_instances_screen'),
+            viewModel: vm,
+            dockHeightReserve: dockHeightReserve,
+            compact: isShortLandscape,
+            onCreateInstance: vm.openWizard,
+          ),
+        ),
+        'hardware' => KeyedSubtree(
+          key: ValueKey((active?.id, vm.showConnections)),
+          child: HardwareScreen(
+            key: const ValueKey('shell_hardware_screen'),
+            viewModel: vm,
+            dockHeightReserve: dockHeightReserve,
+            compact: isShortLandscape,
+          ),
+        ),
+        'distros' => DistrosScreen(
+          key: const ValueKey('shell_distros_screen'),
+          viewModel: vm,
+          dockHeightReserve: dockHeightReserve,
+          compact: isShortLandscape,
+        ),
+        'config' => SettingsScreen(
+          key: const ValueKey('shell_settings_screen'),
+          viewModel: vm,
+          dockHeightReserve: dockHeightReserve,
+          compact: isShortLandscape,
+        ),
+        _ => CustomScrollView(
+          key: const ValueKey('workstation_scroll_view'),
+          controller: _scrollController,
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                isShortLandscape ? 6 : 8,
+                16,
+                dockHeightReserve + 16,
+              ),
+              sliver: SliverToBoxAdapter(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 960),
+                    child: _buildDashboard(
+                      context,
+                      vm,
+                      isWide: isWide,
+                      compact: isShortLandscape,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      };
+
+      final backdropContent = ExcludeFocus(
+        excluding: vm.detailSheetOpen,
+        child: FocusTraversalOrder(
+          order: const NumericFocusOrder(1),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              OpticalWorkbenchBackdrop(
+                mode: vm.backdropMode,
+                wallpaperBlurSigma: vm.wallpaperBlurSigma,
+                previewWallpaperAsset: widget.previewWallpaperAsset,
+              ),
+              SafeArea(
+                bottom: false,
+                child: FocusScope(
+                  node: _tabBodyFocusScope,
+                  child: Padding(
+                    padding: EdgeInsetsDirectional.only(start: railInset),
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: _trackTabScroll,
+                      child: WorkstationTabs(
+                        active: vm.activeTab,
+                        still: still,
+                        revision: (
+                          _contentRevision,
+                          _primaryDeckVisible,
+                          isWide,
+                          isShortLandscape,
+                          dockHeightReserve,
+                          vm.showConnections,
+                        ),
+                        buildTab: buildTab,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final overlayChrome = Stack(
+        children: [
+          if (!rail && !vm.detailSheetOpen && vm.activeTab == 'workstation')
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: safePadding.bottom + (isShortLandscape ? 62 : 84),
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0, .35, 1],
+                      colors: [
+                        vm.opticalTheme.fieldEnd.withValues(alpha: 0),
+                        vm.opticalTheme.fieldEnd.withValues(alpha: .64),
+                        vm.opticalTheme.fieldEnd,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ExcludeFocus(
+            excluding: vm.detailSheetOpen,
+            child: FocusTraversalOrder(
+              order: const NumericFocusOrder(2),
+              child: IgnorePointer(
+                ignoring: vm.detailSheetOpen,
+                child: AnimatedOpacity(
+                  duration:
+                      vm.reduceMotion || MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 160),
+                  opacity: vm.detailSheetOpen ? 0.0 : 1.0,
+                  child: SafeArea(
+                    top: rail,
+                    child: Align(
+                      alignment: rail
+                          ? AlignmentDirectional.centerStart
+                          : Alignment.bottomCenter,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          rail ||
+                                  isShortLandscape ||
+                                  vm.reduceMotion ||
+                                  availableWidth < 334
+                              ? 12
+                              : 0,
+                          0,
+                          rail ||
+                                  isShortLandscape ||
+                                  vm.reduceMotion ||
+                                  availableWidth < 334
+                              ? 12
+                              : 0,
+                          rail
+                              ? 0
+                              : isShortLandscape
+                              ? 6
+                              : vm.reduceMotion || availableWidth < 334
+                              ? 12
+                              : 0,
+                        ),
+                        child: KeyedSubtree(
+                          key: _dockKey,
+                          child: FloatingGlassDock(
+                            key: const ValueKey('workstation_floating_dock'),
+                            activeKey: vm.activeTab,
+                            vertical: rail,
+                            compact: isShortLandscape,
+                            reduceMotion: vm.reduceMotion,
+                            gpuRefractionEnabled: vm.gpuRefractionEnabled,
+                            onResolvedTier: widget.onResolvedDockGlassTier,
+                            onSelect: (routeKey) {
+                              if (routeKey == 'workstation') {
+                                if (vm.activeTab == 'workstation') {
+                                  vm.refresh();
+                                } else {
+                                  vm.selectTab('workstation');
+                                }
+                              } else if (routeKey == 'instances' ||
+                                  routeKey == 'hardware' ||
+                                  routeKey == 'distros' ||
+                                  routeKey == 'config') {
+                                vm.selectTab(routeKey);
+                              }
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          InterruptibleDetailSheet(
+            key: const ValueKey('workstation_detail_sheet'),
+            isOpen: vm.detailSheetOpen,
+            reduceMotion: vm.reduceMotion,
+            onDismiss: vm.closeDetailSheet,
+            child: _InstanceDetailOverlayCard(
+              key: ValueKey((active?.id, vm.detailSheetOpen)),
+              instance: active,
+              onClose: vm.closeDetailSheet,
+              onOpenFullDetail: active == null
+                  ? null
+                  : () => vm.openInstanceDetail(active.id),
+            ),
+          ),
+        ],
+      );
+
+      return FocusTraversalGroup(
+        policy: OrderedTraversalPolicy(),
+        child: OrchestellaGlassHost(
+          controller: _hostController,
+          reduceTransparency: vm.reduceTransparency,
+          highContrast: vm.highContrast,
+          lowRamDevice: vm.lowRamDevice,
+          backdrop: backdropContent,
+          overlay: overlayChrome,
+        ),
+      );
+    },
+  );
+
+  Future<void> _openTools(BuildContext context) async {
+    final vm = widget.viewModel;
+    final destination = await OpticalActionMenu.show(
+      context,
+      title: '工作站工具',
+      actions: const [
+        OpticalMenuAction(
+          id: 'create',
+          label: '新建实例',
+          iconAsset: OrchestellaIconAssets.icSymStorage,
+        ),
+        OpticalMenuAction(
+          id: 'connections',
+          label: 'SSH 连接与端口转发',
+          iconAsset: OrchestellaIconAssets.icOeSsh,
+        ),
+        OpticalMenuAction(
+          id: 'logs',
+          label: '诊断日志',
+          iconAsset: OrchestellaIconAssets.icOeLog,
+        ),
+        OpticalMenuAction(
+          id: 'system',
+          label: '系统与镜像源设置',
+          iconAsset: OrchestellaIconAssets.icSymSettings,
+        ),
+        OpticalMenuAction(
+          id: 'about',
+          label: '关于与版本',
+          iconAsset: OrchestellaIconAssets.icSymInfo,
+        ),
+      ],
+    );
+    if (!mounted || destination == null) return;
+    switch (destination) {
+      case 'create':
+        vm.openWizard();
+      case 'connections':
+        vm.openConnections();
+      default:
+        vm.openSettingsSubpage(destination);
+    }
+  }
+
+  Widget _buildDashboard(
+    BuildContext context,
+    WorkstationViewModel vm, {
+    required bool isWide,
+    required bool compact,
+  }) {
+    final snap = vm.snapshot;
+    final toolbar = WorkstationStatusRibbon(
+      instanceCount: snap?.instances.length ?? 0,
+      runningCount: vm.runningCount,
+      isConnected: !vm.bridgeDisconnected,
+      isRefreshing: vm.loading,
+      compact: compact,
+      onRefresh: vm.refresh,
+      onOpenThemeStudio: vm.openThemeStudio,
+      onOpenTools: () => _openTools(context),
+    );
+
+    final deck = PrimaryInstanceDeck(
+      key: _primaryDeckKey,
+      header: vm.bridgeDisconnected && vm.connectionError != null
+          ? _ErrorBanner(
+              key: const ValueKey('bridge_disconnected_banner'),
+              message: vm.connectionError!,
+              onRetry: vm.refresh,
+            )
+          : snap?.lastError != null
+          ? _ErrorBanner(
+              key: const ValueKey('host_error_banner'),
+              message: snap!.lastError!.message,
+              onRetry: vm.refresh,
+            )
+          : null,
+      instance: vm.activeInstance,
+      hostConnected: !vm.bridgeDisconnected,
+      desktopEntryAllowed:
+          snap?.capabilities.supportsDesktopPublicEntry ?? false,
+      isTrulyRunning: vm.isActiveInstanceTrulyRunning,
+      isVisible: _primaryDeckVisible && !vm.detailSheetOpen,
+      compact: compact,
+      commandFeedback: vm.commandFeedback,
+      reduceMotion: vm.reduceMotion,
+      onPrimaryAction: vm.triggerPrimaryAction,
+      onStopAction: vm.stopActiveInstance,
+      onDesktopAction: vm.openActiveDesktop,
+      onInspectDetails: vm.openDetailSheet,
+      onCreateInstance: vm.openWizard,
+    );
+    final meters = ValueListenableBuilder(
+      valueListenable: vm.telemetryChanges,
+      builder: (context, reading, _) => ValueListenableBuilder(
+        valueListenable: _resource,
+        builder: (context, selection, _) {
+          // PopScopes stay registered offstage. Only the visible layer should
+          // consume Back, even if an outer handler already closed a subpage.
+          final handlesBack =
+              selection != null &&
+              !vm.detailSheetOpen &&
+              TickerMode.valuesOf(context).enabled;
+          return PopScope(
+            canPop: !handlesBack,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop && handlesBack) _resource.value = null;
+            },
+            child: TelemetryMeterStrip(
+              telemetry: reading ?? _unknownTelemetry(),
+              selection: selection,
+              onSelect: (next) => _resource.value = next,
+            ),
+          );
+        },
+      ),
+    );
+    final activity = ValueListenableBuilder(
+      valueListenable: vm.telemetryChanges,
+      child: snap?.recommendationLabel == null
+          ? null
+          : _RecommendationNote(
+              title: snap!.recommendationLabel!,
+              detail: snap.recommendationDetail ?? '',
+            ),
+      builder: (context, reading, note) {
+        final history = vm.history.samples;
+        final showChart =
+            reading != null &&
+            (reading.ramKnown ||
+                reading.storageKnown ||
+                history.any(
+                  (s) => s != null && (s.ramKnown || s.storageKnown),
+                ));
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 6,
+          children: [
+            if (showChart)
+              ValueListenableBuilder(
+                valueListenable: _resource,
+                builder: (context, selection, _) => ResourceActivity(
+                  history: history,
+                  current: reading,
+                  selection: selection,
+                  onSelect: (kind) => _resource.value = kind,
+                ),
+              ),
+            ?note,
+          ],
+        );
+      },
+    );
+    final switcher = vm.activeInstance == null
+        ? null
+        : InstanceSwitcherSection(
+            key: ValueKey(vm.activeInstance!.id),
+            instances: vm.recentInstances,
+            onSelectInstance: _selectInstance,
+            hasOtherInstances: (snap?.instances.length ?? 0) > 1,
+            onClearRecent: vm.clearRecentHistory,
+            onOpenAllInstances: () {
+              // View all starts unfiltered; switching tabs simply resumes.
+              vm.catalog.reset();
+              _catalogReset++;
+              _contentRevision++;
+              vm.selectTab('instances');
+            },
+            onCreateInstance: vm.openWizard,
+          );
+    // Keep the same reading order on narrow and wide displays.
+    Widget section(double index, Widget child) => Semantics(
+      container: true,
+      sortKey: OrdinalSortKey(index),
+      child: FocusTraversalOrder(
+        order: NumericFocusOrder(index),
+        child: FocusTraversalGroup(child: child),
+      ),
+    );
+    return FocusTraversalGroup(
+      policy: OrderedTraversalPolicy(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: compact ? 8 : 12,
+        children: [
+          section(1, toolbar),
+          if (isWide)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 16,
+              children: [
+                Expanded(child: section(2, deck)),
+                Expanded(child: section(3, meters)),
+              ],
+            )
+          else ...[
+            section(2, deck),
+            section(3, meters),
+          ],
+          if (switcher != null)
+            KeyedSubtree(
+              key: const ValueKey('workstation_history_section'),
+              child: section(4, switcher),
+            ),
+          section(5, activity),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _selectInstance(String id) async {
+    final vm = widget.viewModel;
+    final result = await vm.selectInstance(id);
+    if (!mounted || vm.activeTab != 'workstation' || vm.hasOpenSubpage) return;
+    if (result.status == CommandStatus.failed ||
+        result.status == CommandStatus.rejected) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('未能切换实例，请刷新后重试。')));
+      return;
+    }
+    if (vm.activeInstance?.id != id || !_scrollController.hasClients) return;
+    if (vm.reduceMotion || MediaQuery.disableAnimationsOf(context)) {
+      _scrollController.jumpTo(0);
+    } else {
+      await _scrollController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  TelemetrySnapshot _unknownTelemetry() => TelemetrySnapshot(
+    cpuKnown: false,
+    cpuHostCores: 0,
+    cpuAllocatedCores: 0,
+    ramKnown: false,
+    ramUsedBytes: 0,
+    ramTotalBytes: 0,
+    storageKnown: false,
+    storageUsedBytes: 0,
+    storageTotalBytes: 0,
+    sampledAtEpochMs: 0,
+  );
+}
+
+class _ErrorBanner extends StatelessWidget {
+  const _ErrorBanner({super.key, required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: theme.statusError.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(theme.cardCornerRadius),
+          border: Border.all(
+            color: theme.statusError.withValues(alpha: 0.55),
+            width: 1,
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              OrchestellaIcon(
+                OrchestellaIconAssets.icSymWarning,
+                size: 20,
+                color: theme.statusError,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  message,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.text),
+                  softWrap: true,
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: TextButton(
+                  onPressed: onRetry,
+                  child: Text('重试', style: TextStyle(color: theme.statusError)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RecommendationNote extends StatelessWidget {
+  const _RecommendationNote({required this.title, required this.detail});
+
+  final String title;
+  final String detail;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    if (detail.trim().isNotEmpty) {
+      return OpticalDisclosure(
+        key: const ValueKey('workstation_recommendation'),
+        embedded: true,
+        title: title,
+        detail: detail,
+        icon: Icons.lightbulb_outline_rounded,
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Text(
+        title,
+        style: Theme.of(context).textTheme.labelLarge
+            ?.copyWith(color: theme.text),
+      ),
+    );
+  }
+}
+
+class _InstanceDetailOverlayCard extends StatelessWidget {
+  const _InstanceDetailOverlayCard({
+    super.key,
+    required this.instance,
+    required this.onClose,
+    required this.onOpenFullDetail,
+  });
+
+  final InstanceSummary? instance;
+  final VoidCallback onClose;
+  final VoidCallback? onOpenFullDetail;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final item = instance;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 540),
+        child: OpticalGlassPane(
+          tierOverride: OpticalGlassTier.solid,
+          borderRadius: BorderRadius.circular(theme.cardCornerRadius),
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (item != null) ...[
+                    DistroEmblemBadge(
+                      distroId: item.distroId,
+                      boxSize: 38,
+                      iconSize: 30,
+                      emphasized: true,
+                    ),
+                    const SizedBox(width: 12),
+                  ],
+                  Expanded(
+                    child: Text(
+                      item?.name ?? '实例详情',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        color: theme.text,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      key: const ValueKey('detail_sheet_close_btn'),
+                      tooltip: '关闭详情弹层',
+                      onPressed: onClose,
+                      icon: Icon(Icons.close_rounded, color: theme.text),
+                    ),
+                  ),
+                ],
+              ),
+              if (item != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  '${item.hostname}  ·  ${item.engineLabel}',
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: theme.textDim),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '状态: ${instanceStatusLabel(item.status)}'
+                  '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
+                  style: Theme.of(context).textTheme.bodyMedium
+                      ?.copyWith(color: theme.text),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (onOpenFullDetail != null)
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: FilledButton(
+                          key: const ValueKey('detail_sheet_open_flutter_btn'),
+                          onPressed: onOpenFullDetail,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: theme.primary,
+                            foregroundColor: theme.onPrimary,
+                          ),
+                          child: const Text('管理实例'),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

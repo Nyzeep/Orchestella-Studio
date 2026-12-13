@@ -133,12 +133,12 @@ public final class UmlKernelAssetsFastProfileTest {
 
     @Test
     public void pinsMatchTheResearchManifestValues() {
-        // Drift lock: these literals are research/uml-fastboot/manifest.md §3
-        // (ARM64 UP, 2026-11-10). A changed pin must be a conscious change.
+        // Drift lock: these literals are research/uml-fastboot/manifest.md §7
+        // (W06-06 cross-path ARM64 UP build). A changed pin must be a conscious change.
         Map<String, String> pins = FastProfile.pins();
-        assertEquals("21e1c3f97269a831fa8bab5fd3ff0e8a0e9edc59554d17cce34913924f584389",
+        assertEquals("2ff3437173811020dc96198624474411ec57478815e15eafcb012a9725ddf8c9",
                 pins.get(FastProfile.KERNEL));
-        assertEquals("a5efce2b9197071a2db89735e247fa3cf548644b7d036ea99bf688b14eff17fb",
+        assertEquals("472c4510c5e25365024f8ccf6630ddc5498effbf69effec494df31c6518d4554",
                 pins.get(FastProfile.KERNEL_NOINITRD));
         assertEquals("87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12",
                 pins.get(FastProfile.STUB));
