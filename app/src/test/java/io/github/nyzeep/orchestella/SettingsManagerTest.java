@@ -50,28 +50,33 @@ public final class SettingsManagerTest {
     }
 
     @Test
-    public void acceleratorLaneDefaultsToBuildFlagAndPersists() {
-        // Default must follow the build-time opt-in, whatever the build chose.
-        assertEquals("accelerator lane default must follow the build flag",
-                BuildConfig.ACCELERATOR_LANE_ENABLED, settings.isAcceleratorLaneEnabled());
-
-        // An explicit user toggle wins and persists across reads.
-        settings.setAcceleratorLaneEnabled(false);
-        assertFalse(settings.isAcceleratorLaneEnabled());
-
-        settings.setAcceleratorLaneEnabled(true);
-        assertTrue(settings.isAcceleratorLaneEnabled());
+    public void pvmRequiresANewExplicitChoiceAndLeavesUmlAlone() {
+        for (boolean previous : new boolean[] { true, false }) {
+            FakeSharedPreferences prefs = new FakeSharedPreferences();
+            prefs.edit().putBoolean(SettingsManager.KEY_ACCELERATOR_LANE, previous).apply();
+            SettingsManager fresh = new SettingsManager(prefs);
+            assertFalse(fresh.isAcceleratorLaneEnabled());
+            assertEquals(previous, fresh.isUmlCompileFaceEnabled());
+            fresh.setAcceleratorLaneEnabled(true);
+            SettingsManager reopened = new SettingsManager(prefs);
+            assertTrue(reopened.isAcceleratorLaneEnabled());
+            assertEquals(previous, reopened.isUmlCompileFaceEnabled());
+            reopened.setAcceleratorLaneEnabled(false);
+            assertFalse(new SettingsManager(prefs).isAcceleratorLaneEnabled());
+        }
     }
 
     @Test
-    public void acceleratorLanePersistsAcrossManagers() {
-        FakeSharedPreferences prefs = new FakeSharedPreferences();
-        SettingsManager first = new SettingsManager(prefs);
-        first.setAcceleratorLaneEnabled(false);
-
-        SettingsManager second = new SettingsManager(prefs);
-        assertFalse("stored user value must win over the build default on a fresh manager",
-                second.isAcceleratorLaneEnabled());
+    public void freshOrMigratedSettingsNeverOptIntoPvm() {
+        assertFalse(settings.isAcceleratorLaneEnabled());
+        assertEquals(BuildConfig.ACCELERATOR_LANE_ENABLED, settings.isUmlCompileFaceEnabled());
+        FakeSharedPreferences old = new FakeSharedPreferences();
+        old.edit().putBoolean(SettingsManager.KEY_PVM_COMPILE_OPT_IN, true).apply();
+        FakeSharedPreferences current = new FakeSharedPreferences();
+        SettingsManager.migrateFromLegacy(old, current);
+        assertFalse(new SettingsManager(current).isAcceleratorLaneEnabled());
+        current.edit().putString(SettingsManager.KEY_PVM_COMPILE_OPT_IN, "true").apply();
+        assertFalse(new SettingsManager(current).isAcceleratorLaneEnabled());
     }
 
     @Test

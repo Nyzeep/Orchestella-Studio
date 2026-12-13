@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.util.Log
+import java.io.InputStream
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.PvmCompilerManifest
 
 /**
@@ -77,6 +78,16 @@ class AccelExtensionResolver(private val context: Context) {
                 extVersionCode = null,
             )
         }
+        // Version and engine describe compatibility, not who supplies the
+        // compiler. Never forward source to a look-alike package.
+        if (application.packageManager.checkSignatures(application.packageName, extPackage)
+            != PackageManager.SIGNATURE_MATCH
+        ) {
+            return resolution(
+                AccelExtensionRules.Decision(AccelExtensionRules.Status.UNTRUSTED, "扩展签名不匹配"),
+                null, null, null,
+            )
+        }
         val extVersionCode = versionCodeOf(extPackage)
         val manifest = readExtensionManifest(extPackage)
         // Explicit engine() call: Kotlin would otherwise resolve `engine` to
@@ -104,8 +115,8 @@ class AccelExtensionResolver(private val context: Context) {
      */
     private fun readOwnManifest(): PvmCompilerManifest? = try {
         context.assets.open(MANIFEST_ASSET).use { stream ->
-            val bytes = stream.readBytes()
-            if (bytes.size > MAX_MANIFEST_BYTES) {
+            val bytes = readBounded(stream, MAX_MANIFEST_BYTES)
+            if (bytes == null) {
                 null
             } else {
                 PvmCompilerManifest.parse(String(bytes, Charsets.UTF_8)).orElse(null)
@@ -145,8 +156,8 @@ class AccelExtensionResolver(private val context: Context) {
         val extensionContext =
             context.createPackageContext(extPackage, Context.CONTEXT_IGNORE_SECURITY)
         extensionContext.assets.open(MANIFEST_ASSET).use { stream ->
-            val bytes = stream.readBytes()
-            if (bytes.size > MAX_MANIFEST_BYTES) {
+            val bytes = readBounded(stream, MAX_MANIFEST_BYTES)
+            if (bytes == null) {
                 null
             } else {
                 PvmCompilerManifest.parse(String(bytes, Charsets.UTF_8)).orElse(null)
@@ -157,7 +168,44 @@ class AccelExtensionResolver(private val context: Context) {
         null
     }
 
+    /** Read the build pairing marker from the exact APK used by AVF, never
+     * from a second package as a fallback. This is not a permission or a
+     * per-run secret (PVM-09); it must not be included in a log or DTO. */
+    fun pairingMarker(resolved: Resolution): String? {
+        if (!resolved.ok || resolved.extVersionCode == null || resolved.extVersionCode <= 0L) return null
+        val app = context.applicationContext
+        val target = if (app.applicationInfo.sourceDir == resolved.payloadApkPath) app else {
+            val ext = AccelExtensionRules.extensionPackageName(app.packageName)
+            if (app.packageManager.checkSignatures(app.packageName, ext) != PackageManager.SIGNATURE_MATCH ||
+                versionCodeOf(ext) != resolved.extVersionCode
+            ) return null
+            app.createPackageContext(ext, Context.CONTEXT_IGNORE_SECURITY)
+        }
+        if (target.applicationInfo.sourceDir != resolved.payloadApkPath) return null
+        return try {
+            target.assets.open("accel_token").use(::readMarker)
+        } catch (_: java.io.IOException) {
+            null
+        }
+    }
+
     companion object {
+        private fun readBounded(stream: InputStream, limit: Int): ByteArray? {
+            val bytes = ByteArray(limit + 1)
+            var used = 0
+            while (used < bytes.size) {
+                val count = stream.read(bytes, used, bytes.size - used)
+                if (count < 0) return bytes.copyOf(used)
+                if (count == 0) return null
+                used += count
+            }
+            return null
+        }
+
+        internal fun readMarker(stream: InputStream): String? =
+            readBounded(stream, 63)?.toString(Charsets.US_ASCII)?.trimEnd(' ', '\t', '\r', '\n')
+                ?.takeIf { it.matches(Regex("[0-9a-f]{32}")) }
+
         private const val TAG = "AccelExtension"
         private const val MANIFEST_ASSET = AndroidAcceleratorFactProvider.PVM_MANIFEST_ASSET
         private const val MAX_MANIFEST_BYTES = 64 * 1024

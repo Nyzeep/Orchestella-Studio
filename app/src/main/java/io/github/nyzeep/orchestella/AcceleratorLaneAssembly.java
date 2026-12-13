@@ -132,7 +132,7 @@ public final class AcceleratorLaneAssembly {
          * re-derives the verdict from the raw facts.
          */
         public CompileBackend decisionBackend() {
-            return decision.map(AcceleratorDecision::backend).orElse(CompileBackend.NONE);
+            return acceleratorArmed() ? decision.orElseThrow().backend() : CompileBackend.NONE;
         }
 
         /** Empty string while the flag is off; the decision JSON otherwise. */

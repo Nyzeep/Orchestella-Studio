@@ -139,36 +139,53 @@ public final class AndroidAcceleratorFactProvider implements AcceleratorFactProv
                 AndroidAcceleratorFactProvider::kernelExposesVsock,
                 () -> readThermal(application),
                 () -> readBattery(application),
-                // Two-package first: the compiler manifest lives in the
-                // accelerator extension when it is installed and admissible;
-                // only then does the packaged-payload path (QA builds) apply.
-                () -> {
-                    PvmCompilerManifest extension =
-                            AccelExtensionResolver.admissibleExtensionManifest(application);
-                    return extension != null
-                            ? Optional.of(extension)
-                            : readPayloadManifest(application);
-                });
+                () -> Optional.ofNullable(
+                        AccelExtensionResolver.admissibleExtensionManifest(application)));
     }
 
     @Override
     public AcceleratorFacts read() {
         AvfCapabilityEvaluator.AvfReadiness readiness;
+        AvfCapabilityEvaluator.AvfHostFacts hostFacts = null;
         try {
-            AvfCapabilityEvaluator.AvfHostFacts hostFacts = avfHostFacts.get();
+            hostFacts = avfHostFacts.get();
             readiness = hostFacts == null
                     ? null
                     : AvfCapabilityEvaluator.evaluate(hostFacts);
         } catch (RuntimeException failure) {
             readiness = null;
         }
-        return fromReadiness(
-                readiness,
+        return fromStatus(
+                readiness == null ? null : readiness.status(),
                 safeManifest(),
                 safeVsock(),
                 safeThermal(),
                 safeBattery(),
-                safePayloadManifest());
+                safePayloadManifest(),
+                authorizedProtectedVm(hostFacts, readiness));
+    }
+
+    // MODE_UNSUPPORTED only reports that a *non-protected* VM is unavailable.
+    // Some devices expose neither kind. Use the independently observed bit and
+    // app permission, not an SDK level or the absence of the other mode.
+    private static boolean authorizedProtectedVm(
+            AvfCapabilityEvaluator.AvfHostFacts host,
+            AvfCapabilityEvaluator.AvfReadiness readiness) {
+        if (host == null || readiness == null
+                || (readiness.status() != AvfCapabilityEvaluator.AvfStatus.READY
+                    && readiness.status() != AvfCapabilityEvaluator.AvfStatus.MODE_UNSUPPORTED)) {
+            return false;
+        }
+        var platform = host.platformFacts();
+        var modes = platform == null ? host.modeFacts() : platform.modeFacts();
+        var manage = platform == null
+                ? host.manageVirtualMachinePermissionState() : platform.managePermission();
+        var custom = platform == null
+                ? host.useCustomVirtualMachinePermissionState() : platform.customPermission();
+        return modes != null
+                && modes.protectedVm() == AvfCapabilityEvaluator.VmSupport.SUPPORTED
+                && manage == AvfCapabilityEvaluator.PermissionState.GRANTED
+                && custom == AvfCapabilityEvaluator.PermissionState.GRANTED;
     }
 
     /**
@@ -231,10 +248,20 @@ public final class AndroidAcceleratorFactProvider implements AcceleratorFactProv
             ThermalState thermalState,
             BatteryState batteryState,
             Optional<PvmCompilerManifest> payloadManifest) {
+        return fromStatus(status, manifest, vsockExposed, thermalState, batteryState, payloadManifest, false);
+    }
+
+    private static AcceleratorFacts fromStatus(
+            AvfCapabilityEvaluator.AvfStatus status,
+            Optional<AcceleratorImageManifest> manifest,
+            boolean vsockExposed,
+            ThermalState thermalState,
+            BatteryState batteryState,
+            Optional<PvmCompilerManifest> payloadManifest,
+            boolean protectedVmSupported) {
         boolean avfPresent = false;
         boolean nonProtectedSupported = false;
         boolean protectedOnly = false;
-        boolean protectedVmSupported = false;
         if (status != null) {
             switch (status) {
                 case READY -> {
@@ -242,14 +269,8 @@ public final class AndroidAcceleratorFactProvider implements AcceleratorFactProv
                     nonProtectedSupported = true;
                 }
                 case MODE_UNSUPPORTED -> {
-                    // The platform answered: a VM exists, but only a protected
-                    // one. For the custom-VM backend that is a pool/control-plane
-                    // device, never an accelerator; for the payload backend it is
-                    // the compute plane. Whether the payload compiler is really
-                    // there is decided by its own manifest, not by this verdict.
                     avfPresent = true;
-                    protectedOnly = true;
-                    protectedVmSupported = true;
+                    protectedOnly = protectedVmSupported;
                 }
                 case NEEDS_AUTHORIZATION, HIDDEN_API_BLOCKED -> {
                     // The platform is demonstrably present but non-protected use

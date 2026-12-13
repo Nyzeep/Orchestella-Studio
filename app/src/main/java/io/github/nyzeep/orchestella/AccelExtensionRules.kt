@@ -35,6 +35,9 @@ object AccelExtensionRules {
         /** Extension installed but its versionCode differs from the main package. */
         VERSION_MISMATCH,
 
+        /** Version equality does not establish the publisher. */
+        UNTRUSTED,
+
         /** Manifest present but the engine field is not [REQUIRED_ENGINE]. */
         ENGINE_REJECTED,
 

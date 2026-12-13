@@ -31,7 +31,10 @@ public final class SettingsManager {
     public static final String KEY_TERMINAL_CANVAS_RENDERER = "terminal_canvas_renderer";
     public static final String KEY_TERMINAL_BELL_HAPTIC = "terminal_bell_haptic";
     public static final String KEY_TERMINAL_BELL_FLASH = "terminal_bell_flash";
+    // The previous full-settings form wrote the build default on unrelated edits.
+    // Neither its absence nor a historical true is evidence of consent for pVM.
     public static final String KEY_ACCELERATOR_LANE = "accelerator_lane_enabled";
+    public static final String KEY_PVM_COMPILE_OPT_IN = "pvm_compile_opt_in";
     /** Opt-in launch stage diagnostics (ticket 27); strictly off by default. */
     public static final String KEY_STAGE_TRACE_DIAGNOSTICS = "stage_trace_diagnostics_enabled";
     /** W04-04: Bidirectional Android <-> Linux desktop clipboard sync; enabled by default. */
@@ -69,7 +72,7 @@ public final class SettingsManager {
         boolean changed = false;
         for (java.util.Map.Entry<String, ?> entry : legacyMap.entrySet()) {
             String key = entry.getKey();
-            if (!currentPrefs.contains(key)) {
+            if (!KEY_PVM_COMPILE_OPT_IN.equals(key) && !currentPrefs.contains(key)) {
                 Object value = entry.getValue();
                 if (value instanceof Boolean) {
                     editor.putBoolean(key, (Boolean) value);
@@ -136,16 +139,18 @@ public final class SettingsManager {
         preferences.edit().putString(KEY_LAST_ACTIVE_INSTANCE_ID, instanceId).apply();
     }
 
-    /**
-     * Accelerator lane runtime switch: defaults to the build-time flag, and an
-     * explicit user toggle wins over the default once stored (orchestella_settings).
-     */
+    /** Explicit pVM request, never a claim about platform or runtime readiness. */
     public boolean isAcceleratorLaneEnabled() {
-        return preferences.getBoolean(KEY_ACCELERATOR_LANE, BuildConfig.ACCELERATOR_LANE_ENABLED);
+        return Boolean.TRUE.equals(preferences.getAll().get(KEY_PVM_COMPILE_OPT_IN));
     }
 
     public void setAcceleratorLaneEnabled(boolean enabled) {
-        preferences.edit().putBoolean(KEY_ACCELERATOR_LANE, enabled).apply();
+        preferences.edit().putBoolean(KEY_PVM_COMPILE_OPT_IN, enabled).apply();
+    }
+
+    /** Preserve the previous ride-along UML preference independently of pVM. */
+    public boolean isUmlCompileFaceEnabled() {
+        return preferences.getBoolean(KEY_ACCELERATOR_LANE, BuildConfig.ACCELERATOR_LANE_ENABLED);
     }
 
     /** Affects the terminal renderer; defaults to the existing blinking behavior. */
