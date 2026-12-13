@@ -35,3 +35,52 @@ subprojects {
         jvmArgs("-Dfile.encoding=UTF-8")
     }
 }
+
+// PVM-09: both embedded and extension builds must put the pairing marker in
+// the SAME APK as the verified compiler. No inputs => no task or asset.
+abstract class StagePvmPairing : Exec() {
+    @get:OutputDirectory
+    abstract val generatedAssets: DirectoryProperty
+}
+
+subprojects {
+    plugins.withId("com.android.application") {
+        val compiler = providers.gradleProperty("orchestella.pvmCompiler.libDir")
+            .orNull?.trim()?.takeIf { it.isNotEmpty() }?.let { rootProject.file(it) }
+        val payload = providers.gradleProperty("orchestella.fastlane.payloadLibDir")
+            .orNull?.trim()?.takeIf { it.isNotEmpty() }?.let { rootProject.file(it) }
+        if (compiler != null && payload != null) {
+            val python = providers.environmentVariable("PYTHON").orNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (System.getProperty("os.name").lowercase().contains("windows")) "python" else "python3"
+            val tools = rootProject.file("tools/pvm-compiler")
+            val revision = providers.exec {
+                workingDir(rootProject.projectDir)
+                commandLine("git", "rev-parse", "--verify", "HEAD")
+            }.standardOutput.asText.map { it.trim() }
+            extensions.getByType<com.android.build.api.variant.ApplicationAndroidComponentsExtension>()
+                .onVariants { variant ->
+                    val output = variant.outputs.single()
+                    val identity = variant.applicationId.zip(output.versionCode) { id, code -> "$id:$code" }
+                        .zip(output.versionName) { id, name -> "$id:$name" }
+                        .zip(revision) { id, sha -> "$id:${variant.name}:$sha" }
+                    val stage = tasks.register<StagePvmPairing>(
+                        "stagePvmPairing" + variant.name.replaceFirstChar { it.uppercaseChar() },
+                    ) {
+                        inputs.dir(compiler)
+                        inputs.dir(payload)
+                        inputs.files(tools.resolve("stage_pairing.py"), tools.resolve("assemble_payload_libs.py"))
+                        inputs.property("buildIdentity", identity)
+                        generatedAssets.set(layout.buildDirectory.dir("generated/pvmPairing/${variant.name}/assets"))
+                        doFirst {
+                            commandLine(
+                                python, "-B", tools.resolve("stage_pairing.py"),
+                                "--compiler", compiler, "--payload", payload,
+                                "--identity", identity.get(), "--output", generatedAssets.get().asFile,
+                            )
+                        }
+                    }
+                    variant.sources.assets?.addGeneratedSourceDirectory(stage, StagePvmPairing::generatedAssets)
+                }
+        }
+    }
+}
