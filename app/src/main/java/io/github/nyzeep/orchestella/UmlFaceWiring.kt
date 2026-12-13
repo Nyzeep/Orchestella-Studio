@@ -539,11 +539,11 @@ class UmlFaceRideAlong(
 
     private val lifecycleLock = Any()
     private var armedGeneration: String? = null
-    private var compilerOnly = false
+    private var compilerOwner: String? = null
 
     override fun arm(instanceId: String, gateEnabled: Boolean): UmlFaceLauncher? {
         synchronized(lifecycleLock) {
-            if (UmlFaceStatusRegistry.current() != null) {
+            if (compilerOwner != null || UmlFaceStatusRegistry.current() != null) {
                 log("uml-face arm refused: another face is already bound")
                 return null
             }
@@ -589,8 +589,9 @@ class UmlFaceRideAlong(
 
     override fun disarm(instanceId: String) {
         synchronized(lifecycleLock) {
-            if (compilerOnly) {
-                compilerOnly = false
+            if (compilerOwner != null) {
+                if (compilerOwner != instanceId) return
+                compilerOwner = null
                 compileBridge?.disarm()
                 return
             }
@@ -612,10 +613,26 @@ class UmlFaceRideAlong(
         }
     }
 
+    override fun bindFabric(instanceId: String, orchestrator: FabricOrchestrator) {
+        synchronized(lifecycleLock) {
+            // A legacy coordinator may be shared by several launch requests.
+            // Do not let a declined UML arm replace another launch's fabric.
+            val active = UmlFaceStatusRegistry.current()
+            if (compilerOwner != null || active?.generation != armedGeneration ||
+                (active != null && active.instanceId != instanceId)
+            ) {
+                PvmCompileGate.onBind(orchestrator, false)
+                log("fabric submitter refused: another instance owns the bridge")
+                return
+            }
+            if (armedGeneration == null) compilerOwner = instanceId
+            compileBridge?.bindFabric(orchestrator)
+        }
+    }
+
     override fun bindFabric(orchestrator: FabricOrchestrator?) {
         synchronized(lifecycleLock) {
-            compilerOnly = orchestrator != null && armedGeneration == null
-            compileBridge?.bindFabric(orchestrator)
+            if (compilerOwner == null) compileBridge?.bindFabric(orchestrator)
         }
     }
 }
@@ -743,7 +760,8 @@ class UmlCompileBridgeWiring(
                 submitter = started
                 PvmCompileGate.onBind(orchestrator, true)
                 log("fabric submitter listening 127.0.0.1:${started.port()}")
-            } catch (bindFailure: IOException) {
+            } catch (bindFailure: Exception) {
+                if (bindFailure !is IOException && bindFailure !is SecurityException) throw bindFailure
                 PvmCompileGate.onBind(orchestrator, false)
                 log("fabric submitter start refused: BIND_FAILED")
             }

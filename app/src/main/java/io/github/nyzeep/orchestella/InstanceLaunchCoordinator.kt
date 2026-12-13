@@ -204,6 +204,11 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
          * without a compile bridge ignore it.
          */
         fun bindFabric(orchestrator: FabricOrchestrator?) {}
+
+        /** Scope compiler-only bindings too: they have no UML generation. */
+        fun bindFabric(instanceId: String, orchestrator: FabricOrchestrator) {
+            bindFabric(orchestrator)
+        }
     }
 
     /** Performance badge source for the first foreground-service start. */
@@ -596,7 +601,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
             gates.assembly, assembly, dispatchResult.qemuFaceWidth,
             dispatchResult.nativeFaceWidth, width, workers,
         )
-        umlFaceLane.bindFabric(fabric)
+        umlFaceLane.bindFabric(instanceId, fabric)
         val widths = FabricOrchestrator.ledgerBackedWidths(
             owner.ledger(), dispatchResult.qemuFaceWidth, dispatchResult.nativeFaceWidth, width,
         ).budgetWidths()
