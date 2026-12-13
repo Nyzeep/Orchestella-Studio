@@ -149,7 +149,9 @@ public final class InstanceLaunchCoordinatorTest {
         synchronized boolean hasEvent(String expected) { return events.contains(expected); }
     }
 
-    private static final class FakeSettings implements InstanceLaunchCoordinator.LaunchSettings {
+    private static final class FakeSettings implements InstanceLaunchCoordinator.CompanionSettings {
+        boolean umlOnly;
+        @Override public boolean isUmlCompileFaceEnabled() { return umlOnly || acceleratorLaneEnabled; }
         String lastActiveInstanceId;
         int lastActiveWrites;
         final BatteryPolicy policy = BatteryPolicy.BALANCED;
@@ -293,6 +295,7 @@ public final class InstanceLaunchCoordinatorTest {
         final RecordingDiagnostics diagnostics = new RecordingDiagnostics();
         final CleanupBridge cleanup = new CleanupBridge();
         final RecordingUmlFaceLane umlFaceLane = new RecordingUmlFaceLane();
+        PvmRouteHarness pvm;
         final AtomicInteger reconciles = new AtomicInteger();
         final AtomicInteger factReads = new AtomicInteger();
         final AtomicReference<InstanceStrategyLauncher.LaunchParameters> captured = new AtomicReference<>();
@@ -357,10 +360,11 @@ public final class InstanceLaunchCoordinatorTest {
                 avfLaunch,
                 qemuLaunch,
                 instanceId -> { throw new UnsupportedOperationException("custom vm not expected"); },
-                instanceId -> { throw new UnsupportedOperationException("pvm not expected"); },
+                instanceId -> {
+                    if (seams.pvm != null) return seams.pvm.starter(instanceId);
+                    throw new UnsupportedOperationException("pvm not expected");
+                },
                 () -> {
-                    // The original wiring constructs the provider eagerly per launch
-                    // even when the lane is off; only .read() is lane-gated.
                     seams.factReads.incrementAndGet();
                     return seams.facts;
                 },
@@ -371,10 +375,10 @@ public final class InstanceLaunchCoordinatorTest {
                     return seams.payloadManifest;
                 },
                 event -> { },
-                LaneClock.system(),
+                seams.pvm == null ? LaneClock.system() : seams.pvm.getClock(),
                 Clock.systemUTC(),
                 seams.reconciles::incrementAndGet,
-                seams.umlFaceLane);
+                seams.pvm == null ? seams.umlFaceLane : seams.pvm.getLane());
     }
 
     /** A qemu seam that registers the session like the real launcher does. */
@@ -486,11 +490,7 @@ public final class InstanceLaunchCoordinatorTest {
             assertFalse(launched.getHardwareAccelerated());
             assertNull(launched.getDegradationReason());
 
-            // The dispatch fallback ran today's launch through the qemu seam with the
-            // assembled parameters. The provider is still constructed eagerly per
-            // launch (original wiring), but its facts are never read while off.
-            assertEquals("the provider is constructed eagerly exactly once",
-                    1, seams.factReads.get());
+            assertEquals("no platform provider while off", 0, seams.factReads.get());
             InstanceStrategyLauncher.LaunchParameters params = seams.captured.get();
             assertNotNull(params);
             assertEquals(setup.instance.id(), params.instanceId);
@@ -1171,6 +1171,61 @@ public final class InstanceLaunchCoordinatorTest {
             // The watcher close point's disarm rides the same gate-off path
             // inertly: the unbound registry answers null, so it is a no-op.
         } finally {
+            ExecutionSessionRegistry.unregister(setup.instance.id());
+            InstanceLaunchGuard.end(setup.instance.id());
+        }
+    }
+
+    @Test
+    public void optedInQemuSubmitsViaItsProtectedSessionAndReleasesTheListener() throws Exception {
+        Assume.assumeTrue(BuildConfig.ACCELERATOR_LANE_ENABLED && BuildConfig.UML_COMPILE_BRIDGE);
+        for (boolean ready : new boolean[]{true, false}) {
+            Setup setup = givenDebianInstance("pvm-" + ready);
+            CountDownLatch release = new CountDownLatch(1);
+            try (PvmRouteHarness route = new PvmRouteHarness(ready)) {
+                Seams seams = new Seams();
+                seams.settings.acceleratorLaneEnabled = true;
+                seams.facts = route::getFacts;
+                seams.pvm = route;
+                seams.refusePayloadManifestRead = false;
+                ExitSession session = new ExitSession(0) {
+                    @Override public boolean isRuntimeAlive() { return release.getCount() != 0; }
+                    @Override public int waitFor() throws InterruptedException {
+                        release.await(WATCHER_BUDGET_MS, TimeUnit.MILLISECONDS);
+                        return 0;
+                    }
+                };
+                var coordinator = newCoordinator(setup, givenFilesDir(), seams, registeringQemu(seams, session));
+                assertTrue(coordinator.launch(setup.instance) instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+                route.verifySubmission();
+                assertSame(session, ExecutionSessionRegistry.get(setup.instance.id()));
+                release.countDown();
+                route.verifyShutdown();
+            } finally {
+                release.countDown();
+                ExecutionSessionRegistry.unregister(setup.instance.id());
+                InstanceLaunchGuard.end(setup.instance.id());
+            }
+        }
+    }
+
+    @Test
+    public void umlCompanionWithoutPvmDoesNotInspectPlatformOrManifest() throws Exception {
+        Assume.assumeTrue(BuildConfig.ACCELERATOR_LANE_ENABLED);
+        Seams seams = new Seams();
+        seams.settings.umlOnly = true;
+        CountDownLatch release = new CountDownLatch(1);
+        Setup setup = givenDebianInstance("uml-only");
+        InstanceLaunchCoordinator coordinator = newCoordinator(setup, givenFilesDir(), seams,
+                registeringQemu(seams, gatedExitSession(release)));
+        try {
+            assertTrue(coordinator.launch(setup.instance) instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched);
+            assertEquals(0, seams.factReads.get());
+            assertEquals(1, seams.umlFaceLane.arms.get());
+            release.countDown();
+            assertTrue(seams.umlFaceLane.awaitDisarms(1, WATCHER_BUDGET_MS));
+        } finally {
+            release.countDown();
             ExecutionSessionRegistry.unregister(setup.instance.id());
             InstanceLaunchGuard.end(setup.instance.id());
         }
