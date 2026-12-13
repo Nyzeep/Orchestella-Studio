@@ -41,6 +41,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
   List<SshProfileData> _sshProfiles = const <SshProfileData>[];
   List<PortForwardRuleData> _portRules = const <PortForwardRuleData>[];
   String? _selectedInstanceId;
+  int _dataRevision = 0;
   bool _loading = true;
   String? _feedback;
   bool _feedbackError = false;
@@ -82,8 +83,12 @@ class _HardwareScreenState extends State<HardwareScreen> {
     super.dispose();
   }
 
-  Future<void> _loadData() async {
-    setState(() => _loading = true);
+  Future<void> _loadData({bool clearFeedback = false}) async {
+    final revision = ++_dataRevision;
+    setState(() {
+      _loading = true;
+      if (clearFeedback) _feedback = null;
+    });
     try {
       final instances =
           widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[];
@@ -98,7 +103,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
       final portRules = targetId != null
           ? await widget.viewModel.listPortForwards(targetId)
           : const <PortForwardRuleData>[];
-      if (!mounted) return;
+      if (!mounted || revision != _dataRevision) return;
       setState(() {
         _hostInfo = hostInfo;
         _sshProfiles = sshProfiles;
@@ -106,7 +111,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || revision != _dataRevision) return;
       setState(() {
         _loading = false;
         _feedback = '采集宿主硬件与连接状态失败：$e';
@@ -158,24 +163,41 @@ class _HardwareScreenState extends State<HardwareScreen> {
     }
     final hostPort = int.tryParse(_pfHostCtrl.text.trim()) ?? -1;
     final guestPort = int.tryParse(_pfGuestCtrl.text.trim()) ?? -1;
-    final res = await widget.viewModel.addPortForward(
-      instanceId: targetId,
-      protocol: PortProtocolValue.tcp,
-      hostPort: hostPort,
-      guestPort: guestPort,
-      description: _pfDescCtrl.text.trim(),
+    await _applyPortChange(
+      widget.viewModel.addPortForward(
+        instanceId: targetId,
+        protocol: PortProtocolValue.tcp,
+        hostPort: hostPort,
+        guestPort: guestPort,
+        description: _pfDescCtrl.text.trim(),
+      ),
+      adding: true,
     );
-    if (!mounted) return;
-    setState(() {
-      _feedback = res.message ?? '已处理端口转发规则';
-      _feedbackError = res.status != CommandStatus.completed;
-    });
-    if (res.status == CommandStatus.completed) {
+  }
+
+  Future<void> _applyPortChange(
+    Future<CommandResult> operation, {
+    bool adding = false,
+  }) async {
+    // A later refresh, target change or action owns both the list and its banner.
+    final revision = ++_dataRevision;
+    setState(() => _feedback = null);
+    final res = await operation;
+    if (!mounted || revision != _dataRevision) return;
+    final completed = res.status == CommandStatus.completed;
+    if (_section == _HardwareSection.ports) {
+      setState(() {
+        _feedback = res.message ?? (completed ? '已处理端口转发规则' : '端口转发操作失败');
+        _feedbackError = !completed;
+      });
+    }
+    if (adding) {
+      if (!completed) return;
       _pfHostCtrl.clear();
       _pfGuestCtrl.clear();
       _pfDescCtrl.clear();
-      await _loadData();
     }
+    await _loadData();
   }
 
   String _capacity(num amount) => '${amount.toStringAsFixed(1)} GB';
@@ -215,7 +237,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         child: IconButton(
                           key: const ValueKey('hardware_refresh_btn'),
                           tooltip: '刷新硬件与连接信息',
-                          onPressed: _loadData,
+                          onPressed: () => _loadData(clearFeedback: true),
                           icon: OrchestellaIcon(
                             OrchestellaIconAssets.icOeRefresh,
                             size: 19,
@@ -239,7 +261,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
                               key: ValueKey('hardware_tab_${tab.$3}'),
                               label: tab.$2,
                               selected: _section == tab.$1,
-                              onTap: () => setState(() => _section = tab.$1),
+                              onTap: () => setState(() {
+                                if (_section != tab.$1) _feedback = null;
+                                _section = tab.$1;
+                              }),
                             ),
                         ],
                       ),
@@ -736,8 +761,11 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     label: inst.name,
                     selected: inst.id == _selectedInstanceId,
                     onTap: () {
-                      setState(() => _selectedInstanceId = inst.id);
-                      _loadData();
+                      setState(() {
+                        _selectedInstanceId = inst.id;
+                        _portRules = const [];
+                      });
+                      _loadData(clearFeedback: true);
                     },
                   ),
               ],
@@ -789,15 +817,16 @@ class _HardwareScreenState extends State<HardwareScreen> {
                       label: '启用或停用端口转发 ${rule.hostPort} 到 ${rule.guestPort}',
                       child: prism.Switch(
                         value: rule.enabled,
-                        onChanged: rule.canToggle && _selectedInstanceId != null
-                            ? (v) async {
-                                await widget.viewModel.togglePortForward(
-                                  _selectedInstanceId!,
+                        onChanged:
+                            rule.canToggle &&
+                                rule.instanceId == _selectedInstanceId
+                            ? (v) => _applyPortChange(
+                                widget.viewModel.togglePortForward(
+                                  rule.instanceId,
                                   rule.id,
                                   v,
-                                );
-                                await _loadData();
-                              }
+                                ),
+                              )
                             : null,
                       ),
                     ),
@@ -806,15 +835,14 @@ class _HardwareScreenState extends State<HardwareScreen> {
                       height: 48,
                       child: IconButton(
                         tooltip: '删除转发规则',
-                        onPressed: _selectedInstanceId == null
+                        onPressed: rule.instanceId != _selectedInstanceId
                             ? null
-                            : () async {
-                                await widget.viewModel.deletePortForward(
-                                  _selectedInstanceId!,
+                            : () => _applyPortChange(
+                                widget.viewModel.deletePortForward(
+                                  rule.instanceId,
                                   rule.id,
-                                );
-                                await _loadData();
-                              },
+                                ),
+                              ),
                         icon: OrchestellaIcon(
                           OrchestellaIconAssets.icSymDelete,
                           size: 17,
