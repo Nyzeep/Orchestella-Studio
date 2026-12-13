@@ -1,0 +1,707 @@
+package io.github.nyzeep.orchestella.flutterbridge
+
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineGroup
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
+import org.json.JSONArray
+import io.github.nyzeep.orchestella.AndroidSafExportAdapter
+import io.github.nyzeep.orchestella.ColdBackupGuard
+import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.InstanceLaunchGuard
+import io.github.nyzeep.orchestella.AndroidLaunchBindings
+import io.github.nyzeep.orchestella.AvfHostFactsProbe
+import io.github.nyzeep.orchestella.ErrorCopy
+import io.github.nyzeep.orchestella.InstanceLaunchCoordinator
+import io.github.nyzeep.orchestella.TerminalActivity
+import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
+import io.github.nyzeep.orchestella.OrchestellaApplication
+import io.github.nyzeep.orchestella.PersistentTerminalSessionPool
+import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import java.io.IOException
+import java.lang.ref.WeakReference
+import java.time.Clock
+import java.util.concurrent.Executors
+
+/**
+ * Flutter Add-to-App host Activity for Orchestella's migrated Workstation UI.
+ *
+ * - Runs on [FlutterEngineGroup] hosted by [OrchestellaApplication].
+ * - Keeps all heavy instance/telemetry polling on a background executor so
+ *   Flutter 3.50's merged UI/platform thread stays jank-free.
+ * - Opens native [io.github.nyzeep.orchestella.TerminalActivity] and
+ *   [io.github.nyzeep.orchestella.DesktopActivity] directly via Android Intents
+ *   (never PlatformView) and restores the exact same `activeInstanceId` on return
+ *   or process recreation.
+ */
+class OrchestellaFlutterActivity : FlutterFragmentActivity() {
+
+    private val backgroundExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "orchestella-flutter-host-io").apply { isDaemon = true }
+    }
+    // Guest startup may block on the kernel. Keep telemetry and stop requests live.
+    private val launchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "orchestella-guest-launch").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var settingsManager: SettingsManager
+    private lateinit var themeStore: ThemeStore
+    private lateinit var instanceStore: InstanceLifecycle.FileStore
+    private var bridgeController: FlutterWorkspaceController? = null
+    private var flutterApi: OrchestellaFlutterApi? = null
+    private var recentChannel: MethodChannel? = null
+    @Volatile
+    private var pendingExportInstanceId: String? = null
+
+    private val themeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                applySystemBarAppearance()
+            }
+        }
+        scheduleBackgroundRefresh()
+    }
+
+    private val safExportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        val instanceId = pendingExportInstanceId
+        pendingExportInstanceId = null
+        if (uri == null || instanceId == null || isFinishing || isDestroyed) {
+            return@registerForActivityResult
+        }
+        backgroundExecutor.execute {
+            val outcome = try {
+                val instance = ColdBackupGuard.requireExportable(
+                    instanceId,
+                    instanceStore,
+                    "请先完全关机后再导出完整冷备份",
+                )
+                val adapter = AndroidSafExportAdapter(
+                    AndroidSafExportAdapter.DocumentStreamOpener { docUri ->
+                        ColdBackupGuard.requireExportable(
+                            instanceId,
+                            instanceStore,
+                            "请先完全关机后再导出完整冷备份",
+                        )
+                        contentResolver.openOutputStream(docUri)
+                            ?: throw IOException("无法打开目标备份文件")
+                    },
+                    Clock.systemUTC(),
+                )
+                adapter.exportToDocumentUri(instance, uri)
+                CommandResult(
+                    requestId = "export:$instanceId",
+                    status = CommandStatus.COMPLETED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = null,
+                    message = "实例冷备份导出成功",
+                    retryable = false,
+                )
+            } catch (ex: Exception) {
+                CommandResult(
+                    requestId = "export:$instanceId",
+                    status = CommandStatus.FAILED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = "EXPORT_FAILED",
+                    message = ex.message ?: "实例冷备份导出失败",
+                    retryable = true,
+                )
+            }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    flutterApi?.onCommandEvent(outcome) { }
+                }
+            }
+        }
+    }
+
+    private val pickWallpaperLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
+        ensureHostStoresInitialized(null)
+        if (themeStore.persistBackgroundPermission(this, uri)) {
+            themeStore.setBackgroundUri(uri.toString())
+            scheduleBackgroundRefresh()
+        }
+    }
+
+    private var installHandoff = InstallHandoff()
+    private val installerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { returned ->
+        val id = installHandoff.pending ?: return@registerForActivityResult
+        val outcome = installResult(id, returned.resultCode, returned.data)
+        // A matching ID came only from WizardController after durable completion. A
+        // missing/deleted record must not become the persisted selection on recovery.
+        val created = outcome.createdInstanceId
+        val verified = if (created != null && !runCatching { instanceStore.load(created)?.id() == created }.getOrDefault(false)) {
+            CreateInstanceResultData(id, CommandStatus.FAILED, null, "INSTALL_RESULT_UNKNOWN", "无法核对新实例，请查看实例列表。", false)
+        } else outcome
+        installHandoff.finish(verified) { settingsManager.lastActiveInstanceId = it }
+        scheduleBackgroundRefresh()
+    }
+
+    private val importArchiveLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
+        backgroundExecutor.execute {
+            val outcome = try {
+                val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+                val targetVol = filesDir.toPath().resolve("instances").resolve("import-${System.currentTimeMillis()}.img")
+                val imported = contentResolver.openInputStream(uri)?.use { stream ->
+                    controller.importFromArchive(stream, targetVol)
+                } ?: throw IOException("无法打开归档文件")
+                settingsManager.lastActiveInstanceId = imported.id()
+                bridgeController?.buildAndPublishSnapshot()
+                CommandResult(
+                    requestId = "distro:import_archive",
+                    status = CommandStatus.COMPLETED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = null,
+                    message = "已成功导入实例：${imported.hostname()}",
+                    retryable = false,
+                )
+            } catch (ex: Exception) {
+                CommandResult(
+                    requestId = "distro:import_archive",
+                    status = CommandStatus.FAILED,
+                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    errorCode = "IMPORT_FAILED",
+                    message = ex.message ?: "导入实例归档失败",
+                    retryable = true,
+                )
+            }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    flutterApi?.onCommandEvent(outcome) { }
+                }
+            }
+        }
+    }
+
+    private val periodicRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            scheduleBackgroundRefresh()
+            mainHandler.postDelayed(this, REFRESH_INTERVAL_MS)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        installHandoff = InstallHandoff(savedInstanceState?.getString(NativeInstallActivity.REQUEST))
+        // Initialize host stores & restore saved activeInstanceId BEFORE
+        // super.onCreate(), because FlutterFragmentActivity may attach/restore
+        // FlutterFragment and invoke configureFlutterEngine() synchronously
+        // inside super.onCreate().
+        ensureHostStoresInitialized(savedInstanceState)
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        applySystemBarAppearance()
+    }
+
+    private fun applySystemBarAppearance() {
+        val resolved = themeStore.resolve()
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        insetsController.isAppearanceLightStatusBars = !resolved.isDark
+        insetsController.isAppearanceLightNavigationBars = !resolved.isDark
+    }
+
+    private fun ensureHostStoresInitialized(savedInstanceState: Bundle?) {
+        if (!::settingsManager.isInitialized) {
+            settingsManager = SettingsManager(this)
+        }
+        if (!::themeStore.isInitialized) {
+            themeStore = ThemeStore(this)
+        }
+        if (!::instanceStore.isInitialized) {
+            instanceStore = InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"))
+        }
+        savedInstanceState?.getString(STATE_ACTIVE_INSTANCE_ID)?.let { savedId ->
+            if (savedId.isNotBlank()) {
+                settingsManager.lastActiveInstanceId = savedId
+            }
+        }
+    }
+
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        val group: FlutterEngineGroup =
+            (application as OrchestellaApplication).getFlutterEngineGroup()
+        val options = FlutterEngineGroup.Options(context)
+            .setDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
+        return group.createAndRunEngine(options)
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        ensureHostStoresInitialized(null)
+        super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        // Separate private storage, separate serial IO queue. There is no
+        // instance controller or filesystem mutation on this channel.
+        val app = applicationContext
+        recentChannel = MethodChannel(
+            messenger, "orchestella/recent_instances/v1", StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue(),
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                try {
+                    val preferences = app.getSharedPreferences("recent_instances_v1", Context.MODE_PRIVATE)
+                    when (call.method) {
+                        "read" -> {
+                            val ids = preferences.getString("ordered_ids", null)?.let { json ->
+                                val list = JSONArray(json)
+                                List(list.length().coerceAtMost(32)) { list.getString(it) }
+                            }
+                            // null = not yet migrated; [] = deliberately cleared.
+                            result.success(ids)
+                        }
+                        "write" -> {
+                            val ids = call.arguments as? List<*>
+                            if (ids == null || ids.size > 32 || ids.any { it !is String || it.isBlank() }) {
+                                result.error("BAD_RECENTS", "Invalid recent IDs", null)
+                            } else {
+                                // Acknowledge clear only after a durable write, never a global clear().
+                                val saved = preferences.edit().putString("ordered_ids", JSONArray(ids).toString()).commit()
+                                if (saved) result.success(null)
+                                else result.error("RECENTS_WRITE", "Could not save recent IDs", null)
+                            }
+                        }
+                        else -> result.notImplemented()
+                    }
+                } catch (_: Exception) {
+                    result.error("RECENTS_IO", "Recent IDs unavailable", null)
+                }
+            }
+        }
+        val callbackApi = OrchestellaFlutterApi(messenger)
+        flutterApi = callbackApi
+
+        val port = AndroidWorkspaceHostPort(
+            activity = this,
+            instanceStore = instanceStore,
+            onStartRequested = ::delegateInstanceStart,
+            onStopRequested = ::delegateInstanceStop,
+            onPickWallpaperRequested = ::launchWallpaperPicker,
+            onExportBackupRequested = ::launchBackupExporter,
+            onRestartRequested = ::delegateInstanceRestart,
+            onImportArchiveRequested = ::launchArchiveImporter,
+        )
+        val controller = FlutterWorkspaceController(
+            hostPort = port,
+            nativeInstaller = ::openInstaller,
+            settingsManager = settingsManager,
+            themeStore = themeStore,
+            onSnapshotUpdated = { snapshot ->
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        callbackApi.onWorkspaceSnapshot(snapshot) { }
+                    }
+                }
+            },
+        )
+        bridgeController = controller
+        OrchestellaHostApi.setUp(messenger, controller)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
+        recentChannel?.setMethodCallHandler(null)
+        recentChannel = null
+        installHandoff.detachChannel()
+        OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
+        bridgeController = null
+        flutterApi = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        themeStore.addOnThemeChangeListener(themeChangeListener)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applySystemBarAppearance()
+        // Returning to the shell is independent of an in-progress guest launch.
+        bridgeController?.reconcilePendingOnHostResume()
+        scheduleBackgroundRefresh()
+        mainHandler.removeCallbacks(periodicRefreshRunnable)
+        mainHandler.postDelayed(periodicRefreshRunnable, REFRESH_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(periodicRefreshRunnable)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        themeStore.removeOnThemeChangeListener(themeChangeListener)
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        installHandoff.pending?.let { outState.putString(NativeInstallActivity.REQUEST, it) }
+        super.onSaveInstanceState(outState)
+        settingsManager.lastActiveInstanceId?.let {
+            outState.putString(STATE_ACTIVE_INSTANCE_ID, it)
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        launchExecutor.shutdown()
+        backgroundExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun scheduleBackgroundRefresh() {
+        val controller = bridgeController ?: return
+        if (backgroundExecutor.isShutdown) return
+        try {
+            backgroundExecutor.execute {
+                try {
+                    controller.buildAndPublishSnapshot()
+                } catch (_: Exception) {
+                    // Preserve last good snapshot on transient I/O errors.
+                }
+            }
+        } catch (_: Exception) {
+            // Executor shutting down during Activity destroy.
+        }
+    }
+
+    private fun launchWallpaperPicker(): HostActionOutcome {
+        return try {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    pickWallpaperLauncher.launch(arrayOf("image/*"))
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开系统图片选择器")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "PICKER_LAUNCH_FAILED",
+                message = ex.message ?: "无法打开系统壁纸选择器",
+                retryable = true,
+            )
+        }
+    }
+
+    private fun launchBackupExporter(instanceId: String): HostActionOutcome {
+        return try {
+            ColdBackupGuard.requireExportable(
+                instanceId,
+                instanceStore,
+                "请先完全关机后再导出完整冷备份",
+            )
+            pendingExportInstanceId = instanceId
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    safExportBackupLauncher.launch("$instanceId-backup.zip")
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开系统文档选择器导出冷备份")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "COLD_BACKUP_BLOCKED",
+                message = ex.message ?: "当前实例不可导出冷备份",
+                retryable = false,
+            )
+        }
+    }
+
+    private fun openInstaller(id: String, distro: String, callback: (Result<CreateInstanceResultData>) -> Unit) {
+        fun reject(code: String, detail: String, retry: Boolean) =
+            callback(Result.success(CreateInstanceResultData(id, CommandStatus.REJECTED, null, code, detail, retry)))
+        if (io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry.getInstance().get(distro)?.id() != distro)
+            return reject("INSTALL_DISTRO_UNKNOWN", "发行版目录已变化，请重新选择。", true)
+        if (!installHandoff.begin(id, callback)) return reject("INSTALL_IN_PROGRESS", "已有安装请求，请先核对其结果。", false)
+        try {
+            installerLauncher.launch(NativeInstallActivity.intent(this, id, distro))
+        } catch (failure: RuntimeException) {
+            installHandoff.finish(CreateInstanceResultData(id, CommandStatus.REJECTED, null,
+                "INSTALL_UNAVAILABLE", "暂时无法打开原生安装向导。", true)) {}
+        }
+    }
+
+    private fun launchArchiveImporter(): HostActionOutcome {
+        return try {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    importArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                }
+            }
+            HostActionOutcome(accepted = true, completed = false, message = "已打开实例归档选择器")
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "IMPORT_LAUNCH_FAILED",
+                message = ex.message ?: "无法打开归档选择器",
+                retryable = true,
+            )
+        }
+    }
+
+    private fun delegateInstanceRestart(instanceId: String): HostActionOutcome {
+        return FlutterLifecycleDelegation.delegateRestart(
+            stopAction = { delegateInstanceStop(instanceId, force = false) },
+            startAction = { delegateInstanceStart(instanceId) },
+        )
+    }
+
+    private fun delegateInstanceStart(instanceId: String): HostActionOutcome {
+        settingsManager.lastActiveInstanceId = instanceId
+        val controller = bridgeController
+            ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
+        val request = controller.startRequestId(instanceId)
+        val app = applicationContext
+        val store = instanceStore
+        val settings = settingsManager
+        val feedback = TerminalLaunchUi(this)
+        launchExecutor.execute {
+            val failure = try {
+                val instance = store.load(instanceId) ?: throw IOException("实例已不存在")
+                val bindings = AndroidLaunchBindings(app, store, settings) {
+                    AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(app))
+                }
+                when (val outcome = bindings.coordinator(feedback).launch(instance)) {
+                    InstanceLaunchCoordinator.LaunchOutcome.Attached,
+                    is InstanceLaunchCoordinator.LaunchOutcome.Launched -> null
+                    InstanceLaunchCoordinator.LaunchOutcome.Busy -> "实例正在启动，请稍后再试"
+                    is InstanceLaunchCoordinator.LaunchOutcome.Failed -> ErrorCopy.detailMessage(app, outcome.failure)
+                }
+            } catch (failure: Exception) {
+                ErrorCopy.detailMessage(app, failure)
+            }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                controller.finishStart(instanceId, request, failure)
+                scheduleBackgroundRefresh()
+            }
+        }
+        return HostActionOutcome(accepted = true, message = "正在启动实例…")
+    }
+
+    // The exit watcher may outlive this Activity. Never keep a Flutter engine
+    // alive through a session callback or open the terminal over another app.
+    private class TerminalLaunchUi(activity: OrchestellaFlutterActivity) : InstanceLaunchCoordinator.LaunchUi {
+        private val owner = WeakReference(activity)
+
+        override fun runOnUi(update: Runnable) {
+            owner.get()?.runOnUiThread {
+                val host = owner.get() ?: return@runOnUiThread
+                if (!host.isFinishing && !host.isDestroyed) update.run()
+            }
+        }
+
+        override fun showAttached(instance: InstanceLifecycle.Instance) {
+            showLaunchSuccess(InstanceLaunchCoordinator.LaunchNavigation(
+                instance.bridgeToken(), instance.id(), instance.hostname(), instance.defaultUser(),
+            ))
+        }
+
+        override fun showLaunchSuccess(navigation: InstanceLaunchCoordinator.LaunchNavigation) {
+            val host = owner.get() ?: return
+            if (!host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) ||
+                host.settingsManager.lastActiveInstanceId != navigation.instanceId
+            ) return
+            host.startActivity(Intent(host, TerminalActivity::class.java)
+                .putExtra("bridgeToken", navigation.bridgeToken)
+                .putExtra("instanceId", navigation.instanceId)
+                .putExtra("hostname", navigation.hostname)
+                .putExtra("defaultUser", navigation.defaultUser))
+        }
+
+        override fun showInstances() { owner.get()?.scheduleBackgroundRefresh() }
+        // Progress and errors are delivered through WorkspaceSnapshot, not toasts.
+        override fun resetCreateButtons() = Unit
+        override fun showStatus(message: String) = Unit
+        override fun showLaunchBusyStatus() = Unit
+        override fun surfaceLaunchFailure(message: String) = Unit
+    }
+
+    private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
+        val session = ExecutionSessionRegistry.get(instanceId)
+        if (session == null) {
+            val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+            return FlutterLifecycleDelegation.reconcileOfflineStop(
+                loadState = { instanceStore.load(instanceId)?.state() },
+                isLaunchInFlight = { InstanceLaunchGuard.isInFlight(instanceId) },
+                reconcileRunningOrSuspended = {
+                    controller.reconcileAfterHostDeath(instanceId, InstanceLifecycle.State.STOPPED)
+                },
+                resetInterruptedOrCrashed = {
+                    controller.resetToStopped(instanceId)
+                },
+                onStateReset = { scheduleBackgroundRefresh() },
+            )
+        }
+        backgroundExecutor.execute {
+            try {
+                val intent = if (force) {
+                    PersistentTerminalSessionPool.StopIntent.FORCE
+                } else {
+                    PersistentTerminalSessionPool.StopIntent.GRACEFUL
+                }
+                ExecutionSessionRegistry.requestStop(instanceId, session, intent) {
+                    if (force) {
+                        session.terminate()
+                    } else {
+                        val client = session.bridgeClient()
+                            ?: throw IOException("控制通道尚未就绪")
+                        if (!client.isReady) throw IOException("控制通道仍在初始化")
+                        val res = client.power(
+                            io.github.nyzeep.orchestella.runtime.contract.BridgeControl.PowerAction.SHUTDOWN,
+                        )
+                        if (!res.accepted()) throw IOException("Linux 拒绝关机请求")
+                    }
+                }
+                bridgeController?.buildAndPublishSnapshot()
+            } catch (ex: Exception) {
+                mainHandler.post {
+                    flutterApi?.onCommandEvent(
+                        CommandResult(
+                            requestId = "stop:$instanceId",
+                            status = CommandStatus.FAILED,
+                            resultingVersion = 0L,
+                            errorCode = "STOP_FAILED",
+                            message = ex.message ?: "停止实例失败",
+                            retryable = true,
+                        ),
+                    ) { }
+                }
+            }
+        }
+        return HostActionOutcome(
+            accepted = true,
+            completed = false,
+            message = if (force) "已发送强制断电请求" else "已发送正常关机请求",
+        )
+    }
+
+    companion object {
+        private const val REFRESH_INTERVAL_MS = 3000L
+        private const val STATE_ACTIVE_INSTANCE_ID = "flutter_active_instance_id"
+
+        fun createIntent(context: Context): Intent =
+            Intent(context, OrchestellaFlutterActivity::class.java)
+                .setAction(FlutterShellConfig.ACTION_OPEN_FLUTTER_WORKSTATION)
+    }
+}
+
+/**
+ * Pure-JVM testable delegation rules for offline stop reconciliation and restart
+ * handoff in [OrchestellaFlutterActivity]. Preserves the Wave 04 DW-09 invariant
+ * that offline metadata is never reset while a launch is in flight.
+ */
+internal object FlutterLifecycleDelegation {
+    fun reconcileOfflineStop(
+        loadState: () -> InstanceLifecycle.State?,
+        isLaunchInFlight: () -> Boolean,
+        reconcileRunningOrSuspended: () -> Unit,
+        resetInterruptedOrCrashed: () -> Unit,
+        onStateReset: () -> Unit,
+    ): HostActionOutcome {
+        if (isLaunchInFlight()) {
+            return HostActionOutcome(
+                accepted = false,
+                errorCode = "LAUNCH_IN_FLIGHT",
+                message = "实例正在启动引导中，请稍候后再停止或复位",
+                retryable = true,
+            )
+        }
+        return try {
+            val state = loadState()
+                ?: return HostActionOutcome(
+                    accepted = false,
+                    errorCode = "INSTANCE_NOT_FOUND",
+                    message = "未找到目标实例元数据",
+                    retryable = false,
+                )
+            when (state) {
+                InstanceLifecycle.State.STOPPED,
+                InstanceLifecycle.State.CREATED,
+                -> HostActionOutcome(
+                    accepted = true,
+                    completed = true,
+                    message = "实例已处于停止状态",
+                )
+                InstanceLifecycle.State.RUNNING,
+                InstanceLifecycle.State.SUSPENDED,
+                -> {
+                    reconcileRunningOrSuspended()
+                    onStateReset()
+                    HostActionOutcome(
+                        accepted = true,
+                        completed = true,
+                        message = "已将中断会话安全复位为已停止",
+                    )
+                }
+                InstanceLifecycle.State.INTERRUPTED,
+                InstanceLifecycle.State.CRASHED,
+                -> {
+                    resetInterruptedOrCrashed()
+                    onStateReset()
+                    HostActionOutcome(
+                        accepted = true,
+                        completed = true,
+                        message = "已将异常实例安全复位为已停止",
+                    )
+                }
+                else -> HostActionOutcome(
+                    accepted = false,
+                    errorCode = "NO_LIVE_SESSION",
+                    message = "未检测到运行中的实例会话",
+                    retryable = false,
+                )
+            }
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "RESET_STOPPED_FAILED",
+                message = ex.message ?: "无法复位离线实例状态",
+                retryable = true,
+            )
+        }
+    }
+
+    fun delegateRestart(
+        stopAction: () -> HostActionOutcome,
+        startAction: () -> HostActionOutcome,
+    ): HostActionOutcome {
+        val stopOutcome = stopAction()
+        if (!stopOutcome.accepted && !stopOutcome.completed) {
+            return stopOutcome
+        }
+        if (stopOutcome.completed) {
+            return startAction()
+        }
+        return HostActionOutcome(
+            accepted = true,
+            completed = false,
+            message = "已发送重启请求，请待关机完成后自动或手动引导",
+        )
+    }
+}

@@ -88,6 +88,7 @@ struct IcdInstance {
     int             fd;
     bool            lost;
     bool            host_supports_hostfs;
+    bool            host_supports_pipeline_rendering;
     atomic_bool     hostfs_read_ok;
     uint32_t        negotiated_version;
     char            hostfs_dir[512];
@@ -194,6 +195,7 @@ static bool icd_connect(IcdInstance *inst) {
     }
     inst->fd = fd;
     inst->host_supports_hostfs = (aresp.flags & VKREM_FLAG_HOSTFS) != 0u;
+    inst->host_supports_pipeline_rendering = (aresp.flags & VKREM_FLAG_PIPELINE_RENDERING) != 0u;
     bool hfs_read_ok = false;
     if (inst->host_supports_hostfs && inst->hostfs_dir[0] != '\0') {
         struct stat hst;
@@ -965,20 +967,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateDeviceExtensionProperties(
         if (host_cnt > 0u) {
             rr_read(&rr, all, (size_t)host_cnt * sizeof(VkExtensionProperties));
         }
-        bool has_swapchain = false;
+        /* Older hosts can still return extensions with no ICD entrypoints.
+         * Intersect before both the count-only and the data query. */
+        if (rr.err) {
+            free(all);
+            rb_free(&req);
+            rb_free(&resp);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        uint32_t total = 0u;
         for (uint32_t i = 0u; i < host_cnt; ++i) {
-            if (strcmp(all[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
-                has_swapchain = true;
-                break;
+            const char *name = all[i].extensionName;
+            if (memchr(name, '\0', sizeof(all[i].extensionName)) &&
+                vkrem_is_device_ext_allowed(name)) {
+                all[total++] = all[i];
             }
         }
-        uint32_t total = host_cnt;
-        if (!has_swapchain) {
-            snprintf(all[total].extensionName, sizeof(all[total].extensionName),
-                     "%s", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-            all[total].specVersion = VK_KHR_SWAPCHAIN_SPEC_VERSION;
-            total++;
-        }
+        /* WSI runs locally. Never trust a remote swapchain entry. */
+        all[total++] = (VkExtensionProperties){
+            .extensionName = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+            .specVersion = VK_KHR_SWAPCHAIN_SPEC_VERSION,
+        };
         if (!pProperties) {
             *pPropertyCount = total;
             vr = VK_SUCCESS;
@@ -1250,9 +1259,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     uint32_t fwd_cnt = 0u;
     for (uint32_t i = 0u; i < pCreateInfo->enabledExtensionCount && fwd_cnt < VKREM_MAX_EXTENSIONS; ++i) {
         const char *en = pCreateInfo->ppEnabledExtensionNames[i];
-        if (en && !is_guest_wsi_device_ext(en) && vkrem_is_device_ext_allowed(en)) {
-            fwd_exts[fwd_cnt++] = en;
-        }
+        if (!en) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (is_guest_wsi_device_ext(en)) continue;
+        if (!vkrem_is_device_ext_allowed(en)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        fwd_exts[fwd_cnt++] = en;
     }
 
     RemBuf req;
@@ -3245,8 +3255,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, (uint64_t)pipelineCache);
     rb_u32(&req, createInfoCount);
+    const uint32_t flags = dev->inst->host_supports_pipeline_rendering
+                               ? VKREM_FLAG_PIPELINE_RENDERING : 0u;
     for (uint32_t i = 0u; i < createInfoCount; ++i) {
         const VkGraphicsPipelineCreateInfo *g = &pCreateInfos[i];
+        /* Dynamic rendering has no render pass from which the driver can
+         * recover formats. Preserve each slot, including VK_FORMAT_UNDEFINED. */
+        const VkPipelineRenderingCreateInfo *rendering = NULL;
+        if (g->renderPass == VK_NULL_HANDLE) {
+            for (const VkBaseInStructure *p = g->pNext; p; p = p->pNext) {
+                if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                    rendering = (const VkPipelineRenderingCreateInfo *)p;
+                    break;
+                }
+            }
+        }
+        if (flags) rb_u32(&req, rendering ? 1u : 0u);
+        if (rendering) {
+            if (!flags) {
+                rb_free(&req);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            uint32_t n = rendering->colorAttachmentCount;
+            if (n > VKREM_MAX_ATTACHMENTS || (n && !rendering->pColorAttachmentFormats)) {
+                rb_free(&req);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            rb_u32(&req, rendering->viewMask);
+            rb_u32(&req, n);
+            for (uint32_t j = 0; j < n; ++j)
+                rb_u32(&req, rendering->pColorAttachmentFormats[j]);
+            rb_u32(&req, rendering->depthAttachmentFormat);
+            rb_u32(&req, rendering->stencilAttachmentFormat);
+        }
         rb_u32(&req, g->flags);
         rb_u32(&req, g->stageCount);
         for (uint32_t j = 0u; j < g->stageCount; ++j) {
@@ -3334,7 +3375,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
             rb_write(&req, g->pMultisampleState, sizeof(*g->pMultisampleState));
             rb_u32(&req, g->pMultisampleState->pSampleMask ? 1u : 0u);
             if (g->pMultisampleState->pSampleMask) {
-                rb_write(&req, g->pMultisampleState->pSampleMask, 2u * sizeof(VkSampleMask));
+                /* The v2 wire field is always two words, but Vulkan callers
+                 * supply only one for sample counts up to 32. */
+                rb_u32(&req, g->pMultisampleState->pSampleMask[0]);
+                rb_u32(&req, g->pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_64_BIT
+                                 ? g->pMultisampleState->pSampleMask[1] : 0u);
             }
         }
         rb_u32(&req, g->pDepthStencilState ? 1u : 0u);
@@ -3364,7 +3409,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
     }
     RemBuf resp;
     rb_init(&resp, 128u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_GRAPHICS_PIPELINES, 0u, &req, &resp, NULL);
+    VkResult vr = icd_rpc(dev->inst, OP_CREATE_GRAPHICS_PIPELINES, flags, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);

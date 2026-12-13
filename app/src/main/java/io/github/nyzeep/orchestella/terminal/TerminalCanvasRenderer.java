@@ -228,6 +228,7 @@ public final class TerminalCanvasRenderer {
     private final Paint blockCursorPaint = new Paint();
     private final Paint selectionPaint = new Paint();
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private android.graphics.drawable.Drawable handleFace;
 
     private final Typeface[] styledTypefaces = new Typeface[4];
     /** DEFAULT keeps the existing vertical bar until the guest selects a shape via {@code DECSCUSR}. */
@@ -313,6 +314,17 @@ public final class TerminalCanvasRenderer {
         selectionPaint.setStyle(Paint.Style.FILL);
         selectionPaint.setColor(selectionArgb);
         handlePaint.setColor(railArgb);
+        handleFace = null;
+    }
+
+    /** Bind once per theme. The thumb follows the existing selection anchor, not its own animation. */
+    public void setSelectionHandleStyle(int color, android.graphics.drawable.Drawable face) {
+        handlePaint.setColor(color);
+        handleFace = face;
+        if (face != null) {
+            int radius = Math.round(handleRadiusPx);
+            face.setBounds(-radius, -radius, radius, radius);
+        }
     }
 
     /** Releases plans, style references, and hardware glyph display lists. */
@@ -1082,7 +1094,14 @@ public final class TerminalCanvasRenderer {
         float halfWidth = handleStemWidthPx / 2f;
         canvas.drawRect(anchor.x - halfWidth, anchor.y - stemExtent,
                 anchor.x + halfWidth, anchor.y, handlePaint);
-        canvas.drawCircle(anchor.x, anchor.y, handleRadiusPx, handlePaint);
+        if (handleFace == null) {
+            canvas.drawCircle(anchor.x, anchor.y, handleRadiusPx, handlePaint);
+        } else {
+            int checkpoint = canvas.save();
+            canvas.translate(anchor.x, anchor.y);
+            handleFace.draw(canvas);
+            canvas.restoreToCount(checkpoint);
+        }
     }
 
     private int blockCursorColorAt(LineModel model, int row, int offset) {

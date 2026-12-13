@@ -120,6 +120,127 @@ public final class DesktopSessionCoordinator {
     private final LongSupplier monotonicClockNs;
     private final DesktopPresentationGate presentationGate = new DesktopPresentationGate();
     private final Object resizeTelemetryLock = new Object();
+    private final java.util.concurrent.atomic.AtomicLong streamRevision = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicBoolean retryQueued = new java.util.concurrent.atomic.AtomicBoolean();
+    private record Presented(long lifecycle, long transportEpoch, long revision,
+            DesktopControlClient client, DisplayChannel link) {}
+    private volatile Presented presented;
+    private record LostStream(long lifecycle, long revision, String generation) {}
+    private record HudObservation(Presented scope, String generation, DesktopPresentationGate pixels) {}
+    private volatile LostStream lostStream;
+    private volatile HudObservation observation;
+    private volatile Presented locallyPresented;
+
+    /** Channel transition callback, including a disconnect/reconnect between two HUD samples. */
+    void forgetPresentation() {
+        streamRevision.incrementAndGet();
+        presented = null;
+        lostStream = null;
+        observation = null;
+        locallyPresented = null;
+    }
+
+    boolean hasConfirmedPresentation() {
+        return currentProof(presented);
+    }
+
+    private boolean currentProof(Presented p) {
+        boolean valid = p != null && p.link() != null && p.link() == session.displayChannel() && p.link().isConnected()
+                && (!session.requiresVerifiedCaptureGeneration() || p.transportEpoch() > 0)
+                && session.desktopTransportEpoch() == p.transportEpoch() && streamRevision.get() == p.revision()
+                && p.client().isReady() && isCurrentDisplay(session, p.client(), p.lifecycle());
+        if (!valid && p != null) {
+            if (presented == p) presented = null;
+            if (locallyPresented == p) locallyPresented = null;
+            HudObservation o = observation;
+            if (o != null && o.scope() == p) observation = null;
+        }
+        return valid;
+    }
+
+    boolean needsNewDisplayBinding() {
+        return session != null && session.displayChannel() != waylandChannel;
+    }
+
+    /** Local display evidence for the control pill (not an input or runtime authorization). */
+    boolean hasCurrentPresentationEvidence() { return hasConfirmedPresentation() || currentProof(locallyPresented); }
+
+    void onStreamDiscontinuity() {
+        String generation = presentationGate.observedGenerationForTest();
+        forgetPresentation();
+        if (displayForeground && generation != null)
+            lostStream = new LostStream(displayGeneration, streamRevision.get(), generation);
+    }
+
+    /** A fresh authenticated, same-epoch READY poll can arm ONE observational pixel check.
+     * This gate is private to the HUD. It never signs a runtime command or authorizes input. */
+    private void armHudObservation(LostStream loss, long epoch, DesktopControlClient client,
+            org.json.JSONObject status) {
+        if (loss == null || lostStream != loss || observation != null || locallyPresented != null
+                || epoch <= 0 || epoch != session.desktopTransportEpoch() || !client.isReady()
+                || !isCurrentDisplay(session, client, loss.lifecycle()) || !session.requiresVerifiedCaptureGeneration()
+                || streamRevision.get() != loss.revision() || needsNewDisplayBinding()
+                || waylandChannel == null || !waylandChannel.isConnected()
+                || isWaitingForResizeFrame() || !"ready".equals(status.optString("state"))
+                || !loss.generation().equals(status.optString("generation"))
+                || !loss.generation().equals(lastConfirmedCaptureGeneration)
+                || !loss.generation().equals(presentationGate.observedGenerationForTest())) return;
+        DesktopPresentationGate pixels = new DesktopPresentationGate();
+        if (pixels.observe(loss.generation(), status.optString("capture_generation"), status.optInt("capture_width"),
+                status.optInt("capture_height"), System.nanoTime()) && lostStream == loss) {
+            observation = new HudObservation(new Presented(loss.lifecycle(), epoch, loss.revision(), client, waylandChannel),
+                    loss.generation(), pixels);
+        }
+    }
+
+    private void observeLocalPresentation(DisplayChannel.FrameData frame) {
+        HudObservation o = observation;
+        if (o == null || !currentProof(o.scope()) || frame == null || !o.generation().equals(frame.captureGeneration()))
+            return;
+        var receipt = o.pixels().begin(frame);
+        if (receipt == null) return;
+        boolean current = observation == o && currentProof(o.scope());
+        o.pixels().finish(receipt, current);
+        if (current) locallyPresented = o.scope();
+    }
+
+    /** Manual retry is a STATUS observation with the existing authenticated capability negotiation.
+     * Returning true only means queued, never that the guest acknowledged a frame. */
+    boolean requestDisplayRecovery() {
+        return requestDisplayRecovery(true);
+    }
+
+    boolean requestDisplayRecovery(boolean forceIfReady) {
+        long lifecycle = displayGeneration;
+        if (session == null || !displayForeground || host.isFinishing() || host.isDestroyed()
+                || ExecutionSessionRegistry.get(instanceId) != session || needsNewDisplayBinding() || protectActiveResize()
+                || !retryQueued.compareAndSet(false, true)) return false;
+        long epoch = session.desktopTransportEpoch();
+        try {
+            displayEvidence.execute(() -> {
+                DesktopControlClient client = null;
+                try {
+                    if (!displayForeground || displayGeneration != lifecycle || session.desktopTransportEpoch() != epoch
+                            || needsNewDisplayBinding() || protectActiveResize()) return;
+                    client = controlClientResolver.apply(session);
+                    if (client == null || !client.isReady() || !isCurrentDisplay(session, client, lifecycle)) return;
+                    BridgeClient.Result result = client.feature("STATUS", "desktop-labwc");
+                    if (result.accepted() && session.desktopTransportEpoch() == epoch
+                            && isCurrentDisplay(session, client, lifecycle)) {
+                        applyDesktopEvidence(new org.json.JSONObject(result.payload()), session, client,
+                                lifecycle, false, forceIfReady);
+                    }
+                } catch (Exception unavailable) {
+                    if (client != null && isCurrentDisplay(session, client, lifecycle))
+                        failureSink.onNegotiationFailed(session, client, lifecycle, "未收到桌面状态回执，可重试或返回终端。");
+                } finally { retryQueued.set(false); }
+            });
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            retryQueued.set(false);
+            return false;
+        }
+    }
     private volatile Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuVerdictListener;
     private volatile boolean displayForeground;
     private volatile long displayGeneration;
@@ -194,6 +315,7 @@ public final class DesktopSessionCoordinator {
     /** Background exit: disarms the guard and invalidates every in-flight presentation ticket. */
     public void onBackground() {
         displayForeground = false;
+        forgetPresentation();
         displayGeneration++;
         rfbQuiescedForResize = false;
         invalidateActiveResize();
@@ -203,6 +325,7 @@ public final class DesktopSessionCoordinator {
     /** Activity teardown: stops the shared evidence executor and invalidates the gate. */
     public void onActivityDestroyed() {
         displayForeground = false;
+        forgetPresentation();
         rfbQuiescedForResize = false;
         umlGpuVerdictListener = null;
         if (session instanceof UmlInstanceLauncher.Session umlSession) {
@@ -382,6 +505,19 @@ public final class DesktopSessionCoordinator {
     public ResizeTelemetrySnapshot latestResizeTelemetry() {
         synchronized (resizeTelemetryLock) {
             return snapshotLocked();
+        }
+    }
+
+    boolean isWaitingForResizeFrame() {
+        synchronized (resizeTelemetryLock) {
+            return activeResizeGeneration > 0 && !activeResizeRejected && tGenerationFirstFramePresentedNs == 0;
+        }
+    }
+
+    private boolean protectActiveResize() {
+        synchronized (resizeTelemetryLock) {
+            return isWaitingForResizeFrame() && (tCompositorAppliedNs == 0
+                    || monotonicClockNs.getAsLong() - tCompositorAppliedNs < ACTIVE_RESIZE_POLL_DEFER_NS);
         }
     }
 
@@ -590,8 +726,11 @@ public final class DesktopSessionCoordinator {
                 }
             }
         }
+        long revisionAtFrame = streamRevision.get();
+        long transportAtFrame = target.desktopTransportEpoch();
         DesktopPresentationGate.Confirmation ticket = presentationGate.begin(frame);
         if (ticket == null) {
+            observeLocalPresentation(frame);
             if (verifiedCaptureRequired && resizeGenForFrame > 0L
                     && frame.captureGeneration() != null
                     && frame.captureGeneration().equals(lastConfirmedCaptureGeneration)) {
@@ -621,7 +760,11 @@ public final class DesktopSessionCoordinator {
                     // The failed confirm is not silent: finish(ticket, accepted=false)
                     // below is the failure surface the presentation gate already records.
                 }
-                presentationGate.finish(ticket, accepted);
+                synchronized (presentationGate) {
+                    Presented proof = new Presented(lifecycle, transportAtFrame, revisionAtFrame, client, waylandChannel);
+                    if (accepted && presentationGate.isCurrent(ticket) && currentProof(proof)) presented = proof;
+                    presentationGate.finish(ticket, accepted);
+                }
                 if (accepted) {
                     lastConfirmedCaptureGeneration = ticket.generation();
                     if (verifiedCaptureRequired && boundResizeGen > 0L) {
@@ -701,16 +844,22 @@ public final class DesktopSessionCoordinator {
         DesktopControlClient client = target != null ? controlClientResolver.apply(target) : null;
         long lifecycle = displayGeneration;
         if (client == null || !client.isReady() || !isCurrentDisplay(target, client, lifecycle)) return;
+        LostStream lossAtRequest = lostStream;
+        long epochAtRequest = target.desktopTransportEpoch();
         try {
             BridgeClient.Result state = client.feature("STATUS", "desktop-labwc");
-            if (state.accepted())
+            if (state.accepted()) {
+                org.json.JSONObject status = new org.json.JSONObject(state.payload());
                 applyDesktopEvidence(
-                        new org.json.JSONObject(state.payload()),
+                        status,
                         target,
                         client,
                         lifecycle,
                         postResizeStatus,
                         forceReconnect);
+                if (lossAtRequest != null && !forceReconnect)
+                    armHudObservation(lossAtRequest, epochAtRequest, client, status);
+            }
         } catch (Exception ignored) {
             // Polling probe: a failed round only skips one evidence refresh and the
             // next tick retries, so no error path or state reset belongs here.
@@ -900,6 +1049,7 @@ public final class DesktopSessionCoordinator {
         }
         String state = guest.optString("state");
         if (!"awaiting-frame".equals(state) && !"ready".equals(state)) {
+            forgetPresentation();
             lastEvidenceReady = false;
             rfbQuiescedForResize = false;
             target.markDesktopFeatureReady(GuestFeatureSessionPolicy.isDesktopFeatureReadyState(state));
@@ -923,6 +1073,7 @@ public final class DesktopSessionCoordinator {
         int height = guest.optInt("capture_height");
         boolean changed = presentationGate.observe(
                 generation, captureGeneration, width, height, System.nanoTime());
+        if (changed || presentationGate.observedGenerationForTest() == null) forgetPresentation();
         if (!generation.equals(presentationGate.observedGenerationForTest())) return false;
 
         synchronized (resizeTelemetryLock) {
@@ -954,6 +1105,7 @@ public final class DesktopSessionCoordinator {
         if (!changed && !relayReplaced && !restoreQuiesced) return target.displayChannel() != null;
 
         if ((relayReplaced || restoreQuiesced) && !changed) {
+            forgetPresentation();
             presentationGate.invalidate();
             presentationGate.observe(generation, captureGeneration, width, height, System.nanoTime());
         }

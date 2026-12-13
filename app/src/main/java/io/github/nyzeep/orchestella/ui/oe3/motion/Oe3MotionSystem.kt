@@ -12,6 +12,11 @@ import android.provider.Settings
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalContext
 
 /**
@@ -96,11 +101,21 @@ object Oe3MotionSystem {
 }
 
 /**
- * Composition-side read of [Oe3MotionSystem]. Evaluated once per composition
- * instance. Activity and dialog hosts observe changes during their lifetimes.
+ * Composition-side policy for standalone consumers. Re-read on resume as well as on a
+ * scale notification (some devices coalesce notifications while the window is stopped).
  */
 @Composable
 fun rememberOe3ReducedMotion(): Boolean {
-    val resolver = LocalContext.current.contentResolver
-    return remember(resolver) { Oe3MotionSystem.isReducedMotion(resolver) }
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    val reduced = remember(context) { mutableStateOf(Oe3MotionSystem.isReducedMotion(context)) }
+    DisposableEffect(context, owner) {
+        fun refresh() { reduced.value = Oe3MotionSystem.isReducedMotion(context) }
+        val stop = Oe3MotionSystem.observeAnimatorScale(context, ::refresh)
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) refresh() }
+        owner.lifecycle.addObserver(observer)
+        refresh()
+        onDispose { stop(); owner.lifecycle.removeObserver(observer) }
+    }
+    return reduced.value
 }

@@ -17,8 +17,10 @@ import io.github.nyzeep.orchestella.StickyModifierStateMachine.Modifier;
 import io.github.nyzeep.orchestella.StickyModifierStateMachine.State;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle;
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize;
+import io.github.nyzeep.orchestella.ui.design.components.TerminalChrome;
 import io.github.nyzeep.orchestella.ui.theme.AppTheme;
 import io.github.nyzeep.orchestella.ui.theme.SurfaceOpacity;
+import io.github.nyzeep.orchestella.ui.theme.ThemeApplier;
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors;
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore;
 import java.util.ArrayList;
@@ -38,7 +40,21 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     private ModernTerminalView terminalView;
     private Runnable commandEntryAction;
     private AppTheme theme;
+    private TerminalChrome chrome;
     private int keySurface;
+    private boolean workspaceRail;
+
+    /** Keeps the classic two-row layout available without replacing the input connection. */
+    public void setWorkspaceRailEnabled(boolean enabled) {
+        if (workspaceRail == enabled) return;
+        workspaceRail = enabled;
+        removeAllViews();
+        init(getContext());
+        if (stateMachine != null) {
+            updateModifierVisual(Modifier.CTRL, stateMachine.getState(Modifier.CTRL));
+            updateModifierVisual(Modifier.ALT, stateMachine.getState(Modifier.ALT));
+        }
+    }
     public void setCommandEntryAction(Runnable action) { commandEntryAction = action; }
     private final StickyModifierStateMachine.Listener modifierListener = (modifier, state) -> {
         if (Looper.myLooper() == Looper.getMainLooper()) updateModifierVisual(modifier, state);
@@ -117,10 +133,38 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     }
 
     private void init(Context context) {
+        ThemeApplier.setRole(this, ThemeApplier.Role.PRESERVE);
         theme = new ThemeStore(context).resolve();
         setOrientation(VERTICAL);
         int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
         int touchTarget = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+        if (workspaceRail) {
+            HorizontalScrollView scroll = new HorizontalScrollView(context);
+            scroll.setFocusable(false);
+            scroll.setHorizontalFadingEdgeEnabled(true);
+            scroll.setFadingEdgeLength(gap * 3);
+            LinearLayout keys = new LinearLayout(context);
+            keys.setGravity(Gravity.CENTER_VERTICAL);
+            keys.setBaselineAligned(false);
+            keys.setPaddingRelative(gap, 0, gap, 0);
+            addKeyButton(keys, "ESC", v -> pressEsc());
+            addKeyButton(keys, "TAB", v -> pressTab());
+            btnCtrl = addKeyButton(keys, "CTRL", v -> pressCtrl());
+            btnAlt = addKeyButton(keys, "ALT", v -> pressAlt());
+            addKeyButton(keys, "←", v -> pressLeft()).setContentDescription(context.getString(R.string.terminal_rail_left));
+            addKeyButton(keys, "↓", v -> pressDown()).setContentDescription(context.getString(R.string.terminal_rail_down));
+            addKeyButton(keys, "↑", v -> pressUp()).setContentDescription(context.getString(R.string.terminal_rail_up));
+            addKeyButton(keys, "→", v -> pressRight()).setContentDescription(context.getString(R.string.terminal_rail_right));
+            addKeyButton(keys, "PASTE", v -> pressPaste());
+            addKeyButton(keys, context.getString(R.string.terminal_rail_previous), v -> navigateBlock(true));
+            addKeyButton(keys, context.getString(R.string.terminal_rail_next), v -> navigateBlock(false));
+            addKeyButton(keys, "CLEAR", v -> pressClr());
+            addTools(keys, false);
+            scroll.addView(keys, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
+            addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
+            applyTheme(theme);
+            return;
+        }
         LinearLayout rows = new LinearLayout(context);
         rows.setOrientation(LinearLayout.VERTICAL);
         rows.setPadding(0, gap, 0, gap);
@@ -173,6 +217,70 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         row.setBaselineAligned(false);
         row.setPaddingRelative(gap, 0, gap, 0);
 
+        addTools(row, true);
+        secondary.addView(row, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
+        lower.addView(secondary, new LayoutParams(0, touchTarget, 1f));
+        LayoutParams lowerParams = new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget);
+        lowerParams.topMargin = gap;
+        rows.addView(lower, lowerParams);
+        addView(rows, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        applyTheme(theme);
+    }
+
+    /**
+     * Repaints the bar and every key cap from the active theme tokens. Called at
+     * build time and again whenever the app theme changes, so the bar no longer
+     * stays on a hardcoded Dracula palette.
+     */
+    public void applyTheme(AppTheme theme) {
+        if (theme == null) return;
+        applyTheme(theme, TerminalChrome.resolve(getContext(), theme));
+    }
+
+    void applyTheme(AppTheme theme, TerminalChrome chrome) {
+        this.theme = theme;
+        this.chrome = chrome;
+        int surface = SurfaceOpacity.INSTANCE.applyOpacity(chrome.getColors().getSurface(), chrome.getOpacity());
+        setBackgroundColor(surface);
+        // Keep the bar stable behind translucent keys, including during IME changes.
+        keySurface = ColorUtils.compositeColors(surface,
+                ColorUtils.compositeColors(surface, theme.getTerminalBackground()));
+        for (Button key : collectKeys()) {
+            styleKeyCap(key);
+        }
+    }
+
+    private void styleKeyCap(Button key) {
+        int primary = chrome.getColors().getPrimary();
+        boolean modifier = key == btnCtrl || key == btnAlt;
+        int fill = key.isSelected() ? primary : modifier
+                ? ThemeColors.INSTANCE.blend(keySurface, primary, 0.14f) : keySurface;
+        int ink = key.isSelected() ? ThemeColors.INSTANCE.onColor(primary)
+                : modifier ? primary : chrome.getColors().getOnSurface();
+        OeLegacyViewStyle.terminalAction(key, chrome, fill, ink);
+    }
+
+    private List<Button> collectKeys() {
+        List<Button> keys = new ArrayList<>();
+        collectKeys(this, keys);
+        return keys;
+    }
+
+    private static void collectKeys(ViewGroup group, List<Button> out) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof Button) out.add((Button) child);
+            else if (child instanceof ViewGroup) collectKeys((ViewGroup) child, out);
+        }
+    }
+
+    private void navigateBlock(boolean previous) {
+        boolean moved = terminalView != null && (previous
+                ? terminalView.scrollToPreviousCommand() : terminalView.scrollToNextCommand());
+        if (!moved) announceForAccessibility(getContext().getString(R.string.terminal_rail_no_block));
+    }
+
+    private void addTools(LinearLayout row, boolean includePaste) {
         addKeyButton(row, "命令", v -> { if (commandEntryAction != null) commandEntryAction.run(); });
         // ^C (Interrupt/Break)
         addKeyButton(row, "^C", v -> pressCtrlC());
@@ -189,7 +297,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
 
         addKeyButton(row, "^L", v -> sendControl('\u000c'));
         addKeyButton(row, "COPY", v -> { if (terminalView != null) terminalView.copySelection(); });
-        addKeyButton(row, "PASTE", v -> pressPaste());
+        if (includePaste) addKeyButton(row, "PASTE", v -> pressPaste());
 
         // HOME / END (Line boundary cursor jumps)
         addKeyButton(row, "HOME", v -> pressHome());
@@ -214,57 +322,6 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         for (int index = 0; index < 12; index++) {
             final int key = android.view.KeyEvent.KEYCODE_F1 + index;
             addKeyButton(row, "F" + (index + 1), v -> sendKey(key));
-        }
-        secondary.addView(row, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
-        lower.addView(secondary, new LayoutParams(0, touchTarget, 1f));
-        LayoutParams lowerParams = new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget);
-        lowerParams.topMargin = gap;
-        rows.addView(lower, lowerParams);
-        addView(rows, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        applyTheme(theme);
-    }
-
-    /**
-     * Repaints the bar and every key cap from the active theme tokens. Called at
-     * build time and again whenever the app theme changes, so the bar no longer
-     * stays on a hardcoded Dracula palette.
-     */
-    public void applyTheme(AppTheme theme) {
-        if (theme == null) return;
-        this.theme = theme;
-        int surface = SurfaceOpacity.INSTANCE.applyOpacity(
-                theme.getSurface(), new ThemeStore(getContext()).surfaceOpacityPercent());
-        setBackgroundColor(surface);
-        // Paint opaque key faces matching two layers of the bar color over the terminal background.
-        keySurface = ColorUtils.compositeColors(surface,
-                ColorUtils.compositeColors(surface, theme.getTerminalBackground()));
-        for (Button key : collectKeys()) {
-            styleKeyCap(key);
-        }
-    }
-
-    private void styleKeyCap(Button key) {
-        if (key.isSelected()) {
-            int primary = theme.getPrimary();
-            OeLegacyViewStyle.nativeButtonColors(key, ButtonSize.COMPACT,
-                    primary, ThemeColors.INSTANCE.onColor(primary), primary);
-        } else {
-            OeLegacyViewStyle.nativeButtonColors(key, ButtonSize.COMPACT,
-                    keySurface, theme.getText(), theme.getGlow());
-        }
-    }
-
-    private List<Button> collectKeys() {
-        List<Button> keys = new ArrayList<>();
-        collectKeys(this, keys);
-        return keys;
-    }
-
-    private static void collectKeys(ViewGroup group, List<Button> out) {
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child instanceof Button) out.add((Button) child);
-            else if (child instanceof ViewGroup) collectKeys((ViewGroup) child, out);
         }
     }
 
@@ -330,7 +387,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     private Button addKeyButton(LinearLayout container, String label, OnClickListener listener) {
         Context context = getContext();
         Button btn = new Button(context);
-        OeLegacyViewStyle.action(btn, ButtonSize.COMPACT);
+        OeLegacyViewStyle.action(btn, ButtonSize.TERMINAL);
         btn.setText(label);
         btn.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
@@ -347,7 +404,10 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         int margin = padding / 2;
         lp.setMargins(margin, 0, margin, 0);
 
-        btn.setOnClickListener(listener);
+        btn.setOnClickListener(v -> {
+            if (workspaceRail) v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            listener.onClick(v);
+        });
         container.addView(btn, lp);
         return btn;
     }
@@ -358,9 +418,11 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
             return;
         }
 
-        targetBtn.setSelected(state != State.OFF);
+        boolean selected = state != State.OFF;
+        boolean changed = targetBtn.isSelected() != selected;
+        targetBtn.setSelected(selected);
         targetBtn.setContentDescription(modifier.name() + (state == State.LATCHED ? "，下一键生效"
                 : state == State.LOCKED ? "，已锁定" : "，未启用"));
-        styleKeyCap(targetBtn);
+        if (changed) styleKeyCap(targetBtn);
     }
 }

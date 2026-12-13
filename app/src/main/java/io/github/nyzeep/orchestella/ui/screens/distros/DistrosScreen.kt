@@ -1,5 +1,12 @@
 package io.github.nyzeep.orchestella.ui.screens.distros
 
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalDensity
+import io.github.nyzeep.orchestella.ui.screens.wizard.DecisionAvailability
+import io.github.nyzeep.orchestella.ui.screens.wizard.AvailabilityTier
+import androidx.compose.ui.semantics.selected
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Easing
@@ -129,11 +136,18 @@ fun DistrosScreen(
         modifier = modifier,
         scrollOffsetPx = { gridState.oeScrollOffsetPx() },
     ) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+        val scale = LocalDensity.current.fontScale
+        val wide = maxWidth / scale >= 700.dp && state.distros.isNotEmpty()
+        val single = maxWidth / scale < 365.dp || wide
+        val detail = state.distros.firstOrNull { it.id == expandedId } ?: state.distros.firstOrNull()
+        Row(Modifier.fillMaxSize()) {
         LazyVerticalGrid(
             state = gridState,
-            columns = GridCells.Fixed(DistrosSpec.GRID_COLUMNS),
+            columns = if (single) GridCells.Fixed(1) else GridCells.Fixed(DistrosSpec.GRID_COLUMNS),
             modifier = Modifier
                 .fillMaxSize()
+                .weight(if (wide) 0.44f else 1f)
                 .testTag("distros-grid"),
             contentPadding = PaddingValues(
                 start = Oe3Spacing.pageInset,
@@ -156,10 +170,11 @@ fun DistrosScreen(
                 items(items = state.distros, key = { it.id }) { distro ->
                     DistroGridCard(
                         distro = distro,
-                        expanded = expandedId == distro.id,
+                        expanded = !wide && expandedId == distro.id,
+                        paneSelected = wide && detail?.id == distro.id,
                         animationMillis = animationMillis,
                         easing = expansionEasing,
-                        onToggle = { openId = DistrosAccordion.toggle(openId, distro.id) },
+                        onToggle = { openId = if (wide) distro.id else DistrosAccordion.toggle(openId, distro.id) },
                         onInstall = { actions.install(distro.id) },
                     )
                 }
@@ -174,6 +189,14 @@ fun DistrosScreen(
                     }
                 }
             }
+        }
+        if (wide && detail != null) Column(
+            Modifier.weight(0.56f).verticalScroll(rememberScrollState())
+                .padding(top = LocalOe3PageTopPadding.current + Oe3Spacing.sm, end = Oe3Spacing.pageInset,
+                    bottom = LocalOe3PageBottomPadding.current).testTag("distros:detail")) {
+            DistroGridCard(detail, true, animationMillis, expansionEasing, {}, { actions.install(detail.id) }, detailPane = true)
+        }
+        }
         }
     }
 }
@@ -226,6 +249,8 @@ private fun DistroGridCard(
     easing: Easing,
     onToggle: () -> Unit,
     onInstall: () -> Unit,
+    detailPane: Boolean = false,
+    paneSelected: Boolean = false,
 ) {
     val colors = Oe3ThemeValues.colors
     val stateLabel = stringResource(
@@ -235,16 +260,17 @@ private fun DistroGridCard(
     Oe3GridCard(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("distro-card-${distro.id}")
+            .testTag(if (detailPane) "distro-detail-${distro.id}" else "distro-card-${distro.id}")
+            .then(if (paneSelected) Modifier.semantics { selected = true } else Modifier)
             .semantics { stateDescription = stateLabel },
-        onClick = onToggle,
+        onClick = if (detailPane) null else onToggle,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Oe3Icon(
                 image = Oe3DistroIcons.of(distro.id),
                 contentDescription = null,
                 modifier = Modifier.size(DistrosSpec.iconSize),
-                selected = expanded,
+                selected = expanded || paneSelected,
             )
             Spacer(Modifier.width(Oe3Spacing.sm))
             Column(modifier = Modifier.weight(1f)) {
@@ -252,15 +278,11 @@ private fun DistroGridCard(
                     text = distro.name,
                     style = Oe3Typography.style(Oe3TextRole.BodyStrong),
                     color = colors.onSurface.oe3Color(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = distro.version,
                     style = Oe3Typography.style(Oe3TextRole.Caption),
                     color = colors.onSurfaceVariant.oe3Color(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -273,6 +295,9 @@ private fun DistroGridCard(
             )
         }
 
+        val decision = distro.runtimeRecommendation?.availability ?: DecisionAvailability.unknown()
+        Text(decision.tier.title, style = Oe3Typography.style(Oe3TextRole.Caption),
+            color = colors.onSurface.oe3Color())
         distro.capability?.let { capability ->
             Spacer(Modifier.height(Oe3Spacing.xs))
             Oe3Chip(label = stringResource(capability.labelRes))
@@ -286,7 +311,12 @@ private fun DistroGridCard(
                 fadeOut(animationSpec = tween(animationMillis, easing = easing)),
         ) {
             Column {
-                distro.runtimeRecommendation?.reason?.takeUnless(String::isBlank)?.let { reason ->
+                val engineReason = distro.runtimeRecommendation?.reason?.takeIf { it.isNotBlank() }
+                if (engineReason != null && !decision.reason.contains(engineReason)) {
+                    Text(engineReason, style = Oe3Typography.style(Oe3TextRole.Caption),
+                        color = colors.onSurfaceVariant.oe3Color())
+                }
+                decision.reason.let { reason ->
                     Spacer(Modifier.height(Oe3Spacing.xs))
                     Text(
                         text = reason,
@@ -300,8 +330,7 @@ private fun DistroGridCard(
                         text = stringResource(descriptionRes),
                         style = Oe3Typography.style(Oe3TextRole.Body),
                         color = colors.onSurfaceVariant.oe3Color(),
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("distro-description-${distro.id}"),
                     )
                 }
                 Spacer(Modifier.height(Oe3Spacing.xs))
@@ -314,12 +343,11 @@ private fun DistroGridCard(
                     ),
                     style = Oe3Typography.style(Oe3TextRole.Mono),
                     color = colors.onSurfaceVariant.oe3Color(),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(Oe3Spacing.sm))
                 Oe3Button(
-                    text = stringResource(R.string.ui3_distros_install),
+                    text = if (decision.tier == AvailabilityTier.Verified) stringResource(R.string.ui3_distros_install)
+                    else "查看配置与准备条件",
                     onClick = onInstall,
                     modifier = Modifier
                         .fillMaxWidth()

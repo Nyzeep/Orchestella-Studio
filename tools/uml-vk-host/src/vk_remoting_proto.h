@@ -15,6 +15,8 @@
 #include "../generated/vk_remoting_proto_limits_gen.h"
 
 #define VKREM_FLAG_HOSTFS    (1u << 0)
+/* Negotiated in VkRemAuthResp and scoped to OP_CREATE_GRAPHICS_PIPELINES. */
+#define VKREM_FLAG_PIPELINE_RENDERING (1u << 1)
 
 #define VKREM_AUTH_OK        0u
 #define VKREM_AUTH_FAILED    1u

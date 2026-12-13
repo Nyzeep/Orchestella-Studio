@@ -1,0 +1,20 @@
+include: package:flutter_lints/flutter.yaml
+
+linter:
+  rules:
+    # Public named constructor params assigning to private fields remain explicit.
+    prefer_initializing_formals: false
+
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
+    - lib/data/bridge/orchestella_bridge.g.dart
+
+# Additional information about this file can be found at
+# https://dart.dev/guides/language/analysis-options

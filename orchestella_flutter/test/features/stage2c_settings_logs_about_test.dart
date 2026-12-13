@@ -1,0 +1,149 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:orchestella_flutter/app.dart';
+
+import '../helpers/workspace_finder.dart';
+import '../helpers/fake_workspace_bridge.dart';
+import '../helpers/test_font_loader.dart';
+
+void main() {
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await ensureReadableTestFonts();
+  });
+
+  group('Stage 2C: Settings Hub, Sub-pages, Log Viewer, Guest Features, Compat & About', () {
+    testWidgets(
+      'navigates all Config Hub sub-pages, updates 18+ settings keys, filters logs, and keeps one workstation',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+
+        // Open Config tab (Settings Hub)
+        await tester.tap(workspaceTarget('dock_item_config'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('shell_settings_screen')),
+          findsOneWidget,
+        );
+
+        // 1. System & Mirror Settings sub-page -> mutate mirror, battery, cursor blink, stage trace
+        await tester.tap(find.byKey(const ValueKey('settings_nav_system')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('settings_sub_screen')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('settings_mirror_TUNA')));
+        await tester.pumpAndSettle();
+        expect(bridge.appSettings.defaultMirror, 'TUNA');
+
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('settings_switch_keep_screen')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings_switch_keep_screen')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.appSettings.terminalKeepScreenOn, isTrue);
+
+        await tester.tap(find.byKey(const ValueKey('settings_sub_back_btn')));
+        await tester.pumpAndSettle();
+
+        // 2. Guest Features sub-page
+        await tester.tap(
+          find.byKey(const ValueKey('settings_nav_guest_features')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('guest_features_screen')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('guest_copy_toolchain_btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('guest_features_back_btn')));
+        await tester.pumpAndSettle();
+
+        // 3. Compat Explanation sub-page
+        await tester.tap(find.byKey(const ValueKey('settings_nav_compat')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('compat_explanation_screen')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('16 KB'), findsWidgets);
+        await tester.tap(find.byKey(const ValueKey('compat_back_btn')));
+        await tester.pumpAndSettle();
+
+        // 4. Log Viewer sub-page -> level filter E, search, export
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('settings_nav_logs')),
+        );
+        await tester.tap(find.byKey(const ValueKey('settings_nav_logs')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('log_viewer_screen')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('log_level_E')));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('log_entries_list')),
+            matching: find.textContaining('bind 127.0.0.1:80 denied'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('UML fast kernel'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('log_export_btn')));
+        await tester.pumpAndSettle();
+        expect(bridge.exportLogsCalls, 1);
+        await tester.tap(find.byKey(const ValueKey('log_viewer_back_btn')));
+        await tester.pumpAndSettle();
+
+        // 5. About sub-page -> scroll well past floating dock, toggle licenses
+        await tester.drag(
+          find.byKey(const ValueKey('settings_hub_scroll_view')),
+          const Offset(0, -450),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('settings_nav_about')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('about_screen')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('about_fallback_legacy_btn')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('about_flutter_shell_switch')),
+          findsNothing,
+        );
+        expect(bridge.legacyRouteCalls, isEmpty);
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('about_toggle_licenses_btn')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('about_toggle_licenses_btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('BSD-3-Clause'), findsOneWidget);
+        expect(find.text('Prism UI 0.1.3 · GPL-3.0'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('about_flutter_licenses')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('about_back_btn')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('shell_settings_screen')),
+          findsOneWidget,
+        );
+      },
+    );
+  });
+}

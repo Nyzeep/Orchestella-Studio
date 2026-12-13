@@ -26,12 +26,12 @@ object HomePreviewSpec {
     const val ASPECT_RATIO = 9f / 19.5f
 
     val blocks: List<HomePreviewBlock> = listOf(
-        HomePreviewBlock(HomePreviewBlockKind.Title, 0.06f),
-        HomePreviewBlock(HomePreviewBlockKind.Meta, 0.03f),
+        HomePreviewBlock(HomePreviewBlockKind.Title, 0.07f),
+        HomePreviewBlock(HomePreviewBlockKind.Meta, 0.04f),
         HomePreviewBlock(HomePreviewBlockKind.HeroCard, 0.27f),
-        HomePreviewBlock(HomePreviewBlockKind.StorageRing, 0.28f),
-        HomePreviewBlock(HomePreviewBlockKind.Metrics, 0.16f),
-        HomePreviewBlock(HomePreviewBlockKind.RecentInstances, 0.20f),
+        HomePreviewBlock(HomePreviewBlockKind.StorageRing, 0.17f),
+        HomePreviewBlock(HomePreviewBlockKind.Metrics, 0.20f),
+        HomePreviewBlock(HomePreviewBlockKind.RecentInstances, 0.25f),
     )
 
     fun totalFraction(): Float = blocks.sumOf { it.heightFraction.toDouble() }.toFloat()

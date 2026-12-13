@@ -6,6 +6,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Looper
 import android.util.TypedValue
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -246,7 +247,8 @@ class DesktopActivityHudLayoutTest {
         val instanceId = "desktop-keyboard-entry"
         Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->
             val content = controller.get().findViewById<FrameLayout>(android.R.id.content).getChildAt(0) as FrameLayout
-            val keyBar = content.getChildAt(2) as HorizontalScrollView
+            val island = content.getChildAt(1) as LinearLayout
+            val keyBar = island.getChildAt(2) as HorizontalScrollView
             val keys = keyBar.getChildAt(0) as LinearLayout
             val firstKey = keys.getChildAt(0) as Button
 
@@ -278,12 +280,269 @@ class DesktopActivityHudLayoutTest {
         return contentRoot.getChildAt(1) as LinearLayout
     }
 
+    @Test
+    fun eightyDpAfterImeKeepsIndependentTouchableAnchorAndTinyWindowHasHostAlternative() {
+        val id = "desktop-ime-short"
+        val session = TestDesktopSession(umlDisplayMatrix())
+        session.activeChannel = RecordingChannel()
+        ExecutionSessionRegistry.register(id, session)
+        try {
+            Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(id)).setup().use { ctrl ->
+                val host = ctrl.get()
+                val shell = host.topBarView()
+                val root = shell.parent as FrameLayout
+                val toggle = host.hudControllerForQa().hudContainer()
+                val text = host.hudControllerForQa().hudTextView()
+                text.setTextSize(TypedValue.COMPLEX_UNIT_PX, 24f) // 200% of the 12sp HUD at mdpi
+                host.hudControllerForQa().showNegotiationFailure("网络通道等待恢复。".repeat(80))
+                fun fit(remaining: Int) {
+                    val i = WindowInsetsCompat.Builder().setInsets(WindowInsetsCompat.Type.ime(),
+                            Insets.of(0, 0, 0, 640 - remaining)).setVisible(WindowInsetsCompat.Type.ime(), true).build()
+                    ViewCompat.dispatchApplyWindowInsets(shell, i)
+                    root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY))
+                    root.layout(0, 0, 360, 640)
+                }
+                fun press(view: View) {
+                    val g = android.graphics.Rect()
+                    assertTrue(view.getGlobalVisibleRect(g))
+                    assertTrue("actual visible 48dp target: $g", g.width() >= 48 && g.height() >= 48)
+                    val loc = IntArray(2); root.getLocationOnScreen(loc)
+                    for (act in listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
+                        val e = android.view.MotionEvent.obtain(0, 1, act, (g.centerX() - loc[0]).toFloat(),
+                            (g.centerY() - loc[1]).toFloat(), 0)
+                        try { assertTrue(root.dispatchTouchEvent(e)) } finally { e.recycle() }
+                    }
+                    // View posts performClick after ACTION_UP; drain Android's queue before reading the result.
+                    shadowOf(Looper.getMainLooper()).idle();
+                }
+                fit(80)
+                val tools = shell.getChildAt(0) as HorizontalScrollView
+                val screen = android.graphics.Rect()
+                val firstAction = (tools.getChildAt(0) as LinearLayout).getChildAt(0)
+                assertTrue(firstAction.getGlobalVisibleRect(screen))
+                assertTrue("visible scroll tool: $screen", screen.width() >= 48 && screen.height() >= 48)
+                press(toggle); assertEquals(View.GONE, tools.visibility)
+                fit(80); press(toggle); assertEquals(View.VISIBLE, tools.visibility)
+                fit(35)
+                assertFalse(toggle.getGlobalVisibleRect(android.graphics.Rect()))
+                val surface = root.getChildAt(0)
+                val action = surface.createAccessibilityNodeInfo().actionList.first { it.label == "收拢桌面控制" }
+                assertTrue(surface.performAccessibilityAction(action.id, null))
+                fit(80); press(toggle); assertEquals(View.VISIBLE, tools.visibility)
+            }
+        } finally { ExecutionSessionRegistry.unregister(id, session); session.close() }
+    }
+
+    private class RecordingChannel : io.github.nyzeep.orchestella.runtime.contract.DisplayChannel {
+        val seen = mutableListOf<io.github.nyzeep.orchestella.runtime.contract.KeyEvent>()
+        var accept = true
+        override fun state() = io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.ConnectionState.CONNECTED
+        override fun addStateListener(l: io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.StateListener) {
+            l.onStateChanged(state(), "ready")
+        }
+        override fun removeStateListener(l: io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.StateListener) {}
+        override fun registerFrameListener(l: io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.FrameListener) {}
+        override fun unregisterFrameListener(l: io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.FrameListener) {}
+        override fun sendInputEvent(e: io.github.nyzeep.orchestella.runtime.contract.InputEvent): Boolean {
+            if (!accept) return false
+            if (e is io.github.nyzeep.orchestella.runtime.contract.KeyEvent) seen.add(e)
+            return true
+        }
+        override fun close() {}
+    }
+
+    @Test fun replacedDisplayExplainsSafeExitAndOrdinaryTerminalSwitchDoesNotDestroyTheGuest() {
+        val id = "desktop-reenter"
+        val session = TestDesktopSession(umlDisplayMatrix()).also { it.activeChannel = RecordingChannel() }
+        ExecutionSessionRegistry.register(id, session)
+        try {
+            val intent = desktopIntent(id).putExtra(DesktopLaunchIntent.EXTRA_BRIDGE_TOKEN, "host-test-token")
+            Robolectric.buildActivity(DesktopActivity::class.java, intent).setup().use { ctrl ->
+                val host = ctrl.get()
+                session.activeChannel = RecordingChannel()
+                ctrl.pause().resume()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(host.sessionCoordinatorForQa().needsNewDisplayBinding())
+                assertTrue(host.hudControllerForQa().recoveryDetail().contains("先安全离开旧桌面"))
+                val row = (host.topBarView().getChildAt(0) as HorizontalScrollView).getChildAt(0) as LinearLayout
+                assertTrue(row.getChildAt(0).performClick())
+                val next = shadowOf(host).nextStartedActivity
+                assertEquals(TerminalActivity::class.java.name, next.component!!.className)
+                assertFalse(host.isFinishing)
+                assertTrue(ExecutionSessionRegistry.get(id) === session && session.isRuntimeAlive())
+            }
+        } finally { ExecutionSessionRegistry.unregister(id, session); session.close() }
+    }
+
+    @Test
+    fun guestKeyPairSurvivesHostFocusButNeverLeaksToAReplacementChannel() {
+        val id = "desktop-key-ownership"
+        val s = TestDesktopSession(umlDisplayMatrix())
+        val c = RecordingChannel()
+        s.activeChannel = c
+        ExecutionSessionRegistry.register(id, s)
+        try {
+            Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(id)).setup().use { ctrl ->
+                val a = ctrl.get()
+                val root = a.topBarView().parent as ViewGroup
+                fun focus(v: View) { v.isFocusableInTouchMode = true; assertTrue(v.requestFocus()) }
+                fun send(key: Int, action: Int, device: Int = 1, repeat: Int = 0) =
+                    a.dispatchKeyEvent(android.view.KeyEvent(0, 5, action, key, repeat, 0, device, key))
+                val surface = root.getChildAt(0)
+                val toggle = a.hudControllerForQa().hudContainer()
+                val letter = android.view.KeyEvent.KEYCODE_A
+                focus(surface); assertTrue(send(letter, 0))
+                fun hotH(action: Int) = a.dispatchKeyEvent(android.view.KeyEvent(0, 5, action,
+                    android.view.KeyEvent.KEYCODE_H, 0, android.view.KeyEvent.META_CTRL_ON or
+                        android.view.KeyEvent.META_ALT_ON, 1, android.view.KeyEvent.KEYCODE_H))
+                assertTrue(hotH(0)); assertTrue(hotH(1)); assertTrue(toggle.hasFocus())
+                send(letter, 1, device = 2); assertEquals(1, c.seen.size)
+                assertTrue(send(letter, 1)); assertEquals(listOf("PRESS", "RELEASE"), c.seen.map { it.action().name })
+                val tab = android.view.KeyEvent.KEYCODE_TAB
+                focus(toggle); send(tab, 0); focus(surface); send(tab, 1)
+                assertEquals(2, c.seen.size)
+                c.accept = false; send(letter, 0); c.accept = true; send(letter, 1)
+                assertEquals(2, c.seen.size)
+                send(letter, 0); send(letter, 0, repeat = 1)
+                assertEquals(4, c.seen.size)
+                val replacement = RecordingChannel(); s.activeChannel = replacement
+                send(letter, 1)
+                assertEquals(4, c.seen.size); assertTrue(replacement.seen.isEmpty())
+            }
+        } finally { ExecutionSessionRegistry.unregister(id, s); s.close() }
+    }
+
+    @Test fun deliveredKeysSettleOnceOnTerminalOverlayAndNativeWindowHandoff() {
+        val id = "desktop-window-keys"
+        val s = TestDesktopSession(umlDisplayMatrix())
+        val ch = RecordingChannel()
+        s.activeChannel = ch; s.epoch = 7
+        ExecutionSessionRegistry.register(id, s)
+        val intent = desktopIntent(id).putExtra(DesktopLaunchIntent.EXTRA_BRIDGE_TOKEN, "host-test-token")
+        try {
+            Robolectric.buildActivity(DesktopActivity::class.java, intent).setup().use { ctrl ->
+                val a = ctrl.get()
+                val surface = (a.topBarView().parent as ViewGroup).getChildAt(0)
+                fun refocus() { surface.isFocusableInTouchMode = true; assertTrue(surface.requestFocus()) }
+                val control = android.view.KeyEvent.KEYCODE_CTRL_LEFT
+                val alt = android.view.KeyEvent.KEYCODE_ALT_LEFT
+                val mods = android.view.KeyEvent.META_CTRL_ON or android.view.KeyEvent.META_ALT_ON
+                fun ev(action: Int, key: Int, meta: Int = 0) = android.view.KeyEvent(1, 2, action, key, 0, meta, 3, key)
+                fun chord(key: Int) {
+                    refocus()
+                    assertTrue(a.dispatchKeyEvent(ev(0, control, android.view.KeyEvent.META_CTRL_ON)))
+                    assertTrue(a.dispatchKeyEvent(ev(0, alt, mods)))
+                    assertTrue(a.dispatchKeyEvent(ev(0, key, mods)))
+                }
+                fun paired() {
+                    val expected = listOf(DesktopKeyMapper.linuxCode(control), DesktopKeyMapper.linuxCode(alt)).sorted()
+                    assertEquals(expected, ch.seen.filter { it.isPressed }.map { it.keyCode() }.sorted())
+                    val released = ch.seen.filter { !it.isPressed }
+                    assertEquals(expected, released.map { it.keyCode() }.sorted())
+                    assertTrue(released.all { it.modifiers() == 0 })
+                }
+                chord(android.view.KeyEvent.KEYCODE_T)
+                assertEquals(TerminalActivity::class.java.name, shadowOf(a).nextStartedActivity.component!!.className)
+                paired() // before physical key-up in the next window
+                a.onWindowFocusChanged(false); ctrl.pause().resume()
+                a.dispatchKeyEvent(ev(1, control)); a.dispatchKeyEvent(ev(1, alt)); paired()
+
+                ch.seen.clear(); chord(android.view.KeyEvent.KEYCODE_COMMA)
+                paired() // real same-window OeDialogHost picker
+                val letter = android.view.KeyEvent.KEYCODE_B
+                fun typeB() { a.dispatchKeyEvent(ev(0, letter)); a.dispatchKeyEvent(ev(1, letter)) }
+                typeB(); paired()
+                val row = (a.topBarView().getChildAt(0) as HorizontalScrollView).getChildAt(0) as LinearLayout
+                row.getChildAt(row.childCount - 1).performClick() // replace picker with real confirmation
+                typeB(); paired() // old picker's dismissal must not unblock the new layer
+                io.github.nyzeep.orchestella.ui.design.components.OeDialogHost.of(a)!!.dismiss()
+                refocus(); ch.seen.clear(); typeB()
+                assertEquals(listOf("PRESS", "RELEASE"), ch.seen.map { it.action().name })
+
+                // Independent Android window receives the real UP. Focus loss, pause and late UP cannot duplicate it.
+                ch.seen.clear(); refocus(); assertTrue(a.dispatchKeyEvent(ev(0, letter)))
+                val dialog = android.app.Dialog(a)
+                val received = mutableListOf<Int>()
+                dialog.setOnKeyListener { _, key, e -> if (e.action == 1) received.add(key); true }
+                dialog.show(); a.onWindowFocusChanged(false)
+                assertTrue(dialog.dispatchKeyEvent(ev(1, letter))); assertEquals(listOf(letter), received)
+                dialog.dismiss(); ctrl.pause().resume(); a.dispatchKeyEvent(ev(1, letter))
+                assertEquals(listOf("PRESS", "RELEASE"), ch.seen.map { it.action().name })
+                refocus(); ch.seen.clear(); assertTrue(a.dispatchKeyEvent(ev(0, letter)))
+                s.epoch++; a.onWindowFocusChanged(false); ctrl.pause().resume()
+                assertEquals(listOf("PRESS"), ch.seen.map { it.action().name })
+                refocus(); ch.seen.clear(); ch.accept = false
+                a.dispatchKeyEvent(ev(0, letter)); ch.accept = true; a.onWindowFocusChanged(false)
+                assertTrue(ch.seen.isEmpty())
+            }
+        } finally { ExecutionSessionRegistry.unregister(id, s); s.close() }
+    }
+
+    @Test
+    fun enabledGlassIsBoundedL0AndResizeImmediatelyReplacesTheHighlightWithSolid() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val store = io.github.nyzeep.orchestella.ui.theme.ThemeStore(app)
+        store.setUiGlassMode("always")
+        try {
+            // Observe the ordinary shell before SurfaceView negotiates a real first size.
+            Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent("material")).create().use { ctrl ->
+                val activity = ctrl.get()
+                val shell = activity.topBarView()
+                val root = shell.parent as FrameLayout
+                assertEquals(2, root.childCount)
+                assertTrue(root.getChildAt(0) is WaylandSurfaceView)
+                assertTrue((shell.layoutParams as FrameLayout.LayoutParams).gravity and android.view.Gravity.BOTTOM != 0)
+                val l0 = (shell.background as GradientDrawable).colors!!
+                assertEquals(245, android.graphics.Color.alpha(l0.last()))
+                assertTrue(l0.first() != l0.last())
+                root.layout(0, 0, 360, 720)
+                root.layout(0, 0, 720, 360)
+                val solid = (shell.background as GradientDrawable).colors!!
+                assertEquals(255, android.graphics.Color.alpha(solid.last()))
+                assertEquals(solid.first(), solid.last())
+            }
+        } finally { store.setUiGlassMode("auto") }
+    }
+
+    @Test
+    fun hostChordConsumesBothHalvesOnlyOnceAndRestoresFocusOutsideTheGuest() {
+        val instanceId = "desktop-island-shortcut"
+        val key = android.view.KeyEvent.KEYCODE_H
+        val mods = android.view.KeyEvent.META_CTRL_ON or android.view.KeyEvent.META_ALT_ON
+        fun event(action: Int, repeat: Int, meta: Int) = android.view.KeyEvent(0, 0, action, key, repeat, meta)
+        Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { ctrl ->
+            val host = ctrl.get()
+            // A missing session intentionally shows the headless dialog; test canvas shortcuts after it is dismissed.
+            io.github.nyzeep.orchestella.ui.design.components.OeDialogHost.of(host)!!.dismiss()
+            val island = host.topBarView()
+            val controls = island.getChildAt(0)
+            val toggle = host.hudControllerForQa().hudContainer()
+            repeat(5) {
+                assertTrue(host.dispatchKeyEvent(event(0, 0, mods)))
+                val visible = controls.visibility
+                assertTrue(host.dispatchKeyEvent(event(0, 1, mods)))
+                assertEquals(visible, controls.visibility)
+                assertTrue(host.dispatchKeyEvent(event(1, 0, 0)))
+            }
+            assertEquals(View.GONE, controls.visibility)
+            assertTrue(toggle.isFocusable)
+            toggle.performClick()
+            assertEquals(View.VISIBLE, controls.visibility)
+            assertTrue(toggle.contentDescription.contains("收拢"))
+        }
+    }
+
     private class TestDesktopSession(
         private val matrix: CapabilityMatrix,
         private val profile: String? = null,
         private val verdict: UmlGpuCapabilityEvaluator.RuntimeVerdict? = null,
         private val liveDisplayStatus: String = "显示数据面不可用",
     ) : RuntimeOwnedSession {
+        var activeChannel: io.github.nyzeep.orchestella.runtime.contract.DisplayChannel? = null
+        var epoch = 0L
+        override fun desktopTransportEpoch() = epoch
+        override fun displayChannel() = activeChannel
         private val console = PipedInputStream()
         private val guestOutput = PipedOutputStream(console)
         @Volatile private var running = true

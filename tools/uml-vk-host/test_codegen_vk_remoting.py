@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 import codegen_vk_remoting as gen
 
@@ -83,6 +85,21 @@ MINIMAL_VK_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class CodegenVkRemotingTests(unittest.TestCase):
+    def test_exposed_device_extensions_have_guest_command_dispatch(self) -> None:
+        xml = find_real_vk_xml()
+        if xml is None:
+            self.skipTest("Upstream Vulkan-Headers vk.xml not available in this checkout")
+        icd = (THIS_DIR.parent / "uml-vk-guest-icd/src/uml_vk_guest_icd.c").read_text(encoding="utf-8")
+        dispatch = set(re.findall(r"\bFN\((vkCmd\w+),", icd))
+        missing = {
+            (ext.get("name"), cmd.get("name"))
+            for ext in ET.parse(xml).findall("./extensions/extension")
+            if ext.get("name") in gen.CURATED_DEVICE_EXTENSIONS
+            for cmd in ext.findall("require/command")
+            if cmd.get("name", "").startswith("vkCmd") and cmd.get("name") not in dispatch
+        }
+        self.assertFalse(missing, f"Device extension exposes unavailable recording commands: {sorted(missing)}")
+
     def test_sha256_verification_fails_closed_on_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -187,6 +204,11 @@ class CodegenVkRemotingTests(unittest.TestCase):
 
         ext_hdr = (GEN_DIR / "vk_remoting_ext_allowlist_gen.h").read_text(encoding="utf-8")
         for forbidden in (
+            "VK_EXT_color_write_enable",
+            "VK_EXT_conditional_rendering",
+            "VK_EXT_extended_dynamic_state2",
+            "VK_EXT_extended_dynamic_state3",
+            "VK_EXT_vertex_input_dynamic_state",
             "VK_ANDROID_external_memory_android_hardware_buffer",
             "VK_KHR_external_memory_fd",
             "VK_EXT_external_memory_host",
@@ -203,8 +225,6 @@ class CodegenVkRemotingTests(unittest.TestCase):
             "VK_EXT_transform_feedback",
             "VK_KHR_synchronization2",
             "VK_EXT_extended_dynamic_state",
-            "VK_EXT_extended_dynamic_state2",
-            "VK_EXT_extended_dynamic_state3",
             "VK_EXT_memory_budget",
         ):
             self.assertIn(f'"{required}"', ext_hdr)

@@ -417,6 +417,29 @@ public final class AudioHostRelayTest {
     }
 
     @Test(timeout = 20_000)
+    public void closeDuringMissingTokenCallbackRemainsClosed() throws Exception {
+        AtomicReference<AudioHostRelay> ref = new AtomicReference<>();
+        RecordingSink sink = new RecordingSink();
+        try (AudioHostRelay relay = AudioHostRelay.forTesting(
+                new FakeAcceptor(),
+                () -> { throw new IOException("transport must not be reached"); },
+                null,
+                (event, detail) -> {
+                    sink.onEvent(event, detail);
+                    if ("token-unavailable".equals(event)) {
+                        ref.get().close();
+                    }
+                })) {
+            ref.set(relay);
+            relay.start();
+            assertTrue(relay.awaitTerminationForTest(5_000));
+            assertEquals(1, sink.count("relay-closed"));
+            assertEquals(0, sink.count("relay-failed"));
+            assertEquals(AudioHostRelay.State.CLOSED, relay.state());
+        }
+    }
+
+    @Test(timeout = 20_000)
     public void unhandledTransportErrorEntersStandbyWithoutDestroyingListener() throws Exception {
         RecordingSink sink = new RecordingSink();
         FakeAcceptor acceptor = new FakeAcceptor();

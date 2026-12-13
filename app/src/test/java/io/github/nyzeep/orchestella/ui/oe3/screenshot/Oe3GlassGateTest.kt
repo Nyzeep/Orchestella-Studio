@@ -15,8 +15,7 @@ import org.junit.Test
  * code must never reference Haze or `Modifier.blur`, the backdrop blur stays
  * a single layer (exactly one `haze` source marker and one `hazeChild`
  * consumer, and none of the 2.x-only entry points), and the blur surface may
- * only be composed by the nav bar so the blurred region can never exceed
- * the bar.
+ * only be composed by explicitly bounded chrome (the dock, one segmented lens, or an opted-in action).
  */
 class Oe3GlassGateTest {
 
@@ -98,12 +97,13 @@ class Oe3GlassGateTest {
     }
 
     @Test
-    fun theBlurSurfaceIsComposedOnlyByTheNavChrome() {
-        // Zone whitelist: the blur region is bounded by whoever composes
-        // Oe3GlassSurface; only the nav bar (bar-height bounds) may do so.
+    fun onlyBoundedControlChromeCanComposeTheGlassSurface() {
+        // Keep pages and scrolling content out of the sampling path.
         val allowed = setOf(
             "oe3/glass/Oe3GlassSurface.kt",
             "shell/nav/Oe3NavBar.kt",
+            "oe3/components/Oe3GlassTabs.kt",
+            "shell/OeScaffold.kt",
         )
         allUiFiles()
             .filter { it.readText().contains("Oe3GlassSurface(") }
@@ -115,6 +115,14 @@ class Oe3GlassGateTest {
                     suffix in allowed,
                 )
             }
+    }
+
+    @Test
+    fun onlyDashboardOptsIntoScaffoldActionMaterial() {
+        val optIns = allUiFiles().filter { it.readText().contains("materialRole = Oe3MaterialRole.") }
+        assertEquals(listOf("DashboardScreen.kt"), optIns.map { it.name })
+        val shell = File(uiRoot, "shell/OeScaffold.kt").readText()
+        assertTrue(shell.contains("val materialRole: Oe3MaterialRole? = null"))
     }
 
     private object COUNT {

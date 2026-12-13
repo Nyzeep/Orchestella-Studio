@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Deterministic 1:1 port of Orchestella's Android ThemeCatalog.kt (42 presets) to Dart.
+
+Reads:
+  - app/src/main/java/io/github/nyzeep/orchestella/ui/theme/ThemeCatalog.kt
+
+Writes:
+  - orchestella_flutter/lib/ui/core/theme/theme_catalog.g.dart
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+LIGHT_ANSI_DEFAULTS = {
+    "black": 0xFF24292F,
+    "red": 0xFFCF222E,
+    "green": 0xFF1A7F37,
+    "yellow": 0xFF9A6700,
+    "blue": 0xFF0969DA,
+    "magenta": 0xFF8250DF,
+    "cyan": 0xFF1B7C83,
+    "white": 0xFF6E7781,
+    "brightBlack": 0xFF57606A,
+    "brightRed": 0xFFA40E26,
+    "brightGreen": 0xFF116329,
+    "brightYellow": 0xFF633C01,
+    "brightBlue": 0xFF0550AE,
+    "brightMagenta": 0xFF6639BA,
+    "brightCyan": 0xFF0E5C63,
+    "brightWhite": 0xFF24292F,
+}
+ANSI_KEYS = list(LIGHT_ANSI_DEFAULTS.keys())
+
+
+def parse_hex_int(token: str) -> int:
+    m = re.search(r"0x([0-9A-Fa-f]{8})", token)
+    if not m:
+        raise ValueError(f"Expected 8-digit ARGB hex in {token!r}")
+    return int(m.group(1), 16)
+
+
+def extract_balanced_paren(text: str, open_idx: int) -> tuple[str, int]:
+    depth = 0
+    in_str = False
+    escape = False
+    i = open_idx
+    while i < len(text):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : i], i
+        i += 1
+    raise ValueError(f"Unbalanced '(' starting at {open_idx}")
+
+
+def parse_ansi(palette_body: str) -> list[int]:
+    m_light = re.search(r"\blightAnsi\s*\(", palette_body)
+    if m_light:
+        args_str, _ = extract_balanced_paren(palette_body, m_light.end() - 1)
+        values = dict(LIGHT_ANSI_DEFAULTS)
+        for assign in re.finditer(r"(\w+)\s*=\s*(0x[0-9A-Fa-f]{8})", args_str):
+            values[assign.group(1)] = int(assign.group(2), 16)
+        return [values[k] for k in ANSI_KEYS]
+
+    m_ansi = re.search(r"\bansi\s*\(", palette_body)
+    if m_ansi:
+        args_str, _ = extract_balanced_paren(palette_body, m_ansi.end() - 1)
+        hexes = [int(h, 16) for h in re.findall(r"0x([0-9A-Fa-f]{8})", args_str)]
+        if len(hexes) != 16:
+            raise ValueError(f"Expected 16 ANSI colors, got {len(hexes)}")
+        return hexes
+
+    raise ValueError("Missing ansi(...) or lightAnsi(...) in ThemePalette")
+
+
+def parse_presets(kt_text: str) -> list[dict]:
+    presets: list[dict] = []
+    idx = 0
+    while True:
+        m = re.search(r"\bThemePreset\s*\(", kt_text[idx:])
+        if not m:
+            break
+        open_idx = idx + m.end() - 1
+        body, end_idx = extract_balanced_paren(kt_text, open_idx)
+        idx = end_idx + 1
+
+        id_m = re.search(r'id\s*=\s*"([^"]+)"', body)
+        name_m = re.search(r'displayName\s*=\s*"([^"]+)"', body)
+        fam_m = re.search(r'familyId\s*=\s*"([^"]+)"', body)
+        dark_m = re.search(r"\bisDark\s*=\s*(true|false)", body)
+        fixed_m = re.search(r"\bisFixed\s*=\s*(true|false)", body)
+        pal_m = re.search(r"\bThemePalette\s*\(", body)
+        if not (id_m and name_m and fam_m and dark_m and pal_m):
+            raise ValueError(f"Incomplete ThemePreset block: {body[:120]}")
+
+        pal_body, _ = extract_balanced_paren(body, pal_m.end() - 1)
+
+        def field(name: str) -> int:
+            fm = re.search(rf"\b{name}\s*=\s*(0x[0-9A-Fa-f]{{8}})", pal_body)
+            if not fm:
+                raise ValueError(f"Missing {name} in preset {id_m.group(1)}")
+            return parse_hex_int(fm.group(1))
+
+        presets.append(
+            {
+                "id": id_m.group(1),
+                "displayName": name_m.group(1),
+                "familyId": fam_m.group(1),
+                "isDark": dark_m.group(1) == "true",
+                "isFixed": fixed_m.group(1) == "true" if fixed_m else False,
+                "background": field("background"),
+                "surface": field("surface"),
+                "surfaceTranslucent": field("surfaceTranslucent"),
+                "primary": field("primary"),
+                "accent": field("accent"),
+                "text": field("text"),
+                "textDim": field("textDim"),
+                "glow": field("glow"),
+                "terminalBackground": field("terminalBackground"),
+                "terminalForeground": field("terminalForeground"),
+                "ansi": parse_ansi(pal_body),
+            }
+        )
+    return presets
+
+
+def hex_lit(val: int) -> str:
+    return f"0x{val:08X}"
+
+
+def generate_dart(presets: list[dict], out_path: Path) -> None:
+    lines: list[str] = [
+        "// GENERATED CODE - DO NOT MODIFY BY HAND.",
+        "// Generated by tools/flutter/sync_theme_catalog.py from Android ThemeCatalog.kt.",
+        "",
+        "import 'theme_catalog.dart';",
+        "",
+        "const List<ThemePresetData> kOrchestellaThemePresets = <ThemePresetData>[",
+    ]
+    for p in presets:
+        display_name = p["displayName"].replace("'", r"\'")
+        lines.append("  ThemePresetData(")
+        lines.append(f"    id: '{p['id']}',")
+        lines.append(f"    displayName: '{display_name}',")
+        lines.append(f"    familyId: '{p['familyId']}',")
+        lines.append(f"    isDark: {'true' if p['isDark'] else 'false'},")
+        if p["isFixed"]:
+            lines.append("    isFixed: true,")
+        lines.append(f"    backgroundArgb: {hex_lit(p['background'])},")
+        lines.append(f"    surfaceArgb: {hex_lit(p['surface'])},")
+        lines.append(f"    surfaceTranslucentArgb: {hex_lit(p['surfaceTranslucent'])},")
+        lines.append(f"    primaryArgb: {hex_lit(p['primary'])},")
+        lines.append(f"    accentArgb: {hex_lit(p['accent'])},")
+        lines.append(f"    textArgb: {hex_lit(p['text'])},")
+        lines.append(f"    textDimArgb: {hex_lit(p['textDim'])},")
+        lines.append(f"    glowArgb: {hex_lit(p['glow'])},")
+        lines.append(f"    terminalBgArgb: {hex_lit(p['terminalBackground'])},")
+        lines.append(f"    terminalFgArgb: {hex_lit(p['terminalForeground'])},")
+        lines.append("    ansiArgb: <int>[")
+        for row_start in range(0, 16, 4):
+            chunk = ", ".join(hex_lit(c) for c in p["ansi"][row_start : row_start + 4])
+            lines.append(f"      {chunk},")
+        lines.append("    ],")
+        lines.append("  ),")
+    lines.append("];")
+    lines.append("")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parents[2]
+    kt_path = (
+        repo_root
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "io"
+        / "github"
+        / "nyzeep"
+        / "orchestella"
+        / "ui"
+        / "theme"
+        / "ThemeCatalog.kt"
+    )
+    out_path = (
+        repo_root
+        / "orchestella_flutter"
+        / "lib"
+        / "ui"
+        / "core"
+        / "theme"
+        / "theme_catalog.g.dart"
+    )
+    if not kt_path.is_file():
+        print(f"ERROR: ThemeCatalog.kt not found at {kt_path}", file=sys.stderr)
+        return 1
+
+    presets = parse_presets(kt_path.read_text(encoding="utf-8"))
+    if len(presets) != 42:
+        print(f"ERROR: expected 42 presets, parsed {len(presets)}", file=sys.stderr)
+        return 1
+
+    generate_dart(presets, out_path)
+    print(f"[sync_theme_catalog] Exported {len(presets)} presets -> {out_path.relative_to(repo_root)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

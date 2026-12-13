@@ -1,0 +1,396 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
+
+import '../../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../core/glass/prism_controls.dart';
+import '../../../core/surfaces/optical_dial.dart';
+import '../../../core/surfaces/optical_surface_card.dart';
+import '../../../core/theme/optical_tokens.dart';
+import '../../shared/capacity_row.dart';
+import '../../shared/storage_distribution.dart';
+import 'resource_activity.dart';
+
+class TelemetryMeterStrip extends StatelessWidget {
+  const TelemetryMeterStrip({
+    super.key,
+    required this.telemetry,
+    this.selection,
+    this.onSelect,
+  });
+
+  final TelemetrySnapshot telemetry;
+  final ResourceKind? selection;
+  final ValueChanged<ResourceKind?>? onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final type = Theme.of(context).textTheme;
+    final t = telemetry;
+    final cores = t.cpuHostCores;
+    final cpu = t.cpuKnown && cores > 0 && t.cpuAllocatedCores >= 0
+        ? (t.cpuAllocatedCores / cores).clamp(0.0, 1.0)
+        : null;
+    final memory = resourceUsage(t, memory: true);
+    final storage = resourceUsage(t, memory: false);
+    final anyKnown = cpu != null || memory != null || storage != null;
+    final timestamp = DateTime.fromMillisecondsSinceEpoch(t.sampledAtEpochMs);
+    final time = [
+      timestamp.hour,
+      timestamp.minute,
+      timestamp.second,
+    ].map((v) => v.toString().padLeft(2, '0')).join(':');
+    final stats = [
+      _Gauge(
+        key: const ValueKey('telemetry_cpu_slot'),
+        label: cpu == null && cores > 0 ? 'CPU 核心' : 'CPU 分配',
+        onTap: () => onSelect?.call(ResourceKind.cpu),
+        fraction: cpu,
+        cores: cores,
+        assigned: cpu != null ? t.cpuAllocatedCores : null,
+        detail: cpu != null
+            ? '${t.cpuAllocatedCores} / $cores 核'
+            : cores > 0
+            ? '未分配'
+            : '未采样',
+        value: cores > 0 ? '$cores 核' : '—',
+        color: theme.positive,
+        semantics: cpu == null
+            ? null
+            : 'CPU 分配，当前实例 ${t.cpuAllocatedCores} 核，宿主共 $cores 核，非实时负载',
+      ),
+      _Gauge(
+        key: const ValueKey('telemetry_ram_slot'),
+        label: '宿主内存',
+        onTap: () => onSelect?.call(ResourceKind.memory),
+        value: _percent(memory),
+        detail: memory == null ? '未采样' : capacityText(t.ramTotalBytes),
+        fraction: memory,
+        color: theme.utilization(memory ?? 0),
+        semantics: memory == null
+            ? null
+            : '宿主内存，已用 ${_percent(memory)}，${capacityText(t.ramUsedBytes)}，共 ${capacityText(t.ramTotalBytes)}',
+      ),
+      _Gauge(
+        key: const ValueKey('telemetry_storage_slot'),
+        label: '存储空间',
+        onTap: () => onSelect?.call(ResourceKind.storage),
+        value: _percent(storage),
+        detail: storage == null ? '未采样' : capacityText(t.storageTotalBytes),
+        fraction: storage,
+        color: theme.utilization(storage ?? 0),
+        semantics: storage == null
+            ? null
+            : '存储空间，已用 ${_percent(storage)}，总计 ${capacityText(t.storageTotalBytes)}',
+      ),
+    ];
+    return Column(
+      key: const ValueKey('telemetry_meter_strip'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 8,
+      children: [
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (selection == null)
+              Semantics(
+                header: true,
+                child: Text('系统遥测', style: type.titleMedium),
+              )
+            else
+              prism.PressSurface(
+                key: const ValueKey('resource_overview'),
+                shape: prism.AppShape.full,
+                fill: Colors.transparent,
+                tapTarget: const Size.square(48),
+                onPressed: () => onSelect?.call(null),
+                child: ControlGlass(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 3,
+                      children: [
+                        Icon(
+                          Icons.chevron_left_rounded,
+                          color: theme.text,
+                          size: 18,
+                        ),
+                        Text('资源总览', style: type.labelLarge),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            Text(
+              anyKnown ? '更新于 $time' : '等待采样',
+              style: type.bodySmall?.copyWith(
+                color: theme.canvasInk(theme.textDim),
+              ),
+            ),
+          ],
+        ),
+        if (selection != null)
+          _ReadingDetail(
+            index: selection!.index,
+            latest: t,
+            gauge: stats[selection!.index],
+          )
+        else
+          LayoutBuilder(
+            builder: (context, box) {
+              final narrow =
+                  box.maxWidth <
+                  263 * MediaQuery.textScalerOf(context).scale(12) / 12;
+              if (narrow) return Column(spacing: 12, children: stats);
+              return Row(
+                spacing: 12,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [for (final item in stats) Expanded(child: item)],
+              );
+            },
+          ),
+        if ((selection == null || selection == ResourceKind.storage) &&
+            storage != null)
+          StorageDistribution(
+            key: const ValueKey('host_storage_distribution'),
+            parts: [
+              (label: '已用', bytes: t.storageUsedBytes),
+              (label: '可用', bytes: t.storageTotalBytes - t.storageUsedBytes),
+            ],
+          ),
+      ],
+    );
+  }
+
+  static String _percent(double? sample) =>
+      sample == null ? '—' : '${(sample * 100).round()}%';
+}
+
+class _Gauge extends StatelessWidget {
+  const _Gauge({
+    super.key,
+    required this.label,
+    required this.onTap,
+    required this.value,
+    required this.detail,
+    required this.fraction,
+    required this.color,
+    this.semantics,
+    this.cores,
+    this.assigned,
+  });
+  final String label, value, detail;
+  final VoidCallback onTap;
+  final String? semantics;
+  final double? fraction;
+  final Color color;
+  final int? cores, assigned;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final type = Theme.of(context).textTheme;
+    Widget title({bool centered = false}) => Text(
+      label,
+      textAlign: centered ? TextAlign.center : TextAlign.start,
+      style: type.labelLarge?.copyWith(
+        fontSize: 13,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+    Widget caption({bool centered = false}) => Text(
+      detail,
+      textAlign: centered ? TextAlign.center : TextAlign.start,
+      style: type.bodySmall?.copyWith(
+        color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
+      ),
+    );
+    final number = Text(
+      value,
+      textAlign: TextAlign.center,
+      style: type.titleMedium?.copyWith(
+        fontSize: fraction == null ? 19 : 15,
+        fontWeight: FontWeight.w700,
+      ),
+    );
+    final dial = SizedBox.square(
+      dimension: 66,
+      child: cores != null
+          ? Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              spacing: 4,
+              children: [
+                if (cores! > 0)
+                  Flexible(
+                    child: UnitLightGrid.cores(
+                      count: cores!,
+                      assigned: assigned,
+                      compact: true,
+                    ),
+                  ),
+                FittedBox(fit: BoxFit.scaleDown, child: number),
+              ],
+            )
+          : OpticalDial(
+              fraction: fraction,
+              color: color,
+              track: theme.text.withValues(alpha: .115),
+              child: SizedBox(
+                width: 42,
+                child: FittedBox(fit: BoxFit.scaleDown, child: number),
+              ),
+            ),
+    );
+    return Semantics(
+      label: semantics ?? '$label，$value，$detail',
+      button: true,
+      excludeSemantics: true,
+      onTap: onTap,
+      hint: '查看资源详情',
+      child: prism.PressSurface(
+        fill: Colors.transparent,
+        shape: theme.roundedActionShape,
+        onPressed: onTap,
+        childFills: true,
+        child: OpticalSurfaceCard(
+          flat: true,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              if (box.maxWidth > 186) {
+                return Row(
+                  spacing: 12,
+                  children: [
+                    dial,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [title(), caption()],
+                      ),
+                    ),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      // Reserve equal space either side so the chevron
+                      // doesn't pull the heading away from the dial axis.
+                      const SizedBox(width: 12),
+                      Expanded(child: title(centered: true)),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 12,
+                        color: theme.textDim,
+                      ),
+                    ],
+                  ),
+                  Center(child: dial),
+                  caption(centered: true),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReadingDetail extends StatelessWidget {
+  const _ReadingDetail({
+    required this.index,
+    required this.latest,
+    required this.gauge,
+  });
+  final int index;
+  final TelemetrySnapshot latest;
+  final _Gauge gauge;
+
+  @override
+  Widget build(BuildContext context) {
+    final type = Theme.of(context).textTheme;
+    final cpu = index == 0;
+    final t = latest;
+    final used = [
+      t.cpuAllocatedCores,
+      t.ramUsedBytes,
+      t.storageUsedBytes,
+    ][index];
+    final total = [t.cpuHostCores, t.ramTotalBytes, t.storageTotalBytes][index];
+    final fraction = gauge.fraction;
+    final free = fraction == null ? null : 1 - fraction;
+    String format(int n) => cpu ? '$n 核' : capacityText(n);
+    final reading = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 6,
+      children: [
+        Text(cpu ? '当前实例分配' : '${gauge.label} · 可用', style: type.titleSmall),
+        Text(
+          cpu
+              ? fraction == null
+                    ? '—'
+                    : format(used)
+              : free == null
+              ? '—'
+              : '${(100 * free).round()}%',
+          style: type.headlineSmall?.copyWith(fontSize: 32),
+        ),
+        if (cpu && total > 0) ...[
+          UnitLightGrid.cores(count: total, assigned: gauge.assigned),
+          Text(
+            fraction == null ? '未分配 · 共 $total 核' : '按分配核数统计，非实时负载',
+            style: type.bodySmall,
+          ),
+        ] else if (free != null) ...[
+          OpticalMeter(label: '可用比例', fraction: free, color: gauge.color),
+          Text('已用  ${format(used)}', style: type.bodySmall),
+        ] else
+          Text(gauge.detail, style: type.bodySmall),
+      ],
+    );
+    final account = OpticalSurfaceCard(
+      padding: const EdgeInsets.all(12),
+      heroHighlight: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 4,
+        children: [
+          Text(cpu ? '宿主核心' : '总容量', style: type.bodySmall),
+          Text(total > 0 ? format(total) : '—', style: type.titleMedium),
+          const SizedBox(height: 4),
+          Text(cpu ? '实例配额' : '剩余', style: type.bodySmall),
+          Text(
+            fraction == null ? '—' : format(cpu ? used : total - used),
+            style: type.titleMedium,
+          ),
+        ],
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        if (bounds.maxWidth < 260 * MediaQuery.textScalerOf(context).scale(1)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
+            children: [reading, account],
+          );
+        }
+        return Row(
+          spacing: 16,
+          children: [
+            Expanded(flex: 3, child: reading),
+            Expanded(flex: 2, child: account),
+          ],
+        );
+      },
+    );
+  }
+}

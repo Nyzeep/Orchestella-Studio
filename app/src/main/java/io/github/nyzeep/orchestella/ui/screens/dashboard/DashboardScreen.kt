@@ -11,10 +11,21 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.core.animateFloatAsState
+import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3HeroCardFeedback
+import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3HeroPhase
+import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3LiveDot
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3HeroLaunchController
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import io.github.nyzeep.orchestella.ui.shell.OeWorkspaceControlCapsule
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,6 +44,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -46,8 +58,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -55,11 +69,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.clickable
@@ -76,6 +87,7 @@ import io.github.nyzeep.orchestella.ui.oe3.components.Oe3RuntimeIdentityBadge
 import io.github.nyzeep.orchestella.ui.oe3.components.OeCardHeader
 import io.github.nyzeep.orchestella.ui.oe3.components.oe3Color
 import io.github.nyzeep.orchestella.ui.oe3.components.oeCardTitleStyle
+import io.github.nyzeep.orchestella.ui.oe3.components.workspaceHeroLight
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icon
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3IconTint
@@ -87,6 +99,8 @@ import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageTopPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3ColorTokens
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MaterialRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
@@ -110,12 +124,9 @@ object DashboardSpec {
     /** “打开终端”是主卡唯一主动作，命中区不得低于 48dp。 */
     val terminalButtonHeight = Oe3Sizes.button
 
-    /** 存储环是页面主视觉。 */
-    val ringDiameter = 120.dp
-    val ringStroke = 12.dp
-
-    /** CPU / RAM 紧凑卡的用量条。 */
-    val metricBarHeight = 4.dp
+    /** 存储进度环的基础尺寸。 */
+    val ringDiameter = 56.dp
+    val ringStroke = 5.dp
 
     /** 指标读数由壳层每 3 秒刷新一次。 */
     const val refreshSeconds = 3
@@ -138,13 +149,6 @@ object DashboardSpec {
     /** 徽标与卡片右上角的留白。 */
     val editBadgeInset = 6.dp
 }
-
-/** 环心与指标卡的大数字；不在八级 token 内，属于页面局部样式。 */
-private val FigureTextStyle = TextStyle(
-    fontSize = 24.sp,
-    lineHeight = 28.sp,
-    fontWeight = FontWeight.SemiBold,
-)
 
 /** LazyColumn 的固定槽位 key；卡片 key 由 [DashboardCardId.itemKey] 生成。 */
 private const val KEY_META = "dashboard:meta"
@@ -231,7 +235,10 @@ private fun DashboardEditAppearMotion(isEditing: Boolean, content: @Composable (
 @Composable
 internal fun rememberDashboardEditState(): DashboardEditState {
     val context = LocalContext.current
-    return remember { DashboardEditState(SharedPreferencesDashboardEditStore(context)) }
+    val store = remember(context) { SharedPreferencesDashboardEditStore(context) }
+    return rememberSaveable(saver = Saver(
+        save = { it.isEditing }, restore = { editing -> DashboardEditState(store).apply { setEditing(editing) } },
+    )) { DashboardEditState(store) }
 }
 
 /**
@@ -275,11 +282,14 @@ fun DashboardScreen(
                 ),
                 onClick = { edit.setEditing(!edit.isEditing) },
                 testTag = "dashboard:edit-toggle",
+                materialRole = Oe3MaterialRole.ControlChrome,
             ),
         ),
         scrollOffsetPx = { listState.oeScrollOffsetPx() },
     ) {
-        DashboardCardList(state = state, actions = actions, edit = edit, listState = listState)
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            DashboardCardList(state, actions, edit, listState, wide = maxWidth >= 600.dp)
+        }
     }
 }
 
@@ -289,6 +299,7 @@ private fun DashboardCardList(
     actions: DashboardActions,
     edit: DashboardEditState,
     listState: LazyListState,
+    wide: Boolean,
 ) {
     val drag = remember { DashboardDragState() }
     val scope = rememberCoroutineScope()
@@ -323,48 +334,26 @@ private fun DashboardCardList(
                 modifier = Modifier.padding(bottom = Oe3Spacing.xs),
             )
         }
-        if (recommendedRuntime != null || recommendationReason != null) {
-            item(key = KEY_RUNTIME_RECOMMENDATION) {
-                Oe3Card(modifier = Modifier.fillMaxWidth(), shape = oeCardShape()) {
-                    val colors = Oe3ThemeValues.colors
-                    Column(verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
-                        Text(
-                            text = stringResource(R.string.wizard_page_title),
-                            style = oeCardTitleStyle(),
-                            color = colors.onSurface.oe3Color(),
-                        )
-                        recommendedRuntime?.let {
-                            Oe3RuntimeIdentityBadge(identity = it)
-                        }
-                        recommendationReason?.let {
-                            Text(
-                                text = it,
-                                style = Oe3Typography.style(Oe3TextRole.Body),
-                                color = colors.onSurfaceVariant.oe3Color(),
-                            )
-                        }
+        if (wide && !edit.isEditing && edit.visible.size > 1) {
+            item(key = "dashboard:two-pane", contentType = "workspace") {
+                Row(Modifier.fillMaxWidth().testTag("dashboard:two-pane"), horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap)) {
+                    // Reading order follows the user's saved layout, even if Primary was moved or hidden.
+                    val first = edit.visible.first()
+                    Column(Modifier.weight(1f)) { DashboardSlotContent(first, state, actions) }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap)) {
+                        edit.visible.drop(1).forEach { id -> androidx.compose.runtime.key(id) { DashboardSlotContent(id, state, actions) } }
                     }
                 }
             }
-        }
-        items(edit.visible, key = { it.itemKey() }) { cardId ->
-            Oe3CardEnterMotion(
-                entered = cardsEntered,
-                modifier = oe3AnimateListItem(),
-            ) {
-                DashboardCardSlot(
-                    cardId = cardId,
-                    state = state,
-                    actions = actions,
-                    edit = edit,
-                    drag = drag,
-                    listState = listState,
-                    scope = scope,
-                    moveUpLabel = moveUpLabel,
-                    moveDownLabel = moveDownLabel,
-                    hideLabel = hideLabel,
-                )
+        } else {
+            items(edit.visible, key = { it.itemKey() }, contentType = { it }) { cardId ->
+                Oe3CardEnterMotion(entered = cardsEntered, modifier = oe3AnimateListItem()) {
+                    DashboardCardSlot(cardId, state, actions, edit, drag, listState, scope, moveUpLabel, moveDownLabel, hideLabel)
+                }
             }
+        }
+        if (state.hasInstances && (recommendedRuntime != null || recommendationReason != null)) {
+            item(key = KEY_RUNTIME_RECOMMENDATION) { Recommendation(state) }
         }
         if (edit.isEditing && edit.hidden.isNotEmpty()) {
             item(key = KEY_RESTORE) {
@@ -506,38 +495,21 @@ private fun DashboardCardSlot(
                         }
                     },
             ) {
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    when (cardId) {
-                        DashboardCardId.Primary -> {
-                            val primary = state.primary
-                            if (primary == null) {
-                                EmptyPrimaryCard(actions = actions)
-                            } else {
-                                PrimaryInstanceCard(
-                                    instance = primary,
-                                    onOpenTerminal = { actions.openTerminal(primary.id) },
-                                )
-                            }
-                        }
-                        DashboardCardId.Storage -> StorageCard(
-                            state = state.storage,
-                            onOpenSettings = actions.openStorageSettings,
-                        )
-                        DashboardCardId.Metrics -> MetricsGroup(state = state)
-                        DashboardCardId.Recent -> RecentCard(
-                            state = state,
-                            onOpenInstance = actions.openInstance,
-                        )
-                    }
+                Column(modifier = Modifier.fillMaxWidth()) {
                     if (edit.isEditing) {
-                        HideBadge(
-                            onHide = { edit.hide(cardId) },
-                            hideLabel = hideLabel,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(DashboardSpec.editBadgeInset),
-                        )
+                        // A real editor row, not a touch overlay on the card's top-right action.
+                        val cardName = stringResource(cardId.labelRes)
+                        Row(Modifier.fillMaxWidth().padding(horizontal = DashboardSpec.editBadgeInset),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(cardName, modifier = Modifier.weight(1f).clearAndSetSemantics {},
+                                style = Oe3Typography.style(Oe3TextRole.Meta),
+                                color = Oe3ThemeValues.colors.onSurfaceVariant.oe3Color())
+                            HideBadge(onHide = { edit.hide(cardId) },
+                                hideLabel = "$hideLabel · $cardName",
+                                modifier = Modifier.testTag("dashboard:hide:${cardId.name}"))
+                        }
                     }
+                    DashboardSlotContent(cardId, state, actions)
                 }
             }
         }
@@ -615,89 +587,152 @@ private fun RestoreRow(edit: DashboardEditState) {
 }
 
 @Composable
-private fun metaLine(state: DashboardUiState): String = if (state.primary == null) {
+private fun metaLine(state: DashboardUiState): String = if (state.listFailed) {
+    stringResource(R.string.workspace_read_failed)
+} else if (state.primary == null) {
     stringResource(R.string.ui3_dashboard_meta_empty)
 } else {
     stringResource(R.string.ui3_dashboard_meta_summary, state.instanceCount, state.runningCount)
 }
 
 @Composable
-private fun PrimaryInstanceCard(
-    instance: DashboardInstanceUi,
-    onOpenTerminal: () -> Unit,
+private fun DashboardSlotContent(id: DashboardCardId, state: DashboardUiState, actions: DashboardActions) {
+    when (id) {
+        DashboardCardId.Storage -> StorageCard(state.storage, actions.openStorageSettings)
+        DashboardCardId.Metrics -> MetricsGroup(state)
+        DashboardCardId.Recent -> RecentCard(state, actions.openInstance, actions.openAll)
+        DashboardCardId.Primary -> PrimarySlot(state, actions)
+    }
+}
+
+@Composable
+private fun PrimarySlot(state: DashboardUiState, actions: DashboardActions) {
+    if (state.listFailed) {
+        Oe3Card(shape = oeCardShape()) {
+            WorkspaceNotice(stringResource(R.string.workspace_read_failed))
+            Oe3Button(text = stringResource(R.string.workspace_retry), onClick = actions.refresh)
+        }
+    } else if (state.primary != null) {
+        LiveSessionContinuityDock(state.primary, actions)
+    } else {
+        WorkspaceHeroSurface {
+            Oe3EmptyState(
+                title = stringResource(R.string.workspace_first),
+                description = stringResource(R.string.ui3_dashboard_empty_body),
+                graphic = { Oe3Icon(image = Oe3Icons.Terminal, contentDescription = null) },
+                action = {
+                    Oe3Button(
+                        text = stringResource(R.string.ui3_dashboard_create_instance),
+                        onClick = actions.createInstance,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+            )
+            Recommendation(state)
+        }
+    }
+}
+
+/** An opaque accent light keeps the session card distinct in every glass tier. */
+@Composable
+private fun WorkspaceHeroSurface(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = Oe3ThemeValues.colors
-    Oe3Card(modifier = Modifier.fillMaxWidth(), shape = oeCardShape()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            DistroMark(distroId = instance.distroId)
-            Spacer(Modifier.width(Oe3Spacing.iconTextGap))
-            Column(modifier = Modifier.weight(1f)) {
-                // UI-09：主卡标题也走 17/22 w600 的卡内标题样式。
-                Text(
-                    text = instance.name,
-                    style = oeCardTitleStyle(),
-                    color = colors.onSurface.oe3Color(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.ui3_dashboard_instance_specs,
-                        instance.cpuCores,
-                        instance.ramMb,
-                        instance.diskGb,
-                    ),
-                    style = Oe3Typography.style(Oe3TextRole.Caption),
-                    color = colors.onSurfaceVariant.oe3Color(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.width(Oe3Spacing.sm))
-            DashboardPill(label = stringResource(instance.status.labelRes), tone = instance.status.tone)
-        }
-        Spacer(Modifier.height(Oe3Spacing.sm))
-        Oe3RuntimeIdentityBadge(identity = instance.runtimeIdentity)
-        Spacer(Modifier.height(Oe3Spacing.md))
-        Oe3Button(
-            text = stringResource(R.string.ui3_dashboard_open_terminal),
-            onClick = onOpenTerminal,
-            enabled = instance.canOpenTerminal,
+    val pureBlack = Oe3ThemeValues.info.pureBlack
+    Oe3Card(modifier.fillMaxWidth(), shape = oeCardShape(), contentPadding = PaddingValues(0.dp)) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = DashboardSpec.terminalButtonHeight),
-            leading = {
-                Oe3Icon(
-                    image = Oe3Icons.Terminal,
-                    contentDescription = null,
-                    tint = if (instance.canOpenTerminal) {
-                        colors.onPrimary.oe3Color()
-                    } else {
-                        colors.onPrimary.oe3Color().copy(alpha = 0.5f)
-                    },
-                )
-            },
+                .workspaceHeroLight(colors.surface, colors.primary, colors.onSurface, colors.onSurfaceVariant, pureBlack)
+                .padding(Oe3Spacing.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(Oe3Spacing.sm),
+            content = content,
         )
     }
 }
 
 @Composable
-private fun EmptyPrimaryCard(actions: DashboardActions) {
-    Oe3Card(modifier = Modifier.fillMaxWidth(), shape = oeCardShape()) {
-        Oe3EmptyState(
-            title = stringResource(R.string.ui3_dashboard_empty_title),
-            description = stringResource(R.string.ui3_dashboard_empty_body),
-            graphic = {
-                Oe3Icon(image = Oe3Icons.Create, contentDescription = null)
-            },
-            action = {
-                Oe3Button(
-                    text = stringResource(R.string.ui3_dashboard_create_instance),
-                    onClick = actions.createInstance,
-                    modifier = Modifier.heightIn(min = DashboardSpec.terminalButtonHeight),
-                )
-            },
-        )
+private fun Recommendation(state: DashboardUiState) {
+    if (state.recommendedRuntime == null && state.recommendationReason.isNullOrBlank()) return
+    Column(Modifier.fillMaxWidth().padding(Oe3Spacing.sm), verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
+        Text(stringResource(R.string.wizard_page_title), style = oeCardTitleStyle(), color = Oe3ThemeValues.colors.onSurface.oe3Color())
+        state.recommendedRuntime?.let { Oe3RuntimeIdentityBadge(identity = it, emphasized = false) }
+        state.recommendationReason?.let { Text(it, style = Oe3Typography.style(Oe3TextRole.Caption),
+            color = Oe3ThemeValues.colors.onSurfaceVariant.oe3Color()) }
+    }
+}
+
+@Composable
+internal fun WorkspaceNotice(text: String) {
+    Text(text, style = Oe3Typography.style(Oe3TextRole.Body), color = Oe3ThemeValues.colors.onSurface.oe3Color(),
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LiveSessionContinuityDock(instance: DashboardInstanceUi, actions: DashboardActions) {
+    val colors = Oe3ThemeValues.colors
+    val operational = instance.workspace
+    val canAttach = operational == WorkspaceInstanceStatus.Running && instance.canOpenTerminal
+    val quickStart = operational == WorkspaceInstanceStatus.Offline && instance.canLaunch
+    WorkspaceLaunchCard(instance.id, actions.launchWithReceipt, { actions.openTerminal(instance.id) }) { launch, error ->
+        WorkspaceHeroSurface(Modifier.testTag("dashboard:primary")) {
+            val label = if (operational == instance.status.workspace) instance.status.labelRes else operational.label(instance.status)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (canAttach || quickStart) {
+                    Text(
+                        stringResource(if (canAttach) R.string.workspace_resume else R.string.workspace_start),
+                        style = Oe3Typography.style(Oe3TextRole.BodyStrong),
+                        color = colors.onSurfaceVariant.oe3Color(),
+                        modifier = Modifier.padding(end = Oe3Spacing.xs),
+                    )
+                }
+                DashboardPill(label = stringResource(label), status = operational)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DistroMark(instance.distroId)
+                Spacer(Modifier.width(Oe3Spacing.iconTextGap))
+                Column(Modifier.weight(1f)) {
+                    Text(instance.name, style = Oe3Typography.style(Oe3TextRole.Brand), color = colors.onSurface.oe3Color())
+                    Text(stringResource(R.string.ui3_dashboard_instance_specs, instance.cpuCores, instance.ramMb, instance.diskGb),
+                        style = Oe3Typography.style(Oe3TextRole.Caption), color = colors.onSurfaceVariant.oe3Color())
+                }
+            }
+            Oe3RuntimeIdentityBadge(identity = instance.runtimeIdentity, emphasized = false)
+            if (canAttach || quickStart) {
+                OeWorkspaceControlCapsule(modifier = Modifier.fillMaxWidth()) {
+                    Oe3Button(
+                        text = stringResource(if (canAttach) R.string.ui3_dashboard_open_terminal else R.string.ui3_instances_action_launch),
+                        onClick = if (canAttach) ({ actions.openTerminal(instance.id) }) else launch,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(Oe3Spacing.xxs)
+                            .heightIn(min = DashboardSpec.terminalButtonHeight)
+                            .testTag("dashboard:continuity"),
+                        leading = {
+                            Oe3Icon(
+                                image = if (canAttach) Oe3Icons.Terminal else Oe3Icons.Power,
+                                contentDescription = null,
+                                tint = colors.onPrimary.oe3Color(),
+                            )
+                        },
+                    )
+                }
+            } else {
+                Oe3Button(text = stringResource(R.string.ui3_instances_action_details), style = Oe3ButtonStyle.Tonal,
+                    onClick = { actions.openInstance(instance.id) })
+            }
+            if (canAttach && instance.canOpenDesktop) Oe3Button(text = stringResource(R.string.ui3_instances_sheet_desktop),
+                onClick = { actions.openDesktop(instance.id) }, style = Oe3ButtonStyle.Tonal, modifier = Modifier.testTag("dashboard:desktop"))
+            error?.let { WorkspaceNotice(it) }
+        }
     }
 }
 
@@ -706,100 +741,98 @@ private fun StorageCard(state: DashboardStorageUi, onOpenSettings: () -> Unit) {
     val colors = Oe3ThemeValues.colors
     val usedText = formatGigabytes(state.usedBytes)
     val totalText = formatGigabytes(state.totalBytes)
-    Oe3Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = oeCardShape(),
-        // UI-04/UI-09：卡内标题，20dp 内边距下直接排标题文本，与环行同缩进。
-        title = {
+    val ringScale = Oe3ThemeValues.info.fontScale.coerceIn(1f, 1.45f)
+    Oe3Card(Modifier.fillMaxWidth(), shape = oeCardShape(),
+        contentPadding = PaddingValues(Oe3Spacing.md)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = stringResource(R.string.ui3_dashboard_section_storage),
                 style = oeCardTitleStyle(),
                 color = colors.onSurface.oe3Color(),
+                modifier = Modifier.weight(1f),
             )
-        },
-    ) {
-        Spacer(Modifier.height(Oe3Spacing.xs))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Oe3Ring(
-                progress = state.fraction,
-                diameter = DashboardSpec.ringDiameter,
-                ringWidth = DashboardSpec.ringStroke,
-                color = colors.primary.oe3Color(),
-                trackColor = colors.surfaceHigh.oe3Color(),
-                contentDescription = stringResource(
-                    R.string.ui3_dashboard_storage_ring_description,
-                    state.percent,
-                    usedText,
-                    totalText,
-                ),
-            ) {
-                Text(
-                    text = "${state.percent}%",
-                    style = FigureTextStyle,
-                    color = colors.onSurface.oe3Color(),
-                    modifier = Modifier.clearAndSetSemantics {},
-                )
+            Oe3Button(
+                text = stringResource(R.string.ui3_dashboard_storage_settings),
+                onClick = onOpenSettings,
+                style = Oe3ButtonStyle.Text,
+            )
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(usedText, style = resourceValueStyle(), color = colors.onSurface.oe3Color())
+                Text(stringResource(R.string.ui3_dashboard_storage_total, totalText),
+                    style = Oe3Typography.style(Oe3TextRole.Caption), color = colors.onSurfaceVariant.oe3Color())
             }
-            Spacer(Modifier.width(Oe3Spacing.lg))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.ui3_dashboard_storage_used, usedText),
-                    style = Oe3Typography.style(Oe3TextRole.BodyStrong),
-                    color = colors.onSurface.oe3Color(),
-                )
-                Text(
-                    text = stringResource(R.string.ui3_dashboard_storage_total, totalText),
-                    style = Oe3Typography.style(Oe3TextRole.Caption),
-                    color = colors.onSurfaceVariant.oe3Color(),
-                )
-                Spacer(Modifier.height(Oe3Spacing.sm))
-                Oe3Button(
-                    text = stringResource(R.string.ui3_dashboard_storage_settings),
-                    onClick = onOpenSettings,
-                    style = Oe3ButtonStyle.Text,
-                )
+            Spacer(Modifier.width(Oe3Spacing.sm))
+            Oe3Ring(progress = displayFraction(state.fraction), diameter = DashboardSpec.ringDiameter * ringScale,
+                ringWidth = DashboardSpec.ringStroke,
+                color = ThemeColors.readable(colors.primary, colors.surfaceHigh, 3.0).oe3Color(),
+                trackColor = colors.surfaceHigh.oe3Color(), contentDescription = stringResource(
+                    R.string.ui3_dashboard_storage_ring_description, state.percent, usedText, totalText)) {
+                Text("${state.percent}%", style = Oe3Typography.style(Oe3TextRole.Caption),
+                    color = colors.onSurface.oe3Color(), modifier = Modifier.clearAndSetSemantics {})
             }
         }
     }
 }
 
-/** 指标组：两张紧凑卡 + 刷新说明，一起作为工作台的一个重排/隐藏单元。 */
+/** Resource readings stay one editable slot and reflow with the actual pane width. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MetricsGroup(state: DashboardUiState) {
     val colors = Oe3ThemeValues.colors
-    Column {
-        Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap)) {
-            MetricCard(
-                title = stringResource(R.string.ui3_dashboard_metric_cpu),
-                value = if (state.cpu.enabled) "${state.cpu.instanceCores}" else {
-                    stringResource(R.string.ui3_dashboard_metric_placeholder)
-                },
-                caption = if (state.cpu.enabled) {
-                    stringResource(R.string.ui3_dashboard_metric_cpu_caption, state.cpu.hostCores)
-                } else {
-                    stringResource(R.string.ui3_dashboard_metric_placeholder_caption)
-                },
-                fraction = state.cpu.fraction,
-                barColor = colors.primary.oe3Color(),
-                modifier = Modifier.weight(1f),
-            )
-            MetricCard(
-                title = stringResource(R.string.ui3_dashboard_metric_ram),
-                value = if (state.ram.enabled) formatGigabytes(state.ram.usedBytes) else {
-                    stringResource(R.string.ui3_dashboard_metric_placeholder)
-                },
-                caption = if (state.ram.enabled) {
-                    stringResource(
-                        R.string.ui3_dashboard_metric_ram_caption,
-                        formatGigabytes(state.ram.totalBytes),
-                    )
-                } else {
-                    stringResource(R.string.ui3_dashboard_metric_placeholder_caption)
-                },
-                fraction = state.ram.fraction,
-                barColor = colors.accent.oe3Color(),
-                modifier = Modifier.weight(1f),
-            )
+    val minTwoColumnWidth = 220.dp * Oe3ThemeValues.info.fontScale.coerceAtLeast(1f)
+    Oe3Card(Modifier.fillMaxWidth(), shape = oeCardShape(), contentPadding = PaddingValues(Oe3Spacing.md)) {
+        Text(
+            text = stringResource(R.string.ui3_dashboard_section_metrics),
+            style = oeCardTitleStyle(),
+            color = colors.onSurface.oe3Color(),
+        )
+        Spacer(Modifier.height(Oe3Spacing.sm))
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val twoColumns = maxWidth >= minTwoColumnWidth
+            // Divide whole pixels so two equal tiles and the gap fit an odd-width pane.
+            val tileWidth = if (twoColumns) with(LocalDensity.current) {
+                ((constraints.maxWidth - Oe3Spacing.gridGap.roundToPx()) / 2).toDp()
+            } else maxWidth
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap),
+                verticalArrangement = Arrangement.spacedBy(Oe3Spacing.gridGap),
+                maxItemsInEachRow = if (twoColumns) 2 else 1,
+            ) {
+                MetricCard(
+                    title = stringResource(R.string.ui3_dashboard_metric_cpu),
+                    value = if (state.cpu.enabled) "${state.cpu.instanceCores}" else {
+                        stringResource(R.string.ui3_dashboard_metric_placeholder)
+                    },
+                    caption = if (state.cpu.enabled) {
+                        stringResource(R.string.ui3_dashboard_metric_cpu_caption, state.cpu.hostCores)
+                    } else {
+                        stringResource(R.string.ui3_dashboard_metric_placeholder_caption)
+                    },
+                    fraction = state.cpu.fraction,
+                    barColor = colors.primary,
+                    modifier = Modifier.width(tileWidth),
+                )
+                MetricCard(
+                    title = stringResource(R.string.ui3_dashboard_metric_ram),
+                    value = if (state.ram.enabled) formatGigabytes(state.ram.usedBytes) else {
+                        stringResource(R.string.ui3_dashboard_metric_placeholder)
+                    },
+                    caption = if (state.ram.enabled) {
+                        stringResource(
+                            R.string.ui3_dashboard_metric_ram_caption,
+                            formatGigabytes(state.ram.totalBytes),
+                        )
+                    } else {
+                        stringResource(R.string.ui3_dashboard_metric_placeholder_caption)
+                    },
+                    fraction = state.ram.fraction,
+                    barColor = colors.accent,
+                    modifier = Modifier.width(tileWidth),
+                )
+            }
         }
         Spacer(Modifier.height(Oe3Spacing.xs))
         Text(
@@ -816,67 +849,49 @@ private fun MetricCard(
     value: String,
     caption: String,
     fraction: Float,
-    barColor: Color,
+    barColor: Int,
     modifier: Modifier = Modifier,
 ) {
     val colors = Oe3ThemeValues.colors
-    Oe3Card(
-        modifier = modifier,
-        contentPadding = PaddingValues(Oe3Spacing.md),
-        shape = oeCardShape(),
+    val fill = colors.surfaceRaised
+    val muted = ThemeColors.readable(colors.onSurfaceVariant, fill).oe3Color()
+    val progress = displayFraction(fraction)
+    Column(
+        modifier = modifier
+            .background(fill.oe3Color(), RoundedCornerShape(Oe3Shapes.md))
+            .padding(Oe3Spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(Oe3Spacing.xxs),
     ) {
-        // UI-09：标题在卡内第一行（17/22 w600），主数值大号，辅助 caption。
         Text(
             text = title,
-            style = oeCardTitleStyle(),
-            color = colors.onSurface.oe3Color(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            style = Oe3Typography.style(Oe3TextRole.BodyStrong),
+            color = muted,
         )
-        Spacer(Modifier.height(Oe3Spacing.xs))
-        Text(
-            text = value,
-            style = FigureTextStyle,
-            color = colors.onSurface.oe3Color(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Text(value, style = resourceValueStyle(), color = ThemeColors.readable(colors.onSurface, fill).oe3Color())
+        LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth().height(4.dp).clearAndSetSemantics {},
+            color = ThemeColors.readable(barColor, colors.surfaceHigh, 3.0).oe3Color(),
+            trackColor = colors.surfaceHigh.oe3Color(),
+            strokeCap = StrokeCap.Round,
+            gapSize = 0.dp,
+            drawStopIndicator = {},
         )
-        Spacer(Modifier.height(Oe3Spacing.sm))
-        UsageBar(fraction = fraction, barColor = barColor)
-        Spacer(Modifier.height(Oe3Spacing.xs))
-        Text(
-            text = caption,
-            style = Oe3Typography.style(Oe3TextRole.Caption),
-            color = colors.onSurfaceVariant.oe3Color(),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Text(caption, style = Oe3Typography.style(Oe3TextRole.Caption), color = muted)
     }
 }
 
 @Composable
-private fun UsageBar(fraction: Float, barColor: Color) {
-    val colors = Oe3ThemeValues.colors
-    val safeFraction = fraction.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(DashboardSpec.metricBarHeight)
-            .clip(Oe3Shapes.pill)
-            .background(colors.surfaceHigh.oe3Color()),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(safeFraction)
-                .height(DashboardSpec.metricBarHeight)
-                .clip(Oe3Shapes.pill)
-                .background(barColor),
-        )
-    }
+private fun resourceValueStyle() = Oe3Typography.style(Oe3TextRole.Brand).copy(fontFeatureSettings = "tnum")
+
+@Composable
+private fun displayFraction(value: Float): Float {
+    if (Oe3ThemeValues.info.reducedMotion) return value
+    return animateFloatAsState(value, tween(OeMotion.DURATION_SHORT_MS), label = "host reading").value
 }
 
 @Composable
-private fun RecentCard(state: DashboardUiState, onOpenInstance: (String) -> Unit) {
+private fun RecentCard(state: DashboardUiState, onOpenInstance: (String) -> Unit, onOpenAll: () -> Unit) {
     val colors = Oe3ThemeValues.colors
     Oe3Card(
         modifier = Modifier.fillMaxWidth(),
@@ -901,7 +916,7 @@ private fun RecentCard(state: DashboardUiState, onOpenInstance: (String) -> Unit
             state.recent.forEachIndexed { index, item ->
                 Oe3ListRow(
                     title = item.name,
-                    subtitle = stringResource(item.status.labelRes),
+                    subtitle = item.workspace.mark + " " + stringResource(item.workspace.label(item.status)),
                     leading = {
                         Oe3Icon(
                             image = Oe3DistroIcons.of(item.distroId),
@@ -914,6 +929,9 @@ private fun RecentCard(state: DashboardUiState, onOpenInstance: (String) -> Unit
                 )
             }
         }
+        Oe3Button(text = stringResource(R.string.workspace_all_instances), onClick = onOpenAll,
+            style = Oe3ButtonStyle.Text,
+            modifier = Modifier.align(Alignment.End).padding(end = Oe3Spacing.xs).testTag("dashboard:all-instances"))
     }
 }
 
@@ -925,13 +943,13 @@ private fun DistroMark(distroId: String) {
         modifier = Modifier
             .size(Oe3Sizes.minTouchTarget)
             .clip(RoundedCornerShape(Oe3Shapes.md))
-            .background(colors.surfaceRaised.oe3Color()),
+            .background(colors.primaryContainer.oe3Color()),
         contentAlignment = Alignment.Center,
     ) {
         Oe3Icon(
             image = Oe3DistroIcons.of(distroId),
             contentDescription = null,
-            tint = Oe3IconTint.of(selected = false),
+            tint = ThemeColors.readable(colors.primary, colors.primaryContainer, 3.0).oe3Color(),
         )
     }
 }
@@ -940,14 +958,16 @@ private fun DistroMark(distroId: String) {
  * 状态 / 引擎 chip。文字永远表达语义，颜色只是辅助；不设点击，所以不占
  * 48dp 命中区，视觉高度 28dp。
  */
+internal fun Oe3ColorTokens.workspaceStatusText(fill: Int): Int = ThemeColors.readable(onSurface, fill)
+
 @Composable
-private fun DashboardPill(label: String, tone: DashboardStatusTone) {
+private fun DashboardPill(label: String, status: WorkspaceInstanceStatus) {
     val colors = Oe3ThemeValues.colors
-    val (fill, ink) = when (tone) {
-        DashboardStatusTone.Active -> colors.primaryContainer to colors.primary
-        DashboardStatusTone.Busy -> colors.surfaceHigh to colors.accent
-        DashboardStatusTone.Idle -> colors.surfaceHigh to colors.onSurfaceVariant
-        DashboardStatusTone.Error -> {
+    val (fill, ink) = when (status) {
+        WorkspaceInstanceStatus.Running -> colors.primaryContainer to colors.primary
+        WorkspaceInstanceStatus.Starting, WorkspaceInstanceStatus.Paused -> colors.surfaceHigh to colors.accent
+        WorkspaceInstanceStatus.Offline, WorkspaceInstanceStatus.Unavailable -> colors.surfaceHigh to colors.onSurfaceVariant
+        WorkspaceInstanceStatus.NeedsAttention -> {
             ThemeColors.blend(colors.surface, colors.error, 0.18f) to colors.error
         }
     }
@@ -960,19 +980,42 @@ private fun DashboardPill(label: String, tone: DashboardStatusTone) {
             .semantics(mergeDescendants = true) {},
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(ink.oe3Color()),
-        )
+        if (status == WorkspaceInstanceStatus.Running) {
+            Oe3LiveDot(ink.oe3Color(), running = true, visible = true, reduced = Oe3ThemeValues.info.reducedMotion)
+        } else Text(status.mark, color = ink.oe3Color(), modifier = Modifier.clearAndSetSemantics {})
         Spacer(Modifier.width(6.dp))
         Text(
             text = label,
             style = Oe3Typography.style(Oe3TextRole.Caption),
-            color = ink.oe3Color(),
+            color = colors.workspaceStatusText(fill).oe3Color(),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** A single, rounded feedback layer on the source card; no overlay steals navigation or stop taps. */
+@Composable
+internal fun WorkspaceLaunchCard(
+    id: String,
+    launch: ((String, (String?) -> Unit) -> Unit)?,
+    legacyLaunch: () -> Unit,
+    content: @Composable (start: () -> Unit, failure: String?) -> Unit,
+) {
+    val reduced = Oe3ThemeValues.info.reducedMotion
+    val controller = rememberOe3HeroLaunchController(reduced)
+    var failure by rememberSaveable(id) { mutableStateOf<String?>(null) }
+    val ink = Oe3ThemeValues.colors.onSurface.oe3Color()
+    Oe3HeroCardFeedback(controller, id, reduced, ink, Modifier.fillMaxWidth().clip(oeCardShape())) { bounds ->
+        content({
+            if (launch == null) legacyLaunch()
+            else controller.launch(id, bounds) { attempt ->
+                failure = null
+                launch(id) { error ->
+                    controller.finish(attempt, error)
+                    failure = (controller.phase as? Oe3HeroPhase.ReboundingFailure)?.reason
+                }
+            }
+        }, failure)
     }
 }

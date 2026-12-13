@@ -56,12 +56,15 @@ class Oe3EnterMotionTest {
         listOf(
             "src/main/java/io/github/nyzeep/orchestella/ui/screens/theme/CustomSlotEditorDialog.kt",
             "src/main/java/io/github/nyzeep/orchestella/ui/screens/hardware/HardwareScreen.kt",
-            "src/main/java/io/github/nyzeep/orchestella/ui/screens/instances/InstancesScreen.kt",
         ).forEach { path ->
             assertTrue(
                 "dialog host must consume Oe3DialogEnterMotion: $path",
                 File(path).readText().contains("Oe3DialogEnterMotion"),
             )
         }
+        val sheet = File("src/main/java/io/github/nyzeep/orchestella/ui/screens/instances/InstancesScreen.kt").readText()
+        assertTrue(sheet.contains("Oe3AnchoredGlassSheet(state, reduced"))
+        assertTrue(sheet.contains("state.settle(Oe3SheetAnchor.Expanded, reduced)"))
+        assertTrue(!sheet.contains("ModalBottomSheet(") && !sheet.contains("Oe3DialogEnterMotion("))
     }
 }

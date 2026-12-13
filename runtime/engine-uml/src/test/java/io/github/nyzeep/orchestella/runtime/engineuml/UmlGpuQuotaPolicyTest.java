@@ -11,12 +11,17 @@ public final class UmlGpuQuotaPolicyTest {
 
     @Test
     public void computesDynamicQuotaStrictlyWithinTwentyFivePercentOfTotalAndAvailableRam() {
-        // 8 GiB total, 4 GiB avail -> min(2048, 1024) = 1024 MiB (hits default cap)
+        // 8 GiB total, 4 GiB avail -> min(2048, 1024) = 1024 MiB; single alloc = 640 MiB (5/8 cap for EEVEE Next shadow pool)
         UmlGpuQuotaPolicy highRam = UmlGpuQuotaPolicy.forHostRamMb(8192L, 4096L);
         assertEquals(1024L * MIB, highRam.vramQuotaBytes());
-        assertEquals(256L * MIB, highRam.maxSingleAllocBytes());
+        assertEquals(640L * MIB, highRam.maxSingleAllocBytes());
         assertEquals(4096, highRam.maxAllocCount());
         assertEquals(65536, highRam.maxHandles());
+
+        // 16 GiB total, 8 GiB avail -> min(4096, 2048) capped at 1536 MiB; single alloc = 640 MiB
+        UmlGpuQuotaPolicy flagshipRam = UmlGpuQuotaPolicy.forHostRamMb(16384L, 8192L);
+        assertEquals(1536L * MIB, flagshipRam.vramQuotaBytes());
+        assertEquals(640L * MIB, flagshipRam.maxSingleAllocBytes());
 
         // 4 GiB total, 1 GiB avail -> min(1024, 256) = 256 MiB (strict <=25% avail); single alloc = 128 MiB
         UmlGpuQuotaPolicy midRam = UmlGpuQuotaPolicy.forHostRamMb(4096L, 1024L);
@@ -35,8 +40,8 @@ public final class UmlGpuQuotaPolicyTest {
 
         // Huge host RAM values must never overflow long
         UmlGpuQuotaPolicy hugeRam = UmlGpuQuotaPolicy.forHostRamMb(Long.MAX_VALUE, Long.MAX_VALUE);
-        assertEquals(1024L * MIB, hugeRam.vramQuotaBytes());
-        assertEquals(256L * MIB, hugeRam.maxSingleAllocBytes());
+        assertEquals(1536L * MIB, hugeRam.vramQuotaBytes());
+        assertEquals(640L * MIB, hugeRam.maxSingleAllocBytes());
     }
 
     @Test

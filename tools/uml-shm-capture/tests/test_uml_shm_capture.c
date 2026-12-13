@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 
+/* Optional white-box host run. Only Wayland proxy I/O is stubbed; the actual
+ * allocation, replacement, failed callback, retry and copy decision run. The
+ * ordinary portable core suite below keeps its existing link requirements. */
+#ifdef UML_CAPTURE_TEST_CALLBACKS
+#define main capture_daemon_main_for_test
+#include "../src/uml_shm_capture_main.c"
+#undef main
+#endif
+
 #include "uml_shm_capture_core.h"
 
 #include <assert.h>
@@ -9,6 +18,50 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifdef UML_CAPTURE_TEST_CALLBACKS
+static char fake_pool, fake_frame;
+static unsigned copy_opcode;
+static struct wl_proxy *new_test_proxy(struct wl_proxy *p, uint32_t op,
+                                        const struct wl_interface *iface, ...) {
+    (void)p; (void)op; (void)iface;
+    return (struct wl_proxy *)&fake_pool;
+}
+static void record_opcode(struct wl_proxy *p, uint32_t op, ...) {
+    if (p == (struct wl_proxy *)&fake_frame) copy_opcode = op;
+}
+static void forget_test_proxy(struct wl_proxy *p) { (void)p; }
+static void test_resize_and_failed_callbacks_force_next_copy(void) {
+    CaptureApp app = {0};
+    g_wl.proxy_marshal_constructor = new_test_proxy;
+    g_wl.proxy_marshal = record_opcode;
+    g_wl.proxy_destroy = forget_test_proxy;
+    app.screencopy_ver = 3;
+    app.has_published_first = true;
+    app.active_frame = (struct zwlr_screencopy_frame_v1 *)&fake_frame;
+    app.frame_fmt = UML_WL_SHM_FORMAT_XRGB8888;
+    app.frame_w = 8; app.frame_h = 4; app.frame_stride = 32;
+    app.frame_has_shm_info = true;
+    assert(shm_buffer_ensure(&app, app.frame_fmt, 4, 4, 16));
+    app.pending_full_frame = false; /* fixture: old size was published */
+    submit_frame_copy(&app);
+    assert(app.pending_full_frame && !app.active_frame_waiting_damage);
+    assert(copy_opcode == ZWLR_SCREENCOPY_FRAME_COPY_OP);
+    app.pending_full_frame = false; /* fixture: replacement was published */
+    app.active_frame_copy_sent = false;
+    submit_frame_copy(&app);
+    assert(copy_opcode == ZWLR_SCREENCOPY_FRAME_COPY_WITH_DAMAGE_OP);
+    sc_frame_failed_cb(&app, NULL); /* stale callback cannot alter active frame */
+    assert(!app.pending_full_frame && app.active_frame != NULL);
+    sc_frame_failed_cb(&app, app.active_frame);
+    assert(app.pending_full_frame && app.active_frame == NULL && app.retry_after_ns != 0);
+    app.active_frame = (struct zwlr_screencopy_frame_v1 *)&fake_frame;
+    app.frame_has_shm_info = true;
+    submit_frame_copy(&app);
+    assert(copy_opcode == ZWLR_SCREENCOPY_FRAME_COPY_OP);
+    shm_buffer_destroy(&app.wl_buf);
+}
+#endif
 
 static void test_abi_layout(void) {
     assert(UML_SHM_MAGIC == 0x4D485355u);
@@ -450,6 +503,10 @@ int main(void) {
     test_capture_generation_commits_only_a_fresh_full_frame();
     test_notify_encode_and_ctrl_parser();
     test_capture_retry_backoff();
+#ifdef UML_CAPTURE_TEST_CALLBACKS
+    test_resize_and_failed_callbacks_force_next_copy();
+    puts("PASS production resize/failure callbacks: COPY vs COPY_WITH_DAMAGE");
+#endif
     printf("PASS all uml_shm_capture unit tests\n");
     return 0;
 }
