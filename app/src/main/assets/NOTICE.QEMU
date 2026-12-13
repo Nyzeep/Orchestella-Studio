@@ -38,10 +38,12 @@ runtime and is not redistributed by this application.
 
 Guest assets
 ------------
-Image (Linux kernel, GPL-2.0) and initramfs.cpio.gz are reproduced from the
-Ticket 25 reproducible guest-assets build; their license records and source
-offers are the ones distributed with that build (GPL-SOURCES.md,
-SOURCE-OFFER.txt, ATTRIBUTION/LICENSE files).
+Image (Linux kernel, GPL-2.0) and the base guest assets derive from the
+Ticket 25 build. The packaged initramfs.cpio.gz has subsequent changes;
+the bundled agent is not the original Ticket 25 agent. See
+NOTICE.GUEST-RUNTIME, QEMU-BUILD-INPUTS and QEMU-GPL-SOURCES.md for the
+shipped payload and its verified reproduction. Separate historical producer
+records do not establish correspondence with this guest-agent binary.
 
 Corresponding source
 --------------------

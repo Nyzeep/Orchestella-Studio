@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "path": "opt/droidlayer/guest-agent",
+  "source_commit": "464b7437c997cc049252df5aeed2fabc302e0449",
+  "source_path": "guest-assets/agent/guest-agent.c",
+  "source_sha256": "e4c7c194894045e427bd158ebc0cf66c017a76eaf2df3c9b0d8475a5613949c9",
+  "agent_sha256": "e39fe5af20d9ca0b8e186803fadf890dafc869f42ca8cafee0d5fbd019955577",
+  "agent_bytes": 663560,
+  "initramfs_sha256": "cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974",
+  "previous_initramfs_sha256": "c96fe6e6d95b097b7b7509a669b8aaf19acf73de4541d4b4e069795213540361",
+  "preserved_other_entries": 428,
+  "reproduced_with": "aarch64-linux-gnu-gcc -static -s -Os -o guest-agent guest-agent.c",
+  "reproduced_libc": "glibc 2.39-0ubuntu8cross1",
+  "reproduced_compiler": "GCC 13.3.0-6ubuntu2~24.04.1cross1",
+  "reproduced_binutils": "2.42-4ubuntu2.11",
+  "source_packages": {
+    "glibc": "2.39-0ubuntu8",
+    "cross-toolchain-base": "68ubuntu5",
+    "gcc-13": "13.3.0-6ubuntu2~24.04.1",
+    "gcc-13-cross": "14ubuntu4.4",
+    "binutils": "2.42-4ubuntu2.11"
+  },
+  "relink_object_sha256": "7fd036a77daf2f0cd6c5a337550a5f43a47309f5eaa15a5682852183e52a8ddc",
+  "replay_receipt_sha256": "7660acfea05c36b47b48df482d2cdc087c84006e933a432faa699178dd4a9423",
+  "license_files": {
+    "LGPL-2.1.txt": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "GPL-3.0.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "GCC-Runtime-Exception-3.1.txt": "28e85c5aa4af9b4f1dfe6b4817aa3eefb3eaaee7fd735045016f29ccf50276a1"
+  },
+  "source_bundle_sha256": "bb75a14967cbec117f03cc7aada9211c18241b8c8375d77cf6b3dd8ccbfc6bd7",
+  "notice_files": {
+    "NOTICE.GUEST-RUNTIME": "19acfcb02e595e80087be0c0e87f33bc0afbfff1324c9f14389fd42baad00fa6",
+    "NOTICE.QEMU": "a37943e12aabf43ba65a11134f35398c406f7d1b45096d5c3202cad1e967b352",
+    "QEMU-BUILD-INPUTS": "439136f493d27378a775b859aa35a744ba447282a5308b218383f250fd8162c5",
+    "QEMU-GPL-SOURCES.md": "9122ebb1e7f407a0631177b5f14061f22acce4a501db62ef67262d445a42b910",
+    "runtime-artifacts-v1.sha256": "4be6981fe034fdd765d30d6e47fdb4aeb7e8feff809689ea0d6dd979922d444c"
+  }
+}
