@@ -50,17 +50,27 @@ object FlutterShellConfig {
         "robolectric".equals(Build.FINGERPRINT, ignoreCase = true)
 
     fun hasDirectLaunchExtra(intent: Intent?): Boolean =
-        !intent?.getStringExtra(EXTRA_ACTION_LAUNCH_INSTANCE_ID).isNullOrBlank() || hasQaAction(intent)
+        directLaunchInstanceId(intent) != null || hasQaAction(intent)
+
+    fun directLaunchInstanceId(intent: Intent?): String? =
+        intent?.getStringExtra(EXTRA_ACTION_LAUNCH_INSTANCE_ID)?.takeIf { it.isNotBlank() }
+
+    // These QA routes have their own handlers ahead of the instance launch. An
+    // incidental instance ID (e.g. the standalone UML fixture's requested ID)
+    // does not turn one of them into an instance launch trampoline.
+    internal fun hasSpecializedQaRoute(intent: Intent?): Boolean =
+        intent != null && (
+            !intent.getStringExtra(EXTRA_QA_OPEN_DESKTOP_INSTANCE_ID).isNullOrBlank() ||
+                intent.getBooleanExtra(EXTRA_QA_LAUNCH_STANDALONE_UML_ALPINE, false) ||
+                intent.getBooleanExtra(EXTRA_QA_LAUNCH_STANDALONE_UML_DEBIAN, false)
+            )
 
     fun hasQaAction(intent: Intent?): Boolean {
         if (intent == null) return false
         if (intent.hasExtra(EXTRA_QA_ENABLE_DESKTOP_ENTRY)) return true
         if (intent.hasExtra(EXTRA_QA_ENABLE_EXPERIMENTAL_ZRLE)) return true
         if (intent.hasExtra(EXTRA_QA_FORCE_RAW_FALLBACK)) return true
-        if (!intent.getStringExtra(EXTRA_QA_OPEN_DESKTOP_INSTANCE_ID).isNullOrBlank()) return true
-        if (intent.getBooleanExtra(EXTRA_QA_LAUNCH_STANDALONE_UML_ALPINE, false)) return true
-        if (intent.getBooleanExtra(EXTRA_QA_LAUNCH_STANDALONE_UML_DEBIAN, false)) return true
-        return false
+        return hasSpecializedQaRoute(intent)
     }
 
     @JvmOverloads
