@@ -65,6 +65,11 @@ reject_regex() {
 }
 
 # ---------------------------------------------------------------- bash (array)
+# The guest tooling tests run from a Gradle project, sometimes without a
+# readable repository HEAD. Supply the exact ref the renderer reads instead of
+# relying on the checkout's metadata or a host Git executable.
+mkdir -p "$WORK/branch-fixture/.git" || exit 1
+printf '%s\n' 'ref: refs/heads/prompt-fixture' > "$WORK/branch-fixture/.git/HEAD" || exit 1
 cat > "$WORK/array.sh" <<'SCRIPT'
 export TERM=xterm-256color
 PS2='> '
@@ -91,7 +96,10 @@ echo "MARK ps2again:$(printf '%s' "$PS2")"
 echo "MARK ps1again:$(printf '%s' "$PS1")"
 SCRIPT
 
-SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile -i < "$WORK/array.sh" > "$WORK/array.out" 2>&1
+(
+    cd "$WORK/branch-fixture" || exit 1
+    SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile -i < "$WORK/array.sh" > "$WORK/array.out" 2>&1
+) || exit 1
 sed -e 's/\x1b/<ESC>/g' "$WORK/array.out" > "$WORK/array.flat"
 
 check "array PROMPT_COMMAND keeps the distribution hook" "$WORK/array.flat" '__systemd_osc_3008'
@@ -102,7 +110,7 @@ check "133;D carries the real status" "$WORK/array.flat" '133;D;42'
 check "d_rc preserves the status" "$WORK/array.flat" 'd_rc=42'
 check "single-line prompt keeps user@host in cyan" "$WORK/array.flat" '<ESC>[36m'
 check "single-line prompt keeps path in theme blue" "$WORK/array.flat" '<ESC>[34m'
-check "prompt keeps git branch in yellow" "$WORK/array.flat" '<ESC>[33m'
+check "prompt keeps git branch in yellow" "$WORK/array.flat" '<ESC>[33m\](prompt-fixture)'
 check "non-zero status renders the ✗ marker with the code" "$WORK/array.flat" '<ESC>[31m✗ 42<ESC>[0m'
 check_regex "single-line prompt renders bold green $ or bold magenta #" "$WORK/array.flat" '<ESC>\[1;3[25]m\\\][#$]\\\[<ESC>\[0m\\\] '
 reject "single-line prompt never renders retired newline arrow" "$WORK/array.flat" '❯'

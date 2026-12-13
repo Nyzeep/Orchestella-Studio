@@ -58,6 +58,30 @@ sed -i -E \
 grep -Eq '^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*36[[:space:]]*$' "$generated_gradle"
 grep -Eq '^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"27\.0\.12077973"[[:space:]]*$' "$generated_gradle"
 
+# The included Flutter Gradle build resolves the Kotlin plugin's transitive
+# Maven dependencies before the host application's mirrors can take effect.
+# Google Cloud's Maven Central mirror avoids runner-wide Central 429s without
+# changing versions or repositories in the app or on the developer's machine.
+sdk_gradle_settings="$FLUTTER_ROOT/packages/flutter_tools/gradle/settings.gradle.kts"
+if ! grep -q '^pluginManagement[[:space:]]*{' "$sdk_gradle_settings"; then
+  {
+    cat <<'GRADLE'
+pluginManagement {
+    repositories {
+        google()
+        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+        gradlePluginPortal()
+    }
+}
+
+GRADLE
+    cat "$sdk_gradle_settings"
+  } > "$work_dir/flutter-gradle-settings.kts"
+  mv -- "$work_dir/flutter-gradle-settings.kts" "$sdk_gradle_settings"
+fi
+sed -i '/^[[:space:]]*mavenCentral()[[:space:]]*$/i\        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }' \
+  "$sdk_gradle_settings" .android/settings.gradle
+
 # Omit --no-pub so Flutter regenerates GeneratedPluginRegistrant.java per build mode
 # (excluding dev_dependencies such as integration_test from release AAR compilation).
 # Retry transient Maven Central HTTP 429 rate limits when multiple CI workflows run concurrently.
@@ -68,8 +92,10 @@ for attempt in 1 2 3; do
     aar_ok=1
     break
   fi
-  echo "::warning::flutter build aar attempt $attempt/3 failed; retrying in 20s" >&2
-  sleep 20
+  if [[ "$attempt" != 3 ]]; then
+    echo "::warning::flutter build aar attempt $attempt/3 failed; retrying in 20s" >&2
+    sleep 20
+  fi
 done
 if [[ "$aar_ok" != 1 ]]; then
   echo "::error::flutter build aar failed after 3 attempts" >&2
