@@ -463,6 +463,12 @@ class WorkstationViewModel extends ChangeNotifier {
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
       _repository.getGuestFeatures(instanceId);
 
+  Future<DockerEngineSnapshot> dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  ) => _repository.dockerEngine(instanceId, action, sessionGeneration);
+
   Future<List<CompatSectionData>> getCompatExplanations() =>
       _repository.getCompatExplanations();
 

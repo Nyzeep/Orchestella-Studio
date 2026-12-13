@@ -17,6 +17,21 @@ class _DiagnosticsBridge extends FakeWorkspaceBridgeService {
   bool failFeatures = false;
   String? fallbackGuestId;
   Completer<void>? pendingAppRead;
+  final dockerCalls = <(String, DockerEngineAction, String?)>[];
+  final replies = <DockerEngineSnapshot>[];
+  Completer<DockerEngineSnapshot>? pendingDocker;
+
+  @override
+  Future<DockerEngineSnapshot> dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  ) async {
+    dockerCalls.add((instanceId, action, sessionGeneration));
+    if (pendingDocker != null) return pendingDocker!.future;
+    if (replies.isNotEmpty) return replies.removeAt(0);
+    return super.dockerEngine(instanceId, action, sessionGeneration);
+  }
 
   @override
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) async {
@@ -73,6 +88,160 @@ void main() {
     await tap(tester, 'detail_tab_diagnostics');
   }
 
+  DockerEngineSnapshot docker(
+    String state, {
+    String id = 'inst-debian',
+    String? phase,
+    String? reason,
+    bool installed = false,
+  }) => DockerEngineSnapshot(
+    instanceId: id,
+    state: state,
+    installed: installed,
+    sessionGeneration: 'selected-boot',
+    phase: phase,
+    reason: reason,
+    engineVersion: installed ? '26.1.5' : null,
+  );
+
+  Future<void> poll(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 2600));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'detail → Docker installs, verifies, and stops only the selected guest',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll([
+        docker('planned'),
+        docker('installing', phase: 'packages'),
+        docker('installed', installed: true),
+        docker('starting', installed: true, phase: 'container-run'),
+        docker('ready', installed: true),
+        docker('starting', installed: true, phase: 'stop'),
+        docker('installed', installed: true, phase: 'stopped'),
+      ]);
+      await tap(tester, 'detail_open_guest_features_btn');
+      await tap(tester, 'docker_install_btn');
+      await tap(tester, 'confirm_dialog_cancel_btn');
+      expect(bridge.dockerCalls, [
+        ('inst-debian', DockerEngineAction.status, null),
+      ]);
+      await tap(tester, 'docker_install_btn');
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      expect(find.textContaining('正在下载并安装'), findsOneWidget);
+      expect(workspaceTarget('docker_start_btn'), findsNothing);
+      await poll(tester);
+      expect(find.text('docker.io 26.1.5'), findsOneWidget);
+      expect(find.textContaining('服务运行中'), findsNothing);
+      await tap(tester, 'docker_start_btn');
+      expect(find.textContaining('正在验证容器启动'), findsOneWidget);
+      await poll(tester);
+      expect(find.textContaining('服务运行中'), findsOneWidget);
+      await tap(tester, 'docker_stop_btn');
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      expect(find.textContaining('正在停止'), findsOneWidget);
+      expect(workspaceTarget('docker_cancel_btn'), findsNothing);
+      await poll(tester);
+      expect(find.textContaining('服务已停止'), findsOneWidget);
+      expect(bridge.dockerCalls, [
+        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.install, 'selected-boot'),
+        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.start, 'selected-boot'),
+        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.stop, 'selected-boot'),
+        ('inst-debian', DockerEngineAction.status, null),
+      ]);
+      expect(bridge.selectInstanceCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'settings → Docker cancellation follows its origin and stops polling on exit',
+    (tester) async {
+      final bridge = await launch(tester);
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(
+          version: 2,
+          activeInstanceId: 'inst-debian',
+          reduceMotion: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tap(tester, 'dock_item_config');
+      bridge.replies.addAll([
+        docker('installing', phase: 'packages'),
+        docker('cancelled', phase: 'cancelling'),
+        docker('cancelled', phase: 'stopped'),
+        docker('installing'),
+      ]);
+      await tap(tester, 'settings_nav_guest_features');
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(
+          version: 3,
+          activeInstanceId: 'inst-ubuntu',
+          reduceMotion: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tap(tester, 'docker_cancel_btn');
+      expect(find.textContaining('正在取消任务'), findsOneWidget);
+      expect(workspaceTarget('docker_cancel_btn'), findsNothing);
+      await poll(tester);
+      expect(find.textContaining('任务已取消'), findsOneWidget);
+      await tap(tester, 'docker_status_btn');
+      expect(workspaceTarget('docker_cancel_btn'), findsOneWidget);
+      await tap(tester, 'guest_features_back_btn');
+      await poll(tester);
+      expect(bridge.dockerCalls, [
+        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.cancel, 'selected-boot'),
+        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.status, null),
+      ]);
+    },
+  );
+
+  testWidgets(
+    'mismatched and failed replies never enable stale guest actions',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll([
+        docker('ready', installed: true, id: 'inst-ubuntu'),
+        docker('failed', reason: 'package-install-failed'),
+      ]);
+      await tap(tester, 'detail_open_guest_features_btn');
+      expect(find.textContaining('未能确认所选实例'), findsOneWidget);
+      expect(workspaceTarget('docker_stop_btn'), findsNothing);
+      await tap(tester, 'docker_status_btn');
+      expect(find.textContaining('package-install-failed'), findsOneWidget);
+      expect(find.text('重试安装'), findsOneWidget);
+      bridge.pendingDocker = Completer<DockerEngineSnapshot>();
+      await tap(tester, 'docker_install_btn');
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      expect(find.textContaining('正在提交安装请求'), findsOneWidget);
+      expect(
+        tester
+            .widget<FilledButton>(workspaceTarget('docker_install_btn'))
+            .onPressed,
+        isNull,
+      );
+      bridge.pendingDocker!.completeError(StateError('transport'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('未能确认所选实例'), findsOneWidget);
+      expect(workspaceTarget('docker_install_btn'), findsNothing);
+      expect(bridge.dockerCalls.last, (
+        'inst-debian',
+        DockerEngineAction.install,
+        'selected-boot',
+      ));
+    },
+  );
+
   testWidgets('inactive instance logs stay scoped for read, share and clear', (
     tester,
   ) async {
@@ -106,6 +275,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('所选实例暂不可用'), findsOneWidget);
     expect(workspaceTarget('guest_open_editor_btn'), findsNothing);
+    expect(workspaceTarget('guest_docker_panel'), findsNothing);
+    expect(bridge.dockerCalls, isEmpty);
     bridge.fallbackGuestId = null;
     await tester.tap(find.text('重试'));
     await tester.pumpAndSettle();

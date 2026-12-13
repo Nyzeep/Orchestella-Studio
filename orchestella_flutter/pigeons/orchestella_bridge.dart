@@ -763,6 +763,30 @@ class ThemeImportResult {
   final String? message;
 }
 
+enum DockerEngineAction { status, install, start, stop, cancel }
+
+class DockerEngineSnapshot {
+  DockerEngineSnapshot({
+    required this.instanceId,
+    required this.state,
+    required this.installed,
+    this.sessionGeneration,
+    this.phase,
+    this.reason,
+    this.engineVersion,
+    this.message,
+  });
+
+  final String instanceId;
+  final String state;
+  final bool installed;
+  final String? sessionGeneration;
+  final String? phase;
+  final String? reason;
+  final String? engineVersion;
+  final String? message;
+}
+
 @HostApi()
 abstract class OrchestellaHostApi {
   WorkspaceSnapshot getWorkspaceSnapshot();
@@ -884,6 +908,14 @@ abstract class OrchestellaHostApi {
   CommandResult setFlutterShellEnabled(bool enabled);
 
   GuestFeaturesSnapshotData getGuestFeatures(String? instanceId);
+
+  // A feature exchange can wait for the guest. Never block Android's UI thread.
+  @TaskQueue(type: TaskQueueType.serialBackgroundThread)
+  DockerEngineSnapshot dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  );
 
   List<CompatSectionData> getCompatExplanations();
 

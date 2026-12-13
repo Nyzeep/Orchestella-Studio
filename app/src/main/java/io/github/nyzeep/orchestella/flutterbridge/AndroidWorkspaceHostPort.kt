@@ -1039,13 +1039,13 @@ class AndroidWorkspaceHostPort(
         else HostActionOutcome(accepted = false, errorCode = "ROUTE_RETIRED", message = "已统一使用新版工作站")
 
     override fun readGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData {
-        val instances = try {
-            instanceStore.list()
+        // An explicit selection must never silently resolve to another guest.
+        val target = try {
+            if (instanceId == null) instanceStore.list().firstOrNull()
+            else instanceStore.load(instanceId).takeIf { it.id() == instanceId }
         } catch (_: Exception) {
-            emptyList()
+            null
         }
-        val target = instanceId?.let { id -> instances.firstOrNull { it.id() == id } }
-            ?: instances.firstOrNull()
         val distroId = target?.distro()?.id() ?: "ubuntu"
         val session = target?.id()?.let { ExecutionSessionRegistry.get(it) }
         val running = session != null
@@ -1104,6 +1104,12 @@ class AndroidWorkspaceHostPort(
             features = features,
         )
     }
+
+    override fun dockerEngine(
+        instanceId: String,
+        action: DockerEngineAction,
+        sessionGeneration: String?,
+    ): DockerEngineSnapshot = DockerEngineControl.request(instanceStore, instanceId, action, sessionGeneration)
 
     override fun readCompatExplanations(): List<CompatSectionData> = listOf(
         CompatSectionData(

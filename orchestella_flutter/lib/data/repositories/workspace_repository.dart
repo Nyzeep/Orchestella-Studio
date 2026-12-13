@@ -535,6 +535,12 @@ class WorkspaceRepository extends ChangeNotifier {
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
       _bridge.getGuestFeatures(instanceId);
 
+  Future<DockerEngineSnapshot> dockerEngine(
+    String instanceId,
+    DockerEngineAction action,
+    String? sessionGeneration,
+  ) => _bridge.dockerEngine(instanceId, action, sessionGeneration);
+
   Future<List<CompatSectionData>> getCompatExplanations() =>
       _bridge.getCompatExplanations();
 

@@ -213,7 +213,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                                 iconAsset: OrchestellaGlyphs.features,
                                 title: '访客增强特性',
-                                subtitle: '开发工具与本地编辑器',
+                                subtitle: 'Docker、开发工具与本地编辑器',
                                 onTap: () =>
                                     vm.openSettingsSubpage('guest_features'),
                               ),
