@@ -57,6 +57,7 @@ public final class ProvisionTimeoutTierContractTest {
         stages.put("package-signing", "verify");
         stages.put("certificates", "verify");
         stages.put("machine-identity", "verify");
+        stages.put("ssh-privsep", "verify");
         stages.put("ssh-host-keys", "verify");
         stages.put("ssh-configuration", "verify");
         stages.put("service-enablement", "verify");
