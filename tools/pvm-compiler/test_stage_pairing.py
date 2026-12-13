@@ -1,6 +1,7 @@
 """No packaged binaries or pairing markers are checked into these tests."""
 import contextlib
 import io
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,7 +38,7 @@ class PairingTests(unittest.TestCase):
     def test_reproducible_but_bound_to_build_manifest_and_payload(self):
         self.assertTrue(self.stage())
         original = self.asset.read_bytes()
-        self.assertTrue(len(original) == 32 and all(c in b"0123456789abcdef" for c in original))
+        self.assertTrue(re.fullmatch(rb"[0-9a-f]{32}", original) is not None)
         self.stage()
         self.assertTrue(original == self.asset.read_bytes())
         self.stage("app:debug:v2")
