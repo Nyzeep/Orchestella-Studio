@@ -28,7 +28,11 @@ class DockerEngineCard extends StatefulWidget {
 
 class _DockerEngineCardState extends State<DockerEngineCard>
     with WidgetsBindingObserver {
+  static const _pollInterval = Duration(milliseconds: 2500);
+  static const _retryDelays = [_pollInterval, Duration(seconds: 5)];
   DockerEngineSnapshot? _status;
+  String? _lastProgress;
+  bool _rechecking = false;
   Timer? _poll;
   bool _visible = true;
   DockerEngineAction? _sending;
@@ -37,14 +41,14 @@ class _DockerEngineCardState extends State<DockerEngineCard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _request(DockerEngineAction.status);
+    _observe();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _visible = state == AppLifecycleState.resumed;
     _poll?.cancel();
-    if (_visible) _request(DockerEngineAction.status);
+    if (_visible) _observe();
   }
 
   @override
@@ -54,10 +58,18 @@ class _DockerEngineCardState extends State<DockerEngineCard>
     super.dispose();
   }
 
-  Future<void> _request(DockerEngineAction action) async {
+  // Only automatic reads can schedule a recheck. Manual refresh discovers
+  // the current boot; polls and retries must stay on the observed boot.
+  void _observe([int attempt = 0]) {
+    _request(DockerEngineAction.status, observation: attempt);
+  }
+
+  Future<void> _request(DockerEngineAction action, {int? observation}) async {
     if (_sending != null || !_visible) return;
     final reading = action == DockerEngineAction.status;
-    final generation = reading ? null : _status?.sessionGeneration;
+    final generation = reading && observation == null
+        ? null
+        : _status?.sessionGeneration;
     if (!reading && generation == null) return;
     _poll?.cancel();
     setState(() => _sending = action);
@@ -83,15 +95,31 @@ class _DockerEngineCardState extends State<DockerEngineCard>
       );
     }
     if (!mounted) return;
+    final ambiguous =
+        reading &&
+        result.state == 'unavailable' &&
+        result.reason == 'features-unavailable' &&
+        result.sessionGeneration != null;
+    final retry =
+        ambiguous &&
+        observation != null &&
+        observation < _retryDelays.length &&
+        _visible;
     setState(() {
       _sending = null;
+      _rechecking = retry;
+      if (!ambiguous ||
+          _status?.sessionGeneration != result.sessionGeneration) {
+        _lastProgress = null;
+      } else if (_status?.inProgress == true) {
+        _lastProgress = _status!.description;
+      }
       _status = result;
     });
-    if (_visible && result.inProgress) {
-      _poll = Timer(
-        const Duration(milliseconds: 2500),
-        () => _request(DockerEngineAction.status),
-      );
+    if (retry) {
+      _poll = Timer(_retryDelays[observation], () => _observe(observation + 1));
+    } else if (_visible && result.inProgress) {
+      _poll = Timer(_pollInterval, _observe);
     }
   }
 
@@ -118,7 +146,8 @@ class _DockerEngineCardState extends State<DockerEngineCard>
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final status = _status;
-    final controls = status?.sessionGeneration != null;
+    final controls =
+        status?.sessionGeneration != null && status?.state != 'unavailable';
     final canCancel =
         status != null &&
         status.inProgress &&
@@ -162,7 +191,10 @@ class _DockerEngineCardState extends State<DockerEngineCard>
           Semantics(
             liveRegion: true,
             child: Text(
-              pending ?? status?.description ?? '正在查询 Docker 状态…',
+              pending ??
+                  (_rechecking
+                      ? '暂未收到 Docker 状态，正在重新查询…'
+                      : status?.description ?? '正在查询 Docker 状态…'),
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                 color: failed && pending == null
                     ? theme.statusError
@@ -170,6 +202,14 @@ class _DockerEngineCardState extends State<DockerEngineCard>
               ),
             ),
           ),
+          if (_lastProgress case final progress?) ...[
+            const SizedBox(height: 4),
+            Text(
+              '上次进度：$progress',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: theme.textDim),
+            ),
+          ],
           if (status?.engineVersion case final version?) ...[
             const SizedBox(height: 4),
             Text(

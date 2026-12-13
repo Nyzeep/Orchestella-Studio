@@ -133,8 +133,38 @@ class DockerEngineControlTest {
         for (g in listOf(null, generation)) {
             assertEquals("unavailable", api.dockerEngine(id, DockerEngineAction.INSTALL, g).state)
         }
+        assertEquals("unavailable", api.dockerEngine(id, DockerEngineAction.STATUS, generation).state)
         assertEquals("unavailable", api.dockerEngine("missing", DockerEngineAction.INSTALL, generation).state)
         assertEquals(0, replacement.wire.size())
+    }
+
+    @Test fun ambiguousStatusIsScopedAndDoesNotInventAnIdentityFailureOrReplayMutations() = fixture { api, _, id ->
+        val unavailable = "ORCHESTELLA/ERROR features-unavailable\n"
+        val session = Session(
+            response("installing", ""","phase":"packages"""") +
+                unavailable +
+                response("installed", ""","installed":true,"phase":"complete"""") +
+                unavailable +
+                "ORCHESTELLA/ERROR unsupported-command\n",
+        ).apply { authenticate() }
+        ExecutionSessionRegistry.register(id, session)
+        val boot = requireNotNull(api.dockerEngine(id, DockerEngineAction.STATUS, null).sessionGeneration)
+        val interrupted = api.dockerEngine(id, DockerEngineAction.STATUS, boot)
+        assertEquals("unavailable", interrupted.state)
+        assertEquals("features-unavailable", interrupted.reason)
+        assertEquals(boot, interrupted.sessionGeneration)
+        assertFalse(interrupted.message.orEmpty().contains("缺少"))
+        assertEquals("installed", api.dockerEngine(id, DockerEngineAction.STATUS, boot).state)
+        val uncertainStart = api.dockerEngine(id, DockerEngineAction.START, boot)
+        assertNull(uncertainStart.sessionGeneration)
+        assertNull(uncertainStart.reason)
+        assertTrue(uncertainStart.message.orEmpty().contains("未确认"))
+        val unsupported = api.dockerEngine(id, DockerEngineAction.STATUS, null)
+        assertTrue(unsupported.message.orEmpty().contains("unsupported-command"))
+        assertNull(unsupported.sessionGeneration)
+        assertNull(unsupported.reason)
+        val expected = listOf("STATUS", "STATUS", "STATUS", "START", "STATUS")
+        assertEquals(expected.joinToString("") { "ORCHESTELLA/FEATURES 1 $it docker-engine\n" }, session.wire.toString())
     }
 
     @Test fun rejectsWrongProfilesUnverifiedReadyAndUnsupportedAgents() = fixture { api, _, id ->

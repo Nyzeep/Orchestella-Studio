@@ -61,8 +61,10 @@ object GuestFeatureSessionPolicy {
         return when (responseKind) {
             "unsupported-command" ->
                 "控制拒绝（unsupported-command）：guest-agent 版本不支持或尚未升级"
+            // The agent also emits this for a slow helper, a nonzero exit or
+            // malformed output. It does not establish a missing tool or user.
             "features-unavailable" ->
-                "控制拒绝（features-unavailable）：guest 缺少 profilectl 或普通 Linux 用户身份"
+                "请求结果未确认（features-unavailable），请先刷新状态。若持续出现，请检查访客增强工具和普通用户配置。"
             else -> {
                 val suffix = if (hostOffline) "（当前宿主网络离线，仅可查询或启停本地已安装服务）" else ""
                 "请求未受理：${responseKind ?: "unknown"}$suffix"
