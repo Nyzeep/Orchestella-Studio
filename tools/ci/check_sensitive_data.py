@@ -231,6 +231,15 @@ _EMAIL_RE = re.compile(
     r"(?![A-Za-z0-9-])"
 )
 
+# GitHub writes this public, non-deliverable attribution on squash merges.
+# Only recognize the complete commit-message trailer, not emails in source,
+# tags, arbitrary message text, or additional text on the trailer line.
+_GITHUB_NOREPLY_COAUTHOR_RE = re.compile(
+    r"Co-authored-by: [^<>@\r\n]+ <[0-9]+\+[a-z0-9-]+"
+    r"@users\.noreply\.github\.com>",
+    re.IGNORECASE | re.ASCII,
+)
+
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
 )
@@ -379,10 +388,17 @@ _TEXT_DETECTORS: tuple[tuple[str, Callable[[str], bool]], ...] = (
 )
 
 
-def scan_text_lines(lines: Iterable[str]) -> dict[str, int]:
+def scan_text_lines(
+    lines: Iterable[str], *, commit_message: bool = False
+) -> dict[str, int]:
     counts: dict[str, int] = {}
     for line in lines:
+        public_coauthor = (
+            commit_message and _GITHUB_NOREPLY_COAUTHOR_RE.fullmatch(line)
+        )
         for category, detector in _TEXT_DETECTORS:
+            if public_coauthor and category == "personal_email":
+                continue
             if detector(line):
                 counts[category] = counts.get(category, 0) + 1
     return counts
@@ -563,6 +579,21 @@ def run_self_test() -> bool:
         )
         checks.append(all(count == 0 for count in negative_counts.values()))
 
+        public_attribution = (
+            "Co-authored-by: Contributor <12345+fixture@"
+            + "users.noreply.github.com>"
+        )
+        personal_address = "contributor@" + "example.invalid"
+        checks.append(not scan_text_lines([public_attribution], commit_message=True))
+        checks.append(scan_text_lines([public_attribution]).get("personal_email") == 1)
+        checks.append(
+            scan_text_lines(
+                [public_attribution + " " + personal_address,
+                 f"Co-authored-by: Contributor <{personal_address}>",
+                 public_attribution.replace("Co-authored-by:", "Note:")],
+                commit_message=True,
+            ).get("personal_email") == 3
+        )
         # The denylist must fire on every known value with NOTHING else on
         # the line: labeled positives elsewhere in this test could otherwise
         # mask a silent miss (the category would still count >= 1).
@@ -776,7 +807,9 @@ class GitRepo:
         counts = scan_paths(
             paths, lambda path: self._read_blob(revision, path)
         )
-        _add_counts(counts, scan_text_lines(self._head_message(revision)))
+        _add_counts(
+            counts, scan_text_lines(self._head_message(revision), commit_message=True)
+        )
         return counts
 
     def scan_head(self) -> dict[str, int]:
@@ -843,7 +876,7 @@ class GitRepo:
         )
         _add_counts(
             counts,
-            scan_text_lines(self._log_messages(compare_base, head)),
+            scan_text_lines(self._log_messages(compare_base, head), commit_message=True),
         )
         return counts
 
