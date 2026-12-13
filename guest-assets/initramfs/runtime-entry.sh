@@ -40,6 +40,7 @@ boot_guest_root() {
     configure_guest_network /newroot
     # systemd and OpenRC need volatile runtime state and a real cgroup hierarchy.
     mount -t tmpfs -o mode=0755 tmpfs /newroot/run || fail mount-guest-run
+    pin_debian_gateway_address /newroot || log 'ORCHESTELLA_GUEST_NETWORK address-pin=unavailable'
     mkdir -p /sys/fs/cgroup
     mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail mount-guest-cgroup2
     # No package/SSH/dbus readiness is implied by an assembled root volume.

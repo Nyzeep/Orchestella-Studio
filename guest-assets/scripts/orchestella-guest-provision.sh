@@ -344,6 +344,12 @@ services_active() {
 }
 ssh_unit=sshd.service
 [ "$manager" != apt ] || ssh_unit=ssh.service
+ssh_managed_config() {
+    printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin %s\nPasswordAuthentication %s\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\nUsePAM no\nX11Forwarding no\nSubsystem sftp internal-sftp\n' "$1" "$2"
+}
+ssh_managed_unit() {
+    printf '[Service]\nExecStartPre=\nExecStartPre=%s -t -f /etc/ssh/sshd_config.orchestella\nExecStart=\nExecStart=%s -D -f /etc/ssh/sshd_config.orchestella\n' "$1" "$1"
+}
 # A previous marker is advisory: validate the actual packages/PID1/services on each boot.
 if [ ! -f "$ROOT/etc/orchestella/provision-input/guest.password" ] \
     && [ ! -f "$ROOT/etc/orchestella/provision-input/guest.user" ] \
@@ -356,6 +362,33 @@ if [ ! -f "$ROOT/etc/orchestella/provision-input/guest.password" ] \
     write_state || fail_stage state-write persistent-state-unavailable
     report
     exit 0
+fi
+preserve_ssh_policy() {
+    status=action-required; stage=ssh-configuration; reason="$1"
+    write_state || fail_stage state-write persistent-state-unavailable
+    report
+    exit 0
+}
+# Don't turn an administrator's disabled service back on, or overwrite custom
+# policy while recovering a partially provisioned Debian instance.
+if [ "$distro" = debian ]; then
+    managed_config="$ROOT/etc/ssh/sshd_config.orchestella"
+    managed_unit="$ROOT/etc/systemd/system/ssh.service.d/orchestella.conf"
+    [ ! -L "$managed_config" ] && [ ! -L "$managed_unit" ] && [ ! -L "$ROOT/etc/systemd/system/ssh.service.d" ] \
+        || preserve_ssh_policy managed-file-link
+    if [ -e "$managed_config" ]; then
+        [ -f "$managed_config" ] && { ssh_managed_config prohibit-password no | cmp -s - "$managed_config" \
+            || ssh_managed_config yes yes | cmp -s - "$managed_config"; } \
+            || preserve_ssh_policy user-managed-configuration
+    fi
+    if [ -e "$managed_unit" ]; then
+        [ -f "$managed_unit" ] && ssh_managed_unit /usr/sbin/sshd | cmp -s - "$managed_unit" \
+            || preserve_ssh_policy user-managed-service
+        systemctl --root="${ROOT:-/}" is-enabled --quiet ssh.service \
+            || preserve_ssh_policy service-disabled
+    elif [ -L "$ROOT/etc/systemd/system/ssh.service" ] && [ "$(readlink "$ROOT/etc/systemd/system/ssh.service")" = /dev/null ]; then
+        preserve_ssh_policy service-masked
+    fi
 fi
 rm -f "$DONE"
 write_state || fail_stage state-write persistent-state-unavailable
@@ -640,6 +673,19 @@ stage=package-verification
 verify_packages || fail_stage "$stage" installed-package-inventory-incomplete
 native_init_valid || fail_stage init-verification native-init-invalid
 rm -f "$STATE_DIR/init-repair-needed"
+# Debian 13's openssh-server postinst uses systemd-sysusers. A valid dpkg
+# inventory alone doesn't prove that the privilege separation account exists.
+# Replay only this package's declared account, never a guessed UID, password,
+# shell or vendor config. Do not override a local sysusers mask or policy.
+if [ "$distro" = debian ] && [ -f "$ROOT/usr/lib/sysusers.d/openssh-server.conf" ] \
+    && ! grep -q '^sshd:' "$ROOT/etc/passwd"; then
+    for scope in etc run usr/local/lib; do
+        override="$ROOT/$scope/sysusers.d/openssh-server.conf"
+        [ ! -e "$override" ] && [ ! -L "$override" ] || preserve_ssh_policy user-managed-sysusers
+    done
+    run_step ssh-privsep systemd-sysusers --root="${ROOT:-/}" openssh-server.conf \
+        && grep -q '^sshd:' "$ROOT/etc/passwd" || fail_stage ssh-privsep account-creation-failed
+fi
 # Credentials arrive from the host only through the existing verified input channel.
 identity="$ROOT/etc/orchestella/provision-input"
 if [ -f "$identity/guest.password" ]; then
@@ -718,7 +764,7 @@ if [ ! -f "$STATE_DIR/legacy-weak-credentials" ] \
     password_auth=yes
     root_login=yes
 fi
-printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin %s\nPasswordAuthentication %s\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\nUsePAM no\nX11Forwarding no\nSubsystem sftp internal-sftp\n' "$root_login" "$password_auth" \
+ssh_managed_config "$root_login" "$password_auth" \
     > "$ROOT/etc/ssh/sshd_config.orchestella" || fail_stage ssh-configuration write-failed
 if [ ! -f "$ROOT/etc/ssh/ssh_host_ed25519_key" ]; then
     run_step ssh-host-keys ssh-keygen -q -t ed25519 -N '' -f "$ROOT/etc/ssh/ssh_host_ed25519_key" \
@@ -748,7 +794,7 @@ else
     fi
     case "$sshd_program" in /usr/bin/sshd|/usr/sbin/sshd|/sbin/sshd) ;; *) fail_stage ssh-configuration unsupported-daemon-path ;; esac
     mkdir -p "$ROOT/etc/systemd/system/$ssh_unit.d" "$ROOT/etc/systemd/system/multi-user.target.wants"
-    printf '[Service]\nExecStartPre=\nExecStartPre=%s -t -f /etc/ssh/sshd_config.orchestella\nExecStart=\nExecStart=%s -D -f /etc/ssh/sshd_config.orchestella\n' "$sshd_program" "$sshd_program" \
+    ssh_managed_unit "$sshd_program" \
         > "$ROOT/etc/systemd/system/$ssh_unit.d/orchestella.conf"
     # Broker implementations expose dbus.service as an alias; enable the real installed unit.
     dbus_enable_unit=dbus.service

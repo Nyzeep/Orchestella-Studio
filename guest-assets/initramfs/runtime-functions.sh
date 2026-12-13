@@ -1,4 +1,21 @@
 # Guest boot and service installation functions embedded into /init by sync-guest-init.py.
+# Debian 13's stock DHCP profile replaces the initramfs address with .2, while
+# both gvproxy and the feature relay expect .15. Apply a volatile networkd
+# drop-in only to the unchanged catalog profile on this exact QEMU network.
+pin_debian_gateway_address() {
+    [ "$GUEST_IP:$GUEST_GW:$GUEST_MASK" = 192.168.127.15:192.168.127.1:255.255.255.0 ] || return 0
+    is_official_debian_systemd_init "$1" || return 0
+    profile="$1/etc/systemd/network/eth0.network"
+    [ -f "$profile" ] && [ ! -L "$profile" ] && [ ! -e "$profile.d" ] && [ ! -L "$profile.d" ] || return 0
+    [ "$(sha256sum "$profile" | cut -d ' ' -f 1)" = d699b45565285bba9feee02a786f68581e8134153aa63a955585779b96fa3eda ] || return 0
+    dropins="$1/run/systemd/network/eth0.network.d"
+    mkdir -p "$dropins" || return 1
+    {
+        printf '[Network]\nDHCP=no\nAddress=%s/24\nGateway=%s\n' "$GUEST_IP" "$GUEST_GW"
+        [ -z "$GUEST_DNS" ] || printf 'DNS=%s\n' "$GUEST_DNS"
+    } > "$dropins/50-orchestella-gvproxy.conf" || return 1
+}
+
 stage_guest_package_repositories() {
     repo_root="$1"; repo_input="$2"
     repo_os_release="$(guest_root_path "$repo_root" /etc/os-release || true)"
