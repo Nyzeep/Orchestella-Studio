@@ -71,6 +71,7 @@ write(stubs / "systemctl", """#!/bin/sh
 printf '%s\\n' "$*" >> "$ORCHESTELLA_PROVISION_ROOT/service-calls"
 case " $* " in
     *' is-active '*) [ ! -f "$ORCHESTELLA_PROVISION_ROOT/service-failed" ] || exit 3 ;;
+    *' is-enabled '*) [ ! -f "$ORCHESTELLA_PROVISION_ROOT/service-disabled" ] || exit 1 ;;
 esac
 exit 0
 """)
@@ -1126,6 +1127,48 @@ checks.append("missing_credentials_never_enable_password_ssh")
 calls = (root / "calls").read_text()
 expect("idempotent_verified_retry", run("--retry"), "ready", "verified")
 assert (root / "calls").read_text() == calls, "idempotent run performed package transactions"
+write(stubs / "systemd-sysusers", """#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = "--root=$ORCHESTELLA_PROVISION_ROOT" ] && [ "$2" = openssh-server.conf ] || exit 9
+printf 'repaired\\n' >> "$ORCHESTELLA_PROVISION_ROOT/sysusers-calls"
+[ ! -f "$ORCHESTELLA_PROVISION_ROOT/sysusers-failed" ] || exit 15
+printf 'sshd:x:211:65534:sshd user:/run/sshd:/usr/sbin/nologin\\n' >> "$ORCHESTELLA_PROVISION_ROOT/etc/passwd"
+""")
+write(root / "etc/passwd", "other:x:300:300:other:/home/other:/bin/sh\n")
+write(root / "usr/lib/sysusers.d/openssh-server.conf", 'u sshd -:nogroup "sshd user" /run/sshd\n')
+write(root / "etc/ssh/sshd_config", "# private user config\nPasswordAuthentication no\n")
+vendor_config = root / "etc/ssh/sshd_config"
+managed_config = root / "etc/ssh/sshd_config.orchestella"
+managed_unit = root / "etc/systemd/system/ssh.service.d/orchestella.conf"
+saved_config, saved_unit = managed_config.read_bytes(), managed_unit.read_bytes()
+sysusers_log = root / "sysusers-calls"
+done.unlink()
+(root / "service-disabled").touch()
+expect("debian_disabled_service_preserved", run(), "action-required", "ssh-configuration")
+(root / "service-disabled").unlink()
+write(managed_config, "PermitRootLogin no\n")
+expect("debian_custom_ssh_policy_preserved", run(), "action-required", "ssh-configuration")
+assert managed_config.read_text() == "PermitRootLogin no\n"
+managed_config.write_bytes(saved_config)
+write(managed_unit, "[Service]\nPrivateTmp=yes\n")
+expect("debian_custom_unit_preserved", run(), "action-required", "ssh-configuration")
+assert managed_unit.read_text() == "[Service]\nPrivateTmp=yes\n"
+managed_unit.write_bytes(saved_unit)
+override = root / "etc/sysusers.d/openssh-server.conf"
+write(override, "# locally masked\n")
+expect("debian_local_sysusers_preserved", run(), "action-required", "ssh-configuration")
+override.unlink()
+assert not sysusers_log.exists()
+(root / "sysusers-failed").touch()
+expect("debian_sysusers_failure_not_ready", run(), "failed", "ssh-privsep")
+(root / "sysusers-failed").unlink()
+expect("debian_privsep_recovered_offline", run("--retry"), "ready", "verified")
+assert sysusers_log.read_text().splitlines() == ["repaired", "repaired"]
+assert (root / "etc/passwd").read_text().startswith("other:x:300:300:")
+assert vendor_config.read_text() == "# private user config\nPasswordAuthentication no\n"
+assert managed_config.read_bytes() == saved_config and managed_unit.read_bytes() == saved_unit
+done.unlink()
+expect("debian_existing_privsep_untouched", run(), "ready", "verified")
+assert len(sysusers_log.read_text().splitlines()) == 2 and (root / "calls").read_text() == calls
 (root / "inventory-missing").touch()
 expect("inventory_failure_not_success", run(), "failed", "package-verification")
 (root / "inventory-missing").unlink()
@@ -1221,6 +1264,32 @@ checks.append("ca_bootstrap_retains_apt_signatures_and_sources")
 function_fixture = fixture / "function-fixture"
 function_fixture.mkdir()
 function_path = unix(assets / "initramfs/runtime-functions.sh")
+network_tree = function_fixture / "network"
+profile = network_tree / "etc/systemd/network/eth0.network"
+network_overlay = network_tree / "run/systemd/network/eth0.network.d/50-orchestella-gvproxy.conf"
+stock_profile = "[Match]\nName=eth0\n\n[Network]\nDHCP=true\n\n[DHCPv4]\nUseDomains=true\nUseMTU=true\n\n[DHCP]\nClientIdentifier=mac\n"
+write(profile, stock_profile)
+def pin_guest(ip="192.168.127.15", debian="true"):
+    cmd = (f"set -eu; . {shlex.quote(function_path)}; is_official_debian_systemd_init() {{ {debian}; }}; "
+           f"GUEST_IP={ip} GUEST_GW=192.168.127.1 GUEST_MASK=255.255.255.0 GUEST_DNS=192.168.127.1; "
+           f"pin_debian_gateway_address {shlex.quote(unix(network_tree))}")
+    subprocess.run(["sh", "-c", cmd], check=True)
+pin_guest(ip="10.0.2.15")
+pin_guest(debian="false")
+assert not network_overlay.exists()
+pin_guest()
+pin_guest()
+assert network_overlay.read_text() == "[Network]\nDHCP=no\nAddress=192.168.127.15/24\nGateway=192.168.127.1\nDNS=192.168.127.1\n"
+assert profile.read_text() == stock_profile
+network_overlay.unlink()
+write(profile, stock_profile + "# custom\n")
+pin_guest()
+assert not network_overlay.exists()
+write(profile, stock_profile)
+write(profile.parent / "eth0.network.d" / "user.conf", "[Network]\nDHCP=yes\n")
+pin_guest()
+assert not network_overlay.exists()
+checks.extend(["debian_gvproxy_stock_network_pinned_at_runtime", "custom_and_non_qemu_network_unchanged"])
 init_path = assets / "initramfs/init"
 launcher_source = init_path.read_text()
 launcher_begin = launcher_source.index("install_systemd_guest_agent_service() {")
