@@ -180,7 +180,10 @@ public final class AudioHostRelay implements AutoCloseable {
             return;
         }
         synchronized (wakeLock) {
-            State current = state;
+            State current = state();
+            if (current == State.CLOSED || current == State.FAILED) {
+                return;
+            }
             if (current == State.PUMPING || current == State.DRAINING) {
                 return;
             }
@@ -438,32 +441,31 @@ public final class AudioHostRelay implements AutoCloseable {
     }
 
     private void markFailed() {
-        if (failed.compareAndSet(false, true)) {
-            state = State.FAILED;
-            emit("relay-failed", "transport disabled; consumer connects will fail fast");
-            synchronized (wakeLock) {
-                wakeLock.notifyAll();
+        synchronized (wakeLock) {
+            if (closed.get() || !failed.compareAndSet(false, true)) {
+                return;
             }
-            closeQuietly(consumer.getAndSet(null));
-            closeQuietly(activeTransport.getAndSet(null));
-            try {
-                acceptor.close();
-            } catch (IOException | RuntimeException | Error ignored) {
-                // Best-effort teardown; the state already says FAILED.
-            }
+            wakeLock.notifyAll();
+        }
+        emit("relay-failed", "transport disabled; consumer connects will fail fast");
+        closeQuietly(consumer.getAndSet(null));
+        closeQuietly(activeTransport.getAndSet(null));
+        try {
+            acceptor.close();
+        } catch (IOException | RuntimeException | Error ignored) {
+            // Best-effort teardown; the failure flag is already set.
         }
     }
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-        state = State.CLOSED;
-        emit("relay-closed", "session teardown");
         synchronized (wakeLock) {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
             wakeLock.notifyAll();
         }
+        emit("relay-closed", "session teardown");
         closeQuietly(consumer.getAndSet(null));
         closeQuietly(activeTransport.getAndSet(null));
         try {
@@ -499,6 +501,14 @@ public final class AudioHostRelay implements AutoCloseable {
     }
 
     State state() {
+        // Worker progress can still be published while its sockets unwind.
+        // The terminal lifecycle flags always win over that transient phase.
+        if (closed.get()) {
+            return State.CLOSED;
+        }
+        if (failed.get()) {
+            return State.FAILED;
+        }
         return state;
     }
 
