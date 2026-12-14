@@ -403,32 +403,51 @@ def _committed_files(
         if differences.returncode:
             raise ValueError("the reviewed worktree files do not match --revision")
     listed = subprocess.run(
-        ["git", "ls-tree", "-r", "-z", "--name-only", revision, "--", *paths],
+        ["git", "ls-tree", "-r", "-z", revision, "--", *paths],
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if listed.returncode:
         raise ValueError("cannot list the reviewed source paths from --revision")
-    expected = set(listed.stdout.decode("utf-8").split("\0")) - {""}
+    # git archive applies checkout filters (including CRLF conversion on
+    # Windows), so using it both to construct and to verify a bundle can
+    # validate transformed bytes instead of the recorded source. Read blob IDs
+    # and executable modes directly from the requested commit.
+    entries: dict[str, tuple[bytes, int]] = {}
+    for record in listed.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, separator, path = record.partition(b"\t")
+        mode, kind, oid = meta.split()
+        name = path.decode("utf-8")
+        if not separator or not name or name in entries or kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError(f"committed source is not a unique regular file: {name}")
+        entries[name] = (oid, int(mode, 8) & 0o777)
+    if not files <= entries.keys():
+        raise ValueError("selected source inventory differs from --revision")
     result = subprocess.run(
-        ["git", "archive", "--format=tar", revision, "--", *paths],
+        ["git", "cat-file", "--batch"],
+        input=b"".join(oid + b"\n" for oid, _ in entries.values()),
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if result.returncode:
         raise ValueError("cannot read the reviewed source paths from --revision")
     blobs: dict[str, bytes] = {}
     modes: dict[str, int] = {}
-    with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
-        for member in archive:
-            if member.isdir():
-                continue
-            if not member.isfile():
-                raise ValueError(f"committed source is not a regular file: {member.name}")
-            source = archive.extractfile(member)
-            assert source is not None
-            blobs[member.name] = source.read()
-            modes[member.name] = 0o755 if member.mode & 0o111 else 0o644
-    if set(blobs) != expected or not files <= expected:
-        raise ValueError("selected source inventory differs from --revision")
+    batch = io.BytesIO(result.stdout)
+    for name, (oid, mode) in entries.items():
+        header = batch.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+            raise ValueError(f"unexpected source blob: {name}")
+        size = int(header[2])
+        data = batch.read(size)
+        if len(data) != size or batch.read(1) != b"\n":
+            raise ValueError(f"truncated source blob: {name}")
+        if hashlib.sha1(b"blob " + header[2] + b"\0" + data).hexdigest().encode("ascii") != oid:
+            raise ValueError(f"source blob differs from commit: {name}")
+        blobs[name] = data
+        modes[name] = mode
+    if batch.read(1):
+        raise ValueError("unexpected extra source blobs")
     return blobs, modes
 
 
