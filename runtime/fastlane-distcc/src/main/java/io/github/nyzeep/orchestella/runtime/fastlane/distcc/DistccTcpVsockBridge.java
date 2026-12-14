@@ -139,6 +139,7 @@ public final class DistccTcpVsockBridge implements Closeable {
     }
 
     private static final int BUFFER_BYTES = 16 * 1024;
+    private static final long CLOSE_JOIN_TIMEOUT_MS = 1_000L;
     private static final StatsSink NO_STATS = stats -> {};
 
     private final InetAddress bindAddress;
@@ -288,6 +289,7 @@ public final class DistccTcpVsockBridge implements Closeable {
         for (Connection connection : closing) {
             connection.finish(Outcome.BRIDGE_CLOSED);
         }
+        joinQuietly(accept, CLOSE_JOIN_TIMEOUT_MS);
     }
 
     private void acceptLoop() {
@@ -517,6 +519,17 @@ public final class DistccTcpVsockBridge implements Closeable {
     private static void interrupt(Thread thread) {
         if (thread != null) {
             thread.interrupt();
+        }
+    }
+
+    private static void joinQuietly(Thread thread, long timeoutMs) {
+        if (thread == null || thread == Thread.currentThread()) {
+            return;
+        }
+        try {
+            thread.join(timeoutMs);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

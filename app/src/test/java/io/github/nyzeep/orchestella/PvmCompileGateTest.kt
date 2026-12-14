@@ -16,6 +16,8 @@ import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Limits
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Role
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Transport
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneClock
+import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
@@ -25,6 +27,7 @@ import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -182,7 +185,16 @@ class PvmRouteHarness(private val ready: Boolean) : FastLaneVirtualMachineApi, A
 
     fun verifyShutdown() {
         assertTrue(stopped.await(8, TimeUnit.SECONDS))
-        ServerSocket(port, 1, host).use { assertEquals(port, it.localPort) }
+        // Prove no listener remains accepting connections before checking rebind.
+        assertThrows(IOException::class.java) { Socket(host, port).use {} }
+        // Match DistccTcpVsockBridge's SO_REUSEADDR bind so a client connection
+        // closed by the server during verifySubmission() (TIME_WAIT on Linux)
+        // does not cause a false BindException while an active listener still fails.
+        ServerSocket().use { rebind ->
+            rebind.reuseAddress = true
+            rebind.bind(InetSocketAddress(host, port), 1)
+            assertEquals(port, rebind.localPort)
+        }
     }
 
     override fun close() {
