@@ -2228,14 +2228,20 @@ class Controller:
             self.save(phase="container-dns-tls", container_run="verified")
             # Separate DNS and HTTPS/TLS inside the default-bridge container so a
             # failed probe records which layer failed before cleanup stops dockerd.
-            # Bound each wget attempt (-T 20) and allow a single retry only on
-            # transient transport/TLS EOF resets; certificate errors fail immediately.
+            # Bound each wget attempt (-T 20) and allow a single retry ONLY on
+            # explicit transient transport/TLS EOF resets; certificate/TLS alert
+            # errors and all other failures fail immediately without retry.
             net_probe = (
                 "if ! nslookup \"$1\" >/dev/null 2>&1; then exit 11; fi; "
                 "printf 'ORCHESTELLA_CONTAINER_DNS=verified\\n'; "
                 "if err=\"$(wget -T 20 -O /dev/null \"$2\" 2>&1)\"; then exit 0; fi; "
-                "case \"$err\" in "
-                "*[Cc]ertificate*|*CERTIFICATE*|*'verify failed'*|*VERIFY_FAILED*|*'hostname mismatch'*|*'bad cert'*) exit 12 ;; "
+                "err_lc=\"$(printf '%s' \"$err\" | LC_ALL=C tr 'A-Z' 'a-z')\"; "
+                "case \"$err_lc\" in "
+                "*certificate*|*'verify failed'*|*'hostname mismatch'*|*'bad cert'*|*x509*|*'unknown ca'*|*'tls'*'alert'*|*'ssl'*'alert'*) exit 12 ;; "
+                "esac; "
+                "case \"$err_lc\" in "
+                "*'unexpected eof'*|*'connection reset by peer'*|*'connection reset'*|*'broken pipe'*|*'short read'*) ;; "
+                "*) exit 12 ;; "
                 "esac; "
                 "sleep 1; "
                 "if ! wget -T 20 -O /dev/null \"$2\" >/dev/null 2>&1; then exit 12; fi"
