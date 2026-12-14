@@ -8,6 +8,7 @@ import '../../core/overlays/optical_overlays.dart';
 import '../../core/theme/optical_signature.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
+import '../instances/instance_catalog.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
 
@@ -245,9 +246,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 title: '导出实例备份',
                                 subtitle: active == null
                                     ? '暂无可导出的实例'
-                                    : active.status == InstanceStatus.stopped
-                                    ? '${active.name} · ZIP'
-                                    : '请先关闭 ${active.name}',
+                                    : () {
+                                        final activeLabel =
+                                            disambiguatedInstanceLabel(
+                                              active,
+                                              vm.snapshot?.instances ??
+                                                  const <InstanceSummary>[],
+                                            );
+                                        return active.status ==
+                                                InstanceStatus.stopped
+                                            ? '$activeLabel · ZIP'
+                                            : '请先关闭 $activeLabel';
+                                      }(),
                                 onTap: () async {
                                   if (active == null) {
                                     _showFeedback('暂无可导出的实例', isError: true);

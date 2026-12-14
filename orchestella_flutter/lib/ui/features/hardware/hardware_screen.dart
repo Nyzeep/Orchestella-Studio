@@ -12,6 +12,7 @@ import '../shared/storage_distribution.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
+import '../instances/instance_catalog.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
 
@@ -315,8 +316,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
   }
 
   Widget _diskQuotas(OpticalThemeData theme) {
+    final allInstances = widget.viewModel.snapshot!.instances;
     final disks =
-        widget.viewModel.snapshot!.instances.where((i) => i.diskGb > 0).toList()
+        allInstances.where((i) => i.diskGb > 0).toList()
           ..sort((a, b) => b.diskGb.compareTo(a.diskGb));
     final extras = disks.skip(3).fold<int>(0, (sum, disk) => sum + disk.diskGb);
     return Padding(
@@ -332,7 +334,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
           StorageDistribution(
             parts: [
               for (final disk in disks.take(3))
-                (label: disk.name, bytes: disk.diskGb << 30),
+                (
+                  label: disambiguatedInstanceLabel(disk, allInstances),
+                  bytes: disk.diskGb << 30,
+                ),
               if (extras > 0)
                 (label: '其余 ${disks.length - 3} 个', bytes: extras << 30),
             ],
@@ -758,7 +763,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 for (final inst in instances)
                   CatalogFilter(
                     key: ValueKey('pf_pick_instance_${inst.id}'),
-                    label: inst.name,
+                    label: disambiguatedInstanceLabel(inst, instances),
                     selected: inst.id == _selectedInstanceId,
                     onTap: () {
                       setState(() {
@@ -976,7 +981,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              inst.name,
+                              disambiguatedInstanceLabel(inst, instances),
                               style: Theme.of(context).textTheme.labelLarge
                                   ?.copyWith(color: theme.text),
                             ),

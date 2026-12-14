@@ -813,6 +813,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         : InstanceSwitcherSection(
             key: ValueKey(vm.activeInstance!.id),
             instances: vm.recentInstances,
+            allInstances: snap?.instances,
             onSelectInstance: _selectInstance,
             hasOtherInstances: (snap?.instances.length ?? 0) > 1,
             onClearRecent: vm.clearRecentHistory,

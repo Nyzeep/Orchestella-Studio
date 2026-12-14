@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/motion/optical_breathing_rim.dart';
+import 'package:orchestella_flutter/ui/features/instances/instance_catalog.dart';
 
 import '../helpers/workspace_finder.dart';
 import '../helpers/fake_workspace_bridge.dart';
@@ -378,6 +379,111 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(bridge.localEditorCalls, ['inst-ubuntu']);
+      },
+    );
+
+    testWidgets(
+      'duplicate instance names are disambiguated across hardware ports, tuning, and quotas',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final base = buildSampleSnapshot(reduceMotion: true);
+        final qemuDebian = InstanceSummary(
+          id: 'inst-deb-qemu',
+          name: 'Debian 13',
+          hostname: 'orchestella',
+          distroId: 'debian',
+          engineId: 'qemu',
+          engineLabel: 'QEMU 模拟',
+          status: InstanceStatus.running,
+          cpuCores: 4,
+          ramMb: 4096,
+          diskGb: 8,
+          canLaunch: false,
+          canStop: true,
+          canOpenTerminal: true,
+          canOpenDesktop: false,
+        );
+        final umlDebian = InstanceSummary(
+          id: 'inst-deb-uml',
+          name: 'Debian 13',
+          hostname: 'qauml',
+          distroId: 'debian',
+          engineId: 'uml',
+          engineLabel: 'UML 用户态内核',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        final sameHostSecond = InstanceSummary(
+          id: 'inst-deb-uml2',
+          name: 'Debian 13',
+          hostname: 'orchestella',
+          distroId: 'debian',
+          engineId: 'uml',
+          engineLabel: 'UML 用户态内核',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        expect(
+          disambiguatedInstanceLabel(qemuDebian, [qemuDebian, umlDebian]),
+          'Debian 13 · orchestella',
+        );
+        expect(
+          disambiguatedInstanceLabel(umlDebian, [qemuDebian, umlDebian]),
+          'Debian 13 · qauml',
+        );
+        expect(
+          disambiguatedInstanceLabel(qemuDebian, [qemuDebian, sameHostSecond]),
+          'Debian 13 · orchestella · QEMU 模拟',
+        );
+
+        final dupSnap = WorkspaceSnapshot(
+          version: base.version,
+          activeInstanceId: qemuDebian.id,
+          instances: [qemuDebian, umlDebian],
+          telemetry: base.telemetry,
+          theme: base.theme,
+          capabilities: base.capabilities,
+          recommendationLabel: base.recommendationLabel,
+          recommendationDetail: base.recommendationDetail,
+        );
+        final bridge = FakeWorkspaceBridgeService(initialSnapshot: dupSnap);
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+
+        // Recent switcher shows disambiguated duplicate label.
+        expect(find.text('Debian 13 · qauml'), findsOneWidget);
+
+        // Hardware -> Host disk quota + Ports picker + Tuning cards disambiguate both.
+        await tap(tester, workspaceTarget('dock_item_hardware'));
+        expect(find.textContaining('Debian 13 · orchestella'), findsWidgets);
+        expect(find.textContaining('Debian 13 · qauml'), findsWidgets);
+
+        await tap(tester, workspaceTarget('hardware_tab_ports'));
+        expect(
+          workspaceTarget('pf_pick_instance_inst-deb-qemu'),
+          findsOneWidget,
+        );
+        expect(workspaceTarget('pf_pick_instance_inst-deb-uml'), findsOneWidget);
+        expect(find.text('Debian 13 · orchestella'), findsWidgets);
+        expect(find.text('Debian 13 · qauml'), findsWidgets);
+
+        await tap(tester, workspaceTarget('hardware_tab_tuning'));
+        expect(find.text('Debian 13 · orchestella'), findsOneWidget);
+        expect(find.text('Debian 13 · qauml'), findsOneWidget);
       },
     );
   });
