@@ -10,6 +10,7 @@ import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
+import '../instances/instance_catalog.dart';
 import '../workstation/workstation_view_model.dart';
 import 'docker_engine_card.dart';
 
@@ -69,10 +70,25 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
     }
   }
 
+  String? _disambiguatedName(GuestFeaturesSnapshotData? data) {
+    if (data == null) return null;
+    final id = data.instanceId;
+    final instances = widget.viewModel.snapshot?.instances;
+    if (id != null && instances != null) {
+      for (final item in instances) {
+        if (item.id == id) {
+          return disambiguatedInstanceLabel(item, instances);
+        }
+      }
+    }
+    return data.instanceName;
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final data = _data;
+    final displayName = _disambiguatedName(data);
 
     return PopScope(
       canPop: false,
@@ -94,7 +110,7 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                   backKey: const ValueKey('guest_features_back_btn'),
                   onBack: widget.onClose,
                   title: '访客增强特性',
-                  subtitle: data?.instanceName,
+                  subtitle: displayName,
                 ),
                 Expanded(
                   child: _loading
@@ -126,7 +142,8 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                       key: ValueKey(data.instanceId),
                                       viewModel: widget.viewModel,
                                       instanceId: data.instanceId!,
-                                      instanceName: data.instanceName,
+                                      instanceName:
+                                          displayName ?? data.instanceName,
                                     ),
                                     const SizedBox(height: 12),
                                   ],

@@ -228,8 +228,12 @@ class _InstancesScreenState extends State<InstancesScreen> {
   Future<void> _confirmAndDelete(InstanceSummary item) async {
     if (item.status == InstanceStatus.running ||
         item.status == InstanceStatus.preparing) {
+      final label = disambiguatedInstanceLabel(
+        item,
+        widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[],
+      );
       setState(() {
-        _bannerMessage = '实例「${item.name}」正在运行，请先彻底关机后再删除。';
+        _bannerMessage = '实例「$label」正在运行，请先彻底关机后再删除。';
         _bannerIsError = true;
       });
       return;
@@ -309,13 +313,17 @@ class _InstancesScreenState extends State<InstancesScreen> {
       case 'select':
         final result = await widget.viewModel.selectInstance(item.id);
         if (!mounted) return;
+        final label = disambiguatedInstanceLabel(
+          item,
+          widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[],
+        );
         setState(() {
           _bannerIsError =
               result.status == CommandStatus.failed ||
               result.status == CommandStatus.rejected;
           _bannerMessage = _bannerIsError
               ? '未能切换实例，请刷新后重试。'
-              : '已将「${item.name}」设为当前焦点实例';
+              : '已将「$label」设为当前焦点实例';
         });
       case 'stop':
         final res = await widget.viewModel.stopInstanceById(item.id);
