@@ -78,6 +78,19 @@ class GuestInitCliTest(unittest.TestCase):
         self.assertLess(stage, mode)
         self.assertEqual(self.canonical.read_bytes(), generated)
 
+    def test_launcher_bytecode_warmup_hardens_pycache_and_runs_before_bridge_fd(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = self.resource.read_bytes()
+        warm = generated.index(b"python3 -E -S -c 'import sys; sys.path[0] = \"/usr/local/lib/orchestella\"; import profilectl'")
+        umask_pos = generated.index(b"umask 022", max(0, warm - 3500), warm)
+        cache_stat = generated.index(b"/usr/local/lib/orchestella/__pycache__", umask_pos, warm)
+        bridge_open = generated.index(b"exec 3<> /dev/droidlayer-bridge")
+        self.assertLess(umask_pos, cache_stat)
+        self.assertLess(cache_stat, warm)
+        self.assertLess(warm, bridge_open)
+        self.assertIn(b"exec python3 -E -S -c 'import sys; sys.path[0] = \"/usr/local/lib/orchestella\"; import profilectl; sys.exit(profilectl.main())'", generated)
+
     def test_check_rejects_resource_crlf_without_writes(self):
         self.resource.parent.mkdir(parents=True)
         payload = self.canonical.read_bytes().replace(b"\n", b"\r\n")

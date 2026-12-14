@@ -374,17 +374,26 @@ fast_docker_engine_status() {
     [ ! -L "$fast_identity_file" ] || return 1
 
     fast_is_uml=0
-    if [ -f "$fast_prov_file" ] && [ ! -L "$fast_prov_file" ]; then
-        while IFS= read -r fast_pline || [ -n "$fast_pline" ]; do
-            [ "$fast_pline" = "runtime=uml" ] && fast_is_uml=1
-        done < "$fast_prov_file"
-    fi
-
     fast_has_identity=0
     if [ -f "$fast_identity_file" ]; then
         fast_has_identity=1
-    elif [ -e "$fast_identity_file" ] || [ "$fast_is_uml" -ne 1 ]; then
+    elif [ -e "$fast_identity_file" ]; then
         return 1
+    else
+        if [ -f "$fast_prov_file" ] && [ ! -L "$fast_prov_file" ]; then
+            fast_prov_sz="$(wc -c < "$fast_prov_file" 2>/dev/null || printf 99999)"
+            fast_prov_sz="${fast_prov_sz#"${fast_prov_sz%%[! 	]*}"}"
+            case "$fast_prov_sz" in ''|*[!0-9]*) fast_prov_sz=99999 ;; esac
+            if [ "$fast_prov_sz" -le 4096 ]; then
+                while IFS= read -r fast_pline || [ -n "$fast_pline" ]; do
+                    case "$fast_pline" in
+                        runtime=uml) fast_is_uml=1 ;;
+                        runtime=*) fast_is_uml=0 ;;
+                    esac
+                done < "$fast_prov_file"
+            fi
+        fi
+        [ "$fast_is_uml" -eq 1 ] || return 1
     fi
 
     fast_has_state=0
@@ -465,7 +474,7 @@ fast_docker_engine_status() {
             fi
         } < "$fast_identity_file"
         case "$fast_user" in
-            root|''|?|*[!a-z0-9_-]*|[0-9-]*|?????????????????*) return 1 ;;
+            root|''|?|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*|[0123456789-]*|?????????????????*) return 1 ;;
         esac
         [ -f "$fast_passwd_file" ] && [ ! -L "$fast_passwd_file" ] || return 1
         if [ "$fast_is_test" -eq 0 ]; then
@@ -494,6 +503,10 @@ fast_docker_engine_status() {
     fast_awk_prog='
         function q(v) { return "\"" v "\"" }
         function unq(v) { return substr(v, 2, length(v) - 2) }
+        function is_plain_str(v) {
+            return length(v) >= 2 && substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"" && index(v, "\\") == 0
+        }
+        function is_hex(c) { return c ~ /^[0-9A-Fa-f]$/ }
         function set_kv(k, raw) {
             if (!(k in seen)) { seen[k] = 1; order[++norder] = k }
             vals[k] = raw
@@ -566,22 +579,88 @@ fast_docker_engine_status() {
             }
             return p
         }
-        function parse_str(s, p,   len, c, esc) {
+        function parse_str(s, p,   len, c, e, u) {
             len = length(s)
             if (substr(s, p, 1) != "\"") return -1
             p++
-            esc = 0
             while (p <= len) {
                 c = substr(s, p, 1)
-                if (c < " ") return -1
-                if (esc) { esc = 0; p++; continue }
-                if (c == "\\") { esc = 1; p++; continue }
+                if (c < " " || c > "~") return -1
+                if (c == "\\") {
+                    p++
+                    if (p > len) return -1
+                    e = substr(s, p, 1)
+                    if (e == "\"" || e == "\\" || e == "/" || e == "b" || e == "f" || e == "n" || e == "r" || e == "t") {
+                        p++
+                        continue
+                    }
+                    if (e == "u") {
+                        if (p + 4 > len) return -1
+                        for (u = 1; u <= 4; u++) {
+                            if (!is_hex(substr(s, p + u, 1))) return -1
+                        }
+                        p += 5
+                        continue
+                    }
+                    return -1
+                }
                 if (c == "\"") return p + 1
                 p++
             }
             return -1
         }
-        function parse_obj(s,   len, p, kstart, kend, k, vstart, vend, c, depth, in_s, esc, sub_s) {
+        function parse_num(s, p,   sub_s, endp, nxt) {
+            sub_s = substr(s, p)
+            if (!match(sub_s, /^-?(0|[1-9][0-9]*)(\.[0-9]+)?/)) return -1
+            endp = p + RLENGTH
+            nxt = substr(s, endp, 1)
+            if (nxt ~ /[0-9.eE+-]/) return -1
+            return endp
+        }
+        function parse_nested_obj(s, p, depth,   len, kend, c, vend) {
+            if (depth > 4) return -1
+            len = length(s)
+            if (substr(s, p, 1) != "{") return -1
+            p = skip_ws(s, p + 1)
+            if (substr(s, p, 1) == "}") return p + 1
+            while (p <= len) {
+                kend = parse_str(s, p)
+                if (kend < 0) return -1
+                p = skip_ws(s, kend)
+                if (substr(s, p, 1) != ":") return -1
+                p = skip_ws(s, p + 1)
+                c = substr(s, p, 1)
+                if (c == "\"") {
+                    vend = parse_str(s, p)
+                    if (vend < 0) return -1
+                    p = vend
+                } else if (c == "{") {
+                    vend = parse_nested_obj(s, p, depth + 1)
+                    if (vend < 0) return -1
+                    p = vend
+                } else if (substr(s, p, 4) == "true") {
+                    p += 4
+                } else if (substr(s, p, 5) == "false") {
+                    p += 5
+                } else if (substr(s, p, 4) == "null") {
+                    p += 4
+                } else {
+                    vend = parse_num(s, p)
+                    if (vend < 0) return -1
+                    p = vend
+                }
+                p = skip_ws(s, p)
+                c = substr(s, p, 1)
+                if (c == ",") {
+                    p = skip_ws(s, p + 1)
+                    continue
+                }
+                if (c == "}") return p + 1
+                return -1
+            }
+            return -1
+        }
+        function parse_obj(s,   len, p, kstart, kend, k, vstart, vend, c) {
             len = length(s)
             p = skip_ws(s, 1)
             if (substr(s, p, 1) != "{") return 0
@@ -607,22 +686,9 @@ fast_docker_engine_status() {
                     if (vend < 0) return 0
                     p = vend
                 } else if (c == "{") {
-                    depth = 1; in_s = 0; esc = 0; p++
-                    while (p <= len && depth > 0) {
-                        c = substr(s, p, 1)
-                        if (c < " ") return 0
-                        if (in_s) {
-                            if (esc) esc = 0
-                            else if (c == "\\") esc = 1
-                            else if (c == "\"") in_s = 0
-                        } else {
-                            if (c == "\"") in_s = 1
-                            else if (c == "{") depth++
-                            else if (c == "}") depth--
-                        }
-                        p++
-                    }
-                    if (depth != 0) return 0
+                    vend = parse_nested_obj(s, p, 1)
+                    if (vend < 0) return 0
+                    p = vend
                 } else if (substr(s, p, 4) == "true") {
                     p += 4
                 } else if (substr(s, p, 5) == "false") {
@@ -631,9 +697,9 @@ fast_docker_engine_status() {
                     if (k != "state_boot" && k != "verified_boot") return 0
                     p += 4
                 } else {
-                    sub_s = substr(s, p)
-                    if (!match(sub_s, /^-?[0-9]+(\.[0-9]+)?/)) return 0
-                    p += RLENGTH
+                    vend = parse_num(s, p)
+                    if (vend < 0) return 0
+                    p = vend
                 }
                 set_kv(k, substr(s, vstart, p - vstart))
                 p = skip_ws(s, p)
@@ -676,36 +742,39 @@ fast_docker_engine_status() {
             set_kv("job_active_verified", "true")
             set_kv("authenticationConfigured", "false")
             pub = emit_json(1)
-            if (length(pub) < 2 || length(pub) > 4096) exit 42
+            if (length(pub) < 2 || length(pub) >= 4096) exit 42
             return pub
         }
         BEGIN {
             if (is_test == 1) {
                 cur_boot = ""
                 if (fixture_file != "") {
+                    ftext = ""
                     while ((getline fline < fixture_file) > 0) {
-                        if (match(fline, /"identity_mode"[ \t]*:[ \t]*[0-9]+/)) {
-                            s = substr(fline, RSTART, RLENGTH)
-                            sub(/.*:/, "", s); gsub(/[ \t\r\n]/, "", s)
-                            if (s != "384") { close(fixture_file); exit 42 }
-                        }
-                        if (match(fline, /"groups"[ \t]*:[ \t]*\[[^]]*\]/)) {
-                            g = substr(fline, RSTART, RLENGTH)
-                            sub(/.*\[/, "", g); sub(/\].*/, "", g)
-                            n = split(g, arr, ",")
-                            for (i = 1; i <= n; i++) {
-                                gsub(/[ \t\r\n]/, "", arr[i])
-                                if (arr[i] == "0") { close(fixture_file); exit 42 }
-                            }
-                        }
-                        if (cur_boot == "" && match(fline, /"boot_id"[ \t]*:[ \t]*"[^"]*"/)) {
-                            s = substr(fline, RSTART, RLENGTH)
-                            sub(/.*:[ \t]*"/, "", s)
-                            sub(/"$/, "", s)
-                            cur_boot = s
-                        }
+                        ftext = ftext " " fline
+                        if (length(ftext) > 65536) { close(fixture_file); exit 42 }
                     }
                     close(fixture_file)
+                    if (match(ftext, /"identity_mode"[ \t]*:[ \t]*[0-9]+/)) {
+                        s = substr(ftext, RSTART, RLENGTH)
+                        sub(/.*:/, "", s); gsub(/[ \t\r\n]/, "", s)
+                        if (s != "384") exit 42
+                    }
+                    if (match(ftext, /"groups"[ \t]*:[ \t]*\[[^]]*\]/)) {
+                        g = substr(ftext, RSTART, RLENGTH)
+                        sub(/.*\[/, "", g); sub(/\].*/, "", g)
+                        n = split(g, arr, ",")
+                        for (i = 1; i <= n; i++) {
+                            gsub(/[ \t\r\n]/, "", arr[i])
+                            if (arr[i] == "0") exit 42
+                        }
+                    }
+                    if (match(ftext, /"boot_id"[ \t]*:[ \t]*"[^"]*"/)) {
+                        s = substr(ftext, RSTART, RLENGTH)
+                        sub(/.*:[ \t]*"/, "", s)
+                        sub(/"$/, "", s)
+                        cur_boot = s
+                    }
                 }
                 if (cur_boot == "") cur_boot = "synthetic-boot"
                 if (cur_boot !~ /^[A-Za-z0-9._-]+$/) exit 42
@@ -812,11 +881,14 @@ fast_docker_engine_status() {
 
             if (!parse_obj(st_raw)) exit 42
             if (!("profile" in vals) || vals["profile"] != q("docker-engine")) exit 42
-            if (!("state" in vals)) exit 42
+            if (!("state" in vals) || !is_plain_str(vals["state"])) exit 42
             st = unq(vals["state"])
             if (st != "planned" && st != "installing" && st != "installed" && st != "starting" && st != "ready" && st != "failed" && st != "cancelled") exit 42
             if (vals["installed"] != "true" && vals["installed"] != "false") exit 42
             apply_initial_defaults()
+            if (!is_plain_str(vals["phase"]) || !is_plain_str(vals["reason"])) exit 42
+            if (("state_boot" in vals) && vals["state_boot"] != "null" && !is_plain_str(vals["state_boot"])) exit 42
+            if (("verified_boot" in vals) && vals["verified_boot"] != "null" && !is_plain_str(vals["verified_boot"])) exit 42
 
             # Stale interrupted jobs or recovery lock cleanup fall through to Python.
             if ((st == "installing" || st == "starting") && job_running != 1) exit 42
@@ -825,6 +897,7 @@ fast_docker_engine_status() {
             if (st == "failed" && ph == "recovery-required" && job_running != 1 && lock_present == 1) exit 42
 
             inst = (vals["installed"] == "true")
+            if (st == "ready" && !inst) exit 42
             has_sb = (("state_boot" in vals) && vals["state_boot"] != "null")
             sb = has_sb ? unq(vals["state_boot"]) : ""
             has_vb = (("verified_boot" in vals) && vals["verified_boot"] != "null")
@@ -1094,7 +1167,7 @@ fast_docker_engine_status() {
         fast_race=1
     else
         fast_cur_raw=""
-        IFS= read -r fast_cur_raw < "$fast_state_file" || fast_race=1
+        IFS= read -r fast_cur_raw < "$fast_state_file" || [ -n "$fast_cur_raw" ] || fast_race=1
         [ "$fast_cur_raw" = "$fast_state_raw" ] || fast_race=1
     fi
 
@@ -1133,12 +1206,54 @@ if [ "${PYTHONDONTWRITEBYTECODE:-0}" != 1 ] \
         && [ -d /usr/local/lib/orchestella ] && [ ! -L /usr/local/lib/orchestella ] \
         && [ ! -L /usr/local/lib/orchestella/__pycache__ ] \
         && [ -f /usr/local/lib/orchestella/profilectl.py ] && [ ! -L /usr/local/lib/orchestella/profilectl.py ]; then
-    fast_lib_stat="$(stat -c '%u %a' /usr/local/lib/orchestella 2>/dev/null || true)"
-    fast_py_uid="$(stat -c '%u' /usr/local/lib/orchestella/profilectl.py 2>/dev/null || true)"
-    case "$fast_lib_stat:$fast_py_uid" in
-        '0 755:0'|'0 750:0'|'0 700:0')
-            exec python3 -S -c 'import sys; sys.path[0] = "/usr/local/lib/orchestella"; import profilectl; sys.exit(profilectl.main())' "$@"
-            ;;
-    esac
+    fast_trust_ok=1
+    fast_expect_cache=0
+    if [ -e /usr/local/lib/orchestella/__pycache__ ]; then
+        if [ -d /usr/local/lib/orchestella/__pycache__ ]; then
+            fast_expect_cache=1
+            fast_py_stats="$(stat -c '%u %a %F' /usr/local/lib/orchestella /usr/local/lib/orchestella/profilectl.py /usr/local/lib/orchestella/__pycache__ 2>/dev/null || true)"
+        else
+            fast_trust_ok=0
+            fast_py_stats=""
+        fi
+    else
+        fast_py_stats="$(stat -c '%u %a %F' /usr/local/lib/orchestella /usr/local/lib/orchestella/profilectl.py 2>/dev/null || true)"
+    fi
+    if [ "$fast_trust_ok" -eq 1 ]; then
+        fast_nl='
+'
+        case "$fast_py_stats" in
+            *"$fast_nl"*)
+                fast_s_dir="${fast_py_stats%%"$fast_nl"*}"
+                fast_s_rest="${fast_py_stats#*"$fast_nl"}"
+                fast_s_py="${fast_s_rest%%"$fast_nl"*}"
+                case "$fast_s_rest" in
+                    *"$fast_nl"*) fast_s_cache="${fast_s_rest#*"$fast_nl"}" ;;
+                    *) fast_s_cache="absent" ;;
+                esac
+                case "$fast_s_dir" in
+                    '0 755 directory'|'0 750 directory'|'0 700 directory') ;;
+                    *) fast_trust_ok=0 ;;
+                esac
+                case "$fast_s_py" in
+                    '0 755 regular file'|'0 750 regular file'|'0 700 regular file'|\
+                    '0 644 regular file'|'0 640 regular file'|'0 600 regular file') ;;
+                    *) fast_trust_ok=0 ;;
+                esac
+                if [ "$fast_expect_cache" -eq 1 ]; then
+                    case "$fast_s_cache" in
+                        '0 755 directory'|'0 750 directory'|'0 700 directory') ;;
+                        *) fast_trust_ok=0 ;;
+                    esac
+                else
+                    [ "$fast_s_cache" = absent ] || fast_trust_ok=0
+                fi
+                ;;
+            *) fast_trust_ok=0 ;;
+        esac
+    fi
+    if [ "$fast_trust_ok" -eq 1 ]; then
+        exec python3 -E -S -c 'import sys; sys.path[0] = "/usr/local/lib/orchestella"; import profilectl; sys.exit(profilectl.main())' "$@"
+    fi
 fi
 exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"

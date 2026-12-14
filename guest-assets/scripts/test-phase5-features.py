@@ -1678,6 +1678,173 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual(0, rc, disabled)
         self.assertEqual(py_before + 1, len(py_calls()))
 
+        # 11. Strict RFC 8259 JSON validation & contract parity fail-closed regressions.
+        corrupt_payloads = [
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"versions":{CORRUPT}}\n',
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"versions":{"a":"1",}}\n',
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"updated_at":00}\n',
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"updated_at":-01}\n',
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"reason":"\\x"}\n',
+        ]
+        for payload in corrupt_payloads:
+            with self.subTest(corrupt=payload.strip()):
+                state_file.write_text(payload, encoding="utf-8", newline="\n")
+                py_before = len(py_calls())
+                rc, bad = run_shell("status", "docker-engine")
+                self.assertNotEqual(0, rc, bad)
+                self.assertEqual("corrupt-state", bad["reason"])
+                self.assertEqual(py_before + 1, len(py_calls()))
+
+        # Non-ASCII strings must fall back to Python so emit() enforces ensure_ascii=True.
+        state_file.write_bytes(
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"reason":"中文"}\n'.encode("utf-8")
+        )
+        py_before = len(py_calls())
+        rc, non_ascii = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, non_ascii)
+        self.assertEqual("中文", non_ascii["reason"])
+        self.assertEqual(py_before + 1, len(py_calls()))
+
+        # MAX_LINE=4096 includes trailing newline: 4096-byte JSON must fall back to response-too-large.
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"reason":"X"}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        _, sample = run_shell("status", "docker-engine")
+        sample_len = len(json.dumps(sample, separators=(",", ":")).encode("utf-8"))
+        pad_4096 = 4096 - sample_len + 1
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false,"reason":"' + ("A" * pad_4096) + '"}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        py_before = len(py_calls())
+        rc, oversized = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, oversized)
+        self.assertEqual("response-too-large", oversized["reason"])
+        self.assertEqual(py_before + 1, len(py_calls()))
+
+        # Escaped control fields must never misclassify boot/phase or clobber failed state.
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"failed","installed":true,"reason":"container-network-failed","phase":"container-tls","state_boot":"synthetic-\\u0062oot"}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("inactive\ninactive\n", 3)
+        self.fixture(docker_probe_reply=["inactive\ninactive\n", 3])
+        py_before = len(py_calls())
+        rc, escaped_boot = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, escaped_boot)
+        self.assertEqual("failed", escaped_boot["state"])
+        self.assertEqual("container-tls", escaped_boot["phase"])
+        self.assertEqual(py_before + 1, len(py_calls()))
+
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"installed","installed":true,"reason":"none","phase":"stop\\u0070ed","state_boot":"synthetic-boot"}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("active\nactive\n", 0)
+        self.fixture(docker_probe_reply=["active\nactive\n", 0])
+        py_before = len(py_calls())
+        rc, escaped_phase = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, escaped_phase)
+        self.assertEqual("service-active", escaped_phase["phase"])
+        self.assertEqual(py_before + 1, len(py_calls()))
+
+        # state=ready with installed=false must still probe units via Python fallback.
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"ready","installed":false,"verified_boot":"synthetic-boot","state_boot":"synthetic-boot"}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("inactive\ninactive\n", 3)
+        self.fixture(docker_probe_reply=["inactive\ninactive\n", 3])
+        py_before = len(py_calls())
+        rc, ready_uninstalled = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, ready_uninstalled)
+        self.assertEqual("failed", ready_uninstalled["state"])
+        self.assertEqual("docker-daemon-unavailable", ready_uninstalled["reason"])
+        self.assertEqual(py_before + 1, len(py_calls()))
+
+        # Valid 1-line JSON without trailing newline transitions cleanly on the fast path.
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "ready", "installed": True,
+                "reason": "none", "phase": "docker-engine-verified",
+                "state_boot": "prior-boot", "verified_boot": "prior-boot",
+            }, separators=(",", ":")),
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("active\nactive\n", 0)
+        self.fixture(docker_probe_reply=["active\nactive\n", 0])
+        py_before = len(py_calls())
+        rc, no_nl = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, no_nl)
+        self.assertEqual(("installed", "service-active"), (no_nl["state"], no_nl["phase"]))
+        self.assertEqual(py_before, len(py_calls()))
+
+        # Multi-line fixture.json with root group 0 must fail closed to unsafe-ordinary-user.
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (self.root / "fixture.json").write_text(
+            '{\n  "identity_mode": 384,\n  "groups": [\n    0\n  ]\n}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        py_before = len(py_calls())
+        rc, bad_group = run_shell("status", "docker-engine")
+        self.assertNotEqual(0, rc, bad_group)
+        self.assertEqual("unsafe-ordinary-user", bad_group["reason"])
+        self.assertEqual(py_before + 1, len(py_calls()))
+        self.fixture(identity_mode=0o600, groups=[1000], docker_probe_reply=None)
+
+        # Oversized provision/state (>4096 bytes) must not bypass missing instance-user on non-UML.
+        id_file = self.root / "etc/orchestella/instance-user"
+        saved_id = id_file.read_bytes()
+        prov_file = self.root / "var/lib/orchestella/provision/state"
+        prov_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            id_file.unlink()
+            state_file.unlink(missing_ok=True)
+            prov_file.write_text("runtime=uml\n" + ("x=1\n" * 1200), encoding="utf-8", newline="\n")
+            py_before = len(py_calls())
+            rc, oversized_prov = run_shell("status", "docker-engine")
+            self.assertNotEqual(0, rc, oversized_prov)
+            self.assertEqual("ordinary-user-action-required", oversized_prov["reason"])
+            self.assertEqual(py_before + 1, len(py_calls()))
+        finally:
+            id_file.write_bytes(saved_id)
+            id_file.chmod(0o600)
+            prov_file.unlink(missing_ok=True)
+
+        # Hardened bytecode import path (-E -S) ignores poisoned PYTHONPATH and produces valid output.
+        poison_dir = self.root / "poison-pypath"
+        poison_dir.mkdir(exist_ok=True)
+        (poison_dir / "profilectl.py").write_text("raise RuntimeError('PYTHONPATH hijack')\n", encoding="utf-8", newline="\n")
+        lib_dir = self.root / "cached-lib"
+        lib_dir.mkdir(exist_ok=True)
+        shutil.copyfile(FEATURES / "profilectl.py", lib_dir / "profilectl.py")
+        shutil.copyfile(FEATURES / "inputs.json", lib_dir / "inputs.json")
+        py_import = subprocess.run(
+            [
+                sys.executable, "-E", "-S", "-c",
+                f'import sys; sys.path[0] = {str(lib_dir)!r}; import profilectl; sys.exit(profilectl.main())',
+                "--test-root", str(self.root), "--test-runner", str(FEATURES / "tests/fake-runner.py"),
+                "status", "docker-engine",
+            ],
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, "PYTHONPATH": str(poison_dir)},
+        )
+        self.assertEqual(0, py_import.returncode, py_import.stderr)
+        self.assertEqual("planned", json.loads(py_import.stdout)["state"])
+        self.assertTrue(any((lib_dir / "__pycache__").glob("profilectl.*.pyc")))
+
     def test_dw07_stale_command_lock_with_orphan_temp_and_corrupt_owner_recovers(self):
         features = self.root / "var/lib/orchestella/features"
         features.mkdir(parents=True, exist_ok=True)
