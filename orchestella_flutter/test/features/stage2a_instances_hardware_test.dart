@@ -450,6 +450,94 @@ void main() {
           'Debian 13 · orchestella · QEMU 模拟',
         );
 
+        // Shared name + host + engine + shared 8-char ID prefix must still stay unique.
+        final sameEnginePeerA = InstanceSummary(
+          id: 'inst-deb-00001-alpha',
+          name: 'Debian 13',
+          hostname: 'orchestella',
+          distroId: 'debian',
+          engineId: 'qemu',
+          engineLabel: 'QEMU 模拟',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        final sameEnginePeerB = InstanceSummary(
+          id: 'inst-deb-00002-bravo',
+          name: 'Debian 13',
+          hostname: 'orchestella',
+          distroId: 'debian',
+          engineId: 'qemu',
+          engineLabel: 'QEMU 模拟',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        final samePrefixAndSuffixA = InstanceSummary(
+          id: 'inst-deb-midA-shared99',
+          name: 'Debian 13',
+          hostname: 'orchestella',
+          distroId: 'debian',
+          engineId: 'qemu',
+          engineLabel: 'QEMU 模拟',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        final samePrefixAndSuffixB = InstanceSummary(
+          id: 'inst-deb-midB-shared99',
+          name: 'Debian 13',
+          hostname: 'orchestella',
+          distroId: 'debian',
+          engineId: 'qemu',
+          engineLabel: 'QEMU 模拟',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        final labelA = disambiguatedInstanceLabel(sameEnginePeerA, [
+          sameEnginePeerA,
+          sameEnginePeerB,
+        ]);
+        final labelB = disambiguatedInstanceLabel(sameEnginePeerB, [
+          sameEnginePeerA,
+          sameEnginePeerB,
+        ]);
+        expect(labelA, isNot(equals(labelB)));
+        expect(labelA, contains('01-alpha'));
+        expect(labelB, contains('02-bravo'));
+        final fullA = disambiguatedInstanceLabel(samePrefixAndSuffixA, [
+          samePrefixAndSuffixA,
+          samePrefixAndSuffixB,
+        ]);
+        final fullB = disambiguatedInstanceLabel(samePrefixAndSuffixB, [
+          samePrefixAndSuffixA,
+          samePrefixAndSuffixB,
+        ]);
+        expect(fullA, isNot(equals(fullB)));
+        expect(fullA, contains('inst-deb-midA-shared99'));
+        expect(fullB, contains('inst-deb-midB-shared99'));
+
         final dupSnap = WorkspaceSnapshot(
           version: base.version,
           activeInstanceId: qemuDebian.id,
@@ -484,6 +572,83 @@ void main() {
         await tap(tester, workspaceTarget('hardware_tab_tuning'));
         expect(find.text('Debian 13 · orchestella'), findsOneWidget);
         expect(find.text('Debian 13 · qauml'), findsOneWidget);
+
+        // Settings -> Guest Features header disambiguates duplicate instance name.
+        await tap(tester, workspaceTarget('dock_item_config'));
+        await tap(tester, workspaceTarget('settings_nav_guest_features'));
+        expect(find.text('Debian 13 · orchestella'), findsOneWidget);
+        await tap(tester, workspaceTarget('guest_features_back_btn'));
+      },
+    );
+
+    testWidgets(
+      'long disambiguated hostnames do not overflow at 320dp width and 2.0x text scale',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(320, 640));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final base = buildSampleSnapshot(reduceMotion: true);
+        final longA = InstanceSummary(
+          id: 'inst-long-a',
+          name: 'Debian 13',
+          hostname: 'very-long-production-build-node-arm64-alpha',
+          distroId: 'debian',
+          engineId: 'qemu',
+          engineLabel: 'QEMU 模拟',
+          status: InstanceStatus.running,
+          cpuCores: 4,
+          ramMb: 4096,
+          diskGb: 16,
+          canLaunch: false,
+          canStop: true,
+          canOpenTerminal: true,
+          canOpenDesktop: false,
+        );
+        final longB = InstanceSummary(
+          id: 'inst-long-b',
+          name: 'Debian 13',
+          hostname: 'very-long-isolated-qa-kernel-node-arm64-beta',
+          distroId: 'debian',
+          engineId: 'uml',
+          engineLabel: 'UML 用户态内核',
+          status: InstanceStatus.stopped,
+          cpuCores: 2,
+          ramMb: 2048,
+          diskGb: 8,
+          canLaunch: true,
+          canStop: false,
+          canOpenTerminal: false,
+          canOpenDesktop: false,
+        );
+        final snap = WorkspaceSnapshot(
+          version: base.version,
+          activeInstanceId: longA.id,
+          instances: [longA, longB],
+          telemetry: base.telemetry,
+          theme: base.theme,
+          capabilities: base.capabilities,
+          recommendationLabel: base.recommendationLabel,
+          recommendationDetail: base.recommendationDetail,
+        );
+        final bridge = FakeWorkspaceBridgeService(initialSnapshot: snap);
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              textScaler: TextScaler.linear(2.0),
+            ),
+            child: OrchestellaFlutterApp(bridgeService: bridge),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        await tap(tester, workspaceTarget('dock_item_hardware'));
+        expect(tester.takeException(), isNull);
+        await tap(tester, workspaceTarget('hardware_tab_ports'));
+        expect(tester.takeException(), isNull);
+        await tap(tester, workspaceTarget('hardware_tab_tuning'));
+        expect(tester.takeException(), isNull);
       },
     );
   });

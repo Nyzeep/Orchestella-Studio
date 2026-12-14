@@ -2,6 +2,25 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 
 enum InstanceFilter { all, running, stopped, abnormal }
 
+String _shortUniqueId(String id, Iterable<InstanceSummary> peers) {
+  if (id.length <= 8) return id;
+  final prefix = id.substring(0, 8);
+  final prefixLower = prefix.toLowerCase();
+  final prefixCollision = peers.any((p) {
+    final other = p.id.length > 8 ? p.id.substring(0, 8) : p.id;
+    return other.toLowerCase() == prefixLower;
+  });
+  if (!prefixCollision) return prefix;
+  final suffix = id.substring(id.length - 8);
+  final suffixLower = suffix.toLowerCase();
+  final suffixCollision = peers.any((p) {
+    final other = p.id.length > 8 ? p.id.substring(p.id.length - 8) : p.id;
+    return other.toLowerCase() == suffixLower;
+  });
+  if (!suffixCollision) return '…$suffix';
+  return id;
+}
+
 /// Returns a compact, unique label for [item] when another instance in [all]
 /// shares the same trimmed case-insensitive name.
 String disambiguatedInstanceLabel(
@@ -38,7 +57,7 @@ String disambiguatedInstanceLabel(
           : '${item.name} · $engine';
     }
   }
-  final shortId = item.id.length > 8 ? item.id.substring(0, 8) : item.id;
+  final shortId = _shortUniqueId(item.id, peers);
   return host.isNotEmpty
       ? '${item.name} · $host · $shortId'
       : '${item.name} · $shortId';
