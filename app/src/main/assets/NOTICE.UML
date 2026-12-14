@@ -133,6 +133,12 @@ host-side PTY allocation, control-pipe wiring, process-group reaping, and
 passt frame-pumping for standalone UML launches, and is distributed under
 this project's root LICENSE (GPL-3.0-or-later).
 
+The separate terminal_pty_guest executable supplies additional guest PTYs
+for UML and QEMU. Its first-party source guest-assets/agent/terminal-pty.c
+is distributed under the same project license. It is built with the Android
+NDK (static arm64); see notices/terminal-pty/NOTICE.txt and
+notices/terminal-pty/NOTICE.toolchain.txt in the APK for the NDK notices.
+
 liborchestella_uml_shm.so is this project's own JNI read-only mmap/seqlock
 bridge for UML shared-memory display frames, compiled from
 app/src/main/cpp/uml_shm_jni.cpp (via app/src/main/cpp/CMakeLists.txt with

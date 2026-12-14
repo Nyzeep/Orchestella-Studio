@@ -116,6 +116,10 @@ class Checker:
 UML_SOURCE_FIELDS = {'build_entrypoint': 'research/uml-fastboot/build-fast.sh', 'stub_16k_recipe': 'research/uml-kernel-build/build-stub-16k.sh', 'base_defconfig': 'research/uml-kernel-build/defconfigs/linux-bionic.config', 'fast_defconfig': 'research/uml-fastboot/defconfig-fast', 'fast_defconfig_fragment': 'research/uml-fastboot/defconfig-fast.fragment', 'elf_16kb_check_script': 'research/uml-kernel-build/check-16kb-kernel.sh', 'initramfs_init_script': 'research/uml-fastboot/initramfs/init', 'initramfs_launcher_script': 'research/uml-fastboot/initramfs/um-command.sh', 'uml_pty_jni_source': 'app/src/main/cpp/uml_pty_jni.cpp', 'uml_pty_jni_cmake': 'app/src/main/cpp/CMakeLists.txt', 'uml_shm_jni_source': 'app/src/main/cpp/uml_shm_jni.cpp', 'uml_shm_jni_cmake': 'app/src/main/cpp/CMakeLists.txt'}
 
 
+# The guest PTY is built separately from the JNI PTY; both source receipts
+# must match the raw bytes, without changing the historical binary pins.
+UML_SOURCE_FIELDS["terminal_pty_guest_source"] = "guest-assets/agent/terminal-pty.c"
+
 # In the pinned notice/Java registry these SHA-256 fields occur in stable order.
 # A new manifest shape requires review instead of silently skipping an unknown pin.
 NOTICE_PIN_SEQUENCE = (
