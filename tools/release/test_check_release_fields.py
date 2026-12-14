@@ -50,6 +50,21 @@ class CheckReleaseFieldsTest(unittest.TestCase):
             errors = gate.check(root)
             self.assertTrue(any("signReleaseFullpkg" in e for e in errors), errors)
 
+    def test_rejects_missing_v4_verify_or_signing_cache_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._copy_repo_files(Path(tmp))
+            gradle = root / "app/build.gradle.kts"
+            text = gradle.read_text(encoding="utf-8")
+            gradle.write_text(
+                text.replace('"--v4-signature-file"', '"--removed-v4-flag"').replace(
+                    "outputs.upToDateWhen { false }", ""
+                ),
+                encoding="utf-8",
+            )
+            errors = gate.check(root)
+            self.assertTrue(any("--v4-signature-file" in e for e in errors), errors)
+            self.assertTrue(any("UP-TO-DATE" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
