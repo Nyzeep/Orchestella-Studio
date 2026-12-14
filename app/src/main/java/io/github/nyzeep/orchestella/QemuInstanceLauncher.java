@@ -676,6 +676,13 @@ public final class QemuInstanceLauncher {
             controlLifecycle.installClientForTest(client);
         }
 
+        /** Test seam: attach a secondary PTY hub directly to verify teardown under lock contention. */
+        void installSecondaryForTest(TerminalPtyHub hub) {
+            synchronized (terminalLock) {
+                secondary = hub;
+            }
+        }
+
         /**
          * Test seam: the raw cached control client without lazy creation, so
          * tests can assert that a rejected recovery keeps the cache instead of
