@@ -44,6 +44,8 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
                 return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
             git("init", "-q")
+            # Working-tree conversion must not alter bytes in a source bundle.
+            (root / ".gitattributes").write_bytes(b"*.c text eol=crlf\n")
             git("add", ".")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
                 "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={work / 'hooks'}",
@@ -70,6 +72,7 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
                     for member in archive
                 }
             index_name = "CORRESPONDING-SOURCE-INDEX.json"
+            self.assertEqual(b"committed source\n", contents[source_path][1])
             for replacement in (b"altered source\n", None):
                 with self.subTest(replacement=replacement):
                     adjusted = dict(contents)
