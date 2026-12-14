@@ -70,6 +70,11 @@ static int create(struct slot *s, const unsigned char *id, struct winsize *size)
         /* forkpty has detached the serial port and given us a controlling PTY.
          * Only this guest's normal owner console identity; never run host text. */
         close(ack[0]);
+        /* The non-interactive guest launcher starts this helper with '&'.
+         * POSIX shells ignore INT/QUIT there, and exec preserves SIG_IGN.
+         * A fresh foreground PTY must not silently inherit that policy. */
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
 #ifndef PTY_TEST

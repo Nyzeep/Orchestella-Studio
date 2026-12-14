@@ -32,7 +32,10 @@ class TerminalPtyTest(unittest.TestCase):
         exe = Path(tmp.name) / "terminal-pty"
         subprocess.run(["cc", "-DPTY_TEST", "-Wall", "-Wextra", "-Werror", "-O2",
                         str(SOURCE), "-o", str(exe), "-lutil"], check=True)
-        self.server = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        # A POSIX async launcher (`helper &`) starts with SIGINT/SIGQUIT
+        # ignored. Make the regression reproducible even in a foreground test.
+        self.server = subprocess.Popen(["/bin/sh", "-c", 'trap "" INT QUIT; exec "$0"', str(exe)],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        bufsize=0, cwd=tmp.name,
                                        env={"PATH": "/usr/bin:/bin", "HOME": tmp.name, "PS1": "PTY> "})
         self.addCleanup(self.shutdown)
@@ -113,6 +116,21 @@ class TerminalPtyTest(unittest.TestCase):
         self.start(A)
         self.send(CREATE, A, size(80, 25))
         self.server.wait(timeout=4)
+
+    def test_control_c_interrupts_only_its_foreground_process_group(self):
+        self.start(A)
+        self.start(B)
+        self.send(DATA, B, b"read value; echo kept-$value\r")
+        self.send(DATA, A, b"sh -c 'echo foreground-\"\"ready; exec sleep 9'\r")
+        self.until(DATA, A, b"foreground-ready\r\n")
+        self.text[A].clear()
+        self.send(DATA, A, b"\x03")
+        self.until(DATA, A, b"PTY> ")
+        self.send(DATA, A, b"echo status-$?\r")
+        self.until(DATA, A, b"status-130")
+        self.send(DATA, B, b"beta\r")
+        self.until(DATA, B, b"kept-beta")
+        self.assertNotIn(b"^C", self.text[B])
 
     def test_oversized_payload_is_rejected_without_waiting_for_its_body(self):
         self.server.stdin.write(frame(DATA, A)[:-4] + struct.pack(">I", 4097))
