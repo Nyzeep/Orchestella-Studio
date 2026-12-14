@@ -531,6 +531,8 @@ android {
                 // pVM lane is reachable, which is exactly the lane a signed
                 // release is meant to ship. v4 also keeps a local idsig for
                 // sideload verification.
+                enableV1Signing = false
+                enableV2Signing = true
                 enableV3Signing = true
                 enableV4Signing = true
             }
@@ -572,6 +574,7 @@ android {
             }
         }
         release {
+            buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "false")
             buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", "false")
             buildConfigField("boolean", "UML_BUNDLED_GPU_BACKEND", "false")
             isMinifyEnabled = false
@@ -689,10 +692,9 @@ android {
 // stored, content bytes reconciled against the staged sources and the APK's
 // own PVM-COMPILER-MANIFEST) → zipalign -P 16 → apksigner re-sign (debug key;
 // the rewrite invalidates AGP's signature by construction) → apksigner verify.
-// The channel copy (renameChannelApk) ships the final APK, not AGP's raw
-// output. Release wiring lands with the release pipeline's single-package
-// adoption: the same chain instantiated over the release APK and the release
-// keystore — it is deliberately not registered for release in this round.
+// The channel copy (renameChannelApk) ships the final debug/QA APK, and
+// packageOrchestellaRelease ships the repacked, 16 KB aligned, v2+v3+v4 signed
+// release full-package APK without mutating bytes after signing.
 val pvmCompilerLibDirParam: String? = providers.gradleProperty("orchestella.pvmCompiler.libDir")
     .orNull
     ?.trim()
@@ -888,6 +890,174 @@ if (pvmRepackEnabled) {
     if (buildChannel == "release") {
         tasks.matching { it.name == "assembleDebug" }.configureEach {
             finalizedBy(verifyFullpkgSignature)
+        }
+    }
+
+    // Formal release pVM repack chain: rewrite the five pVM payload entries to
+    // STORED, 16 KB page-align BEFORE signing, sign with the explicit release
+    // keystore (v2/v3/v4, no v1), and verify both alignment and signature on
+    // the final APK without mutating bytes after signing.
+    val releaseFullpkgDir = layout.buildDirectory.dir("outputs/apk/release-fullpkg")
+    val releaseApkFile = layout.buildDirectory.file("outputs/apk/release/app-release.apk")
+    val releaseStoredApkFile = releaseFullpkgDir.map { it.file("app-release-stored.apk") }
+    val releaseAlignedApkFile = releaseFullpkgDir.map { it.file("app-release-aligned.apk") }
+    val releaseFullpkgApkFile = releaseFullpkgDir.map { it.file("app-release-fullpkg.apk") }
+    val releaseIdsigFile = releaseFullpkgDir.map { it.file("app-release-fullpkg.apk.idsig") }
+
+    val repackReleasePvmPayloadStore = tasks.register<Exec>("repackReleasePvmPayloadStore") {
+        group = "verification"
+        description = "Rewrites the five staged pVM payload entries in the release APK to STORED with byte reconciliation."
+        dependsOn("assembleRelease")
+        workingDir(rootProject.projectDir)
+        inputs.file(releaseApkFile)
+        inputs.dir(payloadRootDir)
+        inputs.dir(compilerRootDir)
+        outputs.file(releaseStoredApkFile)
+        commandLine(
+            pythonExecutable,
+            "tools/release/repack_pvm_payload.py",
+            "--apk", releaseApkFile.get().asFile.absolutePath,
+            "--output", releaseStoredApkFile.get().asFile.absolutePath,
+            "--payload-lib-dir", payloadRootDir.absolutePath,
+            "--compiler-lib-dir", compilerRootDir.absolutePath,
+        )
+    }
+
+    val zipalignReleaseFullpkg = tasks.register<Exec>("zipalignReleaseFullpkg") {
+        group = "verification"
+        description = "16 KB page-aligns the repacked release full-package APK before signing."
+        dependsOn(repackReleasePvmPayloadStore)
+        inputs.file(releaseStoredApkFile)
+        outputs.file(releaseAlignedApkFile)
+        doFirst {
+            val zipalign = zipalignTool
+                ?: throw GradleException(
+                    "zipalignReleaseFullpkg: zipalign not found under " +
+                        (repackSdkDir?.resolve(buildToolsRelative)?.absolutePath ?: "ANDROID_HOME") +
+                        " — set ANDROID_HOME (or sdk.dir in local.properties)")
+            commandLine(
+                zipalign.absolutePath,
+                "-f", "-P", "16", "4",
+                releaseStoredApkFile.get().asFile.absolutePath,
+                releaseAlignedApkFile.get().asFile.absolutePath,
+            )
+        }
+    }
+
+    val verifyReleaseAlignedBeforeSign = tasks.register<Exec>("verifyReleaseAlignedBeforeSign") {
+        group = "verification"
+        description = "Verifies all five pVM payload entries are STORED and 16 KB aligned before release signing."
+        dependsOn(zipalignReleaseFullpkg)
+        workingDir(rootProject.projectDir)
+        inputs.file(releaseAlignedApkFile)
+        outputs.file(releaseFullpkgDir.map { it.file("aligned-before-sign.flag") })
+        commandLine(
+            pythonExecutable,
+            "tools/release/repack_pvm_payload.py",
+            "--verify-aligned",
+            "--apk", releaseAlignedApkFile.get().asFile.absolutePath,
+        )
+        doLast {
+            releaseFullpkgDir.get().asFile.resolve("aligned-before-sign.flag").writeText("ok\n")
+        }
+    }
+
+    val signReleaseFullpkg = tasks.register<Exec>("signReleaseFullpkg") {
+        group = "verification"
+        description = "Signs the 16 KB aligned release full-package APK (v2+v3+v4, explicit release keystore)."
+        dependsOn(verifyReleaseAlignedBeforeSign, "validateReleaseSigning")
+        inputs.file(releaseAlignedApkFile)
+        outputs.file(releaseFullpkgApkFile)
+        outputs.file(releaseIdsigFile)
+        doFirst {
+            val apksigner = apksignerTool
+                ?: throw GradleException(
+                    "signReleaseFullpkg: apksigner not found under " +
+                        (repackSdkDir?.resolve(buildToolsRelative)?.absolutePath ?: "ANDROID_HOME") +
+                        " — set ANDROID_HOME (or sdk.dir in local.properties)")
+            val storeFile = signingStoreFileProperty?.let { file(it) }
+                ?: throw GradleException("signReleaseFullpkg: release keystore property is missing")
+            if (!storeFile.isFile) {
+                throw GradleException("signReleaseFullpkg: release keystore not found: $storeFile")
+            }
+            val storePass = signingStorePasswordProperty
+                ?: throw GradleException("signReleaseFullpkg: release storePassword property is missing")
+            val alias = signingKeyAliasProperty
+                ?: throw GradleException("signReleaseFullpkg: release keyAlias property is missing")
+            val keyPass = signingKeyPasswordProperty
+                ?: throw GradleException("signReleaseFullpkg: release keyPassword property is missing")
+            environment("ORCHESTELLA_RELEASE_STORE_PASS", storePass)
+            environment("ORCHESTELLA_RELEASE_KEY_PASS", keyPass)
+            val args = mutableListOf<String>()
+            if (isWindowsHost && apksigner.name.endsWith(".bat")) {
+                args += listOf("cmd", "/c")
+            }
+            args += listOf(
+                apksigner.absolutePath, "sign",
+                "--ks", storeFile.absolutePath,
+                "--ks-pass", "env:ORCHESTELLA_RELEASE_STORE_PASS",
+                "--ks-key-alias", alias,
+                "--key-pass", "env:ORCHESTELLA_RELEASE_KEY_PASS",
+                "--v1-signing-enabled", "false",
+                "--v2-signing-enabled", "true",
+                "--v3-signing-enabled", "true",
+                "--v4-signing-enabled", "true",
+                "--out", releaseFullpkgApkFile.get().asFile.absolutePath,
+                releaseAlignedApkFile.get().asFile.absolutePath,
+            )
+            commandLine(*args.toTypedArray())
+        }
+    }
+
+    val verifyReleaseFullpkgAligned = tasks.register<Exec>("verifyReleaseFullpkgAligned") {
+        group = "verification"
+        description = "Re-verifies pVM STORED and 16 KB alignment on the signed release full-package APK (read-only)."
+        dependsOn(signReleaseFullpkg)
+        workingDir(rootProject.projectDir)
+        inputs.file(releaseFullpkgApkFile)
+        outputs.file(releaseFullpkgDir.map { it.file("aligned-after-sign.flag") })
+        commandLine(
+            pythonExecutable,
+            "tools/release/repack_pvm_payload.py",
+            "--verify-aligned",
+            "--apk", releaseFullpkgApkFile.get().asFile.absolutePath,
+        )
+        doLast {
+            releaseFullpkgDir.get().asFile.resolve("aligned-after-sign.flag").writeText("ok\n")
+        }
+    }
+
+    val verifyReleaseFullpkgSignature = tasks.register<Exec>("verifyReleaseFullpkgSignature") {
+        group = "verification"
+        description = "Verifies the signed release full-package APK signature chain without modifying the APK."
+        dependsOn(verifyReleaseFullpkgAligned)
+        inputs.file(releaseFullpkgApkFile)
+        outputs.file(releaseFullpkgDir.map { it.file("signature-verified.flag") })
+        doLast {
+            releaseFullpkgDir.get().asFile.resolve("signature-verified.flag").writeText("ok\n")
+        }
+        doFirst {
+            val apksigner = apksignerTool
+                ?: throw GradleException(
+                    "verifyReleaseFullpkgSignature: apksigner not found under " +
+                        (repackSdkDir?.resolve(buildToolsRelative)?.absolutePath ?: "ANDROID_HOME") +
+                        " — set ANDROID_HOME (or sdk.dir in local.properties)")
+            val args = mutableListOf<String>()
+            if (isWindowsHost && apksigner.name.endsWith(".bat")) {
+                args += listOf("cmd", "/c")
+            }
+            args += listOf(
+                apksigner.absolutePath, "verify",
+                "--verbose", "--print-certs",
+                releaseFullpkgApkFile.get().asFile.absolutePath,
+            )
+            commandLine(*args.toTypedArray())
+        }
+    }
+
+    if (buildChannel == "release") {
+        tasks.matching { it.name == "assembleRelease" }.configureEach {
+            finalizedBy(verifyReleaseFullpkgSignature)
         }
     }
 }
@@ -2098,10 +2268,15 @@ androidComponents {
 }
 
 tasks.register<Copy>("packageOrchestellaRelease") {
-    dependsOn("assembleRelease")
-    from(layout.buildDirectory.dir("outputs/apk/release"))
+    if (pvmRepackEnabled) {
+        dependsOn("verifyReleaseFullpkgSignature")
+        from(layout.buildDirectory.file("outputs/apk/release-fullpkg/app-release-fullpkg.apk"))
+    } else {
+        dependsOn("assembleRelease")
+        from(layout.buildDirectory.dir("outputs/apk/release"))
+        include("*.apk")
+    }
     into(rootProject.layout.buildDirectory.dir("release"))
-    include("*.apk")
     rename { "Orchestella-Studio-v${android.defaultConfig.versionName}-release.apk" }
 }
 
