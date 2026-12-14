@@ -967,8 +967,17 @@ if (pvmRepackEnabled) {
         description = "Signs the 16 KB aligned release full-package APK (v2+v3+v4, explicit release keystore)."
         dependsOn(verifyReleaseAlignedBeforeSign, "validateReleaseSigning")
         inputs.file(releaseAlignedApkFile)
+        inputs.property("signingStoreFile", signingStoreFileProperty ?: "")
+        inputs.property("signingKeyAlias", signingKeyAliasProperty ?: "")
+        signingStoreFileProperty?.let { path ->
+            val ks = file(path)
+            if (ks.isFile) {
+                inputs.file(ks)
+            }
+        }
         outputs.file(releaseFullpkgApkFile)
         outputs.file(releaseIdsigFile)
+        outputs.upToDateWhen { false }
         doFirst {
             val apksigner = apksignerTool
                 ?: throw GradleException(
@@ -1032,7 +1041,9 @@ if (pvmRepackEnabled) {
         description = "Verifies the signed release full-package APK signature chain without modifying the APK."
         dependsOn(verifyReleaseFullpkgAligned)
         inputs.file(releaseFullpkgApkFile)
+        inputs.file(releaseIdsigFile)
         outputs.file(releaseFullpkgDir.map { it.file("signature-verified.flag") })
+        outputs.upToDateWhen { false }
         doLast {
             releaseFullpkgDir.get().asFile.resolve("signature-verified.flag").writeText("ok\n")
         }
@@ -1049,6 +1060,7 @@ if (pvmRepackEnabled) {
             args += listOf(
                 apksigner.absolutePath, "verify",
                 "--verbose", "--print-certs",
+                "--v4-signature-file", releaseIdsigFile.get().asFile.absolutePath,
                 releaseFullpkgApkFile.get().asFile.absolutePath,
             )
             commandLine(*args.toTypedArray())

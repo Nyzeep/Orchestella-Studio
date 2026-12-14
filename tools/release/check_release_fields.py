@@ -103,6 +103,14 @@ def check(root: Path) -> list[str]:
     ):
         if required_task not in build:
             errors.append(f"app/build.gradle.kts is missing release pVM repack task '{required_task}'")
+    if '"--v4-signature-file"' not in build:
+        errors.append(
+            "verifyReleaseFullpkgSignature must pass --v4-signature-file to verify the generated v4 .idsig"
+        )
+    if 'inputs.property("signingStoreFile"' not in build or "outputs.upToDateWhen { false }" not in build:
+        errors.append(
+            "signReleaseFullpkg must track signing inputs and disable stale UP-TO-DATE caching"
+        )
 
     workflow = root / ".github/workflows/release.yml"
     if not workflow.is_file():
