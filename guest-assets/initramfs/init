@@ -298,6 +298,25 @@ if [ -x /run/orchestella-pty ]; then
     ) </dev/null >/dev/null 2>&1 &
 fi
 
+# Warm profilectl.py bytecode asynchronously on boot so the first mutating
+# guest-feature command (install/start/stop) avoids cold compilation inside
+# guest-agent's 2-3 s deadline without delaying startup or holding bridge fds.
+if [ -d /usr/local/lib/orchestella ] && [ ! -L /usr/local/lib/orchestella ] \
+        && [ ! -L /usr/local/lib/orchestella/__pycache__ ] \
+        && [ -f /usr/local/lib/orchestella/profilectl.py ] \
+        && [ ! -L /usr/local/lib/orchestella/profilectl.py ] \
+        && command -v python3 >/dev/null 2>&1; then
+    (
+        lib_stat="$(stat -c '%u %a' /usr/local/lib/orchestella 2>/dev/null || true)"
+        py_uid="$(stat -c '%u' /usr/local/lib/orchestella/profilectl.py 2>/dev/null || true)"
+        case "$lib_stat:$py_uid" in
+            '0 755:0'|'0 750:0'|'0 700:0')
+                python3 -S -c 'import sys; sys.path[0] = "/usr/local/lib/orchestella"; import profilectl' || true
+                ;;
+        esac
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 # AVF data plane (Ticket 37): the vsock ports in the cmdline switch the agent
 # to serving mode — the VM may only listen, the owner app connects. The 9p
 # rendezvous connection feeds a trans=fd mount handled inside the agent.
@@ -1052,7 +1071,7 @@ ORCHESTELLA_TERMINAL_HOOK_EOF
 
 install_guest_optional_features() {
     mkdir -p "$1/usr/local/lib/orchestella" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.next" <<'ORCHESTELLA_FEATURE_A928998704926EE7' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.next" <<'ORCHESTELLA_FEATURE_B296E92D8A828A8F' || return 1
 #!/bin/sh
 # Root-owned entry point. The coordinator embeds this payload and signed python3.
 set -eu
@@ -1383,6 +1402,800 @@ if [ "${1:-}" = resize ] && [ "${2:-}" = desktop-labwc ] && [ "$#" -eq 5 ] \
     fi
 fi
 
+# Lightweight POSIX status fast path for docker-engine (2 forks for active/non-probe
+# reads, 3 forks for steady-state service reads — stays well inside guest-agent's 2-3 s
+# integer-second deadline while preserving identity, lock, race and state contracts).
+fast_docker_engine_status() {
+    fast_root=""
+    fast_is_test=0
+    if [ -n "${ORCHESTELLA_PROFILECTL_TEST_ROOT:-}" ] \
+            && [ -f "${ORCHESTELLA_PROFILECTL_TEST_ROOT}/.orchestella-profile-test-root" ]; then
+        fast_root="$ORCHESTELLA_PROFILECTL_TEST_ROOT"
+        fast_is_test=1
+    fi
+    fast_state_dir="${fast_root}/var/lib/orchestella/features"
+    fast_state_file="${fast_state_dir}/docker-engine.json"
+    fast_identity_file="${fast_root}/etc/orchestella/instance-user"
+    fast_prov_file="${fast_root}/var/lib/orchestella/provision/state"
+    fast_passwd_file="${fast_root}/etc/passwd"
+    fast_cmd_lock="${fast_state_dir}/command.lock"
+    fast_install_lock="${fast_state_dir}/install.lock"
+    fast_nl='
+'
+
+    # Real guest requires root euid=0 and strict root-owned directory/file permissions.
+    if [ "$fast_is_test" -eq 0 ]; then
+        fast_euid=""
+        if [ -r /proc/self/status ]; then
+            while IFS= read -r fast_sline; do
+                case "$fast_sline" in
+                    Uid:*)
+                        set -- $fast_sline
+                        fast_euid="${3:-}"
+                        break
+                        ;;
+                esac
+            done < /proc/self/status
+        fi
+        [ "$fast_euid" = 0 ] || return 1
+    fi
+
+    # State directory must exist and be safe; defer lock contention or symlinks to Python.
+    [ -d "$fast_state_dir" ] && [ ! -L "$fast_state_dir" ] || return 1
+    [ ! -e "$fast_cmd_lock" ] && [ ! -L "$fast_cmd_lock" ] || return 1
+    [ ! -L "$fast_install_lock" ] || return 1
+    [ ! -L "$fast_state_file" ] || return 1
+    [ ! -L "$fast_identity_file" ] || return 1
+
+    fast_is_uml=0
+    if [ -f "$fast_prov_file" ] && [ ! -L "$fast_prov_file" ]; then
+        while IFS= read -r fast_pline || [ -n "$fast_pline" ]; do
+            [ "$fast_pline" = "runtime=uml" ] && fast_is_uml=1
+        done < "$fast_prov_file"
+    fi
+
+    fast_has_identity=0
+    if [ -f "$fast_identity_file" ]; then
+        fast_has_identity=1
+    elif [ -e "$fast_identity_file" ] || [ "$fast_is_uml" -ne 1 ]; then
+        return 1
+    fi
+
+    fast_has_state=0
+    if [ -f "$fast_state_file" ]; then
+        fast_has_state=1
+    elif [ -e "$fast_state_file" ]; then
+        return 1
+    fi
+
+    fast_install_lock_present=0
+    fast_owner_file="${fast_install_lock}/owner.json"
+    if [ -e "$fast_install_lock" ]; then
+        [ -d "$fast_install_lock" ] || return 1
+        [ -f "$fast_owner_file" ] && [ ! -L "$fast_owner_file" ] || return 1
+        fast_install_lock_present=1
+    fi
+
+    # Fork #1 (real guest only): single stat across directory, identity, and state file.
+    if [ "$fast_is_test" -eq 0 ]; then
+        set -- "$fast_state_dir"
+        [ "$fast_has_identity" -eq 1 ] && set -- "$@" "$fast_identity_file"
+        [ "$fast_has_state" -eq 1 ] && set -- "$@" "$fast_state_file"
+        fast_stats="$(stat -c '%u %a %s %F' "$@" 2>/dev/null || true)"
+        [ -n "$fast_stats" ] || return 1
+        fast_stat_dir="${fast_stats%%"$fast_nl"*}"
+        case "$fast_stat_dir" in
+            "0 700 "[0-9]*" directory") ;;
+            *) return 1 ;;
+        esac
+        case "$fast_stats" in
+            *"$fast_nl"*) fast_rest="${fast_stats#*"$fast_nl"}" ;;
+            *) fast_rest="" ;;
+        esac
+        if [ "$fast_has_identity" -eq 1 ]; then
+            [ -n "$fast_rest" ] || return 1
+            fast_stat_id="${fast_rest%%"$fast_nl"*}"
+            case "$fast_rest" in
+                *"$fast_nl"*) fast_rest="${fast_rest#*"$fast_nl"}" ;;
+                *) fast_rest="" ;;
+            esac
+            case "$fast_stat_id" in
+                "0 600 "[0-9]*" regular file")
+                    fast_id_size="${fast_stat_id#0 600 }"
+                    fast_id_size="${fast_id_size% regular file}"
+                    case "$fast_id_size" in ''|*[!0-9]*) return 1 ;; esac
+                    [ "$fast_id_size" -ge 2 ] && [ "$fast_id_size" -le 17 ] || return 1
+                    ;;
+                *) return 1 ;;
+            esac
+        fi
+        if [ "$fast_has_state" -eq 1 ]; then
+            [ -n "$fast_rest" ] || return 1
+            fast_stat_st="${fast_rest%%"$fast_nl"*}"
+            case "$fast_rest" in
+                *"$fast_nl"*) return 1 ;;
+            esac
+            case "$fast_stat_st" in
+                "0 "[0-7]"00 "[0-9]*" regular file")
+                    fast_st_size="${fast_stat_st#0 ?00 }"
+                    fast_st_size="${fast_st_size% regular file}"
+                    case "$fast_st_size" in ''|*[!0-9]*) return 1 ;; esac
+                    [ "$fast_st_size" -le 65536 ] || return 1
+                    ;;
+                *) return 1 ;;
+            esac
+        else
+            [ -z "$fast_rest" ] || return 1
+        fi
+    fi
+
+    fast_user=""
+    if [ "$fast_has_identity" -eq 1 ]; then
+        fast_extra_line=""
+        {
+            IFS= read -r fast_user || [ -n "$fast_user" ] || return 1
+            if IFS= read -r fast_extra_line || [ -n "$fast_extra_line" ]; then
+                return 1
+            fi
+        } < "$fast_identity_file"
+        case "$fast_user" in
+            root|''|?|*[!a-z0-9_-]*|[0-9-]*|?????????????????*) return 1 ;;
+        esac
+        [ -f "$fast_passwd_file" ] && [ ! -L "$fast_passwd_file" ] || return 1
+        if [ "$fast_is_test" -eq 0 ]; then
+            [ -f /etc/group ] && [ ! -L /etc/group ] || return 1
+        fi
+    fi
+
+    fast_boot_id=""
+    fast_proc_boot_id=""
+    if [ "$fast_is_test" -eq 1 ]; then
+        if [ -r "${fast_root}/proc/sys/kernel/random/boot_id" ]; then
+            IFS= read -r fast_proc_boot_id < "${fast_root}/proc/sys/kernel/random/boot_id" || [ -n "$fast_proc_boot_id" ] || fast_proc_boot_id=""
+        elif [ -r /proc/sys/kernel/random/boot_id ]; then
+            IFS= read -r fast_proc_boot_id < /proc/sys/kernel/random/boot_id || [ -n "$fast_proc_boot_id" ] || fast_proc_boot_id=""
+        fi
+    elif [ -r /proc/sys/kernel/random/boot_id ]; then
+        IFS= read -r fast_boot_id < /proc/sys/kernel/random/boot_id || [ -n "$fast_boot_id" ] || fast_boot_id=""
+        fast_proc_boot_id="$fast_boot_id"
+        case "$fast_boot_id" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    else
+        return 1
+    fi
+
+    # Strict POSIX awk handler: verifies passwd/group/fixture, checks live install.lock owner,
+    # parses docker-engine.json, and emits EMIT, PROBE <expected_up> <pub>, or WRITE/NOWRITE.
+    fast_awk_prog='
+        function q(v) { return "\"" v "\"" }
+        function unq(v) { return substr(v, 2, length(v) - 2) }
+        function set_kv(k, raw) {
+            if (!(k in seen)) { seen[k] = 1; order[++norder] = k }
+            vals[k] = raw
+        }
+        function set_default(k, raw) {
+            if (!(k in seen)) set_kv(k, raw)
+        }
+        function docker_reset() {
+            set_kv("docker_daemon", q("unverified"))
+            set_kv("docker_seccomp", q("unverified"))
+            set_kv("docker_storage", q("unverified"))
+            set_kv("docker_cgroup", q("unverified"))
+            set_kv("container_info", q("unverified"))
+            set_kv("container_run", q("unverified"))
+            set_kv("container_dns", q("unverified"))
+            set_kv("container_tls", q("unverified"))
+            set_kv("container_volume", q("unverified"))
+            set_kv("container_port", q("unverified"))
+        }
+        function desktop_reset() {
+            set_kv("renderer", q("none"))
+            set_kv("compositor_renderer", q("none"))
+            set_kv("gl_version", q(""))
+            set_kv("vk_api_version", q(""))
+            set_kv("hardware_accelerated", "false")
+            set_kv("fallback_reason", q(""))
+            set_kv("compositor_fallback_reason", q(""))
+            set_kv("blender_gl43_supported", "false")
+            set_kv("blender_vk12_supported", "false")
+        }
+        function apply_initial_defaults() {
+            set_default("version", "1")
+            set_default("profile", q("docker-engine"))
+            set_default("state", q("planned"))
+            set_default("installed", "false")
+            set_default("reason", q("none"))
+            set_default("phase", q("none"))
+            set_default("generation", q("none"))
+            set_default("job_id", q("none"))
+            set_default("capture", q("unverified"))
+            set_default("protocols", q("unverified"))
+            set_default("health", q("unverified"))
+            set_default("container_info", q("unverified"))
+            set_default("container_run", q("unverified"))
+            set_default("docker_cli", q("unverified"))
+            set_default("docker_daemon", q("unverified"))
+            set_default("docker_seccomp", q("unverified"))
+            set_default("docker_storage", q("unverified"))
+            set_default("docker_cgroup", q("unverified"))
+            set_default("audio_relay", q("unverified"))
+            set_default("audio_relay_reason", q("none"))
+            set_default("renderer", q("none"))
+            set_default("compositor_renderer", q("none"))
+            set_default("gl_version", q(""))
+            set_default("vk_api_version", q(""))
+            set_default("hardware_accelerated", "false")
+            set_default("fallback_reason", q(""))
+            set_default("compositor_fallback_reason", q(""))
+            set_default("blender_gl43_supported", "false")
+            set_default("blender_vk12_supported", "false")
+            set_default("transport", q("none"))
+            set_default("units_version", "0")
+            set_default("updated_at", "0")
+        }
+        function skip_ws(s, p,   c) {
+            while (p <= length(s)) {
+                c = substr(s, p, 1)
+                if (c != " " && c != "\t") break
+                p++
+            }
+            return p
+        }
+        function parse_str(s, p,   len, c, esc) {
+            len = length(s)
+            if (substr(s, p, 1) != "\"") return -1
+            p++
+            esc = 0
+            while (p <= len) {
+                c = substr(s, p, 1)
+                if (c < " ") return -1
+                if (esc) { esc = 0; p++; continue }
+                if (c == "\\") { esc = 1; p++; continue }
+                if (c == "\"") return p + 1
+                p++
+            }
+            return -1
+        }
+        function parse_obj(s,   len, p, kstart, kend, k, vstart, vend, c, depth, in_s, esc, sub_s) {
+            len = length(s)
+            p = skip_ws(s, 1)
+            if (substr(s, p, 1) != "{") return 0
+            p = skip_ws(s, p + 1)
+            if (substr(s, p, 1) == "}") {
+                p = skip_ws(s, p + 1)
+                return p > len
+            }
+            while (p <= len) {
+                if (substr(s, p, 1) != "\"") return 0
+                kstart = p + 1
+                kend = parse_str(s, p)
+                if (kend < 0) return 0
+                k = substr(s, kstart, kend - kstart - 1)
+                if (k == "" || index(k, "\\") > 0 || (k in seen)) return 0
+                p = skip_ws(s, kend)
+                if (substr(s, p, 1) != ":") return 0
+                p = skip_ws(s, p + 1)
+                vstart = p
+                c = substr(s, p, 1)
+                if (c == "\"") {
+                    vend = parse_str(s, p)
+                    if (vend < 0) return 0
+                    p = vend
+                } else if (c == "{") {
+                    depth = 1; in_s = 0; esc = 0; p++
+                    while (p <= len && depth > 0) {
+                        c = substr(s, p, 1)
+                        if (c < " ") return 0
+                        if (in_s) {
+                            if (esc) esc = 0
+                            else if (c == "\\") esc = 1
+                            else if (c == "\"") in_s = 0
+                        } else {
+                            if (c == "\"") in_s = 1
+                            else if (c == "{") depth++
+                            else if (c == "}") depth--
+                        }
+                        p++
+                    }
+                    if (depth != 0) return 0
+                } else if (substr(s, p, 4) == "true") {
+                    p += 4
+                } else if (substr(s, p, 5) == "false") {
+                    p += 5
+                } else if (substr(s, p, 4) == "null") {
+                    if (k != "state_boot" && k != "verified_boot") return 0
+                    p += 4
+                } else {
+                    sub_s = substr(s, p)
+                    if (!match(sub_s, /^-?[0-9]+(\.[0-9]+)?/)) return 0
+                    p += RLENGTH
+                }
+                set_kv(k, substr(s, vstart, p - vstart))
+                p = skip_ws(s, p)
+                c = substr(s, p, 1)
+                if (c == ",") {
+                    p = skip_ws(s, p + 1)
+                    continue
+                }
+                if (c == "}") {
+                    p = skip_ws(s, p + 1)
+                    return p > len
+                }
+                return 0
+            }
+            return 0
+        }
+        function emit_json(is_public,   i, k, out, first, raw) {
+            out = "{"
+            first = 1
+            for (i = 1; i <= norder; i++) {
+                k = order[i]
+                if (!(k in vals)) continue
+                if (is_public && (k == "pid" || k == "process_identity" || k == "operation" || k == "config_sha256" || k == "resize_width" || k == "resize_height" || k == "resize_scale" || k == "state_boot")) continue
+                raw = vals[k]
+                if (raw == "null") {
+                    if (is_public) return ""
+                }
+                if (!first) out = out ","
+                out = out "\"" k "\":" raw
+                first = 0
+            }
+            out = out "}"
+            return out
+        }
+        function emit_public(   exposed_val, pub) {
+            exposed_val = (("guest_relay" in vals) && vals["guest_relay"] == "true") ? "true" : "false"
+            set_kv("input", "{\"keyboard\":false,\"unicodeText\":false,\"pointer\":false}")
+            set_kv("exposed", exposed_val)
+            set_kv("job_active", job_running == 1 ? "true" : "false")
+            set_kv("job_active_verified", "true")
+            set_kv("authenticationConfigured", "false")
+            pub = emit_json(1)
+            if (length(pub) < 2 || length(pub) > 4096) exit 42
+            return pub
+        }
+        BEGIN {
+            if (is_test == 1) {
+                cur_boot = ""
+                if (fixture_file != "") {
+                    while ((getline fline < fixture_file) > 0) {
+                        if (match(fline, /"identity_mode"[ \t]*:[ \t]*[0-9]+/)) {
+                            s = substr(fline, RSTART, RLENGTH)
+                            sub(/.*:/, "", s); gsub(/[ \t\r\n]/, "", s)
+                            if (s != "384") { close(fixture_file); exit 42 }
+                        }
+                        if (match(fline, /"groups"[ \t]*:[ \t]*\[[^]]*\]/)) {
+                            g = substr(fline, RSTART, RLENGTH)
+                            sub(/.*\[/, "", g); sub(/\].*/, "", g)
+                            n = split(g, arr, ",")
+                            for (i = 1; i <= n; i++) {
+                                gsub(/[ \t\r\n]/, "", arr[i])
+                                if (arr[i] == "0") { close(fixture_file); exit 42 }
+                            }
+                        }
+                        if (cur_boot == "" && match(fline, /"boot_id"[ \t]*:[ \t]*"[^"]*"/)) {
+                            s = substr(fline, RSTART, RLENGTH)
+                            sub(/.*:[ \t]*"/, "", s)
+                            sub(/"$/, "", s)
+                            cur_boot = s
+                        }
+                    }
+                    close(fixture_file)
+                }
+                if (cur_boot == "") cur_boot = "synthetic-boot"
+                if (cur_boot !~ /^[A-Za-z0-9._-]+$/) exit 42
+            }
+
+            if (has_identity == 1) {
+                found_user = 0
+                while ((rc_p = (getline pline < passwd_file)) > 0) {
+                    nf = split(pline, pf, ":")
+                    if (pf[1] == user) {
+                        if (nf != 7) { close(passwd_file); exit 42 }
+                        if (pf[3] !~ /^[0-9]+$/ || pf[4] !~ /^[0-9]+$/) { close(passwd_file); exit 42 }
+                        uid = pf[3] + 0; gid = pf[4] + 0
+                        if (uid < 1000 || uid == 65534 || gid <= 0 || gid == 65534) { close(passwd_file); exit 42 }
+                        if (pf[6] != "/home/" user) { close(passwd_file); exit 42 }
+                        if (pf[7] != "/bin/bash" && pf[7] != "/bin/sh" && pf[7] != "/usr/bin/bash") { close(passwd_file); exit 42 }
+                        found_user = 1
+                        break
+                    }
+                }
+                close(passwd_file)
+                if (rc_p < 0 || !found_user) exit 42
+
+                if (is_test == 0) {
+                    seen_grp = 0
+                    while ((rc_g = (getline gline < "/etc/group")) > 0) {
+                        seen_grp++
+                        gnf = split(gline, gf, ":")
+                        if (gnf >= 4 && gf[3] ~ /^[0-9]+$/ && (gf[3] + 0) == 0 && gf[4] != "") {
+                            nm = split(gf[4], gm, ",")
+                            for (mi = 1; mi <= nm; mi++) {
+                                if (gm[mi] == user) { close("/etc/group"); exit 42 }
+                            }
+                        }
+                    }
+                    close("/etc/group")
+                    if (rc_g < 0 || seen_grp == 0) exit 42
+                }
+            }
+
+            job_running = 0
+            if (lock_present == 1) {
+                if (proc_boot_id == "") exit 42
+                n_ow = 0; ow_line = ""
+                while ((rc_o = (getline oline < owner_file)) > 0) {
+                    n_ow++
+                    if (n_ow > 1) { close(owner_file); exit 42 }
+                    ow_line = oline
+                }
+                close(owner_file)
+                if (rc_o < 0 || n_ow != 1) exit 42
+                pid = ""; ident = ""
+                if (match(ow_line, /"pid"[ \t]*:[ \t]*[0-9]+/)) {
+                    pid = substr(ow_line, RSTART, RLENGTH)
+                    sub(/.*:[ \t]*/, "", pid)
+                }
+                if (match(ow_line, /"identity"[ \t]*:[ \t]*"[^"]*"/)) {
+                    ident = substr(ow_line, RSTART, RLENGTH)
+                    sub(/.*:[ \t]*"/, "", ident)
+                    sub(/"$/, "", ident)
+                }
+                if (pid == "" || pid + 0 <= 0 || ident == "") exit 42
+                pstat = ""
+                if (is_test == 1) {
+                    cand = root_prefix "/proc/" pid "/stat"
+                    if ((getline psline < cand) > 0) pstat = psline
+                    close(cand)
+                }
+                if (pstat == "") {
+                    cand = "/proc/" pid "/stat"
+                    if ((getline psline < cand) > 0) pstat = psline
+                    close(cand)
+                }
+                if (pstat != "") {
+                    idx = 0
+                    for (i = length(pstat); i >= 1; i--) {
+                        if (substr(pstat, i, 1) == ")") { idx = i; break }
+                    }
+                    if (idx > 0) {
+                        rest = substr(pstat, idx + 1)
+                        n_ps = split(rest, psf, /[ \t\r\n]+/)
+                        j = (psf[1] == "" ? 2 : 1)
+                        if (n_ps >= j + 19 && psf[j] != "Z" && (proc_boot_id ":" psf[j + 19]) == ident) {
+                            job_running = 1
+                        }
+                    }
+                }
+            }
+
+            if (has_state == 0) {
+                if (lock_present == 1) exit 42
+                print "EMIT {\"version\":1,\"profile\":\"docker-engine\",\"state\":\"planned\",\"installed\":false,\"reason\":\"none\",\"phase\":\"none\",\"generation\":\"none\",\"job_id\":\"none\",\"capture\":\"unverified\",\"protocols\":\"unverified\",\"health\":\"unverified\",\"container_info\":\"unverified\",\"container_run\":\"unverified\",\"docker_cli\":\"unverified\",\"docker_daemon\":\"unverified\",\"docker_seccomp\":\"unverified\",\"docker_storage\":\"unverified\",\"docker_cgroup\":\"unverified\",\"audio_relay\":\"unverified\",\"audio_relay_reason\":\"none\",\"renderer\":\"none\",\"compositor_renderer\":\"none\",\"gl_version\":\"\",\"vk_api_version\":\"\",\"hardware_accelerated\":false,\"fallback_reason\":\"\",\"compositor_fallback_reason\":\"\",\"blender_gl43_supported\":false,\"blender_vk12_supported\":false,\"transport\":\"none\",\"units_version\":0,\"updated_at\":0,\"input\":{\"keyboard\":false,\"unicodeText\":false,\"pointer\":false},\"exposed\":false,\"job_active\":false,\"job_active_verified\":true,\"authenticationConfigured\":false}"
+                exit 0
+            }
+
+            n_st = 0; st_raw = ""
+            while ((rc_st = (getline stline < state_file)) > 0) {
+                n_st++
+                if (n_st > 1) { close(state_file); exit 42 }
+                st_raw = stline
+            }
+            close(state_file)
+            if (rc_st < 0 || n_st != 1 || length(st_raw) > 65536) exit 42
+
+            if (!parse_obj(st_raw)) exit 42
+            if (!("profile" in vals) || vals["profile"] != q("docker-engine")) exit 42
+            if (!("state" in vals)) exit 42
+            st = unq(vals["state"])
+            if (st != "planned" && st != "installing" && st != "installed" && st != "starting" && st != "ready" && st != "failed" && st != "cancelled") exit 42
+            if (vals["installed"] != "true" && vals["installed"] != "false") exit 42
+            apply_initial_defaults()
+
+            # Stale interrupted jobs or recovery lock cleanup fall through to Python.
+            if ((st == "installing" || st == "starting") && job_running != 1) exit 42
+            ph = unq(vals["phase"])
+            rs = unq(vals["reason"])
+            if (st == "failed" && ph == "recovery-required" && job_running != 1 && lock_present == 1) exit 42
+
+            inst = (vals["installed"] == "true")
+            has_sb = (("state_boot" in vals) && vals["state_boot"] != "null")
+            sb = has_sb ? unq(vals["state_boot"]) : ""
+            has_vb = (("verified_boot" in vals) && vals["verified_boot"] != "null")
+            vb = has_vb ? unq(vals["verified_boot"]) : ""
+
+            changed = 0
+            if (st == "ready" && vb != cur_boot) {
+                set_kv("state", q("installed"))
+                set_kv("phase", q("stopped"))
+                set_kv("reason", q("restart-required"))
+                set_kv("generation", q("none"))
+                set_kv("health", q("unverified"))
+                set_kv("capture", q("unverified"))
+                set_kv("authenticationConfigured", "false")
+                set_kv("guest_relay", "false")
+                set_kv("audio_relay", q("unverified"))
+                set_kv("audio_relay_reason", q("none"))
+                set_kv("state_boot", q(cur_boot))
+                docker_reset()
+                desktop_reset()
+                st = "installed"; ph = "stopped"; rs = "restart-required"; has_sb = 1; sb = cur_boot
+                changed = 1
+            }
+            if ((st == "failed" || st == "cancelled") && inst && job_running != 1 && has_sb && sb != cur_boot) {
+                set_kv("state", q("installed"))
+                set_kv("phase", q("stopped"))
+                set_kv("reason", q("none"))
+                set_kv("generation", q("none"))
+                set_kv("state_boot", q(cur_boot))
+                docker_reset()
+                st = "installed"; ph = "stopped"; rs = "none"; sb = cur_boot
+                changed = 1
+            }
+
+            need_probe = 0
+            expected_up = -1
+            if (inst && job_running != 1) {
+                if (st == "failed" && (rs == "docker-daemon-unavailable" || rs == "containerd-start-failed" || rs == "service-not-active" || !has_sb)) {
+                    need_probe = 1
+                    if (!changed) expected_up = 0
+                } else if (st == "installed" && (ph == "complete" || ph == "stopped" || ph == "service-active" || ph == "docker-engine-verified")) {
+                    need_probe = 1
+                    if (!changed) {
+                        if (ph == "service-active") expected_up = 1
+                        else if (ph == "stopped" || ph == "complete") expected_up = 0
+                    }
+                } else if (st == "ready") {
+                    need_probe = 1
+                    if (!changed) expected_up = 1
+                }
+            }
+
+            if (mode == "inspect") {
+                if (changed && job_running == 1) exit 42
+                if (need_probe == 0 && changed == 0) {
+                    print "EMIT " emit_public()
+                } else if (expected_up >= 0) {
+                    print "PROBE " expected_up " " emit_public()
+                } else {
+                    print "PROBE -1"
+                }
+                exit 0
+            }
+
+            # mode == "apply" with validated units_up (0 or 1).
+            if (inst && job_running != 1) {
+                if (st == "failed" && (rs == "docker-daemon-unavailable" || rs == "containerd-start-failed" || rs == "service-not-active" || !has_sb)) {
+                    if (units_up == 1) {
+                        set_kv("state", q("installed"))
+                        set_kv("phase", q("service-active"))
+                        set_kv("reason", q("none"))
+                        set_kv("generation", q("none"))
+                        docker_reset()
+                        changed = 1
+                    }
+                } else if (st == "installed" && (ph == "complete" || ph == "stopped" || ph == "service-active" || ph == "docker-engine-verified")) {
+                    target_ph = (units_up == 1) ? "service-active" : (ph == "complete" ? "complete" : "stopped")
+                    if (ph != target_ph) {
+                        set_kv("phase", q(target_ph))
+                        changed = 1
+                    }
+                } else if (st == "ready") {
+                    if (units_up != 1) {
+                        set_kv("state", q("failed"))
+                        set_kv("reason", q("docker-daemon-unavailable"))
+                        set_kv("health", q("unverified"))
+                        set_kv("capture", q("unverified"))
+                        docker_reset()
+                        changed = 1
+                    }
+                }
+            }
+
+            if (changed) {
+                set_kv("state_boot", q(cur_boot))
+                set_kv("updated_at", now_ts)
+                disk = emit_json(0)
+                if (length(disk) < 2 || length(disk) > 65536) exit 42
+                print "WRITE " disk
+            } else {
+                print "NOWRITE"
+            }
+            print emit_public()
+            exit 0
+        }
+    '
+
+    fast_fixture_file=""
+    [ "$fast_is_test" -eq 1 ] && [ -f "${fast_root}/fixture.json" ] && fast_fixture_file="${fast_root}/fixture.json"
+
+    # Fork #2: single awk validates passwd/group/fixture, checks live job, parses state, pre-emits JSON.
+    fast_inspect="$(LC_ALL=C awk \
+        -v mode=inspect \
+        -v is_test="$fast_is_test" \
+        -v root_prefix="$fast_root" \
+        -v fixture_file="$fast_fixture_file" \
+        -v has_identity="$fast_has_identity" \
+        -v user="$fast_user" \
+        -v passwd_file="$fast_passwd_file" \
+        -v lock_present="$fast_install_lock_present" \
+        -v owner_file="$fast_owner_file" \
+        -v proc_boot_id="$fast_proc_boot_id" \
+        -v cur_boot="$fast_boot_id" \
+        -v has_state="$fast_has_state" \
+        -v state_file="$fast_state_file" \
+        "$fast_awk_prog" 2>/dev/null || true)"
+    case "$fast_inspect" in
+        'EMIT {'*'}')
+            printf '%s\n' "${fast_inspect#EMIT }"
+            exit 0
+            ;;
+        'PROBE 0 {'*'}'|'PROBE 1 {'*'}')
+            fast_probe_rest="${fast_inspect#PROBE }"
+            fast_expected_up="${fast_probe_rest%% *}"
+            fast_pre_pub="${fast_probe_rest#* }"
+            ;;
+        'PROBE -1')
+            fast_expected_up=-1
+            fast_pre_pub=""
+            ;;
+        *) return 1 ;;
+    esac
+
+    # Capture original line before unlocked systemctl probe for TOCTOU verification on write.
+    fast_state_raw=""
+    IFS= read -r fast_state_raw < "$fast_state_file" || [ -n "$fast_state_raw" ] || return 1
+
+    # Fork #3: single systemctl call; validate exact 2 lines & exit code in pure POSIX sh (0 extra forks).
+    fast_systemctl="systemctl"
+    if [ "$fast_is_test" -eq 1 ]; then
+        if [ -x "${fast_root}/usr/bin/systemctl" ]; then
+            fast_systemctl="${fast_root}/usr/bin/systemctl"
+        else
+            return 1
+        fi
+    fi
+    fast_svc_rc=0
+    fast_svc_raw="$({ fast_r=0; "$fast_systemctl" is-active containerd.service docker.service 2>/dev/null || fast_r=$?; printf 'X'; exit "$fast_r"; })" || fast_svc_rc=$?
+    case "$fast_svc_rc" in 0|3) ;; *) return 1 ;; esac
+    case "$fast_svc_raw" in *X) ;; *) return 1 ;; esac
+    fast_svc_body="${fast_svc_raw%X}"
+    case "$fast_svc_body" in
+        *"$fast_nl") fast_svc_body="${fast_svc_body%"$fast_nl"}" ;;
+        *) return 1 ;;
+    esac
+    case "$fast_svc_body" in
+        *"$fast_nl"*)
+            fast_s1="${fast_svc_body%%"$fast_nl"*}"
+            fast_s2="${fast_svc_body#*"$fast_nl"}"
+            ;;
+        *) return 1 ;;
+    esac
+    case "$fast_s2" in
+        *"$fast_nl"*) return 1 ;;
+    esac
+    fast_any_a=0
+    fast_all_a=1
+    for fast_st in "$fast_s1" "$fast_s2"; do
+        case "$fast_st" in
+            active) fast_any_a=1 ;;
+            inactive|failed|activating|deactivating|maintenance) fast_all_a=0 ;;
+            *) return 1 ;;
+        esac
+    done
+    if [ "$fast_svc_rc" -eq 0 ]; then
+        [ "$fast_any_a" -eq 1 ] || return 1
+    else
+        [ "$fast_any_a" -eq 0 ] || return 1
+    fi
+    fast_units_up="$fast_all_a"
+
+    # Steady-state short-circuit: when services match persisted state, emit pre-rendered JSON directly.
+    if [ "$fast_expected_up" = "$fast_units_up" ] && [ -n "$fast_pre_pub" ]; then
+        printf '%s\n' "$fast_pre_pub"
+        exit 0
+    fi
+
+    # State-transition path (reboot reconcile or daemon state change): compute updated disk JSON & write under lock.
+    fast_now="$(date +%s 2>/dev/null || printf '0')"
+    case "$fast_now" in ''|*[!0-9]*) fast_now=0 ;; esac
+    fast_applied="$(LC_ALL=C awk \
+        -v mode=apply \
+        -v is_test="$fast_is_test" \
+        -v root_prefix="$fast_root" \
+        -v fixture_file="$fast_fixture_file" \
+        -v has_identity="$fast_has_identity" \
+        -v user="$fast_user" \
+        -v passwd_file="$fast_passwd_file" \
+        -v lock_present="$fast_install_lock_present" \
+        -v owner_file="$fast_owner_file" \
+        -v proc_boot_id="$fast_proc_boot_id" \
+        -v cur_boot="$fast_boot_id" \
+        -v has_state="$fast_has_state" \
+        -v state_file="$fast_state_file" \
+        -v units_up="$fast_units_up" \
+        -v now_ts="$fast_now" \
+        "$fast_awk_prog" 2>/dev/null || true)"
+    case "$fast_applied" in
+        *"$fast_nl"*) ;;
+        *) return 1 ;;
+    esac
+
+    fast_line1="${fast_applied%%"$fast_nl"*}"
+    fast_pub="${fast_applied#*"$fast_nl"}"
+    case "$fast_pub" in
+        '{'*'}') ;;
+        *) return 1 ;;
+    esac
+
+    if [ "$fast_line1" = NOWRITE ]; then
+        printf '%s\n' "$fast_pub"
+        exit 0
+    fi
+
+    case "$fast_line1" in
+        'WRITE {'*'}') fast_disk_json="${fast_line1#WRITE }" ;;
+        *) return 1 ;;
+    esac
+
+    # Acquire command.lock and verify no concurrent mutation raced the unlocked systemctl probe.
+    if ! (umask 077 && mkdir "$fast_cmd_lock" 2>/dev/null); then
+        return 1
+    fi
+    trap 'rm -f "${fast_cmd_lock}/owner.json" 2>/dev/null || true; rmdir "$fast_cmd_lock" 2>/dev/null || true' EXIT INT TERM
+    if [ -n "$fast_proc_boot_id" ] && [ -r "/proc/$$/stat" ]; then
+        fast_self_ident="$(LC_ALL=C awk -v b="$fast_proc_boot_id" '
+            {
+                idx = 0
+                for (i = length($0); i >= 1; i--) {
+                    if (substr($0, i, 1) == ")") { idx = i; break }
+                }
+                if (idx == 0) exit 1
+                rest = substr($0, idx + 1)
+                n = split(rest, f, /[ \t\r\n]+/)
+                j = (f[1] == "" ? 2 : 1)
+                if (n < j + 19) exit 1
+                print b ":" f[j + 19]
+            }
+        ' "/proc/$$/stat" 2>/dev/null || true)"
+        if [ -n "$fast_self_ident" ]; then
+            (umask 077 && printf '{"identity":"%s","pid":%s}\n' "$fast_self_ident" "$$" > "${fast_cmd_lock}/owner.json") 2>/dev/null || true
+        fi
+    fi
+
+    fast_race=0
+    if [ -e "$fast_install_lock" ] || [ ! -f "$fast_state_file" ] || [ -L "$fast_state_file" ]; then
+        fast_race=1
+    else
+        fast_cur_raw=""
+        IFS= read -r fast_cur_raw < "$fast_state_file" || fast_race=1
+        [ "$fast_cur_raw" = "$fast_state_raw" ] || fast_race=1
+    fi
+
+    if [ "$fast_race" -eq 0 ]; then
+        fast_tmp="${fast_state_dir}/.docker-engine.json.$$.${fast_now}"
+        if (umask 077 && printf '%s\n' "$fast_disk_json" > "$fast_tmp") \
+                && mv -f "$fast_tmp" "$fast_state_file"; then
+            rm -f "${fast_cmd_lock}/owner.json" 2>/dev/null || true
+            rmdir "$fast_cmd_lock" 2>/dev/null || true
+            trap - EXIT INT TERM
+            printf '%s\n' "$fast_pub"
+            exit 0
+        fi
+        rm -f "$fast_tmp" 2>/dev/null || true
+    fi
+
+    rm -f "${fast_cmd_lock}/owner.json" 2>/dev/null || true
+    rmdir "$fast_cmd_lock" 2>/dev/null || true
+    trap - EXIT INT TERM
+    return 1
+}
+
+if [ "${1:-}" = status ] && [ "${2:-}" = docker-engine ] && [ "$#" -eq 2 ] \
+        && [ "${ORCHESTELLA_PROFILECTL_DISABLE_FAST_STATUS:-0}" != 1 ]; then
+    fast_docker_engine_status || true
+fi
+
 if [ -n "${ORCHESTELLA_PROFILECTL_TEST_ROOT:-}" ] \
         && [ -n "${ORCHESTELLA_PROFILECTL_TEST_RUNNER:-}" ] \
         && [ -f "${ORCHESTELLA_PROFILECTL_TEST_ROOT}/.orchestella-profile-test-root" ]; then
@@ -1390,8 +2203,20 @@ if [ -n "${ORCHESTELLA_PROFILECTL_TEST_ROOT:-}" ] \
         --test-root "$ORCHESTELLA_PROFILECTL_TEST_ROOT" \
         --test-runner "$ORCHESTELLA_PROFILECTL_TEST_RUNNER" "$@"
 fi
+if [ "${PYTHONDONTWRITEBYTECODE:-0}" != 1 ] \
+        && [ -d /usr/local/lib/orchestella ] && [ ! -L /usr/local/lib/orchestella ] \
+        && [ ! -L /usr/local/lib/orchestella/__pycache__ ] \
+        && [ -f /usr/local/lib/orchestella/profilectl.py ] && [ ! -L /usr/local/lib/orchestella/profilectl.py ]; then
+    fast_lib_stat="$(stat -c '%u %a' /usr/local/lib/orchestella 2>/dev/null || true)"
+    fast_py_uid="$(stat -c '%u' /usr/local/lib/orchestella/profilectl.py 2>/dev/null || true)"
+    case "$fast_lib_stat:$fast_py_uid" in
+        '0 755:0'|'0 750:0'|'0 700:0')
+            exec python3 -S -c 'import sys; sys.path[0] = "/usr/local/lib/orchestella"; import profilectl; sys.exit(profilectl.main())' "$@"
+            ;;
+    esac
+fi
 exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
-ORCHESTELLA_FEATURE_A928998704926EE7
+ORCHESTELLA_FEATURE_B296E92D8A828A8F
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
     cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_9919F6A39DB235A1' || return 1
