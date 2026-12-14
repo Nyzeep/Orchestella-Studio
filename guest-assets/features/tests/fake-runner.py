@@ -112,6 +112,16 @@ def systemctl_fixture(service_args):
                                           "stop", "desktop-labwc"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
             stopping.wait(timeout=5)
+        concurrent = fixture.get("launch_during_probe")
+        if isinstance(concurrent, dict) and concurrent.get("unit") == name:
+            fixture.pop("launch_during_probe")
+            store(root / "fixture.json", fixture)
+            controller = Path(__file__).parents[1] / "profilectl.py"
+            launched = subprocess.Popen([sys.executable, "-B", str(controller), "--test-root", str(root), "--test-runner", str(Path(__file__)),
+                                         concurrent["action"], concurrent["profile"]],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+            launched.wait(timeout=5)
         print("active" if services.get(name) else "inactive")
         sys.exit(0 if services.get(name) else 3)
     fixture["services"] = services

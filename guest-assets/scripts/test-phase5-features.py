@@ -1655,6 +1655,70 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("service-active", legacy_reconciled["phase"])
         self.assertEqual("none", legacy_reconciled["reason"])
 
+    def test_docker_engine_status_reconciliation_edge_cases_and_race_safety(self):
+        self.ctl("install", "docker-engine")
+        installed = self.wait("docker-engine", {"installed"})
+        self.assertEqual("complete", installed["phase"])
+
+        # 1. Partial active units (only containerd active, docker.service inactive) stay unstarted.
+        self.fixture(services={"containerd.service": True, "docker.service": False})
+        rc, partial = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", partial["state"])
+        self.assertEqual("complete", partial["phase"])
+
+        # 2. Freshly installed phase=complete reconciles to service-active when both units run.
+        self.fixture(services={"containerd.service": True, "docker.service": True})
+        rc, complete_active = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", complete_active["state"])
+        self.assertEqual("service-active", complete_active["phase"])
+
+        # 3. Prior-boot cancelled state on an installed engine reconciles after reboot.
+        features_dir = self.root / "var/lib/orchestella/features"
+        (features_dir / "docker-engine.json").write_text(json.dumps({
+            "version": 1, "profile": "docker-engine", "state": "cancelled",
+            "installed": True, "reason": "cancelled", "phase": "stopped",
+            "generation": "none", "units_version": 3, "user": "orchestella",
+            "state_boot": "prior-cancelled-boot",
+        }), encoding="utf-8")
+        self.fixture(
+            boot_id="rebooted-after-cancel",
+            services={"containerd.service": True, "docker.service": True},
+        )
+        rc, after_cancel_reboot = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", after_cancel_reboot["state"])
+        self.assertEqual("service-active", after_cancel_reboot["phase"])
+        self.assertEqual("none", after_cancel_reboot["reason"])
+
+        # 4. TOCTOU race safety: a concurrent start launched during status's unlocked
+        # units_active probe must never be clobbered back to installed/service-active.
+        (features_dir / "docker-engine.json").write_text(json.dumps({
+            "version": 1, "profile": "docker-engine", "state": "failed",
+            "installed": True, "reason": "docker-daemon-unavailable", "phase": "docker-daemon",
+            "generation": "none", "units_version": 3, "user": "orchestella",
+            "state_boot": "rebooted-after-cancel",
+        }), encoding="utf-8")
+        self.fixture(
+            delay_on="docker run",
+            delay_seconds=1.5,
+            services={"containerd.service": True, "docker.service": True},
+            launch_during_probe={
+                "unit": "docker.service",
+                "action": "start",
+                "profile": "docker-engine",
+            },
+        )
+        rc, during_race = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertIn(during_race["state"], ("starting", "ready"), during_race)
+        on_disk = json.loads((features_dir / "docker-engine.json").read_text(encoding="utf-8"))
+        self.assertIn(on_disk["state"], ("starting", "ready"), on_disk)
+        self.assertNotEqual("service-active", on_disk.get("phase"), on_disk)
+        ready = self.wait("docker-engine", {"ready", "failed"}, require_inactive=True)
+        self.assertEqual("ready", ready["state"], ready)
+
     def test_bootstrap_handoff_failure_reports_failed_instead_of_stalling(self):
         runner = FEATURES / "tests/fake-runner.py"
         os.chmod(runner, 0o755)
