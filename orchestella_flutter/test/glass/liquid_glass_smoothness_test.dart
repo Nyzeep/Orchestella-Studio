@@ -473,25 +473,41 @@ void main() {
         late DockOptics second;
         late DockOptics disabled;
         late DockOptics light;
+        late DockOptics altSurfaceBright;
+        late DockOptics plainBase;
+        late DockOptics plainAltOnPrimary;
+        late DockOptics plainAltBubbleInk;
 
-        Widget wrap(OpticalThemeData theme, ValueChanged<BuildContext> probe) =>
-            MaterialApp(
-              home: prism.Theme(
-                data: theme.prismTheme,
-                child: OpticalTheme(
-                  data: theme,
-                  child: prism.LiquidGlassScope(
-                    enabled: true,
-                    child: Builder(
-                      builder: (context) {
-                        probe(context);
-                        return const SizedBox.shrink();
-                      },
-                    ),
+        Widget wrap(
+          OpticalThemeData theme,
+          ValueChanged<BuildContext> probe, {
+          prism.ColorScheme? schemeOverride,
+          bool plainSurfaces = false,
+        }) => MaterialApp(
+          home: prism.Theme(
+            data: schemeOverride == null
+                ? theme.prismTheme
+                : prism.ThemeData(
+                    scaffoldBackgroundColor:
+                        theme.prismTheme.scaffoldBackgroundColor,
+                    fontFamily: theme.prismTheme.fontFamily,
+                    colorScheme: schemeOverride,
                   ),
+            child: OpticalTheme(
+              data: theme,
+              preferPlainSurfaces: plainSurfaces,
+              child: prism.LiquidGlassScope(
+                enabled: true,
+                child: Builder(
+                  builder: (context) {
+                    probe(context);
+                    return const SizedBox.shrink();
+                  },
                 ),
               ),
-            );
+            ),
+          ),
+        );
 
         await tester.pumpWidget(
           wrap(OpticalThemeData.darkDefault(), (ctx) {
@@ -503,12 +519,94 @@ void main() {
         expect(identical(first, second), isTrue);
         expect(identical(first, disabled), isFalse);
 
+        final lightTheme = OpticalThemeData.lightDefault();
         await tester.pumpWidget(
-          wrap(OpticalThemeData.lightDefault(), (ctx) {
+          wrap(lightTheme, (ctx) {
             light = DockOptics.of(ctx, enabled: true);
           }),
         );
         expect(identical(first, light), isFalse);
+
+        await tester.pumpWidget(
+          wrap(
+            lightTheme,
+            (ctx) {
+              altSurfaceBright = DockOptics.of(ctx, enabled: true);
+            },
+            schemeOverride: lightTheme.prismTheme.colorScheme.copyWith(
+              surfaceBright: const Color(0xFFE0E5FF),
+            ),
+          ),
+        );
+        expect(identical(light, altSurfaceBright), isFalse);
+
+        await tester.pumpWidget(
+          wrap(lightTheme, (ctx) {
+            plainBase = DockOptics.of(ctx, enabled: true);
+          }, plainSurfaces: true),
+        );
+        await tester.pumpWidget(
+          wrap(
+            lightTheme,
+            (ctx) {
+              plainAltOnPrimary = DockOptics.of(ctx, enabled: true);
+            },
+            plainSurfaces: true,
+            schemeOverride: lightTheme.prismTheme.colorScheme.copyWith(
+              onPrimary: const Color(0xFF102030),
+            ),
+          ),
+        );
+        expect(identical(plainBase, plainAltOnPrimary), isFalse);
+        expect(plainAltOnPrimary.selectedInk, const Color(0xFF102030));
+
+        final altTextTheme = OpticalThemeData(
+          themeId: lightTheme.themeId,
+          isDark: lightTheme.isDark,
+          pureBlack: lightTheme.pureBlack,
+          background: lightTheme.background,
+          surface: lightTheme.surface,
+          surfaceLow: lightTheme.surfaceLow,
+          surfaceRaised: lightTheme.surfaceRaised,
+          surfaceFloating: lightTheme.surfaceFloating,
+          primary: lightTheme.primary,
+          primaryContainer: lightTheme.primaryContainer,
+          onPrimary: lightTheme.onPrimary,
+          accent: lightTheme.accent,
+          telemetryGlowSeed: lightTheme.telemetryGlowSeed,
+          text: const Color(0xFF0A4A2E),
+          textDim: lightTheme.textDim,
+          divider: lightTheme.divider,
+          rimHighlight: lightTheme.rimHighlight,
+          rimBorder: lightTheme.rimBorder,
+          focusRing: lightTheme.focusRing,
+          statusRunning: lightTheme.statusRunning,
+          statusBusy: lightTheme.statusBusy,
+          statusIdle: lightTheme.statusIdle,
+          statusError: lightTheme.statusError,
+          terminalBg: lightTheme.terminalBg,
+          terminalFg: lightTheme.terminalFg,
+          ansiColors: lightTheme.ansiColors,
+          cornerRadius: lightTheme.cornerRadius,
+          cardCornerRadius: lightTheme.cardCornerRadius,
+          surfaceOpacityPercent: lightTheme.surfaceOpacityPercent,
+          terminalScrimAlpha: lightTheme.terminalScrimAlpha,
+          backgroundUri: lightTheme.backgroundUri,
+          backgroundFilePath: lightTheme.backgroundFilePath,
+          fontFamily: lightTheme.fontFamily,
+        );
+        await tester.pumpWidget(
+          wrap(
+            altTextTheme,
+            (ctx) {
+              plainAltBubbleInk = DockOptics.of(ctx, enabled: true);
+            },
+            plainSurfaces: true,
+            schemeOverride: lightTheme.prismTheme.colorScheme,
+          ),
+        );
+        expect(identical(plainBase, plainAltBubbleInk), isFalse);
+        expect(plainAltBubbleInk.outsideInk, altTextTheme.bubbleInk);
       },
     );
 

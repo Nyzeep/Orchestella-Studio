@@ -31,8 +31,10 @@ class DockOptics {
     final key = (
       colors.brightness,
       colors.primary.toARGB32(),
+      colors.onPrimary.toARGB32(),
       colors.secondary.toARGB32(),
       colors.surface.toARGB32(),
+      colors.surfaceBright.toARGB32(),
       colors.surfaceContainerLowest.toARGB32(),
       colors.surfaceContainerLow.toARGB32(),
       colors.surfaceContainer.toARGB32(),
@@ -41,6 +43,7 @@ class DockOptics {
       colors.onSurfaceVariant.toARGB32(),
       colors.shadow.toARGB32(),
       theme.bubble.toARGB32(),
+      theme.bubbleInk.toARGB32(),
       theme.isDark,
       liquid,
       plain,
