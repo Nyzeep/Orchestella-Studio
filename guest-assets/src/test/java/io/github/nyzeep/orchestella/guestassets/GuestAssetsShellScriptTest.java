@@ -37,6 +37,19 @@ final class GuestAssetsShellScriptTest {
     }
 
     @Test
+    void installedLoginProfileUsesOnlyInstalledPromptPaths() throws IOException {
+        String init = Files.readString(getInitramfsDir().resolve("init"));
+        String header = "cat > \"$target_root/etc/profile.d/00-orchestella-env.sh\" <<'EOF'";
+        int start = init.indexOf(header);
+        assertTrue(start >= 0);
+        String profile = init.substring(start, init.indexOf("\nEOF\n", start));
+        assertTrue(profile.contains(". /etc/orchestella/shell/orchestella-prompt.sh"));
+        assertTrue(profile.contains(". /etc/droidlayer/shell/droidlayer-prompt.sh"));
+        assertFalse(profile.contains("dirname \"$0\""),
+                "login shells set $0 to -bash or -sh, not the installed profile path");
+    }
+
+    @Test
     void promptScriptExistsAndHasLfLineEndingsOnly() throws IOException {
         Path promptScript = getShellDir().resolve("orchestella-prompt.sh");
         assertTrue(Files.exists(promptScript), "orchestella-prompt.sh must exist");

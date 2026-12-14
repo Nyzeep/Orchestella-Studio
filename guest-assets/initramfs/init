@@ -8612,14 +8612,12 @@ else
     alias free='free -m'
 fi
 
+# This is an installed login profile, not the checkout script. The login
+# shell's $0 can be "-bash" or "-sh" and is never the profile's directory.
 if [ -f /etc/orchestella/shell/orchestella-prompt.sh ]; then
     . /etc/orchestella/shell/orchestella-prompt.sh
 elif [ -f /etc/droidlayer/shell/droidlayer-prompt.sh ]; then
     . /etc/droidlayer/shell/droidlayer-prompt.sh
-elif [ -f "$(dirname "$0")/orchestella-prompt.sh" ]; then
-    . "$(dirname "$0")/orchestella-prompt.sh"
-elif [ -f "$(dirname "$0")/droidlayer-prompt.sh" ]; then
-    . "$(dirname "$0")/droidlayer-prompt.sh"
 fi
 
 # ORCHESTELLA_TERMINAL_PROFILE_BEGIN
