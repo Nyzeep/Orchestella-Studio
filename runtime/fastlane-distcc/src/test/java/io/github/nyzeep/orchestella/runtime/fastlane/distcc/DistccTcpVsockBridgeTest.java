@@ -15,6 +15,8 @@ import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -127,6 +129,36 @@ public final class DistccTcpVsockBridgeTest {
                                 + " reason=" + refused.getClass().getSimpleName());
             }
             throw race;
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void closeReleasesPortImmediatelyAfterRefusedConnection() throws Exception {
+        for (int i = 0; i < 10; i++) {
+            DistccTcpVsockBridge bridge = new DistccTcpVsockBridge(
+                    LOOPBACK,
+                    0,
+                    () -> {
+                        throw new FastLaneException("NOT_READY", "companion not ready");
+                    },
+                    4,
+                    0);
+            bridge.start();
+            int port = bridge.port();
+            try (Socket client = new Socket(LOOPBACK, port)) {
+                client.setSoTimeout(3000);
+                client.getOutputStream().write("job".getBytes(StandardCharsets.UTF_8));
+                client.shutdownOutput();
+                assertEquals(-1, client.getInputStream().read());
+            } finally {
+                bridge.close();
+            }
+            assertThrows(IOException.class, () -> new Socket(LOOPBACK, port).close());
+            try (ServerSocket rebind = new ServerSocket()) {
+                rebind.setReuseAddress(true);
+                rebind.bind(new InetSocketAddress(LOOPBACK, port), 1);
+                assertEquals(port, rebind.getLocalPort());
+            }
         }
     }
 
