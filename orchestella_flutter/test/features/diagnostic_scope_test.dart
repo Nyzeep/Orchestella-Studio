@@ -431,4 +431,27 @@ void main() {
     await tap(tester, 'log_export_btn');
     expect(bridge.calls.last, ('export:guest', 'inst-ubuntu'));
   });
+
+  testWidgets(
+    'Docker service-active phase stays honest and exposes both start and stop',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll([
+        docker('installed', installed: true, phase: 'service-active'),
+        docker('starting', installed: true, phase: 'stop'),
+        docker('installed', installed: true, phase: 'stopped'),
+      ]);
+      await tap(tester, 'detail_open_guest_features_btn');
+      expect(find.textContaining('后台服务已运行（尚未完成容器验证）'), findsOneWidget);
+      expect(find.textContaining('已通过容器运行验证'), findsNothing);
+      expect(workspaceTarget('docker_start_btn'), findsOneWidget);
+      expect(workspaceTarget('docker_stop_btn'), findsOneWidget);
+      await tap(tester, 'docker_stop_btn');
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      await poll(tester);
+      expect(find.textContaining('服务已停止'), findsOneWidget);
+      expect(workspaceTarget('docker_stop_btn'), findsNothing);
+    },
+  );
 }

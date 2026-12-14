@@ -238,7 +238,10 @@ class _DockerEngineCardState extends State<DockerEngineCard>
                 if (controls &&
                     idle &&
                     status.installed &&
-                    (status.state == 'ready' || failed))
+                    (status.state == 'ready' ||
+                        failed ||
+                        (status.state == 'installed' &&
+                            status.phase == 'service-active')))
                   button(DockerEngineAction.stop, '停止'),
                 if (controls && canCancel)
                   button(DockerEngineAction.cancel, '取消任务'),
@@ -278,7 +281,11 @@ extension on DockerEngineSnapshot {
     }
     return switch (state) {
       'planned' => '尚未安装。安装后可在此实例中启动 Docker 服务。',
-      'installed' => '${phase == 'stopped' ? '服务已停止' : '已安装'}。启动时会联网验证容器运行环境。',
+      'installed' => switch (phase) {
+        'stopped' => '服务已停止。启动时会联网验证容器运行环境。',
+        'service-active' => '后台服务已运行（尚未完成容器验证）。点击“启动”执行完整验证，或点击“停止”关闭服务。',
+        _ => '已安装。启动时会联网验证容器运行环境。',
+      },
       'ready' => '服务运行中，已通过容器运行验证。',
       'cancelled' => '任务已取消。',
       'failed' => '$_failureHint（${reason ?? 'unknown'}）',

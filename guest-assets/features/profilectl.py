@@ -254,6 +254,8 @@ class Controller:
         return self._save(changes)
 
     def _save(self, changes, require_idle_job=False):
+        changes = dict(changes)
+        changes["state_boot"] = self.boot_id()
         if changes.get("state") in ("ready", "awaiting-frame"):
             changes["verified_boot"] = self.boot_id()
         with self.mutex():
@@ -369,7 +371,7 @@ class Controller:
                     listening = False
                 result["audio_relay"] = "verified" if listening else "unverified"
                 result["audio_relay_reason"] = "none" if listening else "audio-endpoint-unavailable"
-        for key in ("pid", "process_identity", "operation", "config_sha256", "resize_width", "resize_height", "resize_scale"):
+        for key in ("pid", "process_identity", "operation", "config_sha256", "resize_width", "resize_height", "resize_scale", "state_boot"):
             result.pop(key, None)
         verified = (result["state"] in ("awaiting-frame", "ready") and result.get("generation") == result.get("capture_generation") and result["capture"] == "verified" and result["protocols"] == "verified")
         result["input"] = {"keyboard": verified, "unicodeText": verified, "pointer": verified}
@@ -2401,7 +2403,7 @@ class Controller:
                 job = os.urandom(16).hex()
                 state = dict(initial)
                 state.update(state="installing" if operation == "install" else "starting", phase=operation, reason="none", job_id=job,
-                             generation=job if operation == "start" else initial["generation"] if operation in ("expose", "unexpose") else "none", operation=operation, updated_at=int(time.time()))
+                             generation=job if operation == "start" else initial["generation"] if operation in ("expose", "unexpose") else "none", operation=operation, state_boot=self.boot_id(), updated_at=int(time.time()))
                 if operation in ("start", "stop"):
                     state.update(capture="unverified", protocols="unverified", health="unverified", authenticationConfigured=False,
                                  resize_width=0, resize_height=0, resize_scale=0.0)
@@ -2509,19 +2511,40 @@ class Controller:
             with self.mutex():
                 state = self.state()
                 changed = False
-                if state["state"] in ("awaiting-frame", "ready") and state.get("verified_boot") != self.boot_id():
+                current_boot = self.boot_id()
+                job_running = self.live_job(self.job_owner(allow_corrupt=True))
+                if state["state"] in ("awaiting-frame", "ready") and state.get("verified_boot") != current_boot:
+                    extra_phase = {"phase": "stopped"} if self.profile == "docker-engine" else {}
                     state.update(state="installed", reason="restart-required", generation="none", health="unverified", capture="unverified", authenticationConfigured=False, guest_relay=False, audio_relay="unverified", audio_relay_reason="none",
-                                 **self.docker_runtime_reset(), **self.desktop_graphics_reset())
+                                 state_boot=current_boot, **extra_phase, **self.docker_runtime_reset(), **self.desktop_graphics_reset())
                     changed = True
-                if state["state"] in ("installing", "starting") and not self.live_job(self.job_owner(allow_corrupt=True)):
-                    state.update(state="failed", reason="interrupted", phase="recovery-required")
+                if (self.profile == "docker-engine" and state["state"] == "failed" and state["installed"]
+                        and not job_running and state.get("state_boot") is not None
+                        and state.get("state_boot") != current_boot):
+                    state.update(state="installed", phase="stopped", reason="none", generation="none",
+                                 state_boot=current_boot, **self.docker_runtime_reset())
+                    changed = True
+                if state["state"] in ("installing", "starting") and not job_running:
+                    state.update(state="failed", reason="interrupted", phase="recovery-required", state_boot=current_boot)
                     self.clean_stale_lock()
                     changed = True
-                elif state["state"] == "failed" and state.get("phase") == "recovery-required" and not self.live_job(self.job_owner(allow_corrupt=True)):
+                elif state["state"] == "failed" and state.get("phase") == "recovery-required" and not job_running:
                     self.clean_stale_lock()
                 if changed:
                     state["updated_at"] = int(time.time())
                     atomic_json(self.directory / (self.profile + ".json"), state)
+            if (self.profile == "docker-engine" and state["installed"]
+                    and not self.live_job(self.job_owner(allow_corrupt=True))):
+                if state["state"] == "failed" and (
+                        state.get("reason") in ("docker-daemon-unavailable", "containerd-start-failed", "service-not-active")
+                        or state.get("state_boot") is None):
+                    if all(self.units_active(self.profile, timeout=0.7)):
+                        state = self.save(state="installed", phase="service-active", reason="none",
+                                          generation="none", **self.docker_runtime_reset())
+                elif state["state"] == "installed" and state.get("phase") in ("stopped", "service-active", "docker-engine-verified"):
+                    target_phase = "service-active" if all(self.units_active(self.profile, timeout=0.7)) else "stopped"
+                    if state.get("phase") != target_phase:
+                        state = self.save(phase=target_phase)
             if state["state"] == "ready" and self.profile == "code-server":
                 import hashlib
                 try:
