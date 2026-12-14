@@ -211,6 +211,43 @@ public final class ControlChannelRecoveryTest {
         pool.unregister(id);
     }
 
+    @Test(timeout = 10000L)
+    public void closingWithSecondaryUnderTerminalLockRetiresControlFirstThenClosesSecondary() throws Exception {
+        String id = nextId();
+        QemuInstanceLauncher.Session session = session(id, new FakeHandle());
+        BridgeClient failed = failedClient();
+        session.installControlClientForTest(failed);
+        CountDownLatch secondaryClosed = new CountDownLatch(1);
+        HeldTransport ptyInput = new HeldTransport();
+        TerminalPtyHub hub = new TerminalPtyHub(ptyInput, new ByteArrayOutputStream(), () -> {
+            ptyInput.release.countDown();
+            secondaryClosed.countDown();
+        });
+        session.installSecondaryForTest(hub);
+        PersistentTerminalSessionPool pool = PersistentTerminalSessionPool.getInstance();
+        try {
+            synchronized (session.terminalMonitorForTest()) {
+                assertTrue(pool.register(id, session).isAlive());
+                session.close();
+                assertFalse(session.recoverControlChannel());
+                assertFalse(session.markBridgeServing());
+                assertNull(session.bridgeClient());
+                assertSame(failed, session.cachedControlClientForTest());
+            }
+            assertTrue("secondary hub must close once terminalLock is released",
+                    secondaryClosed.await(3L, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (session.secondaryTerminals() != null && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertNull(session.secondaryTerminals());
+        } finally {
+            ptyInput.release.countDown();
+            hub.close();
+            pool.unregister(id);
+        }
+    }
+
     // T2 (2026-11-08): wall-clock budgets relaxed for cold-start load — a device
     // or CI host under load can spin past the old 1s readiness deadline and the
     // 4s junit timeout before the pump even schedules. Semantics and assertions
