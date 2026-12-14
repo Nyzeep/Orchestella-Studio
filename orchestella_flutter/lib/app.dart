@@ -114,6 +114,13 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
           .implicitView
           ?.display
           .refreshRate;
+      // High-refresh displays (90/120Hz+) have an 8.3–11.1ms budget where
+      // Prism's dual-slot ultra capture (full-DPR blur=0 + hazeBlur=15.6)
+      // stalls scrolling and risks latching the permanent downgrade gate.
+      // Starting in standard keeps full GPU refraction, rim and spring motion
+      // on a single downsampled capture pass.
+      final highRefresh =
+          refreshRate != null && refreshRate.isFinite && refreshRate > 75;
       _hostController = OrchestellaGlassHostController(
         requestedTier: _viewModel.requestedGlassTier,
         frameBudgetMs:
@@ -121,6 +128,7 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
             ? 1000 / refreshRate
             : 16.67,
         initialFrameBudgetDowngraded: _viewModel.glassFrameBudgetDowngraded,
+        initialPreferStandard: highRefresh,
         onDeviceCapDowngraded: _viewModel.recordGlassDeviceCapDowngrade,
       );
       _ownsHostController = true;

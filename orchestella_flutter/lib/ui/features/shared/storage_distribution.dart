@@ -74,78 +74,81 @@ class StorageDistribution extends StatelessWidget {
         children: [
           SizedBox(
             height: math.max(38, scale * 26),
-            child: Row(
-              spacing: 4,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final (i, part) in visible)
-                  Expanded(
-                    flex: part.bytes,
-                    child: LayoutBuilder(
-                      builder: (context, box) {
-                        final radius = BorderRadiusDirectional.horizontal(
-                          start: Radius.circular(
-                            i == visible.first.$1 ? 14 : 5,
-                          ),
-                          end: Radius.circular(i == visible.last.$1 ? 14 : 5),
-                        ).resolve(Directionality.of(context));
-                        final color = colors[i];
-                        final fill = Color.lerp(
-                          color,
-                          const Color(0xff090b18),
-                          .47,
-                        )!;
-                        final label = Center(
-                          child: box.maxWidth < 35 * scale
-                              ? null
-                              : Text(
-                                  box.maxWidth > 96 * scale
-                                      ? '${part.label}  ${percent(i)}'
-                                      : percent(i),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: text.copyWith(
-                                    color: const Color(0xffffffff),
-                                  ),
-                                ),
-                        );
-                        if (!glass || box.maxWidth < 12) {
-                          return DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: fill,
-                              borderRadius: radius,
+            child: prism.LiquidGlassGroup(
+              child: Row(
+                spacing: 4,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final (i, part) in visible)
+                    Expanded(
+                      flex: part.bytes,
+                      child: LayoutBuilder(
+                        builder: (context, box) {
+                          final radius = BorderRadiusDirectional.horizontal(
+                            start: Radius.circular(
+                              i == visible.first.$1 ? 14 : 5,
                             ),
+                            end: Radius.circular(
+                              i == visible.last.$1 ? 14 : 5,
+                            ),
+                          ).resolve(Directionality.of(context));
+                          final color = colors[i];
+                          final fill = Color.lerp(
+                            color,
+                            const Color(0xff090b18),
+                            .47,
+                          )!;
+                          final label = Center(
+                            child: box.maxWidth < 35 * scale
+                                ? null
+                                : Text(
+                                    box.maxWidth > 96 * scale
+                                        ? '${part.label}  ${percent(i)}'
+                                        : percent(i),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: text.copyWith(
+                                      color: const Color(0xffffffff),
+                                    ),
+                                  ),
+                          );
+                          if (!glass || box.maxWidth < 12) {
+                            return DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: fill,
+                                borderRadius: radius,
+                              ),
+                              child: label,
+                            );
+                          }
+                          return prism.LiquidGlass(
+                            borderRadius: radius,
+                            style: frost
+                                ? frostedStyle(
+                                    theme,
+                                    tint: fill.withValues(alpha: .94),
+                                  )
+                                : prism.LiquidGlassStyle(
+                                    tint: fill.withValues(alpha: .87),
+                                    refraction: 18,
+                                    bevel: 8,
+                                    rim: .56,
+                                    rimTail: .22,
+                                    saturation: 1.4,
+                                  ),
+                            shadows: [
+                              BoxShadow(
+                                color: color.withValues(alpha: .15),
+                                blurRadius: 9,
+                              ),
+                            ],
                             child: label,
                           );
-                        }
-                        return prism.LiquidGlass(
-                          borderRadius: radius,
-                          style: frost
-                              ? frostedStyle(
-                                  theme,
-                                  tint: fill.withValues(alpha: .94),
-                                )
-                              : prism.LiquidGlassStyle(
-                                  tint: fill.withValues(alpha: .87),
-                                  refraction: 18,
-                                  bevel: 8,
-                                  rim: .56,
-                                  rimTail: .22,
-                                  dispersion: .14,
-                                  saturation: 1.4,
-                                ),
-                          shadows: [
-                            BoxShadow(
-                              color: color.withValues(alpha: .15),
-                              blurRadius: 9,
-                            ),
-                          ],
-                          child: label,
-                        );
-                      },
+                        },
+                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 7),

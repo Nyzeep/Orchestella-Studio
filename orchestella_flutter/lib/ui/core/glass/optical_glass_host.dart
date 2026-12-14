@@ -16,9 +16,12 @@ class OrchestellaGlassHostController extends ChangeNotifier {
     this.forceShaderUnavailable = false,
     this.frameBudgetMs = 16.67,
     bool initialFrameBudgetDowngraded = false,
+    bool initialPreferStandard = false,
     this.onDeviceCapDowngraded,
     int confirmationWindows = 3,
   }) : _requestedTier = requestedTier,
+       _initialPreferStandard = initialPreferStandard,
+       _preferStandard = initialPreferStandard,
        _frameGate = OpticalGlassFrameGate(
          frameBudgetMs: frameBudgetMs,
          initialDowngraded: initialFrameBudgetDowngraded,
@@ -29,6 +32,7 @@ class OrchestellaGlassHostController extends ChangeNotifier {
   final double frameBudgetMs;
   final VoidCallback? onDeviceCapDowngraded;
   final OpticalGlassFrameGate _frameGate;
+  final bool _initialPreferStandard;
 
   bool _hotScrollActive = false;
   bool get hotScrollActive => _hotScrollActive;
@@ -36,7 +40,7 @@ class OrchestellaGlassHostController extends ChangeNotifier {
 
   // Keep standard refraction after a slow burst instead of oscillating
   // between two optical qualities whenever the next window looks better.
-  bool _preferStandard = false;
+  bool _preferStandard;
   bool get preferStandard => _preferStandard;
   OpticalGlassGateVerdict? get lastGateVerdict => _frameGate.lastVerdict;
 
@@ -80,7 +84,7 @@ class OrchestellaGlassHostController extends ChangeNotifier {
   void resetFrameBudgetDowngrade() {
     if (_disposed) return;
     _frameGate.reset();
-    _preferStandard = false;
+    _preferStandard = _initialPreferStandard;
     notifyListeners();
   }
 

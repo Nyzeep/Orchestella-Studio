@@ -125,18 +125,20 @@ class DockOptics {
         clipBehavior: Clip.none,
         children: [
           if (raised)
-            prism.LiquidGlass(
-              key: const ValueKey('dock_control_lens'),
-              style: _lens.scale(lift),
-              shadows: [
-                BoxShadow(
-                  color: colors.shadow.withValues(
-                    alpha: .055 * (theme.isDark ? 3 : 1) * lift,
+            prism.LiquidGlassGroup(
+              child: prism.LiquidGlass(
+                key: const ValueKey('dock_control_lens'),
+                style: _lens.scale(lift),
+                shadows: [
+                  BoxShadow(
+                    color: colors.shadow.withValues(
+                      alpha: .055 * (theme.isDark ? 3 : 1) * lift,
+                    ),
+                    blurRadius: 5,
+                    offset: const Offset(0, 8),
                   ),
-                  blurRadius: 5,
-                  offset: const Offset(0, 8),
-                ),
-              ],
+                ],
+              ),
             ),
           child,
         ],

@@ -49,46 +49,28 @@ class OpticalSurfaceCard extends StatelessWidget {
     bool hero = false,
   }) {
     final theme = OpticalTheme.of(context);
-    if (OpticalTheme.plainSurfacesOf(context)) {
-      return OpticalThemeData.legibleOn(preferred, theme.surface);
+    final plain = OpticalTheme.plainSurfacesOf(context);
+    if (plain) {
+      return theme.cardInk(
+        preferred,
+        plain: true,
+        art: false,
+        hero: false,
+        plates: false,
+        frosted: false,
+      );
     }
     final art = OpticalTheme.artworkOf(context, fallback: theme.hasWallpaper);
-    final fill = hero && !art && OpticalTheme.platesOf(context)
-        ? (OpticalTheme.frostedOf(context)
-              ? theme.frostFill
-              : theme.featureFill)
-        : theme.effectiveCardSurface(hasBackdropArtwork: art);
-    final scrim = theme.background.withValues(
-      alpha: (theme.terminalScrimAlpha / 255.0).clamp(.32, .88),
+    final plates = hero && !art ? OpticalTheme.platesOf(context) : false;
+    final frosted = plates ? OpticalTheme.frostedOf(context) : false;
+    return theme.cardInk(
+      preferred,
+      plain: false,
+      art: art,
+      hero: hero,
+      plates: plates,
+      frosted: frosted,
     );
-    final bases = [
-      theme.background,
-      if (art) Color.alphaBlend(scrim, Colors.white),
-      if (art) Color.alphaBlend(scrim, Colors.black),
-      if (!art && !theme.pureBlack) ...[
-        theme.fieldStart,
-        theme.fieldEnd,
-        theme.fieldLight,
-      ],
-    ];
-    final highlight = Color.alphaBlend(
-      theme.signal.withValues(alpha: theme.isDark ? .10 : .07),
-      fill,
-    );
-    final plates = [for (final base in bases) Color.alphaBlend(fill, base)];
-    if (hero) {
-      plates.addAll([
-        for (final base in bases)
-          Color.alphaBlend(highlight, Color.alphaBlend(fill, base)),
-      ]);
-    }
-    // Endpoint luminance bounds every intermediate scrim/gradient sample.
-    final worst = plates.reduce(
-      (a, b) => theme.isDark
-          ? (a.computeLuminance() >= b.computeLuminance() ? a : b)
-          : (a.computeLuminance() <= b.computeLuminance() ? a : b),
-    );
-    return OpticalThemeData.legibleOn(preferred, worst);
   }
 
   @override

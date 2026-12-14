@@ -9,16 +9,21 @@ abstract final class OrchestellaGlyphs {
   static const features = 'orchestella:features';
   static const editor = 'orchestella:editor';
 
+  static final _svgCache = <(String, bool), String>{};
+
   /// Fixed optical grades keep the SVG cache independent of fractional sizes.
   /// A 16 dp symbol needs a little more ink than the same mark in the dock.
   static String? svgFor(String id, {double size = 24}) {
     final path = _lineIcons[id];
     if (path == null) return null;
-    final weight = size < 19 ? 2.15 : 1.9;
-    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-        '<path d="$path" fill="none" stroke="currentColor" '
-        'stroke-width="$weight" stroke-linecap="round" stroke-linejoin="round"/>'
-        '</svg>';
+    final compact = size < 19;
+    return _svgCache.putIfAbsent((id, compact), () {
+      final weight = compact ? 2.15 : 1.9;
+      return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+          '<path d="$path" fill="none" stroke="currentColor" '
+          'stroke-width="$weight" stroke-linecap="round" stroke-linejoin="round"/>'
+          '</svg>';
+    });
   }
 }
 

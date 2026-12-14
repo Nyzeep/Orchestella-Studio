@@ -1,6 +1,7 @@
 import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
@@ -64,7 +65,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   final FocusScopeNode _tabBodyFocusScope = FocusScopeNode(
     debugLabel: 'workstation_tab_body_scope',
   );
-  bool _primaryDeckVisible = true;
+  final ValueNotifier<bool> _primaryDeckVisible = ValueNotifier<bool>(true);
   bool _visibilityCheckScheduled = false;
   bool _hadOpenSubpage = false;
   String _previousTab = 'workstation';
@@ -200,6 +201,9 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         }
       });
     }
+    if (widget.viewModel.isActiveInstanceTrulyRunning) {
+      _schedulePrimaryDeckVisibilityCheck();
+    }
     _hadOpenSubpage = hasSubpage;
   }
 
@@ -217,7 +221,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   }
 
   void _schedulePrimaryDeckVisibilityCheck() {
-    if (_visibilityCheckScheduled || !mounted) return;
+    if (_visibilityCheckScheduled ||
+        !mounted ||
+        !widget.viewModel.isActiveInstanceTrulyRunning) {
+      return;
+    }
     _visibilityCheckScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _visibilityCheckScheduled = false;
@@ -238,10 +246,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     final visible =
         deckRect.bottom > viewportRect.top + 4 &&
         deckRect.top < viewportRect.bottom - 4;
-    if (_primaryDeckVisible != visible && mounted) {
-      setState(() {
-        _primaryDeckVisible = visible;
-      });
+    if (_primaryDeckVisible.value != visible && mounted) {
+      _primaryDeckVisible.value = visible;
     }
   }
 
@@ -251,6 +257,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     _tabBodyFocusScope.dispose();
     _hostController.removeListener(_syncHostCapDowngrade);
     _scrollController.removeListener(_schedulePrimaryDeckVisibilityCheck);
+    _primaryDeckVisible.dispose();
     _resource.dispose();
     _scrollController.dispose();
     widget.viewModel.removeListener(_syncGlassTier);
@@ -503,18 +510,22 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                     padding: EdgeInsetsDirectional.only(start: railInset),
                     child: NotificationListener<ScrollNotification>(
                       onNotification: _trackTabScroll,
-                      child: WorkstationTabs(
-                        active: vm.activeTab,
-                        still: still,
-                        revision: (
-                          _contentRevision,
-                          _primaryDeckVisible,
-                          isWide,
-                          isShortLandscape,
-                          dockHeightReserve,
-                          vm.showConnections,
+                      // Keep all content-plane glass panes on level 0 so
+                      // adjacent controls share one capture pass while the
+                      // floating dock and overlays still elevate above them.
+                      child: prism.LiquidGlassGroup(
+                        child: WorkstationTabs(
+                          active: vm.activeTab,
+                          still: still,
+                          revision: (
+                            _contentRevision,
+                            isWide,
+                            isShortLandscape,
+                            dockHeightReserve,
+                            vm.showConnections,
+                          ),
+                          buildTab: buildTab,
                         ),
-                        buildTab: buildTab,
                       ),
                     ),
                   ),
@@ -737,7 +748,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       desktopEntryAllowed:
           snap?.capabilities.supportsDesktopPublicEntry ?? false,
       isTrulyRunning: vm.isActiveInstanceTrulyRunning,
-      isVisible: _primaryDeckVisible && !vm.detailSheetOpen,
+      isVisible: !vm.detailSheetOpen,
+      isVisibleListenable: _primaryDeckVisible,
       compact: compact,
       commandFeedback: vm.commandFeedback,
       reduceMotion: vm.reduceMotion,
@@ -826,13 +838,17 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             },
             onCreateInstance: vm.openWizard,
           );
-    // Keep the same reading order on narrow and wide displays.
-    Widget section(double index, Widget child) => Semantics(
-      container: true,
-      sortKey: OrdinalSortKey(index),
-      child: FocusTraversalOrder(
-        order: NumericFocusOrder(index),
-        child: FocusTraversalGroup(child: child),
+    // Keep the same reading order on narrow and wide displays, and isolate
+    // each dashboard section's PictureLayer so Prism only replays overlapping
+    // sections during scroll and preserves cached bands on telemetry ticks.
+    Widget section(double index, Widget child) => RepaintBoundary(
+      child: Semantics(
+        container: true,
+        sortKey: OrdinalSortKey(index),
+        child: FocusTraversalOrder(
+          order: NumericFocusOrder(index),
+          child: FocusTraversalGroup(child: child),
+        ),
       ),
     );
     return FocusTraversalGroup(

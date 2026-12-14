@@ -114,6 +114,24 @@ class _ToolButton extends StatelessWidget {
             : theme.text,
       ),
     );
+    final colors = prism.Theme.of(context).colorScheme;
+    final regular = prism.LiquidGlassStyle.regular(colors);
+    // Keep the 35dp toolbar buttons on the shared blur=2.5 atlas band instead
+    // of allocating three unshared full-DPR blur=0 + hazeBlur=15.6 bands.
+    final buttonGlassStyle = prism.LiquidGlassStyle(
+      tint: regular.tint,
+      blur: regular.blur,
+      refraction: 24,
+      bevel: 10,
+      saturation: regular.saturation,
+      rim: 0.35,
+      rimWidth: regular.rimWidth,
+      rimTail: regular.rimTail,
+      rimFocus: regular.rimFocus,
+      rimAdded: regular.rimAdded,
+      hairline: regular.hairline,
+      hairlineSide: regular.hairlineSide,
+    );
     return Tooltip(
       message: tooltip,
       excludeFromSemantics: true,
@@ -127,12 +145,7 @@ class _ToolButton extends StatelessWidget {
           child: SizedBox.square(
             dimension: 35,
             child: OrchestellaGlassHost.admitsTrack(context)
-                ? prism.LiquidGlass(
-                    style: prism.LiquidGlassStyle.pill(
-                      prism.Theme.of(context).colorScheme,
-                    ),
-                    child: icon,
-                  )
+                ? prism.LiquidGlass(style: buttonGlassStyle, child: icon)
                 : DecoratedBox(
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
