@@ -266,6 +266,13 @@ class LicenseCheckTests(unittest.TestCase):
         i=text.index(key)+len(key); rec.write_text(text[:i]+("1" if text[i]=="0" else "0")+text[i+1:],encoding="utf-8")
         self.assert_failure(self.run_check(),"FAIL  UML source receipt uml_pty_jni_source matches raw source bytes")
 
+    def test_guest_pty_source_drift_is_not_covered_by_an_unchanged_jni_receipt(self) -> None:
+        (self.root / "guest-assets/agent/terminal-pty.c").write_bytes(b"/* unexpected source */\n")
+        self.assert_failure(
+            self.run_check(),
+            "FAIL  UML source receipt terminal_pty_guest_source matches raw source bytes",
+        )
+
     def test_source_receipt_duplicate(self) -> None:
         with (self.root/"app/src/main/assets/UML-BUILD-INPUTS").open("a",encoding="utf8") as f: f.write("schema=another\n")
         self.assert_failure(self.run_check(),"FAIL  UML source receipt is readable and unambiguous")
@@ -497,7 +504,9 @@ class LicenseCheckTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, res_packaged.returncode, res_packaged.stdout + res_packaged.stderr)
-        self.assertIn("SUMMARY: 120 passed, 0 failed", res_packaged.stdout)
+        self.assertIn("SUMMARY: 123 passed, 0 failed", res_packaged.stdout)
+        self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
+                      res_packaged.stdout)
 
         res_cand = subprocess.run(
             [
@@ -514,7 +523,9 @@ class LicenseCheckTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, res_cand.returncode, res_cand.stdout + res_cand.stderr)
-        self.assertIn("0 failed", res_cand.stdout)
+        self.assertIn("SUMMARY: 123 passed, 0 failed", res_cand.stdout)
+        self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
+                      res_cand.stdout)
 
 
 if __name__ == "__main__":

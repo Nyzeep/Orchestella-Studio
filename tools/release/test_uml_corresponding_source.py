@@ -23,6 +23,25 @@ MANIFEST = Path(__file__).resolve().with_name("uml_corresponding_source_manifest
 
 
 class UmlCorrespondingSourceTest(unittest.TestCase):
+    def test_standard_bundle_covers_guest_pty_source_and_toolchain(self) -> None:
+        manifest = json.loads(MANIFEST.read_bytes())
+        guest = next(a for a in manifest["artifacts"] if a["artifact_id"] == "terminal-pty-guest")
+        self.assertEqual("standard", guest["lane"])
+        self.assertEqual("terminal_pty_guest", guest["apk_entry"])
+        files = bundle_tool._collect_repo_files(REPO_ROOT, manifest, include_qa=False)
+        for rel in ("guest-assets/agent/terminal-pty.c", "guest-assets/agent/test_terminal_pty.py",
+                    "app/build.gradle.kts", "gradle/libs.versions.toml"):
+            self.assertIn(rel, guest["repo_sources"])
+            self.assertIn(rel, files)
+        current = manifest["historical_9_of_12_boundary"]["candidate_current_source_sha256"]
+        current["guest-assets/agent/terminal-pty.c"] = "0" * 64
+        errors = bundle_tool.check_manifest(REPO_ROOT, manifest)
+        self.assertTrue(any("source sha256 drift for guest-assets/agent/terminal-pty.c" in e
+                            for e in errors), errors)
+        guest["repo_sources"].remove("gradle/libs.versions.toml")
+        errors = bundle_tool.check_manifest(REPO_ROOT, manifest)
+        self.assertTrue(any("standard guest PTY" in e for e in errors), errors)
+
     def test_release_bundle_rejects_reindexed_changes_to_committed_sources(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -128,6 +147,7 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
             "lib/arm64-v8a/libuml_net.so",
             "lib/arm64-v8a/libuml_passt.so",
             "lib/arm64-v8a/liborchestella_uml_pty.so",
+            "terminal_pty_guest",
             "lib/arm64-v8a/liborchestella_uml_shm.so",
             "alpine-minirootfs-3.22.2-aarch64.tar.gz",
             "lib/arm64-v8a/libuml_kernel_full.so",

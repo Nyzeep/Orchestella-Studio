@@ -8,7 +8,8 @@
     "note": "The frozen W05 asset remains available at historical_commit (9/12 match). The current W06-06 asset records the LF CMake file and current PTY source by their raw byte hashes.",
     "candidate_current_source_sha256": {
       "app/src/main/cpp/CMakeLists.txt": "fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb",
-      "app/src/main/cpp/uml_pty_jni.cpp": "cf16e83bcf4b4eef68fdbe3b0b9b16e74d230da143622e6ad2b82888b2617caf",
+      "app/src/main/cpp/uml_pty_jni.cpp": "9c7f603bfa4e4ce0d61c7ea576a9d79f3ccaa5d1479a04a7648ca47c40c3429b",
+      "guest-assets/agent/terminal-pty.c": "ee109041e2a91b675754bfb0cdc57d6732f82be942b29b8889fcb6a894a420aa",
       "app/src/main/cpp/uml_shm_jni.cpp": "b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d"
     }
   },
@@ -246,6 +247,28 @@
       "repo_sources": [
         "app/src/main/cpp/uml_pty_jni.cpp",
         "app/src/main/cpp/CMakeLists.txt"
+      ]
+    },
+    {
+      "apk_entry": "terminal_pty_guest",
+      "artifact_id": "terminal-pty-guest",
+      "lane": "standard",
+      "sha256": "built-per-apk-see-terminal_pty_guest.properties",
+      "license": "GPL-3.0-or-later",
+      "upstream_source": "First-party guest PTY service; static Android NDK libraries (notices/terminal-pty/ in APK)",
+      "build_command": "./gradlew :app:buildGuestTerminalPty (app/build.gradle.kts, toolchain from gradle/libs.versions.toml)",
+      "dt_needed": "none (static arm64, 16 KB PT_LOAD)",
+      "repo_sources": [
+        "guest-assets/agent/terminal-pty.c",
+        "guest-assets/agent/test_terminal_pty.py",
+        "app/build.gradle.kts",
+        "gradle/libs.versions.toml",
+        "app/src/main/java/io/github/nyzeep/orchestella/GuestTerminalPayload.java",
+        "app/src/main/java/io/github/nyzeep/orchestella/TerminalPtyHub.java",
+        "app/src/main/java/io/github/nyzeep/orchestella/terminal/PtyMultiplexerProtocol.java",
+        "runtime/engine-uml/src/main/java/io/github/nyzeep/orchestella/runtime/engineuml/UmlPersistentGuestScripts.java",
+        "runtime/engine-qemu/src/main/java/io/github/nyzeep/orchestella/runtime/engineqemu/EmbeddedProvisionInput.java",
+        "guest-assets/initramfs/init"
       ]
     },
     {

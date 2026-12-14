@@ -109,11 +109,19 @@ uml_passt_license=GPL-2.0-or-later
 # Host JNI PTY and control-pipe bridge (app CMake native library, 16 KB PT_LOAD aligned)
 uml_pty_jni_apk_entry=lib/arm64-v8a/liborchestella_uml_pty.so
 uml_pty_jni_source=app/src/main/cpp/uml_pty_jni.cpp
-uml_pty_jni_source_sha256=cf16e83bcf4b4eef68fdbe3b0b9b16e74d230da143622e6ad2b82888b2617caf
+uml_pty_jni_source_sha256=9c7f603bfa4e4ce0d61c7ea576a9d79f3ccaa5d1479a04a7648ca47c40c3429b
 uml_pty_jni_cmake=app/src/main/cpp/CMakeLists.txt
 uml_pty_jni_cmake_sha256=fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb
 uml_pty_jni_ldflags=-Wl,-z,max-page-size=16384
 uml_pty_jni_license=GPL-3.0-or-later
+# Guest-only PTY executable (QEMU and UML), not the Android JNI library.
+terminal_pty_guest_apk_entry=terminal_pty_guest
+terminal_pty_guest_source=guest-assets/agent/terminal-pty.c
+terminal_pty_guest_source_sha256=ee109041e2a91b675754bfb0cdc57d6732f82be942b29b8889fcb6a894a420aa
+terminal_pty_guest_build=app/build.gradle.kts:buildGuestTerminalPty
+terminal_pty_guest_toolchain=gradle/libs.versions.toml:ndk
+terminal_pty_guest_receipt=terminal_pty_guest.properties
+terminal_pty_guest_license=GPL-3.0-or-later
 # Host JNI SHM display mmap/seqlock bridge (app CMake native library, 16 KB PT_LOAD aligned)
 uml_shm_jni_apk_entry=lib/arm64-v8a/liborchestella_uml_shm.so
 uml_shm_jni_source=app/src/main/cpp/uml_shm_jni.cpp

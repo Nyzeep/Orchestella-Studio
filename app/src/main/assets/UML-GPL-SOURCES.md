@@ -146,13 +146,26 @@ the separately embedded BusyBox r20 build.
 
 - Shipped libraries:
   - `lib/arm64-v8a/liborchestella_uml_pty.so` — source `app/src/main/cpp/uml_pty_jni.cpp`
-    (SHA-256 `cf16e83bcf4b4eef68fdbe3b0b9b16e74d230da143622e6ad2b82888b2617caf`)
+    (SHA-256 `9c7f603bfa4e4ce0d61c7ea576a9d79f3ccaa5d1479a04a7648ca47c40c3429b`)
   - `lib/arm64-v8a/liborchestella_uml_shm.so` — source `app/src/main/cpp/uml_shm_jni.cpp`
     (SHA-256 `b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d`)
 - Build control: `app/src/main/cpp/CMakeLists.txt`
   (SHA-256 `fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb`),
   linked with `-Wl,-z,max-page-size=16384` (16 KB PT_LOAD aligned).
 - License: GPL-3.0-or-later (project root `LICENSE`).
+
+### 4a. Guest-only PTY executable (shared by UML and QEMU)
+
+- `terminal_pty_guest` is the separately built static ARM64 executable, not the
+  host JNI library. Its project source is `guest-assets/agent/terminal-pty.c`
+  (SHA-256 `ee109041e2a91b675754bfb0cdc57d6732f82be942b29b8889fcb6a894a420aa`,
+  GPL-3.0-or-later). Its Linux PTY checks are in `guest-assets/agent/test_terminal_pty.py`.
+- Build with `./gradlew :app:buildGuestTerminalPty` from the matching checkout.
+  `app/build.gradle.kts` contains the full compiler and linker invocation.
+  The NDK revision is pinned by `gradle/libs.versions.toml`. Consult the
+  APK's `terminal_pty_guest.properties` for the exact NDK revision, source
+  and binary hashes, and `notices/terminal-pty/NOTICE.txt` and
+  `notices/terminal-pty/NOTICE.toolchain.txt` for NDK attribution.
 
 ### 4b. Optional QA Vulkan Remoting Host GPU Backend (W04-07, GPL-3.0-or-later)
 

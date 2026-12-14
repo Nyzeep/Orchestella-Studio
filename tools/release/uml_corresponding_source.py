@@ -222,6 +222,7 @@ def check_manifest(root: Path, manifest: dict[str, Any]) -> list[str]:
         "umnet_bionic",
         "passt_bionic",
         "orchestella_uml_pty",
+        "terminal-pty-guest",
         "orchestella_uml_shm",
         "uml-alpine-minirootfs",
         "linux-full",
@@ -256,8 +257,16 @@ def check_manifest(root: Path, manifest: dict[str, Any]) -> list[str]:
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
 
-    # Check current candidate JNI/CMake sources if full repo tree is checked (all present).
+    # Check current candidate JNI/CMake and guest PTY sources.
     cand_hashes = manifest.get("historical_9_of_12_boundary", {}).get("candidate_current_source_sha256", {})
+    guest_pty = [a for a in manifest["artifacts"] if a.get("artifact_id") == "terminal-pty-guest"]
+    helper = "guest-assets/agent/terminal-pty.c"
+    required_pty_sources = {helper, "app/build.gradle.kts", "gradle/libs.versions.toml"}
+    if (len(guest_pty) != 1 or guest_pty[0].get("lane") != "standard"
+            or guest_pty[0].get("apk_entry") != "terminal_pty_guest"
+            or not required_pty_sources.issubset(guest_pty[0].get("repo_sources", []))
+            or not _DIGEST_RE.fullmatch(str(cand_hashes.get(helper, "")))):
+        errors.append("standard guest PTY lacks a unique artifact, source pin or NDK build recipe")
     for rel, expected_sha in cand_hashes.items():
         if rel in file_digests and file_digests[rel] != expected_sha:
             errors.append(
@@ -570,6 +579,7 @@ def verify_source_bundle(
         "umnet_bionic",
         "passt_bionic",
         "orchestella_uml_pty",
+        "terminal-pty-guest",
         "orchestella_uml_shm",
         "uml-alpine-minirootfs",
     }
