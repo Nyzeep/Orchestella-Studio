@@ -315,14 +315,16 @@ class _ActivityPainter extends CustomPainter {
         canvas.drawPath(
           path,
           paint
-            ..color = tint.withValues(alpha: .34)
-            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.6
+            ..strokeJoin = StrokeJoin.round
+            ..color = tint.withValues(alpha: .18),
         );
       }
       canvas.drawPath(
         path,
         paint
-          ..maskFilter = null
+          ..style = PaintingStyle.fill
           ..color = const Color(0xffffffff)
           ..shader = light,
       );
@@ -331,15 +333,76 @@ class _ActivityPainter extends CustomPainter {
     final stepX = size.width / 32;
     final stepY = size.height / 7;
     final gap = math.min(stepX, stepY) * .21;
-    final filled = (capacity ?? 0) * ResourceHistory.limit;
+    final cellRect = Offset.zero & size;
+    if (capacity != null) {
+      final filled = capacity! * ResourceHistory.limit;
+      final filledPath = Path();
+      final emptyPath = Path();
+      RRect? partialRRect;
+      Color? partialColor;
+      for (var i = 0; i < ResourceHistory.limit; i++) {
+        final v = (filled - i).clamp(0.0, 1.0);
+        final x = i ~/ 7;
+        final y = i % 7;
+        final cell = Rect.fromLTWH(
+          x * stepX,
+          y * stepY,
+          stepX,
+          stepY,
+        ).deflate(gap / 2);
+        final rrect = RRect.fromRectAndRadius(
+          cell,
+          Radius.circular(cell.shortestSide * .19),
+        );
+        if (v >= 0.999) {
+          filledPath.addRRect(rrect);
+        } else if (v <= 0.001) {
+          emptyPath.addRRect(rrect);
+        } else {
+          partialRRect = rrect;
+          partialColor = Color.lerp(
+            tint,
+            ink,
+            .5 + .5 * x / 31,
+          )!.withValues(alpha: .15 + .78 * v);
+        }
+      }
+      final gradStart = Color.lerp(tint, ink, .5)!;
+      final emptyGradient = LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [
+          gradStart.withValues(alpha: .15),
+          ink.withValues(alpha: .15),
+        ],
+      ).createShader(cellRect);
+      canvas.drawPath(emptyPath, paint..shader = emptyGradient);
+      final filledGradient = LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [
+          gradStart.withValues(alpha: .93),
+          ink.withValues(alpha: .93),
+        ],
+      ).createShader(cellRect);
+      canvas.drawPath(filledPath, paint..shader = filledGradient);
+      if (partialRRect != null && partialColor != null) {
+        canvas.drawRRect(
+          partialRRect,
+          paint
+            ..shader = null
+            ..color = partialColor,
+        );
+      }
+      return;
+    }
     final points = samples.whereType<double>();
     final floor = points.isEmpty ? 0.0 : points.reduce(math.min);
     final span = points.isEmpty ? 0.0 : points.reduce(math.max) - floor;
+    final emptyPath = Path();
     for (var i = 0; i < ResourceHistory.limit; i++) {
       final pos = i - ResourceHistory.limit + samples.length;
-      final v = capacity == null
-          ? (pos < 0 ? null : samples[pos])
-          : (filled - i).clamp(0.0, 1.0);
+      final v = pos < 0 ? null : samples[pos];
       final x = i ~/ 7;
       final y = i % 7;
       final cell = Rect.fromLTWH(
@@ -348,21 +411,23 @@ class _ActivityPainter extends CustomPainter {
         stepX,
         stepY,
       ).deflate(gap / 2);
-      final intensity = capacity == null && span >= .001 && v != null
-          ? .15 + .85 * (v - floor) / span
-          : v;
-      paint.color = intensity == null
-          ? ink.withValues(alpha: .085)
-          : Color.lerp(
-              tint,
-              ink,
-              .5 + .5 * x / 31,
-            )!.withValues(alpha: .15 + .78 * intensity);
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(cell, Radius.circular(cell.shortestSide * .19)),
-        paint,
+      final rrect = RRect.fromRectAndRadius(
+        cell,
+        Radius.circular(cell.shortestSide * .19),
       );
+      if (v == null) {
+        emptyPath.addRRect(rrect);
+        continue;
+      }
+      final intensity = span >= .001 ? .15 + .85 * (v - floor) / span : v;
+      paint.color = Color.lerp(
+        tint,
+        ink,
+        .5 + .5 * x / 31,
+      )!.withValues(alpha: .15 + .78 * intensity);
+      canvas.drawRRect(rrect, paint);
     }
+    canvas.drawPath(emptyPath, paint..color = ink.withValues(alpha: .085));
   }
 
   @override

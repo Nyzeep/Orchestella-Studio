@@ -370,6 +370,11 @@ class OrchestellaGlassHost extends StatelessWidget {
   final bool reduceTransparency, highContrast, lowRamDevice;
   final bool sizeToOverlay, autoAttachFrameMetrics;
 
+  /// Shared level-0 group token for content-plane glass surfaces so nested
+  /// widgets (e.g. [StorageDistribution]) batch onto the same capture pass
+  /// as surrounding workstation cards while overlays still elevate above them.
+  static final Object contentPlaneGlassGroup = Object();
+
   static void retryFrameBudget(BuildContext context) {
     context
         .getInheritedWidgetOfExactType<_GlassPolicy>()

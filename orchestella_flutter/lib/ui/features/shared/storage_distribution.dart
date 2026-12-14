@@ -75,6 +75,7 @@ class StorageDistribution extends StatelessWidget {
           SizedBox(
             height: math.max(38, scale * 26),
             child: prism.LiquidGlassGroup(
+              shared: OrchestellaGlassHost.contentPlaneGlassGroup,
               child: Row(
                 spacing: 4,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -136,12 +137,6 @@ class StorageDistribution extends StatelessWidget {
                                     rimTail: .22,
                                     saturation: 1.4,
                                   ),
-                            shadows: [
-                              BoxShadow(
-                                color: color.withValues(alpha: .15),
-                                blurRadius: 9,
-                              ),
-                            ],
                             child: label,
                           );
                         },
