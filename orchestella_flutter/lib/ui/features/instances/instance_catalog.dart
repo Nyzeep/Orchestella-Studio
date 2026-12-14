@@ -2,6 +2,48 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 
 enum InstanceFilter { all, running, stopped, abnormal }
 
+/// Returns a compact, unique label for [item] when another instance in [all]
+/// shares the same trimmed case-insensitive name.
+String disambiguatedInstanceLabel(
+  InstanceSummary item,
+  Iterable<InstanceSummary> all,
+) {
+  final normalized = item.name.trim().toLowerCase();
+  final peers = [
+    for (final other in all)
+      if (other.id != item.id && other.name.trim().toLowerCase() == normalized)
+        other,
+  ];
+  if (peers.isEmpty) return item.name;
+  final host = item.hostname.trim();
+  if (host.isNotEmpty) {
+    final hostLower = host.toLowerCase();
+    final hostCollision = peers.any(
+      (p) => p.hostname.trim().toLowerCase() == hostLower,
+    );
+    if (!hostCollision) return '${item.name} · $host';
+  }
+  final engine = item.engineLabel.trim();
+  if (engine.isNotEmpty) {
+    final hostLower = host.toLowerCase();
+    final engineLower = engine.toLowerCase();
+    final engineCollision = peers.any(
+      (p) =>
+          p.hostname.trim().toLowerCase() == hostLower &&
+          p.engineLabel.trim().toLowerCase() == engineLower,
+    );
+    if (!engineCollision) {
+      return host.isNotEmpty
+          ? '${item.name} · $host · $engine'
+          : '${item.name} · $engine';
+    }
+  }
+  final shortId = item.id.length > 8 ? item.id.substring(0, 8) : item.id;
+  return host.isNotEmpty
+      ? '${item.name} · $host · $shortId'
+      : '${item.name} · $shortId';
+}
+
 /// Session-only state. Keep the search and offset when the detail route
 /// replaces the tab, not the text field, focus node, or hundreds of widgets.
 class InstanceCatalog {

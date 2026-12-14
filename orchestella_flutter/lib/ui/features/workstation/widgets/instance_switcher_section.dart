@@ -7,6 +7,7 @@ import '../../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../core/icons/orchestella_icons.dart';
 import '../../../core/surfaces/optical_surface_card.dart';
 import '../../../core/theme/optical_tokens.dart';
+import '../../instances/instance_catalog.dart';
 import '../workstation_view_model.dart';
 
 typedef UndoRecentHistory = Future<bool> Function();
@@ -21,6 +22,7 @@ class InstanceSwitcherSection extends StatefulWidget {
     required this.onCreateInstance,
     this.onClearRecent,
     this.hasOtherInstances = false,
+    this.allInstances,
   });
 
   final List<InstanceSummary> instances;
@@ -29,6 +31,7 @@ class InstanceSwitcherSection extends StatefulWidget {
   final VoidCallback onCreateInstance;
   final Future<UndoRecentHistory?> Function()? onClearRecent;
   final bool hasOtherInstances;
+  final List<InstanceSummary>? allInstances;
 
   @override
   State<InstanceSwitcherSection> createState() =>
@@ -151,6 +154,10 @@ class _InstanceSwitcherSectionState extends State<InstanceSwitcherSection>
   Widget _tile(InstanceSummary item) => _InstanceTile(
     key: ValueKey(item.id),
     instance: item,
+    displayName: disambiguatedInstanceLabel(
+      item,
+      widget.allInstances ?? widget.instances,
+    ),
     grouped: widget.instances.length > _preview,
     onSelect: () => widget.onSelectInstance(item.id),
   );
@@ -452,11 +459,13 @@ class _InstanceTile extends StatefulWidget {
   const _InstanceTile({
     super.key,
     required this.instance,
+    required this.displayName,
     required this.onSelect,
     required this.grouped,
   });
 
   final InstanceSummary instance;
+  final String displayName;
   final VoidCallback onSelect;
 
   final bool grouped;
@@ -494,7 +503,7 @@ class _InstanceTileState extends State<_InstanceTile> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          instance.name,
+          widget.displayName,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: Theme.of(context).textTheme.bodyMedium?.copyWith(
@@ -527,7 +536,7 @@ class _InstanceTileState extends State<_InstanceTile> {
     return Semantics(
       button: true,
       label:
-          '切换到 ${instance.name}，${instanceStatusLabel(instance.status)}，'
+          '切换到 ${widget.displayName}，${instanceStatusLabel(instance.status)}，'
           '${instance.engineLabel}，${instance.cpuCores} vCPU',
       excludeSemantics: true,
       onTap: onSelect,
