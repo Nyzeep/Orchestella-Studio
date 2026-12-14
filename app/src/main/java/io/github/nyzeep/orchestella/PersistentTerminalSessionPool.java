@@ -597,6 +597,14 @@ public final class PersistentTerminalSessionPool {
             return session;
         }
 
+        private TerminalWorkspace terminalWorkspace;
+
+        synchronized TerminalWorkspace workspace() {
+            if (closed.get()) return null;
+            if (terminalWorkspace == null) terminalWorkspace = new TerminalWorkspace(this);
+            return terminalWorkspace;
+        }
+
         public String generation() { return generation; }
 
         public String instanceId() {
@@ -659,6 +667,9 @@ public final class PersistentTerminalSessionPool {
 
         public void close() {
             if (closed.compareAndSet(false, true)) {
+                synchronized (this) {
+                    if (terminalWorkspace != null) terminalWorkspace.close();
+                }
                 rwLock.writeLock().lock();
                 try {
                     outputListeners.clear();

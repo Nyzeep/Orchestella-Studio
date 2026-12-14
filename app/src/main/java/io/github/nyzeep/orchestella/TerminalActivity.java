@@ -97,9 +97,12 @@ public class TerminalActivity extends ComponentActivity {
                 ui.removeCallbacks(appearanceTask);
                 ui.post(appearanceTask);
             };
-    private PersistentTerminalSessionPool.SessionHolder attachedHolder;
+    private volatile PersistentTerminalSessionPool.SessionHolder attachedHolder;
+    private PersistentTerminalSessionPool.SessionHolder ownerHolder;
+    private TerminalWorkspace workspace;
+    private boolean openingTerminal;
     private Consumer<String> terminalOutputListener;
-    private int bindingGeneration;
+    private volatile int bindingGeneration;
     private volatile boolean terminalConnected;
     private String commandDraft;
     private boolean commandDraftOffered;
@@ -320,6 +323,7 @@ public class TerminalActivity extends ComponentActivity {
         auxiliaryKeyBar.setStateMachine(stickyStateMachine);
         auxiliaryKeyBar.setTerminalView(terminalView);
         auxiliaryKeyBar.setCommandEntryAction(this::showCommandEntryDialog);
+        auxiliaryKeyBar.setNewSessionAction(this::requestNewTerminal, this::canOpenTerminal);
         rootLayout.addView(auxiliaryKeyBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -347,26 +351,13 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onNewSessionRequested() {
-                if (multiManager != null && instanceId != null) {
-                    try {
-                        TerminalSessionInstance newSession = multiManager.createSession(instanceId, null);
-                        multiManager.switchActiveSession(instanceId, newSession.getSessionId());
-                        switchToSessionUi(newSession);
-                        setDrawerOpen(false);
-                        android.widget.Toast.makeText(TerminalActivity.this,
-                                getString(R.string.terminal_new_session_toast), android.widget.Toast.LENGTH_SHORT).show();
-                    } catch (Exception e) {
-                        android.widget.Toast.makeText(TerminalActivity.this, e.getMessage(), android.widget.Toast.LENGTH_SHORT).show();
-                    }
-                    if (drawerPanel != null) {
-                        drawerPanel.refresh();
-                    }
-                }
+                requestNewTerminal();
             }
 
             @Override
             public void onSessionRenamed(TerminalSessionInstance targetSession, String newTitle) {
-                if (targetSession.getInstanceId().equals(instanceId)
+                if (workspace != null && workspace.resolve(targetSession) != null
+                        && targetSession.getInstanceId().equals(instanceId)
                         && multiManager.renameSession(instanceId, targetSession.getSessionId(), newTitle)) {
                     TerminalSessionInstance currentActive = multiManager.getActiveSession(instanceId);
                     updateSessionChip(currentActive);
@@ -378,28 +369,14 @@ public class TerminalActivity extends ComponentActivity {
 
             @Override
             public void onSessionClosed(TerminalSessionInstance targetSession) {
-                if (targetSession.getInstanceId().equals(instanceId)) {
-                    boolean wasActive = targetSession.getSessionId().equals(
-                            multiManager.getActiveSession(instanceId) != null
-                                    ? multiManager.getActiveSession(instanceId).getSessionId()
-                                    : "");
-                    multiManager.closeSession(instanceId, targetSession.getSessionId());
-                    if (wasActive) {
-                        TerminalSessionInstance nextActive = multiManager.getActiveSession(instanceId);
-                        if (nextActive != null) {
-                            switchToSessionUi(nextActive);
-                        } else {
-                            TerminalSessionInstance fallback = multiManager.createSession(instanceId, "终端 1");
-                            switchToSessionUi(fallback);
-                        }
-                    } else {
-                        TerminalSessionInstance currentActive = multiManager.getActiveSession(instanceId);
-                        updateSessionChip(currentActive);
-                    }
-                    if (drawerPanel != null) {
-                        drawerPanel.refresh();
-                    }
-                }
+                if (workspace == null || !targetSession.getInstanceId().equals(instanceId)) return;
+                boolean selected = targetSession == multiManager.getActiveSession(instanceId);
+                if (!workspace.closeTab(targetSession)) return;
+                TerminalSessionInstance active = multiManager.getActiveSession(instanceId);
+                if (selected) switchToSessionUi(active);
+                else updateSessionChip(active);
+                refreshNewTerminalAction();
+                drawerPanel.refresh();
             }
 
             @Override
@@ -502,6 +479,7 @@ public class TerminalActivity extends ComponentActivity {
             public void onDrawerOpened(View drawerView) {
                 drawerOpening = true;
                 drawerLayout.closing = false;
+                refreshNewTerminalAction();
                 refreshDrawerPower();
                 refreshLiveRuntimeIdentity();
             }
@@ -1090,6 +1068,7 @@ public class TerminalActivity extends ComponentActivity {
         if (open) {
             drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED, GravityCompat.END);
             refreshLiveRuntimeIdentity();
+            refreshNewTerminalAction();
             drawerPanel.refresh();
             drawerLayout.openDrawer(GravityCompat.END, animate);
         } else {
@@ -1112,10 +1091,60 @@ public class TerminalActivity extends ComponentActivity {
     }
 
     private void selectSession(TerminalSessionInstance target) {
-        if (!target.getInstanceId().equals(instanceId)
+        if (workspace == null || workspace.resolve(target) == null
+                || !target.getInstanceId().equals(instanceId)
                 || !multiManager.switchActiveSession(instanceId, target.getSessionId())) return;
         switchToSessionUi(target);
         setDrawerOpen(false);
+    }
+
+    private boolean canOpenTerminal() {
+        return attachedHolder != null && !openingTerminal && workspace != null && workspace.canOpen();
+    }
+
+    private void refreshNewTerminalAction() {
+        if (drawerPanel != null) drawerPanel.setNewTerminalAvailable(canOpenTerminal(), openingTerminal);
+        if (auxiliaryKeyBar != null) auxiliaryKeyBar.refreshNewSessionAction();
+    }
+
+    private void requestNewTerminal() {
+        if (!canOpenTerminal() || !foregroundActive || terminalBgExecutor.isShutdown()) return;
+        final TerminalWorkspace requested = workspace;
+        final TerminalPtyHub hub = session.secondaryTerminals();
+        final int generation = bindingGeneration;
+        final int columns = terminalView.getTerminalColumns();
+        final int rows = terminalView.getTerminalRows();
+        openingTerminal = true;
+        refreshNewTerminalAction();
+        terminalBgExecutor.execute(() -> {
+            ExecutionSession opened = null;
+            try {
+                if (hub != null) opened = hub.open(columns, rows);
+            } catch (java.io.IOException unavailable) {
+                // The original terminal and its pending input remain untouched.
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+            final ExecutionSession result = opened;
+            boolean posted = ui.post(() -> {
+                openingTerminal = false;
+                if (isFinishing() || isDestroyed() || !foregroundActive
+                        || generation != bindingGeneration || workspace != requested) {
+                    if (result != null) result.close();
+                    if (!isDestroyed()) refreshNewTerminalAction();
+                    return;
+                }
+                TerminalSessionInstance next = requested.adopt(result);
+                if (next != null) {
+                    switchToSessionUi(next);
+                    setDrawerOpen(false);
+                }
+                refreshNewTerminalAction();
+                android.widget.Toast.makeText(this, next == null ? R.string.terminal_session_unavailable
+                        : R.string.terminal_new_session_toast, android.widget.Toast.LENGTH_SHORT).show();
+            });
+            if (!posted && result != null) result.close();
+        });
     }
 
     static boolean shouldCollapseAuxiliaryBarForViewport(
@@ -1205,6 +1234,7 @@ public class TerminalActivity extends ComponentActivity {
         }
         attachedHolder = null;
         terminalOutputListener = null;
+        refreshNewTerminalAction();
     }
 
     @Override
@@ -1219,6 +1249,8 @@ public class TerminalActivity extends ComponentActivity {
                 detachTerminalListener();
                 terminalConnected = false;
                 this.instanceId = newInstanceId;
+                ownerHolder = null;
+                workspace = null;
                 bridgeToken = null;
                 session = null;
                 sessionRuntimeIdentity = null;
@@ -1247,8 +1279,11 @@ public class TerminalActivity extends ComponentActivity {
             intent.removeExtra("command");
             if (cmd != null && !cmd.isEmpty()) {
                 final String commandInstance = instanceId;
+                final var commandTarget = attachedHolder;
+                final int commandGeneration = bindingGeneration;
                 Runnable dispatch = () -> {
-                    if (!java.util.Objects.equals(commandInstance, instanceId) || !terminalConnected) return;
+                    if (!java.util.Objects.equals(commandInstance, instanceId) || !terminalConnected
+                            || commandGeneration != bindingGeneration || attachedHolder != commandTarget) return;
                     send(cmd);
                 };
                 if (terminalView != null) terminalView.postDelayed(dispatch, 300L);
@@ -1397,7 +1432,7 @@ public class TerminalActivity extends ComponentActivity {
         updateSessionChip(active);
     }
 
-    private void showTerminalSession(PersistentTerminalSessionPool.SessionHolder holder, boolean consoleConnected) {
+    private void showTerminalSession(PersistentTerminalSessionPool.SessionHolder owner, boolean consoleConnected) {
         if (offlineCardView != null) {
             offlineCardView.setVisibility(View.GONE);
         }
@@ -1420,41 +1455,29 @@ public class TerminalActivity extends ComponentActivity {
             }
         }
 
-        TerminalSessionInstance selected = null;
-        if (instanceId != null) {
-            if (multiManager == null) {
-                multiManager = MultiTerminalSessionManager.getInstance();
-            }
-            selected = multiManager.getActiveSession(instanceId);
-            if (selected == null) {
-                selected = multiManager.createSession(instanceId, "终端 1");
-                String snapshot = holder.getTranscript();
-                if (snapshot != null && !snapshot.isEmpty()) {
-                    selected.appendOutput(snapshot);
-                }
-            }
-            // W1-05 (T-14): every session of the instance renders the console's
-            // canonical screen model, which only the holder's pump thread parses.
-            // Binding all of them here is what keeps a secondary tab live after a
-            // switch — the old per-session mirrors were fed on the UI thread (or
-            // froze), and the primary mirror was parsed a second time, duplicating
-            // DSR replies.
-            for (TerminalSessionInstance candidate : multiManager.listSessions(instanceId)) {
-                candidate.bindScreenModel(holder.getScreenModel());
-            }
-            if (drawerPanel != null) {
-                drawerPanel.refresh();
-            }
-        }
-
-        if (session != holder.rawSession()) bridgeStatus = "正在启动";
-        session = holder.rawSession();
-        terminalConnected = consoleConnected;
-        terminalView.setTerminalInputEnabled(consoleConnected);
+        TerminalWorkspace owned = owner.workspace();
+        if (owned == null) return;
+        workspace = owned;
+        ownerHolder = owner;
+        multiManager = workspace.tabs;
+        final TerminalSessionInstance selected = multiManager.getActiveSession(instanceId);
+        final PersistentTerminalSessionPool.SessionHolder holder = workspace.resolve(selected);
+        if (holder == null) return;
+        if (session != owner.rawSession()) bridgeStatus = "正在启动";
+        session = owner.rawSession(); // Power, clipboard and Bridge always belong to the VM.
+        terminalConnected = holder == owner ? consoleConnected : holder.isAlive();
+        terminalView.setTerminalInputEnabled(terminalConnected);
         terminalView.startCursorBlink();
-        if (consoleConnected) offerCommandDraftOnce();
+        if (drawerPanel != null) {
+            drawerPanel.bindSessions(multiManager, tab -> {
+                var bound = owned.resolve(tab);
+                return bound != null && bound.isAlive();
+            });
+            drawerPanel.refresh();
+        }
         if (attachedHolder == holder) {
             updateSessionChip(selected);
+            refreshNewTerminalAction();
             scheduleTerminalResize();
             return;
         }
@@ -1500,8 +1523,8 @@ public class TerminalActivity extends ComponentActivity {
                 // model, so nothing here may parse again (no feedBackgroundScreens,
                 // no duplicate DSR replies, no secondary-pane freeze).
                 if (batch.isEmpty() && dropped == 0) return;
-                TerminalSessionInstance active = multiManager.getActiveSession(boundInstanceId);
-                if (active != null) {
+                TerminalSessionInstance active = selected;
+                if (owned.resolve(active) == holder) {
                     if (dropped > 0) {
                         if (!truncationMarked[0]) {
                             truncationMarked[0] = true;
@@ -1517,7 +1540,7 @@ public class TerminalActivity extends ComponentActivity {
                     active.appendOutput(batch);
                 }
                 terminalView.requestSessionRender();
-                LogViewerActivity.appendGuestConsole(this, boundInstanceId, batch);
+                if (holder == owner) LogViewerActivity.appendGuestConsole(this, boundInstanceId, batch);
             });
         };
         attachedHolder = holder;
@@ -1525,19 +1548,24 @@ public class TerminalActivity extends ComponentActivity {
         sessionDeathHandled.set(false);
         holder.setSessionEndListener(id -> ui.post(() -> {
             if (generation != bindingGeneration || attachedHolder != holder) return;
+            if (holder != owner && owner.hasOwner()) {
+                // Stay on the completed transcript. Never send keystrokes meant
+                // for a just-exited child to the VM console by auto-switching.
+                terminalConnected = false;
+                terminalView.setTerminalInputEnabled(false);
+                updateSessionChip(selected);
+                refreshNewTerminalAction();
+                if (drawerPanel != null) drawerPanel.refresh();
+                return;
+            }
             if (!holder.hasOwner() || sessionDeathHandled.compareAndSet(false, true)) reconcileAndConnect();
         }));
         String replay = holder.attach(terminalOutputListener);
-        TerminalSessionInstance primary = multiManager.getPrimarySession(boundInstanceId);
-        if (selected != null && selected == primary) {
-            terminalView.setSessionScreen(holder.getScreenModel());
-            selected.clear();
-            selected.appendOutput(replay);
-        } else if (selected != null) {
-            terminalView.setSessionScreen(selected.getScreenModel());
-        } else {
-            terminalView.setSessionScreen(holder.getScreenModel());
-        }
+        terminalView.setSessionScreen(holder.getScreenModel());
+        selected.clear();
+        selected.appendOutput(replay);
+        refreshNewTerminalAction();
+        if (terminalConnected) offerCommandDraftOnce();
         terminalView.setBellForeground(terminalResumed);
         startBridgeServingIfNecessary(session);
         scheduleTerminalResize();
@@ -1995,9 +2023,10 @@ public class TerminalActivity extends ComponentActivity {
         if (commandDraftOffered || commandDraft == null || commandDraft.isEmpty()) return;
         commandDraftOffered = true;
         final String draft = commandDraft;
+        final int draftGeneration = bindingGeneration;
         commandDraft = null;
         ui.postDelayed(() -> {
-            if (isFinishing() || isDestroyed() || !terminalConnected) return;
+            if (isFinishing() || isDestroyed() || !terminalConnected || draftGeneration != bindingGeneration) return;
             showCommandEntryDialog(draft);
         }, 800);
     }
@@ -2006,7 +2035,8 @@ public class TerminalActivity extends ComponentActivity {
 
     private void showCommandEntryDialog(String draft) {
         if (!terminalConnected) return;
-        final ExecutionSession commandSession = session;
+        final var commandSession = attachedHolder;
+        final int commandGeneration = bindingGeneration;
         // UI-15：命令输入框归到全项目唯一的 32dp 弹窗；输入仍走同一个
         // OeSliderView 之前的粘贴通道（pasteText + ENTER），语义未变。
         OeDialogs.input(
@@ -2019,7 +2049,8 @@ public class TerminalActivity extends ComponentActivity {
                 true,
                 true,
                 text -> {
-                    if (!terminalConnected || session != commandSession || text.isEmpty()) return;
+                    if (!terminalConnected || attachedHolder != commandSession
+                            || bindingGeneration != commandGeneration || text.isEmpty()) return;
                     TerminalInputConnection connection = terminalView.getCurrentInputConnection();
                     if (connection != null && connection.pasteText(text))
                         terminalView.sendTerminalKey(android.view.KeyEvent.KEYCODE_ENTER);
@@ -2066,14 +2097,17 @@ public class TerminalActivity extends ComponentActivity {
     }
 
     private void sendTerminalResize() {
-        if (!terminalConnected || session == null || resizeExecutor.isShutdown()) return;
-        final ExecutionSession target = session;
+        if (!terminalConnected || attachedHolder == null || resizeExecutor.isShutdown()) return;
+        final var recipient = attachedHolder;
+        final ExecutionSession target = recipient.rawSession();
+        final boolean primary = recipient == ownerHolder;
         final int columns = terminalView.getTerminalColumns();
         final int rows = terminalView.getTerminalRows();
         final int generation = bindingGeneration;
         resizeExecutor.execute(() -> {
-            if (generation != bindingGeneration || target != session) return;
+            if (generation != bindingGeneration || recipient != attachedHolder) return;
             target.resizeTerminalHost(columns, rows);
+            if (!primary) return;
             io.github.nyzeep.orchestella.runtime.contract.BridgeClient client = target.bridgeClient();
             if (client == null || !client.isReady()) {
                 android.util.Log.i("OrchestellaBridge", "resize skipped state="
@@ -2106,57 +2140,21 @@ public class TerminalActivity extends ComponentActivity {
     }
 
     /**
-     * W1-05 (T-14): tab-switch binding decision, extracted so a zero-device test
-     * can pin the single-stream ownership contract. Returns the screen model the
-     * view must render — after binding {@code targetSession} to the holder's
-     * canonical model — or null when there is no live console and the caller must
-     * replay the session transcript instead.
+     * Rebind the visible reader, writer, screen and IME as one operation. All
+     * other holders keep parsing their own streams while their tabs are hidden.
      */
-    static io.github.nyzeep.orchestella.terminal.TerminalScreenModel bindSessionScreenForSwitch(
-            PersistentTerminalSessionPool.SessionHolder holder,
-            TerminalSessionInstance targetSession,
-            TerminalSessionInstance primarySession) {
-        if (holder == null) return null;
-        io.github.nyzeep.orchestella.terminal.TerminalScreenModel canonical = holder.getScreenModel();
-        if (targetSession == primarySession) return canonical;
-        // With the console live, every tab renders the canonical screen model.
-        // Binding here also covers sessions created after the attach; the pump
-        // keeps feeding that model, so a secondary pane stays live instead of
-        // freezing on a private mirror nobody parses anymore.
-        targetSession.bindScreenModel(canonical);
-        return canonical;
-    }
-
     private void switchToSessionUi(TerminalSessionInstance targetSession) {
-        if (targetSession == null || terminalView == null) {
-            return;
-        }
+        if (terminalView == null || ownerHolder == null || workspace == null
+                || workspace.resolve(targetSession) == null) return;
         if (pasteConfirmation != null) pasteConfirmation.dismiss();
         if (auxiliaryKeyBar != null) auxiliaryKeyBar.collapseTools();
-        updateSessionChip(targetSession);
         stickyStateMachine.reset();
-        PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
-        TerminalSessionInstance primary = multiManager != null && instanceId != null
-                ? multiManager.getPrimarySession(instanceId) : null;
-        if (holder != null && targetSession == primary) {
-            // The primary session is the console itself: re-attach so its canonical
-            // screen model (and the live listener generation) is the one on screen.
-            detachTerminalListener();
-            showTerminalSession(holder, holder.isAlive());
-        } else {
-            io.github.nyzeep.orchestella.terminal.TerminalScreenModel bound =
-                    bindSessionScreenForSwitch(holder, targetSession, primary);
-            if (bound != null) {
-                terminalView.setSessionScreen(bound);
-            } else {
-                terminalView.replaceTranscript(targetSession.getTranscript());
-            }
-        }
-        terminalView.requestTerminalFocus();
-        terminalView.post(terminalView::scrollToBottom);
-        if (drawerPanel != null) {
-            drawerPanel.refresh();
-        }
+        showTerminalSession(ownerHolder, ownerHolder.isAlive());
+        if (terminalConnected) terminalView.requestTerminalFocus();
+        final int generation = bindingGeneration;
+        terminalView.post(() -> {
+            if (generation == bindingGeneration) terminalView.scrollToBottom();
+        });
     }
 
     /** Not an extra touch target: the whole chip remains a single named button. */

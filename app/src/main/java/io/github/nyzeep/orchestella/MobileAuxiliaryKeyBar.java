@@ -40,6 +40,9 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     private InteractiveTerminalEngine terminalEngine;
     private ModernTerminalView terminalView;
     private Runnable commandEntryAction;
+    private Runnable newSessionAction;
+    private java.util.function.BooleanSupplier newSessionAvailable;
+    private Button newSession;
     private AppTheme theme;
     private TerminalChrome chrome;
     private int keySurface;
@@ -55,6 +58,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         workspaceRail = enabled;
         extraKeys = null;
         disclosure = null;
+        newSession = null;
         extraPages.clear();
         removeAllViews();
         init(getContext());
@@ -64,6 +68,21 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         }
     }
     public void setCommandEntryAction(Runnable action) { commandEntryAction = action; }
+    public void setNewSessionAction(Runnable action, java.util.function.BooleanSupplier available) {
+        newSessionAction = action;
+        newSessionAvailable = available;
+        refreshNewSessionAction();
+    }
+
+    public void refreshNewSessionAction() {
+        if (newSession == null) return;
+        newSession.setVisibility(newSessionAction == null ? GONE : VISIBLE);
+        boolean available = newSessionAvailable != null && newSessionAvailable.getAsBoolean();
+        newSession.setEnabled(available);
+        newSession.setAlpha(available ? 1f : .56f);
+        newSession.setContentDescription(getContext().getString(available
+                ? R.string.terminal_session_create : R.string.terminal_session_unavailable));
+    }
     private final StickyModifierStateMachine.Listener modifierListener = (modifier, state) -> {
         if (Looper.myLooper() == Looper.getMainLooper()) updateModifierVisual(modifier, state);
         else mainHandler.post(() -> updateModifierVisual(modifier, state));
@@ -178,6 +197,11 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
             extraKeys.setOrientation(VERTICAL);
             addView(extraKeys, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
             LinearLayout categories = extraPage(null, touchTarget);
+            newSession = addPrimaryKey(categories, context.getString(R.string.terminal_session_short), v -> {
+                if (newSessionAction != null && newSessionAvailable != null
+                        && newSessionAvailable.getAsBoolean()) newSessionAction.run();
+            });
+            refreshNewSessionAction();
             LinearLayout edit = extraPage(context.getString(R.string.terminal_rail_edit), touchTarget);
             LinearLayout move = extraPage(context.getString(R.string.terminal_rail_move), touchTarget);
             LinearLayout symbols = extraPage(context.getString(R.string.terminal_rail_symbols), touchTarget);
@@ -348,6 +372,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     }
 
     private void setExpanded(boolean expanded) {
+        if (expanded) refreshNewSessionAction();
         if (expanded && !canExpand) {
             android.widget.Toast.makeText(getContext(), R.string.terminal_rail_no_space,
                     android.widget.Toast.LENGTH_SHORT).show();

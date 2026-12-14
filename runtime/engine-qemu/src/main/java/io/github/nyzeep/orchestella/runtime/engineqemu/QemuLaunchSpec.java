@@ -597,17 +597,26 @@ public final class QemuLaunchSpec {
      * but unverified on real devices.
      */
     public static String[] withAudioChannel(String[] launch, String privateSocketPath) {
+        return withPrivateSerialChannel(launch, privateSocketPath, "audio");
+    }
+
+    /** Private PTY transport; no TCP listener, no access to the main console. */
+    public static String[] withTerminalChannel(String[] launch, String privateSocketPath) {
+        return withPrivateSerialChannel(launch, privateSocketPath, "pty");
+    }
+
+    private static String[] withPrivateSerialChannel(String[] launch, String privateSocketPath, String id) {
         Objects.requireNonNull(launch, "launch");
         if (privateSocketPath == null || !privateSocketPath.startsWith("/")
                 || privateSocketPath.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 100
                 || privateSocketPath.indexOf(',') >= 0 || privateSocketPath.indexOf('\\') >= 0
                 || privateSocketPath.chars().anyMatch(value -> value < 0x20)) {
-            throw new IllegalArgumentException("invalid private audio socket path");
+            throw new IllegalArgumentException("invalid private " + id + " socket path");
         }
         List<String> arguments = new ArrayList<>(java.util.Arrays.asList(launch));
         if (!arguments.contains("virtio-serial-device")) throw new IllegalArgumentException("virtio serial is absent");
-        Collections.addAll(arguments, "-chardev", "socket,id=audio,path=" + privateSocketPath + ",server=on,wait=off",
-                "-device", "virtserialport,chardev=audio,name=orchestella.audio");
+        Collections.addAll(arguments, "-chardev", "socket,id=" + id + ",path=" + privateSocketPath + ",server=on,wait=off",
+                "-device", "virtserialport,chardev=" + id + ",name=orchestella." + id);
         return arguments.toArray(new String[0]);
     }
 

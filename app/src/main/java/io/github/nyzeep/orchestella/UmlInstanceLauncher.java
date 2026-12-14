@@ -1471,6 +1471,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         gpuBootCreds,
                         guestIcdAssetStager,
                         context);
+                byte[] terminalProgram = GuestTerminalPayload.load(context);
+                if (terminalProgram != null) {
+                    try {
+                        java.nio.file.Files.write(bootCredsDir.resolve(GuestTerminalPayload.NAME),
+                                terminalProgram, java.nio.file.StandardOpenOption.CREATE_NEW);
+                    } catch (IOException unavailable) {
+                        logWarnSafe("uml-terminal-pty-not-staged");
+                    }
+                }
                 try {
                     displayShmLayout = UmlShmDisplayLayout.prepare(
                             runtimeDir,
@@ -2400,6 +2409,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
     /** Standalone UML session owning PTY, Bridge v1 client, ephemeral root, and reservation. */
     public static final class Session implements ExecutionSession, RuntimeOwnedSession {
+        @Override public TerminalPtyHub secondaryTerminals() {
+            return handle instanceof TerminalPtyHub.Source source ? source.terminalHub() : null;
+        }
+
         private final String instanceId;
         private final String generation;
         private final String kernelProfile;

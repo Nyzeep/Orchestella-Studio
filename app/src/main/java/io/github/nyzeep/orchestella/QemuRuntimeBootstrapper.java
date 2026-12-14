@@ -49,6 +49,11 @@ public final class QemuRuntimeBootstrapper {
     private final RootfsStreamOpener rootfsStreams;
     /** Non-fatal degradation sink; never fails a launch (production wires it to the timeline). */
     private final java.util.function.Consumer<String> degradations;
+    private byte[] terminalProgram;
+
+    void includeTerminalProgram(byte[] verifiedProgram) {
+        terminalProgram = verifiedProgram;
+    }
 
     public QemuRuntimeBootstrapper(RuntimeArtifactManifest manifest,
             java.util.function.Function<String, InputStream> assetStreams,
@@ -290,6 +295,20 @@ public final class QemuRuntimeBootstrapper {
                             firstBootScript,
                             distroManifest.sha256(),
                             out);
+                }
+            }
+            if (terminalProgram != null) {
+                java.io.ByteArrayOutputStream segment = new java.io.ByteArrayOutputStream();
+                EmbeddedProvisionInput.writeTerminalSegment(terminalProgram, segment);
+                if (credentialsOnly && Files.size(partial) - Files.size(baseInitramfs) + segment.size()
+                        > EmbeddedProvisionInput.CREDENTIALS_ONLY_MAX_BYTES) {
+                    // Optional PTYs must not break the existing bounded boot path.
+                    degradations.accept("terminal-pty-skipped-size");
+                } else {
+                    try (java.io.OutputStream out = Files.newOutputStream(partial,
+                            java.nio.file.StandardOpenOption.APPEND)) {
+                        segment.writeTo(out);
+                    }
                 }
             }
             if (measurePhases) timeline.notePhase("segment-write", elapsedMs(segmentStart));

@@ -226,7 +226,8 @@ Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeSpawnUml(
         jstring workingDir,
         jint columns,
         jint rows,
-        jboolean networkRequested) {
+        jboolean networkRequested,
+        jint secondaryFd) {
     if (executable == nullptr || argv == nullptr || workingDir == nullptr) {
         throwIoException(env, "null launch argument", EINVAL);
         return nullptr;
@@ -380,11 +381,14 @@ Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeSpawnUml(
         ioctl(slaveFd, TIOCSCTTY, 0);
 
         const bool usesNetwork = network[1] >= 0;
-        const int lastReserved = usesNetwork ? umlNetworkFd : 4;
+        constexpr int terminalMuxFd = 6;
+        const bool usesSecondary = secondaryFd >= 0;
+        const int lastReserved = usesSecondary ? terminalMuxFd : (usesNetwork ? umlNetworkFd : 4);
         if (!moveFdAbove(slaveFd, lastReserved)
                 || !moveFdAbove(ctrlIn[0], lastReserved)
                 || !moveFdAbove(ctrlOut[1], lastReserved)
-                || (usesNetwork && !moveFdAbove(network[1], lastReserved))) {
+                || (usesNetwork && !moveFdAbove(network[1], lastReserved))
+                || (usesSecondary && !moveFdAbove(secondaryFd, lastReserved))) {
             _exit(126);
         }
 
@@ -393,9 +397,11 @@ Java_io_github_nyzeep_orchestella_UmlNativePtyBridge_nativeSpawnUml(
                 || dup2(slaveFd, STDERR_FILENO) < 0
                 || dup2(ctrlIn[0], 3) < 0
                 || dup2(ctrlOut[1], 4) < 0
-                || (usesNetwork && dup2(network[1], umlNetworkFd) < 0)) {
+                || (usesNetwork && dup2(network[1], umlNetworkFd) < 0)
+                || (usesSecondary && dup2(secondaryFd, terminalMuxFd) < 0)) {
             _exit(126);
         }
+        if (usesSecondary && !usesNetwork) closeIfValid(umlNetworkFd);
 
         closeIfValid(slaveFd);
         closeIfValid(ctrlIn[0]);

@@ -64,6 +64,26 @@ public final class TerminalDrawerPanel extends LinearLayout {
     private LinearLayout closeActions;
     private TerminalSessionInstance pendingClose;
     private RecyclerView sessionList;
+    private MultiTerminalSessionManager sessionsManager = MultiTerminalSessionManager.getInstance();
+    private java.util.function.Predicate<TerminalSessionInstance> connectedSession;
+
+    public void bindSessions(MultiTerminalSessionManager manager,
+            java.util.function.Predicate<TerminalSessionInstance> connected) {
+        if (sessionsManager != manager) cancelPendingClose();
+        sessionsManager = manager;
+        connectedSession = connected;
+    }
+
+    public void setNewTerminalAvailable(boolean available, boolean opening) {
+        btnNewTerminal.setEnabled(available);
+        btnNewTerminal.setText(opening ? R.string.terminal_session_opening : R.string.terminal_drawer_new);
+        btnNewTerminal.setContentDescription(getContext().getString(opening
+                ? R.string.terminal_session_opening : available
+                ? R.string.terminal_session_create : R.string.terminal_session_unavailable));
+        btnNewTerminal.setTooltipText(getContext().getString(available
+                ? R.string.terminal_drawer_hint : R.string.terminal_session_unavailable));
+        btnNewTerminal.setAlpha(available ? 1f : .56f);
+    }
     private LinearLayout workspaceRows;
     private final List<SessionViewHolder> workspaceHolders = new ArrayList<>();
     private int statusError;
@@ -125,7 +145,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         TerminalSessionInstance target = pendingClose;
         cancelPendingClose();
         if (target != null && target.getInstanceId().equals(instanceId)
-                && MultiTerminalSessionManager.getInstance().listSessions(instanceId).contains(target)
+                && sessionsManager.listSessions(instanceId).contains(target)
                 && callback != null) callback.onSessionClosed(target);
     }
 
@@ -213,6 +233,8 @@ public final class TerminalDrawerPanel extends LinearLayout {
         btnNewTerminal.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_new));
         btnNewTerminal.setTooltipText(context.getString(R.string.terminal_drawer_hint));
         btnNewTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        btnNewTerminal.setMinHeight(dpToPx(48));
+        setNewTerminalAvailable(false, false);
 
         btnNewTerminal.setOnClickListener(v -> {
             if (this.callback != null) {
@@ -288,7 +310,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         bottomBar.setPadding(0, dpToPx(6), 0, dpToPx(4));
 
         tvSessionCount = new TextView(context);
-        tvSessionCount.setText("共 0 个视图");
+        tvSessionCount.setText("共 0 个会话");
         tvSessionCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvSessionCount.setTextColor(theme.getTextDim());
         LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f);
@@ -325,9 +347,9 @@ public final class TerminalDrawerPanel extends LinearLayout {
             return;
         }
         List<TerminalSessionInstance> sessions =
-                MultiTerminalSessionManager.getInstance().listSessions(instanceId);
+                sessionsManager.listSessions(instanceId);
         adapter.setSessions(sessions);
-        tvSessionCount.setText(String.format(java.util.Locale.getDefault(), "共 %d 个视图", sessions.size()));
+        tvSessionCount.setText(String.format(java.util.Locale.getDefault(), "共 %d 个会话", sessions.size()));
     }
 
     /**
@@ -508,14 +530,16 @@ public final class TerminalDrawerPanel extends LinearLayout {
 
         public void bind(TerminalSessionInstance session) {
             tvTitle.setText(session.getTitle());
-            TerminalSessionInstance selected = MultiTerminalSessionManager.getInstance().getActiveSession(instanceId);
+            TerminalSessionInstance selected = sessionsManager.getActiveSession(instanceId);
             boolean isActive = selected != null && selected.getSessionId().equals(session.getSessionId());
-            boolean connected = io.github.nyzeep.orchestella.PersistentTerminalSessionPool.getInstance().hasActiveSession(instanceId);
+            boolean connected = connectedSession != null ? connectedSession.test(session)
+                    : io.github.nyzeep.orchestella.PersistentTerminalSessionPool.getInstance().hasActiveSession(instanceId);
+            boolean primary = connectedSession != null && session == sessionsManager.getPrimarySession(instanceId);
+            btnClose.setVisibility(primary ? GONE : VISIBLE);
+            btnClose.setEnabled(!primary);
             tvCommandState.setVisibility(workspaceChrome ? VISIBLE : GONE);
             if (workspaceChrome) {
-                // All views in this instance share the canonical PTY. Do not infer a per-tab process.
-                var holder = io.github.nyzeep.orchestella.PersistentTerminalSessionPool.getInstance().getHolder(instanceId);
-                var status = holder != null && holder.isAlive() ? holder.getScreenModel().reportedShellStatus() : null;
+                var status = connected ? session.getScreenModel().reportedShellStatus() : null;
                 Integer exit = status == null ? null : status.exitCode();
                 int label = status == null ? R.string.terminal_workspace_offline
                         : status.executing() ? R.string.terminal_workspace_running
