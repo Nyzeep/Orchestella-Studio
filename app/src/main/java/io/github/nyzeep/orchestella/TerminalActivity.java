@@ -147,6 +147,11 @@ public class TerminalActivity extends ComponentActivity {
     private DockPlacement dockPlacement;
     private int tinyWindowAction = View.NO_ID;
     private boolean compactWorkspace;
+    private boolean shortSessionTitle;
+    private TerminalPtyHub observedHub;
+    private final Runnable onHubChange = () -> runOnUiThread(() -> {
+        if (!isDestroyed() && observedHub != null) refreshNewTerminalAction();
+    });
     private boolean railPinned;
     private boolean drawerOpening;
     private Button railPinButton;
@@ -525,6 +530,9 @@ public class TerminalActivity extends ComponentActivity {
             int keyHeight = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
             auxiliaryKeyBar.setExpansionAvailable(showAuxBar && safeHeight >= 2 * keyHeight + dpToPx(96));
             auxiliaryKeyBar.setVisibility(showAuxBar ? View.VISIBLE : View.GONE);
+            if (compactWorkspace && dockPlacement == DockPlacement.BOTTOM) {
+                sizeSessionChip(measuredWidth - leftInset - rightInset, showAuxBar);
+            }
             v.setPadding(leftInset, statusBarAndCutoutInsets.top, rightInset,
                     compactWorkspace || !showAuxBar ? targetBottomPadding : 0);
             if (showAuxBar) {
@@ -886,6 +894,22 @@ public class TerminalActivity extends ComponentActivity {
         return active && !crowded && (!compact || ime || pinned);
     }
 
+    /** Reserve four modifiers/keys and More, or the five category targets.
+     * A short session title avoids a clipped engine label on phone keyboards.
+     * The full runtime identity stays in TalkBack, the drawer and the idle chip. */
+    private void sizeSessionChip(int width, boolean withKeys) {
+        int target = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+        int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
+        int rail = 5 * (target + gap) + 2 * gap;
+        int limit = withKeys ? Math.max(dpToPx(48), Math.min(dpToPx(180), width - rail)) : dpToPx(180);
+        boolean shortTitle = withKeys && limit < dpToPx(180);
+        if (floatingSessionChip.getMaxWidth() == limit && shortSessionTitle == shortTitle) return;
+        shortSessionTitle = shortTitle;
+        floatingSessionChip.setMaxWidth(limit);
+        updateSessionChip(multiManager == null || instanceId == null
+                ? null : multiManager.getActiveSession(instanceId));
+    }
+
     private void layoutWorkspaceChrome() {
         if (workspaceDock == null) {
             workspaceDock = new LinearLayout(this);
@@ -899,14 +923,7 @@ public class TerminalActivity extends ComponentActivity {
             sideSessionButton.setOnClickListener(v -> setDrawerOpen(!drawerOpening));
             workspaceDock.addOnLayoutChangeListener((view,l,t,r,b,ol,ot,oright,ob) -> {
                 if (r - l != oright - ol && r > l && compactWorkspace && dockPlacement == DockPlacement.BOTTOM) {
-                    // A long custom title must not consume the last reachable key at 200% text.
-                    // Leave room for three frequent keys plus the fixed disclosure
-                    // on a phone. The complete title remains available to TalkBack.
-                    int target = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
-                    int minimumRail = 4 * (target + getResources().getDimensionPixelSize(R.dimen.oe_space_xs))
-                            + dpToPx(8);
-                    floatingSessionChip.setMaxWidth(Math.max(dpToPx(48),
-                            Math.min(dpToPx(180), Math.min((r-l)/2, (r-l)-minimumRail))));
+                    sizeSessionChip(r - l, auxiliaryKeyBar.getVisibility() == View.VISIBLE);
                 }
             });
         }
@@ -924,6 +941,7 @@ public class TerminalActivity extends ComponentActivity {
         contentArea.setTouchDelegate(null);
         auxiliaryKeyBar.setWorkspaceRailEnabled(compactWorkspace);
         auxiliaryKeyBar.setPadding(0, 0, 0, 0);
+        shortSessionTitle = false;
         floatingSessionChip.setMaxWidth(dpToPx(180));
         floatingSessionChip.setMinHeight(compactWorkspace ? dpToPx(48) : 0);
         floatingSessionChip.setMinWidth(compactWorkspace ? dpToPx(48) : 0);
@@ -1103,6 +1121,12 @@ public class TerminalActivity extends ComponentActivity {
     }
 
     private void refreshNewTerminalAction() {
+        TerminalPtyHub current = attachedHolder == null || session == null ? null : session.secondaryTerminals();
+        if (observedHub != current) {
+            if (observedHub != null) observedHub.stopObservingAvailability(onHubChange);
+            observedHub = current;
+            if (current != null) current.observeAvailability(onHubChange);
+        }
         if (drawerPanel != null) drawerPanel.setNewTerminalAvailable(canOpenTerminal(), openingTerminal);
         if (auxiliaryKeyBar != null) auxiliaryKeyBar.refreshNewSessionAction();
     }
@@ -1518,6 +1542,11 @@ public class TerminalActivity extends ComponentActivity {
                     outputScheduled[0] = false;
                 }
                 if (generation != bindingGeneration || attachedHolder != holder) return;
+                // QEMU connects the private port asynchronously. Pick it up on
+                // the first boot output and observe READY/EOF without a timer.
+                if (observedHub == null && session != null && session.secondaryTerminals() != null) {
+                    refreshNewTerminalAction();
+                }
                 // The listener is only a repaint trigger for session screens: the
                 // pool's pump loop already parsed every chunk into the canonical
                 // model, so nothing here may parse again (no feedBackgroundScreens,
@@ -2199,7 +2228,8 @@ public class TerminalActivity extends ComponentActivity {
             floatingSessionChip.setContentDescription(action);
         } else {
             Oe3RuntimeIdentityView.bind(floatingSessionChip, sessionRuntimeIdentity,
-                    getString(R.string.terminal_chip_runtime_label, sessionRuntimeIdentity.getCompactLabel(), title), terminalChrome);
+                    shortSessionTitle ? title : getString(R.string.terminal_chip_runtime_label,
+                            sessionRuntimeIdentity.getCompactLabel(), title), terminalChrome);
             floatingSessionChip.setContentDescription(getString(R.string.terminal_chip_runtime_content_desc,
                     sessionRuntimeIdentity.getLabel(), title, action));
         }
@@ -2207,8 +2237,13 @@ public class TerminalActivity extends ComponentActivity {
             if (ordinal != null) floatingSessionChip.setContentDescription(
                     floatingSessionChip.getContentDescription() + "，" + ordinal);
         }
-        floatingSessionChip.setCompoundDrawablesRelative(null, null, ordinal == null ? null :
-                new SessionOrdinal(floatingSessionChip, ordinal), null);
+        SessionOrdinal badge = ordinal == null ? null : new SessionOrdinal(floatingSessionChip, ordinal);
+        if (shortSessionTitle && badge != null && floatingSessionChip.getMaxWidth()
+                - floatingSessionChip.getPaddingLeft() - floatingSessionChip.getPaddingRight()
+                - badge.getBounds().width() < floatingSessionChip.getPaint().measureText(title)) {
+            badge = null; // keep the name legible before the redundant ordinal
+        }
+        floatingSessionChip.setCompoundDrawablesRelative(null, null, badge, null);
         if (sideSessionButton != null) sideSessionButton.setContentDescription(
                 getString(R.string.terminal_side_session, floatingSessionChip.getContentDescription()));
         floatingSessionChip.setAlpha(compactWorkspace ? 1f : 0.92f);

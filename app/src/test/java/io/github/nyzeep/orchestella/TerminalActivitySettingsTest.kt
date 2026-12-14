@@ -419,6 +419,25 @@ class TerminalActivitySettingsTest {
                 assertEquals(240,editor.height+dock.height)
                 assertEquals(editor.bottom+root.paddingTop,dock.top)
                 assertFalse("side handle is not on screen",handle.isShown)
+                // On a 360dp handset the ordinal + engine text previously
+                // clipped ALT and the entire final category down to a sliver.
+                assertTrue("room for four keys and disclosure", rail.width >= 268)
+                assertTrue(chip.contentDescription.contains("UML 独立内核"))
+                assertTrue(chip.contentDescription.contains("终端 1"))
+                val alt = textViewsWith(rail, "ALT").single()
+                val visible = Rect()
+                assertTrue(alt.getGlobalVisibleRect(visible))
+                assertTrue("ALT: $visible", visible.width() >= 48)
+                textViewsWith(rail, host.getString(R.string.terminal_rail_expand)).single().performClick()
+                size(60)
+                val functions = textViewsWith(rail, "功能").single()
+                assertTrue(functions.getGlobalVisibleRect(visible))
+                assertTrue("function category: $visible", visible.width() >= 48)
+                assertEquals(96, rail.height)
+                assertEquals(240,editor.height+dock.height)
+                size(0)
+                assertFalse(rail.isShown)
+                assertTrue((chip as TextView).text.contains("UML"))
             }
         } finally {
             ExecutionSessionRegistry.unregister(id,runtime)

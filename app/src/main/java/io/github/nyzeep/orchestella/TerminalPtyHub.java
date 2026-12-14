@@ -34,6 +34,8 @@ final class TerminalPtyHub implements Closeable {
     private final ConcurrentHashMap<String, Channel> channels = new ConcurrentHashMap<>();
     private final AtomicLong counter = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final java.util.concurrent.CopyOnWriteArraySet<Runnable> availabilityListeners =
+            new java.util.concurrent.CopyOnWriteArraySet<>();
     private final ArrayBlockingQueue<byte[]> writes = new ArrayBlockingQueue<>(128 + MAX_CHILDREN);
     private final Closeable transport;
     private final Thread writer;
@@ -71,6 +73,15 @@ final class TerminalPtyHub implements Closeable {
 
     boolean available() {
         return online && !closed.get() && channels.size() < MAX_CHILDREN;
+    }
+
+    void observeAvailability(Runnable listener) { availabilityListeners.add(listener); }
+    void stopObservingAvailability(Runnable listener) { availabilityListeners.remove(listener); }
+
+    private void publishAvailability() {
+        for (Runnable listener : availabilityListeners) {
+            try { listener.run(); } catch (RuntimeException ignored) { /* never terminate PTYs for a lost UI */ }
+        }
     }
 
     /** Called off the UI thread. A timeout never leaves an unowned child. */
@@ -125,6 +136,7 @@ final class TerminalPtyHub implements Closeable {
         if (!online) {
             if (type != READY || length != 0 || !"orchestella-pty1".equals(id)) throw malformed();
             online = true;
+            publishAvailability();
             return;
         }
         if (length < 0 || length > CHUNK || (type == PtyMultiplexerProtocol.FRAME_TYPE_DATA
@@ -155,6 +167,8 @@ final class TerminalPtyHub implements Closeable {
 
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
+        publishAvailability();
+        availabilityListeners.clear();
         writer.interrupt();
         for (Channel child : channels.values()) child.finish(false);
         try { transport.close(); } catch (IOException ignored) { }

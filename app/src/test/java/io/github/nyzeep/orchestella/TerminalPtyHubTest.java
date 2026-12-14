@@ -61,6 +61,19 @@ public class TerminalPtyHubTest {
         return open;
     }
 
+    @Test(timeout=6000) public void alreadyOpenMenuObservesHandshakeAndDisconnectButNotAfterDetach() throws Exception {
+        BlockingQueue<Boolean> states = new LinkedBlockingQueue<>();
+        Runnable detached = () -> states.offer(false);
+        hub.observeAvailability(detached);
+        hub.stopObservingAvailability(detached);
+        hub.observeAvailability(() -> states.offer(hub.available()));
+        announce();
+        assertEquals(Boolean.TRUE, states.poll(2, TimeUnit.SECONDS));
+        hub.close();
+        assertEquals(Boolean.FALSE, states.poll(2, TimeUnit.SECONDS));
+        assertTrue(states.isEmpty());
+    }
+
     @Test(timeout=6000) public void ackBeforePublicationAndIndependentInputOutputResizeAndEof() throws Exception {
         announce();
         var first = request();
