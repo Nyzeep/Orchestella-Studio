@@ -1592,6 +1592,69 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual(0, rc)
         self.assertEqual(ready["generation"], repeated["generation"])
 
+    def test_docker_engine_stale_failure_reconciles_on_reboot_or_service_recovery(self):
+        self.ctl("install", "docker-engine")
+        self.wait("docker-engine", {"installed"})
+
+        # 1. Same-boot container-run/network failure remains failed while services stay stopped.
+        self.fixture(docker_network_fail=True)
+        self.ctl("start", "docker-engine")
+        failed = self.wait("docker-engine", {"failed"})
+        self.assertEqual("container-network-failed", failed["reason"])
+        rc, still_failed = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("failed", still_failed["state"])
+        self.assertEqual("container-network-failed", still_failed["reason"])
+        self.assertNotIn("state_boot", still_failed)
+
+        # 2. After reboot with systemd auto-starting dockerd + containerd, stale prior-boot
+        # failure must reconcile honestly to installed/service-active (never ready).
+        self.fixture(
+            boot_id="rebooted-docker-boot",
+            services={"containerd.service": True, "docker.service": True},
+        )
+        rc, after_reboot = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", after_reboot["state"])
+        self.assertEqual("service-active", after_reboot["phase"])
+        self.assertEqual("none", after_reboot["reason"])
+        self.assertEqual("unverified", after_reboot["container_run"])
+
+        # 3. If services are stopped later, status reflects stopped.
+        self.fixture(services={"containerd.service": False, "docker.service": False})
+        rc, after_stop = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", after_stop["state"])
+        self.assertEqual("stopped", after_stop["phase"])
+
+        # 4. Same-boot daemon failure reconciles when services recover, without claiming ready.
+        self.fixture(docker_network_fail=False, docker_daemon_down=True)
+        self.ctl("start", "docker-engine")
+        down = self.wait("docker-engine", {"failed"})
+        self.assertEqual("docker-daemon-unavailable", down["reason"])
+        self.fixture(
+            docker_daemon_down=False,
+            services={"containerd.service": True, "docker.service": True},
+        )
+        rc, recovered = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", recovered["state"])
+        self.assertEqual("service-active", recovered["phase"])
+        self.assertEqual("none", recovered["reason"])
+
+        # 5. Legacy pre-state_boot failed state reconciles when services are active.
+        features_dir = self.root / "var/lib/orchestella/features"
+        (features_dir / "docker-engine.json").write_text(json.dumps({
+            "version": 1, "profile": "docker-engine", "state": "failed",
+            "installed": True, "reason": "container-run-failed", "phase": "container-run",
+            "generation": "legacy-gen", "units_version": 3, "user": "orchestella",
+        }), encoding="utf-8")
+        rc, legacy_reconciled = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual("installed", legacy_reconciled["state"])
+        self.assertEqual("service-active", legacy_reconciled["phase"])
+        self.assertEqual("none", legacy_reconciled["reason"])
+
     def test_bootstrap_handoff_failure_reports_failed_instead_of_stalling(self):
         runner = FEATURES / "tests/fake-runner.py"
         os.chmod(runner, 0o755)
