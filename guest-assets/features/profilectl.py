@@ -267,6 +267,24 @@ class Controller:
             atomic_json(self.directory / (self.profile + ".json"), state)
         return state
 
+    @staticmethod
+    def _reconcile_token(state):
+        return (state.get("state"), state.get("phase"), state.get("reason"),
+                state.get("generation"), state.get("job_id"), state.get("state_boot"))
+
+    def _reconcile_if_unchanged(self, expected, **changes):
+        with self.mutex():
+            if self.live_job(self.job_owner(allow_corrupt=True)):
+                return self.state()
+            current = self.state()
+            if self._reconcile_token(current) != expected:
+                return current
+            current.update(changes)
+            current["state_boot"] = self.boot_id()
+            current["updated_at"] = int(time.time())
+            atomic_json(self.directory / (self.profile + ".json"), current)
+            return current
+
     @contextmanager
     def mutex(self):
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2518,7 +2536,7 @@ class Controller:
                     state.update(state="installed", reason="restart-required", generation="none", health="unverified", capture="unverified", authenticationConfigured=False, guest_relay=False, audio_relay="unverified", audio_relay_reason="none",
                                  state_boot=current_boot, **extra_phase, **self.docker_runtime_reset(), **self.desktop_graphics_reset())
                     changed = True
-                if (self.profile == "docker-engine" and state["state"] == "failed" and state["installed"]
+                if (self.profile == "docker-engine" and state["state"] in ("failed", "cancelled") and state["installed"]
                         and not job_running and state.get("state_boot") is not None
                         and state.get("state_boot") != current_boot):
                     state.update(state="installed", phase="stopped", reason="none", generation="none",
@@ -2533,18 +2551,21 @@ class Controller:
                 if changed:
                     state["updated_at"] = int(time.time())
                     atomic_json(self.directory / (self.profile + ".json"), state)
-            if (self.profile == "docker-engine" and state["installed"]
-                    and not self.live_job(self.job_owner(allow_corrupt=True))):
+                pre_probe = self._reconcile_token(state)
+            if self.profile == "docker-engine" and state["installed"] and not job_running:
                 if state["state"] == "failed" and (
                         state.get("reason") in ("docker-daemon-unavailable", "containerd-start-failed", "service-not-active")
                         or state.get("state_boot") is None):
                     if all(self.units_active(self.profile, timeout=0.7)):
-                        state = self.save(state="installed", phase="service-active", reason="none",
-                                          generation="none", **self.docker_runtime_reset())
-                elif state["state"] == "installed" and state.get("phase") in ("stopped", "service-active", "docker-engine-verified"):
-                    target_phase = "service-active" if all(self.units_active(self.profile, timeout=0.7)) else "stopped"
+                        state = self._reconcile_if_unchanged(
+                            pre_probe, state="installed", phase="service-active", reason="none",
+                            generation="none", **self.docker_runtime_reset(),
+                        )
+                elif state["state"] == "installed" and state.get("phase") in ("complete", "stopped", "service-active", "docker-engine-verified"):
+                    units_up = all(self.units_active(self.profile, timeout=0.7))
+                    target_phase = "service-active" if units_up else ("complete" if state.get("phase") == "complete" else "stopped")
                     if state.get("phase") != target_phase:
-                        state = self.save(phase=target_phase)
+                        state = self._reconcile_if_unchanged(pre_probe, phase=target_phase)
             if state["state"] == "ready" and self.profile == "code-server":
                 import hashlib
                 try:
@@ -2554,10 +2575,11 @@ class Controller:
                 except (Failure, OSError):
                     state = self.save(state="failed", reason="auth-unverified", authenticationConfigured=False, health="unverified")
             if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "code-server", "docker-engine"):
+                ready_probe = self._reconcile_token(state)
                 if not all(self.units_active(self.profile, timeout=0.7)):
                     unit_reason = "docker-daemon-unavailable" if self.profile == "docker-engine" else "service-not-active"
                     extra_reset = self.docker_runtime_reset() if self.profile == "docker-engine" else (self.desktop_graphics_reset() if self.profile == "desktop-labwc" else {})
-                    state = self.save(state="failed", reason=unit_reason, health="unverified", capture="unverified", **extra_reset)
+                    state = self._reconcile_if_unchanged(ready_probe, state="failed", reason=unit_reason, health="unverified", capture="unverified", **extra_reset)
             if self.profile == "code-server" and state.get("guest_relay"):
                 rc, _ = self.run(["systemctl", "is-active", "--quiet", UNITS[self.profile][1]], timeout=0.5, required=False)
                 relay_live = not rc and self.listener_present("192.168.127.15", 18080)
