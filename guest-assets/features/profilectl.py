@@ -2186,9 +2186,7 @@ class Controller:
     def start_docker_engine(self):
         import socket
         self.run(["docker", "--version"], reason="docker-cli-unavailable")
-        self.save(phase="docker-daemon", docker_cli="verified", docker_daemon="unverified",
-                  docker_seccomp="unverified", docker_storage="unverified", docker_cgroup="unverified",
-                  container_info="unverified", container_run="unverified")
+        self.save(phase="docker-daemon", docker_cli="verified", **self.docker_runtime_reset())
         containerd_unit, docker_unit = UNITS[self.profile]
         self.unit_ctl(["start", containerd_unit], timeout=30, reason="containerd-start-failed")
         self.unit_ctl(["is-active", "--quiet", containerd_unit], timeout=5, reason="containerd-start-failed")
@@ -2228,9 +2226,33 @@ class Controller:
                       image, "sh", "-ec", "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max"],
                      timeout=300, reason="container-run-failed")
             self.save(phase="container-dns-tls", container_run="verified")
-            self.run(["docker", "run", "--rm", "--name", names[1], image, "sh", "-ec",
-                      "nslookup \"$1\" >/dev/null; wget -q -O /dev/null \"$2\"", "w0104-net", dns_name, tls_url],
-                     timeout=300, reason="container-network-failed")
+            # Separate DNS and HTTPS/TLS inside the default-bridge container so a
+            # failed probe records which layer failed before cleanup stops dockerd.
+            # Bound each wget attempt (-T 20) and allow a single retry only on
+            # transient transport/TLS EOF resets; certificate errors fail immediately.
+            net_probe = (
+                "if ! nslookup \"$1\" >/dev/null 2>&1; then exit 11; fi; "
+                "printf 'ORCHESTELLA_CONTAINER_DNS=verified\\n'; "
+                "if err=\"$(wget -T 20 -O /dev/null \"$2\" 2>&1)\"; then exit 0; fi; "
+                "case \"$err\" in "
+                "*[Cc]ertificate*|*CERTIFICATE*|*'verify failed'*|*VERIFY_FAILED*|*'hostname mismatch'*|*'bad cert'*) exit 12 ;; "
+                "esac; "
+                "sleep 1; "
+                "if ! wget -T 20 -O /dev/null \"$2\" >/dev/null 2>&1; then exit 12; fi"
+            )
+            rc, net_output = self.run(
+                ["docker", "run", "--rm", "--name", names[1], image, "sh", "-ec",
+                 net_probe, "w0104-net", dns_name, tls_url],
+                timeout=300, required=False,
+            )
+            if rc != 0:
+                dns_verified = "ORCHESTELLA_CONTAINER_DNS=verified" in net_output.splitlines()
+                self.save(
+                    phase="container-tls" if dns_verified else "container-dns",
+                    container_dns="verified" if dns_verified else "unverified",
+                    container_tls="unverified",
+                )
+                raise Failure("container-network-failed")
             self.save(container_dns="verified", container_tls="verified", phase="container-volume")
             self.run(["docker", "volume", "create", vol_name], timeout=30, reason="container-volume-failed")
             self.run(["docker", "run", "--rm", "--name", names[2], "--network", "none", "-v", vol_name + ":/probe",

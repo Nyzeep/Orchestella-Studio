@@ -305,7 +305,11 @@ extension on DockerEngineSnapshot {
     'profile-identity-action-required' => '请先在终端配置实例的普通 Linux 用户',
     'docker-daemon-unavailable' => 'Docker 守护进程未就绪',
     'container-run-failed' => '容器启动验证失败，请检查实例能否下载镜像',
-    'container-network-failed' => '容器网络验证失败',
+    'container-network-failed' => switch (phase) {
+      'container-dns' => '容器 DNS 解析失败',
+      'container-tls' => '容器 HTTPS/TLS 验证失败',
+      _ => '容器网络验证失败',
+    },
     _ => 'Docker 任务失败',
   };
 }

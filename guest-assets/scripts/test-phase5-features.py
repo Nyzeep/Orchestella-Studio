@@ -1482,17 +1482,142 @@ class ProfileContracts(unittest.TestCase):
 
     def test_docker_engine_network_failure_classifies_and_cleans_probes(self):
         self.ctl("install", "docker-engine")
-        self.wait("docker-engine", {"installed"})
+        self.wait("docker-engine", {"installed"}, require_inactive=True)
         self.fixture(docker_network_fail=True)
-        self.ctl("start", "docker-engine")
-        failed = self.wait("docker-engine", {"failed"})
+        rc, _ = self.ctl("start", "docker-engine")
+        self.assertEqual(0, rc)
+        failed = self.wait("docker-engine", {"failed"}, require_inactive=True)
         self.assertEqual("container-network-failed", failed["reason"])
+        self.assertEqual("container-dns", failed["phase"])
         self.assertEqual("verified", failed["container_info"])
         self.assertEqual("verified", failed["container_run"])
+        self.assertEqual("unverified", failed["container_dns"])
+        self.assertEqual("unverified", failed["container_tls"])
         self.assertNotEqual("ready", failed["state"])
         fixture = json.loads((self.root / "fixture.json").read_text())
         self.assertEqual({}, fixture.get("docker_containers", {}))
         self.assertEqual({}, fixture.get("docker_volumes", {}))
+
+        # When DNS succeeds and HTTPS/TLS fails, state preserves container_dns=verified
+        # and phase=container-tls so post-cleanup inspection distinguishes DNS vs TLS.
+        self.fixture(docker_network_fail=False, docker_tls_fail=True)
+        rc, _ = self.ctl("start", "docker-engine")
+        self.assertEqual(0, rc)
+        tls_failed = self.wait("docker-engine", {"failed"}, require_inactive=True)
+        self.assertEqual("container-network-failed", tls_failed["reason"])
+        self.assertEqual("container-tls", tls_failed["phase"])
+        self.assertEqual("verified", tls_failed["container_dns"])
+        self.assertEqual("unverified", tls_failed["container_tls"])
+        self.assertNotEqual("ready", tls_failed["state"])
+
+        # A subsequent start that fails before network must reset stale container_dns.
+        self.fixture(docker_tls_fail=False, docker_daemon_down=True)
+        rc, _ = self.ctl("start", "docker-engine")
+        self.assertEqual(0, rc)
+        daemon_failed = self.wait("docker-engine", {"failed"}, require_inactive=True)
+        self.assertEqual("docker-daemon-unavailable", daemon_failed["reason"])
+        self.assertEqual("unverified", daemon_failed["container_dns"])
+        self.assertEqual("unverified", daemon_failed["container_tls"])
+
+    def test_docker_engine_network_probe_shell_contract_dns_transient_eof_and_cert_fail(self):
+        sh_bin = shutil.which("sh")
+        if not sh_bin:
+            git_bin = shutil.which("git")
+            if git_bin:
+                candidate = Path(git_bin).resolve().parent.parent / "bin" / "sh.exe"
+                if candidate.is_file():
+                    sh_bin = str(candidate)
+        if not sh_bin:
+            self.skipTest("POSIX sh unavailable on test host")
+
+        self.ctl("install", "docker-engine")
+        self.wait("docker-engine", {"installed"})
+        self.ctl("start", "docker-engine")
+        self.wait("docker-engine", {"ready"}, require_inactive=True)
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text(encoding="utf-8").splitlines()]
+        net_cmd = next(cmd for cmd in commands if cmd[:2] == ["docker", "run"] and "w0104-net" in cmd)
+        probe_script = net_cmd[net_cmd.index("-ec") + 1]
+        self.assertNotIn("--no-check-certificate", probe_script)
+        self.assertNotIn("--network=host", " ".join(net_cmd))
+        self.assertNotIn("--dns", net_cmd)
+
+        stub_bin = self.root / "probe-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        wget_log = self.root / "wget-calls.log"
+        mode_file = self.root / "probe-mode.txt"
+
+        def posix_path(p):
+            text = p.resolve().as_posix()
+            if os.name == "nt" and len(text) >= 2 and text[1] == ":":
+                return "/" + text[0].lower() + text[2:]
+            return text
+
+        (stub_bin / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+        (stub_bin / "sleep").chmod(0o755)
+        (stub_bin / "nslookup").write_text(
+            "#!/bin/sh\n"
+            f'mode="$(cat "{posix_path(mode_file)}")"\n'
+            '[ "$mode" = "dns-fail" ] && exit 1\n'
+            'printf "Name: %s\\nAddress: 198.18.0.31\\n" "$1"\n'
+            "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (stub_bin / "nslookup").chmod(0o755)
+        (stub_bin / "wget").write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{posix_path(wget_log)}"\n'
+            f'count="$(wc -l < "{posix_path(wget_log)}" | tr -d " ")"\n'
+            f'mode="$(cat "{posix_path(mode_file)}")"\n'
+            'if [ "$mode" = "tls-eof-then-ok" ] && [ "$count" -eq 1 ]; then\n'
+            '  printf "error:0A000126:SSL routines::unexpected eof while reading\\nssl_client: SSL_connect\\nwget: error getting response: Connection reset by peer\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = "tls-cert-fail" ]; then\n'
+            '  printf "ssl_client: SSL_connect: certificate verify failed\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = "tls-persistent-fail" ]; then\n'
+            '  printf "wget: error getting response: Connection reset by peer\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (stub_bin / "wget").chmod(0o755)
+
+        def run_probe(mode):
+            wget_log.unlink(missing_ok=True)
+            mode_file.write_text(mode, encoding="utf-8", newline="\n")
+            env = {**os.environ, "PATH": str(stub_bin) + os.pathsep + os.environ.get("PATH", "")}
+            proc = subprocess.run(
+                [sh_bin, "-ec", probe_script, "w0104-net", "example.com", "https://example.com/"],
+                capture_output=True, text=True, timeout=10, env=env,
+            )
+            calls = wget_log.read_text(encoding="utf-8").splitlines() if wget_log.exists() else []
+            return proc.returncode, proc.stdout, calls
+
+        rc, out, calls = run_probe("dns-fail")
+        self.assertEqual(11, rc)
+        self.assertNotIn("ORCHESTELLA_CONTAINER_DNS=verified", out)
+        self.assertEqual([], calls)
+
+        rc, out, calls = run_probe("tls-eof-then-ok")
+        self.assertEqual(0, rc)
+        self.assertIn("ORCHESTELLA_CONTAINER_DNS=verified", out.splitlines())
+        self.assertEqual(2, len(calls))
+        self.assertTrue(all("-T 20" in call for call in calls))
+
+        rc, out, calls = run_probe("tls-cert-fail")
+        self.assertEqual(12, rc)
+        self.assertIn("ORCHESTELLA_CONTAINER_DNS=verified", out.splitlines())
+        self.assertEqual(1, len(calls), "certificate verification failure must not retry")
+
+        rc, out, calls = run_probe("tls-persistent-fail")
+        self.assertEqual(12, rc)
+        self.assertIn("ORCHESTELLA_CONTAINER_DNS=verified", out.splitlines())
+        self.assertEqual(2, len(calls))
 
     def test_docker_engine_acceptance_verifies_daemon_limits_volume_port_and_cleans(self):
         self.ctl("install", "docker-engine")
