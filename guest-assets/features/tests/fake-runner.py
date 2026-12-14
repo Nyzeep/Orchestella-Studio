@@ -301,9 +301,14 @@ elif command == "docker":
             else:
                 print(fixture["docker_volumes"].get(vol_name, ""), end="")
         elif "nslookup" in " ".join(args) or "https://" in " ".join(args):
+            if fixture.get("docker_tls_fail"):
+                print("ORCHESTELLA_CONTAINER_DNS=verified")
+                print("synthetic docker tls handshake failed")
+                sys.exit(12)
             if fixture.get("docker_network_fail"):
                 print("synthetic docker network/tls failed")
                 sys.exit(1)
+            print("ORCHESTELLA_CONTAINER_DNS=verified")
             print("docker-net-tls-ok")
         else:
             print("memory_max=67108864 pids_max=32")

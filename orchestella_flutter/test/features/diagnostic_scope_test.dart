@@ -454,4 +454,41 @@ void main() {
       expect(workspaceTarget('docker_stop_btn'), findsNothing);
     },
   );
+
+  testWidgets(
+    'Docker network failure distinguishes container-dns and container-tls without auto-retrying mutations',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll([
+        docker(
+          'failed',
+          installed: true,
+          phase: 'container-dns',
+          reason: 'container-network-failed',
+        ),
+        docker(
+          'failed',
+          installed: true,
+          phase: 'container-tls',
+          reason: 'container-network-failed',
+        ),
+      ]);
+      await tap(tester, 'detail_open_guest_features_btn');
+      expect(
+        find.textContaining('容器 DNS 解析失败（container-network-failed）'),
+        findsOneWidget,
+      );
+      await tap(tester, 'docker_status_btn');
+      expect(
+        find.textContaining('容器 HTTPS/TLS 验证失败（container-network-failed）'),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(seconds: 15));
+      expect(bridge.dockerCalls, [
+        ('inst-debian', DockerEngineAction.status, null),
+        ('inst-debian', DockerEngineAction.status, null),
+      ]);
+    },
+  );
 }
