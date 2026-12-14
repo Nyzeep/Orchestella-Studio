@@ -12,14 +12,22 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -47,6 +55,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     private static final long MAX_BACKOFF_MILLIS = 1000L;
     private static final int MAX_CONSECUTIVE_ACCEPT_FAILURES = 10;
     private static final int RELAY_BUFFER_BYTES = 4096;
+    private static final long LISTENER_CLOSE_WAIT_MILLIS = 1_000L;
 
     /** Per-rule totals reported once at {@link #close()}. */
     private static final class Counters {
@@ -73,16 +82,38 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     private static final class ActiveListener {
         final ServerSocket serverSocket;
         final Set<Socket> clients = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean closed = new AtomicBoolean(false);
         volatile PortForwardingRule rule;
+        volatile Future<?> acceptFuture;
+        volatile Thread acceptThread;
 
         ActiveListener(ServerSocket serverSocket, PortForwardingRule rule) {
             this.serverSocket = serverSocket;
             this.rule = rule;
         }
 
-        void close() {
+        void closeSockets() {
+            closed.set(true);
             closeQuietly(serverSocket);
             for (Socket client : clients) closeQuietly(client);
+            Thread thread = acceptThread;
+            if (thread != null && thread != Thread.currentThread()) {
+                thread.interrupt();
+            }
+        }
+
+        void awaitAcceptExit() {
+            Future<?> future = acceptFuture;
+            if (future == null || future.isDone() || Thread.currentThread() == acceptThread) {
+                return;
+            }
+            try {
+                future.get(LISTENER_CLOSE_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (CancellationException | ExecutionException | TimeoutException ignored) {
+                // Best-effort bound while waiting for accept() to finish unwinding the native fd.
+            }
         }
     }
 
@@ -109,7 +140,17 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     }
 
     @Override
-    public synchronized void addRule(PortForwardingRule rule) throws IOException {
+    public void addRule(PortForwardingRule rule) throws IOException {
+        ActiveListener replaced;
+        synchronized (this) {
+            replaced = addRuleLocked(rule);
+        }
+        if (replaced != null) {
+            replaced.awaitAcceptExit();
+        }
+    }
+
+    private ActiveListener addRuleLocked(PortForwardingRule rule) throws IOException {
         Objects.requireNonNull(rule, "rule");
         validateRule(rule);
         if (!running) {
@@ -117,11 +158,11 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
 
         ActiveListener previous = listeners.get(rule.id());
-        if (previous != null && !previous.serverSocket.isClosed()
+        if (previous != null && !previous.closed.get() && !previous.serverSocket.isClosed()
                 && previous.rule.hasSameListener(rule)) {
             previous.rule = rule;
             notify(() -> observer.onListenerReplaced(rule.id(), rule.hostPort()));
-            return;
+            return null;
         }
 
         // Keep an existing listener usable until the new endpoint actually binds.
@@ -137,32 +178,51 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         ActiveListener listener = new ActiveListener(serverSocket, rule);
         listeners.put(rule.id(), listener);
         counters.computeIfAbsent(rule.id(), id -> new Counters());
+        try {
+            listener.acceptFuture = executor.submit(() -> acceptLoop(listener));
+        } catch (RejectedExecutionException rejected) {
+            listeners.remove(rule.id(), listener);
+            listener.closeSockets();
+            throw new IOException("SocketPortForwarder is closed", rejected);
+        }
         if (previous != null) {
-            previous.close();
+            previous.closeSockets();
             notify(() -> observer.onListenerReplaced(rule.id(), rule.hostPort()));
         }
-
-        executor.submit(() -> acceptLoop(listener));
+        return previous;
     }
 
     @Override
-    public synchronized void removeRule(PortForwardingRule rule) {
+    public void removeRule(PortForwardingRule rule) {
         Objects.requireNonNull(rule, "rule");
-        ActiveListener listener = listeners.get(rule.id());
-        if (listener != null && listener.rule.equals(rule) && listeners.remove(rule.id(), listener)) {
-            listener.close();
+        ActiveListener removed = null;
+        synchronized (this) {
+            ActiveListener listener = listeners.get(rule.id());
+            if (listener != null && listener.rule.equals(rule) && listeners.remove(rule.id(), listener)) {
+                listener.closeSockets();
+                removed = listener;
+            }
+        }
+        if (removed != null) {
+            removed.awaitAcceptExit();
         }
     }
 
-    public synchronized void replaceRule(PortForwardingRule previous, PortForwardingRule replacement)
+    public void replaceRule(PortForwardingRule previous, PortForwardingRule replacement)
             throws IOException {
         Objects.requireNonNull(previous, "previous");
         Objects.requireNonNull(replacement, "replacement");
         validateRule(replacement);
-        if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
-            throw new IOException("the previous forwarding listener is not active");
+        ActiveListener replaced;
+        synchronized (this) {
+            if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
+                throw new IOException("the previous forwarding listener is not active");
+            }
+            replaced = addRuleLocked(replacement);
         }
-        addRule(replacement);
+        if (replaced != null) {
+            replaced.awaitAcceptExit();
+        }
     }
 
     private static void validateRule(PortForwardingRule rule) throws IOException {
@@ -185,13 +245,28 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     }
 
     @Override
-    public synchronized void close() {
-        running = false;
-        for (ActiveListener listener : listeners.values()) {
-            listener.close();
+    public void close() {
+        List<ActiveListener> activeListeners;
+        synchronized (this) {
+            running = false;
+            activeListeners = new ArrayList<>(listeners.values());
+            listeners.clear();
+            for (ActiveListener listener : activeListeners) {
+                listener.closeSockets();
+            }
+            for (Runnable unstarted : executor.shutdownNow()) {
+                if (unstarted instanceof Future<?>) {
+                    ((Future<?>) unstarted).cancel(false);
+                }
+            }
         }
-        listeners.clear();
-        executor.shutdownNow();
+        for (ActiveListener listener : activeListeners) {
+            listener.awaitAcceptExit();
+        }
+        emitSummaryOnce();
+    }
+
+    private synchronized void emitSummaryOnce() {
         if (!summaryEmitted) {
             summaryEmitted = true;
             for (Map.Entry<String, Counters> entry : counters.entrySet()) {
@@ -206,55 +281,60 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     }
 
     private void acceptLoop(ActiveListener listener) {
-        int consecutiveFailures = 0;
-        long backoffMillis = INITIAL_BACKOFF_MILLIS;
-        while (running && !listener.serverSocket.isClosed()) {
-            try {
-                Socket clientSocket = listener.serverSocket.accept();
-                consecutiveFailures = 0;
-                backoffMillis = INITIAL_BACKOFF_MILLIS;
-                if (!connectionSlots.tryAcquire()) {
-                    closeQuietly(clientSocket);
-                    continue;
-                }
-                listener.clients.add(clientSocket);
-                if (listener.serverSocket.isClosed()) {
-                    releaseClient(listener, clientSocket);
-                    continue;
-                }
+        listener.acceptThread = Thread.currentThread();
+        try {
+            int consecutiveFailures = 0;
+            long backoffMillis = INITIAL_BACKOFF_MILLIS;
+            while (running && !listener.closed.get() && !listener.serverSocket.isClosed()) {
                 try {
-                    executor.submit(() -> handleClient(clientSocket, listener, listener.rule));
-                } catch (RejectedExecutionException stopping) {
-                    releaseClient(listener, clientSocket);
-                }
-            } catch (SocketException closedByUs) {
-                // Hot removal closes the server socket: accept fails with SocketException on a
-                // socket we just closed. That is the normal path (AC-2) and stays silent.
-                break;
-            } catch (IOException failure) {
-                if (listener.serverSocket.isClosed()) {
+                    Socket clientSocket = listener.serverSocket.accept();
+                    consecutiveFailures = 0;
+                    backoffMillis = INITIAL_BACKOFF_MILLIS;
+                    if (!connectionSlots.tryAcquire()) {
+                        closeQuietly(clientSocket);
+                        continue;
+                    }
+                    listener.clients.add(clientSocket);
+                    if (listener.closed.get() || listener.serverSocket.isClosed()) {
+                        releaseClient(listener, clientSocket);
+                        continue;
+                    }
+                    try {
+                        executor.submit(() -> handleClient(clientSocket, listener, listener.rule));
+                    } catch (RejectedExecutionException stopping) {
+                        releaseClient(listener, clientSocket);
+                    }
+                } catch (SocketException closedByUs) {
+                    // Hot removal closes the server socket: accept fails with SocketException on a
+                    // socket we just closed. That is the normal path (AC-2) and stays silent.
                     break;
+                } catch (IOException failure) {
+                    if (listener.closed.get() || listener.serverSocket.isClosed()) {
+                        break;
+                    }
+                    consecutiveFailures++;
+                    boolean fatal = consecutiveFailures >= MAX_CONSECUTIVE_ACCEPT_FAILURES;
+                    recordFailure(listener.rule.id());
+                    // A fatal event must always be delivered, so throttling only applies otherwise.
+                    if (fatal || shouldEmit(listener.rule.id(), "accept", failure)) {
+                        notify(() -> observer.onAcceptFailure(
+                                listener.rule.id(), listener.rule.hostPort(), failure, fatal));
+                    }
+                    if (fatal) {
+                        // Ten consecutive accept failures mean the listener cannot recover; closing it
+                        // ends the busy loop that used to burn a core forever.
+                        listener.closeSockets();
+                        listeners.remove(listener.rule.id(), listener);
+                        break;
+                    }
+                    if (!backoff(backoffMillis)) {
+                        break;
+                    }
+                    backoffMillis = Math.min(backoffMillis * 2, MAX_BACKOFF_MILLIS);
                 }
-                consecutiveFailures++;
-                boolean fatal = consecutiveFailures >= MAX_CONSECUTIVE_ACCEPT_FAILURES;
-                recordFailure(listener.rule.id());
-                // A fatal event must always be delivered, so throttling only applies otherwise.
-                if (fatal || shouldEmit(listener.rule.id(), "accept", failure)) {
-                    notify(() -> observer.onAcceptFailure(
-                            listener.rule.id(), listener.rule.hostPort(), failure, fatal));
-                }
-                if (fatal) {
-                    // Ten consecutive accept failures mean the listener cannot recover; closing it
-                    // ends the busy loop that used to burn a core forever.
-                    listener.close();
-                    listeners.remove(listener.rule.id(), listener);
-                    break;
-                }
-                if (!backoff(backoffMillis)) {
-                    break;
-                }
-                backoffMillis = Math.min(backoffMillis * 2, MAX_BACKOFF_MILLIS);
             }
+        } finally {
+            listener.acceptThread = null;
         }
     }
 
