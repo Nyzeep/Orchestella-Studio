@@ -1242,7 +1242,11 @@ public final class UmlInstanceLauncherContractTest {
 
     private static boolean isStopped(InstanceLifecycle.FileStore store, String instanceId) {
         try {
-            return store.load(instanceId).state() == InstanceLifecycle.State.STOPPED;
+            // awaitGuestExit writes STOPPED before it retires the generation.
+            // Do not race the next cold start against the tail of completeExit.
+            return store.load(instanceId).state() == InstanceLifecycle.State.STOPPED
+                    && !InstanceLaunchGuard.isInFlight(instanceId)
+                    && ExecutionSessionRegistry.get(instanceId) == null;
         } catch (IOException failure) {
             return false;
         }
