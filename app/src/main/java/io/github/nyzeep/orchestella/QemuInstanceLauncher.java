@@ -535,10 +535,6 @@ public final class QemuInstanceLauncher {
         /** Closes host channels exactly once; the supervisor owns when this runs. */
         private void closeChannels() {
             closing = true;
-            synchronized (terminalLock) {
-                if (secondary != null) secondary.close();
-                secondary = null;
-            }
             // Stop fast path: release forwards locally. The gvproxy process is stopped
             // immediately afterwards and its exit closes every listener; issuing
             // refresh/unexpose/refresh per forward here would cost up to 4.5 s each.
@@ -565,6 +561,10 @@ public final class QemuInstanceLauncher {
             }
             controlLifecycle.retireControlChannel();
             synchronized (terminalLock) {
+                if (secondary != null) {
+                    secondary.close();
+                    secondary = null;
+                }
                 if (terminalSocket != null) {
                     closeQuietly(terminalSocket);
                     terminalSocket = null;
