@@ -18,12 +18,10 @@ RELEASE_VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:preview|bet
 
 
 def block_at(text: str, marker: str) -> str:
-    start = text.find(marker)
-    if start < 0:
+    match = re.search(r"^\s*" + re.escape(marker) + r"\s*\{", text, re.MULTILINE)
+    if not match:
         raise ValueError("missing block: " + marker)
-    brace = text.find("{", start)
-    if brace < 0:
-        raise ValueError("missing opening brace for: " + marker)
+    brace = match.end() - 1
     depth = 0
     for index in range(brace, len(text)):
         if text[index] == "{":
@@ -79,6 +77,32 @@ def check(root: Path) -> list[str]:
         errors.append("orchestella.buildChannel must default to release")
     if "orchestella2026" in build:
         errors.append("app/build.gradle.kts still contains the historical fallback signing password")
+
+    try:
+        build_types = block_at(build, "buildTypes")
+        release_block = block_at(build_types, "release")
+    except ValueError as failure:
+        errors.append(str(failure))
+    else:
+        if not re.search(
+            r'buildConfigField\(\s*"boolean"\s*,\s*"DEVELOPMENT_PREVIEW"\s*,\s*"false"\s*\)',
+            release_block,
+        ):
+            errors.append(
+                'release buildType must set buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "false") '
+                "so formal releases stay on the stable update channel"
+            )
+
+    for required_task in (
+        "repackReleasePvmPayloadStore",
+        "zipalignReleaseFullpkg",
+        "verifyReleaseAlignedBeforeSign",
+        "signReleaseFullpkg",
+        "verifyReleaseFullpkgAligned",
+        "verifyReleaseFullpkgSignature",
+    ):
+        if required_task not in build:
+            errors.append(f"app/build.gradle.kts is missing release pVM repack task '{required_task}'")
 
     workflow = root / ".github/workflows/release.yml"
     if not workflow.is_file():

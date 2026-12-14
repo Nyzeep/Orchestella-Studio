@@ -234,7 +234,11 @@ jobs:
       - name: Locate release APK
         if: ${{ inputs.dry_run != 'yes' }}
         run: |
-          APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -1)
+          if [ -f "app/build/outputs/apk/release-fullpkg/app-release-fullpkg.apk" ]; then
+            APK="app/build/outputs/apk/release-fullpkg/app-release-fullpkg.apk"
+          else
+            APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -type f | head -1)
+          fi
           if [ -z "$APK" ]; then
             echo "::error::No release APK was produced."
             exit 1
@@ -243,7 +247,11 @@ jobs:
 
       - name: Verify release APK 16 KB ELF segments and zipalign
         if: ${{ inputs.dry_run != 'yes' }}
-        run: bash tools/ci/check-apk-16kb.sh "$APK_PATH"
+        run: |
+          bash tools/ci/check-apk-16kb.sh "$APK_PATH"
+          if python3 -c 'import sys, zipfile; sys.exit(0 if "assets/PVM-COMPILER-MANIFEST" in zipfile.ZipFile(sys.argv[1]).namelist() else 1)' "$APK_PATH"; then
+            python3 tools/release/repack_pvm_payload.py --verify-aligned --apk "$APK_PATH"
+          fi
 
       - name: Verify release identity, certificate and checksum
         if: ${{ inputs.dry_run != 'yes' }}
