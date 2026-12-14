@@ -22,11 +22,13 @@ public class TerminalWorkspaceRailTest {
         }
         return null;
     }
-    @Test public void gatedSingleRowNavigatesDisplayOnlyAndClassicRemainsAvailable() {
+    @Test public void groupedNavigationChangesOnlyTheDisplayAndClassicRemainsAvailable() {
         Context context = ApplicationProvider.getApplicationContext();
         MobileAuxiliaryKeyBar rail = new MobileAuxiliaryKeyBar(context);
         rail.setWorkspaceRailEnabled(true);
-        assertTrue(rail.getChildAt(0) instanceof HorizontalScrollView);
+        assertFalse(rail.isExpanded());
+        key(rail,"更多").performClick();
+        key(rail,"导航").performClick();
         final int[] actions = {0,0};
         ByteArrayOutputStream pty = new ByteArrayOutputStream();
         ModernTerminalView terminal = new ModernTerminalView(context) {
@@ -46,6 +48,63 @@ public class TerminalWorkspaceRailTest {
         rail.setWorkspaceRailEnabled(false);
         assertNull(key(rail,context.getString(R.string.terminal_rail_previous)));
         assertNotNull(key(rail,"ESC"));
+    }
+
+    @Test public void disclosureAlwaysReachableAndExpandingNeverReplacesTheEditor() {
+        Context ctx = ApplicationProvider.getApplicationContext();
+        var bar = new MobileAuxiliaryKeyBar(ctx);
+        var view = new ModernTerminalView(ctx);
+        var sticky = new StickyModifierStateMachine();
+        var bytes = new ByteArrayOutputStream();
+        view.setInputSink(bytes::writeBytes);
+        view.setStickyStateMachine(sticky);
+        bar.setTerminalView(view);
+        bar.setStateMachine(sticky);
+        bar.setWorkspaceRailEnabled(true);
+        var connection = view.getCurrentInputConnection();
+        int target = ctx.getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+        for (int direction : new int[]{View.LAYOUT_DIRECTION_LTR, View.LAYOUT_DIRECTION_RTL}) {
+            bar.setLayoutDirection(direction);
+            int width = 3 * target;
+            Runnable layout = () -> {
+                bar.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(5 * target, View.MeasureSpec.AT_MOST));
+                bar.layout(0, 0, width, bar.getMeasuredHeight());
+            };
+            layout.run();
+            assertEquals(target, bar.getHeight());
+            var more = key(bar, "更多");
+            assertTrue(more.getLeft() >= 0 && more.getRight() <= width && more.getWidth() >= target);
+            assertFalse(more.getParent() instanceof HorizontalScrollView);
+            assertFalse(more.isFocusable());
+            key(bar,"CTRL").performClick();
+            more.performClick();
+            layout.run();
+            assertTrue(bar.isExpanded());
+            assertEquals(2 * target, bar.getHeight());
+            assertSame(more,key(bar,"收起"));
+            assertTrue(sticky.isCtrlActive());
+            assertSame(connection, view.getCurrentInputConnection());
+            key(bar,"符号").performClick();
+            key(bar,"‹ 符号").performClick();
+            key(bar,"功能").performClick();
+            assertSame(connection, view.getCurrentInputConnection());
+            assertTrue(sticky.isCtrlActive());
+            key(bar,"F12").performClick();
+            assertFalse(sticky.isCtrlActive());
+            assertEquals("\u001b[24;5~", bytes.toString(java.nio.charset.StandardCharsets.UTF_8));
+            bytes.reset();
+            bar.setExpansionAvailable(false);
+            layout.run();
+            assertFalse(bar.isExpanded());
+            assertEquals(target, bar.getHeight());
+            more.performClick();
+            assertFalse(bar.isExpanded());
+            bar.setExpansionAvailable(true);
+            more.performClick();
+            key(bar,"收起").performClick();
+            assertFalse(bar.isExpanded());
+        }
     }
 
     @Test public void newlyRevealedWorkspaceOwnsTheEntirePointerStreamDuringClose() {

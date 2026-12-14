@@ -27,7 +27,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Horizontal scrolling auxiliary key bar attached above the soft keyboard.
+ * Auxiliary keys docked above the soft keyboard. A short primary strip and a
+ * fixed disclosure keep less common keys out of the main scrolling path.
  * Provides high-frequency developer keys (ESC, TAB, CTRL, ALT, |, -, /, ~, $, \, arrows)
  * and coordinates with {@link StickyModifierStateMachine}.
  */
@@ -43,11 +44,18 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
     private TerminalChrome chrome;
     private int keySurface;
     private boolean workspaceRail;
+    private boolean canExpand = true;
+    private LinearLayout extraKeys;
+    private Button disclosure;
+    private final List<LinearLayout> extraPages = new ArrayList<>();
 
     /** Keeps the classic two-row layout available without replacing the input connection. */
     public void setWorkspaceRailEnabled(boolean enabled) {
         if (workspaceRail == enabled) return;
         workspaceRail = enabled;
+        extraKeys = null;
+        disclosure = null;
+        extraPages.clear();
         removeAllViews();
         init(getContext());
         if (stateMachine != null) {
@@ -139,6 +147,8 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         int gap = getResources().getDimensionPixelSize(R.dimen.oe_space_xs);
         int touchTarget = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
         if (workspaceRail) {
+            LinearLayout primary = new LinearLayout(context);
+            primary.setBaselineAligned(false);
             HorizontalScrollView scroll = new HorizontalScrollView(context);
             scroll.setFocusable(false);
             scroll.setHorizontalFadingEdgeEnabled(true);
@@ -156,12 +166,33 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
             addKeyButton(keys, "↑", v -> pressUp()).setContentDescription(context.getString(R.string.terminal_rail_up));
             addKeyButton(keys, "→", v -> pressRight()).setContentDescription(context.getString(R.string.terminal_rail_right));
             addKeyButton(keys, "PASTE", v -> pressPaste());
-            addKeyButton(keys, context.getString(R.string.terminal_rail_previous), v -> navigateBlock(true));
-            addKeyButton(keys, context.getString(R.string.terminal_rail_next), v -> navigateBlock(false));
-            addKeyButton(keys, "CLEAR", v -> pressClr());
-            addTools(keys, false);
             scroll.addView(keys, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
-            addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
+            primary.addView(scroll, new LayoutParams(0, touchTarget, 1f));
+            disclosure = addKeyButton(primary, context.getString(R.string.terminal_rail_expand),
+                    v -> setExpanded(!isExpanded()));
+            addView(primary, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
+
+            // No popup or overlay: requesting a second row resizes the VT grid via
+            // the same measured-height path as the IME, preserving scroll position.
+            extraKeys = new LinearLayout(context);
+            extraKeys.setOrientation(VERTICAL);
+            addView(extraKeys, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
+            LinearLayout categories = extraPage(null, touchTarget);
+            LinearLayout edit = extraPage(context.getString(R.string.terminal_rail_edit), touchTarget);
+            LinearLayout move = extraPage(context.getString(R.string.terminal_rail_move), touchTarget);
+            LinearLayout symbols = extraPage(context.getString(R.string.terminal_rail_symbols), touchTarget);
+            LinearLayout functions = extraPage(context.getString(R.string.terminal_rail_functions), touchTarget);
+            int[] titles = {R.string.terminal_rail_edit, R.string.terminal_rail_move,
+                    R.string.terminal_rail_symbols, R.string.terminal_rail_functions};
+            for (int index = 0; index < titles.length; index++) {
+                int page = index + 1;
+                addPrimaryKey(categories, context.getString(titles[index]), v -> showExtraPage(page));
+            }
+            addKeyButton(edit, "CLEAR", v -> pressClr());
+            addKeyButton(move, context.getString(R.string.terminal_rail_previous), v -> navigateBlock(true));
+            addKeyButton(move, context.getString(R.string.terminal_rail_next), v -> navigateBlock(false));
+            addTools(edit, move, symbols, functions, false);
+            setExpanded(false);
             applyTheme(theme);
             return;
         }
@@ -217,7 +248,7 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         row.setBaselineAligned(false);
         row.setPaddingRelative(gap, 0, gap, 0);
 
-        addTools(row, true);
+        addTools(row, row, row, row, true);
         secondary.addView(row, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
         lower.addView(secondary, new LayoutParams(0, touchTarget, 1f));
         LayoutParams lowerParams = new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget);
@@ -280,7 +311,59 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         if (!moved) announceForAccessibility(getContext().getString(R.string.terminal_rail_no_block));
     }
 
-    private void addTools(LinearLayout row, boolean includePaste) {
+    private LinearLayout extraPage(String title, int height) {
+        LinearLayout page = new LinearLayout(getContext());
+        page.setBaselineAligned(false);
+        extraPages.add(page);
+        extraKeys.addView(page, new LayoutParams(LayoutParams.MATCH_PARENT, height));
+        if (title != null) {
+            Button back = addKeyButton(page, "‹ " + title, v -> showExtraPage(0));
+            back.setContentDescription(getContext().getString(R.string.terminal_rail_section, title));
+        }
+        HorizontalScrollView scroll = new HorizontalScrollView(getContext());
+        scroll.setFocusable(false);
+        scroll.setFillViewport(true);
+        LinearLayout keys = new LinearLayout(getContext());
+        keys.setBaselineAligned(false);
+        scroll.addView(keys, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, height));
+        page.addView(scroll, new LayoutParams(0, height, 1f));
+        return keys;
+    }
+
+    private void showExtraPage(int index) {
+        for (int i = 0; i < extraPages.size(); i++) {
+            extraPages.get(i).setVisibility(i == index ? VISIBLE : GONE);
+        }
+    }
+
+    boolean isExpanded() { return extraKeys != null && extraKeys.getVisibility() == VISIBLE; }
+
+    void setExpansionAvailable(boolean available) {
+        canExpand = available;
+        if (!available && isExpanded()) setExpanded(false);
+    }
+
+    void collapseTools() {
+        if (isExpanded()) setExpanded(false);
+    }
+
+    private void setExpanded(boolean expanded) {
+        if (expanded && !canExpand) {
+            android.widget.Toast.makeText(getContext(), R.string.terminal_rail_no_space,
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showExtraPage(0);
+        extraKeys.setVisibility(expanded ? VISIBLE : GONE);
+        disclosure.setText(expanded ? R.string.terminal_rail_collapse : R.string.terminal_rail_expand);
+        disclosure.setContentDescription(getContext().getString(expanded
+                ? R.string.terminal_rail_collapse_desc : R.string.terminal_rail_expand_desc));
+        disclosure.setSelected(expanded);
+        if (chrome != null) styleKeyCap(disclosure);
+    }
+
+    private void addTools(LinearLayout row, LinearLayout move, LinearLayout symbols,
+            LinearLayout functions, boolean includePaste) {
         addKeyButton(row, "命令", v -> { if (commandEntryAction != null) commandEntryAction.run(); });
         // ^C (Interrupt/Break)
         addKeyButton(row, "^C", v -> pressCtrlC());
@@ -300,28 +383,28 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         if (includePaste) addKeyButton(row, "PASTE", v -> pressPaste());
 
         // HOME / END (Line boundary cursor jumps)
-        addKeyButton(row, "HOME", v -> pressHome());
-        addKeyButton(row, "END", v -> pressEnd());
+        addKeyButton(move, "HOME", v -> pressHome());
+        addKeyButton(move, "END", v -> pressEnd());
 
         // Symbols: `, |, ~, $, /, \, -, &, _, =, :, ;
-        addKeyButton(row, "`", v -> pressSymbol("`"));
-        addKeyButton(row, "|", v -> pressSymbol("|"));
-        addKeyButton(row, "~", v -> pressSymbol("~"));
-        addKeyButton(row, "$", v -> pressSymbol("$"));
-        addKeyButton(row, "/", v -> pressSymbol("/"));
-        addKeyButton(row, "\\", v -> pressSymbol("\\"));
-        addKeyButton(row, "-", v -> pressSymbol("-"));
-        addKeyButton(row, "_", v -> pressSymbol("_"));
-        addKeyButton(row, "&", v -> pressSymbol("&"));
-        addKeyButton(row, "=", v -> pressSymbol("="));
-        addKeyButton(row, ":", v -> pressSymbol(":"));
-        addKeyButton(row, ";", v -> pressSymbol(";"));
+        addKeyButton(symbols, "`", v -> pressSymbol("`"));
+        addKeyButton(symbols, "|", v -> pressSymbol("|"));
+        addKeyButton(symbols, "~", v -> pressSymbol("~"));
+        addKeyButton(symbols, "$", v -> pressSymbol("$"));
+        addKeyButton(symbols, "/", v -> pressSymbol("/"));
+        addKeyButton(symbols, "\\", v -> pressSymbol("\\"));
+        addKeyButton(symbols, "-", v -> pressSymbol("-"));
+        addKeyButton(symbols, "_", v -> pressSymbol("_"));
+        addKeyButton(symbols, "&", v -> pressSymbol("&"));
+        addKeyButton(symbols, "=", v -> pressSymbol("="));
+        addKeyButton(symbols, ":", v -> pressSymbol(":"));
+        addKeyButton(symbols, ";", v -> pressSymbol(";"));
 
-        addKeyButton(row, "PGUP", v -> sendKey(android.view.KeyEvent.KEYCODE_PAGE_UP));
-        addKeyButton(row, "PGDN", v -> sendKey(android.view.KeyEvent.KEYCODE_PAGE_DOWN));
+        addKeyButton(move, "PGUP", v -> sendKey(android.view.KeyEvent.KEYCODE_PAGE_UP));
+        addKeyButton(move, "PGDN", v -> sendKey(android.view.KeyEvent.KEYCODE_PAGE_DOWN));
         for (int index = 0; index < 12; index++) {
             final int key = android.view.KeyEvent.KEYCODE_F1 + index;
-            addKeyButton(row, "F" + (index + 1), v -> sendKey(key));
+            addKeyButton(functions, "F" + (index + 1), v -> sendKey(key));
         }
     }
 
