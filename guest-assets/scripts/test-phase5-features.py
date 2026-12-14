@@ -1858,6 +1858,26 @@ class ProfileContracts(unittest.TestCase):
             '  printf "ssl_client: SSL_connect: certificate verify failed\\n" >&2\n'
             "  exit 1\n"
             "fi\n"
+            'if [ "$mode" = "tls-hostname-mismatch" ]; then\n'
+            '  printf "ssl_client: Hostname mismatch\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = "tls-x509-fail" ]; then\n'
+            '  printf "ssl_client: SSL_connect: X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = "tls-alert-unknown-ca" ]; then\n'
+            '  printf "ssl_client: tlsv1 alert unknown ca\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = "http-403" ]; then\n'
+            '  printf "wget: server returned error: HTTP/1.1 403 Forbidden\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ "$mode" = "conn-refused" ]; then\n'
+            '  printf "wget: can\'t connect to remote host: Connection refused\\n" >&2\n'
+            "  exit 1\n"
+            "fi\n"
             'if [ "$mode" = "tls-persistent-fail" ]; then\n'
             '  printf "wget: error getting response: Connection reset by peer\\n" >&2\n'
             "  exit 1\n"
@@ -1890,10 +1910,12 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual(2, len(calls))
         self.assertTrue(all("-T 20" in call for call in calls))
 
-        rc, out, calls = run_probe("tls-cert-fail")
-        self.assertEqual(12, rc)
-        self.assertIn("ORCHESTELLA_CONTAINER_DNS=verified", out.splitlines())
-        self.assertEqual(1, len(calls), "certificate verification failure must not retry")
+        for non_retry_mode in ("tls-cert-fail", "tls-hostname-mismatch", "tls-x509-fail", "tls-alert-unknown-ca", "http-403", "conn-refused"):
+            with self.subTest(mode=non_retry_mode):
+                rc, out, calls = run_probe(non_retry_mode)
+                self.assertEqual(12, rc)
+                self.assertIn("ORCHESTELLA_CONTAINER_DNS=verified", out.splitlines())
+                self.assertEqual(1, len(calls), f"{non_retry_mode} must not retry")
 
         rc, out, calls = run_probe("tls-persistent-fail")
         self.assertEqual(12, rc)

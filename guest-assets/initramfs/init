@@ -2219,7 +2219,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_B296E92D8A828A8F
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_9919F6A39DB235A1' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_99B6378486C6925A' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -4450,14 +4450,20 @@ class Controller:
             self.save(phase="container-dns-tls", container_run="verified")
             # Separate DNS and HTTPS/TLS inside the default-bridge container so a
             # failed probe records which layer failed before cleanup stops dockerd.
-            # Bound each wget attempt (-T 20) and allow a single retry only on
-            # transient transport/TLS EOF resets; certificate errors fail immediately.
+            # Bound each wget attempt (-T 20) and allow a single retry ONLY on
+            # explicit transient transport/TLS EOF resets; certificate/TLS alert
+            # errors and all other failures fail immediately without retry.
             net_probe = (
                 "if ! nslookup \"$1\" >/dev/null 2>&1; then exit 11; fi; "
                 "printf 'ORCHESTELLA_CONTAINER_DNS=verified\\n'; "
                 "if err=\"$(wget -T 20 -O /dev/null \"$2\" 2>&1)\"; then exit 0; fi; "
-                "case \"$err\" in "
-                "*[Cc]ertificate*|*CERTIFICATE*|*'verify failed'*|*VERIFY_FAILED*|*'hostname mismatch'*|*'bad cert'*) exit 12 ;; "
+                "err_lc=\"$(printf '%s' \"$err\" | LC_ALL=C tr 'A-Z' 'a-z')\"; "
+                "case \"$err_lc\" in "
+                "*certificate*|*'verify failed'*|*'hostname mismatch'*|*'bad cert'*|*x509*|*'unknown ca'*|*'tls'*'alert'*|*'ssl'*'alert'*) exit 12 ;; "
+                "esac; "
+                "case \"$err_lc\" in "
+                "*'unexpected eof'*|*'connection reset by peer'*|*'connection reset'*|*'broken pipe'*|*'short read'*) ;; "
+                "*) exit 12 ;; "
                 "esac; "
                 "sleep 1; "
                 "if ! wget -T 20 -O /dev/null \"$2\" >/dev/null 2>&1; then exit 12; fi"
@@ -5074,7 +5080,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_9919F6A39DB235A1
+ORCHESTELLA_FEATURE_99B6378486C6925A
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
     cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_251B22C0F3EC085C' || return 1
