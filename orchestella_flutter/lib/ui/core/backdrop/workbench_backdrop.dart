@@ -35,15 +35,25 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
     if (showWallpaper) {
       final size = MediaQuery.maybeSizeOf(context);
       final dpr = MediaQuery.maybeDevicePixelRatioOf(context);
-      final decodeWidth =
-          size != null &&
-              dpr != null &&
-              size.width.isFinite &&
-              size.width > 0 &&
-              dpr.isFinite &&
-              dpr > 0
-          ? (size.width * dpr).round().clamp(256, 2048)
-          : null;
+      int? decodeWidth;
+      int? decodeHeight;
+      if (size != null &&
+          dpr != null &&
+          size.width.isFinite &&
+          size.width > 0 &&
+          size.height.isFinite &&
+          size.height > 0 &&
+          dpr.isFinite &&
+          dpr > 0) {
+        // Bound decoding along the viewport's primary axis so BoxFit.cover
+        // never downscales a landscape wallpaper to portrait width (4x blur)
+        // while still capping decoded textures at 2048px.
+        if (size.height > size.width) {
+          decodeHeight = (size.height * dpr).round().clamp(256, 2048);
+        } else {
+          decodeWidth = (size.width * dpr).round().clamp(256, 2048);
+        }
+      }
       final preview = previewWallpaperAsset == null
           ? null
           : Image.asset(
@@ -52,6 +62,7 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
               width: double.infinity,
               height: double.infinity,
               cacheWidth: decodeWidth,
+              cacheHeight: decodeHeight,
             );
       Widget? imageWidget = preview;
       // FileImage loads asynchronously. Never stat wallpaper storage on the UI thread.
@@ -62,6 +73,7 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
           width: double.infinity,
           height: double.infinity,
           cacheWidth: decodeWidth,
+          cacheHeight: decodeHeight,
           errorBuilder: (_, _, _) => preview ?? const SizedBox.shrink(),
         );
       }

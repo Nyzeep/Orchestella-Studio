@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/backdrop/workbench_backdrop.dart';
 import 'package:orchestella_flutter/ui/core/glass/dock_optics.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/icons/orchestella_icon_assets.g.dart';
@@ -662,6 +663,38 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('resource_matrix')), findsOneWidget);
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'OpticalWorkbenchBackdrop bounds wallpaper decoding along viewport primary axis for BoxFit.cover',
+      (tester) async {
+        final theme = OpticalThemeData.darkDefault();
+        Widget buildBackdrop(Size size, double dpr) => MediaQuery(
+          data: MediaQueryData(size: size, devicePixelRatio: dpr),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: OpticalTheme(
+              data: theme,
+              child: const OpticalWorkbenchBackdrop(
+                mode: OpticalBackdropMode.wallpaper,
+                previewWallpaperAsset: OrchestellaIconAssets.mascotOriginal,
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(buildBackdrop(const Size(412, 915), 3.0));
+        final portraitImg = tester.widget<Image>(find.byType(Image));
+        final portraitResize = portraitImg.image as ResizeImage;
+        expect(portraitResize.width, isNull);
+        expect(portraitResize.height, 2048);
+
+        await tester.pumpWidget(buildBackdrop(const Size(915, 412), 2.0));
+        final landscapeImg = tester.widget<Image>(find.byType(Image));
+        final landscapeResize = landscapeImg.image as ResizeImage;
+        expect(landscapeResize.width, 1830);
+        expect(landscapeResize.height, isNull);
       },
     );
   });
