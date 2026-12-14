@@ -10,6 +10,7 @@ import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator.Av
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator.AvfStatus;
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator.PermissionState;
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator.VmSupport;
+import io.github.nyzeep.orchestella.runtime.capability.AvfPlatformFacts;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFacts;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorImageManifest;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.BatteryState;
@@ -80,6 +81,53 @@ public final class AndroidAcceleratorFactProviderTest {
                 assertEquals(authorized, facts.protectedOnly());
             }
         }
+    }
+
+    @Test
+    public void standardProtectedBinaryDoesNotAuthorizeTheCustomVm() {
+        for (VmSupport protectedMode : VmSupport.values()) {
+            for (VmSupport nonProtected : List.of(VmSupport.SUPPORTED, VmSupport.UNSUPPORTED)) {
+                for (PermissionState manage : PermissionState.values()) {
+                    for (PermissionState custom : PermissionState.values()) {
+                        var access = nonProtected == VmSupport.SUPPORTED
+                                ? AvfPlatformFacts.AccessState.AVAILABLE
+                                : AvfPlatformFacts.AccessState.MODE_UNSUPPORTED;
+                        var facts = observed(access, manage, custom, protectedMode, nonProtected);
+                        boolean allowed = protectedMode == VmSupport.SUPPORTED
+                                && manage == PermissionState.GRANTED;
+                        assertEquals(allowed, facts.protectedVmSupported());
+                        assertEquals(allowed && nonProtected == VmSupport.UNSUPPORTED, facts.protectedOnly());
+                        assertEquals(nonProtected == VmSupport.SUPPORTED
+                                && manage == PermissionState.GRANTED && custom == PermissionState.GRANTED,
+                                facts.nonProtectedSupported());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void platformDenialWinsEvenIfCapabilityAndPermissionAreReported() {
+        for (var access : AvfPlatformFacts.AccessState.values()) {
+            if (access == AvfPlatformFacts.AccessState.AVAILABLE
+                    || access == AvfPlatformFacts.AccessState.MODE_UNSUPPORTED) continue;
+            var facts = observed(access, PermissionState.GRANTED, PermissionState.GRANTED,
+                    VmSupport.SUPPORTED, VmSupport.SUPPORTED);
+            assertFalse(access.name(), facts.protectedVmSupported());
+            assertFalse(access.name(), facts.nonProtectedSupported());
+        }
+    }
+
+    private static AcceleratorFacts observed(AvfPlatformFacts.AccessState access,
+            PermissionState manage, PermissionState custom, VmSupport protectedMode, VmSupport nonProtected) {
+        var modes = new AvfModeFacts(protectedMode, nonProtected, "unit", "unit", 0L, "unit");
+        var platform = new AvfPlatformFacts(access, AvfPlatformFacts.ExemptionState.NOT_ATTEMPTED,
+                manage, custom, modes, true);
+        var host = new AvfCapabilityEvaluator.AvfHostFacts.Builder(
+                35, List.of("arm64-v8a"), "true", true, manage, custom)
+                .platformFacts(platform).build();
+        return new AndroidAcceleratorFactProvider(() -> host, Optional::empty, () -> true,
+                () -> ThermalState.NOMINAL, () -> BatteryState.OK, () -> PAYLOAD).read();
     }
 
     @Test

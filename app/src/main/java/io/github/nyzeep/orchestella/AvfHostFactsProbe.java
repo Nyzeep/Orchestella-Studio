@@ -87,6 +87,20 @@ public final class AvfHostFactsProbe {
                 AvfHiddenApiExemption::installOnce,
                 romBinding())
                 .observe();
+        return assembleLive(context, platformFacts);
+    }
+
+    /** Do not invoke or request any additional exemption for this read. */
+    static AvfCapabilityEvaluator.AvfHostFacts probeProtectedPayload(Context context) {
+        Objects.requireNonNull(context, "context");
+        AvfPlatformFacts platformFacts = new ReflectiveAvfPlatformAccess(
+                context, context.getClassLoader(), null, romBinding()).observeProtectedPayload();
+        PvmQaDiagnostics.observation(platformFacts);
+        return assembleLive(context, platformFacts);
+    }
+
+    private static AvfCapabilityEvaluator.AvfHostFacts assembleLive(
+            Context context, AvfPlatformFacts platformFacts) {
         return probe(
                 Build.VERSION.SDK_INT,
                 Build.SUPPORTED_ABIS,
