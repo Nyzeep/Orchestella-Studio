@@ -15,6 +15,8 @@ import 'optical_glass_host.dart';
 class DockOptics {
   DockOptics._(this.colors, this.liquid, this.plain, this.theme);
 
+  static final Map<Record, DockOptics> _cache = <Record, DockOptics>{};
+
   factory DockOptics.of(BuildContext context, {required bool enabled}) {
     final theme = OpticalTheme.of(context);
     final plain = OpticalTheme.plainSurfacesOf(context);
@@ -25,12 +27,28 @@ class DockOptics {
         prism.LiquidGlassScope.of(context) &&
         !OrchestellaGlassGroup.isNested(context) &&
         !OrchestellaGlassHost.usesFrost(context);
-    return DockOptics._(
-      prism.Theme.of(context).colorScheme,
+    final colors = prism.Theme.of(context).colorScheme;
+    final key = (
+      colors.brightness,
+      colors.primary.toARGB32(),
+      colors.secondary.toARGB32(),
+      colors.surface.toARGB32(),
+      colors.surfaceContainerLowest.toARGB32(),
+      colors.surfaceContainerLow.toARGB32(),
+      colors.surfaceContainer.toARGB32(),
+      colors.surfaceContainerHigh.toARGB32(),
+      colors.surfaceContainerHighest.toARGB32(),
+      colors.onSurfaceVariant.toARGB32(),
+      colors.shadow.toARGB32(),
+      theme.bubble.toARGB32(),
+      theme.isDark,
       liquid,
       plain,
-      theme,
     );
+    final cached = _cache[key];
+    if (cached != null) return cached;
+    if (_cache.length >= 16) _cache.clear();
+    return _cache[key] = DockOptics._(colors, liquid, plain, theme);
   }
 
   final prism.ColorScheme colors;

@@ -514,6 +514,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                       // adjacent controls share one capture pass while the
                       // floating dock and overlays still elevate above them.
                       child: prism.LiquidGlassGroup(
+                        shared: OrchestellaGlassHost.contentPlaneGlassGroup,
                         child: WorkstationTabs(
                           active: vm.activeTab,
                           still: still,

@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/glass/dock_optics.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/icons/orchestella_icon_assets.g.dart';
 import 'package:orchestella_flutter/ui/core/icons/orchestella_icons.dart';
@@ -12,6 +13,7 @@ import 'package:orchestella_flutter/ui/core/surfaces/optical_dial.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
 import 'package:orchestella_flutter/ui/core/theme/theme_catalog.dart';
 import 'package:orchestella_flutter/ui/features/workstation/widgets/primary_instance_deck.dart';
+import 'package:orchestella_flutter/ui/features/workstation/widgets/resource_activity.dart';
 import 'package:orchestella_flutter/ui/features/workstation/widgets/workstation_status_ribbon.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
@@ -415,6 +417,153 @@ void main() {
         );
         controller.resetFrameBudgetDowngrade();
         expect(controller.preferStandard, isTrue);
+      },
+    );
+
+    testWidgets(
+      'StorageDistribution shares Workstation content-plane LiquidGlassGroup with zero blurred shadows',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 1200));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            primaryStatus: InstanceStatus.stopped,
+            reduceMotion: false,
+          ),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+
+        final storage = find.byKey(const ValueKey('host_storage_distribution'));
+        expect(storage, findsOneWidget);
+        final groups = tester
+            .widgetList<prism.LiquidGlassGroup>(
+              find.descendant(
+                of: storage,
+                matching: find.byType(prism.LiquidGlassGroup),
+              ),
+            )
+            .toList();
+        expect(groups, hasLength(1));
+        expect(
+          groups.single.shared,
+          same(OrchestellaGlassHost.contentPlaneGlassGroup),
+        );
+
+        final panes = tester
+            .widgetList<prism.LiquidGlass>(
+              find.descendant(
+                of: storage,
+                matching: find.byType(prism.LiquidGlass),
+              ),
+            )
+            .toList();
+        expect(panes, hasLength(2));
+        for (final pane in panes) {
+          expect(pane.shadows, isEmpty);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'DockOptics.of memoizes identical inputs and invalidates on theme or enabled changes',
+      (tester) async {
+        late DockOptics first;
+        late DockOptics second;
+        late DockOptics disabled;
+        late DockOptics light;
+
+        Widget wrap(OpticalThemeData theme, ValueChanged<BuildContext> probe) =>
+            MaterialApp(
+              home: prism.Theme(
+                data: theme.prismTheme,
+                child: OpticalTheme(
+                  data: theme,
+                  child: prism.LiquidGlassScope(
+                    enabled: true,
+                    child: Builder(
+                      builder: (context) {
+                        probe(context);
+                        return const SizedBox.shrink();
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            );
+
+        await tester.pumpWidget(
+          wrap(OpticalThemeData.darkDefault(), (ctx) {
+            first = DockOptics.of(ctx, enabled: true);
+            second = DockOptics.of(ctx, enabled: true);
+            disabled = DockOptics.of(ctx, enabled: false);
+          }),
+        );
+        expect(identical(first, second), isTrue);
+        expect(identical(first, disabled), isFalse);
+
+        await tester.pumpWidget(
+          wrap(OpticalThemeData.lightDefault(), (ctx) {
+            light = DockOptics.of(ctx, enabled: true);
+          }),
+        );
+        expect(identical(first, light), isFalse);
+      },
+    );
+
+    testWidgets(
+      'ResourceActivity batched dot-matrix and sparkline render cleanly across capacity and timeline modes',
+      (tester) async {
+        final theme = OpticalThemeData.darkDefault();
+        TelemetrySnapshot snap(int usedMb, int totalMb, int ts) =>
+            TelemetrySnapshot(
+              cpuKnown: true,
+              cpuHostCores: 8,
+              cpuAllocatedCores: 4,
+              ramKnown: true,
+              ramUsedBytes: usedMb * 1024 * 1024,
+              ramTotalBytes: totalMb * 1024 * 1024,
+              storageKnown: true,
+              storageUsedBytes: usedMb * 1024 * 1024,
+              storageTotalBytes: totalMb * 1024 * 1024,
+              sampledAtEpochMs: ts,
+            );
+
+        for (final used in [0, 512, 1024]) {
+          final current = snap(used, 1024, 3000);
+          final history = <TelemetrySnapshot?>[
+            null,
+            snap(256, 1024, 3000),
+            snap(used, 1024, 6000),
+          ];
+          await tester.pumpWidget(
+            MaterialApp(
+              home: prism.Theme(
+                data: theme.prismTheme,
+                child: OpticalTheme(
+                  data: theme,
+                  child: Scaffold(
+                    body: SingleChildScrollView(
+                      child: ResourceActivity(
+                        current: current,
+                        history: history,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('resource_bars')), findsOneWidget);
+          expect(find.byKey(const ValueKey('resource_matrix')), findsOneWidget);
+        }
+
+        await tester.tap(find.text('历史'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('resource_matrix')), findsOneWidget);
+        expect(tester.takeException(), isNull);
       },
     );
   });

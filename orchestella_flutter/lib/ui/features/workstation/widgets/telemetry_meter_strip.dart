@@ -156,12 +156,14 @@ class TelemetryMeterStrip extends StatelessWidget {
           ),
         if ((selection == null || selection == ResourceKind.storage) &&
             storage != null)
-          StorageDistribution(
-            key: const ValueKey('host_storage_distribution'),
-            parts: [
-              (label: '已用', bytes: t.storageUsedBytes),
-              (label: '可用', bytes: t.storageTotalBytes - t.storageUsedBytes),
-            ],
+          RepaintBoundary(
+            child: StorageDistribution(
+              key: const ValueKey('host_storage_distribution'),
+              parts: [
+                (label: '已用', bytes: t.storageUsedBytes),
+                (label: '可用', bytes: t.storageTotalBytes - t.storageUsedBytes),
+              ],
+            ),
           ),
       ],
     );
