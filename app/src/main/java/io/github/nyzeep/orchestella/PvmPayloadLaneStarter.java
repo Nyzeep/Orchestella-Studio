@@ -200,6 +200,7 @@ public final class PvmPayloadLaneStarter {
                     new FastLaneSession(api, handle, spec), pairingMarker, requiredTargetTriple);
         } catch (FastLaneException failure) {
             // Platform messages can include the payload path. Expose fixed codes only.
+            PvmQaDiagnostics.startFailure(failure);
             throw new LaneStartException(mapStartFailure(failure.reason()));
         } catch (RuntimeException failure) {
             throw new LaneStartException(PAYLOAD_LOAD_FAILED);

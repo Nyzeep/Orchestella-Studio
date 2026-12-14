@@ -15,6 +15,7 @@ import java.util.List;
 public final class AvfPlatformAccessTest {
     public static void main(String[] arguments) {
         availableReadsBothModesAndPermissions();
+        standardProtectedPayloadHasItsOwnPermissionGate();
         hiddenApiBlockedIsItsOwnState();
         permissionDeniedSkipsTheCapabilityRead();
         permissionDeniedStillReportsManagerPresence();
@@ -40,6 +41,31 @@ public final class AvfPlatformAccessTest {
         check(facts.modeFacts().protectedVm() == AvfCapabilityEvaluator.VmSupport.SUPPORTED, "protected bit");
         check(facts.modeFacts().nonProtectedVm() == AvfCapabilityEvaluator.VmSupport.SUPPORTED, "non-protected bit");
         check(access.isReflectionAvailable(), "platform shape is available");
+    }
+
+    private static void standardProtectedPayloadHasItsOwnPermissionGate() {
+        RecordingBridge bridge = new RecordingBridge(getLoader(), manager(), new ArrayList<>());
+        bridge.denyCustom = true;
+        bridge.capabilityBits = ReflectiveAvfPlatformAccess.CAPABILITY_PROTECTED_VM;
+        var api = access(bridge, null);
+        check(api.observe().accessState() == AvfPlatformFacts.AccessState.PERMISSION_DENIED,
+                "custom VM still requires both permissions");
+        check(bridge.capabilityReads == 0, "custom permission denial stops the custom read");
+        var payload = api.observeProtectedPayload();
+        check(payload.modeFacts().protectedVm() == AvfCapabilityEvaluator.VmSupport.SUPPORTED,
+                "standard binary reads protected capability with MANAGE only");
+        check(payload.customPermission() == AvfCapabilityEvaluator.PermissionState.DENIED,
+                "custom permission is never fabricated");
+        bridge.capabilityFailure = new SecurityException("platform policy");
+        var denied = api.observeProtectedPayload();
+        check(denied.accessState() == AvfPlatformFacts.AccessState.PERMISSION_DENIED
+                && denied.modeFacts().protectedVm() == AvfCapabilityEvaluator.VmSupport.UNKNOWN,
+                "actual vendor denial remains terminal");
+        bridge.permissionResult = -1;
+        bridge.capabilityFailure = null;
+        int reads = bridge.capabilityReads;
+        check(api.observeProtectedPayload().accessState() == AvfPlatformFacts.AccessState.PERMISSION_DENIED
+                && bridge.capabilityReads == reads, "no MANAGE, no payload probe");
     }
 
     private static void hiddenApiBlockedIsItsOwnState() {
@@ -248,6 +274,7 @@ public final class AvfPlatformAccessTest {
                 ReflectiveAvfPlatformAccess.CAPABILITY_PROTECTED_VM
                         | ReflectiveAvfPlatformAccess.CAPABILITY_NON_PROTECTED_VM;
         private int permissionResult;
+        private boolean denyCustom;
         private int capabilityReads;
         private Object serviceResult;
         private Throwable classFailure;
@@ -291,6 +318,7 @@ public final class AvfPlatformAccessTest {
                 throws ReflectiveOperationException {
             events.add("permission:" + permission);
             rethrow(permissionFailure);
+            if (denyCustom && permission.equals(ReflectiveAvfPlatformAccess.CUSTOM_PERMISSION)) return -1;
             return permissionResult;
         }
 

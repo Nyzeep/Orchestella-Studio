@@ -45,7 +45,11 @@ public final class ProtectedLaneRuntime implements LaneRuntime {
                 throw new FabricOrchestrator.FaceException("PVM_NOT_READY");
             }
             try {
-                UmlChannels.pumpDistcc(compiler, item);
+                UmlChannels.pumpDistcc(() -> {
+                    var verified = compiler.open();
+                    PvmQaDiagnostics.handshake();
+                    return verified;
+                }, item);
             } catch (UmlChannel.UmlChannelException failure) {
                 throw new FabricOrchestrator.FaceException("PVM_CHANNEL_FAILED", failure);
             }

@@ -70,6 +70,20 @@ public final class ReflectiveAvfPlatformAccess implements AvfPlatformAccess {
 
     @Override
     public AvfPlatformFacts observe() {
+        return observe(true);
+    }
+
+    /**
+     * Capability discovery for the standard Microdroid payload binary only.
+     * AOSP virtmgr's is_custom_config requires USE_CUSTOM for raw images,
+     * config files, extra APKs and custom features, not this payload form.
+     * This does not authorize a VM creation; platform denial is still final.
+     */
+    public AvfPlatformFacts observeProtectedPayload() {
+        return observe(false);
+    }
+
+    private AvfPlatformFacts observe(boolean customVm) {
         PlatformShape platform;
         try {
             platform = loadPlatformShape();
@@ -108,7 +122,7 @@ public final class ReflectiveAvfPlatformAccess implements AvfPlatformAccess {
                     unknownMode(), managerPresent);
         }
         if (manage != AvfCapabilityEvaluator.PermissionState.GRANTED
-                || custom != AvfCapabilityEvaluator.PermissionState.GRANTED) {
+                || (customVm && custom != AvfCapabilityEvaluator.PermissionState.GRANTED)) {
             return facts(AvfPlatformFacts.AccessState.PERMISSION_DENIED,
                     manage, custom, unknownMode(), managerPresent);
         }

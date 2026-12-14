@@ -5,6 +5,7 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator;
+import io.github.nyzeep.orchestella.runtime.capability.AvfPlatformFacts;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFactProvider;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFacts;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorImageManifest;
@@ -134,7 +135,7 @@ public final class AndroidAcceleratorFactProvider implements AcceleratorFactProv
         Objects.requireNonNull(context, "context");
         Context application = context.getApplicationContext();
         return new AndroidAcceleratorFactProvider(
-                () -> AvfHostFactsProbe.probe(application),
+                () -> AvfHostFactsProbe.probeProtectedPayload(application),
                 () -> readManifest(application),
                 AndroidAcceleratorFactProvider::kernelExposesVsock,
                 () -> readThermal(application),
@@ -165,27 +166,31 @@ public final class AndroidAcceleratorFactProvider implements AcceleratorFactProv
                 authorizedProtectedVm(hostFacts, readiness));
     }
 
-    // MODE_UNSUPPORTED only reports that a *non-protected* VM is unavailable.
-    // Some devices expose neither kind. Use the independently observed bit and
-    // app permission, not an SDK level or the absence of the other mode.
+    // The full AVF verdict concerns *custom*, non-protected execution. A
+    // standard Microdroid binary can have MANAGE and a real protected bit
+    // even when custom execution is unavailable. NEVER treat platform
+    // permission denial, reflection failure, or service presence as that bit.
     private static boolean authorizedProtectedVm(
             AvfCapabilityEvaluator.AvfHostFacts host,
             AvfCapabilityEvaluator.AvfReadiness readiness) {
-        if (host == null || readiness == null
-                || (readiness.status() != AvfCapabilityEvaluator.AvfStatus.READY
-                    && readiness.status() != AvfCapabilityEvaluator.AvfStatus.MODE_UNSUPPORTED)) {
-            return false;
-        }
+        if (host == null || readiness == null) return false;
         var platform = host.platformFacts();
+        if (platform != null && (!platform.managerPresent()
+                || (platform.accessState() != AvfPlatformFacts.AccessState.AVAILABLE
+                && platform.accessState() != AvfPlatformFacts.AccessState.MODE_UNSUPPORTED))) return false;
+        boolean allowedStatus = switch (readiness.status()) {
+            case READY, MODE_UNSUPPORTED -> true;
+            case NEEDS_AUTHORIZATION -> platform != null
+                    && platform.accessState() == AvfPlatformFacts.AccessState.AVAILABLE
+                    && platform.customPermission() != AvfCapabilityEvaluator.PermissionState.GRANTED;
+            default -> false;
+        };
         var modes = platform == null ? host.modeFacts() : platform.modeFacts();
         var manage = platform == null
                 ? host.manageVirtualMachinePermissionState() : platform.managePermission();
-        var custom = platform == null
-                ? host.useCustomVirtualMachinePermissionState() : platform.customPermission();
-        return modes != null
+        return allowedStatus && modes != null
                 && modes.protectedVm() == AvfCapabilityEvaluator.VmSupport.SUPPORTED
-                && manage == AvfCapabilityEvaluator.PermissionState.GRANTED
-                && custom == AvfCapabilityEvaluator.PermissionState.GRANTED;
+                && manage == AvfCapabilityEvaluator.PermissionState.GRANTED;
     }
 
     /**
