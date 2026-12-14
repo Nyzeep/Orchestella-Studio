@@ -544,6 +544,8 @@ public class TerminalActivity extends ComponentActivity {
             if (compactWorkspace) updateDockForSafeViewport(terminalActive, safeHeight, measuredWidth-leftInset-rightInset);
             boolean showAuxBar = showWorkspaceRail(terminalActive, insets.isVisible(WindowInsetsCompat.Type.ime()),
                     railPinned, collapseAuxBar || (compactWorkspace && dockPlacement != DockPlacement.BOTTOM), compactWorkspace);
+            int keyHeight = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+            auxiliaryKeyBar.setExpansionAvailable(showAuxBar && safeHeight >= 2 * keyHeight + dpToPx(96));
             auxiliaryKeyBar.setVisibility(showAuxBar ? View.VISIBLE : View.GONE);
             v.setPadding(leftInset, statusBarAndCutoutInsets.top, rightInset,
                     compactWorkspace || !showAuxBar ? targetBottomPadding : 0);
@@ -920,7 +922,13 @@ public class TerminalActivity extends ComponentActivity {
             workspaceDock.addOnLayoutChangeListener((view,l,t,r,b,ol,ot,oright,ob) -> {
                 if (r - l != oright - ol && r > l && compactWorkspace && dockPlacement == DockPlacement.BOTTOM) {
                     // A long custom title must not consume the last reachable key at 200% text.
-                    floatingSessionChip.setMaxWidth(Math.max(dpToPx(48), Math.min(dpToPx(180), (r-l)/2)));
+                    // Leave room for three frequent keys plus the fixed disclosure
+                    // on a phone. The complete title remains available to TalkBack.
+                    int target = getResources().getDimensionPixelSize(R.dimen.oe_btn_h_secondary);
+                    int minimumRail = 4 * (target + getResources().getDimensionPixelSize(R.dimen.oe_space_xs))
+                            + dpToPx(8);
+                    floatingSessionChip.setMaxWidth(Math.max(dpToPx(48),
+                            Math.min(dpToPx(180), Math.min((r-l)/2, (r-l)-minimumRail))));
                 }
             });
         }
@@ -2124,6 +2132,7 @@ public class TerminalActivity extends ComponentActivity {
             return;
         }
         if (pasteConfirmation != null) pasteConfirmation.dismiss();
+        if (auxiliaryKeyBar != null) auxiliaryKeyBar.collapseTools();
         updateSessionChip(targetSession);
         stickyStateMachine.reset();
         PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
