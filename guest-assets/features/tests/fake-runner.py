@@ -122,6 +122,16 @@ def systemctl_fixture(service_args):
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         start_new_session=True)
             launched.wait(timeout=5)
+        if service_args[2:] == ["containerd.service", "docker.service"]:
+            if fixture.get("docker_probe_reply") is not None:
+                reply, rc = fixture["docker_probe_reply"]
+                print(reply, end="")
+                sys.exit(rc)
+            states = [bool(services.get(unit)) for unit in service_args[2:]]
+            for active in states:
+                print("active" if active else "inactive")
+            # systemctl is-active returns success if *any* named unit is active.
+            sys.exit(0 if any(states) else 3)
         print("active" if services.get(name) else "inactive")
         sys.exit(0 if services.get(name) else 3)
     fixture["services"] = services

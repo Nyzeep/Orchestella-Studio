@@ -822,6 +822,20 @@ class Controller:
     def units_active(self, profile, timeout=0.6):
         if profile == "desktop-labwc" and not self.testing:
             return self.desktop_units_active(timeout=timeout)
+        if profile == "docker-engine" and self.options.action == "status":
+            # One process inside the guest-agent's short read deadline. The
+            # exit code alone means *any* match, not that both units are up.
+            units = UNITS[profile]
+            rc, output = self.run(["systemctl", "is-active", *units], timeout=timeout,
+                                  required=False, merge_stderr=False)
+            lines = output.splitlines()
+            active = [line == "active" for line in lines]
+            known = {"active", "inactive", "failed", "activating", "deactivating", "maintenance"}
+            if (len(lines) != len(units) or not known.issuperset(lines)
+                    or rc not in (0, 3) or (rc == 0) != any(active)):
+                # Don't persist an untrustworthy response as a service change.
+                raise Failure("command-failed")
+            return active
         count = 3 if profile == "desktop-labwc" else (1 if profile == "code-server" else len(UNITS[profile]))
         return [self.unit_ctl(["is-active", "--quiet", unit], timeout=timeout, required=False)[0] == 0
                 for unit in UNITS[profile][:count]]

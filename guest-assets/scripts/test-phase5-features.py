@@ -1667,6 +1667,29 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("installed", partial["state"])
         self.assertEqual("complete", partial["phase"])
 
+        # systemctl returns 0 when either service is active. Issue a single
+        # read (no replay of install/start), but require both individual lines.
+        self.fixture(services={"containerd.service": False, "docker.service": True})
+        log = self.root / "commands.jsonl"
+        before = len(log.read_text().splitlines())
+        rc, partial = self.ctl("status", "docker-engine")
+        self.assertEqual(0, rc)
+        self.assertEqual(("installed", "complete"), (partial["state"], partial["phase"]))
+        self.assertEqual([["systemctl", "is-active", "containerd.service", "docker.service"]],
+                         [json.loads(line) for line in log.read_text().splitlines()[before:]])
+
+        state_path = self.root / "var/lib/orchestella/features/docker-engine.json"
+        snapshot = state_path.read_bytes()
+        for output, code in (("active\n", 0), ("active\nactive\nactive\n", 0), ("garbage\nactive\n", 0),
+                             ("active\nactive\n", 1), ("active\nactive\n", 3), ("inactive\ninactive\n", 0)):
+            with self.subTest(output=output, code=code):
+                self.fixture(docker_probe_reply=[output, code])
+                rc, malformed = self.ctl("status", "docker-engine")
+                self.assertNotEqual(0, rc)
+                self.assertEqual("failed", malformed["state"])
+                self.assertEqual(snapshot, state_path.read_bytes())
+        self.fixture(docker_probe_reply=None)
+
         # 2. Freshly installed phase=complete reconciles to service-active when both units run.
         self.fixture(services={"containerd.service": True, "docker.service": True})
         rc, complete_active = self.ctl("status", "docker-engine")

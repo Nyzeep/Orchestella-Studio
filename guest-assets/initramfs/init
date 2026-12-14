@@ -1394,7 +1394,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_A928998704926EE7
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_7F7C70F0E67516F5' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_D7D13221BBF1A67D' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -2219,6 +2219,20 @@ class Controller:
     def units_active(self, profile, timeout=0.6):
         if profile == "desktop-labwc" and not self.testing:
             return self.desktop_units_active(timeout=timeout)
+        if profile == "docker-engine" and self.options.action == "status":
+            # One process inside the guest-agent's short read deadline. The
+            # exit code alone means *any* match, not that both units are up.
+            units = UNITS[profile]
+            rc, output = self.run(["systemctl", "is-active", *units], timeout=timeout,
+                                  required=False, merge_stderr=False)
+            lines = output.splitlines()
+            active = [line == "active" for line in lines]
+            known = {"active", "inactive", "failed", "activating", "deactivating", "maintenance"}
+            if (len(lines) != len(units) or not known.issuperset(lines)
+                    or rc not in (0, 3) or (rc == 0) != any(active)):
+                # Don't persist an untrustworthy response as a service change.
+                raise Failure("command-failed")
+            return active
         count = 3 if profile == "desktop-labwc" else (1 if profile == "code-server" else len(UNITS[profile]))
         return [self.unit_ctl(["is-active", "--quiet", unit], timeout=timeout, required=False)[0] == 0
                 for unit in UNITS[profile][:count]]
@@ -4213,7 +4227,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_7F7C70F0E67516F5
+ORCHESTELLA_FEATURE_D7D13221BBF1A67D
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
     cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_251B22C0F3EC085C' || return 1
