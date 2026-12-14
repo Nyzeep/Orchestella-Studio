@@ -67,6 +67,17 @@ class GuestInitCliTest(unittest.TestCase):
         checked = self.cli("--check")
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_regeneration_preserves_volatile_terminal_helper_after_tmpfs_mount(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = self.resource.read_bytes()
+        mount = generated.index(b"tmpfs /newroot/run || fail mount-guest-run")
+        stage = generated.index(b"cp /opt/orchestella/terminal-pty /newroot/run/orchestella-pty")
+        mode = generated.index(b"chmod 0700 /newroot/run/orchestella-pty")
+        self.assertLess(mount, stage)
+        self.assertLess(stage, mode)
+        self.assertEqual(self.canonical.read_bytes(), generated)
+
     def test_check_rejects_resource_crlf_without_writes(self):
         self.resource.parent.mkdir(parents=True)
         payload = self.canonical.read_bytes().replace(b"\n", b"\r\n")
