@@ -1397,6 +1397,287 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("awaiting-frame", bypassed["state"])
         self.assertEqual(wlr_count_before, len(wlr_log.read_text(encoding="utf-8").splitlines()))
 
+    def test_profilectl_shell_fast_docker_status_and_fallbacks(self):
+        sh_bin = shutil.which("sh")
+        if not sh_bin:
+            git_bin = shutil.which("git")
+            if git_bin:
+                candidate = Path(git_bin).resolve().parent.parent / "bin" / "sh.exe"
+                if candidate.is_file():
+                    sh_bin = str(candidate)
+        if not sh_bin:
+            self.skipTest("POSIX sh unavailable on test host")
+
+        def posix_path(p):
+            text = p.resolve().as_posix()
+            if os.name == "nt" and len(text) >= 2 and text[1] == ":":
+                return "/" + text[0].lower() + text[2:]
+            return text
+
+        usr_bin = self.root / "usr/bin"
+        usr_bin.mkdir(parents=True, exist_ok=True)
+        shim_bin = self.root / "fast-docker-shim"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        py_log = self.root / "fast-docker-py.log"
+        svc_log = self.root / "fast-docker-svc.log"
+        svc_out_file = self.root / "svc-out.txt"
+        svc_rc_file = self.root / "svc-rc.txt"
+        svc_mutate_file = self.root / "svc-mutate.flag"
+        py_exec = posix_path(Path(sys.executable))
+
+        py_shim = shim_bin / "python3"
+        py_shim.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{posix_path(py_log)}"\n'
+            f'exec "{py_exec}" "$@"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        py_shim.chmod(0o755)
+
+        state_file = self.root / "var/lib/orchestella/features/docker-engine.json"
+        features_dir = state_file.parent
+        features_dir.mkdir(parents=True, exist_ok=True)
+
+        race_gen = "a" * 32
+        svc_stub = usr_bin / "systemctl"
+        svc_stub.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{posix_path(svc_log)}"\n'
+            f'if [ -f "{posix_path(svc_mutate_file)}" ]; then\n'
+            f'  rm -f "{posix_path(svc_mutate_file)}"\n'
+            f'  printf \'{{"version":1,"profile":"docker-engine","state":"starting","installed":true,"reason":"none","phase":"container-run","generation":"{race_gen}","job_id":"{race_gen}","state_boot":"synthetic-boot","updated_at":999}}\\n\' > "{posix_path(state_file)}"\n'
+            "fi\n"
+            f'cat "{posix_path(svc_out_file)}"\n'
+            f'exit "$(cat "{posix_path(svc_rc_file)}")"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        svc_stub.chmod(0o755)
+
+        def set_svc(output, rc):
+            svc_out_file.write_text(output, encoding="utf-8", newline="\n")
+            svc_rc_file.write_text(str(rc), encoding="utf-8", newline="\n")
+
+        def py_calls():
+            return py_log.read_text(encoding="utf-8").splitlines() if py_log.exists() else []
+
+        def svc_calls():
+            return svc_log.read_text(encoding="utf-8").splitlines() if svc_log.exists() else []
+
+        def run_shell(*args, extra_env=None):
+            env = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PATH": str(shim_bin) + os.pathsep + os.environ.get("PATH", ""),
+                "ORCHESTELLA_PROFILECTL_TEST_ROOT": posix_path(self.root),
+                "ORCHESTELLA_PROFILECTL_TEST_RUNNER": posix_path(FEATURES / "tests/fake-runner.py"),
+            }
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                [sh_bin, posix_path(FEATURES / "profilectl"), *args],
+                capture_output=True, text=True, timeout=10, env=env,
+            )
+            self.assertEqual("", proc.stderr, proc.stderr)
+            raw = proc.stdout.rstrip("\r\n")
+            self.assertTrue(2 <= len(raw.encode("utf-8")) <= 4096, raw)
+            self.assertEqual(1, len(proc.stdout.splitlines()), proc.stdout)
+            self.assertTrue(all(ord(ch) >= 0x20 for ch in raw), raw)
+            return proc.returncode, json.loads(raw)
+
+        # 1. Missing state file emits planned without launching Python or systemctl.
+        rc, planned = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, planned)
+        self.assertEqual("planned", planned["state"])
+        self.assertFalse(planned["installed"])
+        self.assertFalse(planned["job_active"])
+        self.assertTrue(planned["job_active_verified"])
+        self.assertEqual([], py_calls())
+        self.assertEqual([], svc_calls())
+
+        # 2. Live background job (installing/starting) skips Python AND systemctl.
+        proc_dir = self.root / "proc/sys/kernel/random"
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "boot_id").write_text("proc-boot-1\n", encoding="utf-8", newline="\n")
+        fake_pid_dir = self.root / "proc/4242"
+        fake_pid_dir.mkdir(parents=True, exist_ok=True)
+        # fields after ')': state(1) ppid(2)... starttime(20)
+        stat_fields = ["S"] + ["0"] * 18 + ["123456"] + ["0"] * 5
+        (fake_pid_dir / "stat").write_text("4242 (python3) " + " ".join(stat_fields) + "\n", encoding="utf-8", newline="\n")
+        install_lock = features_dir / "install.lock"
+        install_lock.mkdir()
+        (install_lock / "owner.json").write_text(
+            json.dumps({"pid": 4242, "identity": "proc-boot-1:123456", "job_id": "1" * 32, "profile": "docker-engine", "operation": "start"}),
+            encoding="utf-8",
+            newline="\n",
+        )
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "starting", "installed": True,
+                "reason": "none", "phase": "container-dns-tls", "generation": "1" * 32, "job_id": "1" * 32,
+                "operation": "start", "resize_scale": 0.0, "state_boot": "synthetic-boot",
+                "versions": {"docker.io": "26.1.5+dfsg1-9+deb13u1"},
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rc, active_job = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, active_job)
+        self.assertEqual("starting", active_job["state"])
+        self.assertEqual("container-dns-tls", active_job["phase"])
+        self.assertTrue(active_job["job_active"])
+        self.assertTrue(active_job["job_active_verified"])
+        self.assertEqual("26.1.5+dfsg1-9+deb13u1", active_job["versions"]["docker.io"])
+        for private_key in ("state_boot", "operation", "resize_scale"):
+            self.assertNotIn(private_key, active_job)
+        self.assertEqual([], py_calls())
+        self.assertEqual([], svc_calls())
+        (install_lock / "owner.json").unlink()
+        install_lock.rmdir()
+
+        # 3. Same-boot non-daemon failure (container-network-failed / container-tls) skips Python AND systemctl.
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "failed", "installed": True,
+                "reason": "container-network-failed", "phase": "container-tls",
+                "container_dns": "verified", "container_tls": "unverified",
+                "generation": "1" * 32, "job_id": "1" * 32, "state_boot": "synthetic-boot",
+                "versions": {"docker.io": "26.1.5+dfsg1-9+deb13u1"},
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rc, failed_tls = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, failed_tls)
+        self.assertEqual("failed", failed_tls["state"])
+        self.assertEqual("container-network-failed", failed_tls["reason"])
+        self.assertEqual("container-tls", failed_tls["phase"])
+        self.assertEqual("verified", failed_tls["container_dns"])
+        self.assertEqual("unverified", failed_tls["container_tls"])
+        self.assertNotIn("state_boot", failed_tls)
+        self.assertEqual([], py_calls())
+        self.assertEqual([], svc_calls())
+
+        # 4. Cold-boot reconciliation: prior-boot ready + active units -> installed/service-active (never ready), 0 Python calls.
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "ready", "installed": True,
+                "reason": "none", "phase": "docker-engine-verified", "generation": "2" * 32,
+                "job_id": "2" * 32, "state_boot": "prior-boot", "verified_boot": "prior-boot",
+                "docker_daemon": "verified", "docker_seccomp": "verified", "docker_storage": "overlay2",
+                "container_info": "verified", "container_run": "verified",
+                "container_dns": "verified", "container_tls": "verified",
+                "versions": {"docker.io": "26.1.5+dfsg1-9+deb13u1"},
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("active\nactive\n", 0)
+        rc, cold_reconciled = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, cold_reconciled)
+        self.assertEqual("installed", cold_reconciled["state"])
+        self.assertEqual("service-active", cold_reconciled["phase"])
+        self.assertEqual("restart-required", cold_reconciled["reason"])
+        self.assertEqual("unverified", cold_reconciled["container_run"])
+        self.assertEqual("unverified", cold_reconciled["docker_daemon"])
+        self.assertEqual([], py_calls())
+        self.assertEqual(["is-active containerd.service docker.service"], svc_calls())
+        persisted = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual("installed", persisted["state"])
+        self.assertEqual("service-active", persisted["phase"])
+        self.assertEqual("synthetic-boot", persisted["state_boot"])
+
+        # 5. Steady-state installed/service-active refresh performs 0 Python calls, 1 systemctl call, and 0 disk writes.
+        before_bytes = state_file.read_bytes()
+        rc, steady = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, steady)
+        self.assertEqual(("installed", "service-active"), (steady["state"], steady["phase"]))
+        self.assertEqual(before_bytes, state_file.read_bytes())
+        self.assertEqual([], py_calls())
+
+        # 6. Partial active units (inactive + active, rc=0) must NOT stay service-active.
+        set_svc("inactive\nactive\n", 0)
+        rc, partial = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, partial)
+        self.assertEqual(("installed", "stopped"), (partial["state"], partial["phase"]))
+        self.assertEqual([], py_calls())
+
+        # 7. Current-boot ready stays ready when both active; drops to failed/docker-daemon-unavailable if a unit dies.
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "ready", "installed": True,
+                "reason": "none", "phase": "docker-engine-verified", "generation": "3" * 32,
+                "job_id": "3" * 32, "state_boot": "synthetic-boot", "verified_boot": "synthetic-boot",
+                "docker_daemon": "verified", "docker_seccomp": "verified", "docker_storage": "overlay2",
+                "container_info": "verified", "container_run": "verified",
+                "versions": {"docker.io": "26.1.5+dfsg1-9+deb13u1"},
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("active\nactive\n", 0)
+        rc, ready_ok = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, ready_ok)
+        self.assertEqual("ready", ready_ok["state"])
+        self.assertEqual([], py_calls())
+        set_svc("active\ninactive\n", 0)
+        rc, ready_lost = run_shell("status", "docker-engine")
+        self.assertEqual(0, rc, ready_lost)
+        self.assertEqual("failed", ready_lost["state"])
+        self.assertEqual("docker-daemon-unavailable", ready_lost["reason"])
+        self.assertEqual("unverified", ready_lost["docker_daemon"])
+        self.assertEqual([], py_calls())
+
+        # 8. Malformed systemctl reply falls through to Python without persisting.
+        snapshot = state_file.read_bytes()
+        for bad_out, bad_rc in (("active\n", 0), ("active\nactive\nactive\n", 0), ("garbage\nactive\n", 0), ("active\nactive\n", 3), ("inactive\ninactive\n", 0)):
+            with self.subTest(bad_out=bad_out, bad_rc=bad_rc):
+                set_svc(bad_out, bad_rc)
+                self.fixture(docker_probe_reply=[bad_out, bad_rc])
+                rc, bad = run_shell("status", "docker-engine")
+                self.assertNotEqual(0, rc)
+                self.assertEqual("failed", bad["state"])
+                self.assertEqual(snapshot, state_file.read_bytes())
+        self.fixture(docker_probe_reply=None)
+
+        # 9. TOCTOU race: concurrent state change during systemctl probe must not be clobbered.
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "installed", "installed": True,
+                "reason": "none", "phase": "stopped", "generation": "none",
+                "job_id": "none", "state_boot": "synthetic-boot",
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        set_svc("active\nactive\n", 0)
+        svc_mutate_file.write_text("1", encoding="utf-8")
+        # Install a live lock? No, fake-runner/Python fallback will see starting with no lock -> interrupted;
+        # verify the fast path itself did NOT overwrite the concurrent starting state back to service-active.
+        py_before = len(py_calls())
+        run_shell("status", "docker-engine")
+        self.assertGreater(len(py_calls()), py_before, "TOCTOU change must fall through without overwriting")
+        self.assertNotEqual("service-active", json.loads(state_file.read_text(encoding="utf-8")).get("phase"))
+
+        # 10. Disable flag bypasses fast status path and falls through to Python cleanly.
+        state_file.write_text(
+            json.dumps({
+                "version": 1, "profile": "docker-engine", "state": "installed", "installed": True,
+                "reason": "none", "phase": "stopped", "generation": "none",
+                "job_id": "none", "state_boot": "synthetic-boot",
+            }, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        py_before = len(py_calls())
+        rc, disabled = run_shell(
+            "status", "docker-engine",
+            extra_env={"ORCHESTELLA_PROFILECTL_DISABLE_FAST_STATUS": "1"},
+        )
+        self.assertEqual(0, rc, disabled)
+        self.assertEqual(py_before + 1, len(py_calls()))
+
     def test_dw07_stale_command_lock_with_orphan_temp_and_corrupt_owner_recovers(self):
         features = self.root / "var/lib/orchestella/features"
         features.mkdir(parents=True, exist_ok=True)
