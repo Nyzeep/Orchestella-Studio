@@ -1145,10 +1145,13 @@ public class TerminalActivity extends ComponentActivity {
     protected void onResume() {
         super.onResume();
         terminalResumed = true;
+        if (terminalView != null) terminalView.setEditorForeground(true);
         refreshLiveRuntimeIdentity();
         if (terminalView != null) terminalView.setBellForeground(attachedHolder != null);
         if (terminalView != null && terminalView.getVisibility() == View.VISIBLE) {
             terminalView.post(() -> {
+                if (!terminalResumed || !terminalConnected || drawerOpening
+                        || terminalView.getVisibility() != View.VISIBLE) return;
                 terminalView.scrollToBottomIfFollowing();
                 terminalView.requestTerminalFocus();
                 // Getty may reset winsize after the early bridge handshake. Reassert
@@ -1161,6 +1164,7 @@ public class TerminalActivity extends ComponentActivity {
     @Override
     protected void onPause() {
         terminalResumed = false;
+        if (terminalView != null) terminalView.setEditorForeground(false);
         if (drawerPanel != null) drawerPanel.cancelPendingClose();
         if (terminalView != null) terminalView.setBellForeground(false);
         if (pasteConfirmation != null) pasteConfirmation.dismiss();

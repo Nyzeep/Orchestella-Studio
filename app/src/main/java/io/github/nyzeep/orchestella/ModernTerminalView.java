@@ -77,6 +77,12 @@ public class ModernTerminalView extends ScrollView {
     private TerminalInputSink inputSink;
     private StickyModifierStateMachine stickyStateMachine;
     private TerminalInputConnection currentInputConnection;
+    // A rail/hardware event can construct a local connection before Android
+    // asks for a new editor. Only onCreateInputConnection publishes one to IME.
+    private TerminalInputConnection publishedEditor;
+    private boolean editorForeground = true;
+    private boolean showKeyboardRequested;
+    private final Runnable reconcileEditorTask = this::reconcileEditor;
     private boolean inputEnabled = true;
     private boolean pasteConfirmationVisible;
     private long pasteTargetGeneration;
@@ -163,14 +169,18 @@ public class ModernTerminalView extends ScrollView {
     public ModernTerminalView(Context context, AttributeSet attrs, int style) { super(context, attrs, style); init(context); }
 
     public void setInputSink(TerminalInputSink sink) {
-        if (inputSink != sink) pasteTargetGeneration++;
+        if (inputSink == sink) return;
+        pasteTargetGeneration++;
         inputSink = sink;
         resetInputConnection();
+        restartFocusedInput();
     }
 
     public void setStickyStateMachine(StickyModifierStateMachine stateMachine) {
+        if (stickyStateMachine == stateMachine) return;
         stickyStateMachine = stateMachine;
         resetInputConnection();
+        restartFocusedInput();
     }
 
     public void setSizeListener(SizeListener listener) {
@@ -219,7 +229,7 @@ public class ModernTerminalView extends ScrollView {
     long pasteTargetGeneration() { return pasteTargetGeneration; }
 
     private boolean canWriteTerminalInput() {
-        return inputEnabled && !pasteConfirmationVisible && inputSink != null;
+        return editorForeground && inputEnabled && !pasteConfirmationVisible && inputSink != null;
     }
 
     private TerminalInputConnection ensureInputConnection() {
@@ -253,15 +263,46 @@ public class ModernTerminalView extends ScrollView {
     }
 
     private void resetInputConnection() {
+        removeCallbacks(reconcileEditorTask);
+        publishedEditor = null;
         if (currentInputConnection != null) currentInputConnection.closeConnection();
         currentInputConnection = null;
         if (compositionOverlay.update("", 0)) invalidateActiveView();
     }
 
     private void restartFocusedInput() {
-        if (!onCheckIsTextEditor() || !isFocused() || !isAttachedToWindow()) return;
+        if (!onCheckIsTextEditor() || !isFocused() || !isAttachedToWindow() || inputSink == null) return;
+        // ViewRoot/IMM establish the served view *after* dispatching focus.
+        // Collapse resume + window focus + session attach into one pass.
+        removeCallbacks(reconcileEditorTask);
+        post(reconcileEditorTask);
+    }
+
+    private void reconcileEditor() {
+        if (!isAttachedToWindow() || !isFocused() || !hasWindowFocus() || !isShown()
+                || !onCheckIsTextEditor() || inputSink == null) return;
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
-        if (imm != null) imm.restartInput(this);
+        if (imm == null) return;
+        if (publishedEditor == null || publishedEditor != currentInputConnection || publishedEditor.isClosed()) {
+            imm.restartInput(this);
+        }
+        if (showKeyboardRequested) {
+            showKeyboardRequested = false;
+            imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    void setEditorForeground(boolean foreground) {
+        if (editorForeground == foreground) return;
+        editorForeground = foreground;
+        if (foreground) restartFocusedInput();
+        else releaseEditor();
+    }
+
+    private void releaseEditor() {
+        removeCallbacks(focusAfterTapTask);
+        showKeyboardRequested = false;
+        resetInputConnection();
     }
 
     public void setTerminalInputEnabled(boolean enabled) {
@@ -270,7 +311,7 @@ public class ModernTerminalView extends ScrollView {
         inputEnabled = enabled;
         setCursorEnabled(enabled);
         if (!enabled) {
-            resetInputConnection();
+            releaseEditor();
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(getWindowToken(), 0);
         } else if (changed) {
@@ -421,7 +462,9 @@ public class ModernTerminalView extends ScrollView {
                 DraculaPalette.themedBackground(), DraculaPalette.themedForeground(), 0.35f);
     }
 
-    @Override public boolean onCheckIsTextEditor() { return inputEnabled && !pasteConfirmationVisible && !selecting; }
+    @Override public boolean onCheckIsTextEditor() {
+        return editorForeground && inputEnabled && !pasteConfirmationVisible && !selecting;
+    }
 
     @Override public InputConnection onCreateInputConnection(EditorInfo attributes) {
         if (attributes != null) {
@@ -433,26 +476,27 @@ public class ModernTerminalView extends ScrollView {
         }
         if (!onCheckIsTextEditor()) return null;
         if (currentInputConnection != null) currentInputConnection.retireForImeRestart();
-        return ensureInputConnection();
+        publishedEditor = ensureInputConnection();
+        return publishedEditor;
     }
 
     public void requestTerminalFocus() {
         if (!onCheckIsTextEditor()) return;
-        boolean wasFocused = isFocused();
         if (!requestFocus()) return;
-        if (wasFocused && (currentInputConnection == null || currentInputConnection.isClosed())) restartFocusedInput();
-        InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
+        showKeyboardRequested = true;
+        restartFocusedInput();
     }
 
     @Override protected void onFocusChanged(boolean focused, int direction, Rect previouslyFocusedRect) {
         super.onFocusChanged(focused, direction, previouslyFocusedRect);
-        if (!focused) resetInputConnection();
+        if (focused) restartFocusedInput();
+        else releaseEditor();
     }
 
     @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
-        if (!hasWindowFocus) resetInputConnection();
+        if (hasWindowFocus) restartFocusedInput();
+        else releaseEditor();
         updateBellScreen();
     }
 
@@ -516,8 +560,8 @@ public class ModernTerminalView extends ScrollView {
         pasteConfirmationVisible = visible;
         if (visible) {
             canvasGestures.cancel();
-            resetInputConnection();
-        }
+            releaseEditor();
+        } else restartFocusedInput();
     }
 
     /** Sends approved clipboard content through terminal framing and escape filtering. */
@@ -1233,6 +1277,7 @@ public class ModernTerminalView extends ScrollView {
         super.onAttachedToWindow();
         startCursorBlink();
         updateBellScreen();
+        restartFocusedInput();
     }
     @Override protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
@@ -1256,7 +1301,7 @@ public class ModernTerminalView extends ScrollView {
         if (canvasSelectionActive) clearCanvasSelection();
         removeCallbacks(resumeAfterSelectionTask);
         canvasRenderer.clearLinePlans();
-        resetInputConnection();
+        releaseEditor();
         super.onDetachedFromWindow();
     }
 
