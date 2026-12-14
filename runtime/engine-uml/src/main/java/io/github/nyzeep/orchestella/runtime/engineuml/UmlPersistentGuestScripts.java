@@ -41,6 +41,10 @@ public final class UmlPersistentGuestScripts {
                 if [ -n "$creds_dir" ]; then
                     mkdir -p /run/orchestella-creds 2>/dev/null || :
                     if mount -t hostfs -o "$creds_dir" none /run/orchestella-creds 2>/dev/null; then
+                        if [ -r /run/orchestella-creds/terminal_pty_guest ]; then
+                            cp /run/orchestella-creds/terminal_pty_guest /run/orchestella/terminal-pty \
+                                && chmod 0700 /run/orchestella/terminal-pty || :
+                        fi
                         if [ -r /run/orchestella-creds/bridge.token ]; then
                             cp /run/orchestella-creds/bridge.token /run/orchestella/bridge.token 2>/dev/null || :
                             chmod 0600 /run/orchestella/bridge.token 2>/dev/null || :
@@ -103,6 +107,9 @@ public final class UmlPersistentGuestScripts {
 
                 /etc/orchestella/bridge-agent.sh &
                 agent_pid=$!
+                if [ -x /run/orchestella/terminal-pty ] && [ -c /dev/ttyS1 ]; then
+                    (chmod 0600 /dev/ttyS1 && exec /run/orchestella/terminal-pty 0<>/dev/ttyS1 1>&0) 2>/dev/null &
+                fi
 
                 """ + startGuestNetwork() + """
                 setsid_bin=/usr/bin/setsid
@@ -419,6 +426,10 @@ public final class UmlPersistentGuestScripts {
                             "$BB" cp /run/orchestella-creds/bridge.token /run/orchestella/bridge.token 2>/dev/null || :
                             "$BB" chmod 0600 /run/orchestella/bridge.token 2>/dev/null || :
                         fi
+                        if [ -r /run/orchestella-creds/terminal_pty_guest ]; then
+                            "$BB" cp /run/orchestella-creds/terminal_pty_guest /run/orchestella/terminal-pty \
+                                && "$BB" chmod 0700 /run/orchestella/terminal-pty || :
+                        fi
                         if [ -r /run/orchestella-creds/hostname ]; then
                             "$BB" cp /run/orchestella-creds/hostname /run/orchestella/hostname 2>/dev/null || :
                             "$BB" chmod 0644 /run/orchestella/hostname 2>/dev/null || :
@@ -504,6 +515,9 @@ public final class UmlPersistentGuestScripts {
 
                 exec <"$DEV" >"$DEV" || exit 1
                 "$BB" stty raw -echo -icrnl -onlcr -isig <"$DEV" 2>/dev/null || :
+                if [ -x /run/orchestella/terminal-pty ] && [ -c /dev/ttyS1 ]; then
+                    ("$BB" chmod 0600 /dev/ttyS1 && exec /run/orchestella/terminal-pty 0<>/dev/ttyS1 1>&0) 2>/dev/null &
+                fi
                 exec /usr/bin/orchestella-guest-agent --token-file "$TOKEN_FILE" --terminal-device /dev/tty0
                 """;
     }

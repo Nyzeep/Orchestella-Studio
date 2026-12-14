@@ -312,6 +312,21 @@ public final class EmbeddedProvisionInput {
         }
     }
 
+    /** A separate signed-APK program; never mixes with the credentials/tarball entries. */
+    public static void writeTerminalSegment(byte[] payload, OutputStream destination) throws IOException {
+        if (payload == null || payload.length == 0 || payload.length > 524288) {
+            throw new IOException("invalid terminal payload size");
+        }
+        GZIPOutputStream gzip = new GZIPOutputStream(destination);
+        Counting out = new Counting(gzip);
+        appendDirectory(out, "opt");
+        appendDirectory(out, "opt/orchestella");
+        appendFile(out, "opt/orchestella/terminal-pty", 0100700, payload);
+        appendTrailer(out);
+        gzip.finish();
+        gzip.flush();
+    }
+
     private static void validateInputFileName(String name) {
         if (name == null || !name.matches("[A-Za-z0-9][A-Za-z0-9._-]*")
                 || name.equals("rootfs.file") || name.equals("rootfs.sha256")

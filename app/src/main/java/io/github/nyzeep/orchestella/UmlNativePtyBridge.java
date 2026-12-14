@@ -53,7 +53,6 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
             throws IOException {
         List<String> argvList = spec.argv();
         String executable = argvList.get(0);
-        String[] argv = argvList.toArray(new String[0]);
 
         Map<String, String> envMap = spec.environment();
         List<String> envEntries = new ArrayList<>(envMap.size());
@@ -72,15 +71,28 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
         Thread reaper = new Thread(() -> {
             int pid = -1;
             NativeUmlProcessHandle spawnedHandle = null;
+            ParcelFileDescriptor[] pair = null;
             try {
+                if (spec.credsHostfsDir() != null && java.nio.file.Files.isRegularFile(
+                        spec.credsHostfsDir().resolve(GuestTerminalPayload.NAME))) {
+                    try { pair = ParcelFileDescriptor.createSocketPair(); }
+                    catch (IOException unavailable) { /* leave the console and network alone */ }
+                }
+                List<String> launch = new ArrayList<>(argvList);
+                if (pair != null) launch.add("ssl1=fd:6,fd:6");
                 int[] fds = nativeSpawnUml(
-                        executable, argv, envp, workingDir, initialColumns, initialRows, networked);
+                        executable, launch.toArray(new String[0]), envp, workingDir,
+                        initialColumns, initialRows, networked, pair != null ? pair[1].getFd() : -1);
                 if (fds == null || fds.length != 5) {
                     throw new IOException("nativeSpawnUml returned invalid descriptor tuple");
                 }
                 pid = fds[0];
                 NativeUmlProcessHandle handle = new NativeUmlProcessHandle(
                         pid, fds[1], fds[2], fds[3], fds[4], exited, exitCode, exitLatch);
+                if (pair != null) {
+                    handle.attachSecondary(pair[0]);
+                    pair[0] = null;
+                }
                 spawnedHandle = handle;
                 spawned.complete(handle);
                 if (callerAbandoned.get()) {
@@ -94,6 +106,11 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
                 spawned.completeExceptionally(failure);
                 if (pid <= 0) {
                     return;
+                }
+            } finally {
+                if (pair != null) {
+                    NativeUmlProcessHandle.closeQuietly(pair[0]);
+                    NativeUmlProcessHandle.closeQuietly(pair[1]);
                 }
             }
 
@@ -144,7 +161,29 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
         }
     }
 
-    private static final class NativeUmlProcessHandle implements UmlProcessHandle {
+    private static final class NativeUmlProcessHandle implements UmlProcessHandle, TerminalPtyHub.Source {
+        private TerminalPtyHub secondary;
+
+        @Override public TerminalPtyHub terminalHub() { return secondary; }
+
+        private void attachSecondary(ParcelFileDescriptor socket) {
+            ParcelFileDescriptor duplicate = null;
+            try {
+                duplicate = socket.dup();
+                InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(socket);
+                OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(duplicate);
+                secondary = new TerminalPtyHub(in, out, () -> {
+                    try {
+                        android.system.Os.shutdown(socket.getFileDescriptor(), android.system.OsConstants.SHUT_RDWR);
+                    } catch (android.system.ErrnoException | RuntimeException ignored) { }
+                    closeQuietly(in);
+                    closeQuietly(out);
+                });
+            } catch (IOException | RuntimeException failed) {
+                closeQuietly(duplicate);
+                closeQuietly(socket);
+            }
+        }
         private final int pid;
         private final Object fdLock = new Object();
         private final ParcelFileDescriptor ptyMasterPfd;
@@ -289,6 +328,7 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
                 return;
             }
             sigioGuard.close();
+            if (secondary != null) secondary.close();
             synchronized (fdLock) {
                 closeQuietly(controlIn);
                 closeQuietly(controlOut);
@@ -328,7 +368,8 @@ public final class UmlNativePtyBridge implements UmlProcessFactory {
             String workingDir,
             int columns,
             int rows,
-            boolean networked) throws IOException;
+            boolean networked,
+            int secondaryFd) throws IOException;
 
     private static native boolean nativeResizePty(int masterFd, int columns, int rows);
 

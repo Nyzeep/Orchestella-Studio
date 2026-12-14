@@ -1,96 +1,80 @@
 package io.github.nyzeep.orchestella;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import io.github.nyzeep.orchestella.terminal.MultiTerminalSessionManager;
-import io.github.nyzeep.orchestella.terminal.TerminalSessionInstance;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-/**
- * W1-05 (T-14): pins the tab-switch binding contract of
- * {@link TerminalActivity#bindSessionScreenForSwitch} — the piece of the
- * single-stream ownership fix that keeps a secondary pane live. The old design
- * bound a private mirror that nobody parsed anymore, which froze the pane after
- * a switch and double-parsed the primary model on the UI thread.
- */
+/** The one-parser invariant is per guest PTY, not per VM. */
 public final class TerminalSessionSwitchBindingTest {
+    private PersistentTerminalSessionPool.SessionHolder owner;
 
-    private PersistentTerminalSessionPool pool;
-    private MultiTerminalSessionManager multiManager;
-    private PersistentTerminalSessionPool.SessionHolder holder;
-
-    @Before
-    public void setUp() {
-        pool = new PersistentTerminalSessionPool();
-        multiManager = new MultiTerminalSessionManager();
+    @Before public void setUp() {
+        owner = new PersistentTerminalSessionPool.SessionHolder("switch-vm", new EmptyExecutionSession());
     }
 
-    @After
-    public void tearDown() {
-        if (holder != null) {
-            holder.close();
-        }
-        pool.clear();
+    @After public void tearDown() { owner.close(); }
+
+    @Test public void backgroundTabsKeepTheirOwnCanonicalModelAndReattachAfterDetach() {
+        var workspace = owner.workspace();
+        var primary = workspace.tabs.getActiveSession(owner.instanceId());
+        var second = workspace.adopt(new EmptyExecutionSession());
+        assertSame(second, workspace.tabs.getActiveSession(owner.instanceId()));
+        assertSame(owner.getScreenModel(), primary.getScreenModel());
+        assertSame(workspace.resolve(second).getScreenModel(), second.getScreenModel());
+        assertNotSame(primary.getScreenModel(), second.getScreenModel());
+        primary.getScreenModel().append("primary-only\r\n");
+        second.getScreenModel().append("second-only\r\n");
+        assertTrue(workspace.tabs.switchActiveSession(owner.instanceId(), primary.getSessionId()));
+        assertTrue(primary.getScreenModel().displaySnapshot().text().contains("primary-only"));
+        assertFalse(primary.getScreenModel().displaySnapshot().text().contains("second-only"));
+        assertFalse(second.getScreenModel().displaySnapshot().text().contains("primary-only"));
+        assertSame(workspace, owner.workspace());
+        assertTrue(second.getScreenModel().displaySnapshot().text().contains("second-only"));
     }
 
-    private PersistentTerminalSessionPool.SessionHolder newHolder(String instanceId) throws IOException {
-        holder = pool.register(instanceId, new EmptyExecutionSession());
-        return holder;
+    @Test public void closeIsScopedAndCannotRetireThePrimary() {
+        var workspace = owner.workspace();
+        var primary = workspace.tabs.getPrimarySession(owner.instanceId());
+        var second = workspace.adopt(new EmptyExecutionSession());
+        var third = workspace.adopt(new EmptyExecutionSession());
+        var child = workspace.resolve(second);
+        assertFalse(workspace.closeTab(primary));
+        assertTrue(workspace.closeTab(second));
+        assertFalse(workspace.closeTab(second));
+        assertFalse(child.hasOwner());
+        assertTrue(workspace.resolve(third).hasOwner());
+        assertSame(third, workspace.tabs.getActiveSession(owner.instanceId()));
+        assertTrue(workspace.closeTab(third));
+        assertSame(primary, workspace.tabs.getActiveSession(owner.instanceId()));
+        assertTrue(owner.hasOwner());
     }
 
-    @Test
-    public void switchToSecondaryTabBindsTheCanonicalModelSoThePaneStaysLive() throws Exception {
-        PersistentTerminalSessionPool.SessionHolder local = newHolder("switch-vm");
-        String instanceId = "switch-vm";
-        TerminalSessionInstance primary = multiManager.createSession(instanceId, "终端 1");
-        TerminalSessionInstance secondary = multiManager.createSession(instanceId, "终端 2");
-
-        io.github.nyzeep.orchestella.terminal.TerminalScreenModel canonical = local.getScreenModel();
-        io.github.nyzeep.orchestella.terminal.TerminalScreenModel bound =
-                TerminalActivity.bindSessionScreenForSwitch(local, secondary, primary);
-
-        assertSame("the secondary tab must render the canonical model", canonical, bound);
-        assertSame("the switch must bind the session to the canonical model",
-                canonical, secondary.getScreenModel());
-
-        // What the pump thread does while the secondary tab is on screen: append
-        // to the canonical model only. The bound pane must reflect it immediately —
-        // no freeze, no separate feed path.
-        canonical.append("live-after-switch\r\n");
-        assertTrue("the bound secondary pane must stay live after the switch",
-                secondary.getScreenModel().displaySnapshot().text().contains("live-after-switch"));
-    }
-
-    @Test
-    public void switchToPrimaryTabReturnsTheCanonicalModelForTheReattachPath() throws Exception {
-        PersistentTerminalSessionPool.SessionHolder local = newHolder("primary-switch-vm");
-        String instanceId = "primary-switch-vm";
-        TerminalSessionInstance primary = multiManager.createSession(instanceId, "终端 1");
-
-        assertSame("the primary tab hands the canonical model to the re-attach path",
-                local.getScreenModel(),
-                TerminalActivity.bindSessionScreenForSwitch(local, primary, primary));
-    }
-
-    @Test
-    public void switchWithoutLiveConsoleFallsBackToTranscriptReplay() throws Exception {
-        TerminalSessionInstance primary = multiManager.createSession("offline-vm", "终端 1");
-        TerminalSessionInstance secondary = multiManager.createSession("offline-vm", "终端 2");
-        io.github.nyzeep.orchestella.terminal.TerminalScreenModel privateModel = secondary.getScreenModel();
-
-        assertNull("no live console must keep the transcript-replay path",
-                TerminalActivity.bindSessionScreenForSwitch(null, secondary, primary));
-        assertSame("the session keeps its private model for the offline render state",
-                privateModel, secondary.getScreenModel());
+    @Test public void stoppedLaunchCannotAdoptOrLeakIntoANewLaunchWithTheSameId() {
+        var old = owner.workspace();
+        var tab = old.adopt(new EmptyExecutionSession());
+        var holder = old.resolve(tab);
+        owner.close();
+        assertFalse(holder.hasOwner());
+        assertNull(owner.workspace());
+        assertNull(old.adopt(new EmptyExecutionSession()));
+        owner = new PersistentTerminalSessionPool.SessionHolder("switch-vm", new EmptyExecutionSession());
+        var current = owner.workspace();
+        assertNull(current.resolve(tab));
+        assertFalse(current.closeTab(tab));
+        assertEquals(1, current.tabs.getSessionCount(owner.instanceId()));
+        assertFalse(current.canOpen());
+        assertNull(current.adopt(owner.rawSession()));
     }
 
     /** Minimal live-pipe session: both streams stay open, nothing ever flows. */

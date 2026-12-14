@@ -285,6 +285,19 @@ kernel_argument() {
 mkdir -p /mnt/downloads /media/downloads
 mount -t 9p -o trans=virtio,version=9p2000.L,ro downloads /mnt/downloads 2>/dev/null || true
 
+# Optional owner PTYs are isolated from the bridge and ttyAMA0. This runs
+# only when the APK supplied its guest helper into this boot's private tmpfs.
+if [ -x /run/orchestella-pty ]; then
+    (
+        for port in /sys/class/virtio-ports/*; do
+            [ "$(cat "$port/name" 2>/dev/null || :)" = orchestella.pty ] || continue
+            dev=/dev/${port##*/}
+            [ -c "$dev" ] && chmod 0600 "$dev" || exit 1
+            exec /run/orchestella-pty 0<>"$dev" 1>&0
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 # AVF data plane (Ticket 37): the vsock ports in the cmdline switch the agent
 # to serving mode — the VM may only listen, the owner app connects. The 9p
 # rendezvous connection feeds a trans=fd mount handled inside the agent.
@@ -9142,6 +9155,10 @@ boot_guest_root() {
     configure_guest_network /newroot
     # systemd and OpenRC need volatile runtime state and a real cgroup hierarchy.
     mount -t tmpfs -o mode=0755 tmpfs /newroot/run || fail mount-guest-run
+    if [ -x /opt/orchestella/terminal-pty ]; then
+        cp /opt/orchestella/terminal-pty /newroot/run/orchestella-pty \
+            && chmod 0700 /newroot/run/orchestella-pty || log 'ORCHESTELLA_GUEST_PTY unavailable'
+    fi
     pin_debian_gateway_address /newroot || log 'ORCHESTELLA_GUEST_NETWORK address-pin=unavailable'
     mkdir -p /sys/fs/cgroup
     mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail mount-guest-cgroup2

@@ -18,6 +18,9 @@ import java.io.OutputStream;
  * control pair speaks the Bridge v1 protocol.
  */
 public interface ExecutionSession {
+    /** Optional, launch-scoped guest PTY mux. Absence is never a shared-console tab. */
+    default TerminalPtyHub secondaryTerminals() { return null; }
+
     /** Optional strategy-owned launch generation token associated with this session. */
     default String launchGeneration() {
         return null;

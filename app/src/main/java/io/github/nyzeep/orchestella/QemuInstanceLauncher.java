@@ -53,6 +53,38 @@ public final class QemuInstanceLauncher {
         private final BridgeConnector connector = new BridgeConnector();
         private final Object terminalLock = new Object();
         private LocalSocket terminalSocket;
+        private volatile TerminalPtyHub secondary;
+
+        @Override public TerminalPtyHub secondaryTerminals() { return secondary; }
+
+        private void startSecondaryTransport(String privatePath) {
+            Thread opener = new Thread(() -> {
+                for (int attempt = 0; attempt < 60 && !closing; attempt++) {
+                    LocalSocket socket = new LocalSocket();
+                    try {
+                        socket.connect(new android.net.LocalSocketAddress(privatePath,
+                                android.net.LocalSocketAddress.Namespace.FILESYSTEM));
+                        if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) {
+                            closeQuietly(socket);
+                            return;
+                        }
+                        TerminalPtyHub hub = new TerminalPtyHub(socket.getInputStream(),
+                                socket.getOutputStream(), socket::close);
+                        synchronized (terminalLock) {
+                            if (closing) hub.close();
+                            else secondary = hub;
+                        }
+                        return;
+                    } catch (IOException | RuntimeException unavailable) {
+                        closeQuietly(socket);
+                        try { Thread.sleep(100); }
+                        catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
+                    }
+                }
+            }, "qemu-pty-connect");
+            opener.setDaemon(true);
+            opener.start();
+        }
         private volatile BridgeControl.Clipboard clipboardBridge;
         private final String proxySocketName;
         private LocalSocket proxySocket;
@@ -503,6 +535,10 @@ public final class QemuInstanceLauncher {
         /** Closes host channels exactly once; the supervisor owns when this runs. */
         private void closeChannels() {
             closing = true;
+            synchronized (terminalLock) {
+                if (secondary != null) secondary.close();
+                secondary = null;
+            }
             // Stop fast path: release forwards locally. The gvproxy process is stopped
             // immediately afterwards and its exit closes every listener; issuing
             // refresh/unexpose/refresh per forward here would cost up to 4.5 s each.
@@ -796,6 +832,9 @@ public final class QemuInstanceLauncher {
                 effectiveManifests,
                 java.nio.file.Files::newInputStream,
                 degradations);
+        byte[] terminalProgram = GuestTerminalPayload.load(context);
+        if (terminalProgram != null) bootstrapper.includeTerminalProgram(terminalProgram);
+        else degradations.accept("terminal-pty-unavailable");
         // Consume persisted guest evidence, not an in-memory instance: the caller may
         // hold a stale snapshot, and only the store's current record may unlock the
         // credentials-only path. Missing/ambiguous evidence stays on the full path.
@@ -937,6 +976,11 @@ public final class QemuInstanceLauncher {
         String[] sanitizedSpec = QemuLaunchSpec.withDisplayChannel(
                 sanitizeSpecForTargetBinary(spec, gpuStatus.gpuDeviceActive()), displaySocketPath);
         String[] audioWiredSpec = QemuLaunchSpec.withAudioChannel(sanitizedSpec, audioSocketPath);
+        // A fresh file name prevents a stale reader from attaching to a later launch.
+        String privatePtyPath = context.getFilesDir().toPath().resolve("pty-"
+                + java.util.UUID.randomUUID().toString().substring(0, 16)).toString();
+        String[] wiredSpec = terminalProgram == null ? audioWiredSpec
+                : QemuLaunchSpec.withTerminalChannel(audioWiredSpec, privatePtyPath);
         Log.i(TAG, "Launching QEMU process with sanitized arguments");
 
         QemuProcessLauncher.ProcessFactory factory = currentSpec -> {
@@ -991,7 +1035,7 @@ public final class QemuInstanceLauncher {
         };
 
         QemuProcessLauncher launcher = new QemuProcessLauncher(factory);
-        QemuProcessLauncher.Launched launched = launcher.launch(audioWiredSpec);
+        QemuProcessLauncher.Launched launched = launcher.launch(wiredSpec);
         timeline.mark(LaunchTimeline.Stage.QEMU_STARTED);
         stageTrace.onGate(ProductionStageRecorder.Stage.VM_CREATED);
         QemuProcessLauncher.ProcessHandle handle = launched.handle();
@@ -1001,6 +1045,7 @@ public final class QemuInstanceLauncher {
                 parameters.bridgeToken, handle, parameters.instanceId, gateway, timeline,
                 stageTrace);
         startingSession.set(session);
+        if (terminalProgram != null) session.startSecondaryTransport(privatePtyPath);
         // G-06: carry the launch's GPU gate outcome for the UI layer (G-07 reads it
         // through ExecutionSession). Attach is best-effort and never null.
         session.attachGpuStatus(gpuStatus);

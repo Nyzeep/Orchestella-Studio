@@ -22,6 +22,27 @@ public class TerminalWorkspaceRailTest {
         }
         return null;
     }
+    @Test public void newSessionIsAVisibleFailClosedActionAndNeverSendsShellKeys() {
+        Context context = ApplicationProvider.getApplicationContext();
+        MobileAuxiliaryKeyBar rail = new MobileAuxiliaryKeyBar(context);
+        rail.setWorkspaceRailEnabled(true);
+        boolean[] connected = {false};
+        int[] calls = {0};
+        rail.setNewSessionAction(() -> calls[0]++, () -> connected[0]);
+        rail.setInputSink(bytes -> fail("opening a PTY must not type into the existing shell"));
+        key(rail, "更多").performClick();
+        Button create = key(rail, context.getString(R.string.terminal_session_short));
+        assertFalse(create.isEnabled());
+        create.performClick();
+        assertEquals(0, calls[0]);
+        connected[0] = true;
+        rail.refreshNewSessionAction();
+        assertEquals("新建终端会话", create.getContentDescription());
+        assertTrue(create.isEnabled());
+        create.performClick();
+        assertEquals(1, calls[0]);
+    }
+
     @Test public void groupedNavigationChangesOnlyTheDisplayAndClassicRemainsAvailable() {
         Context context = ApplicationProvider.getApplicationContext();
         MobileAuxiliaryKeyBar rail = new MobileAuxiliaryKeyBar(context);

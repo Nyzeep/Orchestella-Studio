@@ -246,10 +246,8 @@ public final class MultiTerminalSessionManager {
 
     /**
      * The console-bound primary session: the first session created for an
-     * instance. Since W1-05 (T-14) all sessions of a live instance share the
-     * runtime holder's canonical screen model (one pump-thread parser, live
-     * panes everywhere); the primary is still the tab that the console's
-     * transcript replay lands in on attach.
+     * instance. Only this tab belongs to the original serial console; each
+     * additional PTY has a distinct canonical screen model and stream.
      */
     public TerminalSessionInstance getPrimarySession(String instanceId) {
         if (instanceId == null) {

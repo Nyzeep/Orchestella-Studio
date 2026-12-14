@@ -2400,6 +2400,50 @@ tasks.register("fastlaneZeroDeviceCheck") {
     verifyFastlanePayloadApk?.let { dependsOn(it) }
 }
 
+// A first-party Linux guest program, not an Android executable or an input to
+// the pinned kernel/agent builder. Build from this checkout with the same NDK
+// as the JNI bridge; the signed APK owns the binary, provenance and notices.
+val terminalPtyRoot = layout.buildDirectory.dir("generated/guestTerminalPty")
+val terminalPtyNdk = androidComponents.sdkComponents.ndkDirectory
+val terminalPtyRevision = libs.versions.ndk.get()
+val terminalPtySource = rootProject.file("guest-assets/agent/terminal-pty.c")
+val buildGuestTerminalPty by tasks.registering(Exec::class) {
+    inputs.file(terminalPtySource)
+    inputs.property("ndk", terminalPtyRevision)
+    inputs.property("host", System.getProperty("os.name"))
+    outputs.dir(terminalPtyRoot)
+    val output = terminalPtyRoot.get().asFile
+    val binary = output.resolve("terminal_pty_guest")
+    doFirst {
+        val ndk = terminalPtyNdk.get().asFile
+        val host = when {
+            System.getProperty("os.name").startsWith("Windows") -> "windows-x86_64/bin/clang.exe"
+            System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64/bin/clang"
+            else -> "linux-x86_64/bin/clang"
+        }
+        val version = Properties().apply { ndk.resolve("source.properties").inputStream().use { load(it) } }
+        check(version.getProperty("Pkg.Revision") == terminalPtyRevision)
+        output.mkdirs()
+        commandLine(ndk.resolve("toolchains/llvm/prebuilt/" + host), "--target=aarch64-linux-android28",
+            "-Oz", "-Wall", "-Wextra", "-Werror", "-static", "-fPIE", "-fstack-protector-strong",
+            "-fdata-sections", "-ffunction-sections", "-Wl,-z,max-page-size=16384", "-Wl,--gc-sections",
+            "-s", "-o", binary, terminalPtySource)
+    }
+    doLast {
+        fun digest(file: File): String = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        check(binary.length() in 1L..524288L)
+        output.resolve("terminal_pty_guest.properties").writeText(
+            "schema=1\nndk=" + terminalPtyRevision + "\nsource=guest-assets/agent/terminal-pty.c\n" +
+            "source_sha256=" + digest(terminalPtySource) + "\nsha256=" + digest(binary) + "\n")
+        for (name in listOf("NOTICE", "NOTICE.toolchain")) {
+            terminalPtyNdk.get().asFile.resolve(name)
+                .copyTo(output.resolve("notices/terminal-pty/" + name + ".txt"), overwrite = true)
+        }
+    }
+}
+android.sourceSets.getByName("main").resources.srcDir(terminalPtyRoot)
+
 val syncGuestShellAssets by tasks.registering(Sync::class) {
     from(rootProject.file("guest-assets/shell"))
     into(file("src/main/assets/shell"))
@@ -2435,7 +2479,7 @@ tasks.matching {
         "processReleaseJavaRes",
     )
 }.configureEach {
-    dependsOn(syncGuestShellAssets, syncGuestInitAndRelay)
+    dependsOn(syncGuestShellAssets, syncGuestInitAndRelay, buildGuestTerminalPty)
 }
 
 // The payload gate sits at the very front of assembly, next to

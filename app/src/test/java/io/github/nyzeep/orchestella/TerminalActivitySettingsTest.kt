@@ -95,11 +95,13 @@ class TerminalActivitySettingsTest {
     @Config(qualifiers = "w360dp-h800dp-mdpi")
     fun drawerShowsFullUmlProfileAndKeepsSecondarySessionRowVisibleWithIme() {
         val instanceId = createUmlInstance("full-smp-arm64").id()
-        val manager = MultiTerminalSessionManager.getInstance()
-        val first = manager.createSession(instanceId, "终端 1")
-        val second = manager.createSession(instanceId, "终端 2")
         val session = TestRuntime(CapabilityMatrix.userModeKernelBaseline())
         ExecutionSessionRegistry.register(instanceId, session)
+        val workspace = requireNotNull(PersistentTerminalSessionPool.getInstance().getHolder(instanceId).workspace())
+        val manager = workspace.tabs
+        val first = manager.getPrimarySession(instanceId)
+        val second = workspace.adopt(TestRuntime(CapabilityMatrix.userModeKernelBaseline()))
+        assertTrue(manager.switchActiveSession(instanceId, first.sessionId))
         try {
             Robolectric.buildActivity(TerminalActivity::class.java, terminalIntent(instanceId)).setup().use { controller ->
                 val drawer = controller.get().drawer()
@@ -177,10 +179,11 @@ class TerminalActivitySettingsTest {
     @Config(qualifiers = "w360dp-h800dp-mdpi")
     fun selectedSessionIdentitySurvivesSwitchingInstancesAndRecreatingTheTerminal() {
         val umlId = createUmlInstance("fast-up-arm64").id()
-        val manager = MultiTerminalSessionManager.getInstance()
-        manager.createSession(umlId, "终端 1")
-        manager.createSession(umlId, "诊断会话")
         ExecutionSessionRegistry.register(umlId, TestRuntime(CapabilityMatrix.userModeKernelBaseline()))
+        val workspace = requireNotNull(PersistentTerminalSessionPool.getInstance().getHolder(umlId).workspace())
+        val manager = workspace.tabs
+        workspace.adopt(TestRuntime(CapabilityMatrix.userModeKernelBaseline())).title = "诊断会话"
+        assertTrue(manager.switchActiveSession(umlId, manager.getPrimarySession(umlId).sessionId))
         var secondId: String? = null
         try {
             Robolectric.buildActivity(TerminalActivity::class.java, terminalIntent(null)).setup().use { controller ->
@@ -303,11 +306,14 @@ class TerminalActivitySettingsTest {
     @Config(qualifiers = "w360dp-h800dp-mdpi")
     fun selectingViewBindsBeforeCloseAnimationAndFirstImeCommitGoesToLivePty() {
         val id = createUmlInstance("full-smp-arm64").id()
-        val manager = MultiTerminalSessionManager.getInstance()
-        manager.createSession(id, "主视图")
-        val target = manager.createSession(id, "合成测试视图")
         val runtime = TestRuntime(CapabilityMatrix.userModeKernelBaseline())
         ExecutionSessionRegistry.register(id, runtime)
+        val workspace = requireNotNull(PersistentTerminalSessionPool.getInstance().getHolder(id).workspace())
+        val manager = workspace.tabs
+        val other = TestRuntime(CapabilityMatrix.userModeKernelBaseline())
+        val target = workspace.adopt(other)
+        target.title = "合成测试会话"
+        assertTrue(manager.switchActiveSession(id, manager.getPrimarySession(id).sessionId))
         try {
             Robolectric.buildActivity(TerminalActivity::class.java, terminalIntent(id)).setup().use { controller ->
                 val host = controller.get()
@@ -323,16 +329,22 @@ class TerminalActivitySettingsTest {
                 val holder = requireNotNull(PersistentTerminalSessionPool.getInstance().getHolder(id))
                 val editor = requireNotNull(host.attachedTerminalView(holder))
                 val before = runtime.acceptedInput.size()
+                val stale = editor.onCreateInputConnection(android.view.inputmethod.EditorInfo())!!
+                assertTrue(stale.setComposingText("xian", 1))
                 assertTrue(rows.single().performClick())
                 // Deliberately do not advance the main looper/settling drawer.
                 assertEquals(target.sessionId, manager.getActiveSession(id).sessionId)
-                assertTrue(target.screenModel === holder.screenModel)
+                assertTrue(target.screenModel !== holder.screenModel)
+                assertTrue(target.screenModel === workspace.resolve(target).screenModel)
+                assertTrue(host.attachedTerminalView(workspace.resolve(target)) === editor)
+                assertFalse(stale.commitText("先", 1))
                 assertTrue("IME target should be focused before drawer settles", editor.isFocused)
                 assertTrue(editor.onCreateInputConnection(android.view.inputmethod.EditorInfo())!!.commitText("界", 1))
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
                 val first = "界".toByteArray(Charsets.UTF_8)
-                while (runtime.acceptedInput.size() < before + first.size && System.nanoTime() < deadline) Thread.sleep(1)
-                assertTrue(runtime.acceptedInput.toByteArray().drop(before).toByteArray().contentEquals(first))
+                while (other.acceptedInput.size() < first.size && System.nanoTime() < deadline) Thread.sleep(1)
+                assertTrue(other.acceptedInput.toByteArray().contentEquals(first))
+                assertEquals("original console cannot receive the new tab's commit", before, runtime.acceptedInput.size())
             }
         } finally {
             ExecutionSessionRegistry.unregister(id,runtime)

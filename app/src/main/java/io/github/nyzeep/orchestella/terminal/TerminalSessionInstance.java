@@ -23,9 +23,8 @@ public final class TerminalSessionInstance {
     private final TerminalRingBuffer ringBuffer;
     /**
      * Screen state for this tab (2026-11-14 terminal round, ownership reworked by
-     * W1-05/T-14). Created with a private model, but while the runtime console is
-     * live every session is bound through {@link #bindScreenModel} to the pool's
-     * canonical {@link TerminalScreenModel} — the pump thread is the only parser,
+     * W1-05/T-14). Each session binds through {@link #bindScreenModel} to
+     * its own PTY holder's canonical {@link TerminalScreenModel}. Its pump is the only parser,
      * so a bound tab refreshes live and no UI thread ever parses console bytes a
      * second time. The private model remains only the render state for a session
      * that is not bound (e.g. detached/offline hosts).
@@ -91,11 +90,8 @@ public final class TerminalSessionInstance {
     }
 
     /**
-     * Binds this session to an externally owned screen model. Since W1-05 (T-14)
-     * every session bound to the live runtime holder shares the holder's canonical
-     * model (single pump-thread parser, live secondary panes, no duplicate DSR
-     * replies); sessions that are never bound keep the private model created with
-     * the session (detached/offline render state).
+     * Bind to this PTY's own pump-thread model, not another tab's model. There
+     * is exactly one parser per byte stream, including for background tabs.
      */
     public void bindScreenModel(TerminalScreenModel model) {
         if (model != null) {
