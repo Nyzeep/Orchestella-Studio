@@ -39,9 +39,29 @@ class OpticalBreathingRim extends StatefulWidget {
 class OpticalBreathingRimState extends State<OpticalBreathingRim>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _controller;
+  // Quantize the slow 3.2s breathing cosine to 1% alpha steps so idle running
+  // sessions repaint ~20 times/sec instead of forcing 120Hz glass atlas passes.
+  final ValueNotifier<double> _wave = ValueNotifier<double>(0.24);
   bool _appResumed = true;
+  int _paintNotifications = 0;
 
   bool get isAnimating => _controller.isAnimating;
+
+  @visibleForTesting
+  int get debugPaintNotificationCount => _paintNotifications;
+
+  double _quantizedWave(double progress) {
+    final raw = 0.24 + 0.32 * (0.5 - 0.5 * math.cos(progress * math.pi * 2));
+    return (raw * 100.0).round() / 100.0;
+  }
+
+  void _syncWave() {
+    final next = _quantizedWave(_controller.value);
+    if (_wave.value != next) {
+      _paintNotifications++;
+      _wave.value = next;
+    }
+  }
 
   @override
   void initState() {
@@ -50,7 +70,7 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 3200),
-    );
+    )..addListener(_syncWave);
   }
 
   @override
@@ -99,7 +119,9 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _controller.removeListener(_syncWave);
     _controller.dispose();
+    _wave.dispose();
     super.dispose();
   }
 
@@ -113,7 +135,7 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
             child: RepaintBoundary(
               child: CustomPaint(
                 painter: _BreathingRimPainter(
-                  animation: _controller,
+                  wave: _wave,
                   isRunning: widget.isRunning,
                   reduceMotion:
                       widget.reduceMotion ||
@@ -133,15 +155,15 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
 
 class _BreathingRimPainter extends CustomPainter {
   _BreathingRimPainter({
-    required this.animation,
+    required this.wave,
     required this.isRunning,
     required this.reduceMotion,
     required this.accentColor,
     required this.staticBorderColor,
     required this.borderRadius,
-  }) : super(repaint: animation);
+  }) : super(repaint: wave);
 
-  final Animation<double> animation;
+  final ValueNotifier<double> wave;
   final bool isRunning;
   final bool reduceMotion;
   final Color accentColor;
@@ -166,9 +188,7 @@ class _BreathingRimPainter extends CustomPainter {
     }
 
     // Restrained breathing curve: 0.24 .. 0.56 opacity, never full-card strobe.
-    final wave = reduceMotion
-        ? 0.42
-        : 0.24 + 0.32 * (0.5 - 0.5 * math.cos(animation.value * math.pi * 2));
+    final alpha = reduceMotion ? 0.42 : wave.value;
 
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
@@ -177,8 +197,8 @@ class _BreathingRimPainter extends CustomPainter {
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: [
-          accentColor.withValues(alpha: wave),
-          accentColor.withValues(alpha: wave * 0.35),
+          accentColor.withValues(alpha: alpha),
+          accentColor.withValues(alpha: alpha * 0.35),
           staticBorderColor,
         ],
       ).createShader(rect);
@@ -193,7 +213,7 @@ class _BreathingRimPainter extends CustomPainter {
           LinearGradient(
             colors: [
               accentColor.withValues(alpha: 0.0),
-              accentColor.withValues(alpha: (wave + 0.18).clamp(0.0, 0.78)),
+              accentColor.withValues(alpha: (alpha + 0.18).clamp(0.0, 0.78)),
               accentColor.withValues(alpha: 0.0),
             ],
           ).createShader(

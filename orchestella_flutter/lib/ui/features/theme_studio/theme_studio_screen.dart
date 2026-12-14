@@ -47,6 +47,7 @@ class ThemeStudioScreen extends StatefulWidget {
 
 class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   late ThemeStudioTab _activeTab;
+  final Object _studioGlassGroup = Object();
   final TextEditingController _hexController = TextEditingController();
   final TextEditingController _glowHexController = TextEditingController();
   bool _savingGlow = false;
@@ -320,13 +321,18 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     ];
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: TravelingGlassTabs(
-        refractionEnabled: _canRefractTabs,
-        reduceMotion: widget.viewModel.reduceMotion,
-        labels: tabs.map((item) => item.$2).toList(),
-        itemKeys: tabs.map((item) => ValueKey(item.$3)).toList(),
-        selectedIndex: _activeTab.index,
-        onSelected: (index) => setState(() => _activeTab = tabs[index].$1),
+      child: RepaintBoundary(
+        child: prism.LiquidGlassGroup(
+          shared: _studioGlassGroup,
+          child: TravelingGlassTabs(
+            refractionEnabled: _canRefractTabs,
+            reduceMotion: widget.viewModel.reduceMotion,
+            labels: tabs.map((item) => item.$2).toList(),
+            itemKeys: tabs.map((item) => ValueKey(item.$3)).toList(),
+            selectedIndex: _activeTab.index,
+            onSelected: (index) => setState(() => _activeTab = tabs[index].$1),
+          ),
+        ),
       ),
     );
   }
@@ -357,9 +363,11 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     final customSlots =
         tokens?.customSlots ?? const <CustomThemeSlotData?>[null, null, null];
 
-    Widget header() => Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
+    Widget header() => prism.LiquidGlassGroup(
+      shared: _studioGlassGroup,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
         // Mode & Pure Black Controls
         OpticalSurfaceCard(
           padding: const EdgeInsets.all(14),
@@ -448,6 +456,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
         ),
         const SizedBox(height: 8),
       ],
+      ),
     );
 
     Widget footer() => Column(
@@ -681,19 +690,22 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     final fontChoice = tokens?.fontChoice ?? 'system';
     final cursorBlink = tokens?.cursorBlink ?? true;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        OpticalSurfaceCard(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+    return prism.LiquidGlassGroup(
+      shared: _studioGlassGroup,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          RepaintBoundary(
+            child: OpticalSurfaceCard(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: _StudioLabel(
-                      '强调色覆盖',
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _StudioLabel(
+                          '强调色覆盖',
                       style: (styles) => styles.titleSmall?.copyWith(
                         color: theme.text,
                         fontWeight: FontWeight.w700,
@@ -797,16 +809,18 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ],
           ),
         ),
+        ),
         const SizedBox(height: 12),
 
         // Surface Opacity + Corner Radius + Font + Cursor Blink
-        OpticalSurfaceCard(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _StudioSlider(
-                sliderKey: const ValueKey('studio_surface_opacity_slider'),
+        RepaintBoundary(
+          child: OpticalSurfaceCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _StudioSlider(
+                  sliderKey: const ValueKey('studio_surface_opacity_slider'),
                 label: '卡片表面不透明度',
                 decrease: '降低表面不透明度',
                 increase: '提高表面不透明度',
@@ -887,10 +901,12 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
               ),
             ],
           ),
+          ),
         ),
         const SizedBox(height: 12),
-        _buildGlowCard(theme, tokens?.telemetryGlowArgb),
+        RepaintBoundary(child: _buildGlowCard(theme, tokens?.telemetryGlowArgb)),
       ],
+      ),
     );
   }
 
@@ -906,13 +922,16 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        OpticalSurfaceCard(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _StudioLabel(
-                '工作站背景',
+        RepaintBoundary(
+          child: prism.LiquidGlassGroup(
+            shared: _studioGlassGroup,
+            child: OpticalSurfaceCard(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _StudioLabel(
+                    '工作站背景',
                 style: (styles) => styles.titleSmall?.copyWith(
                   color: theme.text,
                   fontWeight: FontWeight.w700,
@@ -1030,17 +1049,21 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ],
           ),
         ),
+        ),
+        ),
         const SizedBox(height: 12),
-        StudioLivePreview(
-          backdropMode: vm.backdropMode,
-          wallpaperBlurSigma: vm.wallpaperBlurSigma,
-          glassTier: vm.lowRamDevice
-              ? OpticalGlassTier.solid
-              : vm.requestedGlassTier,
-          capped: vm.glassFrameBudgetDowngraded,
-          gpuRefractionEnabled: vm.gpuRefractionEnabled,
-          terminalTokens: tokens,
-          previewWallpaperAsset: widget.previewWallpaperAsset,
+        RepaintBoundary(
+          child: StudioLivePreview(
+            backdropMode: vm.backdropMode,
+            wallpaperBlurSigma: vm.wallpaperBlurSigma,
+            glassTier: vm.lowRamDevice
+                ? OpticalGlassTier.solid
+                : vm.requestedGlassTier,
+            capped: vm.glassFrameBudgetDowngraded,
+            gpuRefractionEnabled: vm.gpuRefractionEnabled,
+            terminalTokens: tokens,
+            previewWallpaperAsset: widget.previewWallpaperAsset,
+          ),
         ),
       ],
     );
@@ -1068,14 +1091,17 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        OpticalSurfaceCard(
-          emphasized: true,
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _StudioLabel(
-                '全局材质',
+        RepaintBoundary(
+          child: prism.LiquidGlassGroup(
+            shared: _studioGlassGroup,
+            child: OpticalSurfaceCard(
+              emphasized: true,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _StudioLabel(
+                    '全局材质',
                 style: (styles) => styles.titleMedium?.copyWith(
                   color: theme.text,
                   fontWeight: FontWeight.w700,
@@ -1138,10 +1164,13 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ],
           ),
         ),
+        ),
+        ),
         const SizedBox(height: 12),
 
-        OpticalSurfaceCard(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        RepaintBoundary(
+          child: OpticalSurfaceCard(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           child: Wrap(
             spacing: 12,
             runSpacing: 4,
@@ -1175,10 +1204,12 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ],
           ),
         ),
+        ),
         const SizedBox(height: 12),
         // Global Optical & Motion Toggles (Ref-05 inspired)
-        OpticalSurfaceCard(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        RepaintBoundary(
+          child: OpticalSurfaceCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           child: Column(
             children: [
               MergeSemantics(
@@ -1255,20 +1286,23 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             ],
           ),
         ),
+        ),
         const SizedBox(height: 14),
 
         const _SectionHeading(title: '实时预览', trailing: '工作站 · 交互控件 · 终端'),
         const SizedBox(height: 8),
-        StudioLivePreview(
-          backdropMode: vm.backdropMode,
-          wallpaperBlurSigma: vm.wallpaperBlurSigma,
-          glassTier: vm.lowRamDevice
-              ? OpticalGlassTier.solid
-              : vm.requestedGlassTier,
-          capped: vm.glassFrameBudgetDowngraded,
-          gpuRefractionEnabled: vm.gpuRefractionEnabled,
-          terminalTokens: tokens,
-          previewWallpaperAsset: widget.previewWallpaperAsset,
+        RepaintBoundary(
+          child: StudioLivePreview(
+            backdropMode: vm.backdropMode,
+            wallpaperBlurSigma: vm.wallpaperBlurSigma,
+            glassTier: vm.lowRamDevice
+                ? OpticalGlassTier.solid
+                : vm.requestedGlassTier,
+            capped: vm.glassFrameBudgetDowngraded,
+            gpuRefractionEnabled: vm.gpuRefractionEnabled,
+            terminalTokens: tokens,
+            previewWallpaperAsset: widget.previewWallpaperAsset,
+          ),
         ),
       ],
     );
@@ -1448,6 +1482,9 @@ class _MascotFeaturedCard extends StatelessWidget {
                   OrchestellaIconAssets.mascotOriginal,
                   width: 58,
                   height: 58,
+                  cacheWidth: (58 * MediaQuery.devicePixelRatioOf(context))
+                      .round()
+                      .clamp(58, 512),
                   fit: BoxFit.cover,
                   excludeFromSemantics: true,
                 ),

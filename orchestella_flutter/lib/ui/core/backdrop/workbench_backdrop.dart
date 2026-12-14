@@ -33,6 +33,17 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
     final showWallpaper = mode == OpticalBackdropMode.wallpaper && !plain;
     Widget? wallpaperLayer;
     if (showWallpaper) {
+      final size = MediaQuery.maybeSizeOf(context);
+      final dpr = MediaQuery.maybeDevicePixelRatioOf(context);
+      final decodeWidth =
+          size != null &&
+              dpr != null &&
+              size.width.isFinite &&
+              size.width > 0 &&
+              dpr.isFinite &&
+              dpr > 0
+          ? (size.width * dpr).round().clamp(256, 2048)
+          : null;
       final preview = previewWallpaperAsset == null
           ? null
           : Image.asset(
@@ -40,6 +51,7 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
               fit: BoxFit.cover,
               width: double.infinity,
               height: double.infinity,
+              cacheWidth: decodeWidth,
             );
       Widget? imageWidget = preview;
       // FileImage loads asynchronously. Never stat wallpaper storage on the UI thread.
@@ -49,6 +61,7 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
           fit: BoxFit.cover,
           width: double.infinity,
           height: double.infinity,
+          cacheWidth: decodeWidth,
           errorBuilder: (_, _, _) => preview ?? const SizedBox.shrink(),
         );
       }

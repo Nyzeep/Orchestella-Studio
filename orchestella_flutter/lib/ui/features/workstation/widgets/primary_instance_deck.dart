@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
@@ -30,6 +31,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
     required this.onCreateInstance,
     this.header,
     this.isVisible = true,
+    this.isVisibleListenable,
     this.compact = false,
   });
 
@@ -46,6 +48,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
   final VoidCallback onInspectDetails;
   final VoidCallback onCreateInstance;
   final bool isVisible;
+  final ValueListenable<bool>? isVisibleListenable;
   final bool compact;
 
   @override
@@ -118,21 +121,28 @@ class PrimaryInstanceDeck extends StatelessWidget {
     final textScale = MediaQuery.textScalerOf(context).scale(16) / 16;
     final tightVertical = compact || textScale >= 1.6;
 
-    final status = OpticalBreathingRim(
+    final statusPill = _StatusPill(
+      key: const ValueKey('primary_status_pill'),
+      glyph: statusGlyph,
+      label: statusText,
+      color: statusColor,
+    );
+    Widget buildStatusRim(bool visible) => OpticalBreathingRim(
       key: const ValueKey('primary_breathing_rim'),
       isRunning: isTrulyRunning,
-      isVisible: isVisible,
+      isVisible: isVisible && visible,
       accentColor: theme.positive,
       staticBorderColor: theme.rimBorder,
       borderRadius: 22,
       reduceMotion: reduceMotion,
-      child: _StatusPill(
-        key: const ValueKey('primary_status_pill'),
-        glyph: statusGlyph,
-        label: statusText,
-        color: statusColor,
-      ),
+      child: statusPill,
     );
+    final status = isVisibleListenable == null
+        ? buildStatusRim(true)
+        : ValueListenableBuilder<bool>(
+            valueListenable: isVisibleListenable!,
+            builder: (_, visible, _) => buildStatusRim(visible),
+          );
     return LayoutBuilder(
       builder: (context, constraints) {
         final inset = tightVertical ? 10.0 : 13.0;

@@ -58,9 +58,11 @@ class CatalogView extends StatelessWidget {
               ),
             if (pinnedSearch != null)
               PinnedHeaderSliver(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: inset),
-                  child: pinnedSearch,
+                child: RepaintBoundary(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: inset),
+                    child: pinnedSearch,
+                  ),
                 ),
               ),
             SliverPadding(

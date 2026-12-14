@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../glass/optical_glass_host.dart';
-import '../glass/prism_controls.dart';
 import '../theme/optical_tokens.dart';
 
 /// A bounded reading. Only the painter interpolates, while numbers and
@@ -53,10 +52,38 @@ class OpticalDial extends StatelessWidget {
               : FractionallySizedBox(
                   widthFactor: .69,
                   heightFactor: .69,
-                  child: ControlGlass(
-                    color: Color.alphaBlend(
-                      ink.withValues(alpha: .055),
-                      theme.surfaceLow,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Color.alphaBlend(
+                        ink.withValues(alpha: .055),
+                        theme.surfaceLow,
+                      ),
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color.alphaBlend(
+                            Colors.white.withValues(
+                              alpha: theme.isDark ? .10 : .32,
+                            ),
+                            Color.alphaBlend(
+                              ink.withValues(alpha: .055),
+                              theme.surfaceLow,
+                            ),
+                          ),
+                          Color.alphaBlend(
+                            ink.withValues(alpha: .055),
+                            theme.surfaceLow,
+                          ),
+                        ],
+                      ),
+                      border: Border.all(
+                        color: theme.isDark
+                            ? Colors.white.withValues(alpha: .16)
+                            : Colors.white.withValues(alpha: .72),
+                        width: .8,
+                      ),
                     ),
                     child: Center(child: child),
                   ),
@@ -177,11 +204,31 @@ class OpticalMeter extends StatelessWidget {
                       children: [
                         child!,
                         if (glass && value > .04)
-                          const IgnorePointer(
-                            child: ControlGlass(
-                              key: ValueKey('prism_progress'),
-                              clear: true,
-                              child: SizedBox.expand(),
+                          IgnorePointer(
+                            child: DecoratedBox(
+                              key: const ValueKey('prism_progress'),
+                              decoration: ShapeDecoration(
+                                shape: StadiumBorder(
+                                  side: BorderSide(
+                                    color: Colors.white.withValues(
+                                      alpha: theme.isDark ? .22 : .42,
+                                    ),
+                                    width: .7,
+                                  ),
+                                ),
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Colors.white.withValues(
+                                      alpha: theme.isDark ? .26 : .40,
+                                    ),
+                                    Colors.transparent,
+                                  ],
+                                  stops: const [0, .62],
+                                ),
+                              ),
+                              child: const SizedBox.expand(),
                             ),
                           ),
                       ],

@@ -99,11 +99,15 @@ class _HardwareScreenState extends State<HardwareScreen> {
           (instances.isNotEmpty ? instances.first.id : null);
       _selectedInstanceId = targetId;
 
-      final hostInfo = await widget.viewModel.getHostHardwareInfo();
-      final sshProfiles = await widget.viewModel.listSshProfiles(null);
-      final portRules = targetId != null
-          ? await widget.viewModel.listPortForwards(targetId)
-          : const <PortForwardRuleData>[];
+      final (hostInfo, sshProfiles, portRules) = await (
+        widget.viewModel.getHostHardwareInfo(),
+        widget.viewModel.listSshProfiles(null),
+        targetId != null
+            ? widget.viewModel.listPortForwards(targetId)
+            : Future<List<PortForwardRuleData>>.value(
+                const <PortForwardRuleData>[],
+              ),
+      ).wait;
       if (!mounted || revision != _dataRevision) return;
       setState(() {
         _hostInfo = hostInfo;
@@ -375,145 +379,156 @@ class _HardwareScreenState extends State<HardwareScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        OpticalSurfaceCard(
-          padding: const EdgeInsets.all(16),
-          heroHighlight: true,
-          hasBackdropArtwork: theme.hasWallpaper,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              OpticalSectionHeading(
-                icon: Icons.memory_rounded,
-                title: '设备资源',
-                summary: '推荐 ${info.recommendedEngineLabel}',
-              ),
+        RepaintBoundary(
+          child: OpticalSurfaceCard(
+            padding: const EdgeInsets.all(16),
+            heroHighlight: true,
+            hasBackdropArtwork: theme.hasWallpaper,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                OpticalSectionHeading(
+                  icon: Icons.memory_rounded,
+                  title: '设备资源',
+                  summary: '推荐 ${info.recommendedEngineLabel}',
+                ),
 
-              const SizedBox(height: 16),
-              CapacityRow(
-                key: const ValueKey('hardware_cpu_recommended'),
-                asset: OrchestellaIconAssets.icSymBolt,
-                label: 'CPU 核心',
-                detail: hasCpu ? '建议分配' : '无建议',
-                value: hasCpu
-                    ? '${info.recommendedCores} / ${info.totalCores} 核'
-                    : info.totalCores > 0
-                    ? '${info.totalCores} 核'
-                    : '—',
-                units: info.totalCores > 0
-                    ? UnitLightGrid.cores(
-                        count: info.totalCores,
-                        assigned: hasCpu ? info.recommendedCores : null,
-                      )
-                    : null,
-                semanticLabel: hasCpu
-                    ? '物理 CPU 共 ${info.totalCores} 核，建议分配不超过 ${info.recommendedCores} 核'
-                    : null,
-              ),
-              const SizedBox(height: 16),
-              CapacityRow(
-                key: const ValueKey('hardware_ram_available'),
-                asset: OrchestellaIconAssets.icSymMemory,
-                label: '可用内存',
-                detail: memoryKnown
-                    ? summary(info.availRamMb, info.totalRamMb, 1024)
-                    : '未采样',
-                value: memoryKnown
-                    ? '${(info.availRamMb * 100 / info.totalRamMb).round()}%'
-                    : '—',
-                fraction: memoryKnown
-                    ? info.availRamMb / info.totalRamMb
-                    : null,
-              ),
-              const SizedBox(height: 16),
-              CapacityRow(
-                key: const ValueKey('hardware_storage_available'),
-                asset: OrchestellaIconAssets.icSymHardDisk,
-                label: '可用存储',
-                detail: storageKnown
-                    ? summary(
-                        info.storageAvailBytes,
-                        info.storageTotalBytes,
-                        gib,
-                      )
-                    : '未采样',
-                value: storageKnown
-                    ? '${(info.storageAvailBytes * 100 / info.storageTotalBytes).round()}%'
-                    : '—',
-                fraction: storageKnown
-                    ? info.storageAvailBytes / info.storageTotalBytes
-                    : null,
-              ),
-              if (info.maxSafeRamMb > 0) ...[
-                const SizedBox(height: 12),
-                Text(
-                  '内存分配安全上限 ${_capacity(info.maxSafeRamMb / 1024)}',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
-                    fontFeatures: const [FontFeature.tabularFigures()],
+                const SizedBox(height: 16),
+                CapacityRow(
+                  key: const ValueKey('hardware_cpu_recommended'),
+                  asset: OrchestellaIconAssets.icSymBolt,
+                  label: 'CPU 核心',
+                  detail: hasCpu ? '建议分配' : '无建议',
+                  value: hasCpu
+                      ? '${info.recommendedCores} / ${info.totalCores} 核'
+                      : info.totalCores > 0
+                      ? '${info.totalCores} 核'
+                      : '—',
+                  units: info.totalCores > 0
+                      ? UnitLightGrid.cores(
+                          count: info.totalCores,
+                          assigned: hasCpu ? info.recommendedCores : null,
+                        )
+                      : null,
+                  semanticLabel: hasCpu
+                      ? '物理 CPU 共 ${info.totalCores} 核，建议分配不超过 ${info.recommendedCores} 核'
+                      : null,
+                ),
+                const SizedBox(height: 16),
+                CapacityRow(
+                  key: const ValueKey('hardware_ram_available'),
+                  asset: OrchestellaIconAssets.icSymMemory,
+                  label: '可用内存',
+                  detail: memoryKnown
+                      ? summary(info.availRamMb, info.totalRamMb, 1024)
+                      : '未采样',
+                  value: memoryKnown
+                      ? '${(info.availRamMb * 100 / info.totalRamMb).round()}%'
+                      : '—',
+                  fraction: memoryKnown
+                      ? info.availRamMb / info.totalRamMb
+                      : null,
+                ),
+                const SizedBox(height: 16),
+                CapacityRow(
+                  key: const ValueKey('hardware_storage_available'),
+                  asset: OrchestellaIconAssets.icSymHardDisk,
+                  label: '可用存储',
+                  detail: storageKnown
+                      ? summary(
+                          info.storageAvailBytes,
+                          info.storageTotalBytes,
+                          gib,
+                        )
+                      : '未采样',
+                  value: storageKnown
+                      ? '${(info.storageAvailBytes * 100 / info.storageTotalBytes).round()}%'
+                      : '—',
+                  fraction: storageKnown
+                      ? info.storageAvailBytes / info.storageTotalBytes
+                      : null,
+                ),
+                if (info.maxSafeRamMb > 0) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    '内存分配安全上限 ${_capacity(info.maxSafeRamMb / 1024)}',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: OpticalSurfaceCard.inkOnCard(
+                        context,
+                        theme.textDim,
+                      ),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
+                ],
+                Divider(color: theme.divider, height: 16),
+                OpticalDisclosure(
+                  embedded: true,
+                  icon: Icons.code_rounded,
+                  title: '宿主内核',
+                  detail: info.kernelVersion,
                 ),
               ],
-              Divider(color: theme.divider, height: 16),
-              OpticalDisclosure(
-                embedded: true,
-                icon: Icons.code_rounded,
-                title: '宿主内核',
-                detail: info.kernelVersion,
-              ),
-            ],
+            ),
           ),
         ),
         if (widget.viewModel.snapshot?.instances.any((i) => i.diskGb > 0) ??
             false)
-          _diskQuotas(theme),
+          RepaintBoundary(child: _diskQuotas(theme)),
         const SizedBox(height: 12),
-        OpticalSurfaceCard(
-          flat: true,
-          padding: const EdgeInsets.all(16),
-          hasBackdropArtwork: theme.hasWallpaper,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  OrchestellaIcon(
-                    OrchestellaIconAssets.icOeEngine,
-                    size: 18,
-                    color: OpticalSurfaceCard.inkOnCard(context, theme.primary),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Semantics(
-                      header: true,
-                      child: Text(
-                        '运行引擎',
-                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          color: theme.text,
-                          fontWeight: FontWeight.w700,
+        RepaintBoundary(
+          child: OpticalSurfaceCard(
+            flat: true,
+            padding: const EdgeInsets.all(16),
+            hasBackdropArtwork: theme.hasWallpaper,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    OrchestellaIcon(
+                      OrchestellaIconAssets.icOeEngine,
+                      size: 18,
+                      color: OpticalSurfaceCard.inkOnCard(
+                        context,
+                        theme.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          '运行引擎',
+                          style: Theme.of(context).textTheme.titleSmall
+                              ?.copyWith(
+                                color: theme.text,
+                                fontWeight: FontWeight.w700,
+                              ),
                         ),
                       ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              for (final engine in info.engines)
-                OpticalDisclosure(
-                  key: ValueKey('engine_matrix_${engine.engineId}'),
-                  embedded: true,
-                  title: engine.title,
-                  status: engine.recommended
-                      ? '推荐  ·  ${engine.statusLabel}'
-                      : engine.statusLabel,
-                  detail: engine.detail,
-                  initiallyOpen: false,
-                  icon: engine.recommended
-                      ? Icons.bolt_rounded
-                      : engine.available
-                      ? Icons.check_circle_outline_rounded
-                      : Icons.remove_circle_outline_rounded,
+                  ],
                 ),
-            ],
+                const SizedBox(height: 10),
+                for (final engine in info.engines)
+                  OpticalDisclosure(
+                    key: ValueKey('engine_matrix_${engine.engineId}'),
+                    embedded: true,
+                    title: engine.title,
+                    status: engine.recommended
+                        ? '推荐  ·  ${engine.statusLabel}'
+                        : engine.statusLabel,
+                    detail: engine.detail,
+                    initiallyOpen: false,
+                    icon: engine.recommended
+                        ? Icons.bolt_rounded
+                        : engine.available
+                        ? Icons.check_circle_outline_rounded
+                        : Icons.remove_circle_outline_rounded,
+                  ),
+              ],
+            ),
           ),
         ),
       ],

@@ -372,7 +372,12 @@ class OpticalThemeData {
     return background;
   }
 
-  Color canvasInk(Color preferred) => legibleOn(preferred, _fieldLimit);
+  final Map<int, Color> _canvasInkCache = <int, Color>{};
+
+  Color canvasInk(Color preferred) => _canvasInkCache.putIfAbsent(
+    preferred.toARGB32(),
+    () => legibleOn(preferred, _fieldLimit),
+  );
 
   // Near-neutral palettes intentionally stay near neutral.
   late final Color signal = _signal();
@@ -446,11 +451,21 @@ class OpticalThemeData {
       (backgroundFilePath != null && backgroundFilePath!.isNotEmpty) ||
       (backgroundUri != null && backgroundUri!.isNotEmpty);
 
+  late final Color _cardSurfaceSolid = _computeEffectiveCardSurface(
+    hasBackdropArtwork: false,
+  );
+  late final Color _cardSurfaceArtwork = _computeEffectiveCardSurface(
+    hasBackdropArtwork: true,
+  );
+
   /// Surface color adjusted by user's surfaceOpacityPercent while honoring
   /// readability over solid vs wallpaper backdrops. Automatically steps up plate
   /// opacity (to opaque if needed) whenever translucent blending would drop
   /// [text] or [textDim] below WCAG 2.2 AA (4.5:1).
-  Color effectiveCardSurface({bool hasBackdropArtwork = false}) {
+  Color effectiveCardSurface({bool hasBackdropArtwork = false}) =>
+      hasBackdropArtwork ? _cardSurfaceArtwork : _cardSurfaceSolid;
+
+  Color _computeEffectiveCardSurface({required bool hasBackdropArtwork}) {
     final baseAlpha = hasBackdropArtwork
         ? (surfaceOpacityPercent / 100.0).clamp(0.55, 1.0)
         : (surfaceOpacityPercent / 100.0) * (isDark ? .55 : .80);
@@ -499,52 +514,111 @@ class OpticalThemeData {
         : surface.withValues(alpha: resolvedAlpha);
   }
 
+  final Map<double, bool> _translucentSupportCache = <double, bool>{};
+
   /// Checks whether translucent glass at [glassAlpha] preserves WCAG 2.2 AA
   /// (>= 4.5:1) for text over the theme backdrop (and scrimmed wallpaper when
   /// present). Also ensures [surfaceOpacityPercent] isn't below safe contrast
   /// against contrasting backdrop extremes when translucent.
-  bool supportsTranslucentGlass({required double glassAlpha}) {
-    final underPlates = <Color>[
-      background,
-      surface,
-      if (surfaceOpacityPercent < 70 || hasWallpaper) ...[
-        Color.alphaBlend(
-          background.withValues(
-            alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
-          ),
-          Colors.white,
-        ),
-        Color.alphaBlend(
-          background.withValues(
-            alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
-          ),
-          Colors.black,
-        ),
-      ],
-    ];
-    final fill = surfaceFloating.withValues(alpha: glassAlpha);
-    for (final under in underPlates) {
-      final composite = Color.alphaBlend(fill, under);
-      if (contrastRatio(text, composite) < 4.5 ||
-          contrastRatio(textDim, composite) < 4.5) {
-        return false;
-      }
-    }
-    return true;
+  bool supportsTranslucentGlass({required double glassAlpha}) =>
+      _translucentSupportCache.putIfAbsent(glassAlpha, () {
+        final underPlates = <Color>[
+          background,
+          surface,
+          if (surfaceOpacityPercent < 70 || hasWallpaper) ...[
+            Color.alphaBlend(
+              background.withValues(
+                alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
+              ),
+              Colors.white,
+            ),
+            Color.alphaBlend(
+              background.withValues(
+                alpha: (terminalScrimAlpha / 255.0).clamp(0.32, 0.88),
+              ),
+              Colors.black,
+            ),
+          ],
+        ];
+        final fill = surfaceFloating.withValues(alpha: glassAlpha);
+        for (final under in underPlates) {
+          final composite = Color.alphaBlend(fill, under);
+          if (contrastRatio(text, composite) < 4.5 ||
+              contrastRatio(textDim, composite) < 4.5) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+  final Map<(int, int), Color> _cardInkCache = <(int, int), Color>{};
+  final Map<int, Color> _cardWorstPlateCache = <int, Color>{};
+
+  /// Cached worst-case card ink contrast resolver shared by [OpticalSurfaceCard].
+  Color cardInk(
+    Color preferred, {
+    required bool plain,
+    required bool art,
+    required bool hero,
+    required bool plates,
+    required bool frosted,
+  }) {
+    final flags =
+        (plain ? 1 : 0) |
+        (art ? 2 : 0) |
+        (hero ? 4 : 0) |
+        (plates ? 8 : 0) |
+        (frosted ? 16 : 0);
+    return _cardInkCache.putIfAbsent((preferred.toARGB32(), flags), () {
+      if (plain) return legibleOn(preferred, surface);
+      final worst = _cardWorstPlateCache.putIfAbsent(flags, () {
+        final fill = hero && !art && plates
+            ? (frosted ? frostFill : featureFill)
+            : effectiveCardSurface(hasBackdropArtwork: art);
+        final scrim = background.withValues(
+          alpha: (terminalScrimAlpha / 255.0).clamp(.32, .88),
+        );
+        final bases = <Color>[
+          background,
+          if (art) Color.alphaBlend(scrim, Colors.white),
+          if (art) Color.alphaBlend(scrim, Colors.black),
+          if (!art && !pureBlack) ...[fieldStart, fieldEnd, fieldLight],
+        ];
+        final highlight = Color.alphaBlend(
+          signal.withValues(alpha: isDark ? .10 : .07),
+          fill,
+        );
+        final resolvedPlates = <Color>[
+          for (final base in bases) Color.alphaBlend(fill, base),
+          if (hero)
+            for (final base in bases)
+              Color.alphaBlend(highlight, Color.alphaBlend(fill, base)),
+        ];
+        return resolvedPlates.reduce(
+          (a, b) => isDark
+              ? (a.computeLuminance() >= b.computeLuminance() ? a : b)
+              : (a.computeLuminance() <= b.computeLuminance() ? a : b),
+        );
+      });
+      return legibleOn(preferred, worst);
+    });
   }
 
   /// WCAG 2.2 AA (>= 4.5:1) primary ink on [primaryContainer].
-  Color get primaryOnContainer =>
-      legibleOn(primary, primaryContainer, minimum: 5.5);
+  late final Color primaryOnContainer = legibleOn(
+    primary,
+    primaryContainer,
+    minimum: 5.5,
+  );
 
   /// WCAG 2.2 AA (>= 4.5:1) primary ink on [surface].
-  Color get primaryOnSurface => legibleOn(primary, surface);
+  late final Color primaryOnSurface = legibleOn(primary, surface);
 
   /// WCAG 2.2 AA (>= 4.5:1) primary ink on [surfaceRaised].
-  Color get primaryOnRaised => legibleOn(primary, surfaceRaised);
+  late final Color primaryOnRaised = legibleOn(primary, surfaceRaised);
 
   /// WCAG 2.2 SC 1.4.11 (>= 3.0:1) UI control border against [surface].
-  Color get controlBorder => Color(
+  late final Color controlBorder = Color(
     OrchestellaColorMath.readableArgb(
       textDim.toARGB32(),
       surface.toARGB32(),
@@ -846,11 +920,13 @@ Widget opticalRoundedButtonLayer(
   if (states.contains(WidgetState.pressed) &&
       prism.LiquidGlassScope.of(context) &&
       !OpticalTheme.motionOff(context)) {
-    return prism.LiquidGlass(
-      borderRadius: BorderRadius.circular(theme.cornerRadius),
-      style: prism.LiquidGlassStyle.lens(prism.Theme.of(context).colorScheme),
-      pressed: true,
-      child: face,
+    return prism.LiquidGlassGroup(
+      child: prism.LiquidGlass(
+        borderRadius: BorderRadius.circular(theme.cornerRadius),
+        style: prism.LiquidGlassStyle.lens(prism.Theme.of(context).colorScheme),
+        pressed: true,
+        child: face,
+      ),
     );
   }
   return face;
