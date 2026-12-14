@@ -1823,6 +1823,54 @@ class ProfileContracts(unittest.TestCase):
             id_file.chmod(0o600)
             prov_file.unlink(missing_ok=True)
 
+        # Corrupt, oversized, or escaped install.lock/owner.json must fall back to Python instead of regex-scraping.
+        state_file.write_text(
+            '{"version":1,"profile":"docker-engine","state":"planned","installed":false}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        install_lock.mkdir(exist_ok=True)
+        try:
+            for bad_owner, expected_reason in (
+                ('{"pid":999999,"identity":"proc-boot-1:1" GARBAGE}\n', "corrupt-state"),
+                ('{"pid":099999,"identity":"proc-boot-1:1"}\n', "corrupt-state"),
+                ('{"pid":4242,"identity":"proc-boot-1:123456" BROKEN}\n', "corrupt-state"),
+                ('{"pid":999999,"identity":"proc-boot-1:1","pad":"' + ("A" * 70000) + '"}\n', "oversized-state"),
+            ):
+                with self.subTest(owner_reason=expected_reason, prefix=bad_owner[:48]):
+                    (install_lock / "owner.json").write_text(bad_owner, encoding="utf-8", newline="\n")
+                    py_before = len(py_calls())
+                    rc, bad_ow = run_shell("status", "docker-engine")
+                    self.assertNotEqual(0, rc, bad_ow)
+                    self.assertEqual(expected_reason, bad_ow["reason"])
+                    self.assertEqual(py_before + 1, len(py_calls()))
+
+            # Valid JSON owner with \uXXXX-escaped identity must fall back to Python so live-job decoding matches.
+            cur_pid = os.getpid()
+            live_ident = None
+            try:
+                host_boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+                host_fields = Path(f"/proc/{cur_pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+                live_ident = f"{host_boot}:{host_fields[19]}"
+            except OSError:
+                live_ident = None
+            if live_ident:
+                esc_ident = live_ident[:-1] + f"\\u{ord(live_ident[-1]):04x}"
+                (install_lock / "owner.json").write_text(
+                    f'{{"pid":{cur_pid},"identity":"{esc_ident}"}}\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                py_before = len(py_calls())
+                rc, esc_ow = run_shell("status", "docker-engine")
+                self.assertEqual(0, rc, esc_ow)
+                self.assertTrue(esc_ow["job_active"])
+                self.assertEqual(py_before + 1, len(py_calls()))
+        finally:
+            (install_lock / "owner.json").unlink(missing_ok=True)
+            if install_lock.exists():
+                install_lock.rmdir()
+
         # Hardened bytecode import path (-E -S) ignores poisoned PYTHONPATH and produces valid output.
         poison_dir = self.root / "poison-pypath"
         poison_dir.mkdir(exist_ok=True)

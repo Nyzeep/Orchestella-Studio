@@ -1114,7 +1114,7 @@ ORCHESTELLA_TERMINAL_HOOK_EOF
 
 install_guest_optional_features() {
     mkdir -p "$1/usr/local/lib/orchestella" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.next" <<'ORCHESTELLA_FEATURE_EB1844D0B8F826B3' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.next" <<'ORCHESTELLA_FEATURE_5A1EB009A8535936' || return 1
 #!/bin/sh
 # Root-owned entry point. The coordinator embeds this payload and signed python3.
 set -eu
@@ -1528,11 +1528,12 @@ fast_docker_engine_status() {
         fast_install_lock_present=1
     fi
 
-    # Fork #1 (real guest only): single stat across directory, identity, and state file.
+    # Fork #1 (real guest only): single stat across directory, identity, state, and lock owner file.
     if [ "$fast_is_test" -eq 0 ]; then
         set -- "$fast_state_dir"
         [ "$fast_has_identity" -eq 1 ] && set -- "$@" "$fast_identity_file"
         [ "$fast_has_state" -eq 1 ] && set -- "$@" "$fast_state_file"
+        [ "$fast_install_lock_present" -eq 1 ] && set -- "$@" "$fast_owner_file"
         fast_stats="$(stat -c '%u %a %s %F' "$@" 2>/dev/null || true)"
         [ -n "$fast_stats" ] || return 1
         fast_stat_dir="${fast_stats%%"$fast_nl"*}"
@@ -1565,7 +1566,8 @@ fast_docker_engine_status() {
             [ -n "$fast_rest" ] || return 1
             fast_stat_st="${fast_rest%%"$fast_nl"*}"
             case "$fast_rest" in
-                *"$fast_nl"*) return 1 ;;
+                *"$fast_nl"*) fast_rest="${fast_rest#*"$fast_nl"}" ;;
+                *) fast_rest="" ;;
             esac
             case "$fast_stat_st" in
                 "0 "[0-7]"00 "[0-9]*" regular file")
@@ -1576,9 +1578,25 @@ fast_docker_engine_status() {
                     ;;
                 *) return 1 ;;
             esac
-        else
-            [ -z "$fast_rest" ] || return 1
         fi
+        if [ "$fast_install_lock_present" -eq 1 ]; then
+            [ -n "$fast_rest" ] || return 1
+            fast_stat_ow="${fast_rest%%"$fast_nl"*}"
+            case "$fast_rest" in
+                *"$fast_nl"*) fast_rest="${fast_rest#*"$fast_nl"}" ;;
+                *) fast_rest="" ;;
+            esac
+            case "$fast_stat_ow" in
+                "0 "[0-7]"00 "[0-9]*" regular file")
+                    fast_ow_size="${fast_stat_ow#0 ?00 }"
+                    fast_ow_size="${fast_ow_size% regular file}"
+                    case "$fast_ow_size" in ''|*[!0-9]*) return 1 ;; esac
+                    [ "$fast_ow_size" -le 65536 ] || return 1
+                    ;;
+                *) return 1 ;;
+            esac
+        fi
+        [ -z "$fast_rest" ] || return 1
     fi
 
     fast_user=""
@@ -1833,6 +1851,61 @@ fast_docker_engine_status() {
             }
             return 0
         }
+        function parse_owner_obj(s, ow,   len, p, kstart, kend, k, vstart, vend, c) {
+            len = length(s)
+            p = skip_ws(s, 1)
+            if (substr(s, p, 1) != "{") return 0
+            p = skip_ws(s, p + 1)
+            if (substr(s, p, 1) == "}") {
+                p = skip_ws(s, p + 1)
+                return p > len
+            }
+            while (p <= len) {
+                if (substr(s, p, 1) != "\"") return 0
+                kstart = p + 1
+                kend = parse_str(s, p)
+                if (kend < 0) return 0
+                k = substr(s, kstart, kend - kstart - 1)
+                if (k == "" || index(k, "\\") > 0 || (k in ow)) return 0
+                p = skip_ws(s, kend)
+                if (substr(s, p, 1) != ":") return 0
+                p = skip_ws(s, p + 1)
+                vstart = p
+                c = substr(s, p, 1)
+                if (c == "\"") {
+                    vend = parse_str(s, p)
+                    if (vend < 0) return 0
+                    p = vend
+                } else if (c == "{") {
+                    vend = parse_nested_obj(s, p, 1)
+                    if (vend < 0) return 0
+                    p = vend
+                } else if (substr(s, p, 4) == "true") {
+                    p += 4
+                } else if (substr(s, p, 5) == "false") {
+                    p += 5
+                } else if (substr(s, p, 4) == "null") {
+                    p += 4
+                } else {
+                    vend = parse_num(s, p)
+                    if (vend < 0) return 0
+                    p = vend
+                }
+                ow[k] = substr(s, vstart, p - vstart)
+                p = skip_ws(s, p)
+                c = substr(s, p, 1)
+                if (c == ",") {
+                    p = skip_ws(s, p + 1)
+                    continue
+                }
+                if (c == "}") {
+                    p = skip_ws(s, p + 1)
+                    return p > len
+                }
+                return 0
+            }
+            return 0
+        }
         function emit_json(is_public,   i, k, out, first, raw) {
             out = "{"
             first = 1
@@ -1851,9 +1924,15 @@ fast_docker_engine_status() {
             out = out "}"
             return out
         }
-        function emit_public(   exposed_val, pub) {
+        function emit_public(   exposed_val, inp_v, pub) {
             exposed_val = (("guest_relay" in vals) && vals["guest_relay"] == "true") ? "true" : "false"
-            set_kv("input", "{\"keyboard\":false,\"unicodeText\":false,\"pointer\":false}")
+            if (vals["state"] == q("ready") && vals["capture"] == q("verified") && vals["protocols"] == q("verified")) {
+                if (!("capture_generation" in vals) || !is_plain_str(vals["generation"]) || !is_plain_str(vals["capture_generation"])) exit 42
+                inp_v = (vals["generation"] == vals["capture_generation"]) ? "true" : "false"
+            } else {
+                inp_v = "false"
+            }
+            set_kv("input", "{\"keyboard\":" inp_v ",\"unicodeText\":" inp_v ",\"pointer\":" inp_v "}")
             set_kv("exposed", exposed_val)
             set_kv("job_active", job_running == 1 ? "true" : "false")
             set_kv("job_active_verified", "true")
@@ -1942,18 +2021,13 @@ fast_docker_engine_status() {
                     ow_line = oline
                 }
                 close(owner_file)
-                if (rc_o < 0 || n_ow != 1) exit 42
-                pid = ""; ident = ""
-                if (match(ow_line, /"pid"[ \t]*:[ \t]*[0-9]+/)) {
-                    pid = substr(ow_line, RSTART, RLENGTH)
-                    sub(/.*:[ \t]*/, "", pid)
-                }
-                if (match(ow_line, /"identity"[ \t]*:[ \t]*"[^"]*"/)) {
-                    ident = substr(ow_line, RSTART, RLENGTH)
-                    sub(/.*:[ \t]*"/, "", ident)
-                    sub(/"$/, "", ident)
-                }
-                if (pid == "" || pid + 0 <= 0 || ident == "") exit 42
+                if (rc_o < 0 || n_ow != 1 || length(ow_line) > 65536) exit 42
+                if (!parse_owner_obj(ow_line, ow_vals)) exit 42
+                if (!("pid" in ow_vals) || ow_vals["pid"] !~ /^[1-9][0-9]*$/) exit 42
+                if (!("identity" in ow_vals) || !is_plain_str(ow_vals["identity"])) exit 42
+                pid = ow_vals["pid"]
+                ident = unq(ow_vals["identity"])
+                if (ident == "") exit 42
                 pstat = ""
                 if (is_test == 1) {
                     cand = root_prefix "/proc/" pid "/stat"
@@ -2374,7 +2448,7 @@ if [ "${PYTHONDONTWRITEBYTECODE:-0}" != 1 ] \
     fi
 fi
 exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
-ORCHESTELLA_FEATURE_EB1844D0B8F826B3
+ORCHESTELLA_FEATURE_5A1EB009A8535936
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
     cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_99B6378486C6925A' || return 1
