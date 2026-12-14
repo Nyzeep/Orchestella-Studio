@@ -385,9 +385,10 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                     }
                     if (fatal) {
                         // Ten consecutive accept failures mean the listener cannot recover; closing it
-                        // ends the busy loop that used to burn a core forever.
-                        listener.closeSockets();
+                        // ends the busy loop that used to burn a core forever. Register draining before
+                        // closing so concurrent addRule/replaceRule on this port awaits unwinding.
                         draining.add(listener);
+                        listener.closeSockets();
                         listeners.remove(listener.rule.id(), listener);
                         break;
                     }
