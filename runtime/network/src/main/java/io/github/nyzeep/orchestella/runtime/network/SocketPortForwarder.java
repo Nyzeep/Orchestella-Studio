@@ -13,6 +13,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -64,6 +65,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     }
 
     private final Map<String, ActiveListener> listeners = new ConcurrentHashMap<>();
+    private final Set<ActiveListener> draining = ConcurrentHashMap.newKeySet();
     private final Map<String, Counters> counters = new ConcurrentHashMap<>();
     /** One slot per throttle key: {@code [0] = last emit nanoTime} ({@code Long.MIN_VALUE} = never). */
     private final Map<String, long[]> throttle = new ConcurrentHashMap<>();
@@ -141,12 +143,33 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     @Override
     public void addRule(PortForwardingRule rule) throws IOException {
+        Objects.requireNonNull(rule, "rule");
+        validateRule(rule);
+        Set<ActiveListener> alreadyAwaited = new HashSet<>();
         ActiveListener replaced;
-        synchronized (this) {
-            replaced = addRuleLocked(rule);
+        while (true) {
+            List<ActiveListener> pending;
+            synchronized (this) {
+                if (!running) {
+                    throw new IOException("SocketPortForwarder is closed");
+                }
+                ActiveListener previous = listeners.get(rule.id());
+                if (previous != null
+                        && (previous.closed.get() || previous.serverSocket.isClosed())
+                        && previous.rule.hostPort() == rule.hostPort()) {
+                    draining.add(previous);
+                }
+                pending = drainingForPort(rule.hostPort(), alreadyAwaited);
+                if (pending == null) {
+                    replaced = addRuleLocked(rule);
+                    break;
+                }
+            }
+            alreadyAwaited.addAll(pending);
+            awaitDraining(pending);
         }
         if (replaced != null) {
-            replaced.awaitAcceptExit();
+            awaitDraining(List.of(replaced));
         }
     }
 
@@ -187,6 +210,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
         if (previous != null) {
             previous.closeSockets();
+            draining.add(previous);
             notify(() -> observer.onListenerReplaced(rule.id(), rule.hostPort()));
         }
         return previous;
@@ -200,11 +224,12 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
             ActiveListener listener = listeners.get(rule.id());
             if (listener != null && listener.rule.equals(rule) && listeners.remove(rule.id(), listener)) {
                 listener.closeSockets();
+                draining.add(listener);
                 removed = listener;
             }
         }
         if (removed != null) {
-            removed.awaitAcceptExit();
+            awaitDraining(List.of(removed));
         }
     }
 
@@ -213,15 +238,53 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         Objects.requireNonNull(previous, "previous");
         Objects.requireNonNull(replacement, "replacement");
         validateRule(replacement);
+        Set<ActiveListener> alreadyAwaited = new HashSet<>();
         ActiveListener replaced;
-        synchronized (this) {
-            if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
-                throw new IOException("the previous forwarding listener is not active");
+        while (true) {
+            List<ActiveListener> pending;
+            synchronized (this) {
+                if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
+                    throw new IOException("the previous forwarding listener is not active");
+                }
+                pending = drainingForPort(replacement.hostPort(), alreadyAwaited);
+                if (pending == null) {
+                    replaced = addRuleLocked(replacement);
+                    break;
+                }
             }
-            replaced = addRuleLocked(replacement);
+            alreadyAwaited.addAll(pending);
+            awaitDraining(pending);
         }
         if (replaced != null) {
-            replaced.awaitAcceptExit();
+            awaitDraining(List.of(replaced));
+        }
+    }
+
+    private List<ActiveListener> drainingForPort(int hostPort, Set<ActiveListener> alreadyAwaited) {
+        List<ActiveListener> pending = null;
+        Thread current = Thread.currentThread();
+        for (ActiveListener listener : draining) {
+            if (listener.rule.hostPort() == hostPort
+                    && listener.acceptThread != current
+                    && !alreadyAwaited.contains(listener)) {
+                if (pending == null) {
+                    pending = new ArrayList<>();
+                }
+                pending.add(listener);
+            }
+        }
+        return pending;
+    }
+
+    private void awaitDraining(List<ActiveListener> pending) {
+        for (ActiveListener listener : pending) {
+            try {
+                listener.awaitAcceptExit();
+            } finally {
+                if (listener.acceptFuture == null || listener.acceptFuture.isDone()) {
+                    draining.remove(listener);
+                }
+            }
         }
     }
 
@@ -246,23 +309,23 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     @Override
     public void close() {
-        List<ActiveListener> activeListeners;
+        List<ActiveListener> toAwait;
         synchronized (this) {
             running = false;
-            activeListeners = new ArrayList<>(listeners.values());
+            List<ActiveListener> activeListeners = new ArrayList<>(listeners.values());
             listeners.clear();
             for (ActiveListener listener : activeListeners) {
                 listener.closeSockets();
+                draining.add(listener);
             }
             for (Runnable unstarted : executor.shutdownNow()) {
                 if (unstarted instanceof Future<?>) {
                     ((Future<?>) unstarted).cancel(false);
                 }
             }
+            toAwait = new ArrayList<>(draining);
         }
-        for (ActiveListener listener : activeListeners) {
-            listener.awaitAcceptExit();
-        }
+        awaitDraining(toAwait);
         emitSummaryOnce();
     }
 
@@ -324,6 +387,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                         // Ten consecutive accept failures mean the listener cannot recover; closing it
                         // ends the busy loop that used to burn a core forever.
                         listener.closeSockets();
+                        draining.add(listener);
                         listeners.remove(listener.rule.id(), listener);
                         break;
                     }
@@ -335,6 +399,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
             }
         } finally {
             listener.acceptThread = null;
+            draining.remove(listener);
         }
     }
 

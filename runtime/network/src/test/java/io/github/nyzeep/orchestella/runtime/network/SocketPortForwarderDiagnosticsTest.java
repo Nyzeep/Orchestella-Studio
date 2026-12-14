@@ -11,7 +11,10 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.Test;
 
@@ -37,6 +40,7 @@ public final class SocketPortForwarderDiagnosticsTest {
         suite.retargetsInPlaceAndKeepsOriginalOnBindConflict();
         suite.rejectsUdpAndReservedCompilerPortsAndTracksIsApplied();
         suite.removeReplaceAndCloseReleaseHostPortForImmediateRebind();
+        suite.concurrentRemoveAndSamePortReaddAndReentrantObserverDoNotRaceOrDeadlock();
         suite.closeEmitsOneSummaryPerRule();
         System.out.println("SOCKET_FORWARDER_DIAGNOSTICS_TEST_OK");
     }
@@ -272,6 +276,104 @@ public final class SocketPortForwarderDiagnosticsTest {
         } finally {
             first.close();
             second.close();
+        }
+    }
+
+    @Test
+    public void concurrentRemoveAndSamePortReaddAndReentrantObserverDoNotRaceOrDeadlock() throws Exception {
+        int sharedPort = freePort();
+        int movedPort = freePort();
+        try (ServerSocket guest = startEchoServer(0, "CONCURRENT")) {
+            int guestPort = guest.getLocalPort();
+            // 1. Rapid remove + immediate same-port re-add across distinct rule IDs on the SAME forwarder
+            //    plus concurrent close() racing with removeRule().
+            try (SocketPortForwarder forwarder = new SocketPortForwarder()) {
+                for (int i = 0; i < 20; i++) {
+                    PortForwardingRule ruleA = PortForwardingRule.defaultRule("race-a-" + i, Protocol.TCP, sharedPort, guestPort);
+                    PortForwardingRule ruleB = PortForwardingRule.defaultRule("race-b-" + i, Protocol.TCP, sharedPort, guestPort);
+                    forwarder.addRule(ruleA);
+                    CountDownLatch removeStarted = new CountDownLatch(1);
+                    AtomicReference<Throwable> removeError = new AtomicReference<>();
+                    Thread remover = new Thread(() -> {
+                        try {
+                            removeStarted.countDown();
+                            forwarder.removeRule(ruleA);
+                        } catch (Throwable t) {
+                            removeError.set(t);
+                        }
+                    }, "test-remover");
+                    remover.start();
+                    assertTrue(removeStarted.await(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS), "remover started");
+                    // Spin briefly until removeRule drops ruleA from active listeners (the exact window
+                    // where removeRule has released synchronized(this) and is draining acceptLoop).
+                    await(() -> !forwarder.isApplied(ruleA), "ruleA must leave active listeners");
+                    forwarder.addRule(ruleB);
+                    remover.join(TIMEOUT_MILLIS);
+                    assertTrue(!remover.isAlive(), "removeRule must finish promptly");
+                    if (removeError.get() != null) {
+                        throw new AssertionError("removeRule threw", removeError.get());
+                    }
+                    if (i % 4 == 0) {
+                        assertEquals("CONCURRENT", readLine(sharedPort), "re-added rule forwards on iteration " + i);
+                    }
+                    forwarder.removeRule(ruleB);
+                }
+            }
+
+            // 2. Concurrent removeRule() and close() must both leave the host port immediately bindable.
+            SocketPortForwarder closing = new SocketPortForwarder();
+            PortForwardingRule closingRule = PortForwardingRule.defaultRule("close-race", Protocol.TCP, sharedPort, guestPort);
+            closing.addRule(closingRule);
+            CountDownLatch startGate = new CountDownLatch(1);
+            AtomicReference<Throwable> bgError = new AtomicReference<>();
+            Thread remover = new Thread(() -> {
+                try {
+                    startGate.await(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                    closing.removeRule(closingRule);
+                } catch (Throwable t) {
+                    bgError.set(t);
+                }
+            }, "test-close-race-remover");
+            remover.start();
+            startGate.countDown();
+            closing.close();
+            remover.join(TIMEOUT_MILLIS);
+            if (bgError.get() != null) {
+                throw new AssertionError("concurrent removeRule threw", bgError.get());
+            }
+            try (ServerSocket rebound = new ServerSocket()) {
+                rebound.setReuseAddress(true);
+                rebound.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), sharedPort), 16);
+                assertTrue(rebound.isBound(), "close() racing removeRule() must release host port before returning");
+            }
+
+            // 3. Reentrant observer calling removeRule() inside onListenerReplaced() must not deadlock.
+            AtomicReference<SocketPortForwarder> selfRef = new AtomicReference<>();
+            PortForwardingRule original = PortForwardingRule.defaultRule("reentrant", Protocol.TCP, sharedPort, guestPort);
+            PortForwardingRule replacement = PortForwardingRule.builder(original).hostPort(movedPort).build();
+            PortForwardingObserver reentrant = new PortForwardingObserver() {
+                @Override
+                public void onListenerReplaced(String ruleId, int hostPort) {
+                    SocketPortForwarder fw = selfRef.get();
+                    if (fw != null) {
+                        fw.removeRule(replacement);
+                    }
+                }
+            };
+            try (SocketPortForwarder forwarder = new SocketPortForwarder(reentrant)) {
+                selfRef.set(forwarder);
+                forwarder.addRule(original);
+                forwarder.replaceRule(original, replacement);
+                assertTrue(!forwarder.isApplied(replacement), "reentrant removeRule inside observer must succeed without deadlock");
+                try (ServerSocket reboundOld = new ServerSocket(); ServerSocket reboundNew = new ServerSocket()) {
+                    reboundOld.setReuseAddress(true);
+                    reboundOld.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), sharedPort), 16);
+                    reboundNew.setReuseAddress(true);
+                    reboundNew.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), movedPort), 16);
+                    assertTrue(reboundOld.isBound() && reboundNew.isBound(),
+                            "both original and replaced ports must be released after reentrant removal");
+                }
+            }
         }
     }
 
