@@ -36,6 +36,7 @@ public final class SocketPortForwarderDiagnosticsTest {
         suite.sameIdReplacesAndClosesThePreviousListener();
         suite.retargetsInPlaceAndKeepsOriginalOnBindConflict();
         suite.rejectsUdpAndReservedCompilerPortsAndTracksIsApplied();
+        suite.removeReplaceAndCloseReleaseHostPortForImmediateRebind();
         suite.closeEmitsOneSummaryPerRule();
         System.out.println("SOCKET_FORWARDER_DIAGNOSTICS_TEST_OK");
     }
@@ -227,6 +228,51 @@ public final class SocketPortForwarderDiagnosticsTest {
             forwarder.close();
         }
         assertTrue(!forwarder.isRunning(), "closed forwarder must not be running");
+    }
+
+    @Test
+    public void removeReplaceAndCloseReleaseHostPortForImmediateRebind() throws Exception {
+        int sharedPort = freePort();
+        int movedPort = freePort();
+        SocketPortForwarder first = new SocketPortForwarder();
+        SocketPortForwarder second = new SocketPortForwarder();
+        try (ServerSocket guest = startEchoServer(0, "HANDOFF")) {
+            int guestPort = guest.getLocalPort();
+            PortForwardingRule ruleA = PortForwardingRule.defaultRule("handoff-a", Protocol.TCP, sharedPort, guestPort);
+            PortForwardingRule ruleB = PortForwardingRule.defaultRule("handoff-b", Protocol.TCP, sharedPort, guestPort);
+
+            for (int iteration = 0; iteration < 20; iteration++) {
+                first.addRule(ruleA);
+                if (iteration % 2 == 0) {
+                    assertEquals("HANDOFF", readLine(sharedPort), "first forwards before handoff");
+                }
+                first.removeRule(ruleA);
+
+                second.addRule(ruleB);
+                assertTrue(second.isApplied(ruleB), "second immediately rebinds released port on iteration " + iteration);
+                if (iteration % 2 == 1) {
+                    assertEquals("HANDOFF", readLine(sharedPort), "second forwards after handoff");
+                }
+                second.removeRule(ruleB);
+            }
+
+            first.addRule(ruleA);
+            PortForwardingRule movedA = PortForwardingRule.builder(ruleA).hostPort(movedPort).build();
+            first.replaceRule(ruleA, movedA);
+            second.addRule(ruleB);
+            assertEquals("HANDOFF", readLine(sharedPort), "second immediately rebinds port vacated by replaceRule");
+            assertEquals("HANDOFF", readLine(movedPort), "first serves replacement port");
+
+            second.close();
+            try (ServerSocket rebound = new ServerSocket()) {
+                rebound.setReuseAddress(true);
+                rebound.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), sharedPort), 16);
+                assertTrue(rebound.isBound(), "close() releases port before returning");
+            }
+        } finally {
+            first.close();
+            second.close();
+        }
     }
 
     /** Counts the events the scenarios assert on instead of scraping log output. */
