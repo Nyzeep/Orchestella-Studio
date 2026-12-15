@@ -819,6 +819,23 @@ void main() {
         expect(bridge.currentSnapshot.theme.terminalCustomFgArgb, 0xFF8BE9FD);
         expect(bridge.currentSnapshot.theme.terminalFgArgb, 0xFF8BE9FD);
         expect(bridge.currentSnapshot.theme.textArgb, uiTextBefore);
+        // Terminal color changes show a one-shot floating bubble, never the top banner
+        expect(
+          find.byKey(const ValueKey('theme_studio_bubble_toast')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('theme_studio_feedback_banner')),
+          findsNothing,
+        );
+
+        // Color wheel exists on terminal font, prompt symbol, and telemetry glow controls
+        final fgWheelUp = find.byKey(const ValueKey('terminal_fg_hue_up'));
+        await tester.scrollUntilVisible(fgWheelUp, -200, scrollable: scroll);
+        await tester.tap(fgWheelUp);
+        await tester.pumpAndSettle();
+        expect(bridge.currentSnapshot.theme.terminalCustomFgArgb, isNotNull);
+        expect(bridge.currentSnapshot.theme.textArgb, uiTextBefore);
 
         final symHexInput = find.byKey(
           const ValueKey('terminal_prompt_hex_input'),
@@ -837,6 +854,10 @@ void main() {
         expect(bridge.currentSnapshot.theme.ansiColors[5], 0xFFFF79C6);
         expect(bridge.currentSnapshot.theme.textArgb, uiTextBefore);
         expect(bridge.currentSnapshot.theme.accentArgb, uiAccentBefore);
+        expect(
+          find.byKey(const ValueKey('theme_studio_feedback_banner')),
+          findsNothing,
+        );
 
         await tester.tap(
           find.byKey(const ValueKey('terminal_prompt_follow_theme_chip')),

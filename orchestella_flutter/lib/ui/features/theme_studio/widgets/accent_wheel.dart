@@ -12,9 +12,21 @@ import '../../../core/theme/optical_tokens.dart';
 /// Drag previews stay within the wheel. Only a finished gesture writes
 /// to Android, so an interrupted drag leaves the saved palette untouched.
 class AccentWheel extends StatefulWidget {
-  const AccentWheel({super.key, required this.color, required this.onCommit});
+  const AccentWheel({
+    super.key,
+    required this.color,
+    required this.onCommit,
+    this.keyPrefix = 'accent',
+    this.semanticsLabel = '强调色色相',
+    this.minLightness = .30,
+    this.maxLightness = .78,
+  });
   final Color color;
   final ValueChanged<Color> onCommit;
+  final String keyPrefix;
+  final String semanticsLabel;
+  final double minLightness;
+  final double maxLightness;
 
   @override
   State<AccentWheel> createState() => _AccentWheelState();
@@ -38,13 +50,13 @@ class _AccentWheelState extends State<AccentWheel> {
     mainAxisSize: MainAxisSize.min,
     children: [
       GlassStepButton(
-        key: const ValueKey('accent_hue_down'),
+        key: ValueKey('${widget.keyPrefix}_hue_down'),
         tooltip: '色相减少 5 度',
         onPressed: () => _adjust(-_step),
         icon: const Icon(Icons.remove_rounded),
       ),
       GlassStepButton(
-        key: const ValueKey('accent_hue_up'),
+        key: ValueKey('${widget.keyPrefix}_hue_up'),
         tooltip: '色相增加 5 度',
         onPressed: () => _adjust(_step),
         icon: const Icon(Icons.add_rounded),
@@ -102,7 +114,7 @@ class _AccentWheelState extends State<AccentWheel> {
       1,
       hue % 360,
       hsl.saturation < .05 ? .62 : hsl.saturation,
-      hsl.lightness.clamp(.30, .78),
+      hsl.lightness.clamp(widget.minLightness, widget.maxLightness),
     ).toColor();
   }
 
@@ -132,8 +144,8 @@ class _AccentWheelState extends State<AccentWheel> {
     final hex =
         '#${(color.toARGB32() & 0xffffff).toRadixString(16).padLeft(6, '0').toUpperCase()}';
     final wheel = Semantics(
-      key: const ValueKey('accent_wheel'),
-      label: '强调色色相',
+      key: ValueKey('${widget.keyPrefix}_wheel'),
+      label: widget.semanticsLabel,
       value: '$value，$hex',
       slider: true,
       excludeSemantics: true,
@@ -256,7 +268,7 @@ class _AccentWheelState extends State<AccentWheel> {
         const SizedBox(height: 4),
         Text(
           hex,
-          key: const ValueKey('accent_wheel_hex'),
+          key: ValueKey('${widget.keyPrefix}_wheel_hex'),
           style: type.titleMedium?.copyWith(
             color: OpticalThemeData.legibleOn(color, theme.surface),
           ),

@@ -1,4 +1,4 @@
-import 'dart:async' show scheduleMicrotask;
+import 'dart:async' show Timer, scheduleMicrotask;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -59,6 +59,9 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   bool _savingTerminalPrompt = false;
   String? _statusMessage;
   bool _statusIsError = false;
+  String? _toastMessage;
+  bool _toastIsError = false;
+  Timer? _toastTimer;
 
   @override
   void initState() {
@@ -68,6 +71,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
 
   @override
   void dispose() {
+    _toastTimer?.cancel();
     _hexController.dispose();
     _glowHexController.dispose();
     _terminalFgHexController.dispose();
@@ -79,6 +83,18 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     setState(() {
       _statusMessage = message;
       _statusIsError = isError;
+    });
+  }
+
+  void _showBubbleToast(String message, {bool isError = false}) {
+    _toastTimer?.cancel();
+    setState(() {
+      _toastMessage = message;
+      _toastIsError = isError;
+    });
+    _toastTimer = Timer(const Duration(milliseconds: 1800), () {
+      if (!mounted) return;
+      setState(() => _toastMessage = null);
     });
   }
 
@@ -172,7 +188,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     if (saved != null && mounted) {
       await widget.viewModel.saveCustomSlot(saved, applyImmediately: true);
       if (mounted) {
-        _setFeedback('已保存并启用「${saved.name}」');
+        _showBubbleToast('已保存并启用「${saved.name}」');
       }
     }
   }
@@ -276,6 +292,59 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                     ],
                   ),
                 ),
+                if (_toastMessage != null)
+                  Positioned(
+                    left: 20,
+                    right: 20,
+                    bottom: 24,
+                    child: SafeArea(
+                      top: false,
+                      child: IgnorePointer(
+                        child: Center(
+                          child: Semantics(
+                            container: true,
+                            liveRegion: true,
+                            child: Container(
+                              key: const ValueKey('theme_studio_bubble_toast'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _toastIsError
+                                    ? theme.statusError
+                                    : theme.surfaceRaised.withValues(
+                                        alpha: 0.96,
+                                      ),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: _toastIsError
+                                      ? theme.statusError
+                                      : theme.primary.withValues(alpha: 0.45),
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.28),
+                                    blurRadius: 16,
+                                    offset: const Offset(0, 6),
+                                  ),
+                                ],
+                              ),
+                              child: _StudioLabel(
+                                _toastMessage!,
+                                style: (styles) => styles.bodySmall?.copyWith(
+                                  color: _toastIsError
+                                      ? Colors.white
+                                      : theme.text,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -553,7 +622,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     if (!mounted) return;
     setState(() => _savingGlow = false);
     if (saved) _glowHexController.clear();
-    _setFeedback(
+    _showBubbleToast(
       saved
           ? argb == null
                 ? '遥测发光色已恢复跟随主题强调色'
@@ -573,11 +642,11 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     if (!mounted) return;
     setState(() => _savingTerminalFg = false);
     if (saved) _terminalFgHexController.clear();
-    _setFeedback(
+    _showBubbleToast(
       saved
           ? argb == null
                 ? '终端命令行字体颜色已恢复跟随主题'
-                : '已应用终端字体颜色 ${_glowHex(argb)}（仅影响终端）'
+                : '已应用终端字体颜色 ${_glowHex(argb)}'
           : '终端字体颜色未保存，请重试',
       isError: !saved,
     );
@@ -590,11 +659,11 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     if (!mounted) return;
     setState(() => _savingTerminalPrompt = false);
     if (saved) _terminalPromptHexController.clear();
-    _setFeedback(
+    _showBubbleToast(
       saved
           ? argb == null
                 ? '终端提示符符号颜色已恢复跟随主题'
-                : '已应用终端符号颜色 ${_glowHex(argb)}（仅影响终端）'
+                : '已应用终端符号颜色 ${_glowHex(argb)}'
           : '终端符号颜色未保存，请重试',
       isError: !saved,
     );
@@ -636,7 +705,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     void applyFgHex() {
       final input = _terminalFgHexController.text.trim();
       if (!RegExp(r'^#?[0-9A-Fa-f]{6}$').hasMatch(input)) {
-        _setFeedback('请输入 6 位十六进制颜色，例如 #50FA7B', isError: true);
+        _showBubbleToast('请输入 6 位十六进制颜色，例如 #50FA7B', isError: true);
         return;
       }
       _saveTerminalFg(
@@ -647,7 +716,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     void applyPromptHex() {
       final input = _terminalPromptHexController.text.trim();
       if (!RegExp(r'^#?[0-9A-Fa-f]{6}$').hasMatch(input)) {
-        _setFeedback('请输入 6 位十六进制颜色，例如 #FF79C6', isError: true);
+        _showBubbleToast('请输入 6 位十六进制颜色，例如 #FF79C6', isError: true);
         return;
       }
       _saveTerminalPrompt(
@@ -732,6 +801,15 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
               color: theme.text,
               fontWeight: FontWeight.w600,
             ),
+          ),
+          AccentWheel(
+            color: fgOverride == null ? termFg : Color(fgOverride),
+            keyPrefix: 'terminal_fg',
+            semanticsLabel: '终端字体色相',
+            onCommit: (color) {
+              _terminalFgHexController.clear();
+              _saveTerminalFg(color.toARGB32());
+            },
           ),
           Wrap(
             spacing: 6,
@@ -820,6 +898,15 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
               color: theme.text,
               fontWeight: FontWeight.w600,
             ),
+          ),
+          AccentWheel(
+            color: promptOverride == null ? symbolColor : Color(promptOverride),
+            keyPrefix: 'terminal_prompt',
+            semanticsLabel: '终端符号色相',
+            onCommit: (color) {
+              _terminalPromptHexController.clear();
+              _saveTerminalPrompt(color.toARGB32());
+            },
           ),
           Wrap(
             spacing: 6,
@@ -912,7 +999,7 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
     void applyHex() {
       final input = _glowHexController.text.trim();
       if (!RegExp(r'^#?[0-9A-Fa-f]{6}$').hasMatch(input)) {
-        _setFeedback('请输入 6 位十六进制颜色，例如 #9B87C4', isError: true);
+        _showBubbleToast('请输入 6 位十六进制颜色，例如 #9B87C4', isError: true);
         return;
       }
       _saveGlow(0xFF000000 | int.parse(input.replaceFirst('#', ''), radix: 16));
@@ -941,6 +1028,15 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
             label: '遥测发光色预览',
             fraction: .58,
             color: theme.telemetryGlow,
+          ),
+          AccentWheel(
+            color: argb == null ? theme.accent : Color(argb),
+            keyPrefix: 'telemetry_glow',
+            semanticsLabel: '遥测发光色色相',
+            onCommit: (color) {
+              _glowHexController.clear();
+              _saveGlow(color.toARGB32());
+            },
           ),
           Wrap(
             spacing: 6,
@@ -1139,9 +1235,9 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
                         final parsed = int.tryParse(raw, radix: 16);
                         if (raw.length == 6 && parsed != null) {
                           vm.setCustomAccent(0xFF000000 | parsed);
-                          _setFeedback('已应用自定义强调色 #${raw.toUpperCase()}');
+                          _showBubbleToast('已应用自定义强调色 #${raw.toUpperCase()}');
                         } else {
-                          _setFeedback(
+                          _showBubbleToast(
                             '请输入 6 位十六进制颜色，例如 #9B87C4',
                             isError: true,
                           );
