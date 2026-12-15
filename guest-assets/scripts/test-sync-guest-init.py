@@ -237,6 +237,25 @@ class GuestInitCliTest(unittest.TestCase):
                 self.assertEqual(self.snapshot_tree(), before)
             drifted_target.write_bytes(original_bytes)
 
+    def test_uml_migration_unmasks_console_and_skips_blocking_firstboot(self):
+        init_text = self.canonical.read_text(encoding="utf-8")
+        # install_serial_autologin_getty must remove any pre-existing symlink before writing the unit.
+        getty_fn = init_text.split("install_serial_autologin_getty() {", 1)[1].split("\n}\n", 1)[0]
+        rm_pos = getty_fn.index('rm -f "$console_units/orchestella-console.service"')
+        cat_pos = getty_fn.index('cat > "$console_units/orchestella-console.service"')
+        self.assertLess(rm_pos, cat_pos)
+        # adopt_uml_full_root_for_qemu must NOT mask orchestella-console.service to /dev/null.
+        adopt_fn = init_text.split("adopt_uml_full_root_for_qemu() {", 1)[1].split("\n}\n", 1)[0]
+        mask_loop = adopt_fn.split("for uml_unit in", 1)[1].split("done", 1)[0]
+        self.assertNotIn("orchestella-console.service", mask_loop)
+        self.assertIn("orchestella-uml-network.service", mask_loop)
+        self.assertIn('rm -f "$target_root/etc/systemd/system/multi-user.target.wants/orchestella-console.service"', adopt_fn)
+        self.assertIn('sed \'s/^runtime=uml$/runtime=qemu/\'', adopt_fn)
+        # Migrated UML full-profile roots must skip blocking orchestella-firstboot.service.
+        firstboot_fn = init_text.split("install_guest_firstboot_service() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("migrated_from=uml-full-smp-arm64", firstboot_fn)
+        self.assertIn('rm -f "$target_root/etc/systemd/system/multi-user.target.wants/orchestella-firstboot.service"', firstboot_fn)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

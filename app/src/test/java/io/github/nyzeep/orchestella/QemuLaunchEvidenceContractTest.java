@@ -208,6 +208,50 @@ public final class QemuLaunchEvidenceContractTest {
         recorder.onProvisioningComplete("11111111-1111-1111-1111-111111111111", 1);
     }
 
+    @Test
+    public void migratedUmlFullExt4InstanceUnlocksCredentialsOnlyAndPendingFlag() throws Exception {
+        java.nio.file.Path storeDir = temporaryFolder.newFolder("migrated-instances").toPath();
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller =
+                new InstanceLifecycle.Controller(store, Clock.systemUTC());
+        java.nio.file.Path srcVol = temporaryFolder.newFile("uml-full.raw").toPath();
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(srcVol.toFile(), "rw")) {
+            raf.setLength(256L * 1024L);
+            raf.seek(1080L);
+            raf.write(new byte[]{0x53, (byte) 0xEF});
+        }
+        InstanceLifecycle.Instance umlSrc = controller.create(
+                new InstanceLifecycle.DistroReference("ubuntu", "24.04"),
+                srcVol,
+                io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig.defaultConfig(),
+                new io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig(
+                        "ubuntu", "secret-pass-123", true, "uml-ubuntu"),
+                io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        io.github.nyzeep.orchestella.runtime.contract.StorageContract.RootVolumeFormat.RAW_SPARSE),
+                "full-smp-arm64");
+        java.io.ByteArrayOutputStream zipOut = new java.io.ByteArrayOutputStream();
+        io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.exportToArchive(
+                umlSrc, zipOut, Clock.systemUTC());
+        java.nio.file.Path dstVol = storeDir.resolve("migrated-ubuntu.raw");
+        InstanceLifecycle.Instance migrated = controller.importFromArchiveWithOptions(
+                new java.io.ByteArrayInputStream(zipOut.toByteArray()),
+                dstVol,
+                io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.ImportOptions.of(
+                        null, true, null, 0L));
+
+        assertEquals(
+                LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                QemuLaunchEvidence.credentialsOnlyOutcome(
+                        storeDir, migrated.id(), "ubuntu-base-24.04.5-base-arm64.tar.gz"));
+        assertTrue(QemuLaunchEvidence.isPendingUmlFullMigration(storeDir, migrated.id()));
+
+        PersistentTerminalSessionPool.ProvisioningListener recorder =
+                QemuLaunchEvidence.provisioningRecorder(controller, migrated.id(), OTHER_SHA256);
+        recorder.onProvisioningComplete(migrated.id(), 1);
+        assertFalse(QemuLaunchEvidence.isPendingUmlFullMigration(storeDir, migrated.id()));
+    }
+
     private InstanceLifecycle.FileStore newStore() throws IOException {
         return new InstanceLifecycle.FileStore(temporaryFolder.newFolder("instances").toPath());
     }

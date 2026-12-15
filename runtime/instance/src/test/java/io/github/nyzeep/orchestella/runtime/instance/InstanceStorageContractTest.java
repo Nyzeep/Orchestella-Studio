@@ -55,6 +55,7 @@ public final class InstanceStorageContractTest {
         rejectsUnknownStrategyUnrecognizedFormatAndVolumeConflictsOnImportAndResize(testDirectory);
         rejectsTruncatedMetadataJsonArchiveWithoutLeavingFiles(testDirectory);
         roundTripsKernelProfileThroughSafArchive(testDirectory);
+        inspectsSparseMigrationCancelAndDuplicateCandidates(testDirectory);
 
         System.out.println("INSTANCE_STORAGE_CONTRACT_TEST_OK");
     }
@@ -867,6 +868,135 @@ public final class InstanceStorageContractTest {
             });
         }
         Files.createDirectories(directory);
+    }
+
+    private static void inspectsSparseMigrationCancelAndDuplicateCandidates(Path testDirectory) throws Exception {
+        Path caseDir = testDirectory.resolve("sparse-migration-test");
+        Files.createDirectories(caseDir);
+        InstanceLifecycle.FileStore srcStore = new InstanceLifecycle.FileStore(caseDir.resolve("src-meta"));
+        InstanceLifecycle.Controller srcCtrl = new InstanceLifecycle.Controller(srcStore, CLOCK);
+
+        // 1. Create a 2 MiB sparse ext4-magic volume simulating a UML full-smp-arm64 Ubuntu 24.04 instance.
+        Path ext4Vol = caseDir.resolve("uml-full-ubuntu.raw");
+        try (RandomAccessFile raf = new RandomAccessFile(ext4Vol.toFile(), "rw")) {
+            raf.setLength(2L * 1024L * 1024L);
+            raf.seek(1080L);
+            raf.write(new byte[]{0x53, (byte) 0xEF}); // ext4 superblock magic
+            raf.seek(1024L * 1024L);
+            raf.write("USER_DATA_PRESERVED".getBytes(StandardCharsets.UTF_8));
+        }
+        assertTrue(InstanceStorageManager.hasExt4Superblock(ext4Vol), "ext4 magic detected");
+        assertFalse(InstanceStorageManager.hasEmptyV2CreationMarker(ext4Vol), "not empty v2");
+
+        InstanceLifecycle.Instance umlFull = srcCtrl.create(
+                new InstanceLifecycle.DistroReference("ubuntu", "24.04"),
+                ext4Vol,
+                VmHardwareConfig.defaultConfig(),
+                new InstanceUserConfig("ubuntu", "secret-pass-123", true, "uml-host"),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE),
+                "full-smp-arm64");
+
+        Path zipPath = caseDir.resolve("uml-full-backup.zip");
+        StorageContract.InstanceExportMetadata exported;
+        try (java.io.OutputStream out = Files.newOutputStream(zipPath)) {
+            exported = InstanceStorageManager.exportToArchive(umlFull, out, CLOCK);
+        }
+        assertTrue(InstanceStorageManager.isUmlFullProfileArchive(exported), "detected UML full archive");
+
+        // 2. O(1) Central Directory inspection matches streaming inspection.
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                zipPath, java.nio.file.StandardOpenOption.READ)) {
+            StorageContract.InstanceExportMetadata inspected = InstanceStorageManager.inspectArchiveMetadata(ch);
+            assertEquals(umlFull.id(), inspected.instanceId(), "seek inspected id");
+            assertEquals("full-smp-arm64", inspected.kernelProfile(), "seek inspected profile");
+            assertEquals(exported.sha256RootVolume(), inspected.sha256RootVolume(), "seek inspected sha256");
+        }
+
+        // 3. Cancellation during import fails cleanly and leaves no temp/target volume.
+        InstanceLifecycle.FileStore dstStore = new InstanceLifecycle.FileStore(caseDir.resolve("dst-meta"));
+        InstanceLifecycle.Controller dstCtrl = new InstanceLifecycle.Controller(dstStore, CLOCK);
+        Path cancelledTarget = caseDir.resolve("cancelled.raw");
+        assertThrows(IOException.class, () -> {
+            try (java.io.InputStream in = Files.newInputStream(zipPath)) {
+                dstCtrl.importFromArchiveWithOptions(
+                        in,
+                        cancelledTarget,
+                        InstanceStorageManager.ImportOptions.of(null, true, () -> true, 0L));
+            }
+        }, "cancelled import throws IOException");
+        assertFalse(Files.exists(cancelledTarget), "cancelled import leaves no target volume");
+
+        // 4. Default import NEVER silently downgrades full-smp-arm64.
+        Path rawKeepTarget = caseDir.resolve("raw-keep.raw");
+        InstanceLifecycle.Instance keptRaw;
+        try (java.io.InputStream in = Files.newInputStream(zipPath)) {
+            keptRaw = dstCtrl.importFromArchive(in, rawKeepTarget);
+        }
+        assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                keptRaw.executionIdentity().strategy().strategy(), "default keeps UML");
+        assertEquals("full-smp-arm64", keptRaw.kernelProfile(), "default keeps full-smp-arm64");
+        assertEquals(2L * 1024L * 1024L, Files.size(rawKeepTarget), "sparse length preserved");
+        assertEquals(exported.sha256RootVolume(), StorageContract.sha256Hex(Files.readAllBytes(rawKeepTarget)),
+                "sparse import preserves exact bytes & SHA-256");
+
+        // 5. Duplicate candidate detection finds already-imported archive.
+        InstanceLifecycle.Instance dup = InstanceStorageManager.findDuplicateImportCandidate(dstStore, exported);
+        assertEquals(keptRaw.id(), dup != null ? dup.id() : null, "duplicate import detected");
+
+        // 6. Explicit opt-in migration converts to QEMU and sets pending ext4 adoption metadata.
+        Path migratedTarget = caseDir.resolve("migrated-qemu.raw");
+        InstanceLifecycle.Instance migrated;
+        try (java.io.InputStream in = Files.newInputStream(zipPath)) {
+            migrated = dstCtrl.importFromArchiveWithOptions(
+                    in,
+                    migratedTarget,
+                    InstanceStorageManager.ImportOptions.of(null, true, null, 0L));
+        }
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                migrated.executionIdentity().strategy().strategy(), "migrated strategy is QEMU");
+        assertEquals(null, migrated.kernelProfile(), "migrated kernelProfile cleared");
+        assertEquals(InstanceStorageManager.MIGRATION_SOURCE_UML_FULL,
+                migrated.extraMetadata().get(InstanceStorageManager.META_MIGRATION_SOURCE), "migration source recorded");
+        assertEquals(InstanceStorageManager.MIGRATION_PENDING_UML_FULL_TO_QEMU,
+                migrated.extraMetadata().get(InstanceStorageManager.META_MIGRATION_PENDING), "migration pending set");
+        InstanceLifecycle.Instance cleared = dstCtrl.clearPendingMigration(migrated.id());
+        assertEquals(null, cleared.extraMetadata().get(InstanceStorageManager.META_MIGRATION_PENDING), "pending cleared");
+        assertEquals(InstanceStorageManager.MIGRATION_SOURCE_UML_FULL,
+                cleared.extraMetadata().get(InstanceStorageManager.META_MIGRATION_SOURCE), "audit source preserved");
+
+        // 7. Unprovisioned EMPTY_V2_MARKER full-smp-arm64 archive migrates to clean reprovision path.
+        Path emptyV2Vol = caseDir.resolve("uml-empty-v2.raw");
+        try (RandomAccessFile raf = new RandomAccessFile(emptyV2Vol.toFile(), "rw")) {
+            raf.setLength(1024L * 1024L);
+            raf.seek(0L);
+            raf.write("ORCHESTELLA_EMPTY_ROOT_VOLUME_V2".getBytes(StandardCharsets.US_ASCII));
+        }
+        assertTrue(InstanceStorageManager.hasEmptyV2CreationMarker(emptyV2Vol), "empty v2 marker detected");
+        InstanceLifecycle.Instance emptyInst = srcCtrl.create(
+                new InstanceLifecycle.DistroReference("ubuntu", "24.04"),
+                emptyV2Vol,
+                VmHardwareConfig.defaultConfig(),
+                new InstanceUserConfig("ubuntu", "secret-pass-123", true, "uml-empty"),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE),
+                "full-smp-arm64");
+        ByteArrayOutputStream emptyZip = new ByteArrayOutputStream();
+        InstanceStorageManager.exportToArchive(emptyInst, emptyZip, CLOCK);
+        Path emptyMigTarget = caseDir.resolve("migrated-empty.raw");
+        InstanceLifecycle.Instance emptyMig = dstCtrl.importFromArchiveWithOptions(
+                new ByteArrayInputStream(emptyZip.toByteArray()),
+                emptyMigTarget,
+                InstanceStorageManager.ImportOptions.of(null, true, null, 0L));
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                emptyMig.executionIdentity().strategy().strategy(), "empty v2 migrated to QEMU");
+        assertEquals(null, emptyMig.extraMetadata().get(InstanceStorageManager.META_MIGRATION_PENDING),
+                "empty v2 does not set ext4 adoption pending");
+        assertEquals("empty-v2-reprovision",
+                emptyMig.extraMetadata().get(InstanceStorageManager.META_MIGRATION_VOLUME_STATE),
+                "empty v2 marked for reprovision");
     }
 
     private static void assertEquals(Object expected, Object actual, String message) {

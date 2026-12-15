@@ -272,6 +272,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, R.string.config_export_success, Toast.LENGTH_SHORT).show()
                     }
                 } catch (e: Exception) {
+                    runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, destUri) }
                     // 异常详情只进日志，不进用户文案（voice.md §5）。
                     android.util.Log.w("MainActivity", "backup export failed", e)
                     runOnUiThread {
@@ -295,7 +296,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val adapter = AndroidSafImportAdapter(this, Clock.systemUTC())
                     val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
-                    val storageDir = filesDir.toPath().resolve("instances")
+                    val storageDir = filesDir.toPath().resolve("root-volumes")
                     val imported = adapter.importArchiveToStorage(srcUri, storageDir, controller)
                     runOnUiThread {
                         setCreateStatusLine("")

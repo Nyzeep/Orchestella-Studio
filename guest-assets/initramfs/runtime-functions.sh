@@ -307,6 +307,13 @@ exec /usr/lib/orchestella/busybox sh /usr/sbin/orchestella-guest-provision "$@"
 EOF
         chmod 0755 "$target_root/opt/orchestella/firstboot.sh"
     fi
+    if grep -Fqx 'migrated_from=uml-full-smp-arm64' "$target_root/var/lib/droidlayer/provisioned-v1" 2>/dev/null; then
+        # Migrated UML full-profile roots are already user-provisioned Linux systems; never block
+        # multi-user.target on a fresh apt baseline install or mutate user-installed packages.
+        rm -f "$target_root/etc/systemd/system/multi-user.target.wants/orchestella-firstboot.service" \
+            "$target_root/etc/systemd/system/orchestella-firstboot.service" 2>/dev/null || true
+        return 0
+    fi
     if is_alpine_root "$target_root"; then
         install_alpine_native_services "$target_root"
         # The bootstrap has to install OpenRC before these services can be started.
@@ -516,4 +523,90 @@ install_native_guest_runtime() {
         printf 'native-init-missing-or-invalid\n' > "$target_root/var/lib/orchestella/provision/init-repair-needed"
         log 'ORCHESTELLA_GUEST_RECOVERY reason=native-init-missing-or-invalid baseline=not-ready'
     fi
+}
+is_uml_full_migratable_root() {
+    target_root="$1"
+    is_systemd_root "$target_root" || return 1
+    [ -f "$target_root/etc/os-release" ] || [ -f "$target_root/usr/lib/os-release" ] || return 1
+    [ -f "$target_root/etc/systemd/system/orchestella-uml-network.service" ] \
+        || [ -f "$target_root/usr/lib/orchestella/uml-network.sh" ] \
+        || [ -f "$target_root/etc/orchestella/login-shell.sh" ] \
+        || grep -Fqx 'runtime=uml' "$target_root/var/lib/orchestella/provision/state" 2>/dev/null
+}
+adopt_uml_full_root_for_qemu() {
+    target_root="$1"
+    input_dir="$2"
+    token_path="$input_dir/bridge.token"
+    [ -f "$token_path" ] || fail uml-migration-token-missing
+    token="$(tr -d '\r\n' < "$token_path")"
+    [ "${#token}" -eq 64 ] || fail uml-migration-token-format
+    case "$token" in *[!0-9a-f]*) fail uml-migration-token-format ;; esac
+    mkdir -p "$target_root/etc/droidlayer" || fail uml-migration-token-dir
+    chmod 0700 "$target_root/etc/droidlayer"
+    umask 077
+    printf '%s\n' "$token" > "$target_root/etc/droidlayer/bridge.token" || fail uml-migration-token-write
+    chmod 0600 "$target_root/etc/droidlayer/bridge.token"
+    unset token
+    umask 022
+    # Neutralize only UML-exclusive conflicting units so QEMU networking, guest agent,
+    # and serial console own boot without modifying user data, packages, or credentials.
+    # Remove (do not mask) UML's orchestella-console.service so install_serial_autologin_getty
+    # writes a regular QEMU ttyAMA0 autologin unit instead of writing into /dev/null.
+    rm -f "$target_root/etc/systemd/system/multi-user.target.wants/orchestella-console.service" \
+        "$target_root/etc/systemd/system/sysinit.target.wants/orchestella-console.service" \
+        "$target_root/etc/systemd/system/basic.target.wants/orchestella-console.service" \
+        "$target_root/etc/systemd/system/getty.target.wants/orchestella-console.service" \
+        "$target_root/etc/systemd/system/orchestella-console.service" 2>/dev/null || true
+    for uml_unit in \
+        orchestella-uml-network.service \
+        orchestella-uml-creds.service \
+        orchestella-guest-agent.service \
+        orchestella-systemd-ready.service; do
+        rm -f "$target_root/etc/systemd/system/multi-user.target.wants/$uml_unit" \
+            "$target_root/etc/systemd/system/sysinit.target.wants/$uml_unit" \
+            "$target_root/etc/systemd/system/basic.target.wants/$uml_unit" 2>/dev/null || true
+        ln -sf /dev/null "$target_root/etc/systemd/system/$uml_unit" 2>/dev/null || true
+    done
+    mkdir -p "$target_root/var/lib/orchestella/provision"
+    if [ -f "$target_root/var/lib/orchestella/provision/state" ] && [ ! -L "$target_root/var/lib/orchestella/provision/state" ]; then
+        if grep -Fqx 'runtime=uml' "$target_root/var/lib/orchestella/provision/state" 2>/dev/null; then
+            sed 's/^runtime=uml$/runtime=qemu/' "$target_root/var/lib/orchestella/provision/state" \
+                > "$target_root/var/lib/orchestella/provision/state.tmp" \
+                && mv "$target_root/var/lib/orchestella/provision/state.tmp" "$target_root/var/lib/orchestella/provision/state" \
+                || rm -f "$target_root/var/lib/orchestella/provision/state.tmp"
+        fi
+    elif [ ! -e "$target_root/var/lib/orchestella/provision/state" ]; then
+        printf 'version=2\nstatus=ready\nruntime=qemu\nmigrated_from=uml-full-smp-arm64\n' \
+            > "$target_root/var/lib/orchestella/provision/state.tmp" \
+            && mv "$target_root/var/lib/orchestella/provision/state.tmp" "$target_root/var/lib/orchestella/provision/state" \
+            || rm -f "$target_root/var/lib/orchestella/provision/state.tmp"
+    fi
+    rm -f "$target_root/etc/systemd/network/"*vec0*.network 2>/dev/null || true
+    if [ -L "$target_root/etc/resolv.conf" ]; then
+        resolv_target="$(readlink "$target_root/etc/resolv.conf" 2>/dev/null || true)"
+        case "$resolv_target" in
+            *orchestella-resolv.conf*|*/run/systemd/resolve/*)
+                rm -f "$target_root/etc/resolv.conf" 2>/dev/null || true
+                ;;
+        esac
+    fi
+    if is_official_debian_systemd_init "$target_root"; then
+        debian_eth0="$target_root/etc/systemd/network/eth0.network"
+        if [ ! -f "$debian_eth0" ] || [ -L "$debian_eth0" ] || \
+                [ "$(sha256sum "$debian_eth0" 2>/dev/null | cut -d ' ' -f 1)" != d699b45565285bba9feee02a786f68581e8134153aa63a955585779b96fa3eda ]; then
+            configure_systemd_network_dhcp "$target_root"
+        fi
+    fi
+    stage_pending_guest_credentials "$target_root" "$input_dir"
+    stage_guest_package_repositories "$target_root" "$input_dir"
+    distro_tag="$(sed -n 's/^ID=//p' "$target_root/etc/os-release" 2>/dev/null | tr -d '\"\047' | head -n 1)"
+    [ -n "$distro_tag" ] || distro_tag=linux
+    mkdir -p "$target_root/var/lib/droidlayer" || fail uml-migration-marker-dir
+    printf 'provisioning_version=1\nassembly_version=2\nmigrated_from=uml-full-smp-arm64\ndistro=%s\n' \
+        "$distro_tag" > "$target_root/var/lib/droidlayer/provisioned-v1.tmp" || fail uml-migration-marker-write
+    mv "$target_root/var/lib/droidlayer/provisioned-v1.tmp" \
+        "$target_root/var/lib/droidlayer/provisioned-v1" || fail uml-migration-marker-commit
+    sync
+    log "ORCHESTELLA_UML_MIGRATION phase=adopted source=full-smp-arm64 target=qemu distro=$distro_tag data=preserved"
+    log "DROIDLAYER_PROVISIONING_COMPLETE version=1 distro=$distro_tag phase=rootfs runtime=pending"
 }

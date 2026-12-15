@@ -9,7 +9,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -21,7 +26,11 @@ import java.time.Clock;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
@@ -36,6 +45,54 @@ public final class InstanceStorageManager {
     private static final long MAX_METADATA_ENTRY_BYTES = 1024L * 1024L;
     /** Upper bound for the SHA256SUMS entry; real manifests are a few hundred bytes. */
     private static final long MAX_CHECKSUMS_ENTRY_BYTES = 64L * 1024L;
+    /** Minimum usable free space margin required before streaming an archive import. */
+    public static final long DEFAULT_IMPORT_FREE_MARGIN_BYTES = 64L * 1024L * 1024L;
+    /** Preserved audit/handoff keys in Instance extraMetadata (schema v1 compatible). */
+    public static final String META_IMPORT_SOURCE_INSTANCE_ID = "import.sourceInstanceId";
+    public static final String META_IMPORT_SOURCE_VOLUME_SHA256 = "import.sourceVolumeSha256";
+    public static final String META_MIGRATION_SOURCE = "migration.source";
+    public static final String META_MIGRATION_PENDING = "migration.pending";
+    public static final String META_MIGRATION_VOLUME_STATE = "migration.volumeState";
+    public static final String MIGRATION_SOURCE_UML_FULL = "uml-full-smp-arm64";
+    public static final String MIGRATION_PENDING_UML_FULL_TO_QEMU = "uml-full-to-qemu";
+    private static final String EMPTY_V2_SIGNATURE = "ORCHESTELLA_EMPTY_ROOT_VOLUME_V2";
+
+    /** Explicit caller-controlled import options; migration is strictly opt-in. */
+    public static final class ImportOptions {
+        private final String targetInstanceId;
+        private final boolean migrateUmlFullToQemu;
+        private final BooleanSupplier cancelled;
+        private final long minimumFreeMarginBytes;
+
+        private ImportOptions(
+                String targetInstanceId,
+                boolean migrateUmlFullToQemu,
+                BooleanSupplier cancelled,
+                long minimumFreeMarginBytes) {
+            this.targetInstanceId = targetInstanceId;
+            this.migrateUmlFullToQemu = migrateUmlFullToQemu;
+            this.cancelled = cancelled != null ? cancelled : () -> false;
+            this.minimumFreeMarginBytes = Math.max(0L, minimumFreeMarginBytes);
+        }
+
+        public static ImportOptions defaults() {
+            return new ImportOptions(null, false, null, DEFAULT_IMPORT_FREE_MARGIN_BYTES);
+        }
+
+        public static ImportOptions of(
+                String targetInstanceId,
+                boolean migrateUmlFullToQemu,
+                BooleanSupplier cancelled,
+                long minimumFreeMarginBytes) {
+            return new ImportOptions(
+                    targetInstanceId, migrateUmlFullToQemu, cancelled, minimumFreeMarginBytes);
+        }
+
+        public String targetInstanceId() { return targetInstanceId; }
+        public boolean migrateUmlFullToQemu() { return migrateUmlFullToQemu; }
+        public BooleanSupplier cancelled() { return cancelled; }
+        public long minimumFreeMarginBytes() { return minimumFreeMarginBytes; }
+    }
 
     private InstanceStorageManager() {}
 
@@ -233,9 +290,18 @@ public final class InstanceStorageManager {
             InstanceLifecycle.Instance instance,
             OutputStream destinationStream,
             Clock clock) throws IOException {
+        return exportToArchive(instance, destinationStream, clock, null);
+    }
+
+    public static StorageContract.InstanceExportMetadata exportToArchive(
+            InstanceLifecycle.Instance instance,
+            OutputStream destinationStream,
+            Clock clock,
+            BooleanSupplier cancelled) throws IOException {
         Objects.requireNonNull(instance, "instance");
         Objects.requireNonNull(destinationStream, "destinationStream");
         Objects.requireNonNull(clock, "clock");
+        BooleanSupplier cancelCheck = cancelled != null ? cancelled : () -> false;
 
         requireExportable(instance);
 
@@ -256,6 +322,9 @@ public final class InstanceStorageManager {
         try (InputStream in = Files.newInputStream(volumePath)) {
             int read;
             while ((read = in.read(buffer)) != -1) {
+                if (cancelCheck.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("archive export cancelled");
+                }
                 volumeDigest.update(buffer, 0, read);
                 zip.write(buffer, 0, read);
             }
@@ -439,7 +508,7 @@ public final class InstanceStorageManager {
             Path targetRootVolume,
             InstanceLifecycle.Store store,
             Clock clock) throws IOException {
-        return importFromArchive(archiveInputStream, targetRootVolume, null, store, clock);
+        return importFromArchiveWithOptions(archiveInputStream, targetRootVolume, ImportOptions.defaults(), store, clock);
     }
 
     /**
@@ -451,27 +520,51 @@ public final class InstanceStorageManager {
             String targetInstanceId,
             InstanceLifecycle.Store store,
             Clock clock) throws IOException {
+        return importFromArchiveWithOptions(
+                archiveInputStream,
+                targetRootVolume,
+                ImportOptions.of(targetInstanceId, false, null, DEFAULT_IMPORT_FREE_MARGIN_BYTES),
+                store,
+                clock);
+    }
+
+    /**
+     * Imports an instance archive with explicit options: sparse hole-preserving writes,
+     * usable-space preflight, cooperative cancellation, and opt-in UML full-profile to QEMU
+     * migration (never silent).
+     */
+    public static InstanceLifecycle.Instance importFromArchiveWithOptions(
+            InputStream archiveInputStream,
+            Path targetRootVolume,
+            ImportOptions options,
+            InstanceLifecycle.Store store,
+            Clock clock) throws IOException {
         Objects.requireNonNull(archiveInputStream, "archiveInputStream");
         Objects.requireNonNull(targetRootVolume, "targetRootVolume");
         Objects.requireNonNull(store, "store");
         Objects.requireNonNull(clock, "clock");
+        ImportOptions effectiveOptions = options != null ? options : ImportOptions.defaults();
 
         rejectExistingTarget(targetRootVolume);
+        String targetInstanceId = effectiveOptions.targetInstanceId();
         String instanceId = (targetInstanceId != null && !targetInstanceId.trim().isEmpty())
                 ? targetInstanceId.trim()
                 : UUID.randomUUID().toString();
         requireCanonicalInstanceId(instanceId);
         requireNoExistingInstance(store, instanceId);
 
-        if (targetRootVolume.getParent() != null) {
-            Files.createDirectories(targetRootVolume.getParent());
+        Path parentDir = targetRootVolume.toAbsolutePath().getParent();
+        if (parentDir != null) {
+            Files.createDirectories(parentDir);
+            requireMinimumFreeSpace(parentDir, effectiveOptions.minimumFreeMarginBytes());
         }
 
         Path tempVolume = targetRootVolume.resolveSibling(
                 targetRootVolume.getFileName().toString() + ".import.tmp." + System.nanoTime());
 
         try {
-            ParsedArchive archive = readArchive(archiveInputStream, tempVolume);
+            ParsedArchive archive = readArchive(
+                    archiveInputStream, tempVolume, effectiveOptions.cancelled());
 
             StorageContract.ChecksumManifest manifest;
             try {
@@ -507,8 +600,9 @@ public final class InstanceStorageManager {
             // metadata or unrecognized/conflicting execution & volume formats cannot leave a stray
             // root volume behind.
             validateImportContract(tempVolume, metadata.executionIdentity());
-            InstanceLifecycle.Instance instance =
-                    restoredInstance(instanceId, targetRootVolume, metadata, clock);
+            InstanceLifecycle.Instance instance = restoredInstance(
+                    instanceId, targetRootVolume, tempVolume, metadata,
+                    effectiveOptions.migrateUmlFullToQemu(), clock);
 
             synchronized (store.stateMonitor()) {
                 requireNoExistingInstance(store, instanceId);
@@ -534,6 +628,208 @@ public final class InstanceStorageManager {
                 // The temp volume is cleaned up best-effort in finally: the primary failure
                 // (if any) was already thrown above with the tracked volume left in place.
             }
+        }
+    }
+
+    /** Returns true iff the volume has an ext2/3/4 superblock magic (0xEF53 LE at byte offset 1080). */
+    public static boolean hasExt4Superblock(Path volumePath) {
+        if (volumePath == null || !Files.isRegularFile(volumePath)) return false;
+        try (FileChannel ch = FileChannel.open(volumePath, StandardOpenOption.READ)) {
+            if (ch.size() < 1082L) return false;
+            ByteBuffer buf = ByteBuffer.allocate(2);
+            int read = ch.read(buf, 1080L);
+            if (read != 2) return false;
+            return (buf.get(0) & 0xFF) == 0x53 && (buf.get(1) & 0xFF) == 0xEF;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    /** Returns true iff the volume starts with the host-created empty root volume V2 marker. */
+    public static boolean hasEmptyV2CreationMarker(Path volumePath) {
+        if (volumePath == null || !Files.isRegularFile(volumePath)) return false;
+        try (FileChannel ch = FileChannel.open(volumePath, StandardOpenOption.READ)) {
+            if (ch.size() < EMPTY_V2_SIGNATURE.length()) return false;
+            ByteBuffer buf = ByteBuffer.allocate(EMPTY_V2_SIGNATURE.length());
+            int read = ch.read(buf, 0L);
+            if (read != EMPTY_V2_SIGNATURE.length()) return false;
+            return EMPTY_V2_SIGNATURE.equals(new String(buf.array(), StandardCharsets.US_ASCII));
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    /** Checks whether metadata describes a UML full-smp-arm64 archive. */
+    public static boolean isUmlFullProfileArchive(StorageContract.InstanceExportMetadata metadata) {
+        if (metadata == null) return false;
+        ExecutionPolicyContract.InstanceExecutionIdentity id = metadata.executionIdentity();
+        return id != null
+                && id.strategy().isKnown()
+                && id.strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                && "full-smp-arm64".equals(metadata.kernelProfile());
+    }
+
+    /** Finds an existing instance matching the archive's original instanceId or volume SHA-256. */
+    public static InstanceLifecycle.Instance findDuplicateImportCandidate(
+            InstanceLifecycle.Store store,
+            StorageContract.InstanceExportMetadata metadata) throws IOException {
+        Objects.requireNonNull(store, "store");
+        Objects.requireNonNull(metadata, "metadata");
+        String srcId = metadata.instanceId();
+        String srcSha = metadata.sha256RootVolume();
+        for (InstanceLifecycle.Instance existing : store.list()) {
+            if (srcId != null && srcId.equals(existing.id())) {
+                return existing;
+            }
+            Map<String, String> extra = existing.extraMetadata();
+            if (srcId != null && srcId.equals(extra.get(META_IMPORT_SOURCE_INSTANCE_ID))) {
+                return existing;
+            }
+            if (srcSha != null && srcSha.equalsIgnoreCase(extra.get(META_IMPORT_SOURCE_VOLUME_SHA256))) {
+                return existing;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Reads instance-metadata.json from a seekable ZIP channel via the Central Directory in O(1)
+     * without decompressing multi-GiB root-volume.raw. Falls back cleanly to streaming if needed.
+     */
+    public static StorageContract.InstanceExportMetadata inspectArchiveMetadata(
+            SeekableByteChannel channel) throws IOException {
+        Objects.requireNonNull(channel, "channel");
+        long fileSize = channel.size();
+        if (fileSize < 22L) {
+            throw new IOException("Archive is truncated (too small to be a ZIP)");
+        }
+        int searchLen = (int) Math.min(fileSize, 65557L);
+        ByteBuffer tail = ByteBuffer.allocate(searchLen).order(ByteOrder.LITTLE_ENDIAN);
+        readFullyAt(channel, fileSize - searchLen, tail);
+        int eocdPos = -1;
+        for (int i = searchLen - 22; i >= 0; i--) {
+            if (tail.getInt(i) == 0x06054b50) {
+                int commentLen = tail.getShort(i + 20) & 0xFFFF;
+                if (i + 22 + commentLen == searchLen) {
+                    eocdPos = i;
+                    break;
+                }
+            }
+        }
+        if (eocdPos < 0) {
+            throw new IOException("Archive is not a valid ZIP (missing EOCD)");
+        }
+        long cdSize = tail.getInt(eocdPos + 12) & 0xFFFFFFFFL;
+        long cdOffset = tail.getInt(eocdPos + 16) & 0xFFFFFFFFL;
+        if (cdOffset == 0xFFFFFFFFL || cdSize == 0xFFFFFFFFL || cdOffset + cdSize > fileSize || cdSize > 16L * 1024L * 1024L) {
+            // ZIP64 or oversized central directory: inspect via stream fallback from position 0.
+            channel.position(0L);
+            return inspectArchiveMetadata(java.nio.channels.Channels.newInputStream(channel));
+        }
+        ByteBuffer cd = ByteBuffer.allocate((int) cdSize).order(ByteOrder.LITTLE_ENDIAN);
+        readFullyAt(channel, cdOffset, cd);
+        int pos = 0;
+        while (pos + 46 <= cd.limit()) {
+            if (cd.getInt(pos) != 0x02014b50) break;
+            int method = cd.getShort(pos + 10) & 0xFFFF;
+            long compSize = cd.getInt(pos + 20) & 0xFFFFFFFFL;
+            long uncompSize = cd.getInt(pos + 24) & 0xFFFFFFFFL;
+            int nameLen = cd.getShort(pos + 28) & 0xFFFF;
+            int extraLen = cd.getShort(pos + 30) & 0xFFFF;
+            int commentLen = cd.getShort(pos + 32) & 0xFFFF;
+            long localHeaderOffset = cd.getInt(pos + 42) & 0xFFFFFFFFL;
+            if (pos + 46 + nameLen > cd.limit()) break;
+            byte[] nameBytes = new byte[nameLen];
+            cd.position(pos + 46);
+            cd.get(nameBytes);
+            String name = new String(nameBytes, StandardCharsets.UTF_8);
+            pos += 46 + nameLen + extraLen + commentLen;
+            if (!StorageContract.METADATA_FILE_NAME.equals(name)) continue;
+            if (uncompSize > MAX_METADATA_ENTRY_BYTES || compSize > MAX_METADATA_ENTRY_BYTES) {
+                throw new IOException("archive metadata entry exceeds limit");
+            }
+            if (localHeaderOffset == 0xFFFFFFFFL || localHeaderOffset + 30L > fileSize) {
+                channel.position(0L);
+                return inspectArchiveMetadata(java.nio.channels.Channels.newInputStream(channel));
+            }
+            ByteBuffer lfh = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+            readFullyAt(channel, localHeaderOffset, lfh);
+            if (lfh.getInt(0) != 0x04034b50) {
+                throw new IOException("corrupt ZIP local header for metadata");
+            }
+            int lNameLen = lfh.getShort(26) & 0xFFFF;
+            int lExtraLen = lfh.getShort(28) & 0xFFFF;
+            long dataOffset = localHeaderOffset + 30L + lNameLen + lExtraLen;
+            ByteBuffer raw = ByteBuffer.allocate((int) compSize);
+            readFullyAt(channel, dataOffset, raw);
+            byte[] jsonBytes;
+            if (method == ZipEntry.STORED) {
+                jsonBytes = raw.array();
+            } else if (method == ZipEntry.DEFLATED) {
+                Inflater inflater = new Inflater(true);
+                try (InputStream inf = new InflaterInputStream(
+                        new java.io.ByteArrayInputStream(raw.array()), inflater)) {
+                    jsonBytes = readEntryBytes(inf, name, MAX_METADATA_ENTRY_BYTES);
+                } finally {
+                    inflater.end();
+                }
+            } else {
+                throw new IOException("unsupported ZIP compression method for metadata: " + method);
+            }
+            try {
+                return StorageContract.InstanceExportMetadata.fromJson(
+                        new String(jsonBytes, StandardCharsets.UTF_8));
+            } catch (RuntimeException badJson) {
+                throw new IOException("Invalid instance metadata format: " + badJson.getMessage(), badJson);
+            }
+        }
+        throw new IOException("Archive is missing " + StorageContract.METADATA_FILE_NAME);
+    }
+
+    /** Streaming fallback to read instance-metadata.json from any InputStream. */
+    public static StorageContract.InstanceExportMetadata inspectArchiveMetadata(
+            InputStream archiveInputStream) throws IOException {
+        Objects.requireNonNull(archiveInputStream, "archiveInputStream");
+        try (ZipInputStream zip = new ZipInputStream(archiveInputStream)) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName();
+                requireSafeEntryName(name);
+                if (StorageContract.METADATA_FILE_NAME.equals(name)) {
+                    byte[] bytes = readEntryBytes(zip, name, MAX_METADATA_ENTRY_BYTES);
+                    try {
+                        return StorageContract.InstanceExportMetadata.fromJson(
+                                new String(bytes, StandardCharsets.UTF_8));
+                    } catch (RuntimeException badJson) {
+                        throw new IOException("Invalid instance metadata format: " + badJson.getMessage(), badJson);
+                    }
+                }
+                zip.closeEntry();
+            }
+        }
+        throw new IOException("Archive is missing " + StorageContract.METADATA_FILE_NAME);
+    }
+
+    private static void readFullyAt(SeekableByteChannel ch, long offset, ByteBuffer dst) throws IOException {
+        ch.position(offset);
+        while (dst.hasRemaining()) {
+            int n = ch.read(dst);
+            if (n < 0) throw new IOException("unexpected EOF reading ZIP archive");
+        }
+        dst.flip();
+    }
+
+    private static void requireMinimumFreeSpace(Path dir, long minimumBytes) throws IOException {
+        if (minimumBytes <= 0L) return;
+        try {
+            FileStore fs = Files.getFileStore(dir);
+            long usable = fs.getUsableSpace();
+            if (usable < minimumBytes) {
+                throw new IOException("insufficient disk space for archive import: usable="
+                        + usable + " bytes, required>=" + minimumBytes + " bytes");
+            }
+        } catch (UnsupportedOperationException | SecurityException ignored) {
+            // Custom virtual FileSystem in tests may not report FileStore space.
         }
     }
 
@@ -596,7 +892,8 @@ public final class InstanceStorageManager {
         }
     }
 
-    private static ParsedArchive readArchive(InputStream archiveInputStream, Path tempVolume)
+    private static ParsedArchive readArchive(
+            InputStream archiveInputStream, Path tempVolume, BooleanSupplier cancelled)
             throws IOException {
         byte[] metadataBytes = null;
         String checksumContent = null;
@@ -608,6 +905,9 @@ public final class InstanceStorageManager {
         try (ZipInputStream zip = new ZipInputStream(archiveInputStream)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
+                if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("archive import cancelled");
+                }
                 String name = entry.getName();
                 requireSafeEntryName(name);
                 if (StorageContract.ROOT_VOLUME_FILE_NAME.equals(name)) {
@@ -619,7 +919,7 @@ public final class InstanceStorageManager {
                         throw new IOException("archive root volume exceeds maximum supported size of "
                                 + StorageContract.MAX_ROOT_VOLUME_BYTES + " bytes");
                     }
-                    volumeSha256 = copyVolumeEntry(zip, tempVolume);
+                    volumeSha256 = copyVolumeEntrySparse(zip, tempVolume, cancelled);
                 } else if (StorageContract.METADATA_FILE_NAME.equals(name)) {
                     if (metadataSeen) {
                         throw new IOException("archive contains duplicate entry: " + name);
@@ -652,35 +952,67 @@ public final class InstanceStorageManager {
         return new ParsedArchive(metadataBytes, checksumContent, volumeSha256);
     }
 
-    private static String copyVolumeEntry(ZipInputStream zip, Path tempVolume) throws IOException {
+    /**
+     * Streams root-volume.raw into tempVolume while preserving sparse holes for all-zero blocks
+     * so multi-GiB sparse images do not inflate physical flash storage on import.
+     */
+    private static String copyVolumeEntrySparse(
+            ZipInputStream zip, Path tempVolume, BooleanSupplier cancelled) throws IOException {
         MessageDigest digest = createSha256Digest();
-        long written = 0;
+        long position = 0L;
+        long lastWrittenEnd = 0L;
         byte[] buffer = new byte[65536];
-        try (OutputStream out = Files.newOutputStream(
+        try (FileChannel channel = FileChannel.open(
                 tempVolume,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE)) {
+                StandardOpenOption.WRITE,
+                StandardOpenOption.SPARSE)) {
             int read;
             while ((read = zip.read(buffer)) != -1) {
-                written += read;
-                if (written > StorageContract.MAX_ROOT_VOLUME_BYTES) {
+                if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("archive import cancelled");
+                }
+                if (position + read > StorageContract.MAX_ROOT_VOLUME_BYTES) {
                     throw new IOException("archive root volume exceeds maximum supported size of "
                             + StorageContract.MAX_ROOT_VOLUME_BYTES + " bytes");
                 }
                 digest.update(buffer, 0, read);
-                out.write(buffer, 0, read);
+                if (!isAllZero(buffer, read)) {
+                    ByteBuffer slice = ByteBuffer.wrap(buffer, 0, read);
+                    long writePos = position;
+                    while (slice.hasRemaining()) {
+                        int n = channel.write(slice, writePos);
+                        writePos += n;
+                    }
+                    lastWrittenEnd = position + read;
+                }
+                position += read;
+            }
+            if (position > lastWrittenEnd) {
+                // Extend logical size with a sparse trailing hole (write 0-byte or seek+1-zero only if needed).
+                // On POSIX/Linux/Windows sparse FileChannel, writing a single zero byte at position-1
+                // guarantees exact logical file length without allocating intermediate zero blocks.
+                ByteBuffer oneZero = ByteBuffer.wrap(new byte[]{0});
+                channel.write(oneZero, position - 1L);
             }
         }
         return StorageContract.bytesToHex(digest.digest());
     }
 
-    private static byte[] readEntryBytes(ZipInputStream zip, String name, long limit) throws IOException {
+    private static boolean isAllZero(byte[] buffer, int length) {
+        for (int i = 0; i < length; i++) {
+            if (buffer[i] != 0) return false;
+        }
+        return true;
+    }
+
+    private static byte[] readEntryBytes(InputStream stream, String name, long limit) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         byte[] temp = new byte[8192];
         long total = 0;
         int read;
-        while ((read = zip.read(temp)) != -1) {
+        while ((read = stream.read(temp)) != -1) {
             total += read;
             if (total > limit) {
                 throw new IOException("archive entry '" + name + "' exceeds " + limit + " bytes");
@@ -717,7 +1049,9 @@ public final class InstanceStorageManager {
     private static InstanceLifecycle.Instance restoredInstance(
             String instanceId,
             Path targetRootVolume,
+            Path stagedTempVolume,
             StorageContract.InstanceExportMetadata metadata,
+            boolean migrateUmlFullToQemu,
             Clock clock) throws IOException {
         FullLinuxContract.RuntimeClass runtimeClass;
         try {
@@ -744,15 +1078,47 @@ public final class InstanceStorageManager {
                             + executionIdentity.volumeFormat().rawValue());
         }
 
-        try {
-            InstanceLifecycle.ProvisioningEvidence provisioningEvidence = null;
-            StorageContract.ProvisioningEvidenceMetadata importedEvidence = metadata.provisioningEvidence();
-            if (importedEvidence != null) {
-                provisioningEvidence = new InstanceLifecycle.ProvisioningEvidence(
-                        importedEvidence.markerVersion(),
-                        importedEvidence.rootfsSha256(),
-                        importedEvidence.recordedAtMillis());
+        String kernelProfile = metadata.kernelProfile();
+        Map<String, String> extraMetadata = new TreeMap<>();
+        if (metadata.instanceId() != null && !metadata.instanceId().isBlank()) {
+            extraMetadata.put(META_IMPORT_SOURCE_INSTANCE_ID, metadata.instanceId());
+        }
+        if (metadata.sha256RootVolume() != null && !metadata.sha256RootVolume().isBlank()) {
+            extraMetadata.put(META_IMPORT_SOURCE_VOLUME_SHA256, metadata.sha256RootVolume());
+        }
+
+        InstanceLifecycle.ProvisioningEvidence provisioningEvidence = null;
+        StorageContract.ProvisioningEvidenceMetadata importedEvidence = metadata.provisioningEvidence();
+        if (importedEvidence != null) {
+            provisioningEvidence = new InstanceLifecycle.ProvisioningEvidence(
+                    importedEvidence.markerVersion(),
+                    importedEvidence.rootfsSha256(),
+                    importedEvidence.recordedAtMillis());
+        }
+
+        if (migrateUmlFullToQemu) {
+            if (!isUmlFullProfileArchive(metadata)) {
+                throw new IOException(
+                        "UML full-profile migration requested for non-full-profile archive");
             }
+            executionIdentity = ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                    FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                    StorageContract.RootVolumeFormat.RAW_SPARSE);
+            kernelProfile = null;
+            extraMetadata.put(META_MIGRATION_SOURCE, MIGRATION_SOURCE_UML_FULL);
+            if (hasExt4Superblock(stagedTempVolume)) {
+                extraMetadata.put(META_MIGRATION_PENDING, MIGRATION_PENDING_UML_FULL_TO_QEMU);
+                extraMetadata.put(META_MIGRATION_VOLUME_STATE, "ext4-adopt");
+            } else if (hasEmptyV2CreationMarker(stagedTempVolume)) {
+                extraMetadata.put(META_MIGRATION_VOLUME_STATE, "empty-v2-reprovision");
+                provisioningEvidence = null;
+            } else {
+                throw new IOException(
+                        "UML full-profile volume is neither ext4 nor an unprovisioned v2 volume; refusing migration");
+            }
+        }
+
+        try {
             InstanceLifecycle.DistroReference distro = new InstanceLifecycle.DistroReference(
                     metadata.distroId(), metadata.distroVersion());
             return InstanceLifecycle.Instance.restore(
@@ -767,7 +1133,8 @@ public final class InstanceStorageManager {
                     metadata.hasSudo(),
                     provisioningEvidence,
                     executionIdentity,
-                    metadata.kernelProfile(),
+                    kernelProfile,
+                    extraMetadata,
                     clock);
         } catch (IllegalArgumentException invalidMetadata) {
             throw new IOException(

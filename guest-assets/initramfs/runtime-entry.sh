@@ -58,7 +58,25 @@ boot_guest_root() {
 mkdir -p /newroot
 RESUME_ASSEMBLY=0
 if mount -t ext4 "$ROOT_DEVICE" /newroot 2>/dev/null; then
-    if grep -Fqx 'provisioning_version=1' /newroot/var/lib/droidlayer/provisioned-v1 2>/dev/null; then
+    if [ "$(kernel_argument orchestella.uml_migration || true)" = 1 ] \
+            && is_uml_full_migratable_root /newroot; then
+        log 'ORCHESTELLA_UML_MIGRATION phase=adopt source=full-smp-arm64 target=qemu data=preserved'
+        mig_input=""
+        if [ -f /opt/droidlayer/embedded-input/.active ]; then
+            mig_input=/opt/droidlayer/embedded-input
+        else
+            mig_tag="$(kernel_argument droidlayer.input_tag || true)"
+            case "$mig_tag" in ''|*[!A-Za-z0-9._-]*) fail invalid-input-tag ;; esac
+            mkdir -p /run/droidlayer-input
+            if mount -t 9p -o trans=virtio,version=9p2000.L,ro "$mig_tag" /run/droidlayer-input 2>/dev/null; then
+                mig_input=/run/droidlayer-input
+            fi
+        fi
+        [ -n "$mig_input" ] || fail uml-migration-input-missing
+        adopt_uml_full_root_for_qemu /newroot "$mig_input"
+        boot_guest_root
+        fail switch-root
+    elif grep -Fqx 'provisioning_version=1' /newroot/var/lib/droidlayer/provisioned-v1 2>/dev/null; then
         log 'DROIDLAYER_ROOT_VOLUME_RESTART version=1 runtime=unverified'
         if [ -f /opt/droidlayer/embedded-input/.active ]; then
             stage_pending_guest_credentials /newroot /opt/droidlayer/embedded-input

@@ -112,6 +112,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                     retryable = false,
                 )
             } catch (ex: Exception) {
+                runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
                 CommandResult(
                     requestId = "export:$instanceId",
                     status = CommandStatus.FAILED,
@@ -159,36 +160,241 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     ) { uri ->
         if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
         backgroundExecutor.execute {
-            val outcome = try {
-                val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
-                val targetVol = filesDir.toPath().resolve("instances").resolve("import-${System.currentTimeMillis()}.img")
-                val imported = contentResolver.openInputStream(uri)?.use { stream ->
-                    controller.importFromArchive(stream, targetVol)
-                } ?: throw IOException("无法打开归档文件")
-                settingsManager.lastActiveInstanceId = imported.id()
-                bridgeController?.buildAndPublishSnapshot()
-                CommandResult(
-                    requestId = "distro:import_archive",
-                    status = CommandStatus.COMPLETED,
-                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
-                    errorCode = null,
-                    message = "已成功导入实例：${imported.hostname()}",
-                    retryable = false,
-                )
+            val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
+            val inspected = try {
+                adapter.inspectMetadata(uri)
             } catch (ex: Exception) {
+                dispatchImportOutcome(
+                    CommandResult(
+                        requestId = "distro:import_archive",
+                        status = CommandStatus.FAILED,
+                        resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                        errorCode = "IMPORT_FAILED",
+                        message = ex.message ?: "无法解析备份归档元数据",
+                        retryable = true,
+                    ),
+                )
+                return@execute
+            }
+            val duplicate = runCatching {
+                io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
+                    .findDuplicateImportCandidate(instanceStore, inspected)
+            }.getOrNull()
+            val needsUmlMigrationPrompt = !io.github.nyzeep.orchestella.BuildConfig.IS_ISOLATED_QA_BUILD &&
+                io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
+                    .isUmlFullProfileArchive(inspected)
+
+            if (needsUmlMigrationPrompt || duplicate != null) {
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    promptSafImportConfirmation(uri, inspected, duplicate, needsUmlMigrationPrompt)
+                }
+            } else {
+                executeSafImport(uri, migrateUmlFullToQemu = false)
+            }
+        }
+    }
+
+    private fun promptSafImportConfirmation(
+        uri: android.net.Uri,
+        metadata: io.github.nyzeep.orchestella.runtime.contract.StorageContract.InstanceExportMetadata,
+        duplicate: io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Instance?,
+        needsUmlMigrationPrompt: Boolean,
+    ) {
+        val theme = io.github.nyzeep.orchestella.ui.theme.ThemeStore(this).resolve()
+        val tonalFill = io.github.nyzeep.orchestella.ui.theme.ThemeColors.surfaceHigh(theme)
+        val tonalInk = io.github.nyzeep.orchestella.ui.theme.ThemeColors.readable(theme.primary, tonalFill)
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        var decided = false
+        val dialog = android.app.Dialog(this)
+
+        fun dispatchCancelled(message: String) {
+            if (decided) return
+            decided = true
+            dispatchImportOutcome(
                 CommandResult(
                     requestId = "distro:import_archive",
-                    status = CommandStatus.FAILED,
+                    status = CommandStatus.REJECTED,
                     resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
-                    errorCode = "IMPORT_FAILED",
-                    message = ex.message ?: "导入实例归档失败",
-                    retryable = true,
-                )
+                    errorCode = "IMPORT_CANCELLED",
+                    message = message,
+                    retryable = false,
+                ),
+            )
+        }
+
+        val content = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(16))
+            background = com.google.android.material.shape.MaterialShapeDrawable().apply {
+                shapeAppearanceModel = com.google.android.material.shape.ShapeAppearanceModel.builder()
+                    .setAllCorners(
+                        com.google.android.material.shape.CornerFamily.ROUNDED,
+                        io.github.nyzeep.orchestella.ui.design.tokens.OeShape.alert.value * density,
+                    )
+                    .build()
+                fillColor = android.content.res.ColorStateList.valueOf(theme.surface)
             }
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    flutterApi?.onCommandEvent(outcome) { }
+        }
+
+        val titleText = if (needsUmlMigrationPrompt) {
+            "检测到 UML 完整档实例（full-smp-arm64）"
+        } else {
+            "检测到重复备份归档"
+        }
+        val bodyText = if (needsUmlMigrationPrompt) {
+            val dupNote = if (duplicate != null) {
+                "\n\n注意：当前列表已存在来自同一备份的实例（${duplicate.hostname()}），本次导入将分配独立新 ID，不覆盖既有实例。"
+            } else {
+                ""
+            }
+            "目标发行版：${metadata.distroId()} ${metadata.distroVersion()}（${metadata.hostname()}）。\n\n" +
+                "当前版本不含 QA 隔离的 UML 完整档内核，请选择导入方式（绝不静默降级或修改源包）：\n" +
+                "• 迁移至 QEMU 完整内核（推荐）：保留原发行版、用户数据、应用和权限，使用正式版 Linux 7.2.3 完整内核运行，支持 systemd 与 Docker。\n" +
+                "• 仅保留原元数据导入：保留原始 full-smp-arm64 声明（在正式版不可直接启动）。" +
+                dupNote
+        } else {
+            "当前工作区已存在来自同一源实例的副本（${duplicate?.hostname() ?: metadata.hostname()}）。是否仍以新的独立实例 ID 导入？"
+        }
+
+        content.addView(
+            android.widget.TextView(this).apply {
+                text = titleText
+                textSize = 17f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(theme.text)
+            },
+        )
+        content.addView(
+            android.widget.TextView(this).apply {
+                text = bodyText
+                textSize = 14f
+                setTextColor(io.github.nyzeep.orchestella.ui.theme.ThemeColors.readable(theme.textDim, theme.surface))
+                setPadding(0, dp(12), 0, dp(16))
+            },
+        )
+
+        fun addActionButton(label: String, fillColor: Int, inkColor: Int, onClick: () -> Unit) {
+            val button = com.google.android.material.button.MaterialButton(this).apply {
+                io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.action(
+                    this,
+                    io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.ButtonSize.STANDARD,
+                )
+                text = label
+                textSize = 14f
+                minHeight = dp(48)
+                backgroundTintList = android.content.res.ColorStateList.valueOf(fillColor)
+                setTextColor(inkColor)
+                setOnClickListener {
+                    onClick()
+                    dialog.dismiss()
                 }
+            }
+            content.addView(
+                button,
+                android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(8) },
+            )
+        }
+
+        if (needsUmlMigrationPrompt) {
+            addActionButton(
+                label = "迁移至 QEMU 运行（推荐）",
+                fillColor = theme.primary,
+                inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.onColor(theme.primary),
+            ) {
+                decided = true
+                backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = true) }
+            }
+            addActionButton(
+                label = "仅保留原元数据",
+                fillColor = tonalFill,
+                inkColor = tonalInk,
+            ) {
+                decided = true
+                backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = false) }
+            }
+            addActionButton(
+                label = "取消",
+                fillColor = android.graphics.Color.TRANSPARENT,
+                inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.readable(theme.textDim, theme.surface),
+            ) {
+                dispatchCancelled("已取消导入实例备份")
+            }
+        } else {
+            addActionButton(
+                label = "作为新副本导入",
+                fillColor = theme.primary,
+                inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.onColor(theme.primary),
+            ) {
+                decided = true
+                backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = false) }
+            }
+            addActionButton(
+                label = "取消",
+                fillColor = android.graphics.Color.TRANSPARENT,
+                inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.readable(theme.textDim, theme.surface),
+            ) {
+                dispatchCancelled("已取消重复导入")
+            }
+        }
+
+        dialog.setContentView(android.widget.ScrollView(this).apply { addView(content) })
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        dialog.setOnCancelListener { dispatchCancelled("已取消导入实例备份") }
+        dialog.show()
+        val width = (resources.displayMetrics.widthPixels * 0.92f).toInt()
+        dialog.window?.setLayout(width, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun executeSafImport(uri: android.net.Uri, migrateUmlFullToQemu: Boolean) {
+        val outcome = try {
+            val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
+            val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+            val rootVolumesDir = filesDir.toPath().resolve("root-volumes")
+            val options = io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.ImportOptions.of(
+                null,
+                migrateUmlFullToQemu,
+                null,
+                io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.DEFAULT_IMPORT_FREE_MARGIN_BYTES,
+            )
+            val imported = adapter.importArchiveToStorage(uri, rootVolumesDir, options, controller)
+            settingsManager.lastActiveInstanceId = imported.id()
+            bridgeController?.buildAndPublishSnapshot()
+            val detail = if (migrateUmlFullToQemu) {
+                "已成功导入并迁移至 QEMU 完整内核：${imported.hostname()}"
+            } else {
+                "已成功导入实例：${imported.hostname()}"
+            }
+            CommandResult(
+                requestId = "distro:import_archive",
+                status = CommandStatus.COMPLETED,
+                resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                errorCode = null,
+                message = detail,
+                retryable = false,
+            )
+        } catch (ex: Exception) {
+            CommandResult(
+                requestId = "distro:import_archive",
+                status = CommandStatus.FAILED,
+                resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                errorCode = "IMPORT_FAILED",
+                message = ex.message ?: "导入实例归档失败",
+                retryable = true,
+            )
+        }
+        dispatchImportOutcome(outcome)
+    }
+
+    private fun dispatchImportOutcome(outcome: CommandResult) {
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                flutterApi?.onCommandEvent(outcome) { }
             }
         }
     }

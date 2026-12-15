@@ -148,6 +148,13 @@ class AndroidWorkspaceHostPort(
 
             val launching = InstanceLaunchGuard.isInFlight(instance.id())
             val status = projectedInstanceStatus(instance.state(), liveAlive, launching)
+            val umlFullRestricted = !BuildConfig.IS_ISOLATED_QA_BUILD
+                && instance.executionIdentity()?.strategy()?.let {
+                    it.isKnown && it.strategy() ==
+                        io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                } == true
+                && instance.kernelProfile() == "full-smp-arm64"
+            val liveNetworkHint = session?.networkStatusHint()
 
             HostInstanceRecord(
                 id = instance.id(),
@@ -164,12 +171,18 @@ class AndroidWorkspaceHostPort(
                 diskGb = ((hw?.diskCapacityBytes() ?: (8L * GIB)) / GIB),
                 liveSessionAlive = liveAlive,
                 supportsRfbDisplay = session?.capabilityMatrix()?.supportsRfbDisplay() == true,
-                blocked = false,
-                statusDetail = when (status) {
-                    InstanceStatus.PREPARING -> if (launching) "正在启动 Linux，终端就绪后可连接" else null
-                    InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
-                    InstanceStatus.DISCONNECTED -> "运行会话已中断，请检查或重新启动实例"
-                    InstanceStatus.ERROR -> "实例上次运行异常中断，建议检查日志后重启"
+                blocked = umlFullRestricted,
+                statusDetail = when {
+                    umlFullRestricted ->
+                        "完整档 UML 实例（full-smp-arm64）仅限隔离 QA 通道运行；请通过冷备份导出后重新导入并选择迁移至 QEMU 完整内核（保留原数据与应用）"
+                    status == InstanceStatus.PREPARING ->
+                        if (launching) "正在启动 Linux，终端就绪后可连接" else null
+                    status == InstanceStatus.RUNNING ->
+                        qemuTerminalStatusDetail(live, instance.isProvisioned) ?: liveNetworkHint
+                    status == InstanceStatus.DISCONNECTED ->
+                        "运行会话已中断，请检查或重新启动实例"
+                    status == InstanceStatus.ERROR ->
+                        "实例上次运行异常中断，建议检查日志后重启"
                     else -> null
                 },
             )
