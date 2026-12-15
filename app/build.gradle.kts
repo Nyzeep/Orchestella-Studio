@@ -137,13 +137,29 @@ val internalApplicationIdSuffix: String? = when (buildChannel) {
 val applicationIdBase = "io.github.nyzeep.orchestella"
 fun accelExtensionPackageFor(mainApplicationIdSuffix: String?): String =
     applicationIdBase + (mainApplicationIdSuffix ?: "") + ".accel"
-// Release signing is explicit. There is deliberately no fallback password or
-// implicit keystore: a release build without all four properties fails before
-// packaging (see validateReleaseSigning below).
-val signingStoreFileProperty: String? = providers.gradleProperty("orchestella.signing.storeFile").orNull?.trim()?.ifEmpty { null }
-val signingStorePasswordProperty: String? = providers.gradleProperty("orchestella.signing.storePassword").orNull?.ifEmpty { null }
-val signingKeyAliasProperty: String? = providers.gradleProperty("orchestella.signing.keyAlias").orNull?.trim()?.ifEmpty { null }
-val signingKeyPasswordProperty: String? = providers.gradleProperty("orchestella.signing.keyPassword").orNull?.ifEmpty { null }
+// Release signing is explicit and local-only (solo-maintainer-local-tty).
+// Ephemeral properties from tools/release/local_release_sign.py may be passed
+// via ORCHESTELLA_LOCAL_SIGNING_PROPS without touching ~/.gradle/gradle.properties.
+// There is deliberately no fallback password or implicit keystore: a release
+// build without a valid local approval receipt and all four properties fails
+// before packaging (see validateReleaseSigning below).
+val localSigningPropsPath: String? = providers.environmentVariable("ORCHESTELLA_LOCAL_SIGNING_PROPS")
+    .orNull?.trim()?.ifEmpty { null }
+val localSigningProps: Properties = Properties().apply {
+    val propsFile = localSigningPropsPath?.let { File(it) }
+    if (propsFile != null && propsFile.isFile) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+fun resolveSigningProperty(name: String, trimValue: Boolean): String? {
+    val raw = localSigningProps.getProperty(name) ?: providers.gradleProperty(name).orNull
+    val normalized = if (trimValue) raw?.trim() else raw
+    return normalized?.ifEmpty { null }
+}
+val signingStoreFileProperty: String? = resolveSigningProperty("orchestella.signing.storeFile", trimValue = true)
+val signingStorePasswordProperty: String? = resolveSigningProperty("orchestella.signing.storePassword", trimValue = false)
+val signingKeyAliasProperty: String? = resolveSigningProperty("orchestella.signing.keyAlias", trimValue = true)
+val signingKeyPasswordProperty: String? = resolveSigningProperty("orchestella.signing.keyPassword", trimValue = false)
 val missingSigningProperties: List<String> = buildList {
     if (signingStoreFileProperty == null) add("orchestella.signing.storeFile")
     if (signingStorePasswordProperty == null) add("orchestella.signing.storePassword")
@@ -1078,25 +1094,68 @@ val channelApkName: String? = internalVersionSuffix?.let {
     "Orchestella-Studio-v${android.defaultConfig.versionName}$it.apk"
 }
 
-// Fail only release packaging when the explicit signing material is incomplete;
-// debug builds on the same machine keep working.
+// Fail only release packaging when local interactive approval or explicit
+// signing material is missing/invalid; debug builds on the same machine keep working.
 val validateReleaseSigning = tasks.register("validateReleaseSigning") {
     group = "verification"
-    description = "Fails unless the four explicit release signing properties are present and readable."
+    description = "Fails unless a valid local maintainer approval receipt and the four explicit release signing properties are present."
     doLast {
+        val automationVars = listOf(
+            "CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL",
+            "BUILD_ID", "TF_BUILD", "CIRCLECI", "TRAVIS", "ORCHESTELLA_AGENT_MODE",
+        )
+        for (envName in automationVars) {
+            val envVal = System.getenv(envName)?.trim()?.lowercase().orEmpty()
+            if (envVal.isNotEmpty() && envVal !in setOf("0", "false", "no")) {
+                throw GradleException(
+                    "Release signing is forbidden in CI/automation environment ($envName is set). " +
+                        "Run tools/release/local_release_sign.py interactively on the maintainer machine."
+                )
+            }
+        }
+        val receiptPath = System.getenv("ORCHESTELLA_LOCAL_APPROVAL_RECEIPT")?.trim().orEmpty()
+        if (receiptPath.isEmpty()) {
+            throw GradleException(
+                "Release signing requires an interactive local approval receipt " +
+                    "(ORCHESTELLA_LOCAL_APPROVAL_RECEIPT). Run tools/release/local_release_sign.py preflight and sign."
+            )
+        }
+        val receiptFile = File(receiptPath)
+        if (!receiptFile.isFile) {
+            throw GradleException(
+                "Release signing approval receipt does not exist or is not a regular file."
+            )
+        }
+        val verifyProc = ProcessBuilder(
+            pythonExecutable,
+            File(rootProject.projectDir, "tools/release/local_release_sign.py").absolutePath,
+            "verify-receipt",
+            "--repo-root", rootProject.projectDir.absolutePath,
+            "--receipt", receiptFile.absolutePath,
+        )
+            .directory(rootProject.projectDir)
+            .redirectErrorStream(true)
+            .start()
+        val verifyOutput = verifyProc.inputStream.bufferedReader().use { it.readText() }.trim()
+        val verifyCode = verifyProc.waitFor()
+        if (verifyCode != 0) {
+            throw GradleException(
+                "Release signing approval receipt rejected (exit=$verifyCode): $verifyOutput"
+            )
+        }
         if (missingSigningProperties.isNotEmpty()) {
             throw GradleException(
-                "Release signing is not configured. Missing Gradle properties: " +
+                "Release signing is not configured. Missing signing properties: " +
                     missingSigningProperties.joinToString(", ") +
                     ". Provide all of orchestella.signing.storeFile, " +
                     "orchestella.signing.storePassword, orchestella.signing.keyAlias and " +
-                    "orchestella.signing.keyPassword."
+                    "orchestella.signing.keyPassword via ORCHESTELLA_LOCAL_SIGNING_PROPS."
             )
         }
         val keystore = file(signingStoreFileProperty!!)
         if (!keystore.isFile) {
             throw GradleException(
-                "Release signing storeFile does not exist or is not a regular file: " + keystore
+                "Release signing storeFile does not exist or is not a regular file."
             )
         }
     }
