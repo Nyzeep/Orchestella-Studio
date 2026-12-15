@@ -602,6 +602,16 @@ class FlutterWorkspaceController(
         return buildAndPublishSnapshot()
     }
 
+    override fun setTerminalCustomForeground(argb: Long?): WorkspaceSnapshot {
+        themeStore.setTerminalCustomForeground(argb?.toInt())
+        return buildAndPublishSnapshot()
+    }
+
+    override fun setTerminalPromptAccent(argb: Long?): WorkspaceSnapshot {
+        themeStore.setTerminalPromptAccent(argb?.toInt())
+        return buildAndPublishSnapshot()
+    }
+
     override fun setTelemetryGlow(argb: Long?): WorkspaceSnapshot {
         themeStore.setTelemetryGlow(argb?.toInt())
         return buildAndPublishSnapshot()
@@ -1290,6 +1300,8 @@ class FlutterWorkspaceController(
             telemetryGlowArgb = themeStore.telemetryGlow()?.let { it.toLong() and 0xFFFFFFFFL },
             customAccentArgb = themeStore.customAccent()?.let { it.toLong() and 0xFFFFFFFFL },
             customTextArgb = themeStore.customText()?.let { it.toLong() and 0xFFFFFFFFL },
+            terminalCustomFgArgb = themeStore.terminalCustomForeground()?.let { it.toLong() and 0xFFFFFFFFL },
+            terminalPromptAccentArgb = themeStore.terminalPromptAccent()?.let { it.toLong() and 0xFFFFFFFFL },
             backgroundUri = bgUri,
             backgroundFilePath = bgPath,
             terminalScrimAlpha = themeStore.terminalScrimAlpha().toLong(),

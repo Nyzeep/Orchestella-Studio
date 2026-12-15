@@ -493,6 +493,71 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         glassTier: cur.glassTier,
         glassMode: cur.glassMode,
         customAccentArgb: argb,
+        customTextArgb: cur.customTextArgb,
+        terminalCustomFgArgb: cur.terminalCustomFgArgb,
+        terminalPromptAccentArgb: cur.terminalPromptAccentArgb,
+        telemetryGlowArgb: cur.telemetryGlowArgb,
+        surfaceOpacityPercent: cur.surfaceOpacityPercent,
+        cornerRadiusDp: cur.cornerRadiusDp,
+        fontChoice: cur.fontChoice,
+        backgroundUri: cur.backgroundUri,
+        backgroundFilePath: cur.backgroundFilePath,
+        terminalScrimAlpha: cur.terminalScrimAlpha,
+        cursorBlink: cur.cursorBlink,
+        customSlots: cur.customSlots,
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setTerminalCustomForeground(int? argb) async {
+    final cur = _snapshot.theme;
+    final normalized = argb == null ? null : (argb | 0xFF000000);
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: buildThemeTokens(
+        themeId: cur.themeId,
+        mode: cur.mode,
+        isDark: cur.isDark,
+        pureBlack: cur.pureBlack,
+        glassTier: cur.glassTier,
+        glassMode: cur.glassMode,
+        customAccentArgb: cur.customAccentArgb,
+        customTextArgb: cur.customTextArgb,
+        terminalCustomFgArgb: normalized,
+        terminalPromptAccentArgb: cur.terminalPromptAccentArgb,
+        telemetryGlowArgb: cur.telemetryGlowArgb,
+        surfaceOpacityPercent: cur.surfaceOpacityPercent,
+        cornerRadiusDp: cur.cornerRadiusDp,
+        fontChoice: cur.fontChoice,
+        backgroundUri: cur.backgroundUri,
+        backgroundFilePath: cur.backgroundFilePath,
+        terminalScrimAlpha: cur.terminalScrimAlpha,
+        cursorBlink: cur.cursorBlink,
+        customSlots: cur.customSlots,
+      ),
+    );
+    return _snapshot;
+  }
+
+  @override
+  Future<WorkspaceSnapshot> setTerminalPromptAccent(int? argb) async {
+    final cur = _snapshot.theme;
+    final normalized = argb == null ? null : (argb | 0xFF000000);
+    _snapshot = copySnapshot(
+      _snapshot,
+      theme: buildThemeTokens(
+        themeId: cur.themeId,
+        mode: cur.mode,
+        isDark: cur.isDark,
+        pureBlack: cur.pureBlack,
+        glassTier: cur.glassTier,
+        glassMode: cur.glassMode,
+        customAccentArgb: cur.customAccentArgb,
+        customTextArgb: cur.customTextArgb,
+        terminalCustomFgArgb: cur.terminalCustomFgArgb,
+        terminalPromptAccentArgb: normalized,
         telemetryGlowArgb: cur.telemetryGlowArgb,
         surfaceOpacityPercent: cur.surfaceOpacityPercent,
         cornerRadiusDp: cur.cornerRadiusDp,
@@ -1596,6 +1661,8 @@ ThemeTokens _copyTheme(
     terminalLetterSpacingEm: src.terminalLetterSpacingEm,
     terminalLineSpacingPx: src.terminalLineSpacingPx,
     terminalBackgroundFilePath: src.terminalBackgroundFilePath,
+    terminalCustomFgArgb: src.terminalCustomFgArgb,
+    terminalPromptAccentArgb: src.terminalPromptAccentArgb,
   );
 }
 
@@ -1630,6 +1697,9 @@ ThemeTokens buildThemeTokens({
   GlassTierValue glassTier = GlassTierValue.full,
   GlassModeValue glassMode = GlassModeValue.always,
   int? customAccentArgb,
+  int? customTextArgb,
+  int? terminalCustomFgArgb,
+  int? terminalPromptAccentArgb,
   int? telemetryGlowArgb,
   int surfaceOpacityPercent = 100,
   int cornerRadiusDp = 18,
@@ -1663,6 +1733,14 @@ ThemeTokens buildThemeTokens({
   );
   final primary = customAccentArgb ?? preset.primaryArgb;
   final accent = customAccentArgb ?? preset.accentArgb;
+  final resolvedAnsi = terminalPromptAccentArgb == null
+      ? preset.ansiArgb
+      : List<int>.generate(
+          preset.ansiArgb.length,
+          (i) => (i == 2 || i == 5 || i == 10 || i == 13)
+              ? terminalPromptAccentArgb
+              : preset.ansiArgb[i],
+        );
 
   return ThemeTokens(
     themeId: preset.id,
@@ -1682,22 +1760,26 @@ ThemeTokens buildThemeTokens({
     surfaceRaisedArgb: ramp.surfaceRaised,
     primaryArgb: primary,
     accentArgb: accent,
-    textArgb: preset.textArgb,
+    textArgb: customTextArgb ?? preset.textArgb,
     textDimArgb: preset.textDimArgb,
     terminalBgArgb: preset.terminalBgArgb,
-    terminalFgArgb: preset.terminalFgArgb,
+    terminalFgArgb:
+        terminalCustomFgArgb ?? customTextArgb ?? preset.terminalFgArgb,
     customAccentArgb: customAccentArgb,
+    customTextArgb: customTextArgb,
     telemetryGlowArgb: telemetryGlowArgb,
     backgroundUri: backgroundUri,
     backgroundFilePath: backgroundFilePath,
     terminalScrimAlpha: terminalScrimAlpha,
     cursorBlink: cursorBlink,
     customSlots: customSlots,
-    ansiColors: preset.ansiArgb,
+    ansiColors: resolvedAnsi,
     terminalFontSizeSp: terminalFontSizeSp,
     terminalLetterSpacingEm: terminalLetterSpacingEm,
     terminalLineSpacingPx: terminalLineSpacingPx,
     terminalBackgroundFilePath: terminalBackgroundFilePath,
+    terminalCustomFgArgb: terminalCustomFgArgb,
+    terminalPromptAccentArgb: terminalPromptAccentArgb,
   );
 }
 

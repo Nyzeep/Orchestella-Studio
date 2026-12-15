@@ -867,6 +867,17 @@ public class ModernTerminalView extends ScrollView {
         restoringViewport = false;
     }
 
+    @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        if (canvasRenderingEnabled && canvasModel != null && canvasView != null
+                && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+            int measuredViewport = Math.max(0, MeasureSpec.getSize(heightMeasureSpec)
+                    - getPaddingTop() - getPaddingBottom());
+            canvasView.setContentHeightForMeasure(
+                    canvasContentHeightPx(canvasModel.lineCount, measuredViewport));
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+    }
+
     @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         boolean oldRestoring = restoringViewport;
         restoringViewport = true;
@@ -880,6 +891,9 @@ public class ModernTerminalView extends ScrollView {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         canvasGridSizing = canvasRenderingEnabled;
         updateTerminalSize();
+        if (canvasRenderingEnabled && canvasModel != null && canvasView != null) {
+            canvasView.setContentHeight(canvasContentHeightPx(canvasModel.lineCount));
+        }
         if (canvasRenderingEnabled) canvasAccessibility.invalidateRoot();
     }
 
@@ -1048,6 +1062,26 @@ public class ModernTerminalView extends ScrollView {
         return true;
     }
 
+    /**
+     * Rounds bottom slack up by less than one row when the transcript overflows the
+     * viewport so follow-bottom ({@code scrollY == maxScrollY}) lands cleanly on a
+     * row boundary instead of slicing the topmost visible line in half.
+     */
+    private int canvasContentHeightPx(int lineCount) {
+        return canvasContentHeightPx(lineCount, viewportHeightPx());
+    }
+
+    private int canvasContentHeightPx(int lineCount, int viewport) {
+        int baseHeight = canvasRenderer.contentHeightPx(lineCount);
+        if (presentedAlternateScreen) return baseHeight;
+        int rowHeight = canvasRenderer.rowHeightPx();
+        if (viewport <= 0 || rowHeight <= 1 || baseHeight <= viewport) return baseHeight;
+        int topClipOffset = baseHeight - viewport - canvasRenderer.originYPx();
+        if (topClipOffset <= 0) return baseHeight;
+        int rem = topClipOffset % rowHeight;
+        return rem == 0 ? baseHeight : baseHeight + (rowHeight - rem);
+    }
+
     private void applyPresentedSnapshot() {
         TerminalScreenModel.Snapshot snapshot = presentedSnapshot;
         viewportRestorePending = true;
@@ -1059,7 +1093,7 @@ public class ModernTerminalView extends ScrollView {
                 lastCommandRanges = snapshot.commandLineRanges();
                 canvasAccessibility.invalidateRoot();
             }
-            canvasView.setContentHeight(canvasRenderer.contentHeightPx(canvasModel.lineCount));
+            canvasView.setContentHeight(canvasContentHeightPx(canvasModel.lineCount));
             canvasView.invalidate();
         } else {
             SpannableStringBuilder display = new SpannableStringBuilder();
@@ -1320,6 +1354,12 @@ public class ModernTerminalView extends ScrollView {
 
     void applyTheme(io.github.nyzeep.orchestella.ui.theme.AppTheme theme,
             int fontSizeSp, float letterSpacingEm, float lineSpacingExtraPx, TerminalChrome chrome) {
+        applyTheme(theme, fontSizeSp, letterSpacingEm, lineSpacingExtraPx, chrome, theme.getAccent());
+    }
+
+    void applyTheme(io.github.nyzeep.orchestella.ui.theme.AppTheme theme,
+            int fontSizeSp, float letterSpacingEm, float lineSpacingExtraPx, TerminalChrome chrome,
+            int commandRailAccent) {
         float previousTextSize = transcriptView.getTextSize();
         boolean spacingChanged = transcriptView.getLetterSpacing() != letterSpacingEm
                 || transcriptView.getLineSpacingExtra() != lineSpacingExtraPx;
@@ -1343,12 +1383,20 @@ public class ModernTerminalView extends ScrollView {
         transcriptView.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp);
         transcriptView.setLetterSpacing(letterSpacingEm);
         transcriptView.setLineSpacing(lineSpacingExtraPx, 1f);
+        // Ensure the shared DraculaPalette default foreground/background matches
+        // the incoming theme even when applyTheme is called outside TerminalActivity.
+        int[] ansi = new int[theme.getAnsi().size()];
+        for (int i = 0; i < ansi.length; i++) {
+            ansi[i] = theme.getAnsi().get(i);
+        }
+        DraculaPalette.setPaletteOverride(
+                ansi, theme.getTerminalForeground(), theme.getTerminalBackground());
         // W2-02: keep the Canvas grid in lockstep with the TextView metrics — same
         // typeface, size, single letterSpacing term and row spacing.
         canvasRenderer.configure(OeLegacyViewStyle.monoTypeface(getContext()),
                 TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, getResources().getDisplayMetrics()),
                 letterSpacingEm, lineSpacingExtraPx,
-                chrome.getSelectionColor(), DraculaPalette.themedForeground(), theme.getAccent());
+                chrome.getSelectionColor(), theme.getTerminalForeground(), commandRailAccent);
         canvasRenderer.setSelectionHandleStyle(chrome.getHandleColor(), chrome.isGlass()
                 ? chrome.surface(chrome.getHandleColor(), dpToPx(getContext(), SELECTION_HANDLE_RADIUS_DP),
                         theme.getTerminalBackground()) : null);
@@ -1357,6 +1405,7 @@ public class ModernTerminalView extends ScrollView {
         }
         updateTerminalSize();
         renderScreen();
+        invalidateActiveView();
     }
 
     /** Layers the decoded image under a scrim of the given color; the transcript turns transparent. */
@@ -1423,6 +1472,10 @@ public class ModernTerminalView extends ScrollView {
             if (contentHeight == height) return;
             contentHeight = height;
             requestLayout();
+        }
+
+        void setContentHeightForMeasure(int height) {
+            contentHeight = height;
         }
 
         @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {

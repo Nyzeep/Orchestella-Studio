@@ -175,20 +175,25 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
             LinearLayout keys = new LinearLayout(context);
             keys.setGravity(Gravity.CENTER_VERTICAL);
             keys.setBaselineAligned(false);
-            keys.setPaddingRelative(gap, 0, gap, 0);
-            addKeyButton(keys, "ESC", v -> pressEsc());
-            addKeyButton(keys, "TAB", v -> pressTab());
-            btnCtrl = addKeyButton(keys, "CTRL", v -> pressCtrl());
-            btnAlt = addKeyButton(keys, "ALT", v -> pressAlt());
-            addKeyButton(keys, "←", v -> pressLeft()).setContentDescription(context.getString(R.string.terminal_rail_left));
-            addKeyButton(keys, "↓", v -> pressDown()).setContentDescription(context.getString(R.string.terminal_rail_down));
-            addKeyButton(keys, "↑", v -> pressUp()).setContentDescription(context.getString(R.string.terminal_rail_up));
-            addKeyButton(keys, "→", v -> pressRight()).setContentDescription(context.getString(R.string.terminal_rail_right));
-            addKeyButton(keys, "PASTE", v -> pressPaste());
+            int railKeyMargin = Math.round(3f * getResources().getDisplayMetrics().density);
+            keys.setPaddingRelative(railKeyMargin, 0, railKeyMargin, 0);
+            addRailKeyButton(keys, "ESC", railKeyMargin, v -> pressEsc());
+            addRailKeyButton(keys, "TAB", railKeyMargin, v -> pressTab());
+            btnCtrl = addRailKeyButton(keys, "CTRL", railKeyMargin, v -> pressCtrl());
+            btnAlt = addRailKeyButton(keys, "ALT", railKeyMargin, v -> pressAlt());
+            addRailKeyButton(keys, "←", railKeyMargin, v -> pressLeft()).setContentDescription(context.getString(R.string.terminal_rail_left));
+            addRailKeyButton(keys, "↓", railKeyMargin, v -> pressDown()).setContentDescription(context.getString(R.string.terminal_rail_down));
+            addRailKeyButton(keys, "↑", railKeyMargin, v -> pressUp()).setContentDescription(context.getString(R.string.terminal_rail_up));
+            addRailKeyButton(keys, "→", railKeyMargin, v -> pressRight()).setContentDescription(context.getString(R.string.terminal_rail_right));
+            addRailKeyButton(keys, "PASTE", railKeyMargin, v -> pressPaste());
             scroll.addView(keys, new HorizontalScrollView.LayoutParams(LayoutParams.WRAP_CONTENT, touchTarget));
             primary.addView(scroll, new LayoutParams(0, touchTarget, 1f));
             disclosure = addKeyButton(primary, context.getString(R.string.terminal_rail_expand),
                     v -> setExpanded(!isExpanded()));
+            LayoutParams disclosureLp = (LayoutParams) disclosure.getLayoutParams();
+            disclosureLp.setMarginStart(gap);
+            disclosureLp.setMarginEnd(gap / 2);
+            disclosure.setLayoutParams(disclosureLp);
             addView(primary, new LayoutParams(LayoutParams.MATCH_PARENT, touchTarget));
 
             // No popup or overlay: requesting a second row resizes the VT grid via
@@ -490,6 +495,15 @@ public class MobileAuxiliaryKeyBar extends LinearLayout {
         Button button = addKeyButton(row, label, listener);
         ((LayoutParams) button.getLayoutParams()).weight = 1f;
         return button;
+    }
+
+    private Button addRailKeyButton(LinearLayout container, String label, int horizontalMargin,
+            OnClickListener listener) {
+        Button btn = addKeyButton(container, label, listener);
+        LayoutParams lp = (LayoutParams) btn.getLayoutParams();
+        lp.setMargins(horizontalMargin, 0, horizontalMargin, 0);
+        btn.setLayoutParams(lp);
+        return btn;
     }
 
     private Button addKeyButton(LinearLayout container, String label, OnClickListener listener) {

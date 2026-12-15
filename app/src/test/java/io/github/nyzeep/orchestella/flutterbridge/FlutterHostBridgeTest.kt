@@ -783,6 +783,32 @@ class FlutterHostBridgeTest {
         assertEquals("custom:1", themeStore.themeId())
         assertEquals("Lavender Lab", themeStore.customSlot(0)?.name)
         assertEquals("custom:1", slotSnap.theme.themeId)
+        assertEquals(0xFFEFEAF5L, slotSnap.theme.terminalFgArgb)
+
+        // Terminal-only font and prompt-symbol overrides never alter outer app UI text or accent
+        val uiTextBefore = slotSnap.theme.textArgb
+        val uiAccentBefore = slotSnap.theme.accentArgb
+        val fgSnap = controller.setTerminalCustomForeground(0xFF50FA7BL)
+        assertEquals(0xFF50FA7B.toInt(), themeStore.terminalCustomForeground())
+        assertEquals(0xFF50FA7BL, fgSnap.theme.terminalCustomFgArgb)
+        assertEquals(0xFF50FA7BL, fgSnap.theme.terminalFgArgb)
+        assertEquals("outer UI text must stay unchanged", uiTextBefore, fgSnap.theme.textArgb)
+
+        val symSnap = controller.setTerminalPromptAccent(0xFFFF79C6L)
+        assertEquals(0xFFFF79C6.toInt(), themeStore.terminalPromptAccent())
+        assertEquals(0xFFFF79C6L, symSnap.theme.terminalPromptAccentArgb)
+        assertEquals(0xFFFF79C6L, symSnap.theme.ansiColors[2])
+        assertEquals(0xFFFF79C6L, symSnap.theme.ansiColors[5])
+        assertEquals("outer UI text must stay unchanged", uiTextBefore, symSnap.theme.textArgb)
+        assertEquals("outer UI accent must stay unchanged", uiAccentBefore, symSnap.theme.accentArgb)
+
+        val resetFgSnap = controller.setTerminalCustomForeground(null)
+        assertNull(themeStore.terminalCustomForeground())
+        assertNull(resetFgSnap.theme.terminalCustomFgArgb)
+        assertEquals(0xFFEFEAF5L, resetFgSnap.theme.terminalFgArgb)
+        val resetSymSnap = controller.setTerminalPromptAccent(null)
+        assertNull(themeStore.terminalPromptAccent())
+        assertNull(resetSymSnap.theme.terminalPromptAccentArgb)
 
         // Clear active custom slot -> falls back safely to catalog default
         val clearedSnap = controller.clearCustomSlot(0L)

@@ -743,5 +743,118 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Custom slot terminal colors and accent-tab terminal font color override persist cleanly',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(
+            themeId: 'mascot-dark',
+            isDark: true,
+            reduceMotion: true,
+          ),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey('workstation_theme_studio_btn')),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Edit Custom Slot 1: pick custom terminal background & terminal font color via hex
+        await _revealStudioItem(
+          tester,
+          find.byKey(const ValueKey('custom_slot_edit_0')),
+        );
+        await tester.tap(find.byKey(const ValueKey('custom_slot_edit_0')));
+        await tester.pumpAndSettle();
+
+        final termBgInput = find.byKey(
+          const ValueKey('custom_slot_term_bg_hex_input'),
+        );
+        await tester.ensureVisible(termBgInput);
+        await tester.enterText(termBgInput, '#000000');
+        await tester.tap(
+          find.byKey(const ValueKey('custom_slot_term_bg_hex_apply')),
+        );
+        await tester.pumpAndSettle();
+
+        final termFgInput = find.byKey(
+          const ValueKey('custom_slot_term_fg_hex_input'),
+        );
+        await tester.ensureVisible(termFgInput);
+        await tester.enterText(termFgInput, '#50FA7B');
+        await tester.tap(
+          find.byKey(const ValueKey('custom_slot_term_fg_hex_apply')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('custom_slot_save_btn')));
+        await tester.pumpAndSettle();
+        expect(bridge.currentSnapshot.theme.themeId, 'custom:1');
+        expect(bridge.currentSnapshot.theme.terminalBgArgb, 0xFF000000);
+        expect(bridge.currentSnapshot.theme.terminalFgArgb, 0xFF50FA7B);
+
+        // 2. Switch to Accent tab & test terminal-only font & symbol color overrides
+        //    verifying outer app UI textArgb and accentArgb remain untouched.
+        final uiTextBefore = bridge.currentSnapshot.theme.textArgb;
+        final uiAccentBefore = bridge.currentSnapshot.theme.accentArgb;
+        await tester.tap(find.byKey(const ValueKey('studio_tab_accent')));
+        await tester.pumpAndSettle();
+        final scroll = find
+            .descendant(
+              of: find.byKey(const ValueKey('theme_studio_scroll_view')),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final fgHexInput = find.byKey(const ValueKey('terminal_fg_hex_input'));
+        await tester.scrollUntilVisible(fgHexInput, 260, scrollable: scroll);
+        await tester.enterText(fgHexInput, '#8BE9FD');
+        await tester.tap(find.byKey(const ValueKey('terminal_fg_hex_apply')));
+        await tester.pumpAndSettle();
+        expect(bridge.currentSnapshot.theme.terminalCustomFgArgb, 0xFF8BE9FD);
+        expect(bridge.currentSnapshot.theme.terminalFgArgb, 0xFF8BE9FD);
+        expect(bridge.currentSnapshot.theme.textArgb, uiTextBefore);
+
+        final symHexInput = find.byKey(
+          const ValueKey('terminal_prompt_hex_input'),
+        );
+        await tester.scrollUntilVisible(symHexInput, 260, scrollable: scroll);
+        await tester.enterText(symHexInput, '#FF79C6');
+        await tester.tap(
+          find.byKey(const ValueKey('terminal_prompt_hex_apply')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          bridge.currentSnapshot.theme.terminalPromptAccentArgb,
+          0xFFFF79C6,
+        );
+        expect(bridge.currentSnapshot.theme.ansiColors[2], 0xFFFF79C6);
+        expect(bridge.currentSnapshot.theme.ansiColors[5], 0xFFFF79C6);
+        expect(bridge.currentSnapshot.theme.textArgb, uiTextBefore);
+        expect(bridge.currentSnapshot.theme.accentArgb, uiAccentBefore);
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal_prompt_follow_theme_chip')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.currentSnapshot.theme.terminalPromptAccentArgb, isNull);
+
+        await tester.scrollUntilVisible(
+          find.byKey(const ValueKey('terminal_fg_follow_theme_chip')),
+          -200,
+          scrollable: scroll,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('terminal_fg_follow_theme_chip')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.currentSnapshot.theme.terminalCustomFgArgb, isNull);
+      },
+    );
   });
 }

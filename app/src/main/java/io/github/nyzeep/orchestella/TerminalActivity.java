@@ -678,10 +678,12 @@ public class TerminalActivity extends ComponentActivity {
             applyTerminalKeepScreenOn(getWindow(),
                     settingsManager != null && settingsManager.isTerminalKeepScreenOn());
             if (terminalView != null) {
+                Integer promptAccent = store.terminalPromptAccent();
                 terminalView.applyTheme(theme,
                         store.terminalFontSizeSp(),
                         store.terminalLetterSpacingEm(),
-                        store.terminalLineSpacingPx(), chrome);
+                        store.terminalLineSpacingPx(), chrome,
+                        promptAccent != null ? promptAccent : theme.getAccent());
                 terminalView.setCursorBlinkEnabled(settingsManager == null || settingsManager.isTerminalCursorBlinkEnabled());
                 terminalView.setBellFeedbackEnabled(
                         settingsManager == null || settingsManager.isTerminalBellHapticEnabled(),
@@ -948,7 +950,10 @@ public class TerminalActivity extends ComponentActivity {
         if (compactWorkspace) {
             // Rightmost safe-area slot, outside the VT grid. Never covers the prompt or cursor.
             workspaceDock.addView(auxiliaryKeyBar, new LinearLayout.LayoutParams(0, -2, 1f));
-            workspaceDock.addView(floatingSessionChip, new LinearLayout.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams chipDockLp = new LinearLayout.LayoutParams(-2, -2);
+            chipDockLp.setMarginStart(dpToPx(2));
+            chipDockLp.setMarginEnd(dpToPx(6));
+            workspaceDock.addView(floatingSessionChip, chipDockLp);
             sideSessionButton.setVisibility(View.GONE);
             workspaceDock.addView(sideSessionButton, new LinearLayout.LayoutParams(dpToPx(48),dpToPx(48)));
             rootLayout.addView(workspaceDock, new LinearLayout.LayoutParams(-1, -2));

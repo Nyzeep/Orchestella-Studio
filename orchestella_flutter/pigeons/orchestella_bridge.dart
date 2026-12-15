@@ -600,6 +600,8 @@ class ThemeTokens {
     this.terminalLetterSpacingEm,
     this.terminalLineSpacingPx,
     this.terminalBackgroundFilePath,
+    this.terminalCustomFgArgb,
+    this.terminalPromptAccentArgb,
   });
 
   final String themeId;
@@ -638,6 +640,9 @@ class ThemeTokens {
   final double? terminalLetterSpacingEm;
   final double? terminalLineSpacingPx;
   final String? terminalBackgroundFilePath;
+  // Terminal-only command-line foreground and prompt-symbol overrides (never alter app UI text).
+  final int? terminalCustomFgArgb;
+  final int? terminalPromptAccentArgb;
 }
 
 class HostCapabilities {
@@ -814,6 +819,10 @@ abstract class OrchestellaHostApi {
   WorkspaceSnapshot setPureBlack(bool enabled);
 
   WorkspaceSnapshot setCustomAccent(int? argb);
+
+  WorkspaceSnapshot setTerminalCustomForeground(int? argb);
+
+  WorkspaceSnapshot setTerminalPromptAccent(int? argb);
 
   WorkspaceSnapshot setTelemetryGlow(int? argb);
 

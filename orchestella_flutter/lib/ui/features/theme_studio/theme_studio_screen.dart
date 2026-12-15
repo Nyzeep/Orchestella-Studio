@@ -50,7 +50,13 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   final Object _studioGlassGroup = Object();
   final TextEditingController _hexController = TextEditingController();
   final TextEditingController _glowHexController = TextEditingController();
+  final TextEditingController _terminalFgHexController =
+      TextEditingController();
+  final TextEditingController _terminalPromptHexController =
+      TextEditingController();
   bool _savingGlow = false;
+  bool _savingTerminalFg = false;
+  bool _savingTerminalPrompt = false;
   String? _statusMessage;
   bool _statusIsError = false;
 
@@ -64,6 +70,8 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   void dispose() {
     _hexController.dispose();
     _glowHexController.dispose();
+    _terminalFgHexController.dispose();
+    _terminalPromptHexController.dispose();
     super.dispose();
   }
 
@@ -558,6 +566,348 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
   String _glowHex(int argb) =>
       '#${(argb & 0xFFFFFF).toRadixString(16).toUpperCase().padLeft(6, '0')}';
 
+  Future<void> _saveTerminalFg(int? argb) async {
+    if (_savingTerminalFg) return;
+    setState(() => _savingTerminalFg = true);
+    final saved = await widget.viewModel.setTerminalCustomForeground(argb);
+    if (!mounted) return;
+    setState(() => _savingTerminalFg = false);
+    if (saved) _terminalFgHexController.clear();
+    _setFeedback(
+      saved
+          ? argb == null
+                ? '终端命令行字体颜色已恢复跟随主题'
+                : '已应用终端字体颜色 ${_glowHex(argb)}（仅影响终端）'
+          : '终端字体颜色未保存，请重试',
+      isError: !saved,
+    );
+  }
+
+  Future<void> _saveTerminalPrompt(int? argb) async {
+    if (_savingTerminalPrompt) return;
+    setState(() => _savingTerminalPrompt = true);
+    final saved = await widget.viewModel.setTerminalPromptAccent(argb);
+    if (!mounted) return;
+    setState(() => _savingTerminalPrompt = false);
+    if (saved) _terminalPromptHexController.clear();
+    _setFeedback(
+      saved
+          ? argb == null
+                ? '终端提示符符号颜色已恢复跟随主题'
+                : '已应用终端符号颜色 ${_glowHex(argb)}（仅影响终端）'
+          : '终端符号颜色未保存，请重试',
+      isError: !saved,
+    );
+  }
+
+  Widget _buildTerminalCliColorsCard(
+    OpticalThemeData theme,
+    ThemeTokens? tokens,
+  ) {
+    final fgOverride = tokens?.terminalCustomFgArgb;
+    final promptOverride = tokens?.terminalPromptAccentArgb;
+    final termBg = Color(tokens?.terminalBgArgb ?? theme.terminalBg.toARGB32());
+    final termFg = Color(tokens?.terminalFgArgb ?? theme.terminalFg.toARGB32());
+    final ansi = theme.ansiColors;
+    final symbolColor = promptOverride != null
+        ? Color(promptOverride)
+        : (ansi.length > 5 ? ansi[5] : theme.accent);
+    const fgSwatches = <int>[
+      0xFFF8F8F2,
+      0xFFEFEAF5,
+      0xFF50FA7B,
+      0xFF8BE9FD,
+      0xFFF1FA8C,
+      0xFFFFB86C,
+      0xFFFF79C6,
+      0xFF1A1720,
+    ];
+    const promptSwatches = <int>[
+      0xFFFF79C6,
+      0xFF50FA7B,
+      0xFF8BE9FD,
+      0xFFBD93F9,
+      0xFFF1FA8C,
+      0xFFFE8019,
+      0xFF61AFEF,
+      0xFFD62828,
+    ];
+
+    void applyFgHex() {
+      final input = _terminalFgHexController.text.trim();
+      if (!RegExp(r'^#?[0-9A-Fa-f]{6}$').hasMatch(input)) {
+        _setFeedback('请输入 6 位十六进制颜色，例如 #50FA7B', isError: true);
+        return;
+      }
+      _saveTerminalFg(
+        0xFF000000 | int.parse(input.replaceFirst('#', ''), radix: 16),
+      );
+    }
+
+    void applyPromptHex() {
+      final input = _terminalPromptHexController.text.trim();
+      if (!RegExp(r'^#?[0-9A-Fa-f]{6}$').hasMatch(input)) {
+        _setFeedback('请输入 6 位十六进制颜色，例如 #FF79C6', isError: true);
+        return;
+      }
+      _saveTerminalPrompt(
+        0xFF000000 | int.parse(input.replaceFirst('#', ''), radix: 16),
+      );
+    }
+
+    return OpticalSurfaceCard(
+      key: const ValueKey('terminal_cli_colors_card'),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          _StudioLabel(
+            '终端命令行配色',
+            style: (styles) => styles.titleSmall?.copyWith(
+              color: theme.text,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          _StudioLabel(
+            '仅修改终端内命令行字体与提示符符号颜色，不影响外部界面文字。',
+            style: (styles) => styles.bodySmall?.copyWith(color: theme.textDim),
+          ),
+          Container(
+            key: const ValueKey('terminal_cli_colors_preview'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: termBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: theme.controlBorder),
+            ),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: symbolColor, width: 2),
+                ),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Text.rich(
+                  TextSpan(
+                    style: TextStyle(
+                      fontFamily: 'JetBrains Mono NL',
+                      fontFamilyFallback: const ['monospace'],
+                      fontSize: 12,
+                      color: termFg,
+                    ),
+                    children: [
+                      TextSpan(
+                        text: 'root@orchestella',
+                        style: TextStyle(
+                          color: ansi.length > 6 ? ansi[6] : termFg,
+                        ),
+                      ),
+                      const TextSpan(text: ':'),
+                      TextSpan(
+                        text: '~',
+                        style: TextStyle(
+                          color: ansi.length > 4 ? ansi[4] : termFg,
+                        ),
+                      ),
+                      TextSpan(
+                        text: '# ',
+                        style: TextStyle(
+                          color: symbolColor,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const TextSpan(text: 'echo "终端字体与符号"'),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 2),
+          _StudioLabel(
+            '命令行字体颜色',
+            style: (styles) => styles.bodyMedium?.copyWith(
+              color: theme.text,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              PreferenceChoice(
+                key: const ValueKey('terminal_fg_follow_theme_chip'),
+                label: const Text('跟随主题'),
+                selected: fgOverride == null,
+                onSelected: _savingTerminalFg || fgOverride == null
+                    ? null
+                    : (_) => _saveTerminalFg(null),
+              ),
+              _StudioLabel(
+                _glowHex(fgOverride ?? termFg.toARGB32()),
+                style: (styles) => styles.labelMedium?.copyWith(
+                  color: theme.textDim,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ],
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final swatch in fgSwatches)
+                _AccentSwatchButton(
+                  key: ValueKey('terminal_fg_swatch_${swatch.toRadixString(16)}'),
+                  argb: swatch,
+                  selected:
+                      fgOverride != null &&
+                      (fgOverride & 0x00FFFFFF) == (swatch & 0x00FFFFFF),
+                  semanticsZh: '终端字体颜色',
+                  semanticsEn: 'Terminal text color',
+                  onPressed: _savingTerminalFg
+                      ? null
+                      : () => _saveTerminalFg(swatch),
+                ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: MergeSemantics(
+                  child: Semantics(
+                    label: '终端命令行字体颜色，六位十六进制颜色',
+                    child: prism.TextField(
+                      key: const ValueKey('terminal_fg_hex_input'),
+                      controller: _terminalFgHexController,
+                      style: TextStyle(
+                        color: theme.text,
+                        fontFamily: 'monospace',
+                      ),
+                      decoration: prism.InputDecoration(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        hintText: '#50FA7B',
+                        hintStyle: TextStyle(color: theme.textDim),
+                        filled: true,
+                        fillColor: theme.surfaceRaised,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: prism.FilledButton(
+                  key: const ValueKey('terminal_fg_hex_apply'),
+                  onPressed: _savingTerminalFg ? null : applyFgHex,
+                  style: prism.ButtonStyle.from(
+                    backgroundColor: theme.primary,
+                    foregroundColor: theme.onPrimary,
+                  ),
+                  child: const Text('应用', semanticsLabel: '应用终端字体颜色'),
+                ),
+              ),
+            ],
+          ),
+          const prism.Divider(height: 16),
+          _StudioLabel(
+            '提示符符号颜色（# / \$）',
+            style: (styles) => styles.bodyMedium?.copyWith(
+              color: theme.text,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              PreferenceChoice(
+                key: const ValueKey('terminal_prompt_follow_theme_chip'),
+                label: const Text('跟随主题'),
+                selected: promptOverride == null,
+                onSelected: _savingTerminalPrompt || promptOverride == null
+                    ? null
+                    : (_) => _saveTerminalPrompt(null),
+              ),
+              _StudioLabel(
+                _glowHex(promptOverride ?? symbolColor.toARGB32()),
+                style: (styles) => styles.labelMedium?.copyWith(
+                  color: theme.textDim,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ],
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final swatch in promptSwatches)
+                _AccentSwatchButton(
+                  key: ValueKey(
+                    'terminal_prompt_swatch_${swatch.toRadixString(16)}',
+                  ),
+                  argb: swatch,
+                  selected:
+                      promptOverride != null &&
+                      (promptOverride & 0x00FFFFFF) == (swatch & 0x00FFFFFF),
+                  semanticsZh: '终端符号颜色',
+                  semanticsEn: 'Terminal symbol color',
+                  onPressed: _savingTerminalPrompt
+                      ? null
+                      : () => _saveTerminalPrompt(swatch),
+                ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: MergeSemantics(
+                  child: Semantics(
+                    label: '终端提示符符号颜色，六位十六进制颜色',
+                    child: prism.TextField(
+                      key: const ValueKey('terminal_prompt_hex_input'),
+                      controller: _terminalPromptHexController,
+                      style: TextStyle(
+                        color: theme.text,
+                        fontFamily: 'monospace',
+                      ),
+                      decoration: prism.InputDecoration(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        hintText: '#FF79C6',
+                        hintStyle: TextStyle(color: theme.textDim),
+                        filled: true,
+                        fillColor: theme.surfaceRaised,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: prism.FilledButton(
+                  key: const ValueKey('terminal_prompt_hex_apply'),
+                  onPressed: _savingTerminalPrompt ? null : applyPromptHex,
+                  style: prism.ButtonStyle.from(
+                    backgroundColor: theme.primary,
+                    foregroundColor: theme.onPrimary,
+                  ),
+                  child: const Text('应用', semanticsLabel: '应用终端符号颜色'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildGlowCard(OpticalThemeData theme, int? argb) {
     void applyHex() {
       final input = _glowHexController.text.trim();
@@ -905,6 +1255,8 @@ class _ThemeStudioScreenState extends State<ThemeStudioScreen> {
         ),
         const SizedBox(height: 12),
         RepaintBoundary(child: _buildGlowCard(theme, tokens?.telemetryGlowArgb)),
+        const SizedBox(height: 12),
+        RepaintBoundary(child: _buildTerminalCliColorsCard(theme, tokens)),
       ],
       ),
     );
@@ -1367,12 +1719,16 @@ class _AccentSwatchButton extends StatelessWidget {
     required this.selected,
     required this.onPressed,
     this.telemetryGlow = false,
+    this.semanticsZh,
+    this.semanticsEn,
   });
 
   final int argb;
   final bool selected;
   final VoidCallback? onPressed;
   final bool telemetryGlow;
+  final String? semanticsZh;
+  final String? semanticsEn;
 
   static const _names = <int, (String, String)>{
     0xff9b87c4: ('灰紫色', 'Dusty lavender'),
@@ -1396,9 +1752,11 @@ class _AccentSwatchButton extends StatelessWidget {
     final chinese =
         View.of(context).platformDispatcher.locale.languageCode == 'zh';
     final name = _names[argb] ?? ('自定义颜色', 'Custom color');
+    final prefixZh = semanticsZh ?? (telemetryGlow ? '遥测发光色' : '强调色');
+    final prefixEn = semanticsEn ?? (telemetryGlow ? 'Telemetry glow' : 'Accent color');
     final label = chinese
-        ? '${telemetryGlow ? '遥测发光色' : '强调色'}，${name.$1}，#$hex'
-        : '${telemetryGlow ? 'Telemetry glow' : 'Accent color'}, ${name.$2}, #$hex';
+        ? '$prefixZh，${name.$1}，#$hex'
+        : '$prefixEn, ${name.$2}, #$hex';
     return prism.IconButton(
       isSelected: selected,
       onPressed: onPressed,

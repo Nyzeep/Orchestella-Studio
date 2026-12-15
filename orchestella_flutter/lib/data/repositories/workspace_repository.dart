@@ -248,6 +248,30 @@ class WorkspaceRepository extends ChangeNotifier {
     }
   }
 
+  Future<bool> setTerminalCustomForeground(int? argb) async {
+    try {
+      final snap = await _bridge.setTerminalCustomForeground(argb);
+      _applySnapshot(snap);
+      return true;
+    } catch (e) {
+      _connectionError = '更新终端字体颜色失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> setTerminalPromptAccent(int? argb) async {
+    try {
+      final snap = await _bridge.setTerminalPromptAccent(argb);
+      _applySnapshot(snap);
+      return true;
+    } catch (e) {
+      _connectionError = '更新终端符号颜色失败：$e';
+      notifyListeners();
+      return false;
+    }
+  }
+
   Future<bool> setTelemetryGlow(int? argb) async {
     try {
       final snap = await _bridge.setTelemetryGlow(argb);
