@@ -74,9 +74,46 @@ the lock); vendored meson wheel `qemu-11.1.1/python/wheels/meson-1.11.1-py3-none
 (SHA-256 `9b3a0236…e0d80`). These run in the builder container and are not
 distributed in the APK.
 
-## 4. Guest assets shipped in the APK (Ticket 25 provenance)
+## 4. Guest assets shipped in the APK
 
-- `Image` (Linux kernel, GPL-2.0): SHA-256 `d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5`
+### Linux guest kernel
+
+The ARM64 `Image` is Linux 7.2.3 (GPL-2.0-only) with built-in bridge NAT,
+masquerading and nftables compatibility. The engine build record under
+`tools/qemu-android/gpl/` predates this kernel.
+
+- Image SHA-256 `cb8ad3079b305e202f067caa447c328fbf55f9ec33ad361d49c9bf8b3e6901cb`
+- [Unmodified Linux source](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.3.tar.xz)
+  SHA-256 `8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03`
+- Embedded and sidecar configuration SHA-256
+  `53b8e85c1bd66e1c42aa0112a036e44d8904ed81954e523eda7030495b82e63d`
+- [Guest assets build](https://github.com/Nyzeep/Orchestella-Studio/actions/runs/49331947732)
+  at commit `e86b54a3caf7a1d34ce7fb09fbfabe93f8b9047a`
+- `QEMU-kernel-corresponding-source.tar` SHA-256
+  `e023fe0d092b39590121b62fea00add3a90c016c120b830b1d66abab21bc8b43`
+
+Distribute this archive with the APK. It includes the upstream tarball,
+`kernel.config`, `BUILD-INPUTS`, `KERNEL-REVISION`, the Gradle wrapper and the
+guest build tree. Extract it on a Linux filesystem. In a fresh linux/amd64
+container using the digest in `guest-assets/inputs/inputs.lock`, run the
+following from the extracted root as in the guest workflow. The dependency
+installer replaces the disposable container's APT sources.
+
+```sh
+./guest-assets/ci/install-builder-dependencies.sh
+export GUEST_ASSETS_DOWNLOAD_CACHE="$PWD"
+./guest-assets/scripts/check-reproducible.sh
+export GUEST_ASSETS_OUT_DIR="$(mktemp -d /tmp/droidlayer-guest-assets.XXXXXXXX)"
+./guest-assets/build.sh
+cmp kernel.config "$GUEST_ASSETS_OUT_DIR/kernel.config"
+sha256sum "$GUEST_ASSETS_OUT_DIR/Image"
+```
+
+Use only `Image` from this build. The separately pinned initramfs and
+control agent below have their own corresponding source.
+
+### Initramfs and guest agent
+
 - `initramfs.cpio.gz`: SHA-256 `cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974`
   (W02-04). The previous archive was
   `c96fe6e6d95b097b7b7509a669b8aaf19acf73de4541d4b4e069795213540361`. A replay of
@@ -99,16 +136,15 @@ distributed in the APK.
 - The separate `guest_init` resource is regenerated from the canonical runtime, provision,
   shell, profile and display sources by `sync-guest-init.py`; it is validated
   independently from the unchanged non-agent bundle entries.
-- Provenance, licenses, and corresponding-source records: the Ticket 25 asset
-  root `SHA256SUMS` (12/12 verified before every copy), its `GPL-SOURCES.md`,
-  `SOURCE-OFFER.txt`, and `BUILD-INPUTS` records. These are inputs to this APK;
-  they are not relabeled as QEMU evidence.
+- The Ticket 25 asset root records the original initramfs inputs in
+  `SHA256SUMS`, `GPL-SOURCES.md`, `SOURCE-OFFER.txt` and `BUILD-INPUTS`.
 
 ## 5. Corresponding source offer
 
 The complete corresponding source for every GPL work listed above consists of
 the pinned upstream archives (§1–§2), the DroidLayer build entrypoint and
-cross-build scripts (§1), the lock `tools/qemu-android/qemu-jni.lock`, and this
+cross-build scripts (§1), the guest materials in §4, the lock
+`tools/qemu-android/qemu-jni.lock`, and this
 record; all are retained and verifiable by SHA-256. At the time of a public
 binary release, the public corresponding-source channel (immutable release tag
 plus matching source bundle, per `docs/adr/0014-licensing.md` §3) is

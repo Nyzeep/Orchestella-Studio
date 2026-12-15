@@ -1,6 +1,6 @@
 # QEMU-BUILD-INPUTS (DroidLayer Ticket 26, 2026-09-25)
 # Machine-readable build-input record for the shipped QEMU Android binaries.
-# Every field is a pin from tools/qemu-android/qemu-jni.lock (125 keys,
+# The original engine pins come from tools/qemu-android/qemu-jni.lock (125 keys,
 # sha256 d3326352d0078fea3f3f666dd2113614915d53481a8e9eb1f363227efe8c9822)
 # plus the recorded build execution facts. A missing value is a build failure.
 schema=qemu-build-inputs-1
@@ -92,7 +92,15 @@ runtime_data=none
 # QEMU engine inputs above are distinct from the guest payload below.
 # The W02-04 guest-agent reproduction and provenance supersede the historical
 # Ticket 26/Phase 5 guest digests, not the engine's own build records.
-guest_kernel_image_sha256=d56677f4a2801ab9a9faa68be448d8ca92de5b1058c68b1e132377d810435dc5
+guest_kernel_image_sha256=cb8ad3079b305e202f067caa447c328fbf55f9ec33ad361d49c9bf8b3e6901cb
+guest_kernel_image_bytes=52075008
+guest_kernel_version=7.2.3
+guest_kernel_source_sha256=8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03
+guest_kernel_recipe_commit=e86b54a3caf7a1d34ce7fb09fbfabe93f8b9047a
+guest_kernel_config_sha256=53b8e85c1bd66e1c42aa0112a036e44d8904ed81954e523eda7030495b82e63d
+guest_kernel_build_inputs_sha256=938e79a810f1bc10d062075ae0c9779a20d2748b24163237fc368969706f40e0
+guest_kernel_source_bundle=QEMU-kernel-corresponding-source.tar
+guest_kernel_source_bundle_sha256=e023fe0d092b39590121b62fea00add3a90c016c120b830b1d66abab21bc8b43
 guest_initramfs_sha256=cfb4e95b0b3c5b0fa46599b852e440e9e09cec7c3478055d30cf0adf95ec0974
 guest_agent_sha256=e39fe5af20d9ca0b8e186803fadf890dafc869f42ca8cafee0d5fbd019955577
 guest_agent_bytes=663560

@@ -68,6 +68,29 @@ class CheckApkTest(unittest.TestCase):
         self.assertEqual([], problems)
         self.assertEqual([], warnings)
 
+    def test_kernel_source_follows_the_trusted_build_record(self) -> None:
+        apk = self._apk()
+        source = self.root / "kernel-source.tar"
+        source.write_bytes(b"source")
+        manifest = self._manifest()
+        record = (
+            f"guest_kernel_image_sha256={manifest['Image']}\n"
+            f"guest_kernel_source_bundle={source.name}\n"
+            f"guest_kernel_source_bundle_sha256={_sha(b'source')}\n"
+        ).encode()
+        manifest["QEMU-BUILD-INPUTS"] = _sha(record)
+        self.assertTrue(gate.check_kernel_source(apk, manifest, source))
+        with zipfile.ZipFile(apk, "a") as archive:
+            archive.writestr("assets/QEMU-BUILD-INPUTS", record)
+        self.assertEqual(gate.check_kernel_source(apk, manifest, source), [])
+        for field in ("Image", "QEMU-BUILD-INPUTS"):
+            bad = {**manifest, field: _sha(b"stale")}
+            self.assertTrue(gate.check_kernel_source(apk, bad, source))
+        source.write_bytes(b"other")
+        self.assertTrue(gate.check_kernel_source(apk, manifest, source))
+        source.unlink()
+        self.assertTrue(gate.check_kernel_source(apk, manifest, source))
+
     def test_payload_less_apk_is_the_0_6_0_incident(self) -> None:
         problems, _ = gate.check_apk(self._apk(with_qemu=False), self._manifest())
         self.assertEqual(1, len(problems))
