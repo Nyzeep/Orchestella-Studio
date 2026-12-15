@@ -12,6 +12,62 @@ void main() {
     await ensureReadableTestFonts();
   });
 
+  testWidgets('settings share one inset and keep dashboard actions apart', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = FakeWorkspaceBridgeService(
+      initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+    );
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(workspaceTarget('dock_item_config'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('settings_nav_system')));
+    await tester.pumpAndSettle();
+
+    final start = tester.getTopLeft(find.text('下载镜像源')).dx;
+    final mirror = find.byKey(const ValueKey('settings_mirror_ALIYUN'));
+    expect(mirror.hitTestable(), findsOneWidget);
+    expect(tester.getRect(mirror).right, lessThanOrEqualTo(360 - 34));
+    for (final heading in ['终端与桌面', '桌面共享', '系统启动、更新与诊断', '工作站布局']) {
+      expect(tester.getTopLeft(find.text(heading)).dx, closeTo(start, .5));
+    }
+    Finder action(String role) =>
+        find.byKey(ValueKey('settings_dash_${role}_Primary'));
+    await tester.ensureVisible(action('card'));
+    await tester.pumpAndSettle();
+    final chip = tester.getRect(action('card'));
+    final up = tester.getRect(action('up'));
+    final down = tester.getRect(action('down'));
+    expect(up.left - chip.right, greaterThanOrEqualTo(8));
+    expect(down.left - up.right, greaterThanOrEqualTo(8));
+    for (final button in [chip, up, down]) {
+      expect(button.height, greaterThanOrEqualTo(48));
+      expect(button.width, greaterThanOrEqualTo(48));
+      expect(button.center.dy, closeTo(chip.center.dy, .5));
+    }
+    expect(tester.getCenter(find.text('主焦点实例卡片')), chip.center);
+    await tester.tap(action('card'));
+    await tester.pumpAndSettle();
+    expect(bridge.appSettings.dashboardHiddenCards, contains('Primary'));
+
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.binding.setSurfaceSize(const Size(320, 800));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(action('down'));
+    await tester.pumpAndSettle();
+    final largeChip = tester.getRect(action('card'));
+    final arrows = tester.getRect(action('up')).expandToInclude(
+      tester.getRect(action('down')),
+    );
+    expect(arrows.top, greaterThan(largeChip.bottom));
+    expect(arrows.center.dx, closeTo(largeChip.center.dx, .5));
+    expect(tester.takeException(), isNull);
+  });
+
   group('Stage 2C: Settings Hub, Sub-pages, Log Viewer, Guest Features, Compat & About', () {
     testWidgets(
       'navigates all Config Hub sub-pages, updates 18+ settings keys, filters logs, and keeps one workstation',

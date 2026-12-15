@@ -421,18 +421,22 @@ class PreferenceChoice extends StatelessWidget {
       fill: selected ? theme.activeFill : theme.bubble,
       shape: prism.AppShape.full,
       tapTarget: const Size.square(48),
-      minimum: const BoxConstraints(minWidth: 48, minHeight: 34),
+      minimum: const BoxConstraints(minWidth: 48, minHeight: 40),
       selected: selected,
       onPressed: onSelected == null ? null : () => onSelected!(!selected),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       child: DefaultTextStyle.merge(
+        textAlign: TextAlign.center,
         style: TextStyle(
           fontSize: 13,
+          height: 18 / 13,
+          leadingDistribution: TextLeadingDistribution.even,
           fontWeight: FontWeight.w600,
           color: selected ? theme.activeInk : theme.bubbleInk,
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
           spacing: 6,
           children: [
             ?avatar,
