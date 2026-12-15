@@ -3,6 +3,12 @@ plugins {
 }
 
 repositories {
+    // Prefer Google's official Maven Central mirror before mavenCentral() so
+    // uncached CI containers do not fail with HTTP 429 from repo.maven.apache.org.
+    // Every artifact remains SHA-256 verified by guest-assets/gradle/verification-metadata.xml.
+    maven {
+        url = uri("https://maven-central.storage-download.googleapis.com/maven2")
+    }
     mavenCentral()
 }
 
