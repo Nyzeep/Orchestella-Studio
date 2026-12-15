@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -24,6 +25,7 @@ import '../settings/guest_features_screen.dart';
 import '../settings/log_viewer_screen.dart';
 import '../settings/settings_screen.dart';
 import '../settings/settings_sub_screen.dart';
+import '../shared/storage_distribution.dart';
 import '../theme_studio/theme_studio_screen.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/instance_switcher_section.dart';
@@ -200,6 +202,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           restore.requestFocus();
         }
       });
+    }
+    if (!widget.viewModel.dashboardLayout.isVisible('Metrics') &&
+        _resource.value != null) {
+      _resource.value = null;
     }
     if (widget.viewModel.isActiveInstanceTrulyRunning) {
       _schedulePrimaryDeckVisibilityCheck();
@@ -524,6 +530,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                             isShortLandscape,
                             dockHeightReserve,
                             vm.showConnections,
+                            vm.dashboardLayout,
                           ),
                           buildTab: buildTab,
                         ),
@@ -718,6 +725,21 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     required bool compact,
   }) {
     final snap = vm.snapshot;
+    final layout = vm.dashboardLayout;
+    final primaryVisible = layout.isVisible('Primary');
+    final errorBanner = vm.bridgeDisconnected && vm.connectionError != null
+        ? _ErrorBanner(
+            key: const ValueKey('bridge_disconnected_banner'),
+            message: vm.connectionError!,
+            onRetry: vm.refresh,
+          )
+        : snap?.lastError != null
+        ? _ErrorBanner(
+            key: const ValueKey('host_error_banner'),
+            message: snap!.lastError!.message,
+            onRetry: vm.refresh,
+          )
+        : null;
     final toolbar = WorkstationStatusRibbon(
       instanceCount: snap?.instances.length ?? 0,
       runningCount: vm.runningCount,
@@ -731,19 +753,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
     final deck = PrimaryInstanceDeck(
       key: _primaryDeckKey,
-      header: vm.bridgeDisconnected && vm.connectionError != null
-          ? _ErrorBanner(
-              key: const ValueKey('bridge_disconnected_banner'),
-              message: vm.connectionError!,
-              onRetry: vm.refresh,
-            )
-          : snap?.lastError != null
-          ? _ErrorBanner(
-              key: const ValueKey('host_error_banner'),
-              message: snap!.lastError!.message,
-              onRetry: vm.refresh,
-            )
-          : null,
+      header: primaryVisible ? errorBanner : null,
       instance: vm.activeInstance,
       hostConnected: !vm.bridgeDisconnected,
       desktopEntryAllowed:
@@ -759,6 +769,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       onDesktopAction: vm.openActiveDesktop,
       onInspectDetails: vm.openDetailSheet,
       onCreateInstance: vm.openWizard,
+    );
+    final storageCard = _WorkstationStorageSection(
+      telemetryChanges: vm.telemetryChanges,
+      resourceSelection: _resource,
+      showPendingPlaceholder: !layout.isVisible('Metrics'),
     );
     final meters = ValueListenableBuilder(
       valueListenable: vm.telemetryChanges,
@@ -780,20 +795,15 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
               telemetry: reading ?? _unknownTelemetry(),
               selection: selection,
               onSelect: (next) => _resource.value = next,
+              showStorageDistribution: false,
             ),
           );
         },
       ),
     );
-    final activity = ValueListenableBuilder(
+    final activityChart = ValueListenableBuilder(
       valueListenable: vm.telemetryChanges,
-      child: snap?.recommendationLabel == null
-          ? null
-          : _RecommendationNote(
-              title: snap!.recommendationLabel!,
-              detail: snap.recommendationDetail ?? '',
-            ),
-      builder: (context, reading, note) {
+      builder: (context, reading, _) {
         final history = vm.history.samples;
         final showChart =
             reading != null &&
@@ -802,25 +812,24 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                 history.any(
                   (s) => s != null && (s.ramKnown || s.storageKnown),
                 ));
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 6,
-          children: [
-            if (showChart)
-              ValueListenableBuilder(
-                valueListenable: _resource,
-                builder: (context, selection, _) => ResourceActivity(
-                  history: history,
-                  current: reading,
-                  selection: selection,
-                  onSelect: (kind) => _resource.value = kind,
-                ),
-              ),
-            ?note,
-          ],
+        if (!showChart) return const SizedBox.shrink();
+        return ValueListenableBuilder(
+          valueListenable: _resource,
+          builder: (context, selection, _) => ResourceActivity(
+            history: history,
+            current: reading,
+            selection: selection,
+            onSelect: (kind) => _resource.value = kind,
+          ),
         );
       },
     );
+    final recommendationNote = snap?.recommendationLabel == null
+        ? null
+        : _RecommendationNote(
+            title: snap!.recommendationLabel!,
+            detail: snap.recommendationDetail ?? '',
+          );
     final switcher = vm.activeInstance == null
         ? null
         : InstanceSwitcherSection(
@@ -842,43 +851,130 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     // Keep the same reading order on narrow and wide displays, and isolate
     // each dashboard section's PictureLayer so Prism only replays overlapping
     // sections during scroll and preserves cached bands on telemetry ticks.
-    Widget section(double index, Widget child) => RepaintBoundary(
-      child: Semantics(
-        container: true,
-        sortKey: OrdinalSortKey(index),
-        child: FocusTraversalOrder(
-          order: NumericFocusOrder(index),
-          child: FocusTraversalGroup(child: child),
+    var orderIndex = 1.0;
+    Widget section(Widget child) {
+      final index = orderIndex;
+      orderIndex += 1.0;
+      return RepaintBoundary(
+        child: Semantics(
+          container: true,
+          sortKey: OrdinalSortKey(index),
+          child: FocusTraversalOrder(
+            order: NumericFocusOrder(index),
+            child: FocusTraversalGroup(child: child),
+          ),
         ),
-      ),
-    );
+      );
+    }
+
+    Widget? buildCardWidget(String id) => switch (id) {
+      'Primary' => deck,
+      'Storage' => storageCard,
+      'Metrics' => meters,
+      'Recent' =>
+        switcher == null
+            ? null
+            : KeyedSubtree(
+                key: const ValueKey('workstation_history_section'),
+                child: switcher,
+              ),
+      _ => null,
+    };
+
+    final visibleCards = <String>[
+      for (final id in layout.visibleOrder)
+        if (id != 'Recent' || switcher != null) id,
+    ];
+    final bodyChildren = <Widget>[section(toolbar)];
+    if (!primaryVisible && errorBanner != null) {
+      bodyChildren.add(section(errorBanner));
+    }
+    if (visibleCards.isEmpty) {
+      bodyChildren.add(
+        section(
+          _AllCardsHiddenRecoveryCard(
+            key: const ValueKey('workstation_all_cards_hidden_card'),
+            activeInstance: vm.activeInstance,
+            allCardsHidden: layout.isAllHidden,
+            onRestoreAll: vm.restoreDashboardLayout,
+            onOpenLayoutSettings: () => vm.openSettingsSubpage('system'),
+            onPrimaryAction: vm.triggerPrimaryAction,
+            onOpenAllInstances: () => vm.selectTab('instances'),
+          ),
+        ),
+      );
+    } else {
+      if (!primaryVisible) {
+        bodyChildren.add(
+          section(
+            _HiddenPrimaryEntryBar(
+              key: const ValueKey('workstation_hidden_primary_entry'),
+              activeInstance: vm.activeInstance,
+              onPrimaryAction: vm.triggerPrimaryAction,
+              onOpenAllInstances: () => vm.selectTab('instances'),
+              onOpenLayoutSettings: () => vm.openSettingsSubpage('system'),
+            ),
+          ),
+        );
+      }
+      var i = 0;
+      while (i < visibleCards.length) {
+        final id = visibleCards[i];
+        if (isWide &&
+            id == 'Primary' &&
+            i + 1 < visibleCards.length &&
+            (visibleCards[i + 1] == 'Storage' ||
+                visibleCards[i + 1] == 'Metrics')) {
+          final pairedRight = <String>[];
+          var j = i + 1;
+          while (j < visibleCards.length &&
+              (visibleCards[j] == 'Storage' || visibleCards[j] == 'Metrics')) {
+            pairedRight.add(visibleCards[j]);
+            j++;
+          }
+          final rightWidgets = <Widget>[
+            for (final rightId in pairedRight)
+              section(buildCardWidget(rightId)!),
+          ];
+          bodyChildren.add(
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 16,
+              children: [
+                Expanded(child: section(deck)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: compact ? 8 : 12,
+                    children: rightWidgets,
+                  ),
+                ),
+              ],
+            ),
+          );
+          i = j;
+          continue;
+        }
+        final card = buildCardWidget(id);
+        if (card != null) {
+          bodyChildren.add(section(card));
+        }
+        i++;
+      }
+      if (layout.isVisible('Metrics')) {
+        bodyChildren.add(section(activityChart));
+      }
+    }
+    if (recommendationNote != null) {
+      bodyChildren.add(section(recommendationNote));
+    }
+
     return FocusTraversalGroup(
       policy: OrderedTraversalPolicy(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: compact ? 8 : 12,
-        children: [
-          section(1, toolbar),
-          if (isWide)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 16,
-              children: [
-                Expanded(child: section(2, deck)),
-                Expanded(child: section(3, meters)),
-              ],
-            )
-          else ...[
-            section(2, deck),
-            section(3, meters),
-          ],
-          if (switcher != null)
-            KeyedSubtree(
-              key: const ValueKey('workstation_history_section'),
-              child: section(4, switcher),
-            ),
-          section(5, activity),
-        ],
+        children: bodyChildren,
       ),
     );
   }
@@ -1100,6 +1196,236 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _WorkstationStorageSection extends StatelessWidget {
+  const _WorkstationStorageSection({
+    required this.telemetryChanges,
+    required this.resourceSelection,
+    required this.showPendingPlaceholder,
+  });
+
+  final ValueListenable<TelemetrySnapshot?> telemetryChanges;
+  final ValueListenable<ResourceKind?> resourceSelection;
+  final bool showPendingPlaceholder;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<TelemetrySnapshot?>(
+      valueListenable: telemetryChanges,
+      builder: (context, reading, _) => ValueListenableBuilder<ResourceKind?>(
+        valueListenable: resourceSelection,
+        builder: (context, selection, _) {
+          if (selection != null && selection != ResourceKind.storage) {
+            return const SizedBox.shrink();
+          }
+          final t = reading;
+          final storage = t == null ? null : resourceUsage(t, memory: false);
+          if (storage == null) {
+            if (!showPendingPlaceholder) return const SizedBox.shrink();
+            final theme = OpticalTheme.of(context);
+            final type = Theme.of(context).textTheme;
+            return OpticalSurfaceCard(
+              key: const ValueKey('workstation_storage_section'),
+              flat: true,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  Semantics(
+                    header: true,
+                    child: Text('存储与配额', style: type.titleMedium),
+                  ),
+                  Text(
+                    '等待存储采样',
+                    style: type.bodySmall?.copyWith(
+                      color: OpticalSurfaceCard.inkOnCard(
+                        context,
+                        theme.textDim,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }
+          return KeyedSubtree(
+            key: const ValueKey('workstation_storage_section'),
+            child: RepaintBoundary(
+              child: StorageDistribution(
+                key: const ValueKey('host_storage_distribution'),
+                parts: [
+                  (label: '已用', bytes: t!.storageUsedBytes),
+                  (
+                    label: '可用',
+                    bytes: t.storageTotalBytes - t.storageUsedBytes,
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _HiddenPrimaryEntryBar extends StatelessWidget {
+  const _HiddenPrimaryEntryBar({
+    super.key,
+    required this.activeInstance,
+    required this.onPrimaryAction,
+    required this.onOpenAllInstances,
+    required this.onOpenLayoutSettings,
+  });
+
+  final InstanceSummary? activeInstance;
+  final VoidCallback onPrimaryAction;
+  final VoidCallback onOpenAllInstances;
+  final VoidCallback onOpenLayoutSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final type = Theme.of(context).textTheme;
+    final instance = activeInstance;
+    final actionLabel = instance == null
+        ? '新建实例'
+        : instance.status == InstanceStatus.running
+        ? '打开终端'
+        : '启动实例';
+    return OpticalSurfaceCard(
+      flat: true,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Text(
+            instance == null
+                ? '主焦点卡片已隐藏 · 当前暂无实例'
+                : '当前实例：${instance.name}（${instanceStatusLabel(instance.status)}）',
+            style: type.bodyMedium?.copyWith(
+              color: OpticalSurfaceCard.inkOnCard(context, theme.text),
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: FilledButton(
+                  key: const ValueKey('workstation_hidden_primary_action_btn'),
+                  onPressed: onPrimaryAction,
+                  child: Text(actionLabel),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: OutlinedButton(
+                  key: const ValueKey('workstation_hidden_primary_list_btn'),
+                  onPressed: onOpenAllInstances,
+                  child: const Text('全部实例'),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: TextButton(
+                  onPressed: onOpenLayoutSettings,
+                  child: const Text('布局设置'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AllCardsHiddenRecoveryCard extends StatelessWidget {
+  const _AllCardsHiddenRecoveryCard({
+    super.key,
+    required this.activeInstance,
+    required this.allCardsHidden,
+    required this.onRestoreAll,
+    required this.onOpenLayoutSettings,
+    required this.onPrimaryAction,
+    required this.onOpenAllInstances,
+  });
+
+  final InstanceSummary? activeInstance;
+  final bool allCardsHidden;
+  final VoidCallback onRestoreAll;
+  final VoidCallback onOpenLayoutSettings;
+  final VoidCallback onPrimaryAction;
+  final VoidCallback onOpenAllInstances;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = OpticalTheme.of(context);
+    final type = Theme.of(context).textTheme;
+    return OpticalSurfaceCard(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
+        children: [
+          Text(
+            allCardsHidden ? '工作站卡片已全部隐藏' : '当前无可见工作站卡片',
+            style: type.titleMedium?.copyWith(
+              color: OpticalSurfaceCard.inkOnCard(context, theme.text),
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          Text(
+            allCardsHidden
+                ? '你可以一键恢复全部工作站卡片，或前往系统设置自定义排序与显隐。'
+                : '其余卡片已隐藏且当前尚未创建实例，可恢复卡片或立即新建实例。',
+            style: type.bodySmall?.copyWith(
+              color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
+            ),
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: FilledButton(
+                  key: const ValueKey('workstation_restore_layout_btn'),
+                  onPressed: onRestoreAll,
+                  child: const Text('恢复全部卡片'),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: OutlinedButton(
+                  key: const ValueKey('workstation_open_layout_settings_btn'),
+                  onPressed: onOpenLayoutSettings,
+                  child: const Text('自定义布局'),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: TextButton(
+                  onPressed: activeInstance == null
+                      ? onPrimaryAction
+                      : onOpenAllInstances,
+                  child: Text(activeInstance == null ? '新建实例' : '全部实例'),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

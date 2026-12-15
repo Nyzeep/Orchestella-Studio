@@ -1101,4 +1101,63 @@ class FlutterHostBridgeTest {
         assertFalse(liveRestart.completed)
         assertEquals(1, starts)
     }
+
+    @Test
+    fun dashboardLayoutPersistsThroughRealSharedPreferencesStoreAcrossColdRestart() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val editStore1 = io.github.nyzeep.orchestella.ui.screens.dashboard.SharedPreferencesDashboardEditStore(context)
+        val settingsPrefs = InMemorySharedPreferences()
+        val settings = SettingsManager(settingsPrefs)
+        val themeStore = ThemeStore(InMemorySharedPreferences())
+
+        fun portBackedBy(store: io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditStore): WorkspaceHostPort =
+            object : WorkspaceHostPort by FakeHostPort() {
+                override fun readDashboardLayout(): Pair<List<String>, List<String>> {
+                    val order = io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec
+                        .ensureCompleteOrder(
+                            io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec.parseOrder(
+                                store.getString(
+                                    io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec.KEY_ORDER,
+                                ),
+                            ),
+                        ).map { it.name }
+                    val hidden = io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec
+                        .parseHidden(
+                            store.getString(
+                                io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec.KEY_HIDDEN,
+                            ),
+                        ).map { it.name }
+                    return Pair(order, hidden)
+                }
+
+                override fun writeDashboardLayout(order: List<String>, hidden: List<String>) {
+                    store.putString(
+                        io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec.KEY_ORDER,
+                        order.joinToString(","),
+                    )
+                    store.putString(
+                        io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditSpec.KEY_HIDDEN,
+                        hidden.joinToString(","),
+                    )
+                }
+            }
+
+        val controller1 = FlutterWorkspaceController(portBackedBy(editStore1), settings, themeStore)
+        val current = controller1.getAppSettings()
+        val saved = controller1.updateAppSettings(
+            current.copy(
+                dashboardCardOrder = listOf("Metrics", "Primary", "Recent", "Storage"),
+                dashboardHiddenCards = listOf("Storage"),
+            ),
+        )
+        assertEquals(listOf("Metrics", "Primary", "Recent", "Storage"), saved.dashboardCardOrder)
+        assertEquals(listOf("Storage"), saved.dashboardHiddenCards)
+
+        // Simulate cold process restart with a fresh SharedPreferencesDashboardEditStore + Controller
+        val editStore2 = io.github.nyzeep.orchestella.ui.screens.dashboard.SharedPreferencesDashboardEditStore(context)
+        val controller2 = FlutterWorkspaceController(portBackedBy(editStore2), settings, themeStore)
+        val reloaded = controller2.getAppSettings()
+        assertEquals(listOf("Metrics", "Primary", "Recent", "Storage"), reloaded.dashboardCardOrder)
+        assertEquals(listOf("Storage"), reloaded.dashboardHiddenCards)
+    }
 }
