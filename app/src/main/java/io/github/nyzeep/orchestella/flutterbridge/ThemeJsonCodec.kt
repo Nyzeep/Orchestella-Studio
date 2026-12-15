@@ -42,6 +42,8 @@ object ThemeJsonCodec {
             ThemeStore.KEY_CUSTOM_ACCENT to store.customAccent(),
             ThemeStore.KEY_TELEMETRY_GLOW to store.telemetryGlow(),
             ThemeStore.KEY_CUSTOM_TEXT to store.customText(),
+            ThemeStore.KEY_TERMINAL_CUSTOM_FG to store.terminalCustomForeground(),
+            ThemeStore.KEY_TERMINAL_PROMPT_ACCENT to store.terminalPromptAccent(),
             ThemeStore.KEY_BACKGROUND_URI to store.backgroundUri(),
             ThemeStore.KEY_TERMINAL_BACKGROUND_URI to store.terminalBackgroundUri(),
         )
@@ -203,6 +205,18 @@ object ThemeJsonCodec {
             val text = (root[ThemeStore.KEY_CUSTOM_TEXT] as? Number)?.toInt()
             store.setCustomText(text)
             if (text != null) restoredKeys++
+        }
+        if (root.containsKey(ThemeStore.KEY_TERMINAL_CUSTOM_FG)) {
+            when (val fg = root[ThemeStore.KEY_TERMINAL_CUSTOM_FG]) {
+                null -> { store.setTerminalCustomForeground(null); restoredKeys++ }
+                is Number -> { store.setTerminalCustomForeground(fg.toInt()); restoredKeys++ }
+            }
+        }
+        if (root.containsKey(ThemeStore.KEY_TERMINAL_PROMPT_ACCENT)) {
+            when (val sym = root[ThemeStore.KEY_TERMINAL_PROMPT_ACCENT]) {
+                null -> { store.setTerminalPromptAccent(null); restoredKeys++ }
+                is Number -> { store.setTerminalPromptAccent(sym.toInt()); restoredKeys++ }
+            }
         }
         if (root.containsKey(ThemeStore.KEY_BACKGROUND_URI)) {
             store.setBackgroundUri(bgUri)

@@ -1375,4 +1375,43 @@ class ModernTerminalViewCanvasTest {
         assertEquals(0, presentCount.get())
         assertTrue(view.canvasModel === modelBeforeDetach)
     }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun applyThemeUpdatesCustomTerminalForegroundAndFollowBottomAlignsTopRow() {
+        val transcript = (1..40).joinToString("\r\n") { "line-$it" } + "\r\n"
+        val (view, _) = newSessionView(transcript)
+        idleMainLooper()
+        view.setCanvasRenderingEnabled(true)
+        layoutView(view, 400, 305)
+        idleMainLooper()
+        view.scrollToBottom()
+        idleMainLooper()
+
+        assertEquals(view.getChildAt(0).height - view.height, view.scrollY)
+        val renderer = view.canvasRenderer
+        val topClip = view.scrollY - renderer.originYPx()
+        assertTrue("expected overflowed transcript to scroll past top origin", topClip > 0)
+        assertEquals(
+            "follow-bottom scrollY must land on a row boundary to avoid slicing the top line",
+            0,
+            topClip % renderer.rowHeightPx(),
+        )
+
+        val customGreen = 0xFF50FA7B.toInt()
+        val customBg = 0xFF0B0910.toInt()
+        val customTheme = ThemeCatalog.constructivistWorkstation.copy(
+            terminalBackground = customBg,
+            terminalForeground = customGreen,
+        )
+        try {
+            view.applyTheme(customTheme, 14, 0f, 0f)
+            assertEquals(customGreen, DraculaPalette.themedForeground())
+            assertEquals(customBg, DraculaPalette.themedBackground())
+            val plainSpan = TerminalSpan("echo ok", null, null, false, false, false, false)
+            assertEquals(customGreen, plainSpan.effectiveForegroundColor)
+        } finally {
+            DraculaPalette.setPaletteOverride(null, 0, 0)
+        }
+    }
 }

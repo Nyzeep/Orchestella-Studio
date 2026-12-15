@@ -325,6 +325,21 @@ check "POSIX renderer shows the exit status" "$WORK/posix.flat" '✗ 7'
 check "POSIX renderer uses bold sigil" "$WORK/posix.flat" '<ESC>[1;3'
 reject "POSIX renderer never uses retired newline arrow" "$WORK/posix.flat" '❯'
 
+# ------------------------------------------------------- BusyBox ash width mode
+cat > "$WORK/ash.sh" <<'SCRIPT'
+export TERM=xterm-256color
+. "$SHELL_DIR/orchestella-prompt.sh" > /dev/null 2>&1
+USER=root HOSTNAME=qa-uml-alpine HOME=/root PWD=/root
+__orchestella_prompt_is_root() { return 0; }
+printf 'MARK ash_root:%s\n' "$(__orchestella_build_prompt 0 ash)"
+SCRIPT
+SHELL_DIR=$SHELL_DIR "$BASH_BIN" --norc --noprofile "$WORK/ash.sh" > "$WORK/ash.out" 2>&1
+sed -e 's/\x1b/<ESC>/g' "$WORK/ash.out" > "$WORK/ash.flat"
+
+check "BusyBox ash wraps SGR escapes in non-printing brackets" "$WORK/ash.flat" 'MARK ash_root:\[<ESC>[36m\]root@qa-uml-alpine\[<ESC>[0m\]:\[<ESC>[34m\]~\[<ESC>[0m\]\[<ESC>[1;35m\]#\[<ESC>[0m\] '
+check "BusyBox ash wraps OSC readiness probe in non-printing brackets" "$WORK/ash.flat" '\[<ESC>]133;B;orchestella=prompt'
+reject "BusyBox ash never opens an OSC 133;A block" "$WORK/ash.flat" '133;A'
+
 # ---------------------------------------------------------- sh source-ability
 cat > "$WORK/sh.sh" <<'SCRIPT'
 export TERM=xterm-256color

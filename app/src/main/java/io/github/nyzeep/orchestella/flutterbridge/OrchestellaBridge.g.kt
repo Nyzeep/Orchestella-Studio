@@ -66,7 +66,7 @@ private object OrchestellaBridgePigeonUtils {
     }
     return a == b
   }
-
+      
 }
 
 /**
@@ -1332,7 +1332,9 @@ data class ThemeTokens (
   val terminalFontSizeSp: Long? = null,
   val terminalLetterSpacingEm: Double? = null,
   val terminalLineSpacingPx: Double? = null,
-  val terminalBackgroundFilePath: String? = null
+  val terminalBackgroundFilePath: String? = null,
+  val terminalCustomFgArgb: Long? = null,
+  val terminalPromptAccentArgb: Long? = null
 )
  {
   companion object {
@@ -1371,7 +1373,9 @@ data class ThemeTokens (
       val terminalLetterSpacingEm = pigeonVar_list[31] as Double?
       val terminalLineSpacingPx = pigeonVar_list[32] as Double?
       val terminalBackgroundFilePath = pigeonVar_list[33] as String?
-      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors, telemetryGlowArgb, terminalFontSizeSp, terminalLetterSpacingEm, terminalLineSpacingPx, terminalBackgroundFilePath)
+      val terminalCustomFgArgb = pigeonVar_list[34] as Long?
+      val terminalPromptAccentArgb = pigeonVar_list[35] as Long?
+      return ThemeTokens(themeId, mode, isDark, pureBlack, glassMode, glassTier, navStyle, fontChoice, surfaceOpacityPercent, cornerRadiusDp, textScaleMode, textScalePercent, backgroundArgb, surfaceArgb, surfaceRaisedArgb, primaryArgb, accentArgb, textArgb, textDimArgb, terminalBgArgb, terminalFgArgb, customAccentArgb, customTextArgb, backgroundUri, backgroundFilePath, terminalScrimAlpha, cursorBlink, customSlots, ansiColors, telemetryGlowArgb, terminalFontSizeSp, terminalLetterSpacingEm, terminalLineSpacingPx, terminalBackgroundFilePath, terminalCustomFgArgb, terminalPromptAccentArgb)
     }
   }
   fun toList(): List<Any?> {
@@ -1410,6 +1414,8 @@ data class ThemeTokens (
       terminalLetterSpacingEm,
       terminalLineSpacingPx,
       terminalBackgroundFilePath,
+      terminalCustomFgArgb,
+      terminalPromptAccentArgb,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -2160,6 +2166,8 @@ interface OrchestellaHostApi {
   fun setGlassMode(mode: GlassModeValue): WorkspaceSnapshot
   fun setPureBlack(enabled: Boolean): WorkspaceSnapshot
   fun setCustomAccent(argb: Long?): WorkspaceSnapshot
+  fun setTerminalCustomForeground(argb: Long?): WorkspaceSnapshot
+  fun setTerminalPromptAccent(argb: Long?): WorkspaceSnapshot
   fun setTelemetryGlow(argb: Long?): WorkspaceSnapshot
   fun setSurfaceOpacityPercent(percent: Long): WorkspaceSnapshot
   fun setCornerRadiusDp(dp: Long): WorkspaceSnapshot
@@ -2422,6 +2430,40 @@ interface OrchestellaHostApi {
             val argbArg = args[0] as Long?
             val wrapped: List<Any?> = try {
               listOf(api.setCustomAccent(argbArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalCustomForeground$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val argbArg = args[0] as Long?
+            val wrapped: List<Any?> = try {
+              listOf(api.setTerminalCustomForeground(argbArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalPromptAccent$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val argbArg = args[0] as Long?
+            val wrapped: List<Any?> = try {
+              listOf(api.setTerminalPromptAccent(argbArg))
             } catch (exception: Throwable) {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }
@@ -3180,7 +3222,7 @@ class OrchestellaFlutterApi(private val binaryMessenger: BinaryMessenger, privat
         }
       } else {
         callback(Result.failure(OrchestellaBridgePigeonUtils.createConnectionError(channelName)))
-      }
+      } 
     }
   }
   fun onCommandEvent(resultArg: CommandResult, callback: (Result<Unit>) -> Unit)
@@ -3197,7 +3239,7 @@ class OrchestellaFlutterApi(private val binaryMessenger: BinaryMessenger, privat
         }
       } else {
         callback(Result.failure(OrchestellaBridgePigeonUtils.createConnectionError(channelName)))
-      }
+      } 
     }
   }
 }

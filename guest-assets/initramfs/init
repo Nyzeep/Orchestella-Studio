@@ -9634,8 +9634,31 @@ __orchestella_escape_ps1() {
     '
 }
 
+# Escapes literal backslashes for BusyBox ash parse_and_put_prompt(), which
+# interprets \u, \w, \[, \], etc. after $(...) expansion inside PS1.
+__orchestella_escape_ash_bs() {
+    _or_rem=$1
+    _or_out=''
+    _or_bs='\'
+    while :; do
+        case "$_or_rem" in
+            *"$_or_bs"*)
+                _or_head=${_or_rem%%"$_or_bs"*}
+                _or_out="${_or_out}${_or_head}${_or_bs}${_or_bs}"
+                _or_rem=${_or_rem#*"$_or_bs"}
+                ;;
+            *)
+                __orchestella_escape_ash_bs_value="${_or_out}${_or_rem}"
+                return 0
+                ;;
+        esac
+    done
+}
+
 # Prints the single-line theme-aware prompt. $1 is the previous exit status,
-# $2 is "bash" for PS1 assignment or "sh" for direct terminal output.
+# $2 is "bash" for Bash PS1, "ash" for BusyBox ash PS1 (brackets non-printing
+# escapes with \[ \] so lineedit measures exact visible width), or "sh" for
+# plain POSIX terminal output.
 __orchestella_build_prompt() {
     _or_status=${1:-0}
     _or_mode=${2:-sh}
@@ -9701,6 +9724,39 @@ __orchestella_build_prompt() {
         else
             printf '%s\[%s[1;32m\]$\[%s[0m\] ' "$_or_line" "$_or_esc" "$_or_esc"
         fi
+    elif [ "$_or_mode" = ash ]; then
+        # BusyBox ash (ENABLE_FEATURE_EDITING_FANCY_PROMPT) parses \[ \] after
+        # $(...) expansion to exclude ANSI/OSC escape bytes from prompt width.
+        __orchestella_escape_ash_bs "$_or_user"
+        _or_ash_user=$__orchestella_escape_ash_bs_value
+        __orchestella_escape_ash_bs "$_or_host"
+        _or_ash_host=$__orchestella_escape_ash_bs_value
+        __orchestella_escape_ash_bs "$__orchestella_prompt_dir_value"
+        _or_ash_dir=$__orchestella_escape_ash_bs_value
+        __orchestella_escape_ash_bs "$__orchestella_prompt_branch_value"
+        _or_ash_branch=$__orchestella_escape_ash_bs_value
+        if [ -n "$_or_user" ] && [ -n "$_or_host" ]; then
+            printf '\\[\033[36m\\]%s@%s\\[\033[0m\\]:\\[\033[34m\\]%s\\[\033[0m\\]' "$_or_ash_user" "$_or_ash_host" "$_or_ash_dir"
+        else
+            printf '\\[\033[34m\\]%s\\[\033[0m\\]' "$_or_ash_dir"
+        fi
+        if [ -n "$__orchestella_prompt_branch_value" ]; then
+            printf ' \\[\033[33m\\](%s)\\[\033[0m\\]' "$_or_ash_branch"
+        fi
+        if [ "$_or_status" != 0 ]; then
+            printf ' \\[\033[31m\\]✗ %s\\[\033[0m\\]' "$_or_status"
+        fi
+        if [ "$_or_has_meta" -eq 1 ]; then
+            printf ' '
+        fi
+        if [ "$_or_is_root" -eq 1 ]; then
+            printf '\\[\033[1;35m\\]#\\[\033[0m\\] '
+        else
+            printf '\\[\033[1;32m\\]$\\[\033[0m\\] '
+        fi
+        if [ -n "${TERM:-}" ] && [ "$TERM" != "dumb" ]; then
+            printf '\\[\033]133;B;orchestella=prompt\007\\]'
+        fi
     else
         # POSIX sh prints the prompt itself, so the escapes go straight into
         # printf's format and no colour variable is needed.
@@ -9761,9 +9817,26 @@ elif [ -n "${BASH_VERSION:-}" ]; then
     PS1="$(__orchestella_build_prompt 0 bash)"
 else
     # PS1 intentionally holds an unevaluated command substitution, re-evaluated
-    # on every prompt draw (POSIX sh has no PROMPT_COMMAND).
-    # shellcheck disable=SC2089
-    PS1='$(__orchestella_build_prompt "$?" sh)'
+    # on every prompt draw (POSIX sh has no PROMPT_COMMAND). Detect BusyBox ash
+    # once at source time so its fancy-prompt parser excludes ANSI/OSC width.
+    _or_sh_mode=sh
+    if [ -r /proc/$$/exe ] && command -v readlink >/dev/null 2>&1; then
+        case "$(readlink /proc/$$/exe 2>/dev/null || :)" in
+            *busybox*) _or_sh_mode=ash ;;
+        esac
+    fi
+    if [ "$_or_sh_mode" = sh ]; then
+        case "${0##*/}" in
+            ash|-ash|busybox) _or_sh_mode=ash ;;
+        esac
+    fi
+    if [ "$_or_sh_mode" = ash ]; then
+        # shellcheck disable=SC2089
+        PS1='$(__orchestella_build_prompt "$?" ash)'
+    else
+        # shellcheck disable=SC2089
+        PS1='$(__orchestella_build_prompt "$?" sh)'
+    fi
 fi
 # shellcheck disable=SC2090
 export PS1

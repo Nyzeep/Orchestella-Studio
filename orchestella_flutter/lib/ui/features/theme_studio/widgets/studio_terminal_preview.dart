@@ -137,9 +137,11 @@ class StudioTerminalPreview extends StatelessWidget {
                           decoration: BoxDecoration(
                             border: Border(
                               left: BorderSide(
-                                color: t == null
-                                    ? theme.accent
-                                    : Color(t.accentArgb),
+                                color: t?.terminalPromptAccentArgb != null
+                                    ? Color(t!.terminalPromptAccentArgb!)
+                                    : (t == null
+                                          ? theme.accent
+                                          : Color(t.accentArgb)),
                                 width: 2,
                               ),
                             ),
@@ -163,7 +165,14 @@ class StudioTerminalPreview extends StatelessWidget {
                                         text: '~',
                                         style: TextStyle(color: ansi[4]),
                                       ),
-                                      const TextSpan(text: r'$ uname'),
+                                      TextSpan(
+                                        text: r'$',
+                                        style: TextStyle(
+                                          color: ansi[2],
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const TextSpan(text: ' uname'),
                                     ],
                                   ),
                                   textScaler: TextScaler.noScaling,

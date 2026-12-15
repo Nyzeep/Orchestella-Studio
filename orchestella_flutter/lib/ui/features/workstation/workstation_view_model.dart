@@ -691,6 +691,12 @@ class WorkstationViewModel extends ChangeNotifier {
 
   Future<void> setCustomAccent(int? argb) => _repository.setCustomAccent(argb);
 
+  Future<bool> setTerminalCustomForeground(int? argb) =>
+      _repository.setTerminalCustomForeground(argb);
+
+  Future<bool> setTerminalPromptAccent(int? argb) =>
+      _repository.setTerminalPromptAccent(argb);
+
   Future<bool> setTelemetryGlow(int? argb) =>
       _repository.setTelemetryGlow(argb);
 

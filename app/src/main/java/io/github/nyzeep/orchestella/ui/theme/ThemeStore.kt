@@ -55,7 +55,8 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
             val slot = resolveCustomSlot(id) ?: return
             prefs.edit().putString(KEY_THEME_ID, id)
                 .putString(KEY_THEME_MODE, if (slot.isDark) Mode.DARK.value else Mode.LIGHT.value)
-                .remove(KEY_CUSTOM_ACCENT).remove(KEY_CUSTOM_TEXT).apply()
+                .remove(KEY_CUSTOM_ACCENT).remove(KEY_CUSTOM_TEXT)
+                .remove(KEY_TERMINAL_CUSTOM_FG).remove(KEY_TERMINAL_PROMPT_ACCENT).apply()
             return
         }
         prefs.edit().apply {
@@ -69,6 +70,8 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
             }
             remove(KEY_CUSTOM_ACCENT)
             remove(KEY_CUSTOM_TEXT)
+            remove(KEY_TERMINAL_CUSTOM_FG)
+            remove(KEY_TERMINAL_PROMPT_ACCENT)
         }.apply()
     }
 
@@ -196,6 +199,28 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
     fun setCustomText(argb: Int?) {
         prefs.edit().apply {
             if (argb == null) remove(KEY_CUSTOM_TEXT) else putInt(KEY_CUSTOM_TEXT, argb or 0xFF000000.toInt())
+        }.apply()
+    }
+
+    /** Terminal-only default foreground/command text override. Never alters app UI text. */
+    fun terminalCustomForeground(): Int? =
+        if (prefs.contains(KEY_TERMINAL_CUSTOM_FG)) prefs.getInt(KEY_TERMINAL_CUSTOM_FG, 0) else null
+
+    fun setTerminalCustomForeground(argb: Int?) {
+        prefs.edit().apply {
+            if (argb == null) remove(KEY_TERMINAL_CUSTOM_FG)
+            else putInt(KEY_TERMINAL_CUSTOM_FG, argb or 0xFF000000.toInt())
+        }.apply()
+    }
+
+    /** Terminal-only prompt symbol (# / $) & command-rail highlight override. Never alters app UI. */
+    fun terminalPromptAccent(): Int? =
+        if (prefs.contains(KEY_TERMINAL_PROMPT_ACCENT)) prefs.getInt(KEY_TERMINAL_PROMPT_ACCENT, 0) else null
+
+    fun setTerminalPromptAccent(argb: Int?) {
+        prefs.edit().apply {
+            if (argb == null) remove(KEY_TERMINAL_PROMPT_ACCENT)
+            else putInt(KEY_TERMINAL_PROMPT_ACCENT, argb or 0xFF000000.toInt())
         }.apply()
     }
 
@@ -484,13 +509,26 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
     private fun withOverrides(base: AppTheme): AppTheme {
         val accent = customAccent()
         val text = customText()
-        if (accent == null && text == null) return base
+        val terminalFg = terminalCustomForeground()
+        val promptAccent = terminalPromptAccent()
+        if (accent == null && text == null && terminalFg == null && promptAccent == null) return base
+        val resolvedAnsi = if (promptAccent == null) {
+            base.ansi
+        } else {
+            base.ansi.mapIndexed { idx, color ->
+                when (idx) {
+                    2, 5, 10, 13 -> promptAccent
+                    else -> color
+                }
+            }
+        }
         return base.copy(
             primary = accent ?: base.primary,
             accent = accent ?: base.accent,
             glow = accent ?: base.glow,
             text = text ?: base.text,
-            terminalForeground = text ?: base.terminalForeground,
+            terminalForeground = terminalFg ?: text ?: base.terminalForeground,
+            ansi = resolvedAnsi,
         )
     }
 
@@ -509,6 +547,8 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
         const val KEY_CUSTOM_ACCENT = "custom_accent"
         const val KEY_TELEMETRY_GLOW = "telemetry_glow"
         const val KEY_CUSTOM_TEXT = "custom_text"
+        const val KEY_TERMINAL_CUSTOM_FG = "terminal_custom_fg"
+        const val KEY_TERMINAL_PROMPT_ACCENT = "terminal_prompt_accent"
         const val KEY_BACKGROUND_URI = "background_uri"
         const val KEY_TERMINAL_FONT_SP = "terminal_font_sp"
         const val KEY_TERMINAL_LETTER_SPACING = "terminal_letter_spacing"

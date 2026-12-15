@@ -15,11 +15,7 @@ PlatformException _createConnectionError(String channelName) {
   );
 }
 
-List<Object?> wrapResponse({
-  Object? result,
-  PlatformException? error,
-  bool empty = false,
-}) {
+List<Object?> wrapResponse({Object? result, PlatformException? error, bool empty = false}) {
   if (empty) {
     return <Object?>[];
   }
@@ -28,24 +24,20 @@ List<Object?> wrapResponse({
   }
   return <Object?>[error.code, error.message, error.details];
 }
-
 bool _deepEquals(Object? a, Object? b) {
   if (a is List && b is List) {
     return a.length == b.length &&
-        a.indexed.every(
-          ((int, dynamic) item) => _deepEquals(item.$2, b[item.$1]),
-        );
+        a.indexed
+        .every(((int, dynamic) item) => _deepEquals(item.$2, b[item.$1]));
   }
   if (a is Map && b is Map) {
-    return a.length == b.length &&
-        a.entries.every(
-          (MapEntry<Object?, Object?> entry) =>
-              (b as Map<Object?, Object?>).containsKey(entry.key) &&
-              _deepEquals(entry.value, b[entry.key]),
-        );
+    return a.length == b.length && a.entries.every((MapEntry<Object?, Object?> entry) =>
+        (b as Map<Object?, Object?>).containsKey(entry.key) &&
+        _deepEquals(entry.value, b[entry.key]));
   }
   return a == b;
 }
+
 
 enum InstanceStatus {
   preparing,
@@ -67,15 +59,37 @@ enum CommandStatus {
   failed,
 }
 
-enum ThemeModeValue { system, light, dark, fixed }
+enum ThemeModeValue {
+  system,
+  light,
+  dark,
+  fixed,
+}
 
-enum GlassModeValue { off, auto, always }
+enum GlassModeValue {
+  off,
+  auto,
+  always,
+}
 
-enum GlassTierValue { full, light, solid }
+enum GlassTierValue {
+  full,
+  light,
+  solid,
+}
 
-enum PortProtocolValue { tcp, udp }
+enum PortProtocolValue {
+  tcp,
+  udp,
+}
 
-enum DockerEngineAction { status, install, start, stop, cancel }
+enum DockerEngineAction {
+  status,
+  install,
+  start,
+  stop,
+  cancel,
+}
 
 class InstanceDetailData {
   InstanceDetailData({
@@ -171,8 +185,7 @@ class InstanceDetailData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static InstanceDetailData decode(Object result) {
     result as List<Object?>;
@@ -215,7 +228,8 @@ class InstanceDetailData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class InstanceHardwareUpdateRequest {
@@ -252,8 +266,7 @@ class InstanceHardwareUpdateRequest {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static InstanceHardwareUpdateRequest decode(Object result) {
     result as List<Object?>;
@@ -270,8 +283,7 @@ class InstanceHardwareUpdateRequest {
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
   bool operator ==(Object other) {
-    if (other is! InstanceHardwareUpdateRequest ||
-        other.runtimeType != runtimeType) {
+    if (other is! InstanceHardwareUpdateRequest || other.runtimeType != runtimeType) {
       return false;
     }
     if (identical(this, other)) {
@@ -282,7 +294,8 @@ class InstanceHardwareUpdateRequest {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class InstanceDeleteRequest {
@@ -299,12 +312,15 @@ class InstanceDeleteRequest {
   String confirmPhrase;
 
   List<Object?> _toList() {
-    return <Object?>[requestId, instanceId, confirmPhrase];
+    return <Object?>[
+      requestId,
+      instanceId,
+      confirmPhrase,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static InstanceDeleteRequest decode(Object result) {
     result as List<Object?>;
@@ -329,7 +345,8 @@ class InstanceDeleteRequest {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class SshProfileData {
@@ -378,8 +395,7 @@ class SshProfileData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static SshProfileData decode(Object result) {
     result as List<Object?>;
@@ -410,7 +426,8 @@ class SshProfileData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class PortForwardRuleData {
@@ -459,8 +476,7 @@ class PortForwardRuleData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static PortForwardRuleData decode(Object result) {
     result as List<Object?>;
@@ -491,7 +507,8 @@ class PortForwardRuleData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class PortForwardMutationRequest {
@@ -532,8 +549,7 @@ class PortForwardMutationRequest {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static PortForwardMutationRequest decode(Object result) {
     result as List<Object?>;
@@ -551,8 +567,7 @@ class PortForwardMutationRequest {
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
   bool operator ==(Object other) {
-    if (other is! PortForwardMutationRequest ||
-        other.runtimeType != runtimeType) {
+    if (other is! PortForwardMutationRequest || other.runtimeType != runtimeType) {
       return false;
     }
     if (identical(this, other)) {
@@ -563,7 +578,8 @@ class PortForwardMutationRequest {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class EngineCapabilityEntry {
@@ -600,8 +616,7 @@ class EngineCapabilityEntry {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static EngineCapabilityEntry decode(Object result) {
     result as List<Object?>;
@@ -629,7 +644,8 @@ class EngineCapabilityEntry {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class HostHardwareInfoData {
@@ -698,8 +714,7 @@ class HostHardwareInfoData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static HostHardwareInfoData decode(Object result) {
     result as List<Object?>;
@@ -735,7 +750,8 @@ class HostHardwareInfoData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class DistroCatalogEntryData {
@@ -812,8 +828,7 @@ class DistroCatalogEntryData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static DistroCatalogEntryData decode(Object result) {
     result as List<Object?>;
@@ -851,7 +866,8 @@ class DistroCatalogEntryData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class CreateInstanceRequestData {
@@ -924,8 +940,7 @@ class CreateInstanceRequestData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static CreateInstanceRequestData decode(Object result) {
     result as List<Object?>;
@@ -951,8 +966,7 @@ class CreateInstanceRequestData {
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
   bool operator ==(Object other) {
-    if (other is! CreateInstanceRequestData ||
-        other.runtimeType != runtimeType) {
+    if (other is! CreateInstanceRequestData || other.runtimeType != runtimeType) {
       return false;
     }
     if (identical(this, other)) {
@@ -963,7 +977,8 @@ class CreateInstanceRequestData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class CreateInstanceResultData {
@@ -1000,8 +1015,7 @@ class CreateInstanceResultData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static CreateInstanceResultData decode(Object result) {
     result as List<Object?>;
@@ -1018,8 +1032,7 @@ class CreateInstanceResultData {
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
   bool operator ==(Object other) {
-    if (other is! CreateInstanceResultData ||
-        other.runtimeType != runtimeType) {
+    if (other is! CreateInstanceResultData || other.runtimeType != runtimeType) {
       return false;
     }
     if (identical(this, other)) {
@@ -1030,7 +1043,8 @@ class CreateInstanceResultData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class AppSettingsData {
@@ -1111,8 +1125,7 @@ class AppSettingsData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static AppSettingsData decode(Object result) {
     result as List<Object?>;
@@ -1151,7 +1164,8 @@ class AppSettingsData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class GuestFeatureItemData {
@@ -1188,8 +1202,7 @@ class GuestFeatureItemData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static GuestFeatureItemData decode(Object result) {
     result as List<Object?>;
@@ -1217,7 +1230,8 @@ class GuestFeatureItemData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class GuestFeaturesSnapshotData {
@@ -1254,8 +1268,7 @@ class GuestFeaturesSnapshotData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static GuestFeaturesSnapshotData decode(Object result) {
     result as List<Object?>;
@@ -1272,8 +1285,7 @@ class GuestFeaturesSnapshotData {
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
   bool operator ==(Object other) {
-    if (other is! GuestFeaturesSnapshotData ||
-        other.runtimeType != runtimeType) {
+    if (other is! GuestFeaturesSnapshotData || other.runtimeType != runtimeType) {
       return false;
     }
     if (identical(this, other)) {
@@ -1284,7 +1296,8 @@ class GuestFeaturesSnapshotData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class CompatSectionData {
@@ -1301,12 +1314,15 @@ class CompatSectionData {
   String badge;
 
   List<Object?> _toList() {
-    return <Object?>[title, body, badge];
+    return <Object?>[
+      title,
+      body,
+      badge,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static CompatSectionData decode(Object result) {
     result as List<Object?>;
@@ -1331,7 +1347,8 @@ class CompatSectionData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class AppAboutInfoData {
@@ -1376,8 +1393,7 @@ class AppAboutInfoData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static AppAboutInfoData decode(Object result) {
     result as List<Object?>;
@@ -1407,7 +1423,8 @@ class AppAboutInfoData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class LogEntryData {
@@ -1424,12 +1441,15 @@ class LogEntryData {
   String message;
 
   List<Object?> _toList() {
-    return <Object?>[timestamp, level, message];
+    return <Object?>[
+      timestamp,
+      level,
+      message,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static LogEntryData decode(Object result) {
     result as List<Object?>;
@@ -1454,7 +1474,8 @@ class LogEntryData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class LogSnapshotData {
@@ -1477,12 +1498,17 @@ class LogSnapshotData {
   int lineCount;
 
   List<Object?> _toList() {
-    return <Object?>[kind, sourceLabel, rawText, entries, lineCount];
+    return <Object?>[
+      kind,
+      sourceLabel,
+      rawText,
+      entries,
+      lineCount,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static LogSnapshotData decode(Object result) {
     result as List<Object?>;
@@ -1509,7 +1535,8 @@ class LogSnapshotData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class CustomThemeSlotData {
@@ -1566,8 +1593,7 @@ class CustomThemeSlotData {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static CustomThemeSlotData decode(Object result) {
     result as List<Object?>;
@@ -1600,7 +1626,8 @@ class CustomThemeSlotData {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class InstanceSummary {
@@ -1673,8 +1700,7 @@ class InstanceSummary {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static InstanceSummary decode(Object result) {
     result as List<Object?>;
@@ -1711,7 +1737,8 @@ class InstanceSummary {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class TelemetrySnapshot {
@@ -1776,8 +1803,7 @@ class TelemetrySnapshot {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static TelemetrySnapshot decode(Object result) {
     result as List<Object?>;
@@ -1812,7 +1838,8 @@ class TelemetrySnapshot {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class ThemeTokens {
@@ -1851,6 +1878,8 @@ class ThemeTokens {
     this.terminalLetterSpacingEm,
     this.terminalLineSpacingPx,
     this.terminalBackgroundFilePath,
+    this.terminalCustomFgArgb,
+    this.terminalPromptAccentArgb,
   });
 
   String themeId;
@@ -1921,6 +1950,10 @@ class ThemeTokens {
 
   String? terminalBackgroundFilePath;
 
+  int? terminalCustomFgArgb;
+
+  int? terminalPromptAccentArgb;
+
   List<Object?> _toList() {
     return <Object?>[
       themeId,
@@ -1957,12 +1990,13 @@ class ThemeTokens {
       terminalLetterSpacingEm,
       terminalLineSpacingPx,
       terminalBackgroundFilePath,
+      terminalCustomFgArgb,
+      terminalPromptAccentArgb,
     ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static ThemeTokens decode(Object result) {
     result as List<Object?>;
@@ -2001,6 +2035,8 @@ class ThemeTokens {
       terminalLetterSpacingEm: result[31] as double?,
       terminalLineSpacingPx: result[32] as double?,
       terminalBackgroundFilePath: result[33] as String?,
+      terminalCustomFgArgb: result[34] as int?,
+      terminalPromptAccentArgb: result[35] as int?,
     );
   }
 
@@ -2018,7 +2054,8 @@ class ThemeTokens {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class HostCapabilities {
@@ -2055,8 +2092,7 @@ class HostCapabilities {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static HostCapabilities decode(Object result) {
     result as List<Object?>;
@@ -2084,7 +2120,8 @@ class HostCapabilities {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class BridgeError {
@@ -2104,12 +2141,16 @@ class BridgeError {
   String? instanceId;
 
   List<Object?> _toList() {
-    return <Object?>[code, message, retryable, instanceId];
+    return <Object?>[
+      code,
+      message,
+      retryable,
+      instanceId,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static BridgeError decode(Object result) {
     result as List<Object?>;
@@ -2135,7 +2176,8 @@ class BridgeError {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class PendingCommandInfo {
@@ -2152,12 +2194,15 @@ class PendingCommandInfo {
   String action;
 
   List<Object?> _toList() {
-    return <Object?>[requestId, instanceId, action];
+    return <Object?>[
+      requestId,
+      instanceId,
+      action,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static PendingCommandInfo decode(Object result) {
     result as List<Object?>;
@@ -2182,7 +2227,8 @@ class PendingCommandInfo {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class WorkspaceSnapshot {
@@ -2235,8 +2281,7 @@ class WorkspaceSnapshot {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static WorkspaceSnapshot decode(Object result) {
     result as List<Object?>;
@@ -2268,7 +2313,8 @@ class WorkspaceSnapshot {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class CommandRequest {
@@ -2288,12 +2334,16 @@ class CommandRequest {
   bool force;
 
   List<Object?> _toList() {
-    return <Object?>[requestId, instanceId, expectedVersion, force];
+    return <Object?>[
+      requestId,
+      instanceId,
+      expectedVersion,
+      force,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static CommandRequest decode(Object result) {
     result as List<Object?>;
@@ -2319,7 +2369,8 @@ class CommandRequest {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class CommandResult {
@@ -2356,8 +2407,7 @@ class CommandResult {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static CommandResult decode(Object result) {
     result as List<Object?>;
@@ -2385,23 +2435,29 @@ class CommandResult {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class ThemeExportResult {
-  ThemeExportResult({required this.schemaVersion, required this.jsonPayload});
+  ThemeExportResult({
+    required this.schemaVersion,
+    required this.jsonPayload,
+  });
 
   int schemaVersion;
 
   String jsonPayload;
 
   List<Object?> _toList() {
-    return <Object?>[schemaVersion, jsonPayload];
+    return <Object?>[
+      schemaVersion,
+      jsonPayload,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static ThemeExportResult decode(Object result) {
     result as List<Object?>;
@@ -2425,7 +2481,8 @@ class ThemeExportResult {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class ThemeImportResult {
@@ -2445,12 +2502,16 @@ class ThemeImportResult {
   String? message;
 
   List<Object?> _toList() {
-    return <Object?>[applied, restoredKeyCount, errorCode, message];
+    return <Object?>[
+      applied,
+      restoredKeyCount,
+      errorCode,
+      message,
+    ];
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static ThemeImportResult decode(Object result) {
     result as List<Object?>;
@@ -2476,7 +2537,8 @@ class ThemeImportResult {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
 
 class DockerEngineSnapshot {
@@ -2521,8 +2583,7 @@ class DockerEngineSnapshot {
   }
 
   Object encode() {
-    return _toList();
-  }
+    return _toList();  }
 
   static DockerEngineSnapshot decode(Object result) {
     result as List<Object?>;
@@ -2552,8 +2613,10 @@ class DockerEngineSnapshot {
 
   @override
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
-  int get hashCode => Object.hashAll(_toList());
+  int get hashCode => Object.hashAll(_toList())
+;
 }
+
 
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
@@ -2562,118 +2625,118 @@ class _PigeonCodec extends StandardMessageCodec {
     if (value is int) {
       buffer.putUint8(4);
       buffer.putInt64(value);
-    } else if (value is InstanceStatus) {
+    }    else if (value is InstanceStatus) {
       buffer.putUint8(129);
       writeValue(buffer, value.index);
-    } else if (value is CommandStatus) {
+    }    else if (value is CommandStatus) {
       buffer.putUint8(130);
       writeValue(buffer, value.index);
-    } else if (value is ThemeModeValue) {
+    }    else if (value is ThemeModeValue) {
       buffer.putUint8(131);
       writeValue(buffer, value.index);
-    } else if (value is GlassModeValue) {
+    }    else if (value is GlassModeValue) {
       buffer.putUint8(132);
       writeValue(buffer, value.index);
-    } else if (value is GlassTierValue) {
+    }    else if (value is GlassTierValue) {
       buffer.putUint8(133);
       writeValue(buffer, value.index);
-    } else if (value is PortProtocolValue) {
+    }    else if (value is PortProtocolValue) {
       buffer.putUint8(134);
       writeValue(buffer, value.index);
-    } else if (value is DockerEngineAction) {
+    }    else if (value is DockerEngineAction) {
       buffer.putUint8(135);
       writeValue(buffer, value.index);
-    } else if (value is InstanceDetailData) {
+    }    else if (value is InstanceDetailData) {
       buffer.putUint8(136);
       writeValue(buffer, value.encode());
-    } else if (value is InstanceHardwareUpdateRequest) {
+    }    else if (value is InstanceHardwareUpdateRequest) {
       buffer.putUint8(137);
       writeValue(buffer, value.encode());
-    } else if (value is InstanceDeleteRequest) {
+    }    else if (value is InstanceDeleteRequest) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is SshProfileData) {
+    }    else if (value is SshProfileData) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is PortForwardRuleData) {
+    }    else if (value is PortForwardRuleData) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is PortForwardMutationRequest) {
+    }    else if (value is PortForwardMutationRequest) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is EngineCapabilityEntry) {
+    }    else if (value is EngineCapabilityEntry) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is HostHardwareInfoData) {
+    }    else if (value is HostHardwareInfoData) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is DistroCatalogEntryData) {
+    }    else if (value is DistroCatalogEntryData) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is CreateInstanceRequestData) {
+    }    else if (value is CreateInstanceRequestData) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is CreateInstanceResultData) {
+    }    else if (value is CreateInstanceResultData) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is AppSettingsData) {
+    }    else if (value is AppSettingsData) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is GuestFeatureItemData) {
+    }    else if (value is GuestFeatureItemData) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is GuestFeaturesSnapshotData) {
+    }    else if (value is GuestFeaturesSnapshotData) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is CompatSectionData) {
+    }    else if (value is CompatSectionData) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is AppAboutInfoData) {
+    }    else if (value is AppAboutInfoData) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is LogEntryData) {
+    }    else if (value is LogEntryData) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is LogSnapshotData) {
+    }    else if (value is LogSnapshotData) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    } else if (value is CustomThemeSlotData) {
+    }    else if (value is CustomThemeSlotData) {
       buffer.putUint8(154);
       writeValue(buffer, value.encode());
-    } else if (value is InstanceSummary) {
+    }    else if (value is InstanceSummary) {
       buffer.putUint8(155);
       writeValue(buffer, value.encode());
-    } else if (value is TelemetrySnapshot) {
+    }    else if (value is TelemetrySnapshot) {
       buffer.putUint8(156);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeTokens) {
+    }    else if (value is ThemeTokens) {
       buffer.putUint8(157);
       writeValue(buffer, value.encode());
-    } else if (value is HostCapabilities) {
+    }    else if (value is HostCapabilities) {
       buffer.putUint8(158);
       writeValue(buffer, value.encode());
-    } else if (value is BridgeError) {
+    }    else if (value is BridgeError) {
       buffer.putUint8(159);
       writeValue(buffer, value.encode());
-    } else if (value is PendingCommandInfo) {
+    }    else if (value is PendingCommandInfo) {
       buffer.putUint8(160);
       writeValue(buffer, value.encode());
-    } else if (value is WorkspaceSnapshot) {
+    }    else if (value is WorkspaceSnapshot) {
       buffer.putUint8(161);
       writeValue(buffer, value.encode());
-    } else if (value is CommandRequest) {
+    }    else if (value is CommandRequest) {
       buffer.putUint8(162);
       writeValue(buffer, value.encode());
-    } else if (value is CommandResult) {
+    }    else if (value is CommandResult) {
       buffer.putUint8(163);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeExportResult) {
+    }    else if (value is ThemeExportResult) {
       buffer.putUint8(164);
       writeValue(buffer, value.encode());
-    } else if (value is ThemeImportResult) {
+    }    else if (value is ThemeImportResult) {
       buffer.putUint8(165);
       writeValue(buffer, value.encode());
-    } else if (value is DockerEngineSnapshot) {
+    }    else if (value is DockerEngineSnapshot) {
       buffer.putUint8(166);
       writeValue(buffer, value.encode());
     } else {
@@ -2684,88 +2747,88 @@ class _PigeonCodec extends StandardMessageCodec {
   @override
   Object? readValueOfType(int type, ReadBuffer buffer) {
     switch (type) {
-      case 129:
+      case 129: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : InstanceStatus.values[value];
-      case 130:
+      case 130: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : CommandStatus.values[value];
-      case 131:
+      case 131: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : ThemeModeValue.values[value];
-      case 132:
+      case 132: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : GlassModeValue.values[value];
-      case 133:
+      case 133: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : GlassTierValue.values[value];
-      case 134:
+      case 134: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : PortProtocolValue.values[value];
-      case 135:
+      case 135: 
         final int? value = readValue(buffer) as int?;
         return value == null ? null : DockerEngineAction.values[value];
-      case 136:
+      case 136: 
         return InstanceDetailData.decode(readValue(buffer)!);
-      case 137:
+      case 137: 
         return InstanceHardwareUpdateRequest.decode(readValue(buffer)!);
-      case 138:
+      case 138: 
         return InstanceDeleteRequest.decode(readValue(buffer)!);
-      case 139:
+      case 139: 
         return SshProfileData.decode(readValue(buffer)!);
-      case 140:
+      case 140: 
         return PortForwardRuleData.decode(readValue(buffer)!);
-      case 141:
+      case 141: 
         return PortForwardMutationRequest.decode(readValue(buffer)!);
-      case 142:
+      case 142: 
         return EngineCapabilityEntry.decode(readValue(buffer)!);
-      case 143:
+      case 143: 
         return HostHardwareInfoData.decode(readValue(buffer)!);
-      case 144:
+      case 144: 
         return DistroCatalogEntryData.decode(readValue(buffer)!);
-      case 145:
+      case 145: 
         return CreateInstanceRequestData.decode(readValue(buffer)!);
-      case 146:
+      case 146: 
         return CreateInstanceResultData.decode(readValue(buffer)!);
-      case 147:
+      case 147: 
         return AppSettingsData.decode(readValue(buffer)!);
-      case 148:
+      case 148: 
         return GuestFeatureItemData.decode(readValue(buffer)!);
-      case 149:
+      case 149: 
         return GuestFeaturesSnapshotData.decode(readValue(buffer)!);
-      case 150:
+      case 150: 
         return CompatSectionData.decode(readValue(buffer)!);
-      case 151:
+      case 151: 
         return AppAboutInfoData.decode(readValue(buffer)!);
-      case 152:
+      case 152: 
         return LogEntryData.decode(readValue(buffer)!);
-      case 153:
+      case 153: 
         return LogSnapshotData.decode(readValue(buffer)!);
-      case 154:
+      case 154: 
         return CustomThemeSlotData.decode(readValue(buffer)!);
-      case 155:
+      case 155: 
         return InstanceSummary.decode(readValue(buffer)!);
-      case 156:
+      case 156: 
         return TelemetrySnapshot.decode(readValue(buffer)!);
-      case 157:
+      case 157: 
         return ThemeTokens.decode(readValue(buffer)!);
-      case 158:
+      case 158: 
         return HostCapabilities.decode(readValue(buffer)!);
-      case 159:
+      case 159: 
         return BridgeError.decode(readValue(buffer)!);
-      case 160:
+      case 160: 
         return PendingCommandInfo.decode(readValue(buffer)!);
-      case 161:
+      case 161: 
         return WorkspaceSnapshot.decode(readValue(buffer)!);
-      case 162:
+      case 162: 
         return CommandRequest.decode(readValue(buffer)!);
-      case 163:
+      case 163: 
         return CommandResult.decode(readValue(buffer)!);
-      case 164:
+      case 164: 
         return ThemeExportResult.decode(readValue(buffer)!);
-      case 165:
+      case 165: 
         return ThemeImportResult.decode(readValue(buffer)!);
-      case 166:
+      case 166: 
         return DockerEngineSnapshot.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -2777,13 +2840,9 @@ class OrchestellaHostApi {
   /// Constructor for [OrchestellaHostApi].  The [binaryMessenger] named argument is
   /// available for dependency injection.  If it is left null, the default
   /// BinaryMessenger will be used which routes to the host platform.
-  OrchestellaHostApi({
-    BinaryMessenger? binaryMessenger,
-    String messageChannelSuffix = '',
-  }) : pigeonVar_binaryMessenger = binaryMessenger,
-       pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty
-           ? '.$messageChannelSuffix'
-           : '';
+  OrchestellaHostApi({BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''})
+      : pigeonVar_binaryMessenger = binaryMessenger,
+        pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
   final BinaryMessenger? pigeonVar_binaryMessenger;
 
   static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
@@ -2791,14 +2850,12 @@ class OrchestellaHostApi {
   final String pigeonVar_messageChannelSuffix;
 
   Future<WorkspaceSnapshot> getWorkspaceSnapshot() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getWorkspaceSnapshot$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getWorkspaceSnapshot$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -2821,14 +2878,12 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> refreshWorkspace() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.refreshWorkspace$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.refreshWorkspace$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -2851,17 +2906,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> selectActiveInstance(String instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.selectActiveInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.selectActiveInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -2883,17 +2934,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> startInstance(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.startInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.startInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -2915,17 +2962,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> stopInstance(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.stopInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.stopInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -2947,17 +2990,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> openTerminal(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openTerminal$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openTerminal$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -2979,17 +3018,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> openDesktop(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openDesktop$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openDesktop$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3011,17 +3046,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> openLegacyRoute(String routeKey) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openLegacyRoute$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[routeKey],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openLegacyRoute$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[routeKey]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3043,17 +3074,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setThemeId(String themeId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeId$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[themeId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeId$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[themeId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3075,17 +3102,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setThemeMode(ThemeModeValue mode) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeMode$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[mode],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setThemeMode$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[mode]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3107,17 +3130,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setGlassMode(GlassModeValue mode) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setGlassMode$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[mode],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setGlassMode$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[mode]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3139,17 +3158,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setPureBlack(bool enabled) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setPureBlack$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[enabled],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setPureBlack$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[enabled]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3171,17 +3186,69 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setCustomAccent(int? argb) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCustomAccent$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[argb],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCustomAccent$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[argb]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setTerminalCustomForeground(int? argb) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalCustomForeground$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[argb]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WorkspaceSnapshot?)!;
+    }
+  }
+
+  Future<WorkspaceSnapshot> setTerminalPromptAccent(int? argb) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalPromptAccent$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[argb]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3203,17 +3270,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setTelemetryGlow(int? argb) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTelemetryGlow$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[argb],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTelemetryGlow$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[argb]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3235,17 +3298,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setSurfaceOpacityPercent(int percent) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setSurfaceOpacityPercent$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[percent],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setSurfaceOpacityPercent$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[percent]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3267,17 +3326,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setCornerRadiusDp(int dp) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCornerRadiusDp$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[dp],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCornerRadiusDp$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[dp]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3299,17 +3354,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setFontChoice(String choice) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setFontChoice$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[choice],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setFontChoice$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[choice]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3331,17 +3382,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setTerminalScrimAlpha(int alpha) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalScrimAlpha$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[alpha],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setTerminalScrimAlpha$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[alpha]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3363,17 +3410,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> setCursorBlink(bool enabled) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCursorBlink$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[enabled],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setCursorBlink$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[enabled]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3394,21 +3437,14 @@ class OrchestellaHostApi {
     }
   }
 
-  Future<WorkspaceSnapshot> saveCustomSlot(
-    CustomThemeSlotData slot,
-    bool applyImmediately,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveCustomSlot$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[slot, applyImmediately],
+  Future<WorkspaceSnapshot> saveCustomSlot(CustomThemeSlotData slot, bool applyImmediately) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveCustomSlot$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[slot, applyImmediately]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3430,17 +3466,13 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> clearCustomSlot(int slotIndex) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearCustomSlot$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[slotIndex],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearCustomSlot$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[slotIndex]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3462,14 +3494,12 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> pickBackgroundWallpaper() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickBackgroundWallpaper$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickBackgroundWallpaper$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -3492,14 +3522,12 @@ class OrchestellaHostApi {
   }
 
   Future<WorkspaceSnapshot> clearBackgroundWallpaper() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearBackgroundWallpaper$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearBackgroundWallpaper$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -3522,14 +3550,12 @@ class OrchestellaHostApi {
   }
 
   Future<ThemeExportResult> exportThemeJson() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportThemeJson$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportThemeJson$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -3552,17 +3578,13 @@ class OrchestellaHostApi {
   }
 
   Future<ThemeImportResult> importThemeJson(String jsonPayload) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.importThemeJson$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[jsonPayload],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.importThemeJson$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[jsonPayload]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3584,17 +3606,13 @@ class OrchestellaHostApi {
   }
 
   Future<InstanceDetailData?> getInstanceDetail(String instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getInstanceDetail$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getInstanceDetail$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3611,17 +3629,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> restartInstance(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.restartInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.restartInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3643,17 +3657,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> cloneInstance(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.cloneInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.cloneInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3675,17 +3685,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> resetInstanceState(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.resetInstanceState$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.resetInstanceState$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3707,17 +3713,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> deleteInstance(InstanceDeleteRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3738,20 +3740,14 @@ class OrchestellaHostApi {
     }
   }
 
-  Future<CommandResult> updateInstanceHardware(
-    InstanceHardwareUpdateRequest request,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.updateInstanceHardware$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+  Future<CommandResult> updateInstanceHardware(InstanceHardwareUpdateRequest request) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.updateInstanceHardware$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3773,17 +3769,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> exportInstanceBackup(CommandRequest request) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportInstanceBackup$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportInstanceBackup$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3805,17 +3797,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> openLocalEditor(String instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openLocalEditor$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openLocalEditor$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3837,14 +3825,12 @@ class OrchestellaHostApi {
   }
 
   Future<HostHardwareInfoData> getHostHardwareInfo() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getHostHardwareInfo$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getHostHardwareInfo$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -3867,17 +3853,13 @@ class OrchestellaHostApi {
   }
 
   Future<List<SshProfileData>> listSshProfiles(String? instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listSshProfiles$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listSshProfiles$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3899,17 +3881,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> saveSshProfile(SshProfileData profile) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveSshProfile$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[profile],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.saveSshProfile$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[profile]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3931,17 +3909,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> deleteSshProfile(String profileId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteSshProfile$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[profileId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deleteSshProfile$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[profileId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3963,17 +3937,13 @@ class OrchestellaHostApi {
   }
 
   Future<List<PortForwardRuleData>> listPortForwards(String instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listPortForwards$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listPortForwards$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -3990,61 +3960,18 @@ class OrchestellaHostApi {
         message: 'Host platform returned null value for non-null return value.',
       );
     } else {
-      return (pigeonVar_replyList[0] as List<Object?>?)!
-          .cast<PortForwardRuleData>();
+      return (pigeonVar_replyList[0] as List<Object?>?)!.cast<PortForwardRuleData>();
     }
   }
 
-  Future<CommandResult> addPortForward(
-    PortForwardMutationRequest request,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.addPortForward$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+  Future<CommandResult> addPortForward(PortForwardMutationRequest request) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.addPortForward$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
-    final List<Object?>? pigeonVar_replyList =
-        await pigeonVar_sendFuture as List<Object?>?;
-    if (pigeonVar_replyList == null) {
-      throw _createConnectionError(pigeonVar_channelName);
-    } else if (pigeonVar_replyList.length > 1) {
-      throw PlatformException(
-        code: pigeonVar_replyList[0]! as String,
-        message: pigeonVar_replyList[1] as String?,
-        details: pigeonVar_replyList[2],
-      );
-    } else if (pigeonVar_replyList[0] == null) {
-      throw PlatformException(
-        code: 'null-error',
-        message: 'Host platform returned null value for non-null return value.',
-      );
-    } else {
-      return (pigeonVar_replyList[0] as CommandResult?)!;
-    }
-  }
-
-  Future<CommandResult> togglePortForward(
-    String instanceId,
-    String ruleId,
-    bool enabled,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.togglePortForward$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId, ruleId, enabled],
-    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4065,21 +3992,42 @@ class OrchestellaHostApi {
     }
   }
 
-  Future<CommandResult> deletePortForward(
-    String instanceId,
-    String ruleId,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deletePortForward$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId, ruleId],
+  Future<CommandResult> togglePortForward(String instanceId, String ruleId, bool enabled) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.togglePortForward$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId, ruleId, enabled]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> deletePortForward(String instanceId, String ruleId) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.deletePortForward$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId, ruleId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4101,14 +4049,12 @@ class OrchestellaHostApi {
   }
 
   Future<List<DistroCatalogEntryData>> listDistroCatalog() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listDistroCatalog$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.listDistroCatalog$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -4126,26 +4072,18 @@ class OrchestellaHostApi {
         message: 'Host platform returned null value for non-null return value.',
       );
     } else {
-      return (pigeonVar_replyList[0] as List<Object?>?)!
-          .cast<DistroCatalogEntryData>();
+      return (pigeonVar_replyList[0] as List<Object?>?)!.cast<DistroCatalogEntryData>();
     }
   }
 
-  Future<CreateInstanceResultData> openNativeInstaller(
-    String requestId,
-    String distroId,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openNativeInstaller$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[requestId, distroId],
+  Future<CreateInstanceResultData> openNativeInstaller(String requestId, String distroId) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openNativeInstaller$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[requestId, distroId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4167,14 +4105,12 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> pickCustomRootfs() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickCustomRootfs$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.pickCustomRootfs$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -4197,14 +4133,12 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> importInstanceArchive() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.importInstanceArchive$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.importInstanceArchive$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -4226,20 +4160,14 @@ class OrchestellaHostApi {
     }
   }
 
-  Future<CreateInstanceResultData> createInstance(
-    CreateInstanceRequestData request,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.createInstance$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[request],
+  Future<CreateInstanceResultData> createInstance(CreateInstanceRequestData request) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.createInstance$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[request]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4261,14 +4189,12 @@ class OrchestellaHostApi {
   }
 
   Future<AppSettingsData> getAppSettings() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getAppSettings$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getAppSettings$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -4291,17 +4217,13 @@ class OrchestellaHostApi {
   }
 
   Future<AppSettingsData> updateAppSettings(AppSettingsData settings) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.updateAppSettings$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[settings],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.updateAppSettings$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[settings]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4323,17 +4245,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> setFlutterShellEnabled(bool enabled) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setFlutterShellEnabled$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[enabled],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setFlutterShellEnabled$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[enabled]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4355,17 +4273,13 @@ class OrchestellaHostApi {
   }
 
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getGuestFeatures$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getGuestFeatures$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4386,22 +4300,14 @@ class OrchestellaHostApi {
     }
   }
 
-  Future<DockerEngineSnapshot> dockerEngine(
-    String instanceId,
-    DockerEngineAction action,
-    String? sessionGeneration,
-  ) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.dockerEngine$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[instanceId, action, sessionGeneration],
+  Future<DockerEngineSnapshot> dockerEngine(String instanceId, DockerEngineAction action, String? sessionGeneration) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.dockerEngine$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId, action, sessionGeneration]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4423,14 +4329,12 @@ class OrchestellaHostApi {
   }
 
   Future<List<CompatSectionData>> getCompatExplanations() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getCompatExplanations$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getCompatExplanations$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -4448,20 +4352,17 @@ class OrchestellaHostApi {
         message: 'Host platform returned null value for non-null return value.',
       );
     } else {
-      return (pigeonVar_replyList[0] as List<Object?>?)!
-          .cast<CompatSectionData>();
+      return (pigeonVar_replyList[0] as List<Object?>?)!.cast<CompatSectionData>();
     }
   }
 
   Future<AppAboutInfoData> getAppAboutInfo() async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getAppAboutInfo$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getAppAboutInfo$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
@@ -4484,17 +4385,13 @@ class OrchestellaHostApi {
   }
 
   Future<LogSnapshotData> readLogs(String kind, String? instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.readLogs$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[kind, instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.readLogs$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[kind, instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4516,17 +4413,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> clearLogs(String kind, String? instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearLogs$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[kind, instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.clearLogs$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[kind, instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4548,17 +4441,13 @@ class OrchestellaHostApi {
   }
 
   Future<CommandResult> exportLogs(String kind, String? instanceId) async {
-    final String pigeonVar_channelName =
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportLogs$pigeonVar_messageChannelSuffix';
-    final BasicMessageChannel<Object?> pigeonVar_channel =
-        BasicMessageChannel<Object?>(
-          pigeonVar_channelName,
-          pigeonChannelCodec,
-          binaryMessenger: pigeonVar_binaryMessenger,
-        );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(
-      <Object?>[kind, instanceId],
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.exportLogs$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
     );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[kind, instanceId]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {
@@ -4587,79 +4476,54 @@ abstract class OrchestellaFlutterApi {
 
   void onCommandEvent(CommandResult result);
 
-  static void setUp(
-    OrchestellaFlutterApi? api, {
-    BinaryMessenger? binaryMessenger,
-    String messageChannelSuffix = '',
-  }) {
-    messageChannelSuffix = messageChannelSuffix.isNotEmpty
-        ? '.$messageChannelSuffix'
-        : '';
+  static void setUp(OrchestellaFlutterApi? api, {BinaryMessenger? binaryMessenger, String messageChannelSuffix = '',}) {
+    messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
     {
-      final BasicMessageChannel<Object?>
-      pigeonVar_channel = BasicMessageChannel<Object?>(
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onWorkspaceSnapshot$messageChannelSuffix',
-        pigeonChannelCodec,
-        binaryMessenger: binaryMessenger,
-      );
+      final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+          'dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onWorkspaceSnapshot$messageChannelSuffix', pigeonChannelCodec,
+          binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
       } else {
         pigeonVar_channel.setMessageHandler((Object? message) async {
-          assert(
-            message != null,
-            'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onWorkspaceSnapshot was null.',
-          );
+          assert(message != null,
+          'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onWorkspaceSnapshot was null.');
           final List<Object?> args = (message as List<Object?>?)!;
-          final WorkspaceSnapshot? arg_snapshot =
-              (args[0] as WorkspaceSnapshot?);
-          assert(
-            arg_snapshot != null,
-            'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onWorkspaceSnapshot was null, expected non-null WorkspaceSnapshot.',
-          );
+          final WorkspaceSnapshot? arg_snapshot = (args[0] as WorkspaceSnapshot?);
+          assert(arg_snapshot != null,
+              'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onWorkspaceSnapshot was null, expected non-null WorkspaceSnapshot.');
           try {
             api.onWorkspaceSnapshot(arg_snapshot!);
             return wrapResponse(empty: true);
           } on PlatformException catch (e) {
             return wrapResponse(error: e);
-          } catch (e) {
-            return wrapResponse(
-              error: PlatformException(code: 'error', message: e.toString()),
-            );
+          }          catch (e) {
+            return wrapResponse(error: PlatformException(code: 'error', message: e.toString()));
           }
         });
       }
     }
     {
-      final BasicMessageChannel<Object?>
-      pigeonVar_channel = BasicMessageChannel<Object?>(
-        'dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onCommandEvent$messageChannelSuffix',
-        pigeonChannelCodec,
-        binaryMessenger: binaryMessenger,
-      );
+      final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+          'dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onCommandEvent$messageChannelSuffix', pigeonChannelCodec,
+          binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
       } else {
         pigeonVar_channel.setMessageHandler((Object? message) async {
-          assert(
-            message != null,
-            'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onCommandEvent was null.',
-          );
+          assert(message != null,
+          'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onCommandEvent was null.');
           final List<Object?> args = (message as List<Object?>?)!;
           final CommandResult? arg_result = (args[0] as CommandResult?);
-          assert(
-            arg_result != null,
-            'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onCommandEvent was null, expected non-null CommandResult.',
-          );
+          assert(arg_result != null,
+              'Argument for dev.flutter.pigeon.orchestella_flutter.OrchestellaFlutterApi.onCommandEvent was null, expected non-null CommandResult.');
           try {
             api.onCommandEvent(arg_result!);
             return wrapResponse(empty: true);
           } on PlatformException catch (e) {
             return wrapResponse(error: e);
-          } catch (e) {
-            return wrapResponse(
-              error: PlatformException(code: 'error', message: e.toString()),
-            );
+          }          catch (e) {
+            return wrapResponse(error: PlatformException(code: 'error', message: e.toString()));
           }
         });
       }
