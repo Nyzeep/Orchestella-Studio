@@ -608,4 +608,15 @@ public final class TerminalInputConnectionTest {
         assertTrue(inputConnection.commitText("", 1));
         assertEquals(0, ptyStream.size());
     }
+
+    @Test
+    public void pasteAndCommitNormalizeUnicodeLineSeparatorsToCarriageReturn() {
+        assertTrue(inputConnection.pasteText("echo a\u2028echo b\u2029echo c\u0085echo d\r\n"));
+        assertEquals("echo a\recho b\recho c\recho d\r",
+                new String(ptyStream.toByteArray(), StandardCharsets.UTF_8));
+        ptyStream.reset();
+        assertTrue(inputConnection.commitText("x\u2028y\u2029z", 1));
+        assertEquals("x\ry\rz",
+                new String(ptyStream.toByteArray(), StandardCharsets.UTF_8));
+    }
 }

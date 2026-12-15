@@ -164,6 +164,11 @@ public interface ExecutionSession {
         return null;
     }
 
+    /** Human-readable runtime network status & capability hint, or null if unspecified. */
+    default String networkStatusHint() {
+        return null;
+    }
+
     default io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix capabilityMatrix() {
         return io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline();
     }

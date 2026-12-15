@@ -46,7 +46,7 @@ public final class UmlPasstNetworkTest {
         List<String> withDns = Arrays.asList(
                 UmlPasstNetwork.argv("/lib/libuml_passt.so", pidFile, 41234, "8.8.8.8"));
         assertTrue(withDns.contains("--no-map-gw"));
-        assertTrue(withDns.contains("--no-icmp"));
+        assertFalse(withDns.contains("--no-icmp"));
         assertTrue(withDns.contains("--no-dhcp"));
         assertTrue(withDns.contains("10.0.2.3"));
         assertTrue(withDns.contains("8.8.8.8"));
@@ -72,7 +72,7 @@ public final class UmlPasstNetworkTest {
         int flagIdx = gpuEnabled.indexOf("--map-host-loopback");
         assertTrue("GPU-enabled passt argv must include --map-host-loopback", flagIdx >= 0);
         assertEquals(UmlNetworkProfile.GUEST_GATEWAY, gpuEnabled.get(flagIdx + 1));
-        assertTrue(gpuEnabled.contains("--no-icmp"));
+        assertFalse(gpuEnabled.contains("--no-icmp"));
         assertTrue(gpuEnabled.contains("--no-dhcp"));
         assertTrue(gpuEnabled.contains("127.0.0.1/41234:65353"));
         assertTrue(gpuEnabled.contains("none"));
@@ -648,5 +648,13 @@ public final class UmlPasstNetworkTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void userStatusHintDisclosesProtocolSupportAndOfflineCauses() {
+        String ready = UmlPasstNetwork.userStatusHint(UmlPasstNetwork.Status.READY);
+        assertTrue(ready.contains("ICMP") && ready.contains("TCP/UDP/DNS"));
+        assertTrue(UmlPasstNetwork.userStatusHint(UmlPasstNetwork.Status.NO_IPV4_DNS).contains("IPv4 DNS"));
+        assertTrue(UmlPasstNetwork.userStatusHint(UmlPasstNetwork.Status.OFFLINE).contains("离线"));
     }
 }

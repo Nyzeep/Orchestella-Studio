@@ -3115,6 +3115,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     : "uml-network-" + current.name().toLowerCase(Locale.ROOT);
         }
 
+        @Override
+        public String networkStatusHint() {
+            return UmlPasstNetwork.userStatusHint(networkStatus());
+        }
+
         UmlPasstNetwork.Status networkStatus() {
             return network == null ? UmlPasstNetwork.Status.TRANSPORT_UNAVAILABLE : network.status();
         }

@@ -1443,8 +1443,12 @@ public class TerminalActivity extends ComponentActivity {
             sessionRuntimeIdentity = identity;
             PersistentTerminalSessionPool.SessionHolder holder = attachedHolder;
             boolean connected = holder != null ? holder.isAlive() : terminalConnected;
-            drawerPanel.setRuntimeIdentitySubtitle(connected
+            String netHint = liveSession.networkStatusHint();
+            String connectedSubtitle = (netHint == null || netHint.isBlank())
                     ? identity.getLabelWithGraphics()
+                    : identity.getLabelWithGraphics() + "\n" + netHint;
+            drawerPanel.setRuntimeIdentitySubtitle(connected
+                    ? connectedSubtitle
                     : getString(R.string.terminal_drawer_disconnected_runtime, identity.getLabel(),
                             getString(R.string.terminal_connection_disconnected)));
         } else {
@@ -2089,9 +2093,8 @@ public class TerminalActivity extends ComponentActivity {
 
     private void send(String line) {
         if (line != null) {
-            String toSend = line.endsWith("\n")
-                    ? line.substring(0, line.length() - 1) + "\r"
-                    : line + "\r";
+            String normalized = TerminalInputConnection.normalizeLineBreaks(line);
+            String toSend = normalized.endsWith("\r") ? normalized : normalized + "\r";
             sendRaw(toSend.getBytes(StandardCharsets.UTF_8));
         }
     }

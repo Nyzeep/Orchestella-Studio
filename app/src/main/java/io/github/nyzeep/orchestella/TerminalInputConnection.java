@@ -110,13 +110,33 @@ public class TerminalInputConnection implements InputConnection {
         }
     }
 
+    static String normalizeLineBreaks(CharSequence text) {
+        if (text == null || text.length() == 0) return "";
+        String value = text.toString();
+        StringBuilder out = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch == '\r') {
+                if (i + 1 < value.length() && value.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                out.append('\r');
+            } else if (ch == '\n' || ch == '\u0085' || ch == '\u2028' || ch == '\u2029') {
+                out.append('\r');
+            } else {
+                out.append(ch);
+            }
+        }
+        return out.toString();
+    }
+
     /** Paste bypasses sticky shortcuts and is framed only when the guest enabled DECSET 2004. */
     public boolean pasteText(CharSequence text) {
         if (closed || sink == null) return false;
         if (text == null || text.length() == 0) return true;
         boolean wasComposing = !composition.isEmpty();
         cancelComposition();
-        String value = text.toString().replace("\r\n", "\r").replace('\n', '\r');
+        String value = normalizeLineBreaks(text);
         // Neither 7-bit ESC nor 8-bit C1 CSI may terminate a bracketed paste early.
         value = value.replace("\u001b", "").replace("\u009b", "");
         if (bracketedPaste.getAsBoolean()) value = "\u001b[200~" + value + "\u001b[201~";
@@ -177,7 +197,7 @@ public class TerminalInputConnection implements InputConnection {
         if (interceptor != null && interceptor.test(value)) {
             return true;
         }
-        value = value.replace("\r\n", "\r").replace('\n', '\r');
+        value = normalizeLineBreaks(value);
         if (!applyStickyModifiers || (!stickyCtrl() && !stickyAlt())) {
             return writeUtf8(value);
         }

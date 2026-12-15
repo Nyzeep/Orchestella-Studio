@@ -1110,4 +1110,37 @@ public final class PersistentTerminalSessionPoolTest {
 
         @Override public boolean isRuntimeAlive() { return alive; }
     }
+
+    @Test
+    public void writeChunkedForUartSplitsLargePastesAndPreservesBytes() throws Exception {
+        List<Integer> chunkSizes = new ArrayList<>();
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        OutputStream tracking = new OutputStream() {
+            @Override public void write(int b) {
+                captured.write(b);
+                chunkSizes.add(1);
+            }
+            @Override public void write(byte[] b, int off, int len) {
+                captured.write(b, off, len);
+                chunkSizes.add(len);
+            }
+        };
+
+        byte[] small = "echo hi\r".getBytes(StandardCharsets.UTF_8);
+        PersistentTerminalSessionPool.SessionHolder.writeChunkedForUart(tracking, small);
+        assertEquals(List.of(small.length), chunkSizes);
+
+        chunkSizes.clear();
+        captured.reset();
+        byte[] large = ("curl -4 https://www.baidu.com/ && ".repeat(12)).getBytes(StandardCharsets.UTF_8);
+        assertTrue(large.length > PersistentTerminalSessionPool.SessionHolder.UART_WRITE_CHUNK_BYTES);
+        PersistentTerminalSessionPool.SessionHolder.writeChunkedForUart(tracking, large);
+        assertTrue("large paste must be split into multiple UART chunks", chunkSizes.size() >= 3);
+        for (int size : chunkSizes) {
+            assertTrue("each chunk must stay <= UART_WRITE_CHUNK_BYTES",
+                    size <= PersistentTerminalSessionPool.SessionHolder.UART_WRITE_CHUNK_BYTES);
+        }
+        assertEquals(new String(large, StandardCharsets.UTF_8),
+                new String(captured.toByteArray(), StandardCharsets.UTF_8));
+    }
 }
