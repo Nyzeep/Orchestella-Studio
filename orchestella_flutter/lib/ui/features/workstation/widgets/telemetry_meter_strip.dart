@@ -16,11 +16,13 @@ class TelemetryMeterStrip extends StatelessWidget {
     required this.telemetry,
     this.selection,
     this.onSelect,
+    this.showStorageDistribution = true,
   });
 
   final TelemetrySnapshot telemetry;
   final ResourceKind? selection;
   final ValueChanged<ResourceKind?>? onSelect;
+  final bool showStorageDistribution;
 
   @override
   Widget build(BuildContext context) {
@@ -154,7 +156,8 @@ class TelemetryMeterStrip extends StatelessWidget {
               );
             },
           ),
-        if ((selection == null || selection == ResourceKind.storage) &&
+        if (showStorageDistribution &&
+            (selection == null || selection == ResourceKind.storage) &&
             storage != null)
           RepaintBoundary(
             child: StorageDistribution(

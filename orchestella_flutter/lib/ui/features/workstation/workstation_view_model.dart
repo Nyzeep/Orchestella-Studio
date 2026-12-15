@@ -11,6 +11,7 @@ import '../../core/glass/optical_glass_frame_gate.dart';
 import '../../core/glass/optical_glass_tier.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../instances/instance_catalog.dart';
+import 'dashboard_layout.dart';
 
 /// One sample per 3-second host interval. Gaps stay empty across background
 /// pauses. The chart has no timer, disk cache or fabricated historical data.
@@ -455,10 +456,28 @@ class WorkstationViewModel extends ChangeNotifier {
 
   // --- Stage 2C queries & mutations ---
 
+  AppSettingsData? get appSettings => _repository.appSettings;
+
+  DashboardLayoutConfig _dashboardLayout =
+      const DashboardLayoutConfig.defaults();
+  DashboardLayoutConfig get dashboardLayout => _dashboardLayout;
+
   Future<AppSettingsData> getAppSettings() => _repository.getAppSettings();
 
   Future<AppSettingsData> updateAppSettings(AppSettingsData settings) =>
       _repository.updateAppSettings(settings);
+
+  Future<AppSettingsData> restoreDashboardLayout() async {
+    final base = _repository.appSettings ?? await _repository.getAppSettings();
+    final normalized = DashboardLayoutConfig.fromSettings(base);
+    return _repository.updateAppSettings(
+      copyAppSettings(
+        base,
+        dashboardCardOrder: normalized.order,
+        dashboardHiddenCards: const <String>[],
+      ),
+    );
+  }
 
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) =>
       _repository.getGuestFeatures(instanceId);
@@ -709,11 +728,14 @@ class WorkstationViewModel extends ChangeNotifier {
       _repository.importThemeJson(jsonPayload);
 
   WorkspaceSnapshot? _previous;
+  AppSettingsData? _lastAppSettings;
   (bool, bool, String?, CommandFeedback)? _lastStatus;
 
   void _onRepositoryChanged() {
     final previous = _previous;
     final next = snapshot;
+    final nextSettings = _repository.appSettings;
+    final nextLayout = DashboardLayoutConfig.fromSettings(nextSettings);
     final status = (
       loading,
       bridgeDisconnected,
@@ -722,7 +744,11 @@ class WorkstationViewModel extends ChangeNotifier {
     );
     final statusChanged = _lastStatus != status;
     final themeChanged = previous?.theme != next?.theme;
+    final settingsChanged = _lastAppSettings != nextSettings;
+    final layoutChanged = _dashboardLayout != nextLayout;
     _previous = next;
+    _lastAppSettings = nextSettings;
+    _dashboardLayout = nextLayout;
     _lastStatus = status;
     if (themeChanged) {
       _theme = next == null
@@ -738,6 +764,8 @@ class WorkstationViewModel extends ChangeNotifier {
     // Keep the latest snapshot for commands, but refresh just the meters.
     if (!statusChanged &&
         !themeChanged &&
+        !settingsChanged &&
+        !layoutChanged &&
         previous != null &&
         next != null &&
         previous.activeInstanceId == next.activeInstanceId &&

@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
@@ -8,6 +10,7 @@ import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
+import '../workstation/dashboard_layout.dart';
 import '../workstation/workstation_view_model.dart';
 
 /// Phase 2 Stage 2C — System, Mirror, Terminal & Dashboard Layout Settings
@@ -28,7 +31,12 @@ class SettingsSubScreen extends StatefulWidget {
 }
 
 class _SettingsSubScreenState extends State<SettingsSubScreen> {
+  static const _cardPadding = EdgeInsets.all(18);
+
   AppSettingsData? _settings;
+  AppSettingsData? _confirmedSettings;
+  final Queue<AppSettingsData Function(AppSettingsData)> _pendingMutations =
+      Queue<AppSettingsData Function(AppSettingsData)>();
   bool _loading = true;
   bool _saving = false;
   String? _acceleratorStatus;
@@ -47,6 +55,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
       final data = await widget.viewModel.getAppSettings();
       if (!mounted) return;
       setState(() {
+        _confirmedSettings = data;
         _settings = data;
         _loading = false;
       });
@@ -79,31 +88,68 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
   }
 
   Future<void> _save(AppSettingsData next) async {
-    // This form writes all fields together. Never carry an unconfirmed pVM
+    // Non-layout edits stay serialized and never carry an unconfirmed pVM
     // toggle into a later, unrelated edit if a host write fails.
     if (_saving) return;
+    _enqueueMutation((_) => next);
+  }
+
+  void _enqueueMutation(AppSettingsData Function(AppSettingsData base) mutate) {
+    final previewBase = _settings ?? _confirmedSettings;
+    if (previewBase == null) return;
+    _pendingMutations.add(mutate);
+    final optimistic = mutate(previewBase);
+    if (mounted) {
+      setState(() => _settings = optimistic);
+    } else {
+      _settings = optimistic;
+    }
+    if (!_saving) {
+      _drainMutations();
+    }
+  }
+
+  Future<void> _drainMutations() async {
     _saving = true;
-    final previous = _settings;
-    setState(() => _settings = next);
     try {
-      final saved = await widget.viewModel.updateAppSettings(next);
-      if (!mounted) return;
-      setState(() {
-        _settings = saved;
-        _statusMessage = '设置已保存';
-        _statusError = false;
-      });
-      if (previous?.acceleratorLaneEnabled != saved.acceleratorLaneEnabled) {
-        _acceleratorStatus = null;
-        if (saved.acceleratorLaneEnabled) _refreshAccelerator();
+      while (_pendingMutations.isNotEmpty) {
+        final mutate = _pendingMutations.removeFirst();
+        final base = _confirmedSettings ?? _settings;
+        if (base == null) break;
+        final next = mutate(base);
+        try {
+          final saved = await widget.viewModel.updateAppSettings(next);
+          final prevAccel = _confirmedSettings?.acceleratorLaneEnabled;
+          _confirmedSettings = saved;
+          var display = saved;
+          for (final pending in _pendingMutations) {
+            display = pending(display);
+          }
+          if (mounted) {
+            setState(() {
+              _settings = display;
+              _statusMessage = '设置已保存';
+              _statusError = false;
+            });
+            if (prevAccel != saved.acceleratorLaneEnabled) {
+              _acceleratorStatus = null;
+              if (saved.acceleratorLaneEnabled) _refreshAccelerator();
+            }
+          }
+        } catch (e) {
+          // Drop queued follow-ups on write failure so an unconfirmed edit is
+          // never silently carried into a later request.
+          _pendingMutations.clear();
+          if (mounted) {
+            setState(() {
+              _settings = _confirmedSettings;
+              _statusMessage = '保存设置失败：$e';
+              _statusError = true;
+            });
+          }
+          break;
+        }
       }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _settings = previous;
-        _statusMessage = '保存设置失败：$e';
-        _statusError = true;
-      });
     } finally {
       _saving = false;
     }
@@ -202,7 +248,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
 
                                   // Mirror & Motion policy
                                   OpticalSurfaceCard(
-                                    padding: const EdgeInsets.all(18),
+                                    padding: _cardPadding,
                                     child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
@@ -212,19 +258,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           title: '下载镜像源',
                                         ),
                                         const SizedBox(height: 8),
-                                        GlassChoices<String>(
-                                          keyPrefix: 'settings_mirror_',
-                                          items: const [
-                                            ('MULTI_TIER', '多级自动'),
-                                            ('TUNA', '清华 TUNA'),
-                                            ('USTC', '中科大 USTC'),
-                                            ('ALIYUN', '阿里云'),
-                                          ],
-                                          value: s.defaultMirror,
-                                          onChanged: (next) => _save(
-                                            _copy(s, defaultMirror: next),
-                                          ),
-                                        ),
+                                        _mirrorChoices(s),
                                         const SizedBox(height: 12),
                                         const OpticalSectionHeading(
                                           icon: Icons.animation_rounded,
@@ -269,10 +303,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                   // Terminal & Native Sync switches
                                   OpticalSurfaceCard(
                                     flat: true,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 12,
-                                    ),
+                                    padding: _cardPadding,
                                     child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
@@ -281,6 +312,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           icon: Icons.terminal_rounded,
                                           title: '终端与桌面',
                                         ),
+                                        const SizedBox(height: 8),
                                         PreferenceSwitch(
                                           key: const ValueKey(
                                             'settings_switch_cursor_blink',
@@ -336,6 +368,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           icon: Icons.desktop_windows_outlined,
                                           title: '桌面共享',
                                         ),
+                                        const SizedBox(height: 8),
                                         PreferenceSwitch(
                                           key: const ValueKey(
                                             'settings_switch_uml_shm',
@@ -368,7 +401,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
 
                                   // System & Diagnostics switches
                                   OpticalSurfaceCard(
-                                    padding: const EdgeInsets.all(16),
+                                    padding: _cardPadding,
                                     child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
@@ -377,6 +410,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           icon: Icons.tune_rounded,
                                           title: '系统启动、更新与诊断',
                                         ),
+                                        const SizedBox(height: 8),
                                         PreferenceSwitch(
                                           key: const ValueKey(
                                             'settings_switch_boot_auto',
@@ -443,180 +477,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                   ),
                                   const SizedBox(height: 12),
 
-                                  // Dashboard layout sync (.commit() backed)
-                                  OpticalSurfaceCard(
-                                    flat: true,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 12,
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        const OpticalSectionHeading(
-                                          icon: Icons.dashboard_outlined,
-                                          title: '工作站布局',
-                                        ),
-                                        const SizedBox(height: 8),
-                                        Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.stretch,
-                                          children: [
-                                            for (
-                                              var i = 0;
-                                              i < s.dashboardCardOrder.length;
-                                              i++
-                                            )
-                                              Builder(
-                                                builder: (context) {
-                                                  final cardId =
-                                                      s.dashboardCardOrder[i];
-                                                  final label = _cardLabel(
-                                                    cardId,
-                                                  );
-                                                  return Padding(
-                                                    padding:
-                                                        const EdgeInsets.only(
-                                                          bottom: 6,
-                                                        ),
-                                                    child: Row(
-                                                      children: [
-                                                        Expanded(
-                                                          child: PreferenceChoice(
-                                                            key: ValueKey(
-                                                              'settings_dash_card_$cardId',
-                                                            ),
-                                                            label: Text(label),
-                                                            selected: !s
-                                                                .dashboardHiddenCards
-                                                                .contains(
-                                                                  cardId,
-                                                                ),
-                                                            onSelected: (visible) {
-                                                              final hidden =
-                                                                  List<
-                                                                    String
-                                                                  >.from(
-                                                                    s.dashboardHiddenCards,
-                                                                  );
-                                                              if (visible) {
-                                                                hidden.remove(
-                                                                  cardId,
-                                                                );
-                                                              } else if (!hidden
-                                                                  .contains(
-                                                                    cardId,
-                                                                  )) {
-                                                                hidden.add(
-                                                                  cardId,
-                                                                );
-                                                              }
-                                                              _save(
-                                                                _copy(
-                                                                  s,
-                                                                  dashboardHiddenCards:
-                                                                      hidden,
-                                                                ),
-                                                              );
-                                                            },
-                                                          ),
-                                                        ),
-                                                        IconButton(
-                                                          key: ValueKey(
-                                                            'settings_dash_up_$cardId',
-                                                          ),
-                                                          tooltip: '上移 $label',
-                                                          constraints:
-                                                              const BoxConstraints(
-                                                                minWidth: 48,
-                                                                minHeight: 48,
-                                                              ),
-                                                          onPressed: i > 0
-                                                              ? () {
-                                                                  final next =
-                                                                      List<
-                                                                        String
-                                                                      >.from(
-                                                                        s.dashboardCardOrder,
-                                                                      );
-                                                                  final item = next
-                                                                      .removeAt(
-                                                                        i,
-                                                                      );
-                                                                  next.insert(
-                                                                    i - 1,
-                                                                    item,
-                                                                  );
-                                                                  _save(
-                                                                    _copy(
-                                                                      s,
-                                                                      dashboardCardOrder:
-                                                                          next,
-                                                                    ),
-                                                                  );
-                                                                }
-                                                              : null,
-                                                          icon: const Icon(
-                                                            Icons
-                                                                .arrow_upward_rounded,
-                                                            size: 18,
-                                                          ),
-                                                        ),
-                                                        IconButton(
-                                                          key: ValueKey(
-                                                            'settings_dash_down_$cardId',
-                                                          ),
-                                                          tooltip: '下移 $label',
-                                                          constraints:
-                                                              const BoxConstraints(
-                                                                minWidth: 48,
-                                                                minHeight: 48,
-                                                              ),
-                                                          onPressed:
-                                                              i <
-                                                                  s.dashboardCardOrder.length -
-                                                                      1
-                                                              ? () {
-                                                                  final next =
-                                                                      List<
-                                                                        String
-                                                                      >.from(
-                                                                        s.dashboardCardOrder,
-                                                                      );
-                                                                  final item = next
-                                                                      .removeAt(
-                                                                        i,
-                                                                      );
-                                                                  next.insert(
-                                                                    i + 1,
-                                                                    item,
-                                                                  );
-                                                                  _save(
-                                                                    _copy(
-                                                                      s,
-                                                                      dashboardCardOrder:
-                                                                          next,
-                                                                    ),
-                                                                  );
-                                                                }
-                                                              : null,
-                                                          icon: const Icon(
-                                                            Icons
-                                                                .arrow_downward_rounded,
-                                                            size: 18,
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  );
-                                                },
-                                              ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  ),
+                                  _dashboardLayout(s),
                                 ],
                               ),
                             ),
@@ -627,6 +488,149 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _mirrorChoices(AppSettingsData s) => LayoutBuilder(
+    builder: (context, constraints) {
+      // Keep all four mirrors visible on phones without shrinking the type.
+      final scale = MediaQuery.textScalerOf(context).scale(13) / 13;
+      final width = constraints.maxWidth / scale;
+      return GlassChoices<String>(
+        keyPrefix: 'settings_mirror_',
+        items: [
+          ('MULTI_TIER', width < 280 ? '自动' : '多级自动'),
+          ('TUNA', width < 392 ? '清华' : '清华 TUNA'),
+          ('USTC', width < 392 ? '中科大' : '中科大 USTC'),
+          ('ALIYUN', '阿里云'),
+        ],
+        value: s.defaultMirror,
+        onChanged: (next) => _save(_copy(s, defaultMirror: next)),
+      );
+    },
+  );
+
+  Widget _dashboardLayout(AppSettingsData s) {
+    final normalized = DashboardLayoutConfig.fromSettings(s);
+    final order = normalized.order;
+    final hiddenSet = normalized.hiddenOrder;
+    void moveCard(String id, int by) {
+      _enqueueMutation((base) {
+        final baseLayout = DashboardLayoutConfig.fromSettings(base);
+        final next = List<String>.of(baseLayout.order);
+        final index = next.indexOf(id);
+        final target = index + by;
+        if (index < 0 || target < 0 || target >= next.length) {
+          return _copy(
+            base,
+            dashboardCardOrder: next,
+            dashboardHiddenCards: baseLayout.hiddenOrder,
+          );
+        }
+        final item = next.removeAt(index);
+        next.insert(target, item);
+        return _copy(
+          base,
+          dashboardCardOrder: next,
+          dashboardHiddenCards: baseLayout.hiddenOrder,
+        );
+      });
+    }
+
+    void toggleCard(String id, bool visible) {
+      _enqueueMutation((base) {
+        final baseLayout = DashboardLayoutConfig.fromSettings(base);
+        final hidden = List<String>.of(baseLayout.hiddenOrder);
+        if (visible) {
+          hidden.remove(id);
+        } else if (!hidden.contains(id)) {
+          hidden.add(id);
+        }
+        return _copy(
+          base,
+          dashboardCardOrder: baseLayout.order,
+          dashboardHiddenCards: hidden,
+        );
+      });
+    }
+
+    return OpticalSurfaceCard(
+      flat: true,
+      padding: _cardPadding,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          const gap = 8.0;
+          const target = 48.0;
+          // Reserve two full touch targets. Give large labels their own line.
+          final longest = order.fold<int>(0, (length, id) {
+            final count = _cardLabel(id).runes.length;
+            return count > length ? count : length;
+          });
+          final em = MediaQuery.textScalerOf(context).scale(13);
+          final labelWidth = em * longest + 24;
+          final stacked = constraints.maxWidth < labelWidth + 2 * (target + gap);
+          Widget entry(int i) {
+            final id = order[i];
+            final label = _cardLabel(id);
+            final choice = PreferenceChoice(
+              key: ValueKey('settings_dash_card_$id'),
+              label: Text(label),
+              selected: !hiddenSet.contains(id),
+              onSelected: (visible) => toggleCard(id, visible),
+            );
+            final arrows = Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              spacing: gap,
+              children: [
+                IconButton(
+                  key: ValueKey('settings_dash_up_$id'),
+                  tooltip: '上移 $label',
+                  constraints: const BoxConstraints.tightFor(
+                    width: target,
+                    height: target,
+                  ),
+                  onPressed: i > 0 ? () => moveCard(id, -1) : null,
+                  icon: const Icon(Icons.arrow_upward_rounded, size: 20),
+                ),
+                IconButton(
+                  key: ValueKey('settings_dash_down_$id'),
+                  tooltip: '下移 $label',
+                  constraints: const BoxConstraints.tightFor(
+                    width: target,
+                    height: target,
+                  ),
+                  onPressed: i + 1 < order.length ? () => moveCard(id, 1) : null,
+                  icon: const Icon(Icons.arrow_downward_rounded, size: 20),
+                ),
+              ],
+            );
+            if (stacked) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 4,
+                children: [choice, arrows],
+              );
+            }
+            return Row(
+              spacing: gap,
+              children: [Expanded(child: choice), arrows],
+            );
+          }
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
+            children: [
+              const OpticalSectionHeading(
+                icon: Icons.dashboard_outlined,
+                title: '工作站布局',
+              ),
+              for (var i = 0; i < order.length; i++) entry(i),
+            ],
+          );
+        },
       ),
     );
   }

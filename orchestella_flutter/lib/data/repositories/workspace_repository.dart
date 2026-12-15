@@ -45,6 +45,12 @@ class WorkspaceRepository extends ChangeNotifier {
   WorkspaceSnapshot? _snapshot;
   WorkspaceSnapshot? get snapshot => _snapshot;
 
+  AppSettingsData? _appSettings;
+  AppSettingsData? get appSettings => _appSettings;
+
+  int _settingsReadEpoch = 0;
+  int _settingsWriteEpoch = 0;
+
   bool _loading = false;
   bool get loading => _loading;
 
@@ -69,7 +75,15 @@ class WorkspaceRepository extends ChangeNotifier {
       );
       _attached = true;
     }
-    await loadInitialSnapshot();
+    await Future.wait([loadInitialSnapshot(), _loadInitialAppSettings()]);
+  }
+
+  Future<void> _loadInitialAppSettings() async {
+    try {
+      await getAppSettings();
+    } catch (_) {
+      // Settings read failure must not block snapshot init or flag disconnect.
+    }
   }
 
   Future<void> loadInitialSnapshot() async {
@@ -521,10 +535,28 @@ class WorkspaceRepository extends ChangeNotifier {
 
   // --- Stage 2C: Settings, Guest Features, Compat, Logs & About ---
 
-  Future<AppSettingsData> getAppSettings() => _bridge.getAppSettings();
+  Future<AppSettingsData> getAppSettings() async {
+    final writeEpoch = _settingsWriteEpoch;
+    final readEpoch = ++_settingsReadEpoch;
+    final fetched = await _bridge.getAppSettings();
+    if (writeEpoch != _settingsWriteEpoch) {
+      return _appSettings ?? fetched;
+    }
+    if (readEpoch == _settingsReadEpoch && _appSettings != fetched) {
+      _appSettings = fetched;
+      notifyListeners();
+    }
+    return fetched;
+  }
 
   Future<AppSettingsData> updateAppSettings(AppSettingsData settings) async {
+    final writeEpoch = ++_settingsWriteEpoch;
+    _settingsReadEpoch++;
     final updated = await _bridge.updateAppSettings(settings);
+    if (writeEpoch == _settingsWriteEpoch && _appSettings != updated) {
+      _appSettings = updated;
+      notifyListeners();
+    }
     await refresh();
     return updated;
   }
