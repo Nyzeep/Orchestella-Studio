@@ -9819,18 +9819,18 @@ else
     # PS1 intentionally holds an unevaluated command substitution, re-evaluated
     # on every prompt draw (POSIX sh has no PROMPT_COMMAND). Detect BusyBox ash
     # once at source time so its fancy-prompt parser excludes ANSI/OSC width.
-    _or_sh_mode=sh
+    _or_sh_mode='sh'
     if [ -r /proc/$$/exe ] && command -v readlink >/dev/null 2>&1; then
         case "$(readlink /proc/$$/exe 2>/dev/null || :)" in
-            *busybox*) _or_sh_mode=ash ;;
+            *busybox*) _or_sh_mode='ash' ;;
         esac
     fi
-    if [ "$_or_sh_mode" = sh ]; then
+    if [ "$_or_sh_mode" = 'sh' ]; then
         case "${0##*/}" in
-            ash|-ash|busybox) _or_sh_mode=ash ;;
+            ash|-ash|busybox) _or_sh_mode='ash' ;;
         esac
     fi
-    if [ "$_or_sh_mode" = ash ]; then
+    if [ "$_or_sh_mode" = 'ash' ]; then
         # shellcheck disable=SC2089
         PS1='$(__orchestella_build_prompt "$?" ash)'
     else

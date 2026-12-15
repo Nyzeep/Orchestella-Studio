@@ -5,6 +5,7 @@ import '../../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../core/overlays/optical_overlays.dart';
 import '../../../core/theme/optical_tokens.dart';
 import '../../../core/theme/theme_catalog.dart';
+import 'accent_wheel.dart';
 
 /// Modal editor for Orchestella's 3 custom theme slots (`custom:1`..`custom:3`).
 class CustomSlotEditorDialog extends StatefulWidget {
@@ -218,24 +219,32 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
                 const SizedBox(height: 8),
                 _ColorPickerRow(
                   label: '页面背景',
+                  keyPrefix: 'slot_bg',
+                  minLightness: 0.12,
+                  maxLightness: 0.88,
                   selectedArgb: _bg,
                   onSelect: (c) => setState(() => _bg = c),
                 ),
                 const SizedBox(height: 10),
                 _ColorPickerRow(
                   label: '卡片表面',
+                  keyPrefix: 'slot_surface',
+                  minLightness: 0.14,
+                  maxLightness: 0.90,
                   selectedArgb: _surface,
                   onSelect: (c) => setState(() => _surface = c),
                 ),
                 const SizedBox(height: 10),
                 _ColorPickerRow(
                   label: '主色',
+                  keyPrefix: 'slot_primary',
                   selectedArgb: _primary,
                   onSelect: (c) => setState(() => _primary = c),
                 ),
                 const SizedBox(height: 10),
                 _ColorPickerRow(
                   label: '强调色',
+                  keyPrefix: 'slot_accent',
                   selectedArgb: _accent,
                   onSelect: (c) => setState(() => _accent = c),
                 ),
@@ -271,6 +280,9 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
                 const SizedBox(height: 10),
                 _ColorPickerRow(
                   label: '终端背景',
+                  keyPrefix: 'slot_term_bg',
+                  minLightness: 0.12,
+                  maxLightness: 0.90,
                   selectedArgb: _termBg,
                   swatches: _terminalBgSwatches,
                   onSelect: _setTermBg,
@@ -323,6 +335,7 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
                 const SizedBox(height: 10),
                 _ColorPickerRow(
                   label: '终端字体颜色',
+                  keyPrefix: 'slot_term_fg',
                   selectedArgb: _termFg,
                   swatches: _terminalFgSwatches,
                   onSelect: _setTermFg,
@@ -393,15 +406,21 @@ class _CustomSlotEditorDialogState extends State<CustomSlotEditorDialog> {
 class _ColorPickerRow extends StatelessWidget {
   const _ColorPickerRow({
     required this.label,
+    required this.keyPrefix,
     required this.selectedArgb,
     required this.onSelect,
     this.swatches = ThemeStudioConstants.customSlotSwatches,
+    this.minLightness = .30,
+    this.maxLightness = .78,
   });
 
   final String label;
+  final String keyPrefix;
   final int selectedArgb;
   final ValueChanged<int> onSelect;
   final List<int> swatches;
+  final double minLightness;
+  final double maxLightness;
 
   @override
   Widget build(BuildContext context) {
@@ -427,6 +446,15 @@ class _ColorPickerRow extends StatelessWidget {
                 onPressed: () => onSelect(swatch),
               ),
           ],
+        ),
+        const SizedBox(height: 6),
+        AccentWheel(
+          color: Color(selectedArgb),
+          keyPrefix: keyPrefix,
+          semanticsLabel: '$label色相',
+          minLightness: minLightness,
+          maxLightness: maxLightness,
+          onCommit: (color) => onSelect(color.toARGB32()),
         ),
       ],
     );

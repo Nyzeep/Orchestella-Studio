@@ -247,15 +247,24 @@ void main() {
       await left.up();
       await tester.pumpAndSettle();
       expect(tester.getCenter(dial), center);
-      expect(find.text('0°'), findsOneWidget);
+      expect(
+        find.descendant(of: dial, matching: find.text('0°')),
+        findsOneWidget,
+      );
       await tester.tapAt(center + const Offset(47, 0));
       await tester.pumpAndSettle();
-      expect(find.text('90°'), findsOneWidget);
+      expect(
+        find.descendant(of: dial, matching: find.text('90°')),
+        findsOneWidget,
+      );
       final applied = bridge.currentSnapshot.theme.customAccentArgb;
       expect(applied, isNotNull);
       await tester.tap(named('accent_hue_up'));
       await tester.pumpAndSettle();
-      expect(find.text('95°'), findsOneWidget);
+      expect(
+        find.descendant(of: dial, matching: find.text('95°')),
+        findsOneWidget,
+      );
       expect(bridge.currentSnapshot.theme.customAccentArgb, isNot(applied));
       expect(tester.takeException(), isNull);
     },
