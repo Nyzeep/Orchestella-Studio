@@ -104,15 +104,48 @@ def check_apk(apk: Path, manifest: dict[str, str]) -> tuple[list[Problem], list[
     return problems, warnings
 
 
+def check_kernel_source(apk: Path, manifest: dict[str, str], source: Path) -> list[Problem]:
+    """Bind the source archive to the same trusted manifest as the packaged Image."""
+    with zipfile.ZipFile(apk) as archive:
+        name = "assets/QEMU-BUILD-INPUTS"
+        if archive.namelist().count(name) != 1 or archive.getinfo(name).file_size > 65536:
+            return [Problem(name, "expected a single build record")]
+        record = archive.read(name)
+    if hashlib.sha256(record).hexdigest() != manifest.get("QEMU-BUILD-INPUTS"):
+        return [Problem(name, "build record differs from the repository manifest")]
+    pins = {}
+    for line in record.decode("utf-8").splitlines():
+        if not line.startswith("guest_kernel_"):
+            continue
+        key, _, value = line.partition("=")
+        if key in pins:
+            return [Problem(name, "ambiguous kernel build record")]
+        pins[key] = value
+    if not manifest.get("Image") or pins.get("guest_kernel_image_sha256") != manifest["Image"]:
+        return [Problem(name, "kernel and source record refer to different images")]
+    if source.name != pins.get("guest_kernel_source_bundle") or not source.is_file():
+        return [Problem(source.name, "missing or incorrectly named kernel source archive")]
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != pins.get("guest_kernel_source_bundle_sha256"):
+        return [Problem(source.name, "kernel source archive differs from the pinned build record")]
+    return []
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", type=Path, required=True, help="APK to inspect")
+    parser.add_argument("--kernel-source", type=Path, help="verify the matching Linux source archive")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST,
                         help=f"runtime artifact manifest (default: {DEFAULT_MANIFEST})")
     parser.add_argument("--json", type=Path, help="write a machine-readable result")
     parser.add_argument("--allow-missing", action="store_true",
                         help="report payload problems but exit 0 (internal/QA builds only)")
     args = parser.parse_args(argv)
+    if args.kernel_source and args.allow_missing:
+        parser.error("--kernel-source requires strict payload verification")
 
     if not args.apk.is_file():
         print(f"PAYLOAD_GATE_ERROR apk not found: {args.apk}", file=sys.stderr)
@@ -124,6 +157,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = parse_manifest(args.manifest.read_text(encoding="utf-8"))
     try:
         problems, warnings = check_apk(args.apk, manifest)
+        if args.kernel_source:
+            problems.extend(check_kernel_source(args.apk, manifest, args.kernel_source))
+    except (OSError, UnicodeError) as exc:
+        print(f"PAYLOAD_GATE_ERROR cannot read release input: {exc}", file=sys.stderr)
+        return 2
     except zipfile.BadZipFile as exc:
         print(f"PAYLOAD_GATE_ERROR not a zip/apk: {exc}", file=sys.stderr)
         return 2
@@ -136,6 +174,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ok = not problems
     if ok:
         print("PAYLOAD_GATE_OK kernel, initramfs and QEMU match the manifest; network gateway is present")
+        if args.kernel_source:
+            print("KERNEL_SOURCE_OK source archive matches the manifest-pinned build record")
     else:
         print(
             "PAYLOAD_GATE_HINT the QEMU payload is gitignored, so a clean checkout cannot build a bootable APK. "

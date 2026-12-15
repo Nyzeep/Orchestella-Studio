@@ -2,12 +2,10 @@ NOTICE — QEMU and bundled components in DroidLayer (Ticket 26, 2026-09-25)
 ==========================================================================
 
 This application ships QEMU and statically linked libraries inside
-lib/arm64-v8a/libdroidlayer_qemu.so, plus the Ticket 25 guest assets
-(Image, initramfs.cpio.gz). The complete license/source record is in
-QEMU-GPL-SOURCES.md and QEMU-BUILD-INPUTS packaged alongside this notice; the
-canonical repository copies are tools/qemu-android/gpl/QEMU-GPL-SOURCES.md and
-tools/qemu-android/gpl/QEMU-BUILD-INPUTS. The written offer for the guest
-assets is guest-assets/SOURCE-OFFER.txt.
+lib/arm64-v8a/libdroidlayer_qemu.so, plus a Linux guest kernel and initramfs.
+The accompanying QEMU-GPL-SOURCES.md and QEMU-BUILD-INPUTS describe the
+packaged versions. The tools/qemu-android/gpl/ directory records the original
+engine build. The guest asset offer is in guest-assets/SOURCE-OFFER.txt.
 
 QEMU
 ----
@@ -38,9 +36,10 @@ runtime and is not redistributed by this application.
 
 Guest assets
 ------------
-Image (Linux kernel, GPL-2.0) and the base guest assets derive from the
-Ticket 25 build. The packaged initramfs.cpio.gz has subsequent changes;
-the bundled agent is not the original Ticket 25 agent. See
+Image is Linux 7.2.3 (GPL-2.0-only), built with bridge NAT and nftables.
+QEMU-kernel-corresponding-source.tar contains the unmodified upstream source,
+exact kernel configuration and build scripts. The packaged initramfs.cpio.gz
+derives separately from Ticket 25 with a replacement control agent. See
 NOTICE.GUEST-RUNTIME, QEMU-BUILD-INPUTS and QEMU-GPL-SOURCES.md for the
 shipped payload and its verified reproduction. Separate historical producer
 records do not establish correspondence with this guest-agent binary.
