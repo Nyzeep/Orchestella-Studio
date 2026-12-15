@@ -4,9 +4,11 @@ import android.util.Log;
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry;
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Launch-time provisioning evidence for one instance, extracted verbatim from
@@ -129,6 +131,9 @@ final class QemuLaunchEvidence {
             }
             InstanceLifecycle.Instance instance =
                     new InstanceLifecycle.FileStore(instancesDirectory).load(instanceId);
+            if (isMigratedUmlFullExt4Instance(instance)) {
+                return LaunchTimeline.CredentialsOnlyOutcome.HIT;
+            }
             if (instance.isProvisionedFor(rootfsSha256)) {
                 return LaunchTimeline.CredentialsOnlyOutcome.HIT;
             }
@@ -142,6 +147,37 @@ final class QemuLaunchEvidence {
             return LaunchTimeline.CredentialsOnlyOutcome.FIRST_PROVISION;
         } catch (IOException | RuntimeException unavailable) {
             return LaunchTimeline.CredentialsOnlyOutcome.EVIDENCE_UNAVAILABLE;
+        }
+    }
+
+    static boolean isMigratedUmlFullExt4Instance(InstanceLifecycle.Instance instance) {
+        if (instance == null) return false;
+        Map<String, String> extra = instance.extraMetadata();
+        boolean migrated = InstanceStorageManager.MIGRATION_SOURCE_UML_FULL.equals(
+                        extra.get(InstanceStorageManager.META_MIGRATION_SOURCE))
+                || InstanceStorageManager.MIGRATION_PENDING_UML_FULL_TO_QEMU.equals(
+                        extra.get(InstanceStorageManager.META_MIGRATION_PENDING));
+        return migrated && InstanceStorageManager.hasExt4Superblock(instance.rootVolume());
+    }
+
+    static boolean isPendingUmlFullMigration(
+            java.nio.file.Path instancesDirectory, String instanceId) {
+        if (instancesDirectory == null || instanceId == null || instanceId.isEmpty()) {
+            return false;
+        }
+        try {
+            if (!java.nio.file.Files.isRegularFile(
+                    instancesDirectory.resolve(instanceId + ".properties"))) {
+                return false;
+            }
+            InstanceLifecycle.Instance instance =
+                    new InstanceLifecycle.FileStore(instancesDirectory).load(instanceId);
+            Map<String, String> extra = instance.extraMetadata();
+            return InstanceStorageManager.MIGRATION_PENDING_UML_FULL_TO_QEMU.equals(
+                            extra.get(InstanceStorageManager.META_MIGRATION_PENDING))
+                    && InstanceStorageManager.hasExt4Superblock(instance.rootVolume());
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
         }
     }
 
@@ -165,6 +201,7 @@ final class QemuLaunchEvidence {
                         reportedInstanceId,
                         new InstanceLifecycle.ProvisioningEvidence(
                                 markerVersion, rootfsSha256, System.currentTimeMillis()));
+                controller.clearPendingMigration(reportedInstanceId);
             } catch (IOException | RuntimeException failed) {
                 // Evidence is advisory: never let metadata persistence break the pump thread.
                 Log.w(TAG, "provisioning-record-failed");

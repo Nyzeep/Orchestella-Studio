@@ -692,6 +692,27 @@ public final class QemuInstanceLauncher {
             return controlLifecycle.cachedClientForTest();
         }
 
+        private volatile Context networkContext;
+        private volatile String launchGuestDns;
+
+        void attachNetworkContext(Context context, String guestDns) {
+            this.networkContext = context != null ? context.getApplicationContext() : null;
+            this.launchGuestDns = guestDns;
+        }
+
+        @Override
+        public String networkStatusHint() {
+            String initialDns = this.launchGuestDns;
+            Context ctx = this.networkContext;
+            if (initialDns != null && ctx != null) {
+                String currentDns = NetworkGatewayDaemon.guestDnsFor(ctx);
+                if (!initialDns.equals(currentDns)) {
+                    return "QEMU 经 gvproxy 联网（宿主网络或 DNS 启动后已变更，若访客解析失败请重启实例刷新）";
+                }
+            }
+            return "QEMU 经 gvproxy 联网（支持完整 TCP/HTTPS 与容器网络）";
+        }
+
         private boolean hasLiveTerminal() {
             PersistentTerminalSessionPool.SessionHolder holder =
                     PersistentTerminalSessionPool.getInstance().getHolder(instanceId);
@@ -940,11 +961,15 @@ public final class QemuInstanceLauncher {
         GpuAccelerationStatus gpuStatus = VirglGpuLifecycle.activate(
                 config.gpuAccelerationEnabled(), config.ramMegabytes(), qemuExecutablePath);
         Log.i(TAG, gpuStatus.structuredLogLine());
+        String launchGuestDns = NetworkGatewayDaemon.guestDnsFor(context);
+        boolean umlFullMigration = QemuLaunchEvidence.isPendingUmlFullMigration(
+                instancesDir, parameters.instanceId);
         String guestKernelArgs = "orchestella.guest_ip=" + NetworkGatewayDaemon.GUEST_IP
                 + " orchestella.guest_gw=" + NetworkGatewayDaemon.GUEST_GATEWAY
                 + " orchestella.guest_mask=" + NetworkGatewayDaemon.GUEST_NETMASK
-                + " orchestella.guest_dns=" + NetworkGatewayDaemon.guestDnsFor(context)
-                + " orchestella.proxy_enabled=0";
+                + " orchestella.guest_dns=" + launchGuestDns
+                + " orchestella.proxy_enabled=0"
+                + (umlFullMigration ? " orchestella.uml_migration=1" : "");
 
         // W1-03/G-00: name the device the gate actually placed on the spec instead of
         // asserting the 2D renderer unconditionally — the structured line above carries
@@ -1056,6 +1081,7 @@ public final class QemuInstanceLauncher {
         // G-06: carry the launch's GPU gate outcome for the UI layer (G-07 reads it
         // through ExecutionSession). Attach is best-effort and never null.
         session.attachGpuStatus(gpuStatus);
+        session.attachNetworkContext(context, launchGuestDns);
         // G-05: the engine assembly layer owns the per-instance abstract audio listener
         // (never the Activity). The relay keeps listening across guest startup and desktop
         // entry transitions; failure stays isolated from the VM launch.

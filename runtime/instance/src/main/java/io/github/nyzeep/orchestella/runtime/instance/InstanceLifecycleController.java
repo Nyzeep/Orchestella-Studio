@@ -4,7 +4,6 @@ import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
-import java.util.Collections;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.CrashDiagnostic;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.DistroReference;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Instance;
@@ -23,6 +22,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -237,6 +237,28 @@ class InstanceLifecycleController {
             Path targetRootVolume,
             String targetInstanceId) throws IOException {
         return InstanceStorageManager.importFromArchive(archiveInputStream, targetRootVolume, targetInstanceId, store, clock);
+    }
+
+    public synchronized Instance importFromArchiveWithOptions(
+            InputStream archiveInputStream,
+            Path targetRootVolume,
+            InstanceStorageManager.ImportOptions options) throws IOException {
+        return InstanceStorageManager.importFromArchiveWithOptions(archiveInputStream, targetRootVolume, options, store, clock);
+    }
+
+    public synchronized Instance clearPendingMigration(String id) throws IOException {
+        synchronized (store.stateMonitor()) {
+            Instance current = store.load(id);
+            Map<String, String> extra = current.extraMetadata();
+            if (!extra.containsKey(InstanceStorageManager.META_MIGRATION_PENDING)) {
+                return current;
+            }
+            Map<String, String> next = new java.util.TreeMap<>(extra);
+            next.remove(InstanceStorageManager.META_MIGRATION_PENDING);
+            Instance updated = current.withExtraMetadata(next, clock);
+            store.save(updated);
+            return updated;
+        }
     }
 
     public synchronized Instance updateHardwareConfig(String id, VmHardwareConfig newConfig) throws IOException {

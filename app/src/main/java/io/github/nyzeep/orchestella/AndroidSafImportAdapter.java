@@ -2,7 +2,11 @@ package io.github.nyzeep.orchestella;
 
 import android.content.Context;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
@@ -26,22 +30,77 @@ public final class AndroidSafImportAdapter {
 
     private final DocumentStreamReader streamReader;
     private final Clock clock;
+    private final Context androidContext;
 
     public AndroidSafImportAdapter(DocumentStreamReader streamReader, Clock clock) {
         this.streamReader = Objects.requireNonNull(streamReader, "streamReader");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.androidContext = null;
     }
 
     public AndroidSafImportAdapter(Context context, Clock clock) {
-        this(
-                uri -> {
-                    InputStream stream = context.getContentResolver().openInputStream(uri);
-                    if (stream == null) {
-                        throw new IOException("Failed to open input stream for SAF URI: " + uri);
+        this.androidContext = Objects.requireNonNull(context, "context").getApplicationContext();
+        this.streamReader = uri -> {
+            InputStream stream = this.androidContext.getContentResolver().openInputStream(uri);
+            if (stream == null) {
+                throw new IOException("Failed to open input stream for SAF URI: " + uri);
+            }
+            return stream;
+        };
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /**
+     * Inspects archive metadata before importing (fast Central Directory seek when SAF provides
+     * a seekable ParcelFileDescriptor; falls back cleanly to streaming).
+     */
+    public StorageContract.InstanceExportMetadata inspectMetadata(Uri documentUri) throws IOException {
+        Objects.requireNonNull(documentUri, "documentUri");
+        if (androidContext != null) {
+            try (ParcelFileDescriptor pfd = androidContext.getContentResolver()
+                    .openFileDescriptor(documentUri, "r")) {
+                if (pfd != null) {
+                    try (FileInputStream fis = new FileInputStream(pfd.getFileDescriptor())) {
+                        return InstanceStorageManager.inspectArchiveMetadata(fis.getChannel());
                     }
-                    return stream;
-                },
-                clock);
+                }
+            } catch (IllegalArgumentException | UnsupportedOperationException | IOException seekFallback) {
+                // Non-seekable SAF provider: fall through to streaming inspector.
+            }
+        }
+        try (InputStream in = streamReader.openInputStream(documentUri)) {
+            if (in == null) {
+                throw new IOException("Cannot open input stream for SAF URI: " + documentUri);
+            }
+            return InstanceStorageManager.inspectArchiveMetadata(in);
+        }
+    }
+
+    public InstanceLifecycle.Instance importArchiveToStorage(
+            Uri documentUri,
+            Path storageDir,
+            InstanceStorageManager.ImportOptions options,
+            InstanceLifecycle.Controller controller) throws IOException {
+        Objects.requireNonNull(documentUri, "documentUri");
+        Objects.requireNonNull(storageDir, "storageDir");
+        Objects.requireNonNull(controller, "controller");
+        InstanceStorageManager.ImportOptions base =
+                options != null ? options : InstanceStorageManager.ImportOptions.defaults();
+        String instanceId = (base.targetInstanceId() != null && !base.targetInstanceId().trim().isEmpty())
+                ? base.targetInstanceId().trim()
+                : java.util.UUID.randomUUID().toString();
+        Path targetRootVolume = storageDir.resolve(instanceId + ".raw");
+        InstanceStorageManager.ImportOptions effective = InstanceStorageManager.ImportOptions.of(
+                instanceId,
+                base.migrateUmlFullToQemu(),
+                base.cancelled(),
+                base.minimumFreeMarginBytes());
+        try (InputStream in = streamReader.openInputStream(documentUri)) {
+            if (in == null) {
+                throw new IOException("Cannot open input stream for SAF URI: " + documentUri);
+            }
+            return controller.importFromArchiveWithOptions(in, targetRootVolume, effective);
+        }
     }
 
     /**

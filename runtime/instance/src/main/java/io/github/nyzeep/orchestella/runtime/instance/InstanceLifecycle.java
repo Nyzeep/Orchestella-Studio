@@ -506,6 +506,19 @@ public final class InstanceLifecycle {
             return unknownMetadata;
         }
 
+        public Map<String, String> extraMetadata() {
+            return unknownMetadata;
+        }
+
+        Instance withExtraMetadata(Map<String, String> updatedMetadata, Clock clock) {
+            long now = Objects.requireNonNull(clock, "clock").millis();
+            return new Instance(
+                    id, distro, rootVolume, bridgeToken, guestPassword, runtimeClass,
+                    state, createdAtMillis, now, crashDiagnostic, hardwareConfig,
+                    hostname, defaultUser, hasSudo, provisioningEvidence,
+                    executionIdentity, kernelProfile, updatedMetadata);
+        }
+
         Instance transitioned(State next, Clock clock) {
             return transitioned(next, clock, null);
         }
@@ -707,6 +720,26 @@ public final class InstanceLifecycle {
                 ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
                 String kernelProfile,
                 Clock clock) {
+            return restore(id, distro, rootVolume, runtimeClass, state, hardwareConfig,
+                    hostname, defaultUser, hasSudo, provisioningEvidence,
+                    executionIdentity, kernelProfile, Collections.emptyMap(), clock);
+        }
+
+        static Instance restore(
+                String id,
+                DistroReference distro,
+                Path rootVolume,
+                FullLinuxContract.RuntimeClass runtimeClass,
+                State state,
+                VmHardwareConfig hardwareConfig,
+                String hostname,
+                String defaultUser,
+                boolean hasSudo,
+                ProvisioningEvidence provisioningEvidence,
+                ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
+                String kernelProfile,
+                Map<String, String> extraMetadata,
+                Clock clock) {
             long now = Objects.requireNonNull(clock, "clock").millis();
             return new Instance(
                     id,
@@ -726,7 +759,7 @@ public final class InstanceLifecycle {
                     provisioningEvidence,
                     executionIdentity,
                     kernelProfile,
-                    Collections.emptyMap());
+                    extraMetadata != null ? extraMetadata : Collections.emptyMap());
         }
 
         Properties toProperties() {

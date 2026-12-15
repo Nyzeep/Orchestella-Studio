@@ -184,6 +184,11 @@ class InstanceDetailActivity : AppCompatActivity() {
                     requireColdBackup(instanceId)
                     "实例冷备份导出成功"
                 } catch (_: Exception) {
+                    try {
+                        android.provider.DocumentsContract.deleteDocument(contentResolver, uri)
+                    } catch (_: Exception) {
+                        // Best-effort cleanup of partial SAF export document.
+                    }
                     "备份未完成，请确认实例已完全关机且目标文件可写；不要使用未完成的备份。"
                 }
                 exportInProgress.set(false)
