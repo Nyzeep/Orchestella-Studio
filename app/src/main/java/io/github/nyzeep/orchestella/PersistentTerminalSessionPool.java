@@ -559,8 +559,7 @@ public final class PersistentTerminalSessionPool {
                     IoObservation observation = ioObservation;
                     long start = observation != null ? observation.now() : 0L;
                     synchronized (out) {
-                        out.write(bytes);
-                        out.flush();
+                        writeChunkedForUart(out, bytes);
                     }
                     if (observation != null) {
                         long end = observation.now();
@@ -576,6 +575,36 @@ public final class PersistentTerminalSessionPool {
                     // thread also runs inside plain JVM unit tests).
                     writeStreamBroken = true;
                     reportOffer(ioObservation, bytes.length, false, false);
+                }
+            }
+        }
+
+        /**
+         * Bounds single-burst writes to 128-byte chunks with brief pacing so emulated
+         * serial UART RX FIFOs (such as QEMU PL011 ttyAMA0 without hardware flow control)
+         * do not drop bytes mid-paste and corrupt shell redirections or heredocs.
+         * Interactive keystrokes (<= 128 bytes) bypass pacing with zero added latency.
+         */
+        static final int UART_WRITE_CHUNK_BYTES = 128;
+        static final long UART_CHUNK_PACING_MS = 2L;
+
+        static void writeChunkedForUart(OutputStream out, byte[] bytes) throws IOException {
+            if (bytes.length <= UART_WRITE_CHUNK_BYTES) {
+                out.write(bytes);
+                out.flush();
+                return;
+            }
+            for (int offset = 0; offset < bytes.length; offset += UART_WRITE_CHUNK_BYTES) {
+                int len = Math.min(UART_WRITE_CHUNK_BYTES, bytes.length - offset);
+                out.write(bytes, offset, len);
+                out.flush();
+                if (offset + len < bytes.length) {
+                    try {
+                        Thread.sleep(UART_CHUNK_PACING_MS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted during chunked terminal write", interrupted);
+                    }
                 }
             }
         }

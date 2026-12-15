@@ -475,6 +475,26 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         throw new IOException("no unreserved local relay port available");
     }
 
+    static String userStatusHint(Status status) {
+        if (status == null) {
+            return "UML 网络状态未知";
+        }
+        return switch (status) {
+            case READY ->
+                    "UML 联网就绪（passt IPv4/TCP/UDP/DNS/ICMP；若宿主限制 ping 则自动仅保留 TCP/UDP/DNS）";
+            case NO_IPV4_DNS ->
+                    "UML 网络受限：当前宿主网络缺少可用 IPv4 DNS（仅保留本机回环转发）";
+            case OFFLINE ->
+                    "UML 网络离线：当前宿主无默认网络（仅保留本机回环转发）";
+            case WAITING_FOR_SHELL, STARTING ->
+                    "UML 网络辅助进程正在启动";
+            case STOPPED ->
+                    "UML 网络已停止";
+            case MISSING_HELPER, TRANSPORT_UNAVAILABLE, HELPER_EXITED, GUEST_SETUP_UNAVAILABLE ->
+                    "UML 网络辅助进程异常（" + status.name() + "），请检查日志或重启实例";
+        };
+    }
+
     static String[] argv(String executable, Path pidFile, int relayPort, String resolver) {
         return argv(executable, pidFile, relayPort, resolver, false);
     }
@@ -502,7 +522,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         } else {
             args.add("--no-map-gw");
         }
-        args.add("--no-icmp");
+        // Allow passt's unprivileged SOCK_DGRAM/IPPROTO_ICMP echo proxy so guest ping works on
+        // Android kernels permitting ping_group_range (Android 5.0+); if a device restricts ICMP
+        // sockets, passt's icmp_ping_new() logs a warning and degrades non-fatally while keeping
+        // TCP/UDP/DNS intact. Keep -4, --no-dhcp, --no-map-gw (unless GPU routing), and -u none.
         args.add("--no-dhcp");
         args.add("--dns-forward");
         args.add(UmlNetworkProfile.GUEST_DNS);
