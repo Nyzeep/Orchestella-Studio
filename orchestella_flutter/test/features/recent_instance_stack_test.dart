@@ -73,6 +73,22 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('empty history centers both actions in its card', (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    for (final rtl in [false, true]) {
+      await render(tester, [], width: 360, rtl: rtl);
+      final card = tester.getRect(find.byType(InstanceSwitcherSection));
+      for (final id in [
+        'workstation_new_instance_btn',
+        'workstation_all_instances_btn',
+      ]) {
+        final action = tester.getRect(key(id));
+        expect(action.center.dy, closeTo(card.center.dy, .5));
+        expect(action.height, greaterThanOrEqualTo(48));
+      }
+    }
+  });
+
   testWidgets(
     'small groups stay direct and shrinking history resets expansion',
     (tester) async {

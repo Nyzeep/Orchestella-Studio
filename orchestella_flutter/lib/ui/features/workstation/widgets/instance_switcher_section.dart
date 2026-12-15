@@ -272,7 +272,9 @@ class _InstanceSwitcherSectionState extends State<InstanceSwitcherSection>
           );
 
     return OpticalSurfaceCard(
-      padding: const EdgeInsetsDirectional.fromSTEB(16, 4, 12, 12),
+      padding: instances.isEmpty
+          ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
+          : const EdgeInsetsDirectional.fromSTEB(16, 8, 12, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
