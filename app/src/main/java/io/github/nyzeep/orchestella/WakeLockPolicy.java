@@ -18,9 +18,9 @@ package io.github.nyzeep.orchestella;
  * notice) instead of letting the lock quietly lapse under a notification that
  * still claims a running worker. E18 basis (2026-11-07 device round §7.1.6):
  * without the FGS + wake lock pair the OEM cgroup freezer freezes the whole
- * process group — app and UML child together (HyperOS, 33 min zero drift) —
- * while the pair held 60 minutes of zero-freeze residency (MagicOS,
- * RSS Δ+0.04%, 12/12 samples {@code cgroup.freeze=0}); a renewal therefore
+ * process group — app and UML child together (33 min zero drift) —
+ * while the pair held 60 minutes of zero-freeze residency (RSS Δ+0.04%,
+ * 12/12 samples {@code cgroup.freeze=0}); a renewal therefore
  * keeps the measured protection continuous across a long compile session, and
  * the ceiling keeps the honesty: a session that must outlive it is a new
  * explicit session, never a silent forever-lock.

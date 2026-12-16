@@ -311,14 +311,14 @@ public final class AvfCapabilityEvaluatorTest {
         // A hardcoded SoC list was a fifth truth source. Only platform facts and
         // caller-supplied device facts may refuse; the model string alone may not.
         AvfCapabilityEvaluator.AvfReadiness readiness =
-                AvfCapabilityEvaluator.evaluate(readyDevice().socModel("SM8750").build());
+                AvfCapabilityEvaluator.evaluate(readyDevice().socModel("sample-soc").build());
 
         assertTrue(
                 readiness.status() == AvfCapabilityEvaluator.AvfStatus.READY,
                 "a SoC model must not be refused by a hardcoded name list");
         assertTrue(readiness.wizardEligible(), "the platform facts keep the wizard eligible");
         assertFalse(
-                readiness.reasons().stream().anyMatch(reason -> reason.toLowerCase().contains("sm8750")),
+                readiness.reasons().stream().anyMatch(reason -> reason.toLowerCase().contains("sample-soc")),
                 "no hardcoded SoC reason may surface");
     }
 
@@ -327,8 +327,8 @@ public final class AvfCapabilityEvaluatorTest {
                 AvfCapabilityEvaluator.evaluate(
                         readyDevice()
                                 .socModel(null)
-                                .deviceModel("Xiaomi 15")
-                                .extraBlockedHints(List.of("Xiaomi 15"))
+                                .deviceModel("Demo Handset")
+                                .extraBlockedHints(List.of("demo handset"))
                                 .build());
 
         assertTrue(
@@ -427,8 +427,8 @@ public final class AvfCapabilityEvaluatorTest {
                 new AvfCapabilityEvaluator.AvfHostFacts.Builder(
                                 35, List.of("arm64-v8a"), "false", false, false)
                         .build(),
-                readyDevice().socModel("SM8750")
-                        .extraBlockedHints(List.of("SM8750")).build())) {
+                readyDevice().socModel("sample-soc")
+                        .extraBlockedHints(List.of("sample-soc")).build())) {
             AvfCapabilityEvaluator.AvfReadiness readiness = AvfCapabilityEvaluator.evaluate(facts);
             for (String reason : readiness.reasons()) {
                 assertFalse(

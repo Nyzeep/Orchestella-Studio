@@ -137,7 +137,7 @@
 
 ### Verified
 
-- **真机全链路（HONOR 档 / Android 16 / SM8735，2026-10-30）**：装 0.6.1 → 新建 Debian 13 →
+- **真机全链路（2026-10-30）**：装 0.6.1 → 新建 Debian 13 →
   下载（节点 github.com，86.2 MB）→ 装配 → systemd 到 `getty.target` → `root@orchestella` 自动登录；
   `/etc/os-release` 为 Debian 13 (trixie)，`uname -r` 为 7.2.3。
 
@@ -185,7 +185,7 @@
 - **新增发布门禁 `tools/release/check_runtime_payload.py`**（7 例单测，已接入 `release.yml`
   的 `publish-draft`）：逐字节比对 APK 里的内核 / initramfs / QEMU 二进制与
   `runtime-artifacts-v1.sha256`，缺一件就拒绝建 Release。对旧包复现为 FAIL，对新包为 OK。
-- **真机复验（Xiaomi 25102RKBEC / Android 17 / 4 KB 页）**：清空旧包 → 装新包 → 建 Ubuntu 24.04
+- **真机复验（4 KB 页）**：清空旧包 → 装新包 → 建 Ubuntu 24.04
   → 装配（格式化 / 解包 / 证书 / apt 装包 / 首次启动验证）→ systemd 到 `multi-user.target` →
   `root` 自动登录。README 的终端截图换成本轮实拍。
 - **README 精选截图在 GitHub 上 404**（本次发布的直接起因）：`.gitignore` 里的

@@ -176,7 +176,7 @@ class InstancesScreenSemanticsTest {
         )
         compose.setContent {
             Oe3Theme(theme = ThemeCatalog.constructivistWorkstation, reduceMotion = true) {
-                // 真机（AGT-AN00 ≈343dp 宽）上状态 chip 与长引擎徽标放不进同一行；
+                // 约 343dp 宽时，状态 chip 与长引擎徽标放不进同一行；
                 // 320dp 复现该量级：契约是徽标换行独占一行，而不是原地省略。
                 Box(Modifier.width(320.dp)) {
                     InstancesScreen(

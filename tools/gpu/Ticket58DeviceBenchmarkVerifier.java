@@ -11,7 +11,7 @@ import java.util.Locale;
 /**
  * End-to-End On-Device Verification & Benchmark Suite for Ticket 58:
  * Linux Guest Mesa VirGL 3D Acceleration and glmark2-es2 Benchmark Acceptance.
- * Target device: HONOR 80 GT (Snapdragon 8+ Gen 1, Adreno 730 GPU, Android 15).
+ * Results refer to the test device used for this run.
  */
 public final class Ticket58DeviceBenchmarkVerifier {
 
