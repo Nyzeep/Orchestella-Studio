@@ -8,11 +8,18 @@
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-06
+## [0.7.0] - 2026-12-16
 
-本版本汇总 Wave 01–04 完整 UML 独立内核 Linux 运行环境、Wayland 2D 桌面闭环、宿主 NDK-Vulkan 加速后端与 Guest Mesa Zink / Vulkan 三档诚实降级能力（遵循 SemVer 2.0.0，`MINOR` 递增至 `0.7.0` / `versionCode = 700`，`:accel-extension` 保持 D4 同码锁定）。
+本版本是 Orchestella Studio 的正式大版本发布（`0.7.0` / `versionCode = 700`），整合了全新 Flutter 液态玻璃工作站、主题与材质工作室、QEMU 11.1.1 + Linux 7.2.3 容器网络增强、原生多会话终端重构以及完整的 4 份 GPL 对应源码交付闭环。
 
-### UML 图形桌面与 GPU 硬件加速（Wave 04 · W04·01–W04·08）
+### 公开发布核心亮点（v0.7.0 正式版）
+
+- **全新 Flutter 液态玻璃工作站与主题工作室**：基于 Flutter 3.50.2 Add-to-App 与 Impeller 三档液态玻璃重构「工作站 / 实例 / 硬件 / 发行版 / 配置」五页架构；新增实时资源遥测与内存点阵、全色相强调色轮、独立终端配色预览、圆角/不透明度/壁纸调节，并恢复「关于」页作者卡片与 GitHub Release 检查更新。
+- **QEMU 11.1.1 + Linux 7.2.3 容器与网络验证**：补齐 QEMU 客体默认网桥 `nftables` 伪装与规则兼容，在真机 Debian 13 实例上完成 Docker Engine 运行容器、持久化数据卷、本地 HTTP 服务与 Git 开发流程验收；工作站主页、硬件页与发行版目录统一明确展示公开版默认推荐 QEMU 兼容引擎，独立 UML 新建入口暂限隔离 QA 通道。
+- **原生终端与实例管理增强**：修复终端顶行裁切、紧凑辅助键栏排版、Alpine 提示符折行与 IME 生命周期；完善多会话 PTY 切换、127.0.0.1 端口转发、SSH 配置与 SAF 稀疏归档冷备份/迁移。
+- **完整 GPL 对应源码与本机签收闭环**：随公开版同步提供 `SHA256SUMS` 与 4 份经逐项校验的对应源码归档（Linux 7.2.3 内核、QEMU 11.1.1 引擎及 8 个静态依赖、历史 Guest Initramfs 运行时、UML 对应源码）；所有 pVM 载荷均满足 16 KB 对齐。
+
+### UML 图形桌面与 GPU 硬件加速（Wave 04 · W04·01–W04·08，隔离 QA 通道）
 
 - **Guest Vulkan + Mesa Zink 自动装配与三档诚实降级（W04·08，零设备全门禁通过）**：
   - 升级 `10-orchestella-graphics.sh` 与四端同步管线：支持 `ORCHESTELLA_GPU_DISABLED=1` 与 `/proc/cmdline` `orchestella.gpu=0` 逃生阀；彻底移除 `MESA_GL_VERSION_OVERRIDE` 虚假版本欺骗；严格排除 `lavapipe`/`llvmpipe`/`softpipe`/`swrast`/`VK_PHYSICAL_DEVICE_TYPE_CPU` 假硬件加速；按能力三档诚实探测 `vulkan-zink`（`GALLIUM_DRIVER=zink` + `VK_ICD_FILENAMES`）→ `virgl` → `llvmpipe`。
