@@ -171,6 +171,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('settings_nav_about')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('about_screen')), findsOneWidget);
+        expect(find.byKey(const ValueKey('about_author_card')), findsOneWidget);
+        expect(find.text('Nyzeep'), findsOneWidget);
+        expect(find.text('检查更新'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('about_fallback_legacy_btn')),
           findsNothing,
