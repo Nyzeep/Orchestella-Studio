@@ -315,7 +315,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 key: const ValueKey('settings_nav_about'),
                                 iconAsset: OrchestellaIconAssets.icSymInfo,
                                 title: '关于 Orchestella',
-                                subtitle: '版本与开源许可',
+                                subtitle: '检查更新、项目作者与开源许可',
                                 onTap: () => vm.openSettingsSubpage('about'),
                               ),
                             ],

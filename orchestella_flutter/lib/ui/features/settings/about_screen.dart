@@ -8,6 +8,7 @@ import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
+import 'about_actions.dart';
 
 /// Build and licensing information for the installed app.
 class AboutScreen extends StatefulWidget {
@@ -161,6 +162,8 @@ class _AboutScreenState extends State<AboutScreen> {
                                       ],
                                     ),
                                   ),
+                                  const SizedBox(height: 12),
+                                  const AboutActions(),
                                   const SizedBox(height: 12),
                                   OpticalSurfaceCard(
                                     flat: true,

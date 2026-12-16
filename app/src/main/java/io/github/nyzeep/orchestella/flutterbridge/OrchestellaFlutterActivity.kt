@@ -63,6 +63,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
     private var recentChannel: MethodChannel? = null
+    private var aboutChannel: AboutChannel? = null
     @Volatile
     private var pendingExportInstanceId: String? = null
 
@@ -462,6 +463,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ensureHostStoresInitialized(null)
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        aboutChannel = AboutChannel(this, messenger)
         // Separate private storage, separate serial IO queue. There is no
         // instance controller or filesystem mutation on this channel.
         val app = applicationContext
@@ -533,6 +535,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
         recentChannel?.setMethodCallHandler(null)
         recentChannel = null
+        aboutChannel?.detach()
+        aboutChannel = null
         installHandoff.detachChannel()
         OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridgeController = null
