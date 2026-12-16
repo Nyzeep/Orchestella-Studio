@@ -116,7 +116,7 @@ public final class AvfHostFactsProbeTest {
                 AvfHostFactsProbe.probe(
                         35,
                         new String[] {"arm64-v8a"},
-                        "SM8750",
+                        "sample-soc",
                         "Reference Device",
                         () -> "true",
                         feature -> true,

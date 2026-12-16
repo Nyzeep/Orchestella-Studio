@@ -8,20 +8,20 @@ import org.junit.Test;
 /**
  * TDD Unit tests for DisplayDpiCalculator (Phase 4.6 Step 1).
  * Verifies dynamic High-DPI scale calculation across device screen resolutions and densities,
- * eliminating "ant-sized fonts" on high-DPI displays like 1264x2736 @ 560dpi.
+ * avoiding small text on high-density displays.
  */
 public final class DisplayDpiCalculatorTest {
 
     private static final double EPSILON = 0.001;
 
     @Test
-    public void testPhysicalTargetDeviceCalculatesTwoPointZeroScale() {
-        // Physical device: Honor MagicOS / 1264x2736 @ 560 dpi
-        double scale = DisplayDpiCalculator.calculateScale(560, 1264, 2736);
+    public void testHighDensityInBothOrientationsCalculatesTwoPointZeroScale() {
+        // Synthetic 16:9 display at high density.
+        double scale = DisplayDpiCalculator.calculateScale(560, 1440, 2560);
         assertEquals(2.0, scale, EPSILON);
 
-        // In landscape orientation (2736x1264 @ 560 dpi)
-        double landscapeScale = DisplayDpiCalculator.calculateScale(560, 2736, 1264);
+        // Rotating the display should preserve the scale.
+        double landscapeScale = DisplayDpiCalculator.calculateScale(560, 2560, 1440);
         assertEquals(2.0, landscapeScale, EPSILON);
     }
 

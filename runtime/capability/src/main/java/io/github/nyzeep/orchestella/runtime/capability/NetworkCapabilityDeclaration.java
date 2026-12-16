@@ -109,7 +109,7 @@ public final class NetworkCapabilityDeclaration {
                     NetworkCapability.OUTBOUND_NETWORK,
                     VerificationLevel.DEVICE_VERIFIED,
                     "26/27",
-                    "real-device apk update end-to-end (HONOR 80 GT, SLIRP outbound NAT)"),
+                    "real-device apk update end-to-end (SLIRP outbound NAT)"),
             new Entry(
                     NetworkCapability.PORT_FORWARDING,
                     VerificationLevel.CONTRACT_VERIFIED,

@@ -120,7 +120,7 @@
     "sha256": "75c4d6e7b30013092f1220b9980ba552f22c9b50490fcc8687c970935f0a72b8"
   },
   "device": {
-    "deviceAlias": "HONOR-HONOR 档",
+    "deviceAlias": "device-a",
     "apiLevel": 36,
     "preflight": "PASS",
     "existingRuntimeProcesses": 0,
