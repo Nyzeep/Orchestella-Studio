@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 
@@ -114,6 +115,44 @@ class LocalReleaseSignTest(unittest.TestCase):
         with self.assertRaises(lrs.PolicyRefusal) as ctx2:
             lrs.validate_presign_manifest(manifest, self.repo, self.runtime_zip, self.ledger, now=self.fixed_now)
         self.assertEqual(ctx2.exception.code, "DIRTY_WORKTREE_REFUSED")
+
+    def test_source_set_is_bound_to_the_approved_manifest(self) -> None:
+        archives = lrs.runtime_sources
+        both = {archives.INIT: "a" * 64, archives.ENGINE: "b" * 64}
+        with patch.object(archives, "verify", return_value=both):
+            manifest = self._fresh_manifest()
+        sources = manifest["corresponding_source_status"]
+        self.assertEqual(sources["open_public_release_blockers"], [])
+        self.assertEqual(sources["verified_archives"],
+                         {archives.GUEST: "a" * 64, archives.QEMU: "b" * 64})
+        self.assertFalse(manifest["public_release_authorized"])
+        with self.assertRaisesRegex(lrs.PolicyRefusal, "SOURCE_SET_CHANGED"):
+            lrs.validate_presign_manifest(manifest, self.repo, self.runtime_zip, self.ledger,
+                                          now=self.fixed_now, out_dir=self.out_dir)
+        with patch.object(archives, "verify", return_value={archives.INIT: "a" * 64}):
+            partial = self._fresh_manifest()["corresponding_source_status"]
+        self.assertEqual([g["component"] for g in partial["open_public_release_blockers"]],
+                         [archives.ENGINE])
+
+    def test_properties_escape_unicode_for_gradle_input_stream(self) -> None:
+        props = lrs.write_ephemeral_signing_properties(
+            self.base, keystore=self.base / "测试.jks", key_alias="demo",
+            store_password=" x", key_password="\\demo")
+        try:
+            data = props.read_text(encoding="ascii")
+            self.assertIn(r"\u6d4b\u8bd5.jks", data)
+            self.assertIn(r"storePassword=\u0020x", data)
+            self.assertIn(r"keyPassword=\\demo", data)
+        finally:
+            lrs.shred_file(props)
+
+    def test_preflight_rejects_corrupt_source_attachments(self) -> None:
+        self.out_dir.mkdir()
+        for name in lrs.runtime_sources.NAMES.values():
+            with self.subTest(name=name), self.assertRaisesRegex(lrs.PolicyRefusal, "SOURCE_CHECK_FAILED"):
+                (self.out_dir / name).write_bytes(b"bad source archive")
+                self._fresh_manifest()
+            (self.out_dir / name).unlink()
 
     def test_rejects_ci_environment_and_non_tty_approval(self) -> None:
         manifest = self._fresh_manifest()

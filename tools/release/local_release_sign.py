@@ -38,6 +38,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+import runtime_sources
+
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_POLICY_REFUSED = 65
@@ -286,6 +288,19 @@ def verify_runtime_archive(runtime_zip: Path, expected_sha256: str) -> dict[str,
     }
 
 
+def source_status(directory: Path, payload: Path, *, apk: bool = False) -> dict[str, Any]:
+    try:
+        verified = runtime_sources.verify(directory, payload, apk=apk)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        raise PolicyRefusal("SOURCE_CHECK_FAILED", str(exc)) from exc
+    return {
+        "verified_archives": {runtime_sources.NAMES[key]: sha for key, sha in verified.items()},
+        "open_public_release_blockers": [
+            gap for gap in CORRESPONDING_SOURCE_GAPS if gap["component"] not in verified
+        ],
+    }
+
+
 def build_presign_manifest(
     repo_root: Path,
     runtime_zip: Path,
@@ -338,7 +353,7 @@ def build_presign_manifest(
         "corresponding_source_status": {
             "linux_guest_kernel": "CLOSED",
             "uml_corresponding_source": "CLOSED",
-            "open_public_release_blockers": list(CORRESPONDING_SOURCE_GAPS),
+            **source_status(out_dir, runtime_zip),
         },
     }
     manifest["manifest_sha256"] = compute_manifest_digest(manifest)
@@ -370,6 +385,7 @@ def validate_presign_manifest(
     ledger_path: Path,
     *,
     now: dt.datetime | None = None,
+    out_dir: Path | None = None,
 ) -> None:
     if manifest.get("kind") != "orchestella-local-presign-manifest" or manifest.get("schema") != 1:
         raise PolicyRefusal("INVALID_MANIFEST_KIND", "Unsupported pre-sign manifest schema or kind.")
@@ -431,6 +447,11 @@ def validate_presign_manifest(
     ).lower():
         raise PolicyRefusal("RUNTIME_PIN_MISMATCH", "Runtime archive pin changed after preflight.")
     verify_runtime_archive(runtime_zip, str(manifest["runtime_archive_sha256"]))
+    if out_dir is not None:
+        status = source_status(out_dir, runtime_zip)
+        approved = manifest.get("corresponding_source_status", {})
+        if any(approved.get(key) != value for key, value in status.items()):
+            raise PolicyRefusal("SOURCE_SET_CHANGED", "Source attachments changed since preflight.")
 
 
 def expected_confirmation_phrase(version_name: str, candidate_commit: str) -> str:
@@ -475,7 +496,19 @@ def write_ephemeral_signing_properties(
     props_path = temp_dir / f"signing-{secrets.token_hex(8)}.properties"
 
     def _escape(val: str) -> str:
-        return val.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+        # Gradle calls Properties.load(InputStream), which interprets bytes as
+        # Latin-1. Escape UTF-16 code units so a non-ASCII keystore path survives.
+        value = val.encode("utf-16-be")
+        result = []
+        for offset in range(0, len(value), 2):
+            code = int.from_bytes(value[offset:offset + 2], "big")
+            if code == 92:
+                result.append("\\\\")
+            elif 32 <= code < 127 and not (offset == 0 and code == 32):
+                result.append(chr(code))
+            else:
+                result.append(f"\\u{code:04x}")
+        return "".join(result)
 
     content = (
         f"orchestella.signing.storeFile={_escape(str(keystore.resolve()))}\n"
@@ -624,6 +657,8 @@ def request_interactive_approval(
     print(f"工作树干净     : {manifest['worktree_clean']}")
     print(f"运行包 SHA-256 : {manifest['runtime_archive_sha256']}")
     print(f"内核源码 SHA   : {manifest['guest_kernel_source_bundle_sha256']}")
+    for name, sha in manifest["corresponding_source_status"]["verified_archives"].items():
+        print(f"{name}  {sha}")
     print(f"预期证书 SHA   : {manifest['expected_certificate_sha256']}")
     print(f"清单摘要       : {manifest['manifest_sha256']}")
     print(f"有效期至 (UTC) : {manifest['expires_at_utc']}")
@@ -748,6 +783,12 @@ def run_post_sign_verification(
         licenses_cmd.extend(["--uml-build-inputs", str(uml_inputs)])
     _run_gate("check_licenses", licenses_cmd)
 
+    sources = source_status(out_dir, apk_path, apk=True)
+    verified = sources["verified_archives"]
+    if runtime_sources.QEMU in verified:
+        checks.append({"gate": "check_qemu_engine_and_static_sources", "status": "PASS"})
+    if runtime_sources.GUEST in verified and guest_agent_source_bundle is None:
+        guest_agent_source_bundle = out_dir / runtime_sources.GUEST
     if guest_agent_source_bundle is not None:
         _run_gate(
             "check_guest_agent_runtime",
@@ -809,6 +850,7 @@ def run_post_sign_verification(
     ]
     if uml_source_tar is not None and uml_source_tar.is_file():
         sums_lines.append(f"{sha256_file(uml_source_tar)}  {uml_source_tar.name}")
+    sums_lines.extend(f"{sha}  {name}" for name, sha in verified.items())
     (out_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
     return {
@@ -819,7 +861,8 @@ def run_post_sign_verification(
         "uml_source_name": uml_source_tar.name if uml_source_tar else None,
         "uml_source_sha256": sha256_file(uml_source_tar) if uml_source_tar else None,
         "checks": checks,
-        "corresponding_source_gaps": list(CORRESPONDING_SOURCE_GAPS),
+        "verified_source_archives": verified,
+        "corresponding_source_gaps": sources["open_public_release_blockers"],
     }
 
 
@@ -836,7 +879,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
     print(f"LOCAL_PRESIGN_PREFLIGHT_OK manifest={manifest_path.name} sha256={manifest['manifest_sha256']}")
     print(f"  candidate_commit={manifest['candidate_commit']} version={manifest['version_name']} ({manifest['version_code']})")
     print(f"  expected_cert_sha256={manifest['expected_certificate_sha256']}")
-    print(f"  open_public_release_blockers={len(CORRESPONDING_SOURCE_GAPS)}")
+    print(f"  open_public_release_blockers={len(manifest['corresponding_source_status']['open_public_release_blockers'])}")
     return EXIT_OK
 
 
@@ -850,7 +893,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
     if not manifest_path.is_file():
         raise PolicyRefusal("MISSING_PRESIGN_MANIFEST", "Pre-sign manifest file does not exist.")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    validate_presign_manifest(manifest, repo_root, runtime_zip, ledger_path)
+    validate_presign_manifest(manifest, repo_root, runtime_zip, ledger_path, out_dir=out_dir)
 
     approval_receipt, keystore, store_pass, key_alias, key_pass = request_interactive_approval(manifest)
 
@@ -919,6 +962,8 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             out_dir=out_dir,
             guest_agent_source_bundle=args.guest_agent_source_bundle,
         )
+        if verification["verified_source_archives"] != manifest["corresponding_source_status"]["verified_archives"]:
+            raise PolicyRefusal("SOURCE_SET_CHANGED", "Source attachments changed during signing.")
         final_receipt = {
             "schema": 1,
             "kind": "orchestella-local-release-receipt",

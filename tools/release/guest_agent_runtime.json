@@ -27,7 +27,8 @@
     "GPL-3.0.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "GCC-Runtime-Exception-3.1.txt": "28e85c5aa4af9b4f1dfe6b4817aa3eefb3eaaee7fd735045016f29ccf50276a1"
   },
-  "source_bundle_sha256": "bb75a14967cbec117f03cc7aada9211c18241b8c8375d77cf6b3dd8ccbfc6bd7",
+  "previous_source_bundle_sha256": "bb75a14967cbec117f03cc7aada9211c18241b8c8375d77cf6b3dd8ccbfc6bd7",
+  "source_bundle_sha256": "5c31b90d6117ce830e5ca58ea1ac5d5205d6718dc3fee2f80a6cee698be9d7d1",
   "notice_files": {
     "NOTICE.GUEST-RUNTIME": "19acfcb02e595e80087be0c0e87f33bc0afbfff1324c9f14389fd42baad00fa6",
     "NOTICE.QEMU": "52f965db5112d7d9b000e74bd76fda48f354b295a3ce544a25c5f96b526a1d95",

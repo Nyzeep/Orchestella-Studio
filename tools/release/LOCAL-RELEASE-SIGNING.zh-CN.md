@@ -58,11 +58,19 @@ python tools/release/local_release_sign.py sign \
 最终在 `<仓外输出目录>` 输出：
 - `Orchestella-Studio-v<version>-release.apk`
 - `QEMU-kernel-corresponding-source.tar`
+- 预先放在输出目录中的 `Guest-initramfs-corresponding-source.tar.gz` 和 `QEMU-engine-corresponding-source.tar` 通过核验后会列入校验和及本地收据。
 - `UML-corresponding-source.tar.gz`
 - `SHA256SUMS`、`release-verification.json`、`release-receipt.json`
 
-## 3. 公开发布前须额外核查的对应源码阻塞项
+## 3. 核验随附源码
 
-`QEMU-kernel-corresponding-source.tar` 仅覆盖 Linux 7.2.3 内核，`UML-corresponding-source.tar.gz` 覆盖 UML 相关组件。正式公开发布前，还需另行补齐并核验：
-1. 历史 `guest-agent`（`e39fe5af...`）对应源码包（通过 `check_guest_agent_runtime.py --source-bundle` 核验）及对应交叉编译工具链/Ticket 25 基础 initramfs 对应源码；
-2. QEMU 11.1.1 本体及其 8 项静态链接依赖（详见 `app/src/main/assets/QEMU-GPL-SOURCES.md`）的对应源码归档。
+`QEMU-kernel-corresponding-source.tar` 覆盖 Linux 7.2.3 内核，`UML-corresponding-source.tar.gz` 覆盖 UML 组件。另两份源码包应在预检前放进同一 `--out-dir`。工具按文件名自动识别，缺件会保留对应阻塞项，损坏的附件会中止流程。预检将已核验的文件名和摘要写入清单。签名前检查附件是否有变化，验签时对照 APK 复查。可单独运行以下命令。
+
+```sh
+python tools/release/runtime_sources.py --out-dir <仓外输出目录> verify --apk <APK>
+```
+
+- Guest 包包含历史 C 文件、可重链接对象、重放收据、Ubuntu 源包及版权记录、BusyBox、e2fsprogs、musl 和实装脚本。旧包摘要保留在 `guest_agent_runtime.json` 的 `previous_source_bundle_sha256`，完整重建包使用 `source_bundle_sha256`。重建步骤见包内 `BUILD.md`。
+- QEMU 包包含 11.1.1、8 个静态依赖、Android 兼容层、构建入口和锁文件。校验对照 `qemu-jni.lock` 和实装 ELF 摘要。重建说明见包内 `BUILD.md`。
+
+重新生成附件可运行 `python tools/release/runtime_sources.py --out-dir <仓外暂存目录> package --cache <源码缓存> --runtime <解压的运行输入> --evidence <历史重打包证据目录>`。缓存根目录存放锁定的上游源码和 Ubuntu 源包，`snapshot/` 存放基础编译器的旧版源包，`repro/` 存放复建结果和 `copyright/`。新产物必须经过独立核验。公开发布时仍需将四份归档和校验和随 APK 一起提供。
