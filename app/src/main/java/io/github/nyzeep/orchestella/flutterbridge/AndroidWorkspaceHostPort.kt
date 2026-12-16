@@ -389,19 +389,11 @@ class AndroidWorkspaceHostPort(
         }
     }
 
-    override fun recommendationSummary(): Pair<String?, String?> {
-        return if (BuildConfig.UML_BUNDLED_FAST_PROFILE) {
-            Pair(
-                "当前环境推荐 · UML 快速档",
-                "已内置轻量 UML 载荷，支持复用本地离线根盘镜像快速启动。",
-            )
-        } else {
-            Pair(
-                "当前环境推荐 · QEMU 兼容档",
-                "可前往发行版目录创建或导入现有 Linux 归档。",
-            )
-        }
-    }
+    override fun recommendationSummary(): Pair<String?, String?> =
+        projectRecommendationSummary(
+            isolatedQa = BuildConfig.IS_ISOLATED_QA_BUILD,
+            umlFastBundled = BuildConfig.UML_BUNDLED_FAST_PROFILE,
+        )
 
     // --- Stage 2A: Instance detail, lifecycle, hardware, SSH & port forwarding ---
 
@@ -677,48 +669,13 @@ class AndroidWorkspaceHostPort(
         val recRamMb = profile?.recommendedRamMegabytesAligned(256) ?: 2048
         val maxSafeRamMb = (totalRamMb - 2048).coerceAtLeast(512)
 
-        val umlFast = BuildConfig.UML_BUNDLED_FAST_PROFILE
-        val umlFull = BuildConfig.UML_BUNDLED_FULL_PROFILE
         val pvm = PvmCompileGate.display(appContext, SettingsManager(appContext).isAcceleratorLaneEnabled)
-        val engines = listOf(
-            EngineCapabilityEntry(
-                engineId = "uml_fast",
-                title = "UML 快速档（用户态内核）",
-                available = umlFast,
-                recommended = umlFast,
-                statusLabel = if (umlFast) "已内置就绪" else "当前通道未打包",
-                detail = if (umlFast) {
-                    "无需 Root，可使用已缓存的离线根盘。"
-                } else {
-                    "当前构建通道未内置 UML Fast 载荷。"
-                },
-            ),
-            EngineCapabilityEntry(
-                engineId = "uml_full",
-                title = "UML 完整档（桌面/扩展内核）",
-                available = umlFull,
-                recommended = !umlFast && umlFull,
-                statusLabel = if (umlFull) "隔离通道可用" else "未启用",
-                detail = "面向隔离 QA 与增强访客特性测试的完整内核配置。",
-            ),
-            EngineCapabilityEntry(
-                engineId = "qemu",
-                title = "QEMU TCG 兼容引擎",
-                available = true,
-                recommended = !umlFast && !umlFull,
-                statusLabel = "通用兼容可用",
-                detail = "跨设备标准软件虚拟化基线，支持多发行版云镜像与端口转发。",
-            ),
-            EngineCapabilityEntry(
-                engineId = "avf",
-                title = "AVF / pVM 编译加速（实验）",
-                // This is never a selectable main-instance engine. A bound
-                // listener is not a successful compile or a usable AVF OS.
-                available = false,
-                recommended = false,
-                statusLabel = pvm.label,
-                detail = pvm.detail(),
-            ),
+        val projection = projectEngineCapabilities(
+            isolatedQa = BuildConfig.IS_ISOLATED_QA_BUILD,
+            umlFastBundled = BuildConfig.UML_BUNDLED_FAST_PROFILE,
+            umlFullBundled = BuildConfig.UML_BUNDLED_FULL_PROFILE,
+            pvmLabel = pvm.label,
+            pvmDetail = pvm.detail(),
         )
         return HostHardwareInfoData(
             totalCores = totalCores.toLong(),
@@ -732,9 +689,9 @@ class AndroidWorkspaceHostPort(
             architecture = arch,
             pageSizeBytes = pageSize,
             kernelVersion = kernelVer,
-            recommendedEngineId = if (umlFast) "uml_fast" else "qemu",
-            recommendedEngineLabel = if (umlFast) "UML 快速档" else "QEMU 兼容档",
-            engines = engines,
+            recommendedEngineId = projection.recommendedEngineId,
+            recommendedEngineLabel = projection.recommendedEngineLabel,
+            engines = projection.engines,
         )
     }
 
@@ -1138,12 +1095,12 @@ class AndroidWorkspaceHostPort(
         CompatSectionData(
             title = "UML 快速档与 4 KB / 16 KB 页大小兼容性",
             badge = "UML · 16 KB Gate",
-            body = "原生库的对齐检查不能代替真机验证。请在「硬件」查看本机页大小和可用的引擎。",
+            body = "原生库的对齐检查不能代替真机验证。公开版暂不开放独立 UML 新建入口；请在「硬件」查看本机页大小与当前可用引擎。",
         ),
         CompatSectionData(
             title = "QEMU TCG 兼容引擎适用场景",
             badge = "QEMU TCG",
-            body = "当目标发行版需要完整标准 Linux 引导链或设备未内置对应 UML 载荷时，可切换至 QEMU 兼容档运行；配合本地离线 rootfs 缓存可避免重复下载。",
+            body = "公开版新建实例统一使用 QEMU TCG 兼容引擎，支持完整标准 Linux 引导链、容器与端口转发；配合本地离线 rootfs 缓存可避免重复下载。独立 UML 新建入口暂仅对隔离 QA 通道开放。",
         ),
         CompatSectionData(
             title = "原生终端与图形桌面入口边界",
@@ -1273,10 +1230,118 @@ class AndroidWorkspaceHostPort(
         }
     }
 
+    internal data class EngineCapabilityProjection(
+        val recommendedEngineId: String,
+        val recommendedEngineLabel: String,
+        val engines: List<EngineCapabilityEntry>,
+    )
+
     companion object {
         private const val GIB = 1024L * 1024L * 1024L
         private const val MAX_LOG_CHARS = 65536
         private const val MAX_LOG_LINES = 400
+
+        /**
+         * Aligns workstation recommendation copy with the actual standalone creation gate:
+         * public builds gate standalone UML creation to isolated QA, so recommending UML
+         * on the home screen while the distro catalog only allows QEMU would mislead users.
+         */
+        internal fun projectRecommendationSummary(
+            isolatedQa: Boolean,
+            umlFastBundled: Boolean,
+        ): Pair<String?, String?> =
+            if (isolatedQa && umlFastBundled) {
+                Pair(
+                    "当前环境推荐 · UML 快速档",
+                    "隔离 QA 通道已内置轻量 UML 载荷，支持复用本地离线根盘镜像快速启动。",
+                )
+            } else {
+                Pair(
+                    "当前环境推荐 · QEMU 兼容档",
+                    "可前往发行版目录创建 Linux 实例，或导入现有归档。",
+                )
+            }
+
+        /**
+         * Projects the hardware engine matrix honestly against both bundled payloads and
+         * the isolated-QA creation gate used by the distro catalog and native installer.
+         */
+        internal fun projectEngineCapabilities(
+            isolatedQa: Boolean,
+            umlFastBundled: Boolean,
+            umlFullBundled: Boolean,
+            pvmLabel: String,
+            pvmDetail: String,
+        ): EngineCapabilityProjection {
+            val umlFastCreatable = isolatedQa && umlFastBundled
+            val umlFullCreatable = isolatedQa && umlFullBundled
+            val qemuRecommended = !umlFastCreatable && !umlFullCreatable
+
+            val qemuEntry = EngineCapabilityEntry(
+                engineId = "qemu",
+                title = "QEMU TCG 兼容引擎",
+                available = true,
+                recommended = qemuRecommended,
+                statusLabel = "通用兼容可用",
+                detail = "跨设备标准软件虚拟化基线，支持多发行版云镜像与端口转发。",
+            )
+            val umlFastEntry = EngineCapabilityEntry(
+                engineId = "uml_fast",
+                title = "UML 快速档（用户态内核）",
+                available = umlFastCreatable,
+                recommended = umlFastCreatable,
+                statusLabel = when {
+                    umlFastCreatable -> "隔离通道可用"
+                    umlFastBundled -> "已内置载荷 · 暂限 QA 新建"
+                    else -> "当前通道未打包"
+                },
+                detail = when {
+                    umlFastCreatable -> "无需 Root，可在隔离 QA 通道创建并复用已缓存的离线根盘。"
+                    umlFastBundled -> "已内置轻量 UML 载荷用于内部能力与既有显式实例兼容；公开版新建实例暂统一使用 QEMU 兼容引擎。"
+                    else -> "当前构建通道未内置 UML Fast 载荷。"
+                },
+            )
+            val umlFullEntry = EngineCapabilityEntry(
+                engineId = "uml_full",
+                title = "UML 完整档（桌面/扩展内核）",
+                available = umlFullCreatable,
+                recommended = !umlFastCreatable && umlFullCreatable,
+                statusLabel = if (umlFullCreatable) "隔离通道可用" else "未启用",
+                detail = "面向隔离 QA 与增强访客特性测试的完整内核配置。",
+            )
+            val avfEntry = EngineCapabilityEntry(
+                engineId = "avf",
+                title = "AVF / pVM 编译加速（实验）",
+                // This is never a selectable main-instance engine. A bound
+                // listener is not a successful compile or a usable AVF OS.
+                available = false,
+                recommended = false,
+                statusLabel = pvmLabel,
+                detail = pvmDetail,
+            )
+
+            val engines = if (qemuRecommended) {
+                listOf(qemuEntry, umlFastEntry, umlFullEntry, avfEntry)
+            } else {
+                listOf(umlFastEntry, umlFullEntry, qemuEntry, avfEntry)
+            }
+            val recommendedId = when {
+                umlFastCreatable -> "uml_fast"
+                umlFullCreatable -> "uml_full"
+                else -> "qemu"
+            }
+            val recommendedLabel = when {
+                umlFastCreatable -> "UML 快速档"
+                umlFullCreatable -> "UML 完整档"
+                else -> "QEMU 兼容档"
+            }
+            return EngineCapabilityProjection(
+                recommendedEngineId = recommendedId,
+                recommendedEngineLabel = recommendedLabel,
+                engines = engines,
+            )
+        }
+
         private fun resolveEngineId(
             instance: InstanceLifecycle.Instance,
             identity: ExecutionStrategyPresentation.RuntimeIdentity,
