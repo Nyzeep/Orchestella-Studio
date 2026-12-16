@@ -4,80 +4,104 @@
 
 <img src="docs/assets/branding/mascot-original-512.png" width="112" alt="Orchestella 看板娘" />
 
-**在 ARM64 Android 上运行带有独立内核的 Linux 实例，无需 Root**
+**在 ARM64 Android 上运行带独立内核的完整 Linux 移动工作站，无需 Root**
 
-[![Release](https://img.shields.io/badge/Release-v0.6.3-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.6.3)
+[![Release](https://img.shields.io/badge/Release-v0.7.0-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0)
+[![Platform](https://img.shields.io/badge/Android-8.0%2B%20ARM64-3DDC84.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Nyzeep/Orchestella-Studio/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/actions)
 
 **简体中文** · [English](README.en.md)
 
+[界面预览](#界面预览) · [核心功能](#核心功能) · [引擎架构与现状](#引擎架构与现状) · [安装与校验](#安装与校验) · [下一步路线](#下一步路线) · [致谢](#开源致谢)
+
 </div>
 
-Orchestella Studio 是一个 Android Linux 运行环境和移动工作站。在应用内选择发行版、配置 CPU、内存与存储，即可创建带独立根盘的实例。应用提供交互终端、端口转发、实例启停以及冷备份和恢复。
+---
 
-## 项目现状
+**Orchestella Studio** 是一个面向 ARM64 Android 设备的开源 Linux 运行环境与移动开发工作站。无需 Root 权限，即可在手机或平板上选择官方 Linux 发行版、自由分配 vCPU / 内存 / 稀疏磁盘，运行真实 Linux 内核（含原生 `systemd` 与已验证的 Docker 容器工作流），并提供液态玻璃工作站界面、原生多会话终端、端口转发与冷备份恢复能力。
 
-截至 2026 年 12 月 1 日，公开安装版本为 **v0.6.3**，日常 Linux 工作负载由 **QEMU/TCG** 软件执行路径承载。源码主线已经进入 **User Mode Linux（UML）独立内核**的开发阶段，重点是把内核构建、发行版装配、长期使用的持久盘和可复验的真机结果串成一条完整链路。 [公开发布](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.6.3) · [更新日志](CHANGELOG.md)
+## 界面预览
 
-| 工作方向 | 当前进展 |
-| --- | --- |
-| **QEMU/TCG** | 公开版的通用软件执行路径，提供发行版装配、终端与持久存储。 |
-| **ARM64 UML** | 当前开发主线。快启档和完整档分别验证，完整档候选载荷由隔离 QA 包承载。 |
-| **AVF / pVM** | Android 虚拟化能力与加速扩展处于研究阶段，应用按设备探测可用能力。 |
-| **桌面显示与 GPU** | 图形帧、输入和加速链路在独立实验中验证，公开版桌面入口暂未开放。 |
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/01-workstation-active.jpg" width="200" alt="工作站主页与活跃实例" /><br />
+      <sub><b>工作站主页</b><br />实例速览与系统遥测</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/02-workstation-telemetry.jpg" width="200" alt="系统遥测与内存点阵" /><br />
+      <sub><b>资源遥测</b><br />CPU、内存曲线与点阵</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/03-hardware-engines.jpg" width="200" alt="硬件与运行引擎矩阵" /><br />
+      <sub><b>硬件与连接</b><br />宿主资源与运行引擎状态</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/07-terminal.jpg" width="200" alt="原生终端与 Linux 运行环境" /><br />
+      <sub><b>原生终端</b><br />多会话 Shell 与系统服务</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/04-distros-catalog.jpg" width="200" alt="发行版目录" /><br />
+      <sub><b>发行版目录</b><br />7 种官方 ARM64 镜像</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/05-distros-cached.jpg" width="200" alt="本地镜像已缓存状态" /><br />
+      <sub><b>本地缓存复用</b><br />校验通过后离线快速复用</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/06-wizard-deploy.jpg" width="200" alt="四步实例创建向导" /><br />
+      <sub><b>四步创建向导</b><br />身份、配额与预检确认</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/assets/screenshots/08-theme-studio.jpg" width="200" alt="主题与材质工作室" /><br />
+      <sub><b>主题与材质工作室</b><br />色轮、圆角与液态玻璃定制</sub>
+    </td>
+  </tr>
+</table>
 
-## UML 独立内核
+## 核心功能
 
-ARM64 UML 内核是一个在 Android 应用沙箱内启动的用户态进程。它在 guest 内管理 Linux 进程、内存和文件系统。Studio 负责准备启动参数、根盘、终端和会话。Debian 和 Ubuntu 使用完整档时，启动过程会把控制权交给发行版的原生 init，由它启动 guest 系统服务。
+- **免 Root 完整 Linux 内核**：基于内置 **QEMU 11.1.1（TCG）+ Linux 7.2.3** 内核，每个实例拥有独立的稀疏 `ext4` 根文件系统，支持原生 `systemd` 与完整包管理体验。
+- **7 种官方 ARM64 发行版**：内置 **Ubuntu 24.04 LTS、Debian 13、Fedora 43、Arch Linux ARM、openSUSE 15.6、AlmaLinux 9、Rocky Linux 9.6**；下载支持多镜像源测速自动回退、SHA-256 严格校验与本地离线缓存复用。
+- **Docker 与开发工作流实测可用**：客体 Linux 7.2.3 内核已补齐容器网桥与 `nftables` 伪装等配置，已在真机 QEMU Debian 13 实例上验证 **Docker Engine** 容器运行、数据卷持久化、本地 HTTP 服务、日志与 Git 开发操作；应用内提供 Docker 引擎状态控制卡与各发行版开发工具链快捷命令。
+- **原生多会话终端与网络互联**：内置高帧率原生终端视图、移动辅助键条（`ESC` / `TAB` / `CTRL` / `ALT` / 方向键）、多会话切换抽屉、独立终端配色，以及 `127.0.0.1` 本机回环端口转发、SSH 配置管理与宿主共享目录编辑。
+- **可靠生命周期与 SAF 冷备份**：支持前台保活、异常状态复位；实例完全停机后可通过 Android 存储访问框架（SAF）导出带摘要校验的冷备份归档，换机或重装后可校验导入恢复。
+- **液态玻璃工作站与主题工作室**：基于 **Flutter 3.50.2 Add-to-App + Impeller 三档液态玻璃** 重构的五页工作站（工作站 / 实例 / 硬件 / 发行版 / 配置），支持实时遥测点阵、多套主题预设、全色相色轮自定义、圆角/不透明度/壁纸与字体调节，以及应用内 GitHub Release 检查更新。
 
-### 内核配置与工作负载
-
-| 配置 | 用途 | 已验证范围 |
-| --- | --- | --- |
-| **快启档** `fast-up-arm64` | 单 vCPU，面向 Alpine 命令行和轻量任务。内核与启动环境按快速进入 shell 裁剪。 | Alpine 签名包交易、终端、同盘重启和备份恢复。 [快启配置与测量方法](research/uml-fastboot/README.md) |
-| **完整档** `full-smp-arm64` | 支持多个 vCPU，面向原生 init、guest 服务、网络和容器工作负载。当前运行配置要求至少 2 个 vCPU。 | Debian 和 Ubuntu 的原生 systemd、Debian 中的 Docker，以及同档下的 Alpine 和 Arch 候选。 [完整档配置与构建清单](research/uml-full/manifest.md) |
-
-在完整档的 systemd 启动链路中，PTY 承载终端输入和输出，Bridge 传递应用与 guest agent 之间的控制消息。
+## 引擎架构与现状
 
 ```mermaid
-flowchart TD
-    A["ARM64 Android 应用沙箱"] --> B["Studio 实例管理"]
-    B -->|"启动计划 · PTY"| C["ARM64 UML 内核进程"]
-    C -->|"挂载"| D["实例 ext4 根盘"]
-    C -->|"交接原生 init"| E["Linux guest · 系统服务与 agent"]
-    B <-->|Bridge 控制通道| E
+flowchart LR
+    A["Flutter 液态玻璃工作站<br/>(工作站 · 实例 · 硬件 · 发行版 · 配置)"] <-->|"Pigeon / MethodChannel"| B["Android 宿主编排层<br/>(实例生命周期 · 预检 · 保活 · SAF 归档)"]
+    B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(公开版默认路径)"| C["独立 ext4 根盘<br/>7 种发行版 · systemd · Docker"]
+    B <-->|"PTY 多会话 · Bridge · 127.0.0.1 转发"| D["原生终端 · SSH · 端口转发"]
+    B -.->|"隔离 QA 通道验证中"| E["ARM64 UML 独立内核 / AVF pVM"]
 ```
 
-### 从发行版输入到可恢复的实例
+| 执行路径 | `v0.7.0` 公开版状态 | 说明 |
+| --- | --- | --- |
+| **QEMU / TCG（Linux 7.2.3）** | **默认推荐 · 公开可用** | 公开版全部新建实例统一走 QEMU 完整内核路径，支持 7 种官方发行版、原生 `systemd`、端口转发与 Docker 容器部署。 |
+| **ARM64 UML 独立内核** | **暂未完全公开（隔离 QA 通道）** | 已在 4 KB ARM64 真机隔离 QA 通道验证 Debian / Ubuntu / Alpine / Arch / AlmaLinux / Rocky 与 Docker；公开版已内置轻量快速档载荷并补齐对应源码闭环，但独立新建入口暂保持锁闭，待物理 16 KB Android 宿主页真机矩阵签收后开放。 |
+| **AVF / pVM 加速** | **实验探测** | 运行时按设备实际权限与系统支持情况诚实探测，默认关闭，不替代常规实例引擎。 |
+| **图形桌面与 GPU 加速** | **研究验证中** | Wayland 轻量桌面（`labwc`）与 Vulkan / Zink / VirGL 分级能力已在隔离通道验证，公开版默认保持纯终端优先。 |
 
-1. **固定内核与发行版输入。** 完整档锁定内核源码、工具链、内核配置与 initramfs。内核、启动辅助程序和 initramfs 已在两个独立构建路径下得到相同摘要。发行版输入按架构、版本、摘要及上游签名方式验证。 [内核复现记录](research/uml-full/manifest.md) · [发行版锁与校验工具](tools/distro/)
-2. **首次装配独立根盘。** 应用按所选发行版和内核配置创建每实例的稀疏 ext4 根盘，再解包系统和初始化实例身份。启动探针记录 guest 实际启用的 vCPU，并检查原生 init、终端和服务是否就绪。 [UML 执行模块](runtime/engine-uml/)
-3. **从同一根盘继续使用。** 已装配实例可在种子缓存回收后从原盘启动。完全停机后，可经 Android 存储访问框架（SAF）导出归档。导入校验根盘和元数据摘要，再创建可独立启动的恢复实例。 [实例与归档模块](runtime/instance/)
+## 安装与校验
 
-### 4 KB ARM64 Android 真机进展
+- **系统要求**：ARM64（`arm64-v8a`）架构，Android 8.0（API 26）及以上。
+- **下载安装**：前往 [v0.7.0 Release 页面](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0) 下载 `Orchestella-Studio-v0.7.0-release.apk` 与 `SHA256SUMS`。
+- **覆盖升级**：从旧版公开签名包升级时，**直接覆盖安装即可**（切勿先卸载，否则会清除应用私有目录中的已有实例与配置）；跨设备迁移请先停机导出 SAF 冷备份归档。
+- **完整性与对应源码核验**：Release 同步提供 `SHA256SUMS` 以及完整的 4 份 GPL 对应源码归档（`QEMU-kernel-corresponding-source.tar`、`QEMU-engine-corresponding-source.tar`、`Guest-initramfs-corresponding-source.tar.gz`、`UML-corresponding-source.tar.gz`），下载后可执行：
 
-下表记录隔离 QA 环境中已覆盖的工作负载。完整档的实测组合是 **Android 宿主 4 KB 页、Linux guest 16 KB 页**。物理 16 KB Android 宿主仍待补齐独立验收。
+```bash
+sha256sum -c SHA256SUMS
+```
 
-| 发行版与配置 | 已有证据与待验范围 |
-| --- | --- |
-| **Debian 13 · 完整档** | App 向导创建、原生 systemd、Bridge 和 PTY、种子回收后同盘启动，以及 SAF 恢复。Docker 已验证容器运行、网络、命名卷和持久性。 [Debian 与 Docker](https://github.com/Nyzeep/Orchestella-Studio/commit/bbf6fb9582067bea798015d8427ade58a3f1be15) |
-| **Ubuntu 24.04 LTS · 完整档** | 从已核验的 ARM64 Base 派生原生 systemd 根盘。已验证官方仓签名 APT 安装及依赖、终端、同盘重启和 SAF 恢复。 [Ubuntu LTS](https://github.com/Nyzeep/Orchestella-Studio/commit/bf45f40b7336b31e9b3833342fe0a2dab19e8235) |
-| **Alpine 3.22.2 · 快启档与完整档** | 两档分别验证签名 `apk` 安装、坏签名拒绝、同盘重启和 SAF 恢复。在同一设备上采集了 30 对冷启动、热重启和终端重连样本，两档各用其配置规定的 vCPU 数。 [Alpine 双档验收](https://github.com/Nyzeep/Orchestella-Studio/commit/b6ea43faf1f698af5f81b0ce029f0457728e1f57) |
-| **Arch Linux ARM · 完整档候选** | 启动使用已验签的快照，实测覆盖原生 systemd、默认 pacman 下载沙箱的 Landlock/seccomp、同盘重启和 SAF 恢复。真机在线包安装和完整升级仍受镜像吞吐影响。 [Arch 候选验收](https://github.com/Nyzeep/Orchestella-Studio/commit/c924e4745a7a1c7414c41bbefabc752814d97c64) |
+## 从源码构建
 
-**AlmaLinux 与 Rocky Linux 9.9 · 完整档候选**已分别在 4 KB ARM64 Android 真机上验证原生 systemd、官方仓签名 DNF 安装、种子回收后的同盘重启以及 SAF 恢复。Rocky 的原生 systemd 根盘由固定版本的签名 RPM 派生。当前完整档内核缺少 SELinux 支持，策略加载、文件标签和允许/拒绝行为仍待验收。 [RPM 双发行版验收](https://github.com/Nyzeep/Orchestella-Studio/commit/c4e3e87948c0e0114857cacc66bf6dfc2fee716c)
-
-## 安装与使用
-
-- **设备要求**为 ARM64 与 Android 8.0（API 26）或以上。创建实例时，应用会检查可用的内存、存储与执行能力。
-- **日常使用**下载 `Orchestella-Studio-v0.6.3-release.apk`，安装后在发行版页面进入创建向导。发行页同时提供 `SHA256SUMS`。 [下载公开版](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.6.3)
-- **覆盖升级**使用同签名 APK 安装到原应用，以保留应用私有目录中的实例和设置。需要转移实例时，可在停机后导出归档，再从新安装中导入。
-- **pVM 加速扩展** `Orchestella-Accelerator` 是单独的 APK，用于 AVF 加速研究。主包与扩展包需匹配 `versionCode`，设备能力由应用在运行时探测。
-
-## 源码与验证入口
-
-Android 应用的源码构建使用 JDK 17、Android SDK Platform 36、NDK `27.0.12077973` 和 CMake 3.22 或以上。
+构建 Android 应用需要 **JDK 17**、**Android SDK Platform 36**、**NDK `27.0.12077973`**、**CMake 3.22+** 与 **Flutter 3.50.2**：
 
 ```bash
 git clone https://github.com/Nyzeep/Orchestella-Studio.git
@@ -85,9 +109,33 @@ cd Orchestella-Studio
 ./gradlew :app:assembleDebug -Porchestella.assets.allowMissingPayload=true
 ```
 
-调试构建允许缺少外置运行时载荷。运行实例时需要与执行路径匹配的已校验载荷。UML 完整档内核使用单独锁定的构建配方，隔离 QA 构建使用独立的应用标识。 [UML 内核构建说明](research/uml-full/README.md) · [设备验证工具](tools/device-validation/README.md) · [APK 载荷校验](tools/release/check_uml_payload.py)
+> 调试构建允许省略外置运行时载荷以方便界面与逻辑开发；运行真实实例需按 [更新日志](CHANGELOG.md)、[本地签名与构建说明](tools/release/LOCAL-RELEASE-SIGNING.zh-CN.md) 与 [UML 构建说明](research/uml-full/README.md) 准备对应已校验载荷。
+
+## 下一步路线
+
+- **开放 ARM64 UML 独立内核**：补齐物理 16 KB Android 宿主页大小真机验证与准入签收后，向公开版逐步开放独立 UML 快速档 / 完整档创建入口，进一步缩短启动耗时并降低内存与 CPU 开销。
+- **容器与开发体验打磨**：持续优化 Docker / Podman 客体部署体验、开发工作区模板、镜像源与本地编辑器联动。
+- **图形桌面与 GPU 加速落地**：将隔离通道已跑通的 Wayland 桌面与 Vulkan / Zink / VirGL 加速能力打磨至可公开启用的稳定状态。
+- **AVF / pVM 硬件虚拟化适配**：持续适配支持 Android 虚拟化框架（AVF）的机型与编译加速扩展能力。
 
 ## 反馈与许可证
 
-- 反馈问题时请附应用版本、Android 版本、执行路径、发行版、复现步骤和脱敏后的错误摘要。 [GitHub Issues](https://github.com/Nyzeep/Orchestella-Studio/issues/new)
-- 项目采用 GPL-3.0-or-later。运行时组件和发行版根文件系统适用各自的上游许可证。 [LICENSE](LICENSE) · [QEMU 声明](app/src/main/assets/NOTICE.QEMU) · [UML 声明](app/src/main/assets/NOTICE.UML) · [Guest Runtime 声明](app/src/main/assets/NOTICE.GUEST-RUNTIME) · [Fast Lane 声明](NOTICE-fastlane.md)
+- **问题反馈**：欢迎提交 [GitHub Issues](https://github.com/Nyzeep/Orchestella-Studio/issues/new)，请附上应用版本、Android 版本、发行版、复现步骤与脱敏后的诊断日志摘要。
+- **开源许可**：本项目采用 **GPL-3.0-or-later** 许可协议；随附运行时与上游组件遵循各自许可声明：
+  [LICENSE](LICENSE) · [QEMU 声明](app/src/main/assets/NOTICE.QEMU) · [UML 声明](app/src/main/assets/NOTICE.UML) · [Guest Runtime 声明](app/src/main/assets/NOTICE.GUEST-RUNTIME) · [Fast Lane 声明](NOTICE-fastlane.md) · [第三方声明](app/src/main/assets/third-party-notices.txt)
+
+## 开源致谢
+
+Orchestella Studio 的诞生与每一次发布，都离不开众多优秀开源项目与社区的长期积累与贡献，谨向以下上游项目及贡献者致谢：
+
+- **内核与虚拟化**：[QEMU](https://www.qemu.org/)、[Linux Kernel](https://www.kernel.org/)（含 ARM64 UML 生态）、[gvisor-tap-vsock (gvproxy)](https://github.com/containers/gvisor-tap-vsock)、[passt](https://passt.top/)
+- **基础运行时、容器与发行版**：[BusyBox](https://busybox.net/)、[musl libc](https://musl.libc.org/)、[e2fsprogs](https://e2fsprogs.sourceforge.net/)、[Docker / Moby](https://www.docker.com/)，以及 Ubuntu、Debian、Fedora、Arch Linux ARM、openSUSE、AlmaLinux、Rocky Linux、Alpine Linux 等上游发行版社区
+- **前端界面与 Android 生态**：[Flutter](https://flutter.dev/)、[AndroidX / Jetpack](https://developer.android.com/jetpack)、[JetBrains Mono](https://www.jetbrains.com/lp/mono/)、[Shizuku API](https://github.com/RikkaApps/Shizuku-API)、[AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass) 及在视觉材质设计上带来启发的开源项目
+
+---
+
+<div align="center">
+
+**如果 Orchestella Studio 对你有帮助，或者你喜欢这个项目，欢迎点亮右上角的 Star ⭐ 支持项目持续更新！**
+
+</div>
