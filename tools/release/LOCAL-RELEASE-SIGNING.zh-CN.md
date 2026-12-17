@@ -40,7 +40,7 @@ python tools/release/local_release_sign.py sign \
 ```
 
 交互流程：
-1. 终端展示版本、包名、完整 40 位 Git SHA、工作树状态、运行包与内核源码摘要、预期证书指纹（`c7c2c7dba97dab583991f7c970c5da87ca367b63953f8f939dfecb912caa833e`）与授权范围。
+1. 终端展示版本、包名、完整 40 位 Git SHA、工作树状态、运行包与内核源码摘要、预期证书指纹（`3393f4dcb0363f6021cc380934983cb7c6e0cc40d9c123149f175cdde713beca`）与授权范围。
 2. 人工输入完整确认口令 `APPROVE SIGN <version> <short-sha8>`。
 3. 人工输入密钥库路径、别名及隐藏口令；脚本先通过 `keytool` 校验实际证书指纹与仓库锁定值一致。
 4. 校验通过后生成临时批准收据与临时签名属性文件，拉起 `:app:assembleRelease`（含全部 4 组 staging 参数与 pVM 16 KB 重打包，禁止 `allowMissingPayload`），并在 `finally` 块中覆写删除临时签名文件与临时 staging 文件。
