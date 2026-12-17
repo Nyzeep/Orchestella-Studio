@@ -299,8 +299,8 @@ android {
         // expansion while staying backward-compatible, so MINOR advances to 7 and
         // PATCH resets to 0 (VERSIONING.md §3.2).
         // versionCode = MAJOR*10000 + MINOR*100 + PATCH (VERSIONING.md §2).
-        versionCode = 800
-        versionName = "0.8.0"
+        versionCode = 701
+        versionName = "0.7.1"
         buildConfigField("String", "BUILD_CHANNEL", "\"$buildChannel\"")
         buildConfigField("boolean", "IS_ISOLATED_QA_BUILD", (buildChannel == "qa").toString())
         buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "true")

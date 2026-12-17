@@ -17,7 +17,7 @@ SPEC.loader.exec_module(verify_apk)
 
 RELEASE_ID = "io.github.nyzeep.orchestella"
 VALID_SHA = "a" * 64
-PUBLIC_RELEASE_CERT = "c7c2c7dba97dab583991f7c970c5da87ca367b63953f8f939dfecb912caa833e"
+PUBLIC_RELEASE_CERT = "3393f4dcb0363f6021cc380934983cb7c6e0cc40d9c123149f175cdde713beca"
 
 
 class IdentityTests(unittest.TestCase):
