@@ -5,6 +5,7 @@ import android.os.Handler;
 import android.view.KeyEvent;
 import android.view.inputmethod.CompletionInfo;
 import android.view.inputmethod.CorrectionInfo;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
@@ -317,6 +318,15 @@ public class TerminalInputConnection implements InputConnection {
 
     @Override
     public boolean sendKeyEvent(KeyEvent event) {
+        // This is the InputConnection callback, including IMEs that send unflagged Enter.
+        return dispatchKey(event, true);
+    }
+
+    boolean dispatchViewKey(KeyEvent event) {
+        return dispatchKey(event, event != null && (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0);
+    }
+
+    private boolean dispatchKey(KeyEvent event, boolean fromIme) {
         if (closed || sink == null || event == null) {
             return false;
         }
@@ -330,6 +340,12 @@ public class TerminalInputConnection implements InputConnection {
                 return true;
             }
             if (enterConsumed) suppressedEnterKey = KeyEvent.KEYCODE_UNKNOWN;
+            if (fromIme && action == KeyEvent.ACTION_DOWN && !composition.isEmpty()
+                    && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                    && event.hasNoModifiers() && !stickyCtrl() && !stickyAlt()) {
+                suppressedEnterKey = keyCode;
+                return submitImeComposition();
+            }
             if (localDeleteKey != KeyEvent.KEYCODE_UNKNOWN && keyCode == localDeleteKey) {
                 if (repeating) {
                     // A press that started in preedit stays local until the key is released.
@@ -505,7 +521,27 @@ public class TerminalInputConnection implements InputConnection {
 
     @Override
     public boolean performEditorAction(int editorAction) {
+        if (!composition.isEmpty() && (editorAction == EditorInfo.IME_ACTION_GO
+                || editorAction == EditorInfo.IME_ACTION_DONE || editorAction == EditorInfo.IME_ACTION_SEND
+                || editorAction == EditorInfo.IME_ACTION_UNSPECIFIED)) {
+            return submitImeComposition();
+        }
         return sendKey(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER);
+    }
+
+    // Some IMEs send Go before finishComposingText. Admit the visible suffix and CR
+    // as one write so a full queue cannot execute a partial command or lose the suffix.
+    private boolean submitImeComposition() {
+        if (closed || sink == null) return false;
+        String text = composition.value();
+        if (bulkCommitHandler != null && bulkCommitHandler.test(text)) {
+            cancelComposition();
+            return true;
+        }
+        if (closed || !sink.trySendBytes((text + "\r").getBytes(StandardCharsets.UTF_8))) return false;
+        cancelComposition();
+        if (onInputWritten != null) onInputWritten.run();
+        return true;
     }
 
     @Override

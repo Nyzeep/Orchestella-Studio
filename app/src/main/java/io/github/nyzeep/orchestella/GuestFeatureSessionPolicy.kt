@@ -18,31 +18,43 @@ object GuestFeatureSessionPolicy {
     )
     private val UBUNTU_QEMU_PROFILES = listOf("podman", "code-server")
     private val UML_QA_DEBIAN_PROFILES = listOf("desktop-labwc", "docker-engine")
+    // Independent from packaging the UML full runtime. Keep off until the public workload passes.
+    const val PUBLIC_UML_DOCKER_ENABLED = false
     private val UML_QA_UBUNTU_PROFILES = listOf("desktop-labwc")
     private val DESKTOP_READY_STATES = setOf("installed", "starting", "awaiting-frame", "ready")
 
     /**
      * Returns the ordered list of guest feature profile IDs permitted on [GuestFeaturesActivity]
      * for the given instance [strategy], [distroId], [kernelProfile], and build flag.
+     *
+     * A bundled full runtime does not by itself authorize managed Docker or the desktop.
      */
     @JvmStatic
+    @JvmOverloads
     fun supportedProfilesFor(
         strategy: FullLinuxContract.ExecutionStrategy?,
         distroId: String?,
         kernelProfile: String?,
         isolatedQaFullProfileEnabled: Boolean,
+        publicFullProfileEnabled: Boolean = false,
     ): List<String> {
         val normalizedDistro = distroId?.trim()?.lowercase().orEmpty()
         if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
             val normalizedKernel = kernelProfile?.trim()?.lowercase().orEmpty()
-            if (!isolatedQaFullProfileEnabled || normalizedKernel != "full-smp-arm64") {
+            if (normalizedKernel != "full-smp-arm64") {
                 return emptyList()
             }
-            return when (normalizedDistro) {
-                "debian" -> UML_QA_DEBIAN_PROFILES
-                "ubuntu" -> UML_QA_UBUNTU_PROFILES
-                else -> emptyList()
+            if (isolatedQaFullProfileEnabled) {
+                return when (normalizedDistro) {
+                    "debian" -> UML_QA_DEBIAN_PROFILES
+                    "ubuntu" -> UML_QA_UBUNTU_PROFILES
+                    else -> emptyList()
+                }
             }
+            if (publicFullProfileEnabled && PUBLIC_UML_DOCKER_ENABLED && normalizedDistro == "debian") {
+                return listOf("docker-engine")
+            }
+            return emptyList()
         }
         return when (normalizedDistro) {
             "debian" -> DEBIAN_QEMU_PROFILES
@@ -50,6 +62,14 @@ object GuestFeatureSessionPolicy {
             else -> emptyList()
         }
     }
+
+    // Saved selections are not authority: the live strategy and build must still admit the profile.
+    @JvmStatic
+    fun allowsAutomaticOptionalFeatures(
+        strategy: FullLinuxContract.ExecutionStrategy?,
+        isolatedQaBuild: Boolean,
+    ): Boolean = strategy != null &&
+        (strategy != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL || isolatedQaBuild)
 
     /** Returns true when guest desktop feature state allows host RFB display attachment. */
     @JvmStatic

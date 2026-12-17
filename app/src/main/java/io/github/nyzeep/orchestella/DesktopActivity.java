@@ -218,7 +218,7 @@ public class DesktopActivity extends ComponentActivity
         ThemeApplier.prepare(this);
         instanceId = getIntent() != null ? getIntent().getStringExtra(DesktopLaunchIntent.EXTRA_INSTANCE_ID) : null;
         bridgeToken = getIntent() != null ? getIntent().getStringExtra(DesktopLaunchIntent.EXTRA_BRIDGE_TOKEN) : null;
-        session = ExecutionSessionRegistry.get(instanceId);
+        session = desktopSessionForInstance(instanceId);
         DisplayChannel waylandChannel = session != null ? session.displayChannel() : null;
         BridgeClient bridgeClient = session != null ? session.bridgeClient() : null;
 
@@ -630,6 +630,12 @@ public class DesktopActivity extends ComponentActivity
         }
     }
 
+    static ExecutionSession desktopSessionForInstance(String instanceId) {
+        ExecutionSession requested = ExecutionSessionRegistry.get(instanceId);
+        return requested instanceof UmlInstanceLauncher.Session &&
+                !UmlInstanceLauncher.isUmlDesktopTransportEnabledForBuild() ? null : requested;
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -645,7 +651,7 @@ public class DesktopActivity extends ComponentActivity
                 ? getIntent().getStringExtra(DesktopLaunchIntent.EXTRA_BRIDGE_TOKEN) : null;
         if (!Objects.equals(requestedInstance, instanceId)
                 || !Objects.equals(requestedToken, bridgeToken)
-                || ExecutionSessionRegistry.get(instanceId) != session) {
+                || desktopSessionForInstance(instanceId) != session) {
             // The session, display surface and input controllers are bound together in onCreate.
             if (!isFinishing() && !isDestroyed()) {
                 recreateRequestCount++;

@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import android.content.Context;
+import android.os.Build;
 import android.system.Os;
 import android.system.OsConstants;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
@@ -8,7 +9,6 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
 import java.io.File;
 import java.io.InputStream;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
@@ -19,6 +19,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /**
  * Bounded-timeout preflight probe for standalone UML launch readiness (W3-05 / R-05).
@@ -29,12 +30,13 @@ import java.util.function.LongSupplier;
 public final class StandaloneUmlPreflightProbe {
     public static final long DEFAULT_TIMEOUT_MS = 1_500L;
     public static final long FULL_PROFILE_TIMEOUT_MS = 5_000L;
+    public static final int UNKNOWN_HOST_PAGE_SIZE_BYTES = -1;
+    private static final int HOST_PAGE_SIZE_4K = 4096;
+    private static final int HOST_PAGE_SIZE_16K = 16384;
     private static final long ARCH_SEED_PREFLIGHT_TIMEOUT_MS = 30_000L;
-    private static final List<String> REQUIRED_LIBRARIES = List.of(
-            "libuml_kernel.so",
-            "libuml_stub.so",
-            "libuml_net.so",
-            "libuml_passt.so");
+    // Both standalone kernels and the two network helpers target NDK API 30.
+    // This is deliberately separate from the app / QEMU minimum (API 26).
+    static final int MIN_UML_SDK = 30;
 
     @FunctionalInterface
     public interface Checks {
@@ -150,6 +152,83 @@ public final class StandaloneUmlPreflightProbe {
         return Math.max(0L, (monotonicNanos.getAsLong() - startNanos) / 1_000_000L);
     }
 
+    /**
+     * Reads the Android host page size via {@code Os.sysconf(_SC_PAGESIZE)}, returning {@code -1}
+     * when unavailable (fail-closed for public UML admission).
+     */
+    public static int detectHostPageSizeBytes() {
+        return detectHostPageSizeBytes(() -> Os.sysconf(OsConstants._SC_PAGESIZE));
+    }
+
+    static int detectHostPageSizeBytes(LongSupplier readPageSize) {
+        try {
+            return normalizePageSize(readPageSize.getAsLong());
+        } catch (Throwable ignored) {
+            return UNKNOWN_HOST_PAGE_SIZE_BYTES;
+        }
+    }
+
+    private static int normalizePageSize(long bytes) {
+        return bytes > 0L && bytes <= Integer.MAX_VALUE ? (int) bytes : UNKNOWN_HOST_PAGE_SIZE_BYTES;
+    }
+
+    /**
+     * Bucket check only. A known 16 KB host may run an isolated validation build;
+     * that never substitutes for physical evidence or opens public admission.
+     */
+    public static boolean allowsHostPageSize(long bytes, boolean isolatedValidation) {
+        return bytes == HOST_PAGE_SIZE_4K || (isolatedValidation && bytes == HOST_PAGE_SIZE_16K);
+    }
+
+    /** Keep the device-floor hint, catalog and final launch probe on the same host classification. */
+    public static boolean isEmulator() {
+        return Build.FINGERPRINT.startsWith("generic")
+                || Build.FINGERPRINT.startsWith("unknown")
+                || Build.MODEL.toLowerCase(java.util.Locale.ROOT).contains("google_sdk")
+                || Build.MODEL.toLowerCase(java.util.Locale.ROOT).contains("emulator")
+                || Build.MANUFACTURER.toLowerCase(java.util.Locale.ROOT).contains("genymotion")
+                || Build.BRAND.startsWith("generic")
+                || Build.DEVICE.startsWith("generic")
+                || "google_sdk".equals(Build.PRODUCT)
+                || "ranchu".equals(Build.HARDWARE)
+                || "goldfish".equals(Build.HARDWARE);
+    }
+
+    private static String hostRestriction() {
+        return hostRestriction(Build.VERSION.SDK_INT,
+                !isEmulator() && java.util.Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a"));
+    }
+
+    static String hostRestriction(int sdkInt, boolean physicalArm64) {
+        if (sdkInt < MIN_UML_SDK) return "独立 UML 需要 Android 11（API 30）或更高版本";
+        if (!physicalArm64) return "独立 UML 需要 ARM64 物理设备";
+        return null;
+    }
+
+    /** Cheap inventory for presentation, not a substitute for the bounded launch-time integrity probe. */
+    public record InstalledProfiles(String hostRestriction, boolean fast, boolean full) {}
+
+    public static InstalledProfiles installedProfiles(Context context) {
+        String nativeDir = context.getApplicationInfo().nativeLibraryDir;
+        return installedProfiles(hostRestriction(), BuildConfig.UML_BUNDLED_FAST_PROFILE,
+                BuildConfig.UML_BUNDLED_FULL_PROFILE, name -> {
+                    if (nativeDir == null || nativeDir.isBlank()) return false;
+                    File file = new File(nativeDir, name);
+                    return file.isFile() && file.length() > 0L && file.canExecute();
+                });
+    }
+
+    static InstalledProfiles installedProfiles(
+            String restriction, boolean fastEnabled, boolean fullEnabled, Predicate<String> present) {
+        boolean network = (fastEnabled || fullEnabled)
+                && present.test("libuml_net.so") && present.test("libuml_passt.so");
+        var fast = UmlKernelPayloadContract.descriptorFor(UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        var full = UmlKernelPayloadContract.descriptorFor(UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        return new InstalledProfiles(restriction,
+                fastEnabled && network && present.test(fast.kernelLibName()) && present.test(fast.stubLibName()),
+                fullEnabled && network && present.test(full.kernelLibName()) && present.test(full.stubLibName()));
+    }
+
     public static boolean isDistroValidationBuild(String distroId) {
         return allowsDistroValidation(BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.APPLICATION_ID, distroId);
     }
@@ -184,8 +263,7 @@ public final class StandaloneUmlPreflightProbe {
             throws java.io.IOException {
         int pageSize;
         try {
-            long raw = Os.sysconf(OsConstants._SC_PAGESIZE);
-            pageSize = raw > 0L && raw <= Integer.MAX_VALUE ? (int) raw : -1;
+            pageSize = normalizePageSize(Os.sysconf(OsConstants._SC_PAGESIZE));
         } catch (Throwable failure) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.INCOMPLETE,
@@ -193,12 +271,18 @@ public final class StandaloneUmlPreflightProbe {
                     0L,
                     "无法读取宿主页大小：" + failure.getClass().getSimpleName());
         }
-        if (pageSize != 4096 && pageSize != 16384) {
+        if (!allowsHostPageSize(pageSize, BuildConfig.IS_ISOLATED_QA_BUILD)) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
                     pageSize,
                     0L,
                     "不支持的宿主页大小：" + pageSize + " B");
+        }
+        InstalledProfiles installed = installedProfiles(appContext);
+        if (installed.hostRestriction() != null) {
+            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
+                    pageSize, 0L, installed.hostRestriction());
         }
         io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile runtimeProfile =
                 UmlDistroCapabilityCatalog.resolveRuntimeProfile(distroId, profile);
@@ -226,60 +310,20 @@ public final class StandaloneUmlPreflightProbe {
                     0L,
                     "缺少 nativeLibraryDir");
         }
-        File libDir = new File(nativeDir);
-        if (profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64) {
-            UmlKernelPayloadContract.ProfileDescriptor desc =
-                    UmlKernelPayloadContract.descriptorFor(profile);
-            Map<String, String> manifestDigests = readAssetManifest(appContext, desc.manifestAssetName());
-            boolean hasRootfsSeed = !requireRootfsSeed
-                    || hasSeedForProfile(appContext, runtimeProfile);
-            ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight profileCheck =
-                    evaluateProfilePreflight(
-                            profile,
-                            pageSize,
-                            libDir,
-                            manifestDigests,
-                            UmlKernelAssets.FullProfile.packagedPins(),
-                            hasRootfsSeed,
-                            requireRootfsSeed,
-                            BuildConfig.IS_ISOLATED_QA_BUILD);
-            if (profileCheck.status() != ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY) {
-                return profileCheck;
-            }
-            for (String netLib : List.of("libuml_net.so", "libuml_passt.so")) {
-                File target = new File(libDir, netLib);
-                if (!target.isFile() || target.length() <= 0L || !target.canExecute()) {
-                    return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-                            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
-                            pageSize,
-                            0L,
-                            "[" + UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD + "] 缺少网络辅助载荷：" + netLib);
-                }
-            }
-            return profileCheck;
-        }
-        for (String lib : REQUIRED_LIBRARIES) {
-            File target = new File(libDir, lib);
-            if (!target.isFile() || target.length() <= 0L) {
-                return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-                        ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
-                        pageSize,
-                        0L,
-                        "缺少独立 UML 原生载荷：" + lib);
-            }
-        }
-        if (requireRootfsSeed && !hasBundledOrStagedAlpineRootfs(appContext)) {
+        boolean full = profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+        if (!(full ? installed.full() : installed.fast())) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
-                    pageSize,
-                    0L,
-                    "缺少 Alpine 3.22.2 minirootfs 载荷");
+                    pageSize, 0L, "缺少 UML 内核、启动桩或网络辅助载荷");
         }
-        return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
-                pageSize,
-                0L,
-                "独立 UML 载荷与 " + (pageSize / 1024) + " KB 宿主页预检通过");
+        var descriptor = UmlKernelPayloadContract.descriptorFor(profile);
+        var manifest = readAssetManifest(appContext, descriptor.manifestAssetName());
+        boolean hasSeed = !requireRootfsSeed || (full
+                ? hasSeedForProfile(appContext, runtimeProfile)
+                : hasBundledOrStagedAlpineRootfs(appContext));
+        return evaluateProfilePreflight(profile, pageSize, new File(nativeDir), manifest,
+                full ? UmlKernelAssets.FullProfile.packagedPins() : UmlKernelAssets.FastProfile.packagedPins(),
+                hasSeed, requireRootfsSeed, BuildConfig.IS_ISOLATED_QA_BUILD);
     }
 
     private static boolean hasSeedForProfile(
@@ -330,7 +374,15 @@ public final class StandaloneUmlPreflightProbe {
                 UmlKernelAssets.RootfsDownload.Entry.alpineMinirootfsAarch64(),
                 appContext.getFilesDir().toPath(),
                 BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED);
-        return staged.ready();
+        if (staged.ready()) {
+            return true;
+        }
+        // The native wizard verifies its seed under distro-inputs; extraction does not
+        // happen until first launch. A ready extract cannot be a first-boot prerequisite.
+        var alpine = UmlDistroCapabilityCatalog.evaluate(
+                "alpine", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        return UmlKernelAssets.probeStagedDistroSeed(appContext.getFilesDir().toPath(), alpine).status()
+                == UmlKernelAssets.StagedSeedStatus.VERIFIED;
     }
 
     static boolean hasStagedDebianRootfs(Context appContext) {
@@ -455,21 +507,21 @@ public final class StandaloneUmlPreflightProbe {
             boolean requireRootfsSeed,
             boolean isolatedQaChannelAllowed) {
         Objects.requireNonNull(profile, "profile");
-        if (profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
-                && !isolatedQaChannelAllowed) {
-            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
-                    hostPageSize,
-                    0L,
-                    "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH
-                            + "] 完整档 UML 内核仅允许在隔离 QA 通道运行");
-        }
         if (hostPageSize != 4096 && hostPageSize != 16384) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
                     hostPageSize,
                     0L,
                     "不支持的宿主页大小：" + hostPageSize + " B");
+        }
+        if (!allowsHostPageSize(hostPageSize, isolatedQaChannelAllowed)) {
+            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
+                    hostPageSize,
+                    0L,
+                    "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH
+                            + "] UML 在公开版仅开放 4 KB 物理设备，当前宿主页（"
+                            + (hostPageSize / 1024) + " KB）尚未通过真机验证");
         }
         UmlKernelAssets.ProfileVerificationResult result = UmlKernelAssets.verifyProfilePayload(
                 profile, nativeLibDir, manifestDigests, expectedPins);

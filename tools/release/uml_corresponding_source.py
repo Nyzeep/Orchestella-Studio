@@ -41,6 +41,46 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
 
+# The full kernel is a separate public opt-in. Do not include QA graphics
+# sources (or require the QA Vulkan headers) to account for this pair.
+_FULL_PROFILE_ENTRIES = {
+    "linux-full": "lib/arm64-v8a/libuml_kernel_full.so",
+    "stub_exe_full": "lib/arm64-v8a/libuml_stub_full.so",
+}
+_FULL_PROFILE_RECIPES = {
+    JAVA_REGISTRY_REL,
+    "research/uml-full/build-full.sh",
+    "research/uml-full/verify-reproducible.sh",
+    "research/uml-full/defconfig-full",
+    "research/uml-full/defconfig-full.fragment",
+    "research/uml-full/initramfs/init",
+    "research/uml-full/initramfs/um-command.sh",
+    "research/uml-kernel-build/defconfigs/linux-bionic-smp.config",
+    "research/uml-kernel-build/check-16kb-kernel.sh",
+    "tools/ci/check-elf-16kb.sh",
+}
+_FULL_PROFILE_UPSTREAM = {
+    "upstream/linux-um-arm64-source-169b17ff.tar.gz",
+    "upstream/busybox-1.37.0.tar.bz2",
+    "upstream/alpine-3.22.2-aports-recipes.tar.gz",
+}
+_QA_ONLY_IDS = {"uml-vk-host", "uml-vk-guest-icd", "orchestella-shm-capture"}
+
+
+def _scope_name(include_qa: bool, include_full_profile: bool) -> str:
+    return "standard+qa" if include_qa else ("standard+full" if include_full_profile else "standard")
+
+
+def _selected_artifacts(
+    manifest: dict[str, Any], *, include_qa: bool, include_full_profile: bool,
+) -> list[dict[str, Any]]:
+    return [
+        art for art in manifest["artifacts"]
+        if include_qa or art["lane"] == "standard"
+        or (include_full_profile and art["lane"] == "full_optional")
+    ]
+
+
 class _QuietLicenseChecker(check_licenses.Checker):
     def __init__(self, root: Path) -> None:
         super().__init__(root)
@@ -102,12 +142,12 @@ def _parse_gradle_net_pins(text: str) -> dict[str, str]:
     return pins
 
 
-def _repo_source_paths(manifest: dict[str, Any], *, include_qa: bool) -> tuple[set[str], set[str]]:
+def _repo_source_paths(
+    manifest: dict[str, Any], *, include_qa: bool, include_full_profile: bool = False,
+) -> tuple[set[str], set[str]]:
     files = set(manifest["notices_and_offers"])
     dirs: set[str] = set()
-    for art in manifest["artifacts"]:
-        if not include_qa and art.get("lane") != "standard":
-            continue
+    for art in _selected_artifacts(manifest, include_qa=include_qa, include_full_profile=include_full_profile):
         files.update(art.get("repo_sources", []))
         dirs.update(art.get("repo_source_dirs", []))
     for path in files | dirs:
@@ -116,8 +156,10 @@ def _repo_source_paths(manifest: dict[str, Any], *, include_qa: bool) -> tuple[s
     return files, dirs
 
 
-def _collect_repo_files(root: Path, manifest: dict[str, Any], *, include_qa: bool) -> list[str]:
-    paths, dirs = _repo_source_paths(manifest, include_qa=include_qa)
+def _collect_repo_files(
+    root: Path, manifest: dict[str, Any], *, include_qa: bool, include_full_profile: bool = False,
+) -> list[str]:
+    paths, dirs = _repo_source_paths(manifest, include_qa=include_qa, include_full_profile=include_full_profile)
     for directory in dirs:
         dir_path = root / directory
         if not dir_path.is_dir() or dir_path.is_symlink():
@@ -198,8 +240,23 @@ def check_manifest(root: Path, manifest: dict[str, Any]) -> list[str]:
     seen_ids: set[str] = set()
     for art in manifest.get("artifacts", []):
         aid = art.get("artifact_id", "<unknown>")
+        if aid in seen_ids:
+            errors.append(f"duplicate UML artifact: {aid}")
         seen_ids.add(aid)
+        expected_lane = ("full_optional" if aid in _FULL_PROFILE_ENTRIES else
+                         "qa_optional" if aid in _QA_ONLY_IDS else "standard")
+        if art.get("lane") != expected_lane:
+            errors.append(f"{aid}: expected source lane {expected_lane}")
         pin_name = art.get("java_pin_name")
+        if aid in _FULL_PROFILE_ENTRIES:
+            if art.get("apk_entry") != _FULL_PROFILE_ENTRIES[aid] or pin_name != aid:
+                errors.append(f"{aid}: mismatched APK entry or Java pin binding")
+            required = _FULL_PROFILE_RECIPES if aid == "linux-full" else {
+                "research/uml-full/build-full.sh", "research/uml-kernel-build/build-stub-16k.sh",
+            }
+            missing = sorted(required - set(art.get("repo_sources", [])))
+            if missing:
+                errors.append(f"{aid}: missing full-profile sources: {missing}")
         if pin_name:
             expected_java = java_pins.get(pin_name)
             if expected_java != art.get("sha256"):
@@ -274,7 +331,9 @@ def check_manifest(root: Path, manifest: dict[str, Any]) -> list[str]:
             )
 
     try:
-        _upstream_pins(manifest, include_qa=True)
+        missing_pins = _FULL_PROFILE_UPSTREAM - _upstream_pins(manifest, include_qa=False).keys()
+        if missing_pins:
+            errors.append(f"missing full-profile upstream source pins: {sorted(missing_pins)}")
     except (KeyError, ValueError) as exc:
         errors.append(str(exc))
 
@@ -287,6 +346,7 @@ def package_source_bundle(
     out_tar: Path,
     *,
     include_qa: bool,
+    include_full_profile: bool = False,
     out_index: Path | None = None,
     revision: str | None = None,
     upstream_dir: Path | None = None,
@@ -297,14 +357,17 @@ def package_source_bundle(
     if errors:
         raise ValueError("pre-package manifest check failed: " + "; ".join(errors))
 
-    files = _collect_repo_files(root, manifest, include_qa=include_qa)
+    files = _collect_repo_files(root, manifest, include_qa=include_qa, include_full_profile=include_full_profile)
     if revision is None:
         raw_blobs = {rel: check_licenses.reviewed_path(root, rel).read_bytes() for rel in files}
         modes = {rel: 0o755 if rel.endswith(".sh") else 0o644 for rel in files}
     else:
         if not _COMMIT_RE.fullmatch(revision):
             raise ValueError("--revision must be a full lowercase Git commit SHA")
-        raw_blobs, modes = _committed_files(root, revision, manifest, include_qa=include_qa, check_worktree=True)
+        raw_blobs, modes = _committed_files(
+            root, revision, manifest, include_qa=include_qa, include_full_profile=include_full_profile,
+            check_worktree=True,
+        )
     file_records = {
         rel: {"bytes": len(data), "sha256": _sha256_bytes(data)} for rel, data in raw_blobs.items()
     }
@@ -324,14 +387,14 @@ def package_source_bundle(
             file_records[rel] = {"bytes": path.stat().st_size, "sha256": digest}
             upstream[rel] = path
 
-    included_artifacts = [
-        art for art in manifest["artifacts"] if include_qa or art.get("lane") == "standard"
-    ]
+    included_artifacts = _selected_artifacts(
+        manifest, include_qa=include_qa, include_full_profile=include_full_profile,
+    )
     index_payload = {
         "schema": 2,
         "bundle_kind": "release" if revision is not None else "inventory-only",
         "source_commit": revision,
-        "scope": "standard+qa" if include_qa else "standard",
+        "scope": _scope_name(include_qa, include_full_profile),
         "artifact_count": len(included_artifacts),
         "file_count": len(file_records),
         "artifacts": included_artifacts,
@@ -369,7 +432,8 @@ def package_source_bundle(
                             info.size = len(data)
                             tf.addfile(info, io.BytesIO(data))
         verification = verify_source_bundle(
-            temp_tar, include_qa=include_qa, manifest=manifest, root=root, revision=revision,
+            temp_tar, include_qa=include_qa, include_full_profile=include_full_profile,
+            manifest=manifest, root=root, revision=revision,
         )
         if verification:
             raise ValueError("packaged source verification failed: " + "; ".join(verification))
@@ -392,11 +456,12 @@ def package_source_bundle(
 
 
 def _committed_files(
-    root: Path, revision: str, manifest: dict[str, Any], *, include_qa: bool, check_worktree: bool = False,
+    root: Path, revision: str, manifest: dict[str, Any], *, include_qa: bool,
+    include_full_profile: bool = False, check_worktree: bool = False,
 ) -> tuple[dict[str, bytes], dict[str, int]]:
     if not _COMMIT_RE.fullmatch(revision):
         raise ValueError("repository source snapshot requires a full lowercase commit SHA")
-    files, dirs = _repo_source_paths(manifest, include_qa=include_qa)
+    files, dirs = _repo_source_paths(manifest, include_qa=include_qa, include_full_profile=include_full_profile)
     revision_type = subprocess.run(
         ["git", "cat-file", "-t", revision],
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
@@ -464,6 +529,7 @@ def verify_source_bundle(
     tar_path: Path, *, include_qa: bool, manifest: dict[str, Any], root: Path,
     revision: str | None = None,
     require_complete: bool = False,
+    include_full_profile: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     if not tar_path.is_file():
@@ -532,7 +598,18 @@ def verify_source_bundle(
         elif members[rel] != rec:
             errors.append(f"index sha256 or size mismatch for {rel}")
 
-    scope = "standard+qa" if include_qa else "standard"
+    scope = _scope_name(include_qa, include_full_profile)
+    expected_artifacts = _selected_artifacts(
+        manifest, include_qa=include_qa, include_full_profile=include_full_profile,
+    )
+    if index.get("artifacts") != expected_artifacts or index.get("artifact_count") != len(expected_artifacts):
+        errors.append("bundle artifact bindings do not match the pinned manifest")
+    if include_full_profile and not include_qa:
+        required_sources = set(_FULL_PROFILE_RECIPES)
+        if index.get("bundle_kind") == "release":
+            required_sources.update(_FULL_PROFILE_UPSTREAM)
+        for rel in sorted(required_sources - members.keys()):
+            errors.append(f"bundle missing full-profile source: {rel}")
     if index.get("scope") != scope:
         errors.append(f"bundle scope does not match {scope}")
     if index.get("bundle_kind") == "release":
@@ -540,7 +617,9 @@ def verify_source_bundle(
         if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit) or (revision and commit != revision):
             errors.append("bundle source_commit does not match the requested Git revision")
         else:
-            blobs, git_modes = _committed_files(root, commit, manifest, include_qa=include_qa)
+            blobs, git_modes = _committed_files(
+                root, commit, manifest, include_qa=include_qa, include_full_profile=include_full_profile,
+            )
             supplied_repo_paths = {name for name in indexed_files if not name.startswith("upstream/")}
             if set(blobs) != supplied_repo_paths:
                 errors.append("bundle repository source inventory does not match the Git revision")
@@ -552,11 +631,6 @@ def verify_source_bundle(
         supplied_paths = {name for name in indexed_files if name.startswith("upstream/")}
         if not pinned or set(pinned) != supplied_paths or index.get("upstream_archives") != list(pinned.values()):
             errors.append("bundle upstream source inventory does not match the pinned manifest")
-        expected_artifacts = [
-            artifact for artifact in manifest["artifacts"] if include_qa or artifact["lane"] == "standard"
-        ]
-        if index.get("artifacts") != expected_artifacts:
-            errors.append("bundle artifact bindings do not match the pinned manifest")
         for name, pin in pinned.items():
             if members.get(name, {}).get("sha256") != pin["sha256"]:
                 errors.append(f"bundle upstream sha256 mismatch: {name}")
@@ -583,15 +657,13 @@ def verify_source_bundle(
         "orchestella_uml_shm",
         "uml-alpine-minirootfs",
     }
+    if include_qa or include_full_profile:
+        required_ids.update(_FULL_PROFILE_ENTRIES)
     if include_qa:
-        required_ids |= {
-            "linux-full",
-            "stub_exe_full",
-            "uml-vk-host",
-            "uml-vk-guest-icd",
-            "orchestella-shm-capture",
-        }
+        required_ids.update(_QA_ONLY_IDS)
     present_ids = {a.get("artifact_id") for a in index.get("artifacts", [])}
+    if not include_qa and present_ids & _QA_ONLY_IDS:
+        errors.append("QA-only artifacts are not permitted in a public UML source bundle")
     missing_ids = sorted(required_ids - present_ids)
     if missing_ids:
         errors.append(f"bundle index missing required artifacts: {missing_ids}")
@@ -624,7 +696,10 @@ def main(argv: list[str] | None = None) -> int:
     p_pkg = sub.add_parser("package")
     p_pkg.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     p_pkg.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    p_pkg.add_argument("--include-qa", action="store_true")
+    pkg_scope = p_pkg.add_mutually_exclusive_group()
+    pkg_scope.add_argument("--include-qa", action="store_true")
+    pkg_scope.add_argument("--include-full-profile", action="store_true",
+                           help="include the public full-smp-arm64 pair and recipes without QA graphics")
     p_pkg.add_argument("--out-tar", type=Path, required=True)
     p_pkg.add_argument("--out-index", type=Path, default=None)
     p_pkg.add_argument("--revision", help="full Git commit SHA for release packaging")
@@ -632,7 +707,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ver = sub.add_parser("verify-bundle")
     p_ver.add_argument("--tar", type=Path, required=True)
-    p_ver.add_argument("--include-qa", action="store_true")
+    ver_scope = p_ver.add_mutually_exclusive_group()
+    ver_scope.add_argument("--include-qa", action="store_true")
+    ver_scope.add_argument("--include-full-profile", action="store_true",
+                           help="require a public full-smp-arm64 source bundle without QA graphics")
     p_ver.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     p_ver.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     p_ver.add_argument("--revision", help="expected full Git commit SHA")
@@ -659,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest,
                 args.out_tar,
                 include_qa=args.include_qa,
+                include_full_profile=args.include_full_profile,
                 out_index=args.out_index,
                 revision=args.revision,
                 upstream_dir=args.upstream_dir.resolve() if args.upstream_dir is not None else None,
@@ -678,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
             errors = verify_source_bundle(
                 args.tar, include_qa=args.include_qa, manifest=manifest, root=args.root.resolve(), revision=args.revision,
                 require_complete=args.require_complete,
+                include_full_profile=args.include_full_profile,
             )
         except (OSError, ValueError, tarfile.TarError) as exc:
             errors = [str(exc)]

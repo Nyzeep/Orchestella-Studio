@@ -144,7 +144,7 @@ corresponding_source_packager=tools/release/uml_corresponding_source.py
 uml_kernel_source_git_tree=bade2e924e48a309301d01369f934ef530321877
 uml_kernel_release_source_archive=linux-um-arm64-source-169b17ff.tar.gz
 uml_kernel_release_source_archive_sha256=c1e9a83f7d8aff73113f33670b456375537b2630a26e903d4e3cff20f758a2cc
-# Full-profile ARM64 SMP optional QA products (W01-02, UmlKernelAssets.FullProfile.PIN_MANIFEST)
+# Full-profile ARM64 SMP optional products (W01-02, UmlKernelAssets.FullProfile.PIN_MANIFEST)
 full_profile_id=full-smp-arm64
 full_profile_entrypoint=research/uml-full/build-full.sh
 full_profile_repro_verifier=research/uml-full/verify-reproducible.sh

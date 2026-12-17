@@ -18,6 +18,7 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
 
     public static void main(String[] args) {
         refusesCreationWhenDeviceBelowSupportFloor();
+        emulatorCannotBorrowPhysical4kEvidence();
         unlocksOptInAndConditionalRecommendationWhenAllGatesPass();
         locksWhenBenchmarkDataMissingOrInsufficientPairs();
         locksWhenColdOrWarmP95ExceedsThresholds();
@@ -33,6 +34,17 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
     private static DeviceCapabilityEvaluator.Assessment supportedDevice() {
         return DeviceCapabilityEvaluator.evaluate(
                 new DeviceCapabilityEvaluator.DeviceProfile(35, List.of("arm64-v8a"), EIGHT_GIB, false));
+    }
+
+    private static void emulatorCannotBorrowPhysical4kEvidence() {
+        var emulated = DeviceCapabilityEvaluator.evaluate(
+                new DeviceCapabilityEvaluator.DeviceProfile(35, List.of("arm64-v8a"), EIGHT_GIB, true));
+        var verdict = ExecutionStrategyAdmissionEvaluator.evaluate(
+                emulated, FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                allGreenEvidence(), readyPreflight4k(), alpineCliWorkload(), true, false);
+        assertTrue(verdict.canCreateInstance(), "emulator may still create QEMU");
+        assertFalse(verdict.umlSelectable(), "emulator is not a physical 4 KB ARM64 host");
+        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.LOCKED, verdict.offerMode(), "host lock");
     }
 
     private static ExecutionStrategyAdmissionEvaluator.PromotionEvidence allGreenEvidence() {
@@ -261,23 +273,25 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
     }
 
     private static void locksWhenPhase1Or16kMatrixOrAcrOrPayloadOrNoticeIncomplete() {
-        ExecutionStrategyAdmissionEvaluator.PromotionEvidence pending16kAndAcr =
+        ExecutionStrategyAdmissionEvaluator.PromotionEvidence incompleteGovernance =
                 new ExecutionStrategyAdmissionEvaluator.PromotionEvidence(
-                        false, true, false, false, "ACR-20261123", false, false, Set.of(4096),
+                        false, false, false, false, "ACR-20261123", false, false, Set.of(4096),
                         allGreenEvidence().coldProvisioned(),
                         allGreenEvidence().warmBoot());
         ExecutionStrategyAdmissionEvaluator.AdmissionVerdict verdict =
                 ExecutionStrategyAdmissionEvaluator.evaluate(
                         supportedDevice(),
                         FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
-                        pending16kAndAcr,
+                        incompleteGovernance,
                         readyPreflight4k(),
                         alpineCliWorkload(),
                         true,
                         false);
         assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.LOCKED, verdict.offerMode(), "incomplete governance locks");
         assertTrue(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.PHASE1_NOT_SIGNED_OFF), "phase1");
-        assertTrue(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.HOST_16K_MATRIX_MISSING), "16k");
+        assertTrue(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.HOST_4K_MATRIX_MISSING), "4k");
+        assertFalse(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.HOST_16K_MATRIX_MISSING),
+                "4 KB host must not be blocked by missing 16 KB matrix");
         assertTrue(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.ACR_NOT_APPROVED), "acr");
         assertTrue(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.PAYLOAD_GATE_FAILED), "payload");
         assertTrue(hasBlocker(verdict, ExecutionStrategyAdmissionEvaluator.GateBlockerCode.NOTICE_ATTRIBUTION_OPEN), "notice");
@@ -440,8 +454,9 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
                     "unknown page size " + unknownPageSize + " records HOST_PAGE_SIZE_NOT_VERIFIED");
         }
 
-        // 2. 16 KB host page size with 4 KB-only signoff (signoff_16kb_allowed == false)
-        //    must fall back honestly to QEMU.
+        // 2. 4 KB-only signoff (host4kMatrixPassed == true, host16kMatrixPassed == false,
+        //    verifiedHostPageSizes == {4096}) unlocks 4 KB opt-in while keeping 16 KB hosts
+        //    strictly fail-closed on QEMU.
         ExecutionStrategyAdmissionEvaluator.PromotionEvidence only4kEvidence =
                 new ExecutionStrategyAdmissionEvaluator.PromotionEvidence(
                         true,
@@ -454,6 +469,22 @@ public final class ExecutionStrategyAdmissionEvaluatorTest {
                         Set.of(4096),
                         allGreenEvidence().coldProvisioned(),
                         allGreenEvidence().warmBoot());
+        ExecutionStrategyAdmissionEvaluator.AdmissionVerdict verdict4k =
+                ExecutionStrategyAdmissionEvaluator.evaluate(
+                        supportedDevice(),
+                        FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                        only4kEvidence,
+                        readyPreflight4k(),
+                        alpineCliWorkload(),
+                        false,
+                        false);
+        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN, verdict4k.offerMode(), "4k with 4k-only signoff unlocks opt-in");
+        assertTrue(verdict4k.umlSelectable(), "4k host can select UML");
+        assertEquals(
+                FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                verdict4k.defaultStrategy(),
+                "4k opt-in preserves QEMU default");
+
         ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight ready16k =
                 new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                         ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,

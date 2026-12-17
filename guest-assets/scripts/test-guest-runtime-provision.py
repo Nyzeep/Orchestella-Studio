@@ -1116,6 +1116,61 @@ def expect(name, outcome, status, stage=None):
     checks.append(name)
 
 
+def first_login_apt_checks():
+    source = (assets / "initramfs/runtime-functions.sh").read_text()
+    profile = source.split('02-orchestella-provision-status.sh" <<\'EOF\'\n', 1)[1].split("EOF\n", 1)[0]
+    tree = fixture / "first-login"
+    write(tree / "bin/apt", """#!/bin/sh
+printf 'called: %s|%s|%s\\n' "$1" "$2" "$3"
+exit 17
+""")
+    shutil.copyfile(tree / "bin/apt", tree / "bin/apt-get")
+    (tree / "bin/apt-get").chmod(0o755)
+    write(tree / "bin/sleep", """#!/bin/sh
+echo waiting
+printf 'status=running\\nstage=package-install\\n' > "$FIXTURE/state"
+""")
+    profile = profile.replace("/var/lib/orchestella/provision/state", '"$FIXTURE/state"')
+    profile = profile.replace("/run/orchestella-provision.lock/pid", '"$FIXTURE/pid"')
+    write(tree / "profile", profile)
+    # Windows may resolve a bare "bash" to the WSL launcher ahead of PATH.
+    # Use the same toolchain as cygpath and verify the fixture before any write.
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        cygpath = shutil.which("cygpath")
+        bash = Path(cygpath).with_name("bash.exe") if cygpath else None
+    if not bash or not Path(bash).is_file():
+        raise RuntimeError("first-login checks require a local Bash interpreter")
+    guard = """
+[[ -n $FIXTURE && "$FIXTURE" -ef . && -f ./profile && -f ./state ]] || exit 125
+export PATH="$FIXTURE/bin:/usr/bin:/bin"
+for tool in apt apt-get sleep; do
+    [[ "$(command -v "$tool")" == "$FIXTURE/bin/$tool" ]] || exit 125
+done
+"""
+    def run_bash(body, fixture_path):
+        env = dict(os.environ, FIXTURE=fixture_path, HISTFILE="/dev/null", INPUTRC="/dev/null")
+        return subprocess.run([bash, "--noprofile", "--norc", "-ic", guard + body], cwd=tree, env=env,
+                              stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
+
+    write(tree / "state", "status=running\nstage=repository-refresh\n")
+    for invalid in ("", unix(fixture.resolve())):
+        blocked = run_bash("exit 99", invalid)
+        assert blocked.returncode == 125, blocked
+    checks.append("first_login_rejects_missing_or_mismatched_fixture")
+    tree_path = unix(tree.resolve())
+    for command, owner, waited in [("apt update", "$$", True), ("apt-get update", "$$", True),
+                                   ("apt list", "$$", False), ("apt update", "invalid", False)]:
+        write(tree / "state", "status=running\nstage=repository-refresh\n")
+        script_body = f'echo {owner} > ./pid || exit 125\n. ./profile || exit 125\n{command} -o "a b"\n'
+        result = run_bash(script_body, tree_path)
+        assert result.returncode == 17, (command, result)
+        assert result.stdout.count("waiting") == int(waited), (command, result)
+        assert result.stdout.count(f"called: {command.split()[1]}|-o|a b") == 1, (command, result)
+    checks.append("first_login_waits_for_owned_apt_refresh_only")
+
+
+first_login_apt_checks()
 (root / "install-failed").touch()
 expect("package_install_failure_not_success", run(), "failed", "package-install")
 assert not (root / "usr/sbin/policy-rc.d").exists()

@@ -23,6 +23,7 @@ class DistroCreatabilityProjectionTest {
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
         )
 
@@ -62,14 +63,90 @@ class DistroCreatabilityProjectionTest {
             ),
         )
 
-        // Non-QA build refuses creation even for Alpine under USER_MODE_KERNEL.
-        val nonQaAlpine = DistroCreatabilityProjection.project(
+        // 4 KB public build admits verified Alpine on fast-up-arm64 when bundled;
+        // 16 KB host bucket and unbundled public builds stay fail-closed.
+        val public4kAlpine = DistroCreatabilityProjection.project(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             filesDir = filesDir,
             isolatedQaEnabled = false,
             umlRootfsDownloadEnabled = true,
+            hostPageSizeBytes = 4096,
+            publicUmlProfileAllowed = true,
         ).first { it.distroId == "alpine" }
-        assertFalse(nonQaAlpine.creatable)
+        assertTrue(public4kAlpine.creatable)
+
+        val public16kAlpine = DistroCreatabilityProjection.project(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            hostPageSizeBytes = 16384,
+            publicUmlProfileAllowed = true,
+        ).first { it.distroId == "alpine" }
+        assertFalse(public16kAlpine.creatable)
+        assertTrue(public16kAlpine.refusalReason?.contains("16 KB") == true)
+
+        val unbundledPublicAlpine = DistroCreatabilityProjection.project(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            hostPageSizeBytes = 4096,
+            publicUmlProfileAllowed = false,
+        ).first { it.distroId == "alpine" }
+        assertFalse(unbundledPublicAlpine.creatable)
+    }
+
+    @Test
+    fun unknownUmlHostIsBlockedWithoutAffectingQemuCatalog() {
+        val filesDir = tempFolder.newFolder("unknown-host").toPath()
+        for (isolatedQa in listOf(false, true)) {
+            for ((distro, profile) in listOf(
+                "alpine" to UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+                "debian" to UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            )) {
+                val status = DistroCreatabilityProjection.evaluateForStrategy(
+                    strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                    distroId = distro,
+                    filesDir = filesDir,
+                    isolatedQaEnabled = isolatedQa,
+                    umlRootfsDownloadEnabled = true,
+                    kernelProfile = profile,
+                    hostPageSizeBytes = -1,
+                    publicUmlProfileAllowed = true,
+                )
+                assertFalse(status.creatable)
+                assertTrue(status.refusalReason!!.contains("无法读取宿主页大小"))
+            }
+            assertTrue(DistroCreatabilityProjection.evaluateForStrategy(
+                strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                distroId = "debian",
+                filesDir = filesDir,
+                isolatedQaEnabled = isolatedQa,
+                hostPageSizeBytes = -1,
+            ).creatable)
+        }
+    }
+
+    @Test
+    fun unverified16kRequiresDedicatedIsolatedValidationNotCatalogCreation() {
+        val filesDir = tempFolder.newFolder("isolated-16k").toPath()
+        fun alpine(isolatedQa: Boolean, dedicatedValidation: Boolean) =
+            DistroCreatabilityProjection.evaluateForStrategy(
+                strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                distroId = "alpine",
+                filesDir = filesDir,
+                isolatedQaEnabled = isolatedQa,
+                umlRootfsDownloadEnabled = true,
+                hostPageSizeBytes = 16384,
+                publicUmlProfileAllowed = true,
+                allowIsolated16kValidation = dedicatedValidation,
+            )
+        val catalog = alpine(isolatedQa = true, dedicatedValidation = false)
+        assertFalse(catalog.creatable)
+        assertTrue(catalog.refusalReason!!.contains("16 KB"))
+        assertFalse(alpine(isolatedQa = false, dedicatedValidation = true).creatable)
+        assertTrue(alpine(isolatedQa = true, dedicatedValidation = true).creatable)
     }
 
     @Test
@@ -106,6 +183,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "alpine",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = false,
         )
         assertFalse(downloadDisabled.creatable)
@@ -123,6 +201,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "fedora",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
         )
         assertFalse(fedoraFast.creatable)
@@ -144,6 +223,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "fedora",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
@@ -167,6 +247,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "opensuse",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
         )
@@ -199,6 +280,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "opensuse",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
@@ -277,6 +359,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "ubuntu",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
         )
@@ -291,6 +374,7 @@ class DistroCreatabilityProjectionTest {
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         ).first { it.distroId == "ubuntu" }
@@ -303,15 +387,42 @@ class DistroCreatabilityProjectionTest {
         assertTrue(fullUbuntu.missingRequirements.isEmpty())
         assertEquals(DistroCreatabilityProjection.VerificationState.NOT_STAGED, fullUbuntu.verificationState)
 
-        val nonQaFullUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+        val publicBundled4kFullUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             distroId = "ubuntu",
             filesDir = filesDir,
             isolatedQaEnabled = false,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 4096,
+            publicUmlProfileAllowed = true,
         )
-        assertFalse(nonQaFullUbuntu.creatable)
+        assertTrue(publicBundled4kFullUbuntu.creatable)
+
+        val public16kFullUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 16384,
+            publicUmlProfileAllowed = true,
+        )
+        assertFalse(public16kFullUbuntu.creatable)
+        assertTrue(public16kFullUbuntu.refusalReason?.contains("16 KB") == true)
+
+        val publicUnbundledFullUbuntu = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 4096,
+            publicUmlProfileAllowed = false,
+        )
+        assertFalse(publicUnbundledFullUbuntu.creatable)
 
         val inputsDir = Files.createDirectories(filesDir.resolve("distro-inputs"))
         Files.write(inputsDir.resolve(ubuntuUmlManifest.rootfsFileName()), byteArrayOf(1, 2, 3))
@@ -320,6 +431,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "ubuntu",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
@@ -391,6 +503,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "debian",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
         )
@@ -400,6 +513,7 @@ class DistroCreatabilityProjectionTest {
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
@@ -420,6 +534,7 @@ class DistroCreatabilityProjectionTest {
             distroId = "debian",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
@@ -444,23 +559,36 @@ class DistroCreatabilityProjectionTest {
             distroId = "debian",
             filesDir = filesDir,
             isolatedQaEnabled = true,
+            hostPageSizeBytes = 4096,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
         assertEquals(DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH, debianStatus.verificationState)
 
-        val nonQaAlpine = DistroCreatabilityProjection.evaluateForStrategy(
+        val nonQa16kAlpine = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             distroId = "alpine",
             filesDir = filesDir,
             isolatedQaEnabled = false,
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+            hostPageSizeBytes = 16384,
+            publicUmlProfileAllowed = true,
         )
-        assertFalse(nonQaAlpine.creatable)
-        assertEquals(
-            "USER_MODE_KERNEL creation is gated to isolated QA builds.",
-            nonQaAlpine.refusalReason,
+        assertFalse(nonQa16kAlpine.creatable)
+        assertTrue(nonQa16kAlpine.refusalReason?.contains("16 KB") == true)
+
+        val unbundledAlpine = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "alpine",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+            hostPageSizeBytes = 4096,
+            publicUmlProfileAllowed = false,
         )
+        assertFalse(unbundledAlpine.creatable)
+        assertTrue(unbundledAlpine.refusalReason?.contains("未内置") == true)
     }
 }

@@ -167,7 +167,7 @@ public final class UmlMultiInstanceIsolationTest {
                 new InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"));
         InstanceLifecycle.Controller controller =
                 new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
 
         InstanceLifecycle.Instance instA = qaEntry.createStandaloneUmlInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"), "uml-a", 512);

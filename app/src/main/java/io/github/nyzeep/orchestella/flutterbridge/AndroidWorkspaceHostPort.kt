@@ -13,8 +13,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.Settings
-import android.system.Os
-import android.system.OsConstants
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -36,6 +34,7 @@ import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.LocalEditorActivity
+import io.github.nyzeep.orchestella.PackagedAssetStreams
 import io.github.nyzeep.orchestella.PortForwardingRuleValidator
 import io.github.nyzeep.orchestella.QemuInstanceLauncher
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
@@ -47,6 +46,7 @@ import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
 import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
@@ -88,6 +88,36 @@ internal fun qemuTerminalStatusDetail(shellReady: Boolean, provisioned: Boolean)
     else -> "虚拟机已启动，正在准备 Linux"
 }
 
+internal fun projectPortForwardRule(
+    instanceId: String,
+    rule: PortForwardingRule,
+    engine: PortForwardingEngine.Live?,
+): PortForwardRuleData {
+    val loopbackTcp = PortForwardingEngine.Live.supportsIpv4LoopbackTcp(rule)
+    val supported = loopbackTcp && (engine == null || engine.supportsRule(rule))
+    val applied = engine != null && supported && engine.isApplied(rule)
+    val statusLabel = when {
+        PortForwardingRule.isReservedHostPort(rule.hostPort()) -> "宿主编译通道保留端口"
+        !loopbackTcp -> "仅支持 TCP 127.0.0.1"
+        !supported -> "当前运行时不支持此规则"
+        applied -> "已在当前会话生效"
+        // Pausing the listener is session-only; its saved rule is not removed.
+        engine != null -> "当前会话未启用"
+        else -> "已保存，启动会话后应用"
+    }
+    return PortForwardRuleData(
+        id = rule.id(),
+        instanceId = instanceId,
+        protocol = if (rule.protocol() == Protocol.UDP) PortProtocolValue.UDP else PortProtocolValue.TCP,
+        hostPort = rule.hostPort().toLong(),
+        guestPort = rule.guestPort().toLong(),
+        description = rule.description(),
+        statusLabel = statusLabel,
+        enabled = applied,
+        canToggle = engine != null && supported,
+    )
+}
+
 private fun qemuTerminalStatusDetail(
     live: ExecutionSessionRegistry.LiveSession?,
     provisioned: Boolean,
@@ -127,6 +157,21 @@ class AndroidWorkspaceHostPort(
     private val dashboardEditStore = SharedPreferencesDashboardEditStore(appContext)
     private val lifecycleController = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
     private val sshProfileStore = SshProfileStore(appContext)
+    // Android replaces the app process on install. No APK scan or payload hashing on list refresh.
+    private val umlProfiles by lazy { StandaloneUmlPreflightProbe.installedProfiles(appContext) }
+    private val fastCreationEnabled get() = umlProfiles.fast() && BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED
+
+    private fun hostPageSizeBytes(): Long =
+        StandaloneUmlPreflightProbe.detectHostPageSizeBytes().toLong()
+
+    private fun umlLaunchBlocker(instance: InstanceLifecycle.Instance): String? {
+        val strategy = instance.executionIdentity().strategy()
+        if (!strategy.isKnown || strategy.strategy() != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            return null
+        }
+        return umlProfileBlocker(instance.kernelProfile(), instance.distro().id(), umlProfiles, hostPageSizeBytes())
+            ?.let { "$it。实例与原盘已保留，可导出冷备份并在兼容设备上恢复。" }
+    }
 
     override fun listInstances(): List<HostInstanceRecord> {
         val instances = try {
@@ -148,12 +193,7 @@ class AndroidWorkspaceHostPort(
 
             val launching = InstanceLaunchGuard.isInFlight(instance.id())
             val status = projectedInstanceStatus(instance.state(), liveAlive, launching)
-            val umlFullRestricted = !BuildConfig.IS_ISOLATED_QA_BUILD
-                && instance.executionIdentity()?.strategy()?.let {
-                    it.isKnown && it.strategy() ==
-                        io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
-                } == true
-                && instance.kernelProfile() == "full-smp-arm64"
+            val umlBlocker = if (liveAlive) null else umlLaunchBlocker(instance)
             val liveNetworkHint = session?.networkStatusHint()
 
             HostInstanceRecord(
@@ -171,10 +211,9 @@ class AndroidWorkspaceHostPort(
                 diskGb = ((hw?.diskCapacityBytes() ?: (8L * GIB)) / GIB),
                 liveSessionAlive = liveAlive,
                 supportsRfbDisplay = session?.capabilityMatrix()?.supportsRfbDisplay() == true,
-                blocked = umlFullRestricted,
+                blocked = umlBlocker != null,
                 statusDetail = when {
-                    umlFullRestricted ->
-                        "完整档 UML 实例（full-smp-arm64）仅限隔离 QA 通道运行；请通过冷备份导出后重新导入并选择迁移至 QEMU 完整内核（保留原数据与应用）"
+                    umlBlocker != null -> umlBlocker
                     status == InstanceStatus.PREPARING ->
                         if (launching) "正在启动 Linux，终端就绪后可连接" else null
                     status == InstanceStatus.RUNNING ->
@@ -392,7 +431,10 @@ class AndroidWorkspaceHostPort(
     override fun recommendationSummary(): Pair<String?, String?> =
         projectRecommendationSummary(
             isolatedQa = BuildConfig.IS_ISOLATED_QA_BUILD,
-            umlFastBundled = BuildConfig.UML_BUNDLED_FAST_PROFILE,
+            umlFastBundled = fastCreationEnabled,
+            umlFullBundled = umlProfiles.full(),
+            hostRestriction = umlProfiles.hostRestriction(),
+            hostPageSizeBytes = hostPageSizeBytes(),
         )
 
     // --- Stage 2A: Instance detail, lifecycle, hardware, SSH & port forwarding ---
@@ -422,6 +464,7 @@ class AndroidWorkspaceHostPort(
             instanceRunning = status == InstanceStatus.RUNNING,
             supportsRfbDisplay = session?.capabilityMatrix()?.supportsRfbDisplay() == true,
         )
+        val umlBlocker = if (liveAlive) null else umlLaunchBlocker(instance)
         val summary = InstanceSummary(
             id = instance.id(),
             name = displayName,
@@ -435,11 +478,12 @@ class AndroidWorkspaceHostPort(
             diskGb = (hw.diskCapacityBytes() / GIB).coerceAtLeast(1L),
             canOpenTerminal = status == InstanceStatus.RUNNING,
             canOpenDesktop = canOpenDesktop,
-            canLaunch = status == InstanceStatus.STOPPED || status == InstanceStatus.SUSPENDED,
+            canLaunch = umlBlocker == null &&
+                (status == InstanceStatus.STOPPED || status == InstanceStatus.SUSPENDED),
             canStop = status == InstanceStatus.RUNNING ||
                 (status == InstanceStatus.PREPARING && !launching) ||
                 status == InstanceStatus.DISCONNECTED,
-            statusDetail = when (status) {
+            statusDetail = umlBlocker ?: when (status) {
                 InstanceStatus.PREPARING -> if (launching) "正在启动 Linux，终端就绪后可连接" else null
                 InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
                 InstanceStatus.DISCONNECTED -> "运行会话已中断，请复位状态或重新启动"
@@ -655,11 +699,7 @@ class AndroidWorkspaceHostPort(
         } catch (_: Exception) {
             Pair(0L, 0L)
         }
-        val pageSize = try {
-            Os.sysconf(OsConstants._SC_PAGESIZE).coerceAtLeast(4096L)
-        } catch (_: Throwable) {
-            4096L
-        }
+        val pageSize = hostPageSizeBytes()
         val arch = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
         val kernelVer = System.getProperty("os.version") ?: "Linux"
         val totalCores = (profile?.totalCores() ?: Runtime.getRuntime().availableProcessors()).coerceAtLeast(1)
@@ -672,10 +712,12 @@ class AndroidWorkspaceHostPort(
         val pvm = PvmCompileGate.display(appContext, SettingsManager(appContext).isAcceleratorLaneEnabled)
         val projection = projectEngineCapabilities(
             isolatedQa = BuildConfig.IS_ISOLATED_QA_BUILD,
-            umlFastBundled = BuildConfig.UML_BUNDLED_FAST_PROFILE,
-            umlFullBundled = BuildConfig.UML_BUNDLED_FULL_PROFILE,
+            umlFastBundled = fastCreationEnabled,
+            umlFullBundled = umlProfiles.full(),
+            hostRestriction = umlProfiles.hostRestriction(),
             pvmLabel = pvm.label,
             pvmDetail = pvm.detail(),
+            hostPageSizeBytes = pageSize,
         )
         return HostHardwareInfoData(
             totalCores = totalCores.toLong(),
@@ -759,28 +801,7 @@ class AndroidWorkspaceHostPort(
         } else {
             null
         }
-        return manager.listRules().map { rule ->
-            val supported = !PortForwardingRule.isReservedHostPort(rule.hostPort()) &&
-                (engine == null || engine.supportsRule(rule))
-            val applied = engine != null && supported && engine.isApplied(rule)
-            val statusLabel = when {
-                PortForwardingRule.isReservedHostPort(rule.hostPort()) -> "宿主编译通道保留端口"
-                !supported -> "仅支持 TCP 127.0.0.1"
-                applied -> "已在当前会话生效"
-                else -> "已保存，启动会话后应用"
-            }
-            PortForwardRuleData(
-                id = rule.id(),
-                instanceId = instanceId,
-                protocol = if (rule.protocol() == Protocol.UDP) PortProtocolValue.UDP else PortProtocolValue.TCP,
-                hostPort = rule.hostPort().toLong(),
-                guestPort = rule.guestPort().toLong(),
-                description = rule.description(),
-                statusLabel = statusLabel,
-                enabled = applied,
-                canToggle = engine != null && supported,
-            )
-        }
+        return manager.listRules().map { rule -> projectPortForwardRule(instanceId, rule, engine) }
     }
 
     override fun addPortForward(request: PortForwardMutationRequest): HostActionOutcome {
@@ -895,6 +916,7 @@ class AndroidWorkspaceHostPort(
         val filesPath = appContext.filesDir.toPath()
         val catalog = DistroCatalogRegistry.getInstance()
         val packagedQemu = CatalogPayloadFacts.installed(appContext)
+        val hostPageSize = hostPageSizeBytes().toInt()
         val qemuProj = try {
             DistroCreatabilityProjection.project(
                 strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
@@ -904,22 +926,47 @@ class AndroidWorkspaceHostPort(
         } catch (_: Exception) {
             emptyMap()
         }
-        val umlProj = if (!BuildConfig.IS_ISOLATED_QA_BUILD) emptyMap() else try {
-            DistroCreatabilityProjection.project(
-                strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
-                filesDir = filesPath,
-                catalog = catalog,
-            ).associateBy { it.distroId }
-        } catch (_: Exception) {
+        val umlFastProj = if (umlProfiles.hostRestriction() != null || !fastCreationEnabled) {
             emptyMap()
+        } else {
+            try {
+                DistroCreatabilityProjection.project(
+                    strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                    filesDir = filesPath,
+                    catalog = catalog,
+                    kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+                    hostPageSizeBytes = hostPageSize,
+                    publicUmlProfileAllowed = fastCreationEnabled,
+                ).associateBy { it.distroId }
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
+        val umlFullProj = if (umlProfiles.hostRestriction() != null || !umlProfiles.full()) {
+            emptyMap()
+        } else {
+            try {
+                DistroCreatabilityProjection.project(
+                    strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                    filesDir = filesPath,
+                    catalog = catalog,
+                    kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                    hostPageSizeBytes = hostPageSize,
+                    publicUmlProfileAllowed = umlProfiles.full(),
+                ).associateBy { it.distroId }
+            } catch (_: Exception) {
+                emptyMap()
+            }
         }
 
-        return catalog.listAll().map { manifest ->
+        val standardEntries = catalog.listAll().map { manifest ->
             val id = manifest.id()
             val brand = Oe3DistroIcons.brandOf(id)?.displayName
                 ?: id.replaceFirstChar { it.uppercase() }
             val qStatus = qemuProj[id]
-            val uStatus = umlProj[id]
+            val uFullStatus = umlFullProj[id]
+            val uFastStatus = umlFastProj[id]
+            val uStatus = uFullStatus?.takeIf { it.creatable } ?: uFastStatus ?: uFullStatus
             val umlReady = uStatus?.verificationState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
             val qemuReady = qStatus?.verificationState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
             // This catalog row names the regular manifest. A UML kernel seed has
@@ -927,11 +974,15 @@ class AndroidWorkspaceHostPort(
             val localFile = if (qemuReady) filesPath.resolve("distro-inputs").resolve(manifest.rootfsFileName()) else null
             val localReady = qemuReady
             val options = CatalogPayloadFacts.options(
-                packagedQemu, qStatus?.creatable, BuildConfig.IS_ISOLATED_QA_BUILD && uStatus?.creatable == true,
+                packagedQemu,
+                qStatus?.creatable,
+                uStatus?.creatable == true,
             )
             // Mirror only the existing native QA candidate lookup, never run its on-device probe here.
-            val nativeQaReview = !options.configurable && CatalogPayloadFacts.qaReviewAllowed(
-                BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.UML_BUNDLED_FULL_PROFILE,
+            val nativeQaReview = !options.configurable && umlProfiles.hostRestriction() == null &&
+                StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false) &&
+                CatalogPayloadFacts.qaReviewAllowed(
+                BuildConfig.IS_ISOLATED_QA_BUILD, umlProfiles.full(),
             ) {
                 UmlDistroCapabilityCatalog.evaluate(id, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
                     .canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(id))
@@ -972,6 +1023,50 @@ class AndroidWorkspaceHostPort(
                 refusalReason = if (nativeQaReview) null else options.reason,
             )
         }
+        val alpineEntry = if (fastCreationEnabled) {
+            val alpineManifest = OfficialAlpineCatalog.alpineUmlFast()
+            val alpineStatus = umlFastProj["alpine"]
+            val alpineBundled = runCatching {
+                PackagedAssetStreams.openResource(appContext, alpineManifest.rootfsFileName())?.use { true } == true
+            }.getOrDefault(false)
+            val alpineCached = alpineBundled ||
+                alpineStatus?.verificationState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
+            val alpineCreatable = alpineStatus?.creatable == true
+            val alpineSummary = when {
+                alpineCreatable && alpineBundled ->
+                    "已内置离线 minirootfs，4 KB 设备可直接通过 UML 快速档创建（无需额外下载）。"
+                alpineCreatable && alpineCached ->
+                    "本地 Alpine minirootfs 已校验，可直接通过 UML 快速档创建。"
+                alpineCreatable ->
+                    "支持 4 KB 物理设备 UML 快速档（约 4 MB 精简根盘，向导确认后准备）。"
+                else ->
+                    umlProfiles.hostRestriction() ?: alpineStatus?.refusalReason
+                        ?: "Alpine UML 快速档当前仅开放 4 KB 物理设备。"
+            }
+            listOf(
+                DistroCatalogEntryData(
+                    id = alpineManifest.id(),
+                    displayName = Oe3DistroIcons.brandOf("alpine")?.displayName ?: "Alpine Linux",
+                    version = alpineManifest.version(),
+                    architecture = alpineManifest.architecture(),
+                    category = "lightweight",
+                    rootfsFileName = alpineManifest.rootfsFileName(),
+                    rootfsSizeBytes = alpineManifest.sizeBytes(),
+                    sha256Prefix = alpineManifest.sha256().take(8),
+                    supportsUml = alpineCreatable,
+                    supportsQemu = false,
+                    recommendedEngine = "",
+                    localAssetReady = alpineCached,
+                    localAssetPath = null,
+                    localAssetSummary = alpineSummary,
+                    creatable = alpineCreatable,
+                    refusalReason = if (alpineCreatable) null else alpineSummary,
+                ),
+            )
+        } else {
+            emptyList()
+        }
+        return standardEntries + alpineEntry
     }
 
 
@@ -1043,8 +1138,8 @@ class AndroidWorkspaceHostPort(
             ),
             GuestFeatureItemData(
                 profileId = "ssh-server",
-                title = "OpenSSH 服务与本机回环接入",
-                description = "通过硬件与连接页配置 127.0.0.1 端口转发，使用 Termux/PC SSH 客户端无缝接入。",
+                title = "OpenSSH 服务与局域网接入",
+                description = "本机应用使用 127.0.0.1 端口转发；其他设备请在「硬件与连接 → SSH」用公钥单独开启局域网接入。",
                 statusLabel = if (running) "会话在线" else "需启动实例",
                 available = target != null,
                 recommendedCommand = "sudo systemctl enable --now ssh || sudo service ssh start",
@@ -1093,14 +1188,14 @@ class AndroidWorkspaceHostPort(
             body = "仅凭 Android 版本无法判断可用性。pVM 编译默认关闭，需系统明确支持、具备授权且载荷匹配。开启后冷启动 QEMU，在「硬件」的 pVM 项查看编译桥状态和 distcc 示例。它不替代实例引擎，也不会让普通命令自动加速。",
         ),
         CompatSectionData(
-            title = "UML 快速档与 4 KB / 16 KB 页大小兼容性",
-            badge = "UML · 16 KB Gate",
-            body = "原生库的对齐检查不能代替真机验证。公开版暂不开放独立 UML 新建入口；请在「硬件」查看本机页大小与当前可用引擎。",
+            title = "UML 快速档 / 完整档与 4 KB / 16 KB 页大小分桶门禁",
+            badge = "UML · 4 KB / 16 KB",
+            body = "4 KB 物理设备已开放 Alpine 3.22.2 UML 快速档（内置离线根盘，约 2 秒冷启）以及内置完整档安装包上的 Debian 13 / Ubuntu 24.04 UML 完整档（默认仍使用 QEMU，可在向导手动切换）。16 KB 宿主页设备在完成物理真机矩阵前保持 fail-closed 回落 QEMU；请在「硬件」查看本机页大小与可用引擎。",
         ),
         CompatSectionData(
             title = "QEMU TCG 兼容引擎适用场景",
             badge = "QEMU TCG",
-            body = "公开版新建实例统一使用 QEMU TCG 兼容引擎，支持完整标准 Linux 引导链、容器与端口转发；配合本地离线 rootfs 缓存可避免重复下载。独立 UML 新建入口暂仅对隔离 QA 通道开放。",
+            body = "QEMU TCG 是跨 4 KB 与 16 KB 设备的通用默认引擎，完整支持全部官方发行版云镜像、标准引导链、容器与端口转发；配合本地离线 rootfs 缓存可避免重复下载。",
         ),
         CompatSectionData(
             title = "原生终端与图形桌面入口边界",
@@ -1242,29 +1337,55 @@ class AndroidWorkspaceHostPort(
         private const val MAX_LOG_LINES = 400
 
         /**
-         * Aligns workstation recommendation copy with the actual standalone creation gate:
-         * public builds gate standalone UML creation to isolated QA, so recommending UML
-         * on the home screen while the distro catalog only allows QEMU would mislead users.
+         * Aligns workstation recommendation copy with the per-page-size bucket admission gate:
+         * public builds keep QEMU as the honest default while disclosing available 4 KB UML opt-in
+         * profiles and keeping 16 KB hosts fail-closed on QEMU.
          */
         internal fun projectRecommendationSummary(
             isolatedQa: Boolean,
             umlFastBundled: Boolean,
-        ): Pair<String?, String?> =
-            if (isolatedQa && umlFastBundled) {
-                Pair(
+            umlFullBundled: Boolean = false,
+            hostPageSizeBytes: Long,
+            hostRestriction: String? = null,
+        ): Pair<String?, String?> {
+            val is4kHost = StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSizeBytes, false)
+            val qemuTitle = "当前环境推荐 · QEMU 兼容档"
+            return when {
+                hostRestriction != null -> Pair(qemuTitle, "$hostRestriction，请使用 QEMU 兼容引擎。")
+                isolatedQa && is4kHost && umlFastBundled -> Pair(
                     "当前环境推荐 · UML 快速档",
                     "隔离 QA 通道已内置轻量 UML 载荷，支持复用本地离线根盘镜像快速启动。",
                 )
-            } else {
-                Pair(
-                    "当前环境推荐 · QEMU 兼容档",
+                isolatedQa && is4kHost && umlFullBundled -> Pair(
+                    "当前环境推荐 · UML 完整档",
+                    "隔离 QA 通道已内置完整档 UML 内核，可测试 Debian / Ubuntu 的 systemd 等增强特性。",
+                )
+                !isolatedQa && is4kHost && umlFastBundled && umlFullBundled -> Pair(
+                    qemuTitle,
+                    "默认使用 QEMU 兼容引擎；4 KB 设备已在目录开放 Alpine UML 快速档与 Debian / Ubuntu UML 完整档可选。",
+                )
+                !isolatedQa && is4kHost && umlFastBundled -> Pair(
+                    qemuTitle,
+                    "默认使用 QEMU 兼容引擎；4 KB 设备已在目录开放 Alpine UML 快速档可选。",
+                )
+                !isolatedQa && is4kHost && umlFullBundled -> Pair(
+                    qemuTitle,
+                    "默认使用 QEMU 兼容引擎；4 KB 设备已在向导开放 Debian / Ubuntu UML 完整档可选。",
+                )
+                !is4kHost -> Pair(
+                    qemuTitle,
+                    "${umlPageSizeRestriction(hostPageSizeBytes)}；新建实例使用 QEMU 兼容引擎。",
+                )
+                else -> Pair(
+                    qemuTitle,
                     "可前往发行版目录创建 Linux 实例，或导入现有归档。",
                 )
             }
+        }
 
         /**
-         * Projects the hardware engine matrix honestly against both bundled payloads and
-         * the isolated-QA creation gate used by the distro catalog and native installer.
+         * Projects the hardware engine matrix honestly against bundled payloads, channel isolation,
+         * and the 4 KB / 16 KB host page-size admission buckets.
          */
         internal fun projectEngineCapabilities(
             isolatedQa: Boolean,
@@ -1272,10 +1393,15 @@ class AndroidWorkspaceHostPort(
             umlFullBundled: Boolean,
             pvmLabel: String,
             pvmDetail: String,
+            hostPageSizeBytes: Long,
+            hostRestriction: String? = null,
         ): EngineCapabilityProjection {
-            val umlFastCreatable = isolatedQa && umlFastBundled
-            val umlFullCreatable = isolatedQa && umlFullBundled
-            val qemuRecommended = !umlFastCreatable && !umlFullCreatable
+            val is4kHost = StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSizeBytes, false)
+            val umlFastAvailable = hostRestriction == null && umlFastBundled && is4kHost
+            val umlFullAvailable = hostRestriction == null && umlFullBundled && is4kHost
+            val umlFastRecommended = isolatedQa && umlFastAvailable
+            val umlFullRecommended = isolatedQa && !umlFastAvailable && umlFullAvailable
+            val qemuRecommended = !umlFastRecommended && !umlFullRecommended
 
             val qemuEntry = EngineCapabilityEntry(
                 engineId = "qemu",
@@ -1288,26 +1414,42 @@ class AndroidWorkspaceHostPort(
             val umlFastEntry = EngineCapabilityEntry(
                 engineId = "uml_fast",
                 title = "UML 快速档（用户态内核）",
-                available = umlFastCreatable,
-                recommended = umlFastCreatable,
+                available = umlFastAvailable,
+                recommended = umlFastRecommended,
                 statusLabel = when {
-                    umlFastCreatable -> "隔离通道可用"
-                    umlFastBundled -> "已内置载荷 · 暂限 QA 新建"
+                    umlFastAvailable && isolatedQa -> "隔离通道可用"
+                    umlFastAvailable -> "4 KB 设备可选"
+                    hostRestriction != null -> "宿主不兼容"
+                    umlFastBundled -> umlPageSizeBlockLabel(hostPageSizeBytes)
                     else -> "当前通道未打包"
                 },
                 detail = when {
-                    umlFastCreatable -> "无需 Root，可在隔离 QA 通道创建并复用已缓存的离线根盘。"
-                    umlFastBundled -> "已内置轻量 UML 载荷用于内部能力与既有显式实例兼容；公开版新建实例暂统一使用 QEMU 兼容引擎。"
+                    umlFastAvailable && isolatedQa -> "无需 Root，可在隔离 QA 通道创建并复用已缓存的离线根盘。"
+                    umlFastAvailable -> "无需 Root，可在发行版目录选择 Alpine 3.22.2 快速档，向导将检查根盘镜像。"
+                    hostRestriction != null -> "$hostRestriction；请使用 QEMU 兼容引擎。"
+                    umlFastBundled -> "${umlPageSizeRestriction(hostPageSizeBytes)}；请使用 QEMU 兼容引擎。"
                     else -> "当前构建通道未内置 UML Fast 载荷。"
                 },
             )
             val umlFullEntry = EngineCapabilityEntry(
                 engineId = "uml_full",
-                title = "UML 完整档（桌面/扩展内核）",
-                available = umlFullCreatable,
-                recommended = !umlFastCreatable && umlFullCreatable,
-                statusLabel = if (umlFullCreatable) "隔离通道可用" else "未启用",
-                detail = "面向隔离 QA 与增强访客特性测试的完整内核配置。",
+                title = "UML 完整档（SMP / systemd 扩展内核）",
+                available = umlFullAvailable,
+                recommended = umlFullRecommended,
+                statusLabel = when {
+                    umlFullAvailable && isolatedQa -> "隔离通道可用"
+                    umlFullAvailable -> "4 KB 设备可选"
+                    hostRestriction != null -> "宿主不兼容"
+                    umlFullBundled -> umlPageSizeBlockLabel(hostPageSizeBytes)
+                    else -> "当前通道未打包"
+                },
+                detail = when {
+                    umlFullAvailable && isolatedQa -> "面向隔离 QA 与增强访客特性测试的完整内核配置。"
+                    umlFullAvailable -> "支持 4 KB 物理设备上的 Debian 13 与 Ubuntu 24.04 原生 systemd，可在向导手动切换。"
+                    hostRestriction != null -> "$hostRestriction；请使用 QEMU 兼容引擎。"
+                    umlFullBundled -> "${umlPageSizeRestriction(hostPageSizeBytes)}；请使用 QEMU 兼容引擎。"
+                    else -> "当前构建通道未内置 UML 完整档载荷。"
+                },
             )
             val avfEntry = EngineCapabilityEntry(
                 engineId = "avf",
@@ -1326,13 +1468,13 @@ class AndroidWorkspaceHostPort(
                 listOf(umlFastEntry, umlFullEntry, qemuEntry, avfEntry)
             }
             val recommendedId = when {
-                umlFastCreatable -> "uml_fast"
-                umlFullCreatable -> "uml_full"
+                umlFastRecommended -> "uml_fast"
+                umlFullRecommended -> "uml_full"
                 else -> "qemu"
             }
             val recommendedLabel = when {
-                umlFastCreatable -> "UML 快速档"
-                umlFullCreatable -> "UML 完整档"
+                umlFastRecommended -> "UML 快速档"
+                umlFullRecommended -> "UML 完整档"
                 else -> "QEMU 兼容档"
             }
             return EngineCapabilityProjection(
@@ -1340,6 +1482,48 @@ class AndroidWorkspaceHostPort(
                 recommendedEngineLabel = recommendedLabel,
                 engines = engines,
             )
+        }
+
+        /** An explicit UML archive never changes engines merely because this host lacks its profile. */
+        internal fun umlProfileBlocker(
+            kernelProfile: String?,
+            distroId: String,
+            profiles: StandaloneUmlPreflightProbe.InstalledProfiles,
+            hostPageSizeBytes: Long,
+        ): String? {
+            profiles.hostRestriction()?.let { return it }
+            if (!StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSizeBytes, false)) {
+                return umlPageSizeRestriction(hostPageSizeBytes)
+            }
+            val profile = when (kernelProfile?.trim()?.lowercase()) {
+                // Legacy explicit UML metadata is fast-only, just as in UmlBootPlanResolver.
+                null, "", "fast-up-arm64" -> {
+                    if (!profiles.fast()) return "当前安装包缺少 UML 快速档载荷"
+                    UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64
+                }
+                "full-smp-arm64" -> {
+                    if (!profiles.full()) return "当前安装包缺少 UML 完整档载荷"
+                    UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+                }
+                else -> return "当前版本无法识别此 UML 内核档位"
+            }
+            val distro = UmlDistroCapabilityCatalog.evaluate(distroId, profile)
+            if (!distro.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(distroId))) {
+                return "当前内核档位尚不支持此发行版"
+            }
+            return null
+        }
+
+        private fun umlPageSizeBlockLabel(bytes: Long): String = when {
+            bytes <= 0L -> "宿主页大小未知"
+            bytes == 16384L -> "待 16 KB 真机验证"
+            else -> "不支持此宿主页大小"
+        }
+
+        private fun umlPageSizeRestriction(bytes: Long): String = when {
+            bytes <= 0L -> "无法读取宿主页大小，暂不可用 UML"
+            bytes == 16384L -> "当前宿主为 16 KB 页，尚未通过 UML 真机验证"
+            else -> "UML 不支持当前宿主页大小（${bytes} B）"
         }
 
         private fun resolveEngineId(

@@ -67,6 +67,67 @@ def _init_fixture_repo(root: Path, runtime_sha: str, cert_sha: str) -> str:
     return lrs._run_git(root, ["rev-parse", "HEAD"])
 
 
+class UmlReleaseProfileTest(unittest.TestCase):
+    def test_full_release_requires_bound_sources_and_excludes_stray_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "fixture.apk"
+            entries = ("assets/uml-full-profile-v1.sha256", "lib/arm64-v8a/libuml_kernel_full.so",
+                       "lib/arm64-v8a/libuml_stub_full.so")
+            for count in range(4):
+                with self.subTest(count=count):
+                    with zipfile.ZipFile(apk, "w") as archive:
+                        for name in entries[:count]:
+                            archive.writestr(name, b"fixture")
+                    if count == 0:
+                        self.assertFalse(lrs._release_uml_profile(apk, None, False))
+                        with self.assertRaisesRegex(lrs.PolicyRefusal, "UML_PROFILE_MISMATCH"):
+                            lrs._release_uml_profile(apk, root, True)
+                    elif count < 3:
+                        with self.assertRaisesRegex(lrs.PolicyRefusal, "UML_PROFILE_INCOMPLETE"):
+                            lrs._release_uml_profile(apk, root, None)
+                    else:
+                        with self.assertRaisesRegex(lrs.PolicyRefusal, "UML_SOURCE_INPUTS_MISSING"):
+                            lrs._release_uml_profile(apk, None, None)
+                        with self.assertRaisesRegex(lrs.PolicyRefusal, "UML_PROFILE_MISMATCH"):
+                            lrs._release_uml_profile(apk, root, False)
+                        self.assertTrue(lrs._release_uml_profile(apk, root, True))
+
+    def test_signed_full_apk_binds_pins_and_both_source_gates_without_qa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / "fixture.apk"
+            kernel = root / "fixture-kernel.tar"
+            kernel.write_bytes(b"kernel")
+            with zipfile.ZipFile(apk, "w") as archive:
+                for name in ("assets/uml-full-profile-v1.sha256", "lib/arm64-v8a/libuml_kernel_full.so",
+                             "lib/arm64-v8a/libuml_stub_full.so"):
+                    archive.writestr(name, b"fixture")
+            calls = []
+
+            def fake_gate(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(lrs.subprocess, "run", side_effect=fake_gate), patch.object(
+                lrs, "source_status", return_value={"verified_archives": {}, "open_public_release_blockers": []},
+            ):
+                with self.assertRaisesRegex(lrs.PolicyRefusal, "UML_SOURCE_ARCHIVE_MISSING"):
+                    lrs.run_post_sign_verification(
+                        root, apk, kernel_source=kernel, upstream_dir=root, candidate_commit="a" * 40,
+                        version_name="0.7.0", out_dir=root, guest_agent_source_bundle=kernel,
+                    )
+            payload = next(cmd for cmd in calls if cmd[1].endswith("check_uml_payload.py"))
+            self.assertIn("--require-full-profile", payload)
+            self.assertIn("--pin-source", payload)
+            source_calls = [cmd for cmd in calls if cmd[1].endswith("uml_corresponding_source.py")]
+            self.assertEqual(["package", "verify-bundle"], [cmd[2] for cmd in source_calls])
+            for cmd in source_calls:
+                self.assertIn("--include-full-profile", cmd)
+                self.assertNotIn("--include-qa", cmd)
+            self.assertIn("--require-complete", source_calls[1])
+
+
 class _FakeTty(io.StringIO):
     def __init__(self, tty: bool) -> None:
         super().__init__()

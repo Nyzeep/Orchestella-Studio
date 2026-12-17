@@ -40,8 +40,15 @@ import java.util.regex.Pattern;
 public final class NetworkGatewayDaemon {
     /** Startup failed after spawning a process whose exit could not be verified. */
     static final class UnconfirmedStartCleanup extends IOException {
+        final Running unreleased;
+
         UnconfirmedStartCleanup(Throwable cause) {
+            this(cause, null);
+        }
+
+        UnconfirmedStartCleanup(Throwable cause, Running unreleased) {
             super("gateway-start-cleanup-unconfirmed", cause);
+            this.unreleased = unreleased;
         }
     }
 
@@ -53,6 +60,8 @@ public final class NetworkGatewayDaemon {
         private final File apiSocket;
         private final ForwardingEngine forwarding;
         private final GatewaySlotLease lease;
+        private final Path frameSocket;
+        private String frameIdentity;
         private final Object stopLock = new Object();
         private boolean stopConfirmed;
 
@@ -63,6 +72,11 @@ public final class NetworkGatewayDaemon {
 
         Running(String configPath, int tcpPort, Process process, String instanceId,
                 File apiSocket, ForwardingEngine forwarding, GatewaySlotLease lease) {
+            this(configPath, tcpPort, process, instanceId, apiSocket, forwarding, lease, null);
+        }
+
+        private Running(String configPath, int tcpPort, Process process, String instanceId,
+                File apiSocket, ForwardingEngine forwarding, GatewaySlotLease lease, Path frameSocket) {
             this.unixSocketPath = configPath;
             this.tcpPort = tcpPort;
             this.process = process;
@@ -70,6 +84,7 @@ public final class NetworkGatewayDaemon {
             this.apiSocket = apiSocket;
             this.forwarding = forwarding;
             this.lease = lease;
+            this.frameSocket = frameSocket;
         }
 
         @Override
@@ -97,6 +112,14 @@ public final class NetworkGatewayDaemon {
                 if (stopConfirmed) return true;
                 if (!terminateProcess(process, graceMs, FORCE_WAIT_MS)) return false;
                 try {
+                    if (frameSocket != null) {
+                        String identity = apiSocketIdentity(frameSocket);
+                        // The path was absent before spawn. Never unlink a replacement.
+                        if (identity != null && !identity.isEmpty()
+                                && (frameIdentity == null || identity.equals(frameIdentity))) {
+                            Files.deleteIfExists(frameSocket);
+                        }
+                    }
                     if (lease != null) {
                         lease.releaseAfterExit();
                     } else if (LIVE.get(instanceId) == this) {
@@ -189,12 +212,18 @@ public final class NetworkGatewayDaemon {
 
     /** Loads only explicit user rules; an empty store never creates an SSH listener. */
     public static Running start(Context context, String instanceId, File runtimeDirectory) throws IOException {
+        return start(context, instanceId, runtimeDirectory, null);
+    }
+
+    static Running start(Context context, String instanceId, File runtimeDirectory, Path frameSocket)
+            throws IOException {
         synchronized (START_LOCK) {
-            return startLocked(context, instanceId, runtimeDirectory);
+            return startLocked(context, instanceId, runtimeDirectory, frameSocket);
         }
     }
 
-    private static Running startLocked(Context context, String instanceId, File runtimeDirectory) throws IOException {
+    private static Running startLocked(Context context, String instanceId, File runtimeDirectory,
+            Path frameSocket) throws IOException {
         if (instanceId == null || !instanceId.matches("[A-Za-z0-9_-]{1,64}")) {
             throw new IOException("invalid gateway instance id");
         }
@@ -214,6 +243,10 @@ public final class NetworkGatewayDaemon {
         Path netApi = privateRoot.resolve("net-api");
         Files.createDirectories(netApi);
         chmod(netApi, 0700);
+        if (frameSocket != null && (!netApi.equals(frameSocket.getParent())
+                || apiSocketIdentity(frameSocket) != null)) {
+            throw new IOException("gateway frame socket unavailable");
+        }
         int launcherPid = android.os.Process.myPid();
         long launcherStartTicks = processStartTicks(launcherPid);
         GatewaySlotLease lease = GatewaySlotLease.acquire(privateRoot, instanceId,
@@ -234,7 +267,9 @@ public final class NetworkGatewayDaemon {
             Path config = runtimePath.resolve(GatewaySlotArbiter.configFileName(instanceId));
             List<PortForwardingRule> stored =
                     new FilePortForwardingStore(privateRoot.resolve("network")).loadRules(instanceId);
-            Files.write(config, configuration(port, api.toString(), stored).getBytes(StandardCharsets.UTF_8));
+            String yaml = configuration(port, api.toString(), stored,
+                    frameSocket == null ? null : frameSocket.toString());
+            Files.write(config, yaml.getBytes(StandardCharsets.UTF_8));
             chmod(config, 0600);
             List<String> command = List.of(NativeExecutableStore.ensure(context, "libgvproxy.so"),
                     "-config", config.toString());
@@ -244,7 +279,7 @@ public final class NetworkGatewayDaemon {
             ForwardingEngine engine = new ForwardingEngine(
                     (method, endpoint, body) -> unixRequest(apiSocket, peer, method, endpoint, body),
                     gateway::isAlive);
-            running = new Running(config.toString(), port, process, instanceId, apiSocket, engine, lease);
+            running = new Running(config.toString(), port, process, instanceId, apiSocket, engine, lease, frameSocket);
             drainGatewayOutput(process);
             awaitReady(running, stored);
             LIVE.put(instanceId, running);
@@ -253,16 +288,17 @@ public final class NetworkGatewayDaemon {
             if (running != null) {
                 if (!running.stop(0)) {
                     LIVE.put(instanceId, running);
-                    throw new UnconfirmedStartCleanup(failure);
+                    throw new UnconfirmedStartCleanup(failure, running);
                 }
             } else {
                 if (!terminateProcess(process, 0, FORCE_WAIT_MS)) {
                     if (process != null) {
-                        LIVE.put(instanceId, new Running(
+                        running = new Running(
                                 runtimePath.resolve(GatewaySlotArbiter.configFileName(instanceId)).toString(),
-                                port, process, instanceId, apiSocket, null, lease));
+                                port, process, instanceId, apiSocket, null, lease, frameSocket);
+                        LIVE.put(instanceId, running);
                     }
-                    throw new UnconfirmedStartCleanup(failure);
+                    throw new UnconfirmedStartCleanup(failure, running);
                 }
                 try {
                     lease.releaseAfterExit();
@@ -324,7 +360,14 @@ public final class NetworkGatewayDaemon {
                         ForwardingEngine engine = running.forwarding;
                         engine.refresh(); // GET /services/forwarder/all only; never consume the QEMU single-client listener.
                         stage = "qemu-listener";
-                        if (GatewaySlotLease.tcpListenerBound(running.tcpPort) && running.isAlive()) {
+                        boolean listening;
+                        if (running.frameSocket == null) {
+                            listening = GatewaySlotLease.tcpListenerBound(running.tcpPort);
+                        } else {
+                            running.frameIdentity = apiSocketIdentity(running.frameSocket);
+                            listening = running.frameIdentity != null && !running.frameIdentity.isEmpty();
+                        }
+                        if (listening && running.isAlive()) {
                             stage = "configured-forwards";
                             for (PortForwardingRule rule : stored) {
                                 if (isSupported(rule) && !engine.isApplied(rule)) {
@@ -382,12 +425,25 @@ public final class NetworkGatewayDaemon {
 
     /** gvproxy v0.9.0: top-level services, stack.forwards map of host endpoint to netstack guest endpoint. */
     static String configuration(int port, String apiPath, List<PortForwardingRule> rules) throws IOException {
+        return configuration(port, apiPath, rules, null);
+    }
+
+    static String configuration(int port, String apiPath, List<PortForwardingRule> rules, String frameSocket)
+            throws IOException {
         if (apiPath == null || !apiPath.startsWith("/") || apiPath.contains("\n") || apiPath.contains("\r")) {
             throw new IOException("invalid gateway API socket path");
         }
+        String endpoint = "tcp://127.0.0.1:" + port;
+        if (frameSocket != null) {
+            if (!frameSocket.startsWith("/") || frameSocket.getBytes(StandardCharsets.UTF_8).length > 100
+                    || !frameSocket.matches("[a-zA-Z0-9_/.-]+") || frameSocket.equals(apiPath)) {
+                throw new IOException("invalid gateway frame socket path");
+            }
+            endpoint = "unix://" + frameSocket;
+        }
         StringBuilder yaml = new StringBuilder("log-level: info\nservices: \"unix://")
                 .append(apiPath.replace("\\", "\\\\").replace("\"", "\\\"")).append("\"\n")
-                .append("interfaces:\n  qemu: \"tcp://127.0.0.1:").append(port).append("\"\n")
+                .append("interfaces:\n  qemu: \"").append(endpoint).append("\"\n")
                 .append("stack:\n  mtu: 1500\n  subnet: 192.168.127.0/24\n  gatewayIP: 192.168.127.1\n")
                 .append("  deviceIP: ").append(GUEST_IP).append("\n  hostIP: 192.168.127.254\n")
                 .append("  gatewayMacAddress: 5a:94:ef:e4:0c:dd\n  forwards:");

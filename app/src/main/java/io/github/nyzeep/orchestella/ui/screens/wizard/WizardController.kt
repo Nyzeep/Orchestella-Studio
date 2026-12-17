@@ -31,6 +31,8 @@ import io.github.nyzeep.orchestella.GuestFeatureSelections
 import io.github.nyzeep.orchestella.HostHardwareDetector
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
+import io.github.nyzeep.orchestella.PackagedAssetStreams
+import io.github.nyzeep.orchestella.UmlRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.MirrorSpeedTester
 import io.github.nyzeep.orchestella.R
@@ -52,6 +54,7 @@ import io.github.nyzeep.orchestella.runtime.contract.StorageContract
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
+import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
@@ -141,6 +144,14 @@ class WizardController internal constructor(
     private val hostProfile: HostHardwareProfile = HostHardwareDetector.detect(context)
     private val deviceFloorAssessment: DeviceCapabilityEvaluator.Assessment =
         assessDeviceFloor(context, hostProfile)
+    // The native selector can be opened from a QEMU distro as well as from Flutter.
+    // Don't advertise Alpine there just because the compile-time opt-in was set.
+    private val offerAlpine = umlFastProfileEnabled && StandaloneUmlPreflightProbe.installedProfiles(context).let {
+        it.hostRestriction() == null && it.fast() &&
+            StandaloneUmlPreflightProbe.allowsHostPageSize(
+                StandaloneUmlPreflightProbe.detectHostPageSizeBytes().toLong(), false,
+            )
+    }
 
     // ---------------- 事实（快照状态；下载回调线程可写） ----------------
 
@@ -260,6 +271,8 @@ class WizardController internal constructor(
         umlPreflight = if (model.isCreating) creationPreflight else umlPreflightFacts,
         promotionEvidence = UmlReleaseEvidenceCatalog.current(),
         isolatedQaFullProfileEnabled = isolatedQaFullProfileEnabled,
+        publicFullProfileEnabled = publicFullProfileEnabled,
+        umlFastProfileEnabled = offerAlpine || model.distroId == "alpine",
         distroCandidateValidationEnabled = StandaloneUmlPreflightProbe.isDistroValidationBuild(model.distroId),
         cpuCoresEdited = cpuCoresEdited,
         umlGpuCapability = umlGpuCapabilityFacts,
@@ -272,11 +285,12 @@ class WizardController internal constructor(
     /** 旧 spinner 的 onItemSelected：发行版切换 = 重建模型 + 草稿骑乘。 */
     override fun selectDistro(distroId: String) {
         if (model.isCreating || model.distroId == distroId) return
-        val manifest = DistroCatalogRegistry.getInstance().get(distroId)
+        val normalized = distroId.trim().lowercase(Locale.ROOT)
+        val manifest = baseManifestFor(normalized)
         val version = manifest?.version() ?: "latest"
         val previous = model
         model = InstanceCreationWizardModel(
-            distroId = distroId,
+            distroId = normalized,
             distroVersion = version,
             hardwareProfile = hostProfile,
             initialStep = previous.currentStep,
@@ -284,6 +298,9 @@ class WizardController internal constructor(
         // 凭据连续性：随机生成的密码不在草稿字段里（userConfig 由模型持有）。
         model.setUserConfig(previous.userConfig)
         WizardDraft.fromModel(previous).applyTo(model)
+        if (normalized == "alpine") {
+            model.selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        }
         probeStandaloneUmlPreflight()
         revalidateStorage()
         render(suggestRam = true)
@@ -509,7 +526,7 @@ class WizardController internal constructor(
         if (!model.canGoNext()) return
         when (model.currentStep) {
             InstanceCreationWizardModel.CreationStep.STEP_STORAGE -> {
-                WizardDistroCatalog.official.firstOrNull { it.id == model.distroId }
+                WizardDistroCatalog.all.firstOrNull { it.id == model.distroId }
                     ?.let { selectDistro(it.id) }
             }
             InstanceCreationWizardModel.CreationStep.STEP_HARDWARE -> {
@@ -578,7 +595,7 @@ class WizardController internal constructor(
             toast(it.notice)
             return
         }
-        if (!deviceFloorAssessment.canCreateFullLinuxInstance()) {
+        if (!deviceFloorAssessment.canCreateFullLinuxInstance() || state.value.deviceFloorRefusal != null) {
             toast(
                 state.value.deviceFloorRefusal
                     ?: deviceFloorAssessment.refusalReason()
@@ -728,6 +745,20 @@ class WizardController internal constructor(
                         UmlKernelAssets.sha256Hex(targetPath.toFile(), attempt::checkpoint)
                             .equals(manifest.sha256(), ignoreCase = true)
                 }
+                val bundledAlpineStaged = localRootfs == null && !alreadyStagedVerified &&
+                    manifest.id() == "alpine" && withContext(Dispatchers.IO) {
+                        val hasBundled = PackagedAssetStreams.openResource(context, manifest.rootfsFileName())
+                            ?.use { true } == true
+                        if (hasBundled) {
+                            WizardRootfsImport.stage(manifest, targetPath, attempt::checkpoint) {
+                                PackagedAssetStreams.openResource(context, manifest.rootfsFileName())
+                                    ?: throw java.io.FileNotFoundException("Bundled Alpine minirootfs unavailable")
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 attempt.checkpoint()
                 if (localRootfs != null) {
                     liveCreationStatus = CreationStatusFacts(
@@ -740,7 +771,7 @@ class WizardController internal constructor(
                                 ?: throw java.io.FileNotFoundException("Selected rootfs is no longer available")
                         }
                     }
-                } else if (!alreadyStagedVerified) {
+                } else if (!alreadyStagedVerified && !bundledAlpineStaged) {
                     liveCreationPhase = CreationPhase.Fetching
                     liveCreationStatus = CreationStatusFacts(
                         statusLine = context.getString(
@@ -776,7 +807,7 @@ class WizardController internal constructor(
                 liveCreationStatus = CreationStatusFacts(
                     statusLine = context.getString(R.string.wizard_provisioning_info),
                     progressPercent = null,
-                    speedEtaLine = if (alreadyStagedVerified) {
+                    speedEtaLine = if (alreadyStagedVerified || bundledAlpineStaged) {
                         context.getString(R.string.wizard_uses_verified_cache)
                     } else null,
                     mirrorLine = null,
@@ -955,7 +986,11 @@ class WizardController internal constructor(
             creationHardware
         }
         val kernelProfileId = strategyUi?.kernelProfileFor(strategyUi.selectedStrategy)
-        val createdInstance = if (stagedUml) {
+        // The wizard has already staged every UML archive in distro-inputs. Recheck its
+        // length and digest in place rather than rewriting the same 50–90 MB seed.
+        val createdInstance = if (
+            executionIdentity?.strategy()?.strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        ) {
             creator.createFromStagedArchive(
                 effectiveHardware,
                 model.userConfig,
@@ -1328,13 +1363,17 @@ class WizardController internal constructor(
         resolveEffectiveManifest(model.distroId, state.value.hardware.executionStrategy)
 
     private fun createInitialModel(distroId: String): InstanceCreationWizardModel {
-        val targetManifest = DistroCatalogRegistry.getInstance().get(distroId.lowercase())
+        val normalized = distroId.trim().lowercase(Locale.ROOT)
+        val targetManifest = baseManifestFor(normalized)
             ?: DistroCatalogRegistry.getInstance().get("ubuntu")
         return InstanceCreationWizardModel(
             distroId = targetManifest?.id() ?: "ubuntu",
             distroVersion = targetManifest?.version() ?: "24.04",
             hardwareProfile = hostProfile,
         ).apply {
+            if (targetManifest?.id() == "alpine") {
+                selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+            }
             if (StandaloneUmlPreflightProbe.isDistroValidationBuild(distroId)) {
                 WizardUmlRootVolumePolicy.defaultBytes(distroId)
                     ?.let { setCustomDiskSizeGb((it ushr 30).toInt()) }
@@ -1367,13 +1406,13 @@ class WizardController internal constructor(
      */
     private fun restoreFromDraft(draft: Map<String, String>) {
         try {
-            val versions = WizardDistroCatalog.official.mapNotNull { item ->
-                DistroCatalogRegistry.getInstance().get(item.id)?.let { item.id to it.version() }
+            val versions = WizardDistroCatalog.all.mapNotNull { item ->
+                baseManifestFor(item.id)?.let { item.id to it.version() }
             }.toMap()
             val modelDraft = draft - DRAFT_CPU_CORES_EDITED - DRAFT_RAM_EDITED - DRAFT_ID - DRAFT_DISK_TEXT
             model = InstanceCreationWizardModel.restoreDraft(modelDraft, hostProfile, versions) { id ->
                 DistroResourceRequirements.minimumBootRamMb(
-                    requireNotNull(DistroCatalogRegistry.getInstance().get(id)).sizeBytes(),
+                    requireNotNull(baseManifestFor(id)).sizeBytes(),
                 )
             }
             // Older drafts already contain a hardware allocation. Preserve it as an edit.
@@ -1415,6 +1454,27 @@ class WizardController internal constructor(
         private const val DRAFT_RAM_EDITED = "wizardRamEdited"
         private val isolatedQaFullProfileEnabled =
             BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
+        private val publicFullProfileEnabled =
+            !BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
+        private val umlFastProfileEnabled =
+            BuildConfig.UML_BUNDLED_FAST_PROFILE && BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED
+
+        /** Authoritative check for distro IDs accepted by the native creation wizard. */
+        @JvmStatic
+        fun isKnownWizardDistro(distroId: String?): Boolean {
+            if (distroId.isNullOrBlank()) return false
+            val normalized = distroId.trim().lowercase(Locale.ROOT)
+            if (DistroCatalogRegistry.getInstance().get(normalized)?.id() == distroId) {
+                return true
+            }
+            return distroId == "alpine" && umlFastProfileEnabled
+        }
+
+        private fun baseManifestFor(distroId: String): DistroManifest? {
+            val normalized = distroId.trim().lowercase(Locale.ROOT)
+            return DistroCatalogRegistry.getInstance().get(normalized)
+                ?: if (normalized == "alpine") OfficialAlpineCatalog.alpineUmlFast() else null
+        }
 
         /** Per-distro recommendation for the dashboard and catalog, using current wizard host facts. */
         suspend fun recommendExecutionStrategies(
@@ -1440,15 +1500,21 @@ class WizardController internal constructor(
                 avf = WizardAvfFacts(avfStatus, "", "", ""),
                 promotionEvidence = UmlReleaseEvidenceCatalog.current(),
                 isolatedQaFullProfileEnabled = isolatedQaFullProfileEnabled,
+                publicFullProfileEnabled = publicFullProfileEnabled,
+                umlFastProfileEnabled = umlFastProfileEnabled,
                 umlGpuCapability = umlGpuAssessment,
             )
             val preflights = mutableMapOf<String?, ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight>()
             distroIds.distinct().associateWith { id ->
-                val manifest = DistroCatalogRegistry.getInstance().get(id.trim().lowercase(Locale.ROOT))
+                val manifest = baseManifestFor(id)
                 if (manifest == null) {
                     WizardStrategyRecommendation(null, null, null, "发行版镜像清单不可用，暂无法建议执行策略。")
                 } else {
-                    val model = InstanceCreationWizardModel(manifest.id(), manifest.version(), host)
+                    val model = InstanceCreationWizardModel(manifest.id(), manifest.version(), host).apply {
+                        if (manifest.id() == "alpine") {
+                            selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+                        }
+                    }
                     val target = fullProfileProbeDistro(manifest.id())
                     val facts = hostFacts.copy(
                         inputs = inspectInputs(context, manifest.id()),
@@ -1467,8 +1533,33 @@ class WizardController internal constructor(
         } catch (_: Exception) { null }
 
         private fun inspectInputs(context: Context, id: String): Map<String, DistroCreatabilityProjection.VerificationState> {
-            val candidates = listOfNotNull(DistroCatalogRegistry.getInstance().get(id),
-                if (id == "ubuntu") OfficialUbuntuCatalog.ubuntuUmlFull() else UmlDistroCapabilityCatalog.rpmFullProfileManifest(id))
+            val normalized = id.trim().lowercase(Locale.ROOT)
+            if (normalized == "alpine") {
+                val alpine = OfficialAlpineCatalog.alpineUmlFast()
+                val bundled = runCatching {
+                    PackagedAssetStreams.openResource(context, alpine.rootfsFileName())?.use { true } == true
+                }.getOrDefault(false)
+                val state = if (bundled) {
+                    DistroCreatabilityProjection.VerificationState.VERIFIED_READY
+                } else {
+                    val staged = DistroCreatabilityProjection.verifyInputFile(
+                        context.filesDir.toPath().resolve("distro-inputs").resolve(alpine.rootfsFileName()),
+                        alpine.sizeBytes(),
+                        alpine.sha256(),
+                    )
+                    if (staged == DistroCreatabilityProjection.VerificationState.VERIFIED_READY) {
+                        staged
+                    } else {
+                        val ready = runCatching {
+                            UmlRootfsProvisioner.readiness(context.filesDir.toPath()).ready()
+                        }.getOrDefault(false)
+                        if (ready) DistroCreatabilityProjection.VerificationState.VERIFIED_READY else staged
+                    }
+                }
+                return mapOf(alpine.rootfsFileName() to state)
+            }
+            val candidates = listOfNotNull(DistroCatalogRegistry.getInstance().get(normalized),
+                if (normalized == "ubuntu") OfficialUbuntuCatalog.ubuntuUmlFull() else UmlDistroCapabilityCatalog.rpmFullProfileManifest(normalized))
             return candidates.distinctBy { it.rootfsFileName() }.associate { m ->
                 m.rootfsFileName() to DistroCreatabilityProjection.verifyInputFile(
                     context.filesDir.toPath().resolve("distro-inputs").resolve(m.rootfsFileName()), m.sizeBytes(), m.sha256())
@@ -1476,11 +1567,16 @@ class WizardController internal constructor(
         }
 
         private fun fullProfileProbeDistro(distroId: String): String? = distroId.takeIf {
-            isolatedQaFullProfileEnabled &&
-                UmlDistroCapabilityCatalog.evaluate(it, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
-                    .canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(it)) &&
-                !UmlDistroCapabilityCatalog.evaluate(it, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
-                    .isCreatable()
+            val fullBundled = isolatedQaFullProfileEnabled || publicFullProfileEnabled
+            if (!fullBundled) return@takeIf false
+            val fullVerdict = UmlDistroCapabilityCatalog.evaluate(it, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+            val eligible = if (isolatedQaFullProfileEnabled) {
+                fullVerdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(it))
+            } else {
+                fullVerdict.isCreatable()
+            }
+            eligible && !UmlDistroCapabilityCatalog.evaluate(it, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64)
+                .isCreatable()
         }
 
         private fun probeStandaloneUml(
@@ -1488,7 +1584,11 @@ class WizardController internal constructor(
             fullProfileDistro: String?,
         ): ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight {
             val probe = if (fullProfileDistro == null) {
-                StandaloneUmlPreflightProbe.forAndroid(context)
+                // Before creation the wizard may still import or download the pinned seed.
+                // First boot validates it again; an assembled volume does not need its seed.
+                StandaloneUmlPreflightProbe.forAndroid(
+                    context, UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64, "alpine", false,
+                )
             } else {
                 StandaloneUmlPreflightProbe.forAndroid(
                     context,
@@ -1509,20 +1609,12 @@ class WizardController internal constructor(
             activityManager?.getMemoryInfo(memoryInfo)
             val totalMem = memoryInfo.totalMem.takeIf { it > 0L }
                 ?: hostProfile.totalRamMb().toLong() * 1024L * 1024L
-            val emulator = Build.FINGERPRINT.startsWith("generic") ||
-                Build.FINGERPRINT.startsWith("unknown") ||
-                Build.MODEL.contains("google_sdk", ignoreCase = true) ||
-                Build.MODEL.contains("Emulator", ignoreCase = true) ||
-                Build.MANUFACTURER.contains("Genymotion", ignoreCase = true) ||
-                Build.BRAND.startsWith("generic") ||
-                Build.DEVICE.startsWith("generic") ||
-                "google_sdk" == Build.PRODUCT
             return DeviceCapabilityEvaluator.evaluate(
                 DeviceCapabilityEvaluator.DeviceProfile(
                     Build.VERSION.SDK_INT,
                     Build.SUPPORTED_ABIS.toList(),
                     totalMem,
-                    emulator,
+                    StandaloneUmlPreflightProbe.isEmulator(),
                 ),
             )
         }
@@ -1537,6 +1629,15 @@ class WizardController internal constructor(
             distroId: String,
             strategyUi: ExecutionStrategyUi?,
         ): DistroManifest? {
+            if (distroId.equals("alpine", ignoreCase = true)) {
+                return if (strategyUi == null ||
+                    strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                ) {
+                    OfficialAlpineCatalog.alpineUmlFast()
+                } else {
+                    null
+                }
+            }
             if (strategyUi != null &&
                 strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
                 strategyUi.umlSelectable &&

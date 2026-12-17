@@ -504,7 +504,7 @@ public class ModernTerminalView extends ScrollView {
         if (pasteConfirmationVisible) return false;
         boolean clipboardShortcut = TerminalInputConnection.isClipboardShortcut(event);
         TerminalInputConnection connection = ensureInputConnection();
-        if (connection != null && (!selecting || clipboardShortcut) && connection.sendKeyEvent(event)) {
+        if (connection != null && (!selecting || clipboardShortcut) && connection.dispatchViewKey(event)) {
             if (!clipboardShortcut && event.getAction() == KeyEvent.ACTION_DOWN) {
                 canvasGestures.resetTapSequence();
                 scrollToBottom();

@@ -64,7 +64,7 @@
 
 ## Features
 
-- **Real Linux Kernel Without Root**: Powered by bundled **QEMU 11.1.1 (TCG) + Linux 7.2.3**, giving each instance an isolated sparse `ext4` root volume, native `systemd`, and standard Linux package managers.
+- **Linux Kernels Without Root**: **QEMU 11.1.1 (TCG) + Linux 7.2.3** remains the default compatibility engine, with isolated sparse `ext4` root volumes. The next release is planned to add standalone UML options for eligible devices, as listed below.
 - **7 Official ARM64 Distributions**: Supports **Ubuntu 24.04 LTS, Debian 13, Fedora 43, Arch Linux ARM, openSUSE 15.6, AlmaLinux 9, and Rocky Linux 9.6** with automatic mirror speed probing/fallback, strict SHA-256 verification, and offline cache reuse.
 - **Verified Docker & Developer Workflows**: The guest Linux 7.2.3 kernel includes container bridge and `nftables` masquerading support; real-device runs on QEMU Debian 13 verified **Docker Engine** container execution, persistent volumes, local HTTP services, log inspection, and Git workflows, paired with an in-app Docker control card and one-tap toolchain commands.
 - **Native Multi-Session Terminal & Networking**: High-frame-rate native terminal view, mobile auxiliary key bar (`ESC` / `TAB` / `CTRL` / `ALT` / arrows), multi-session drawer, independent terminal palette, `127.0.0.1` loopback port forwarding, SSH profiles, and shared-directory editing.
@@ -78,15 +78,23 @@ flowchart LR
     A["Flutter Liquid-Glass Workstation<br/>(Workstation · Instances · Hardware · Distros · Settings)"] <-->|"Pigeon / MethodChannel"| B["Android Host Orchestrator<br/>(Lifecycle · Preflight · Keep-Alive · SAF Backup)"]
     B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(Public default path)"| C["Isolated ext4 Root Volume<br/>7 Distros · systemd · Docker"]
     B <-->|"PTY Multi-Session · Bridge · 127.0.0.1 Forward"| D["Native Terminal · SSH · Port Forwarding"]
-    B -.->|"Isolated QA validation"| E["ARM64 UML Dedicated Kernel / AVF pVM"]
+    B -.->|"Next release candidate: eligible 4 KB hosts"| E["ARM64 Standalone UML"]
+    B -.->|"Experimental probe"| F["AVF pVM"]
 ```
 
-| Execution Path | `v0.7.0` Public Status | Notes |
+> This table includes the proposed scope of the next release. The download below still points to `v0.7.0`, which does not offer standalone UML instance creation.
+
+| Execution Path | Next Release Candidate | Notes |
 | --- | --- | --- |
-| **QEMU / TCG (Linux 7.2.3)** | **Recommended · Public** | Unified engine for all newly created instances in the public release, supporting 7 distributions, native `systemd`, port forwarding, and Docker deployments. |
-| **ARM64 UML Dedicated Kernel** | **Not Yet Public (Isolated QA)** | Validated on physical 4 KB ARM64 Android QA builds across Debian, Ubuntu, Alpine, Arch, AlmaLinux, Rocky, and Docker. The public APK bundles the lightweight fast-profile payload with full corresponding source archives, while standalone UML creation stays gated pending physical 16 KB host-page validation. |
+| **QEMU / TCG (Linux 7.2.3)** | **Default compatibility engine** | QEMU remains the default for distributions offered on both engines. Existing instances do not switch engines automatically. The verified Docker baseline is Debian 13 on QEMU. |
+| **ARM64 UML Fast** | **Alpine; one vCPU** | Available only after preflight passes on a physical ARM64 device with **4 KB host pages** and Android 11 (API 30) or later. This Alpine catalog entry has no interchangeable QEMU root filesystem and cannot be created on ineligible devices. |
+| **ARM64 UML Full** | **Debian 13 / Ubuntu 24.04 LTS; SMP** | Requires the same 4 KB ARM64 hardware and Android 11+. This scope covers terminal use, signed package sources, and basic networking. Standalone UML stays unavailable on 16 KB or unknown host page sizes, and this scope excludes managed Docker, a graphical desktop, and GPU acceleration under UML. |
 | **AVF / pVM Acceleration** | **Experimental Probe** | Probed honestly at runtime based on actual device/system support; disabled by default and never replaces the primary instance engine. |
-| **Desktop Display & GPU** | **Under Validation** | Wayland desktop (`labwc`) and Vulkan / Zink / VirGL fallback tiers are validated in isolated channels; public builds remain terminal-first by default. |
+| **Desktop Display & GPU** | **Isolated testing** | Public UML desktop access and GPU acceleration are outside this release scope. |
+
+### LAN SSH (next release candidate)
+
+General host port forwarding still binds only to `127.0.0.1`. LAN SSH is a separate feature, off by default. Confirm it for a running instance and use it only on the same private IPv4 subnet over trusted Wi-Fi or Ethernet. The guest needs OpenSSH server and a regular Linux account. If the server is missing in Debian or Ubuntu, install `openssh-server` from the distribution's official package sources in the guest terminal. Use Ed25519 public-key authentication: give the app only the `.pub` file, keep the private key on the client, and check the host fingerprint shown by the app. Closing access, switching networks, or stopping the instance revokes the session. It does not reopen automatically on boot. Public internet access, password or root login, and general LAN port forwarding are outside this feature's scope.
 
 ## Installation and Verification
 
@@ -113,7 +121,7 @@ cd Orchestella-Studio
 
 ## Roadmap
 
-- **Open Standalone ARM64 UML Creation**: Complete physical 16 KB Android host-page validation and promotion sign-off, then gradually unlock standalone UML fast/full profiles for public users.
+- **Expand ARM64 UML Eligibility**: Test physical Android devices with 16 KB host pages and additional device models separately before widening access.
 - **Richer Container & Developer Workflows**: Further refine Docker / Podman guest deployment, dev-environment presets, mirror selection, and local editor integration.
 - **Desktop & GPU Acceleration**: Stabilize the Wayland (`labwc`) desktop and Vulkan / Zink / VirGL acceleration pipeline for broader public availability.
 - **AVF / pVM Hardware Virtualization**: Continue expanding support for Android Virtualization Framework capable devices and accelerator lanes.

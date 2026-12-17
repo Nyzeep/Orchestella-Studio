@@ -78,17 +78,23 @@ if mount -t ext4 "$ROOT_DEVICE" /newroot 2>/dev/null; then
         fail switch-root
     elif grep -Fqx 'provisioning_version=1' /newroot/var/lib/droidlayer/provisioned-v1 2>/dev/null; then
         log 'DROIDLAYER_ROOT_VOLUME_RESTART version=1 runtime=unverified'
+        restart_input=""
         if [ -f /opt/droidlayer/embedded-input/.active ]; then
-            stage_pending_guest_credentials /newroot /opt/droidlayer/embedded-input
-            stage_guest_package_repositories /newroot /opt/droidlayer/embedded-input
+            restart_input=/opt/droidlayer/embedded-input
         else
             restart_input_tag="$(kernel_argument droidlayer.input_tag || true)"
             case "$restart_input_tag" in ''|*[!A-Za-z0-9._-]*) fail invalid-input-tag ;; esac
             mkdir -p /run/droidlayer-input
             if mount -t 9p -o trans=virtio,version=9p2000.L,ro "$restart_input_tag" /run/droidlayer-input 2>/dev/null; then
-                stage_pending_guest_credentials /newroot /run/droidlayer-input
-                stage_guest_package_repositories /newroot /run/droidlayer-input
+                restart_input=/run/droidlayer-input
             fi
+        fi
+        if [ -n "$restart_input" ]; then
+            refresh_guest_bridge_credential /newroot "$restart_input" || fail restart-bridge-credential
+            stage_pending_guest_credentials /newroot "$restart_input"
+            stage_guest_package_repositories /newroot "$restart_input"
+        else
+            log 'ORCHESTELLA_GUEST_BRIDGE status=unchanged reason=boot-input-unavailable'
         fi
         boot_guest_root
         fail switch-root

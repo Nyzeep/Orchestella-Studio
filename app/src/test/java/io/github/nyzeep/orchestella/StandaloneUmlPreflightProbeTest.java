@@ -26,6 +26,64 @@ public final class StandaloneUmlPreflightProbeTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void umlApiFloorDoesNotChangeQemuCompatibility() {
+        for (int api : new int[] {26, 27, 28, 29}) {
+            assertTrue(StandaloneUmlPreflightProbe.hostRestriction(api, true).contains("API 30"));
+            var device = new io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator.DeviceProfile(
+                    api, java.util.List.of("arm64-v8a"), 4L << 30, false);
+            assertTrue(io.github.nyzeep.orchestella.runtime.capability.DeviceCapabilityEvaluator
+                    .evaluate(device).canCreateFullLinuxInstance());
+        }
+        assertEquals(null, StandaloneUmlPreflightProbe.hostRestriction(30, true));
+        assertEquals(null, StandaloneUmlPreflightProbe.hostRestriction(36, true));
+        assertTrue(StandaloneUmlPreflightProbe.hostRestriction(30, false).contains("物理设备"));
+    }
+
+    @Test
+    public void installedProfilesRequireEachProfilePairAndBothNetworkHelpers() {
+        var intact = StandaloneUmlPreflightProbe.installedProfiles(null, true, true, name -> true);
+        assertTrue(intact.fast() && intact.full());
+        var fastOnly = StandaloneUmlPreflightProbe.installedProfiles(
+                null, true, true, name -> !name.equals("libuml_stub_full.so"));
+        assertTrue(fastOnly.fast());
+        assertFalse(fastOnly.full());
+        var fullOnly = StandaloneUmlPreflightProbe.installedProfiles(
+                null, false, true, name -> true);
+        assertFalse(fullOnly.fast());
+        assertTrue(fullOnly.full());
+        for (String helper : java.util.List.of("libuml_net.so", "libuml_passt.so")) {
+            var broken = StandaloneUmlPreflightProbe.installedProfiles(
+                    null, true, true, name -> !name.equals(helper));
+            assertFalse(broken.fast() || broken.full());
+        }
+    }
+
+    @Test
+    public void hostPageProbeDoesNotInvent4kWhenSysconfFails() {
+        assertEquals(-1, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> {
+            throw new IllegalStateException("sysconf failure");
+        }));
+        assertEquals(-1, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> 0L));
+        assertEquals(-1, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> -1L));
+        assertEquals(-1, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> (long) Integer.MAX_VALUE + 1L));
+        assertEquals(2048, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> 2048L));
+        assertEquals(4096, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> 4096L));
+        assertEquals(16384, StandaloneUmlPreflightProbe.detectHostPageSizeBytes(() -> 16384L));
+    }
+
+    @Test
+    public void only4kCanBePublicAnd16kCanBeIsolatedValidationOnly() {
+        assertTrue(StandaloneUmlPreflightProbe.allowsHostPageSize(4096L, false));
+        assertTrue(StandaloneUmlPreflightProbe.allowsHostPageSize(4096L, true));
+        assertFalse(StandaloneUmlPreflightProbe.allowsHostPageSize(16384L, false));
+        assertTrue(StandaloneUmlPreflightProbe.allowsHostPageSize(16384L, true));
+        for (long size : new long[] {-1L, 0L, 2048L, 8192L, 65536L}) {
+            assertFalse(StandaloneUmlPreflightProbe.allowsHostPageSize(size, false));
+            assertFalse(StandaloneUmlPreflightProbe.allowsHostPageSize(size, true));
+        }
+    }
+
+    @Test
     public void onlyEachDistrosDedicatedQaPackageAllowsCandidateValidation() {
         String rpmQa = "io.github.nyzeep.orchestella.qa.w0208";
         String archQa = "io.github.nyzeep.orchestella.qa.w0207";
@@ -285,7 +343,34 @@ public final class StandaloneUmlPreflightProbeTest {
     }
 
     @Test
-    public void fullProfilePreflightRefusesOutsideIsolatedQaChannel() throws IOException {
+    public void publicFastProfileRequiresVerifiedPairAndSeedOnlyOnFirstBoot() throws IOException {
+        File libs = tmp.newFolder("fast-public");
+        File kernel = new File(libs, "libuml_kernel.so");
+        File stub = new File(libs, "libuml_stub.so");
+        Files.write(kernel.toPath(), "fast-k".getBytes(StandardCharsets.UTF_8));
+        Files.write(stub.toPath(), "fast-s".getBytes(StandardCharsets.UTF_8));
+        assertTrue(kernel.setExecutable(true));
+        assertTrue(stub.setExecutable(true));
+        var pins = Map.of(kernel.getName(), UmlKernelAssets.sha256Hex(kernel),
+                stub.getName(), UmlKernelAssets.sha256Hex(stub));
+        var fast = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64;
+        assertEquals(ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        fast, "alpine", 4096, libs, pins, pins, false, false, false).status());
+        assertEquals(ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        fast, "alpine", 4096, libs, pins, pins, false, true, false).status());
+        assertEquals(ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        fast, "alpine", 16384, libs, pins, pins, true, true, false).status());
+        Files.write(kernel.toPath(), "tampered".getBytes(StandardCharsets.UTF_8));
+        assertEquals(ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        fast, "alpine", 4096, libs, pins, pins, true, true, false).status());
+    }
+
+    @Test
+    public void fullProfilePreflightAllowsVerified4kPublicAndRefuses16kOrQaCandidates() throws IOException {
         File libDir = tmp.newFolder("preflight-non-qa");
         File fullKernel = new File(libDir, "libuml_kernel_full.so");
         File fullStub = new File(libDir, "libuml_stub_full.so");
@@ -297,7 +382,8 @@ public final class StandaloneUmlPreflightProbeTest {
                 "libuml_kernel_full.so", UmlKernelAssets.sha256Hex(fullKernel),
                 "libuml_stub_full.so", UmlKernelAssets.sha256Hex(fullStub));
 
-        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight result =
+        // 1. 4 KB public build admits verified CREATABLE Debian 13 full-profile.
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight public4kDebian =
                 StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
                         UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
                         "debian",
@@ -309,9 +395,42 @@ public final class StandaloneUmlPreflightProbeTest {
                         false,
                         false);
         assertEquals(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                public4kDebian.status());
+
+        // 2. 16 KB public build remains fail-closed even for verified distros.
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight public16kDebian =
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        "debian",
+                        16384,
+                        libDir,
+                        pins,
+                        pins,
+                        true,
+                        false,
+                        false);
+        assertEquals(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
+                public16kDebian.status());
+        assertTrue(public16kDebian.detail().contains("16 KB"));
+
+        // 3. QA_CANDIDATE distros (e.g. arch) remain restricted to isolated QA even on 4 KB.
+        ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight public4kArch =
+                StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        "arch",
+                        4096,
+                        libDir,
+                        pins,
+                        pins,
+                        true,
+                        false,
+                        false);
+        assertEquals(
                 ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
-                result.status());
-        assertTrue(result.detail().contains("QA"));
+                public4kArch.status());
+        assertTrue(public4kArch.detail().contains("QA"));
     }
 
     @Test

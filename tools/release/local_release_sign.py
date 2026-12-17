@@ -38,6 +38,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+import check_uml_payload
 import runtime_sources
 
 EXIT_OK = 0
@@ -716,6 +717,25 @@ def cleanup_staged_files(paths: Sequence[Path]) -> None:
             pass
 
 
+def _release_uml_profile(
+    apk_path: Path, upstream_dir: Path | None, expected_full_profile: bool | None,
+) -> bool:
+    """Select the source scope from shipped bytes, not the manifest alone."""
+    entries = [check_uml_payload.FULL_MANIFEST_ENTRY] + [
+        check_uml_payload.LIB_DIR + name for name in check_uml_payload.REQUIRED_FULL_NAMES
+    ]
+    with zipfile.ZipFile(apk_path) as archive:
+        names = archive.namelist()
+    full_profile = any(entry in names for entry in entries)
+    if full_profile and any(names.count(entry) != 1 for entry in entries):
+        raise PolicyRefusal("UML_PROFILE_INCOMPLETE", "Expected one full kernel, stub and accounting manifest.")
+    if expected_full_profile is not None and full_profile != expected_full_profile:
+        raise PolicyRefusal("UML_PROFILE_MISMATCH", "APK profile differs from the approved runtime inputs.")
+    if full_profile and (upstream_dir is None or not upstream_dir.is_dir()):
+        raise PolicyRefusal("UML_SOURCE_INPUTS_MISSING", "A full UML release requires --upstream-dir.")
+    return full_profile
+
+
 def run_post_sign_verification(
     repo_root: Path,
     apk_path: Path,
@@ -726,6 +746,7 @@ def run_post_sign_verification(
     version_name: str,
     out_dir: Path,
     guest_agent_source_bundle: Path | None = None,
+    expected_full_profile: bool | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     py = sys.executable
@@ -756,14 +777,21 @@ def run_post_sign_verification(
         "repack_pvm_payload_verify_aligned",
         [py, "tools/release/repack_pvm_payload.py", "--verify-aligned", "--apk", str(apk_path)],
     )
+    uml_payload_cmd = [
+        py, "tools/release/check_uml_payload.py",
+        "--apk", str(apk_path),
+        "--fullpkg",
+        "--require-release-attribution-closed",
+    ]
+    full_profile = _release_uml_profile(apk_path, upstream_dir, expected_full_profile)
+    if full_profile:
+        uml_payload_cmd.extend([
+            "--require-full-profile", "--pin-source",
+            str(repo_root / "app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java"),
+        ])
     _run_gate(
         "check_uml_payload_fullpkg",
-        [
-            py, "tools/release/check_uml_payload.py",
-            "--apk", str(apk_path),
-            "--fullpkg",
-            "--require-release-attribution-closed",
-        ],
+        uml_payload_cmd,
     )
     _run_gate(
         "check_runtime_payload_with_kernel_source",
@@ -817,10 +845,11 @@ def run_post_sign_verification(
     uml_source_tar: Path | None = None
     if upstream_dir is not None and upstream_dir.is_dir():
         uml_source_tar = out_dir / "UML-corresponding-source.tar.gz"
+        scope_flags = ["--include-full-profile"] if full_profile else []
         _run_gate(
             "uml_corresponding_source_package",
             [
-                py, "tools/release/uml_corresponding_source.py", "package",
+                py, "tools/release/uml_corresponding_source.py", "package", *scope_flags,
                 "--revision", candidate_commit,
                 "--upstream-dir", str(upstream_dir),
                 "--out-tar", str(uml_source_tar),
@@ -829,12 +858,15 @@ def run_post_sign_verification(
         _run_gate(
             "uml_corresponding_source_verify",
             [
-                py, "tools/release/uml_corresponding_source.py", "verify-bundle",
+                py, "tools/release/uml_corresponding_source.py", "verify-bundle", *scope_flags,
                 "--tar", str(uml_source_tar),
                 "--revision", candidate_commit,
                 "--require-complete",
             ],
         )
+
+        if not uml_source_tar.is_file() or not uml_source_tar.stat().st_size:
+            raise PolicyRefusal("UML_SOURCE_ARCHIVE_MISSING", "Verified UML source archive is missing or empty.")
 
     final_apk_name = f"Orchestella-Studio-v{version_name}-release.apk"
     final_apk = out_dir / final_apk_name
@@ -941,6 +973,11 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             f"-Porchestella.uml.netHelperDir={runtime_dir / 'netfwd'}",
             f"-Porchestella.fastlane.payloadLibDir={runtime_dir / 'pvm-payload'}",
             f"-Porchestella.pvmCompiler.libDir={runtime_dir / 'pvm-compiler'}",
+            *(
+                [f"-Porchestella.uml.fullProfileDir={runtime_dir / 'full-profile'}"]
+                if (runtime_dir / "full-profile").is_dir()
+                else []
+            ),
             "--no-daemon",
             "--stacktrace",
         ]
@@ -961,6 +998,7 @@ def _cmd_sign(args: argparse.Namespace) -> int:
             version_name=str(manifest["version_name"]),
             out_dir=out_dir,
             guest_agent_source_bundle=args.guest_agent_source_bundle,
+            expected_full_profile=(runtime_dir / "full-profile").is_dir(),
         )
         if verification["verified_source_archives"] != manifest["corresponding_source_status"]["verified_archives"]:
             raise PolicyRefusal("SOURCE_SET_CHANGED", "Source attachments changed during signing.")

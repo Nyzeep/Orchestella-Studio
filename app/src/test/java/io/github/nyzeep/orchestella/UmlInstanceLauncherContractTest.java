@@ -113,7 +113,7 @@ public final class UmlInstanceLauncherContractTest {
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
 
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         InstanceLifecycle.Instance alpine = qaEntry.ensureEphemeralAlpineInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(alpine.id());
@@ -446,7 +446,7 @@ public final class UmlInstanceLauncherContractTest {
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
 
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         InstanceLifecycle.Instance alpine = qaEntry.ensureEphemeralAlpineInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(alpine.id());
@@ -738,7 +738,7 @@ public final class UmlInstanceLauncherContractTest {
         // Even with a USER_MODE_KERNEL instance metadata entry on disk, isolatedQaEnabled=false refuses launch.
         Path umlVol = root.resolve("uml.raw");
         Files.createFile(umlVol);
-        InstanceLifecycle.Instance umlInstance = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance umlInstance = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensureEphemeralAlpineInstance(store, controller, root.resolve("qa-roots"));
         cleanupInstanceIds.add(umlInstance.id());
 
@@ -800,7 +800,7 @@ public final class UmlInstanceLauncherContractTest {
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
 
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         // Debian 13 & Arch are refused on FAST_UP_ARM64 before touching disk.
         try {
             qaEntry.ensurePersistentAlpineInstance(
@@ -1541,7 +1541,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
 
         InstanceLifecycle.Instance debian = qaEntry.ensurePersistentDebianInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
@@ -1711,7 +1711,7 @@ public final class UmlInstanceLauncherContractTest {
         InstanceLifecycle.FileStore store =
                 new InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"));
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
         Path volume = debian.rootVolume();
@@ -1826,7 +1826,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
 
@@ -1946,7 +1946,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
 
@@ -2030,7 +2030,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
         writeMinimalExt4Header(debian.rootVolume());
@@ -2114,7 +2114,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
 
@@ -2225,7 +2225,7 @@ public final class UmlInstanceLauncherContractTest {
         // 6. Persisted non-UML strategy cannot be launched through UmlInstanceLauncher.
         Path swVol = filesDir.toPath().resolve("sw-vol.raw");
         writeMinimalExt4Header(swVol);
-        InstanceLifecycle.Instance swInstance = new IsolatedQaExecutionEntry(() -> true).createInstance(
+        InstanceLifecycle.Instance swInstance = new IsolatedQaExecutionEntry(() -> true, () -> 4096).createInstance(
                 controller,
                 new InstanceLifecycle.DistroReference("alpine", "3.24.1"),
                 swVol,
@@ -2275,7 +2275,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
         writeMinimalExt4Header(debian.rootVolume());
@@ -2363,14 +2363,38 @@ public final class UmlInstanceLauncherContractTest {
                 () -> true,
                 () -> true);
 
+        // 16 KB non-QA host refuses via coordinator without QEMU fallback or disk mutation.
         InstanceLaunchCoordinator.LaunchOutcome coordinatorOutcome = nonQaCoordinator.launch(provisioned);
         assertTrue(coordinatorOutcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
         Throwable failure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) coordinatorOutcome).getFailure();
-        assertTrue("expected ExecutionPolicyRefusalException, got " + failure,
-                failure instanceof ExecutionPolicyContract.ExecutionPolicyRefusalException);
-        ExecutionPolicyContract.ExecutionPolicyRefusalException refusal =
-                (ExecutionPolicyContract.ExecutionPolicyRefusalException) failure;
-        assertEquals(ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED, refusal.verdict().code());
+        assertTrue("expected UmlLaunchAdmissionException, got " + failure,
+                failure instanceof UmlInstanceLauncher.UmlLaunchAdmissionException);
+        UmlInstanceLauncher.UmlLaunchAdmissionException refusal =
+                (UmlInstanceLauncher.UmlLaunchAdmissionException) failure;
+        assertEquals(UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, refusal.bootPlan().refusalCode());
+        assertFalse(qemuCalled.get());
+
+        // 1b. QA_CANDIDATE distro (e.g. arch) is refused at coordinator gate with PROMOTION_GATE_LOCKED even on 4 KB.
+        Path archVol = filesDir.toPath().resolve("qa-uml-roots").resolve("arch-qa-candidate.raw");
+        writeMinimalExt4Header(archVol);
+        InstanceLifecycle.Instance archCandidate = controller.create(
+                new InstanceLifecycle.DistroReference("arch", "rolling"),
+                archVol,
+                provisioned.hardwareConfig(),
+                new InstanceUserConfig(InstanceUserConfig.DEFAULT_ROOT_USER, "orchestellaqa", false, "qa-uml-arch"),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE),
+                "full-smp-arm64");
+        cleanupInstanceIds.add(archCandidate.id());
+        InstanceLaunchCoordinator.LaunchOutcome archOutcome = nonQaCoordinator.launch(archCandidate);
+        assertTrue(archOutcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
+        Throwable archFailure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) archOutcome).getFailure();
+        assertTrue("expected ExecutionPolicyRefusalException for QA candidate, got " + archFailure,
+                archFailure instanceof ExecutionPolicyContract.ExecutionPolicyRefusalException);
+        assertEquals(
+                ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED,
+                ((ExecutionPolicyContract.ExecutionPolicyRefusalException) archFailure).verdict().code());
         assertFalse(qemuCalled.get());
         assertTrue(diagnostics.stream().anyMatch(d -> d.preflightVerdict().isRefused()));
 
@@ -2406,7 +2430,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true)
+        InstanceLifecycle.Instance debian = new IsolatedQaExecutionEntry(() -> true, () -> 4096)
                 .ensurePersistentDebianInstance(store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(debian.id());
         writeMinimalExt4Header(debian.rootVolume());
@@ -2543,7 +2567,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir1 = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store1 = new InstanceLifecycle.FileStore(storeDir1);
         InstanceLifecycle.Controller controller1 = new InstanceLifecycle.Controller(store1, FIXED_CLOCK);
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
 
         InstanceLifecycle.Instance created = qaEntry.ensurePersistentDebianInstance(
                 store1, controller1, filesDir.toPath().resolve("qa-uml-roots"));
@@ -2767,8 +2791,12 @@ public final class UmlInstanceLauncherContractTest {
                 () -> true);
         InstanceLaunchCoordinator.LaunchOutcome nonQaOutcome = nonQaCoord.launch(store2.load(imported.id()));
         assertTrue(nonQaOutcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
-        assertTrue(((InstanceLaunchCoordinator.LaunchOutcome.Failed) nonQaOutcome).getFailure()
-                instanceof ExecutionPolicyContract.ExecutionPolicyRefusalException);
+        Throwable nonQaFailure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) nonQaOutcome).getFailure();
+        assertTrue("expected UmlLaunchAdmissionException on 16 KB non-QA host, got " + nonQaFailure,
+                nonQaFailure instanceof UmlInstanceLauncher.UmlLaunchAdmissionException);
+        assertEquals(
+                UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED,
+                ((UmlInstanceLauncher.UmlLaunchAdmissionException) nonQaFailure).bootPlan().refusalCode());
     }
 
     private static void writeExecutablePayload(Path path, String contents) throws IOException {
@@ -2923,7 +2951,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         InstanceLifecycle.Instance ubuntu = qaEntry.ensurePersistentUbuntuInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(ubuntu.id());
@@ -3084,7 +3112,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         InstanceLifecycle.Instance ubuntu = qaEntry.ensurePersistentUbuntuInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(ubuntu.id());
@@ -3186,7 +3214,7 @@ public final class UmlInstanceLauncherContractTest {
         Path storeDir = filesDir.toPath().resolve("instances");
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, FIXED_CLOCK);
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         InstanceLifecycle.Instance ubuntu = qaEntry.ensurePersistentUbuntuInstance(
                 store, controller, filesDir.toPath().resolve("qa-uml-roots"));
         cleanupInstanceIds.add(ubuntu.id());

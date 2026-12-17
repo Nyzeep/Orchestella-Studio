@@ -180,8 +180,8 @@ android {
         // D4 version lock: the runtime resolver refuses an extension whose
         // versionCode differs from the main package. Keep in lockstep with
         // :app's versionCode — the mismatch surfaces as VERSION_MISMATCH.
-        versionCode = 700
-        versionName = "0.7.0"
+        versionCode = 800
+        versionName = "0.8.0"
         ndk {
             abiFilters += "arm64-v8a"
         }

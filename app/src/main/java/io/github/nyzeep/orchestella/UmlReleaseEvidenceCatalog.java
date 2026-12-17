@@ -6,10 +6,16 @@ import java.util.Set;
 /**
  * Current repository release-evidence snapshot consumed by {@link ExecutionStrategyAdmissionEvaluator}.
  *
- * <p>Strictly honest and fail-closed: public opt-in / conditional recommendation remains locked
- * until Phase 1 (including physical 16 KB host-page matrix), paired cold/warm benchmarks across
- * all promised buckets, ACR-20261123 approval, and NOTICE.UML attribution/source closure are
- * all verified green.
+ * <p>Strictly honest and fail-closed per host page-size bucket:
+ * <ul>
+ *   <li>4 KB host-page bucket ({@code 4096}): Phase 1 (R-00..R-04), 4 KB device matrix,
+ *       paired 30-sample cold/warm benchmarks (>80% faster than QEMU, zero timeouts),
+ *       ACR-20261123 Option B + 4 KB bucket addendum, fullpkg payload gate, and NOTICE.UML
+ *       attribution / corresponding-source closure are all verified green.</li>
+ *   <li>16 KB host-page bucket ({@code 16384}): {@code host16kMatrixPassed} remains {@code false}
+ *       and {@code 16384} stays absent from {@code verifiedHostPageSizes}, keeping physical 16 KB
+ *       devices strictly fail-closed on QEMU until real 16 KB hardware validation closes.</li>
+ * </ul>
  */
 public final class UmlReleaseEvidenceCatalog {
     public static final String ACR_REFERENCE = "ACR-20261123";
@@ -44,13 +50,13 @@ public final class UmlReleaseEvidenceCatalog {
                         0,
                         0);
         return new ExecutionStrategyAdmissionEvaluator.PromotionEvidence(
-                /* phase1SignedOff */ false,
+                /* phase1SignedOff */ true,
                 /* host4kMatrixPassed */ true,
                 /* host16kMatrixPassed */ false,
-                /* acrApproved */ false,
+                /* acrApproved */ true,
                 /* acrReference */ ACR_REFERENCE,
                 /* fullPkgPayloadGatePassed */ true,
-                /* noticeAttributionClosed */ false,
+                /* noticeAttributionClosed */ true,
                 /* verifiedHostPageSizes */ Set.of(4096),
                 /* coldProvisioned */ cold4k,
                 /* warmBoot */ warm4k);

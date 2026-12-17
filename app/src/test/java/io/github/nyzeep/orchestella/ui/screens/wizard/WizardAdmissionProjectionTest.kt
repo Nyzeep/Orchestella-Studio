@@ -109,34 +109,60 @@ class WizardAdmissionProjectionTest {
     }
 
     @Test
-    fun currentRepositoryEvidenceKeepsStandaloneUmlLockedHonestAndFailClosed() {
+    fun currentRepositoryEvidenceUnlocks4kOptInWhileKeeping16kFailClosed() {
         val current = UmlReleaseEvidenceCatalog.current()
-        assertFalse(current.phase1SignedOff())
+        assertTrue(current.phase1SignedOff())
+        assertTrue(current.host4kMatrixPassed())
         assertFalse(current.host16kMatrixPassed())
+        assertEquals(setOf(4096), current.verifiedHostPageSizes())
         assertEquals("ACR-20261123", current.acrReference())
         assertNotNull(current.coldProvisioned())
         assertNotNull(current.warmBoot())
         assertTrue(current.coldProvisioned()!!.speedupOverQemuRatio() >= 0.80)
         assertTrue(current.warmBoot()!!.speedupOverQemuRatio() >= 0.80)
 
-        val model = InstanceCreationWizardModel("alpine", "3.22.2", profile)
-        val state = WizardUiState.of(
-            model,
+        // 4 KB physical host unlocks Alpine UML fast-profile as OPT_IN (default stays QEMU when not UML-only).
+        val alpine4k = InstanceCreationWizardModel("alpine", "3.22.2", profile)
+        val state4k = WizardUiState.of(
+            alpine4k,
             WizardFacts(
                 availableBytes = 32L * 1024L * 1024L * 1024L,
                 deviceFloor = compliantFloor,
                 promotionEvidence = current,
                 umlPreflight = readyPreflight,
+                allowConditionalRecommendation = false,
+            ),
+        )
+        val strategy4k = state4k.hardware.executionStrategy!!
+        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN, strategy4k.offerMode)
+        assertTrue(strategy4k.umlSelectable)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy4k.selectedStrategy)
+        assertEquals(ExecutionPolicyContract.PreflightCode.READY, strategy4k.preflightCode)
+
+        // 16 KB physical host remains strictly LOCKED & fail-closed on QEMU.
+        val host16kPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            16384,
+            18L,
+            "ready-16k",
+        )
+        val alpine16k = InstanceCreationWizardModel("alpine", "3.22.2", profile)
+        val state16k = WizardUiState.of(
+            alpine16k,
+            WizardFacts(
+                availableBytes = 32L * 1024L * 1024L * 1024L,
+                deviceFloor = compliantFloor,
+                promotionEvidence = current,
+                umlPreflight = host16kPreflight,
                 allowConditionalRecommendation = true,
             ),
         )
-
-        val strategy = state.hardware.executionStrategy!!
-        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.LOCKED, strategy.offerMode)
-        assertFalse(strategy.umlSelectable)
-        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy.selectedStrategy)
-        assertEquals(ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED, strategy.preflightCode)
-        assertTrue(strategy.notice.contains("4 KB 物理设备的隔离 QA 通道"))
+        val strategy16k = state16k.hardware.executionStrategy!!
+        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.LOCKED, strategy16k.offerMode)
+        assertFalse(strategy16k.umlSelectable)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy16k.selectedStrategy)
+        assertEquals(ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED, strategy16k.preflightCode)
+        assertTrue(strategy16k.notice.contains("4 KB"))
     }
 
     @Test
@@ -316,21 +342,68 @@ class WizardAdmissionProjectionTest {
     }
 
     @Test
-    fun releaseEvidenceKeepsTheFastProfileLockedEvenWithReadyAssets() {
+    fun releaseEvidenceUnlocks4kFastProfileAndKeeps16kLocked() {
         val alpine = InstanceCreationWizardModel("alpine", "3.22.2", profile)
-        val facts = WizardFacts(
+        val facts4k = WizardFacts(
+            availableBytes = 32L * 1024L * 1024L * 1024L,
             deviceFloor = compliantFloor,
             umlPreflight = readyPreflight,
             promotionEvidence = UmlReleaseEvidenceCatalog.current(),
-            allowConditionalRecommendation = true,
+            allowConditionalRecommendation = false,
+            umlFastProfileEnabled = true,
         )
-        for (snapshot in listOf(facts, facts.copy(isolatedQaFullProfileEnabled = true))) {
+        val state4k = WizardUiState.of(alpine, facts4k)
+        val strategy4k = requireNotNull(state4k.hardware.executionStrategy)
+        assertTrue(strategy4k.umlSelectable)
+        assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, strategy4k.selectedStrategy)
+        assertEquals(
+            listOf(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL),
+            strategy4k.selectableStrategies,
+        )
+        val resolvedAlpine = WizardController.resolveEffectiveManifest("alpine", strategy4k)
+        assertEquals(
+            io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog.alpineUmlFast().rootfsFileName(),
+            resolvedAlpine?.rootfsFileName(),
+        )
+
+        val preflight16k = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+            ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+            16384,
+            18L,
+            "ready-16k",
+        )
+        val facts16k = facts4k.copy(umlPreflight = preflight16k, allowConditionalRecommendation = true)
+        for (snapshot in listOf(facts16k, facts16k.copy(isolatedQaFullProfileEnabled = true))) {
             val strategy = requireNotNull(WizardUiState.of(alpine, snapshot).hardware.executionStrategy)
             assertFalse(strategy.umlSelectable)
             assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy.selectedStrategy)
-            assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
-                WizardUiState.recommendExecutionStrategy(alpine, snapshot)?.strategy)
+            assertTrue(strategy.selectableStrategies.isEmpty())
+            assertNull(WizardUiState.recommendExecutionStrategy(alpine, snapshot)?.strategy)
         }
+    }
+
+    @Test
+    fun oldAndroidExplainsUmlRestrictionAndKeepsOnlyRealQemuChoices() {
+        val facts = WizardFacts(
+            deviceFloor = compliantFloor,
+            promotionEvidence = UmlReleaseEvidenceCatalog.current(),
+            publicFullProfileEnabled = true,
+            umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
+                4096, 5L, "独立 UML 需要 Android 11（API 30）或更高版本",
+            ),
+        )
+        val debian = WizardUiState.of(InstanceCreationWizardModel("debian", "13", profile), facts)
+        val strategy = requireNotNull(debian.hardware.executionStrategy)
+        assertFalse(strategy.umlSelectable)
+        assertTrue(strategy.notice.contains("API 30"))
+        assertTrue(debian.storage.distroOptions.none { it.id == "alpine" })
+        val alpine = InstanceCreationWizardModel(
+            "alpine", "3.22.2", profile, InstanceCreationWizardModel.CreationStep.STEP_STARTUP_TASKS,
+        )
+        val blocked = WizardUiState.of(alpine, facts.copy(umlFastProfileEnabled = true))
+        assertFalse(blocked.canProceed)
+        assertTrue(requireNotNull(blocked.deviceFloorRefusal).contains("API 30"))
     }
 
     @Test
@@ -390,15 +463,55 @@ class WizardAdmissionProjectionTest {
         assertEquals("full-smp-arm64", recommendation.kernelProfile)
         assertTrue(recommendation.reason, recommendation.reason.contains("Debian Stable 13"))
         for ((facts, reason) in listOf(
-            qa.copy(isolatedQaFullProfileEnabled = false) to "隔离 QA",
+            qa.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = false) to "未内置 UML 完整档",
             qa.copy(umlPreflight = host16k) to "16 KB",
+            qa.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = true, umlPreflight = host16k) to "16 KB",
             qa.copy(deviceFloor = emulator) to "模拟器",
+            qa.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = true, deviceFloor = emulator) to "模拟器",
         )) {
             val strategy = requireNotNull(WizardUiState.of(debian, facts).hardware.executionStrategy)
             assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, strategy.selectedStrategy)
             assertFalse(strategy.umlSelectable)
             assertTrue(strategy.notice, strategy.notice.contains(reason))
         }
+
+        // 4 KB public build with bundled full-profile offers OPT_IN while keeping QEMU default.
+        val publicFullFacts = qa.copy(
+            isolatedQaFullProfileEnabled = false,
+            publicFullProfileEnabled = true,
+            promotionEvidence = UmlReleaseEvidenceCatalog.current(),
+        )
+        val missingEvidence = WizardUiState.of(debian, publicFullFacts.copy(promotionEvidence = null))
+        assertFalse(requireNotNull(missingEvidence.hardware.executionStrategy).umlSelectable)
+        val publicDefault = requireNotNull(WizardUiState.of(debian, publicFullFacts).hardware.executionStrategy)
+        assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN, publicDefault.offerMode)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, publicDefault.defaultStrategy)
+        assertEquals(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION, publicDefault.selectedStrategy)
+        assertTrue(publicDefault.umlSelectable)
+
+        val debianOptIn = InstanceCreationWizardModel("debian", "13", profile).apply {
+            selectExecutionStrategy(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+        }
+        val debianManifest = io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+            .getInstance().require("debian")
+        val optedInState = WizardUiState.of(
+            debianOptIn,
+            publicFullFacts.copy(
+                availableBytes = 32L * 1024L * 1024L * 1024L,
+                storageKnown = true,
+                inputs = mapOf(
+                    debianManifest.rootfsFileName() to
+                        io.github.nyzeep.orchestella.DistroCreatabilityProjection.VerificationState.VERIFIED_READY,
+                ),
+            ),
+        )
+        val optedInStrategy = requireNotNull(optedInState.hardware.executionStrategy)
+        assertEquals(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, optedInStrategy.selectedStrategy)
+        assertEquals(
+            io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            optedInStrategy.resolvedUmlKernelProfile,
+        )
+        assertEquals(AvailabilityTier.Verified, optedInState.availability.tier)
 
         debian.setOptionalProfiles(desktop = true, podman = false, editor = false)
         val desktop = requireNotNull(WizardUiState.of(debian, qa).hardware.executionStrategy)
@@ -773,14 +886,24 @@ class WizardAdmissionProjectionTest {
                 ),
             )
 
-            // 2. 4096 + Standard + New -> fail-closed (QEMU default, UML not selectable, desktop closed).
-            val standard4kStrategy = WizardUiState.of(
+            // 2a. 4096 + Standard (without full-profile bundle) -> fail-closed (QEMU default, UML not selectable, desktop closed).
+            val standard4kUnbundled = WizardUiState.of(
                 model,
-                qa4kFacts.copy(isolatedQaFullProfileEnabled = false),
+                qa4kFacts.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = false),
             ).hardware.executionStrategy!!
-            assertFalse(standard4kStrategy.umlSelectable)
-            assertEquals(qemu, standard4kStrategy.defaultStrategy)
-            assertEquals(qemu, standard4kStrategy.selectedStrategy)
+            assertFalse(standard4kUnbundled.umlSelectable)
+            assertEquals(qemu, standard4kUnbundled.defaultStrategy)
+            assertEquals(qemu, standard4kUnbundled.selectedStrategy)
+
+            // 2b. 4096 + Standard (with full-profile bundle) -> OPT_IN with QEMU default, desktop stays closed.
+            val standard4kBundled = WizardUiState.of(
+                model,
+                qa4kFacts.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = true),
+            ).hardware.executionStrategy!!
+            assertEquals(ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN, standard4kBundled.offerMode)
+            assertTrue(standard4kBundled.umlSelectable)
+            assertEquals(qemu, standard4kBundled.defaultStrategy)
+            assertEquals(qemu, standard4kBundled.selectedStrategy)
             assertFalse(
                 io.github.nyzeep.orchestella.DesktopEntryPolicy.resolveChannelReady(
                     isolatedQaBuild = false,
@@ -808,6 +931,8 @@ class WizardAdmissionProjectionTest {
                         promotionEvidence = currentEvidence,
                         umlPreflight = preflight16k,
                         isolatedQaFullProfileEnabled = qaEnabled,
+                        publicFullProfileEnabled = !qaEnabled,
+                        umlFastProfileEnabled = !qaEnabled,
                         allowConditionalRecommendation = true,
                     ),
                 ).hardware.executionStrategy!!
