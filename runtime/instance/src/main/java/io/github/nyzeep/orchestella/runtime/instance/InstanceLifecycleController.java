@@ -15,8 +15,10 @@ import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Store;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -178,7 +180,7 @@ class InstanceLifecycleController {
             String ext = fileName.contains(".") ? fileName.substring(fileName.lastIndexOf('.')) : ".raw";
             targetVolume = sourceVolume.getParent().resolve(newId + ext);
         } else {
-            targetVolume = Path.of(newId + ".raw");
+            targetVolume = Paths.get(newId + ".raw");
         }
         return cloneFromSourceLocked(source, newId, targetVolume);
     }
@@ -627,11 +629,11 @@ class InstanceLifecycleController {
             report.append("Log Reference:     ").append(diagnostic.logPath()).append("\n");
             if (Files.isRegularFile(diagnostic.logPath())) {
                 report.append("\n--- Log Contents ---\n");
-                report.append(Files.readString(diagnostic.logPath()));
+                report.append(new String(Files.readAllBytes(diagnostic.logPath()), StandardCharsets.UTF_8));
             }
         }
 
-        Files.writeString(destination, report.toString());
+        Files.write(destination, report.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /**

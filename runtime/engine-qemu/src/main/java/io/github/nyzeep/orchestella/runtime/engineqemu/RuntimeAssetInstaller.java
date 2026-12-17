@@ -47,7 +47,11 @@ public final class RuntimeAssetInstaller {
         Path partial = targetDir.resolve(artifactPath + ".partial");
         try {
             try (InputStream in = source.open(); OutputStream out = Files.newOutputStream(partial)) {
-                in.transferTo(out);
+                byte[] buffer = new byte[65536];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
             }
             // Verify the on-disk bytes through the production verifier: the
             // digest gate sees exactly the bytes that will be used.

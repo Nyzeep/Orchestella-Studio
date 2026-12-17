@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
@@ -52,32 +53,59 @@ public interface UmlGpuProcessFactory {
 
     /** {@link UmlGpuProcessHandle} adapter over a real {@link java.lang.Process}. */
     final class ProcessBackedHandle implements UmlGpuProcessHandle {
+        // Reflective lookup avoids emitting a direct Process.pid() reference in DEX (Android API 34+).
+        private static final Method PROCESS_PID_METHOD = resolveProcessPidMethod();
+
         private final Process process;
 
         ProcessBackedHandle(Process process) {
             this.process = Objects.requireNonNull(process, "process");
         }
 
-        @Override
-        public long pid() {
+        private static Method resolveProcessPidMethod() {
             try {
-                return process.pid();
-            } catch (NoSuchMethodError | UnsupportedOperationException ignored) {
-                return readUnixProcessPidReflective(process);
+                return Process.class.getMethod("pid");
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return null;
             }
         }
 
-        private static long readUnixProcessPidReflective(Process process) {
-            try {
-                Field pidField = process.getClass().getDeclaredField("pid");
-                pidField.setAccessible(true);
-                Object value = pidField.get(process);
-                if (value instanceof Number num) {
-                    long pid = num.longValue();
-                    return pid > 0L ? pid : -1L;
+        @Override
+        public long pid() {
+            if (PROCESS_PID_METHOD != null) {
+                try {
+                    Object value = PROCESS_PID_METHOD.invoke(process);
+                    if (value instanceof Number num) {
+                        long pid = num.longValue();
+                        if (pid > 0L) {
+                            return pid;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Fall through to reflective field lookup.
                 }
-            } catch (Throwable ignored) {
-                // Fall back to ready-file PID parsed by UmlGpuBackendSupervisor.
+            }
+            return readUnixProcessPidReflective(process);
+        }
+
+        private static long readUnixProcessPidReflective(Process process) {
+            for (Class<?> cls = process.getClass();
+                    cls != null && cls != Object.class;
+                    cls = cls.getSuperclass()) {
+                try {
+                    Field pidField = cls.getDeclaredField("pid");
+                    pidField.setAccessible(true);
+                    Object value = pidField.get(process);
+                    if (value instanceof Number num) {
+                        long pid = num.longValue();
+                        return pid > 0L ? pid : -1L;
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // Try superclass.
+                } catch (Throwable ignored) {
+                    // Fall back to ready-file PID parsed by UmlGpuBackendSupervisor.
+                    break;
+                }
             }
             return -1L;
         }

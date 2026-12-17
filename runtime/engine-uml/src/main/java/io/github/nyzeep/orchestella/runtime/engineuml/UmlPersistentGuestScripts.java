@@ -1,5 +1,7 @@
 package io.github.nyzeep.orchestella.runtime.engineuml;
 
+import java.util.Locale;
+
 /**
  * Single source of truth for UML standalone guest runtime scripts shared by
  * ephemeral HOSTFS fixtures and persistent ext4 {@code ubd0} root volumes.
@@ -136,7 +138,7 @@ public final class UmlPersistentGuestScripts {
     }
 
     static String startGuestNetwork() {
-        return """
+        return String.format(Locale.ROOT, """
                 # The network is optional. Never wait for a host resolver or DHCP before login.
                 (
                     /bin/busybox ip link set lo up
@@ -161,7 +163,7 @@ public final class UmlPersistentGuestScripts {
                 ) </dev/null >/dev/null 2>&1 &
                 net_pid=$!
 
-                """.formatted(
+                """,
                         UmlNetworkProfile.GUEST_ADDRESS, UmlNetworkProfile.PREFIX_LENGTH,
                         UmlNetworkProfile.GUEST_GATEWAY, UmlNetworkProfile.GUEST_DNS,
                         UmlNetworkProfile.GUEST_RELAY_PORT);
@@ -523,7 +525,7 @@ public final class UmlPersistentGuestScripts {
     }
 
     static String debianUmlNetworkScript() {
-        return """
+        return String.format(Locale.ROOT, """
                 #!/bin/sh
                 set -u
                 BB=/usr/lib/orchestella/busybox
@@ -554,7 +556,7 @@ public final class UmlPersistentGuestScripts {
                     fi
                 fi
                 exec "$BB" nc -ll -p %d -e /etc/orchestella/forward-connection.sh
-                """.formatted(
+                """,
                         UmlNetworkProfile.GUEST_ADDRESS, UmlNetworkProfile.PREFIX_LENGTH,
                         UmlNetworkProfile.GUEST_ADDRESS, UmlNetworkProfile.PREFIX_LENGTH,
                         UmlNetworkProfile.GUEST_GATEWAY, UmlNetworkProfile.GUEST_GATEWAY,
@@ -563,7 +565,7 @@ public final class UmlPersistentGuestScripts {
     }
 
     static String debianVec0NetworkdConfig() {
-        return """
+        return String.format(Locale.ROOT, """
                 [Match]
                 Name=vec0
 
@@ -571,7 +573,7 @@ public final class UmlPersistentGuestScripts {
                 Address=%s/%d
                 Gateway=%s
                 DNS=%s
-                """.formatted(
+                """,
                         UmlNetworkProfile.GUEST_ADDRESS,
                         UmlNetworkProfile.PREFIX_LENGTH,
                         UmlNetworkProfile.GUEST_GATEWAY,

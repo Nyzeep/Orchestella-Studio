@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.instance;
 
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -125,7 +126,7 @@ public final class InstanceSnapshotNode {
                 name,
                 description,
                 createdAt,
-                Path.of(checkpointPathStr),
+                Paths.get(checkpointPathStr),
                 hw,
                 sizeBytes);
     }

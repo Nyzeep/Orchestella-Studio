@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.Settings
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -176,7 +177,8 @@ class AndroidWorkspaceHostPort(
     override fun listInstances(): List<HostInstanceRecord> {
         val instances = try {
             instanceStore.list()
-        } catch (_: IOException) {
+        } catch (error: IOException) {
+            Log.w(TAG, "Failed to list instances from store", error)
             return emptyList()
         }
         return instances.map { instance ->
@@ -1332,6 +1334,7 @@ class AndroidWorkspaceHostPort(
     )
 
     companion object {
+        private const val TAG = "AndroidWorkspaceHostPort"
         private const val GIB = 1024L * 1024L * 1024L
         private const val MAX_LOG_CHARS = 65536
         private const val MAX_LOG_LINES = 400

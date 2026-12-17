@@ -2,13 +2,13 @@ package io.github.nyzeep.orchestella.runtime.engineuml;
 
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.display.DisplayViewportBudget;
-import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Binary ABI contract and fail-closed parser/validator for the {@code USHM} v1 little-endian
@@ -85,6 +85,15 @@ public final class UmlShmRingFormat {
     public static final int OFF_HIST_DIRTY_W = 0x18;
     public static final int OFF_HIST_DIRTY_H = 0x1C;
 
+    // API-1 full memory barrier: AtomicInteger.getAndAdd(0) executes an acquire+release atomic
+    // RMW (dmb ish on ARM64), strictly stronger than VarHandle.acquireFence() and compatible with
+    // Android API 26-32 where VarHandle is unavailable.
+    private static final AtomicInteger MEMORY_FENCE = new AtomicInteger();
+
+    private static void acquireFence() {
+        MEMORY_FENCE.getAndAdd(0);
+    }
+
     private UmlShmRingFormat() {}
 
     /** Atomic little-endian read seam over mapped SHM metadata. */
@@ -110,14 +119,14 @@ public final class UmlShmRingFormat {
                 @Override
                 public int loadAcquireInt(int offset) {
                     int value = le.getInt(offset);
-                    VarHandle.acquireFence();
+                    UmlShmRingFormat.acquireFence();
                     return value;
                 }
 
                 @Override
                 public long loadAcquireLong(int offset) {
                     long value = le.getLong(offset);
-                    VarHandle.acquireFence();
+                    UmlShmRingFormat.acquireFence();
                     return value;
                 }
 
@@ -126,7 +135,7 @@ public final class UmlShmRingFormat {
                     for (int i = 0; i < length; i++) {
                         dest[destOffset + i] = le.get(offset + i);
                     }
-                    VarHandle.acquireFence();
+                    UmlShmRingFormat.acquireFence();
                 }
             };
         }
