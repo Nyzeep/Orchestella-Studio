@@ -250,13 +250,6 @@ val umlFullProfileDir: String? = providers.gradleProperty("orchestella.uml.fullP
     .orNull
     ?.trim()
     ?.ifEmpty { null }
-if (umlFullProfileDir != null) {
-    require(buildChannel == "qa") {
-        "orchestella.uml.fullProfileDir is restricted to isolated QA builds " +
-            "(-Porchestella.buildChannel=qa -Porchestella.buildPurpose=<purpose>); " +
-            "current buildChannel='$buildChannel'"
-    }
-}
 val umlGpuBackendDir: String? = providers.gradleProperty("orchestella.uml.gpuBackendDir")
     .orNull
     ?.trim()
@@ -306,8 +299,8 @@ android {
         // expansion while staying backward-compatible, so MINOR advances to 7 and
         // PATCH resets to 0 (VERSIONING.md §3.2).
         // versionCode = MAJOR*10000 + MINOR*100 + PATCH (VERSIONING.md §2).
-        versionCode = 700
-        versionName = "0.7.0"
+        versionCode = 800
+        versionName = "0.8.0"
         buildConfigField("String", "BUILD_CHANNEL", "\"$buildChannel\"")
         buildConfigField("boolean", "IS_ISOLATED_QA_BUILD", (buildChannel == "qa").toString())
         buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "true")
@@ -317,7 +310,7 @@ android {
         // these into UmlKernelAssets.verifyBundledFastProfile / the RootfsDownload
         // gate; off answers a disabled report / closed gate with zero side effects.
         buildConfigField("boolean", "UML_BUNDLED_FAST_PROFILE", umlBundledFastProfile.toString())
-        buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", "false")
+        buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", (umlFullProfileDir != null).toString())
         buildConfigField("boolean", "UML_BUNDLED_GPU_BACKEND", "false")
         buildConfigField("boolean", "UML_ROOTFS_DOWNLOAD_ENABLED", umlRootfsDownload.toString())
         // UML fast-profile launch shape (research/uml-fastboot README §4);
@@ -560,7 +553,7 @@ android {
             buildConfigField(
                 "boolean",
                 "UML_BUNDLED_FULL_PROFILE",
-                (buildChannel == "qa" && umlFullProfileDir != null).toString(),
+                (umlFullProfileDir != null).toString(),
             )
             buildConfigField(
                 "boolean",
@@ -591,7 +584,7 @@ android {
         }
         release {
             buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "false")
-            buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", "false")
+            buildConfigField("boolean", "UML_BUNDLED_FULL_PROFILE", (umlFullProfileDir != null).toString())
             buildConfigField("boolean", "UML_BUNDLED_GPU_BACKEND", "false")
             isMinifyEnabled = false
             proguardFiles(
@@ -1850,10 +1843,9 @@ if (umlCompileBridge || umlNetHelperDir != null) {
     tasks.named("preBuild") { dependsOn(stageUmlNetHelper) }
 }
 
-// W02-02: variant-isolated full-smp-arm64 UML payload staging for approved QA builds.
-// Always attaches variant-specific generated jniLibs/assets directories on debug variants so
-// switching QA -> Standard without `clean` empties those directories and evicts QA payloads;
-// never touches app/src/main/** and refuses non-QA / release variants fail-closed.
+// Variant-isolated full-smp-arm64 staging for QA and standard builds, including release.
+// Only an explicit, pinned fullProfileDir enables it. Switching the option off clears
+// the generated variant directory without touching app/src/main/** or inheriting a QA payload.
 abstract class StageUmlFullProfileTask : DefaultTask() {
     @get:Input
     abstract val fullProfileEnabled: Property<Boolean>
@@ -1874,6 +1866,10 @@ abstract class StageUmlFullProfileTask : DefaultTask() {
     @get:Input
     @get:Optional
     abstract val qaBuildPurpose: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val buildChannelName: Property<String>
 
     @get:OutputDirectory
     abstract val jniLibsOutputDir: DirectoryProperty
@@ -1981,16 +1977,18 @@ abstract class StageUmlFullProfileTask : DefaultTask() {
 
         val accounting = File(assetsOutResolved, "uml-full-profile-v1.sha256")
         accounting.parentFile.mkdirs()
+        val purposeHeader = qaBuildPurpose.orNull?.takeIf { it.isNotBlank() }?.let { "# qa_purpose=$it\n" }
+            ?: "# build_channel=${buildChannelName.orNull ?: "standard"}\n"
         accounting.writeText(
             "# profile=full-smp-arm64\n" +
-                "# qa_purpose=${qaBuildPurpose.get()}\n" +
+                purposeHeader +
                 "# initramfs=initramfs-full.cpio.gz sha256=" + (pins["initramfs-full.cpio.gz"] ?: "unknown") + "\n" +
                 pins["linux-full"] + "  libuml_kernel_full.so\n" +
                 pins["stub_exe_full"] + "  libuml_stub_full.so\n"
         )
         logger.lifecycle(
             "stageUmlFullProfile: staged full-smp-arm64 kernel and 16 KB stub into variant " +
-                "generated directory (purpose=${qaBuildPurpose.get()})."
+                "generated directory (channel=${buildChannelName.orNull ?: "standard"}, purpose=${qaBuildPurpose.orNull ?: "none"})."
         )
     }
 }
@@ -2016,12 +2014,11 @@ val verifyNoLegacyFullProfileInMainSources = tasks.register("verifyNoLegacyFullP
         if (offenders.isNotEmpty()) {
             val paths = offenders.sortedBy { relative(it) }.joinToString("\n") { "  - ${relative(it)}" }
             throw GradleException(
-                "Legacy full-smp-arm64 QA artifacts detected under app/src/main/ (shared by all variants):\n" +
+                "Legacy full-smp-arm64 artifacts detected under app/src/main/ (shared by all variants):\n" +
                     paths + "\n" +
                     "Gradle preserved these files without deleting them. Move or remove them from app/src/main/ " +
-                    "so standard/release builds cannot inherit QA payloads; approved QA builds stage into " +
-                    "app/build/generated/umlFullProfile/<variant>/ via -Porchestella.buildChannel=qa " +
-                    "-Porchestella.buildPurpose=<purpose> -Porchestella.uml.fullProfileDir=<dir>."
+                    "so variants cannot inherit stale payloads; stage pinned artifacts into " +
+                    "app/build/generated/umlFullProfile/<variant>/ via -Porchestella.uml.fullProfileDir=<dir>."
             )
         }
     }
@@ -2223,13 +2220,12 @@ val verifyNoLegacyGpuBackendInMainSources = tasks.register("verifyNoLegacyGpuBac
 
 val verifyNoQaFullProfileInRelease = tasks.register("verifyNoQaFullProfileInRelease") {
     group = "verification"
-    description = "Blocks release packaging when QA channel or QA UML staging properties are active."
+    description = "Blocks release packaging when QA channel or QA-only GPU backend staging properties are active."
     doLast {
-        if (buildChannel == "qa" || umlFullProfileDir != null || umlGpuBackendDir != null) {
+        if (buildChannel == "qa" || umlGpuBackendDir != null) {
             throw GradleException(
-                "Release tasks forbid QA channel, full-smp-arm64, or uml-vk-host-arm64 payload staging " +
-                    "(buildChannel=$buildChannel, fullProfileDirPresent=${umlFullProfileDir != null}, " +
-                    "gpuBackendDirPresent=${umlGpuBackendDir != null})."
+                "Release tasks forbid QA channel or uml-vk-host-arm64 GPU payload staging " +
+                    "(buildChannel=$buildChannel, gpuBackendDirPresent=${umlGpuBackendDir != null})."
             )
         }
     }
@@ -2256,6 +2252,38 @@ tasks.matching {
 }
 
 androidComponents {
+    onVariants(selector().all()) { variant ->
+        val fullEnabled = umlFullProfileDir != null
+        val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val stageTask = tasks.register<StageUmlFullProfileTask>("stageUmlFullProfile$capName") {
+            group = "verification"
+            description = "Stages (or clears) full-smp-arm64 UML kernel and 16 KB stub in ${variant.name} generated dirs."
+            fullProfileEnabled.set(fullEnabled)
+            buildChannelName.set(buildChannel)
+            kernelAssetsSourceFile.set(
+                layout.projectDirectory.file("src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java")
+            )
+            if (fullEnabled) {
+                val resolvedDir = rootProject.file(umlFullProfileDir!!)
+                sourceDirPath.set(resolvedDir.absolutePath)
+                sourceInputs.from(fileTree(resolvedDir))
+                if (buildChannel == "qa" && buildPurpose != null) {
+                    qaBuildPurpose.set(buildPurpose)
+                }
+            }
+            jniLibsOutputDir.set(layout.buildDirectory.dir("generated/umlFullProfile/${variant.name}/jniLibs"))
+            assetsOutputDir.set(layout.buildDirectory.dir("generated/umlFullProfile/${variant.name}/assets"))
+        }
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(
+            stageTask,
+            StageUmlFullProfileTask::jniLibsOutputDir,
+        )
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            stageTask,
+            StageUmlFullProfileTask::assetsOutputDir,
+        )
+    }
+
     onVariants(selector().withBuildType("debug")) { variant ->
         if (buildChannel == "qa" && (buildPurpose == "w03" || buildPurpose == "w04")) {
             val appApkLoader = variant.artifacts.getBuiltArtifactsLoader()
@@ -2283,33 +2311,7 @@ androidComponents {
                 "w03CandidateVersion", w03CandidateVersion,
             )
         }
-        val fullEnabled = buildChannel == "qa" && umlFullProfileDir != null
         val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
-        val stageTask = tasks.register<StageUmlFullProfileTask>("stageUmlFullProfile$capName") {
-            group = "verification"
-            description = "Stages (or clears) full-smp-arm64 UML kernel and 16 KB stub in ${variant.name} generated dirs."
-            fullProfileEnabled.set(fullEnabled)
-            kernelAssetsSourceFile.set(
-                layout.projectDirectory.file("src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java")
-            )
-            if (fullEnabled) {
-                val resolvedDir = rootProject.file(umlFullProfileDir!!)
-                sourceDirPath.set(resolvedDir.absolutePath)
-                sourceInputs.from(fileTree(resolvedDir))
-                qaBuildPurpose.set(buildPurpose!!)
-            }
-            jniLibsOutputDir.set(layout.buildDirectory.dir("generated/umlFullProfile/${variant.name}/jniLibs"))
-            assetsOutputDir.set(layout.buildDirectory.dir("generated/umlFullProfile/${variant.name}/assets"))
-        }
-        variant.sources.jniLibs?.addGeneratedSourceDirectory(
-            stageTask,
-            StageUmlFullProfileTask::jniLibsOutputDir,
-        )
-        variant.sources.assets?.addGeneratedSourceDirectory(
-            stageTask,
-            StageUmlFullProfileTask::assetsOutputDir,
-        )
-
         val gpuEnabled = buildChannel == "qa" && umlGpuBackendDir != null
         val stageGpuTask = tasks.register<StageUmlGpuBackendTask>("stageUmlGpuBackend$capName") {
             group = "verification"

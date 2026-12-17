@@ -2,6 +2,7 @@
 """Exercise the guest-init CLI in isolated copies, never in the source checkout."""
 from pathlib import Path
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -255,6 +256,102 @@ class GuestInitCliTest(unittest.TestCase):
         firstboot_fn = init_text.split("install_guest_firstboot_service() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("migrated_from=uml-full-smp-arm64", firstboot_fn)
         self.assertIn('rm -f "$target_root/etc/systemd/system/multi-user.target.wants/orchestella-firstboot.service"', firstboot_fn)
+
+    def test_existing_qemu_root_uses_the_current_bridge_credential_on_restart(self):
+        # Run the restart branch that actually ships, with only private fixture paths
+        # and a synthetic input mount. Never inspect an exported volume or key.
+        shell = shutil.which("sh")
+        if shell is None:
+            self.skipTest("requires a local POSIX shell")
+
+        def unix(path):
+            if os.name != "nt":
+                return str(path)
+            cygpath = Path(shell).with_name("cygpath.exe")
+            if not cygpath.is_file():
+                self.skipTest("requires Git for Windows sh and cygpath")
+            return subprocess.check_output([str(cygpath), "-u", str(path)], text=True).strip()
+
+        init = self.canonical.read_text(encoding="utf-8")
+        start = init.index("    elif grep -Fqx 'provisioning_version=1'")
+        end = init.index("    elif grep -Fqx 'assembly_version=2'", start)
+        branch = (init[start:end].lstrip().replace("elif ", "if ", 1)
+                  .replace("/newroot", '"$root"')
+                  .replace("/opt/droidlayer/embedded-input", '"$embedded"')
+                  .replace("/run/droidlayer-input", '"$legacy"'))
+        module = shlex.quote(unix(self.assets / "initramfs/runtime-functions.sh"))
+        old_value = b"a" * 64 + b"\n"
+        current_value = b"b" * 64 + b"\n"
+        scenarios = (
+            ("embedded", current_value, current_value, 0),
+            ("legacy", current_value, current_value, 0),
+            ("absent", None, old_value, 0),
+            ("missing-token", None, old_value, 73),
+            ("invalid", b"not a bridge credential\n", old_value, 73),
+            ("write-error", current_value, old_value, 73),
+            ("symlink", current_value, old_value, 73),
+        )
+        for channel, supplied, expected, exit_code in scenarios:
+            with self.subTest(channel=channel):
+                home = self.root / channel
+                root = home / "root"
+                token = root / "etc/droidlayer/bridge.token"
+                token.parent.mkdir(parents=True)
+                token.write_bytes(old_value)
+                sentinel = root / "etc/guest-account-state"
+                sentinel.write_bytes(b"guest-owned state\n")
+                unrelated = home / "outside-guest"
+                if channel == "symlink":
+                    unrelated.write_bytes(old_value)
+                    token.unlink()
+                    try:
+                        token.symlink_to(unrelated)
+                    except OSError:
+                        self.skipTest("host cannot create fixture symlinks")
+                marker = root / "var/lib/droidlayer/provisioned-v1"
+                marker.parent.mkdir(parents=True)
+                marker.write_bytes(b"provisioning_version=1\n")
+                embedded, legacy = home / "embedded", home / "legacy"
+                if channel not in ("legacy", "absent"):
+                    embedded.mkdir()
+                    (embedded / ".active").touch()
+                    if supplied is not None:
+                        (embedded / "bridge.token").write_bytes(supplied)
+                elif channel == "legacy":
+                    legacy.mkdir()
+                    (legacy / "bridge.token").write_bytes(supplied)
+
+                commands = f"""set -eu
+. {module}
+root=$1; embedded=$2; legacy=$3; channel=$4
+kernel_argument() {{ [ "$1" = "droidlayer.input_tag" ] && printf '%s\\n' input; }}
+mount() {{ [ "$2" = 9p ] && [ "$6" = "$legacy" ] && [ "$channel" = legacy ]; }}
+log() {{ :; }}
+fail() {{ printf '%s\\n' "$1" >&2; exit 73; }}
+boot_guest_root() {{ printf '%s\\n' fixture-boot; exit 0; }}
+stage_guest_package_repositories() {{ :; }}
+chown() {{ [ "$1" = "0:0" ]; }}
+mv() {{ [ "$channel" != write-error ] && command mv "$@"; }}
+{branch}
+fi
+exit 99
+"""
+                result = subprocess.run(
+                    [shell, "-c", commands, "fixture", unix(root), unix(embedded), unix(legacy), channel],
+                    cwd=home, capture_output=True, timeout=10,
+                    env=dict(os.environ, BASH_ENV="", ENV="", MSYS2_ARG_CONV_EXCL="*"),
+                )
+                self.assertEqual(result.returncode, exit_code, channel)
+                self.assertEqual(result.stdout == b"fixture-boot\n", exit_code == 0, channel)
+                self.assertTrue(token.read_bytes() == expected, "guest bridge credential differs from expected input")
+                self.assertEqual(sentinel.read_bytes(), b"guest-owned state\n")
+                self.assertEqual(list(token.parent.glob(".bridge.token.*")), [])
+                self.assertFalse(any(value.strip() in result.stdout + result.stderr
+                                     for value in (old_value, current_value)), "credential leaked in boot output")
+                if channel == "symlink":
+                    self.assertTrue(token.is_symlink() and unrelated.read_bytes() == old_value)
+                if supplied == current_value and exit_code == 0 and os.name != "nt":
+                    self.assertEqual(token.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

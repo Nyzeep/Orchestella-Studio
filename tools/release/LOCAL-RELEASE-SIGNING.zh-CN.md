@@ -55,6 +55,8 @@ python tools/release/local_release_sign.py sign \
 - `check_busybox_uml_notice.py`、`check_licenses.py`、`check_guest_agent_runtime.py`
 - `uml_corresponding_source.py package` 与 `verify-bundle --require-complete`
 
+完整档仅在经核验的运行包包含 full-profile/ 时随包发布。签名后，APK 必须同时包含完整档内核、stub 和 release 通道清单，且内核与 stub 摘要必须匹配 UmlKernelAssets.java；不接受 QA 标记和 GPU 载荷。打包源码与核验源码两步均追加 --include-full-profile（standard+full），不能用 --include-qa 替代。单独 verify 时须提供 --upstream-dir；缺少对应源码则完整档不通过。旧的纯快速档仍使用 standard。
+
 最终在 `<仓外输出目录>` 输出：
 - `Orchestella-Studio-v<version>-release.apk`
 - `QEMU-kernel-corresponding-source.tar`

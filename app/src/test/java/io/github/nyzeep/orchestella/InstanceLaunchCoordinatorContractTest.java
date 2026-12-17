@@ -356,7 +356,7 @@ public final class InstanceLaunchCoordinatorContractTest {
         }
 
         // QA build creates explicit USER_MODE_KERNEL + RAW_SPARSE instance and round-trips through SAF archive.
-        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true);
+        IsolatedQaExecutionEntry qaEntry = new IsolatedQaExecutionEntry(() -> true, () -> 4096);
         assertTrue(qaEntry.isEnabled());
         InstanceLifecycle.Instance created = qaEntry.createInstance(
                 controller,

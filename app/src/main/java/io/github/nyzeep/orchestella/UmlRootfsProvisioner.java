@@ -9,6 +9,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -276,8 +277,13 @@ public final class UmlRootfsProvisioner {
         // (L1–L3, unchanged) stays the repair channel for an absent or
         // corrupt embedded copy.
         boolean downloadedThisCall;
-        if (Files.exists(formalTar) && pinMatches(entry.sha256Pin(),
+        if (Files.isRegularFile(formalTar, LinkOption.NOFOLLOW_LINKS) &&
+                Files.size(formalTar) == entry.sizeBytes() && pinMatches(entry.sha256Pin(),
                 UmlKernelAssets.sha256Hex(formalTar.toFile()))) {
+            downloadedThisCall = false;
+        } else if (placeWizardTar(filesDir, entry, umRootfsDir, formalTar)) {
+            // A local import or a verified wizard download must also work offline. Never
+            // transfer ownership of the shared wizard archive to this extract directory.
             downloadedThisCall = false;
         } else if (embeddedSource != null
                 && placeEmbeddedTar(embeddedSource, entry, umRootfsDir, formalTar)) {
@@ -327,6 +333,17 @@ public final class UmlRootfsProvisioner {
                 result == null ? countedEntries(sidecar) : result.entries(),
                 result == null ? countedExecutables(sidecar) : result.executables(),
                 true);
+    }
+
+    private static boolean placeWizardTar(Path filesDir, Entry entry, Path umRootfsDir, Path formalTar)
+            throws IOException {
+        Path archive = filesDir.resolve("distro-inputs").resolve(entry.fileName());
+        if (!Files.isRegularFile(archive, LinkOption.NOFOLLOW_LINKS) || Files.size(archive) != entry.sizeBytes()) {
+            return false;
+        }
+        // placeEmbeddedTar validates the copied bytes against the same pin before publication.
+        return placeEmbeddedTar(e -> Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS),
+                entry, umRootfsDir, formalTar);
     }
 
     /**

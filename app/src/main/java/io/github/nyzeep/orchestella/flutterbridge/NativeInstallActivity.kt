@@ -38,7 +38,7 @@ class NativeInstallActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         val distro = intent.getStringExtra(DISTRO)
         val id = intent.getStringExtra(REQUEST)
-        if (id.isNullOrBlank() || distro.isNullOrBlank() || DistroCatalogRegistry.getInstance().get(distro)?.id() != distro) {
+        if (id.isNullOrBlank() || distro.isNullOrBlank() || !WizardController.isKnownWizardDistro(distro)) {
             setResult(Activity.RESULT_FIRST_USER, Intent().putExtra(REQUEST, id))
             finish()
             return

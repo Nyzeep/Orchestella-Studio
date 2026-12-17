@@ -25,7 +25,13 @@ internal object DockerEngineControl {
         fullQa: Boolean = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
     ): Boolean = version == "13" &&
         (strategy == ExecutionStrategy.SOFTWARE_VIRTUALIZATION || strategy == ExecutionStrategy.USER_MODE_KERNEL) &&
-        PROFILE in GuestFeatureSessionPolicy.supportedProfilesFor(strategy, distro, kernel, fullQa)
+        PROFILE in GuestFeatureSessionPolicy.supportedProfilesFor(
+            strategy = strategy,
+            distroId = distro,
+            kernelProfile = kernel,
+            isolatedQaFullProfileEnabled = fullQa,
+            publicFullProfileEnabled = BuildConfig.UML_BUNDLED_FULL_PROFILE,
+        )
 
     fun request(
         store: InstanceLifecycle.Store,
@@ -47,7 +53,7 @@ internal object DockerEngineControl {
         val declared = target.executionIdentity().strategy()
         val strategy = if (declared.isAbsent) ExecutionStrategy.SOFTWARE_VIRTUALIZATION else declared.strategy()
         if (!supported(strategy, distro.id(), distro.version(), target.kernelProfile())) {
-            return unavailable("此实例不支持 Docker Engine。可使用 Debian 13 的 QEMU 实例。", "unsupported")
+            return unavailable("此实例不支持 Docker Engine。可使用 Debian 13 的 QEMU 或 4 KB UML 完整档实例。", "unsupported")
         }
         val live = ExecutionSessionRegistry.getLiveSession(instanceId)?.takeIf { it.isAlive }
             ?: return unavailable("请先启动所选实例，然后刷新状态。")

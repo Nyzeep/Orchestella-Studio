@@ -11,6 +11,17 @@ import '../helpers/workspace_finder.dart';
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
 
+class _PageSizeBridge extends FakeWorkspaceBridgeService {
+  _PageSizeBridge(this.pageSize)
+    : super(initialSnapshot: buildSampleSnapshot(reduceMotion: true));
+
+  final int pageSize;
+
+  @override
+  Future<HostHardwareInfoData> getHostHardwareInfo() async =>
+      (await super.getHostHardwareInfo())..pageSizeBytes = pageSize;
+}
+
 class _PortBridge extends FakeWorkspaceBridgeService {
   _PortBridge()
     : super(initialSnapshot: buildSampleSnapshot(reduceMotion: true)) {
@@ -43,6 +54,26 @@ void main() {
       await tester.ensureVisible(target);
       await tester.tap(target);
       await tester.pumpAndSettle();
+    }
+
+    for (final page in {
+      -1: '页大小未知',
+      4096: '4 KB 页',
+      16384: '16 KB 页',
+    }.entries) {
+      testWidgets('hardware renders host page-size probe ${page.key}', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(
+          OrchestellaFlutterApp(bridgeService: _PageSizeBridge(page.key)),
+        );
+        await tester.pumpAndSettle();
+        await tap(tester, workspaceTarget('dock_item_hardware'));
+        expect(find.text('arm64-v8a · ${page.value}'), findsOneWidget);
+        expect(find.textContaining('0 KB 页'), findsNothing);
+      });
     }
 
     Future<_PortBridge> openPorts(WidgetTester tester) async {
@@ -133,6 +164,56 @@ void main() {
         expect(bridge.legacyRouteCalls, isEmpty);
       });
     }
+
+    testWidgets(
+      'delete confirmation keeps its editor focused as the keyboard opens',
+      (tester) async {
+        tester.view.devicePixelRatio = 3;
+        tester.view.physicalSize = const Size(1200, 2608);
+        addTearDown(tester.view.reset);
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        Future<void> advance() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 650));
+          await tester.pump();
+        }
+
+        await advance();
+        await tester.tap(workspaceTarget('dock_item_instances'));
+        await advance();
+        final more = find.byKey(const ValueKey('instance_more_inst-debian'));
+        await tester.ensureVisible(more);
+        await tester.tap(more);
+        await advance();
+        await tester.tap(find.byKey(const ValueKey('menu_action_delete')));
+        await advance();
+        await advance();
+        final field = find.byKey(const ValueKey('confirm_dialog_phrase_field'));
+        await tester.tap(field);
+        await tester.pump();
+        tester.testTextInput.enterText('确认');
+        await tester.pump();
+        final focus = FocusManager.instance.primaryFocus!;
+        for (final bottom in [120.0, 540.0, 1015.0, 880.0]) {
+          tester.view.viewInsets = FakeViewPadding(bottom: bottom);
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(FocusManager.instance.primaryFocus, same(focus));
+          expect(tester.testTextInput.hasAnyClients, isTrue);
+          expect(find.text('确认'), findsOneWidget);
+        }
+        expect(bridge.deleteInstanceCalls, isEmpty);
+        tester.testTextInput.enterText('确认删除');
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('confirm_dialog_confirm_btn')),
+        );
+        await advance();
+        expect(bridge.deleteInstanceCalls, ['inst-debian']);
+      },
+    );
 
     testWidgets(
       'InstancesScreen filters, searches, enforces single running glow, and requires phrase to delete',

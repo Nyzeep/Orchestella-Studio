@@ -15,6 +15,7 @@ import '../../core/theme/optical_tokens.dart';
 import '../instances/instance_catalog.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
+import 'lan_ssh_card.dart';
 
 enum _HardwareSection { host, ssh, ports, tuning }
 
@@ -207,6 +208,12 @@ class _HardwareScreenState extends State<HardwareScreen> {
 
   String _capacity(num amount) => '${amount.toStringAsFixed(1)} GB';
 
+  String _hostPageSizeLabel(int bytes) {
+    if (bytes <= 0) return '页大小未知';
+    if (bytes % 1024 != 0) return '$bytes B 页';
+    return '${bytes ~/ 1024} KB 页';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
@@ -235,7 +242,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                       compact: widget.compact,
                       subtitle: _hostInfo == null
                           ? '宿主探测中…'
-                          : '${_hostInfo!.architecture} · ${_hostInfo!.pageSizeBytes ~/ 1024} KB 页',
+                          : '${_hostInfo!.architecture} · ${_hostPageSizeLabel(_hostInfo!.pageSizeBytes)}',
                       action: SizedBox(
                         width: 48,
                         height: 48,
@@ -539,6 +546,11 @@ class _HardwareScreenState extends State<HardwareScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        LanSshCard(
+          instances: widget.viewModel.snapshot?.instances ?? const [],
+          preferredId: _selectedInstanceId,
+        ),
+        const SizedBox(height: 12),
         OpticalSurfaceCard(
           padding: const EdgeInsets.all(16),
           hasBackdropArtwork: theme.hasWallpaper,

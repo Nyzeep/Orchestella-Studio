@@ -1480,14 +1480,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         logWarnSafe("uml-terminal-pty-not-staged");
                     }
                 }
-                try {
-                    displayShmLayout = UmlShmDisplayLayout.prepare(
-                            runtimeDir,
-                            parameters.instanceId,
-                            generation,
-                            UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES);
-                } catch (IOException | RuntimeException shmPrepFailure) {
-                    logWarnSafe("uml-display-shm-layout-skipped: " + shmPrepFailure.getMessage());
+                if (isUmlDesktopTransportEnabledForBuild()) {
+                    try {
+                        displayShmLayout = UmlShmDisplayLayout.prepare(
+                                runtimeDir,
+                                parameters.instanceId,
+                                generation,
+                                UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES);
+                    } catch (IOException | RuntimeException shmPrepFailure) {
+                        logWarnSafe("uml-display-shm-layout-skipped: " + shmPrepFailure.getMessage());
+                    }
                 }
                 baseStageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_VERIFIED);
                 timeline.mark(LaunchTimeline.Stage.ASSETS_VERIFIED);
@@ -1588,14 +1590,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             guestIcdAssetStager,
                             context);
                 }
-                try {
-                    displayShmLayout = UmlShmDisplayLayout.prepare(
-                            runtimeDir,
-                            parameters.instanceId,
-                            generation,
-                            UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES);
-                } catch (IOException | RuntimeException shmPrepFailure) {
-                    logWarnSafe("uml-display-shm-layout-skipped: " + shmPrepFailure.getMessage());
+                if (isUmlDesktopTransportEnabledForBuild()) {
+                    try {
+                        displayShmLayout = UmlShmDisplayLayout.prepare(
+                                runtimeDir,
+                                parameters.instanceId,
+                                generation,
+                                UmlShmRingFormat.DEFAULT_RING_FILE_SIZE_BYTES);
+                    } catch (IOException | RuntimeException shmPrepFailure) {
+                        logWarnSafe("uml-display-shm-layout-skipped: " + shmPrepFailure.getMessage());
+                    }
                 }
 
                 spec = UmlLaunchSpec.builder()
@@ -1642,7 +1646,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             Path sessionTempDir = persistentVolumeMode ? bootCredsDir : ephemeralRootDir;
             final UmlPasstNetwork sessionNetwork = network;
             RfbDisplayChannel.StreamConnector displayConnector =
-                    (sessionNetwork != null && parameters.bridgeToken != null)
+                    (isUmlDesktopTransportEnabledForBuild() && sessionNetwork != null && parameters.bridgeToken != null)
                             ? () -> openUmlDisplayStreams(sessionNetwork)
                             : null;
             final Context appContextForDisplay = context;
@@ -1915,7 +1919,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             UmlDistroRuntimeProfile runtimeProfile,
             boolean requireRootfsSeed)
             throws IOException {
-        verifyFullProfilePreflight(runtimeProfile, requireRootfsSeed);
+        verifyProfilePreflight(runtimeProfile, requireRootfsSeed);
         UmlKernelPayloadContract.ProfileDescriptor profileDescriptor =
                 runtimeProfile.profileDescriptor();
         String kernelPath = resolveProfileBinary(
@@ -1932,7 +1936,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         return new ResolvedLaunchBinaries(runtimeProfile, kernelPath, stubExePath, hostname);
     }
 
-    private void verifyFullProfilePreflight(
+    private void verifyProfilePreflight(
             UmlDistroRuntimeProfile runtimeProfile, boolean requireRootfsSeed) throws IOException {
         UmlDistroCapabilityCatalog.KernelProfile kernelProfile =
                 runtimeProfile.profileDescriptor().profile();
@@ -1949,15 +1953,20 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     + " is restricted to isolated QA builds",
                             "完整档内核仅允许在隔离 QA 通道运行，已保留实例元数据与原盘。"));
         }
-        if (kernelProfile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
-                && preflightEvaluator != null) {
+        if (preflightEvaluator != null) {
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight profileCheck =
                     preflightEvaluator.evaluate(
                             kernelProfile, runtimeProfile.distroId(), requireRootfsSeed);
             if (profileCheck.status()
                     != ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY) {
                 if (profileCheck.status()
-                        == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE) {
+                        == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE
+                        || profileCheck.status()
+                        == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE) {
+                    String guidance = profileCheck.status()
+                            == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE
+                            ? "当前宿主页尺寸尚未通过公开版 UML 真机验证，已保留实例元数据与原盘。"
+                            : profileCheck.detail() + "，已保留实例元数据与原盘。";
                     throw new UmlLaunchAdmissionException(
                             new UmlBootPlan(
                                     UmlBootPlan.Status.REFUSED,
@@ -1966,7 +1975,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED,
                                     runtimeProfile,
                                     profileCheck.detail(),
-                                    "完整档内核仅允许在隔离 QA 通道运行，已保留实例元数据与原盘。"));
+                                    guidance));
                 }
                 if (profileCheck.status()
                         == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING) {
@@ -2335,6 +2344,12 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
     static String audioConsumerSocketName(String instanceId, String launchGeneration) {
         return QemuInstanceLauncher.audioConsumerSocketName(instanceId, launchGeneration);
+    }
+
+    // Host transport must not be initialized by the public channel, even when an Activity
+    // is invoked outside the normal capability-gated UI.
+    static boolean isUmlDesktopTransportEnabledForBuild() {
+        return BuildConfig.IS_ISOLATED_QA_BUILD;
     }
 
     static RfbDisplayChannel.Streams openUmlDisplayStreams(UmlPasstNetwork network)

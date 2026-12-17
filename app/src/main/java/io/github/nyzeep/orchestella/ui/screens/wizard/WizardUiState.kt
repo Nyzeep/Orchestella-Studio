@@ -132,6 +132,7 @@ data class WizardUiState(
                 (admitted?.preflightCode == ExecutionPolicyContract.PreflightCode.READY &&
                     facts.umlPreflight?.hostPageSizeBytes() == QA_HOST_PAGE_SIZE_BYTES &&
                     (admitted.offerMode == ExecutionStrategyAdmissionEvaluator.OfferMode.CONDITIONAL_RECOMMENDED ||
+                        admitted.offerMode == ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN ||
                         decision.recommendation?.strategy == chosen)),
                 input, if (!facts.storageKnown || facts.storageCheckPending) null else
                     (storage.gate == StorageGate.Ready && storage.diskSizeGb >= storage.minimumDiskGb && hardwareError == null), explanation)
@@ -151,7 +152,9 @@ data class WizardUiState(
             // Pass only the excess reserve, never count both in full.
             val extraBytes = ((image?.sizeBytes() ?: 0L) + (128L shl 20) - InstanceCreationWizardModel.RESERVED_HOST_BYTES).coerceAtLeast(0L)
             val gate = storageGate(model, facts, extraBytes)
-            val options = WizardDistroCatalog.official
+            val options = WizardDistroCatalog.optionsFor(
+                includeAlpine = facts.umlFastProfileEnabled || model.distroId == "alpine",
+            )
             return StorageUi(
                 distroOptions = options,
                 selectedDistroId = model.distroId,
@@ -473,31 +476,52 @@ data class WizardUiState(
             )
             val fullProfileWorkloadBlocker = fullProfileVerdict?.let {
                 fullProfileBlocker(model, facts, floor, workload, it)
+                    ?: if (facts.publicFullProfileEnabled && !facts.isolatedQaFullProfileEnabled &&
+                        verdict.preflightVerdict().code() == ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED
+                    ) "当前版本尚未通过此宿主的 UML 准入验证。" else null
             }
             val preflight = facts.umlPreflight
             val status = preflight?.status()
             val pageSize = preflight?.hostPageSizeBytes() ?: -1
             val fullProfilePreflightPending = fullProfileVerdict?.isCreatable() == true &&
+                facts.isolatedQaFullProfileEnabled &&
                 fullProfileWorkloadBlocker == null && preflight == null
-            val qaFullProfileSelectable = fullProfileVerdict != null && fullProfileWorkloadBlocker == null &&
+            val fullProfileSelectable = fullProfileVerdict != null && fullProfileWorkloadBlocker == null &&
                 status == StandalonePreflightStatus.READY && pageSize == QA_HOST_PAGE_SIZE_BYTES &&
                 fullProfileVerdict.allowsHostPageSize(pageSize)
-            val qaFullProfileEligible = qaFullProfileSelectable && fullProfileVerdict?.isCreatable() == true
-            val selectable = buildList {
-                addAll(verdict.selectableStrategies())
-                if (verdict.canCreateInstance() && (fullProfileVerdict != null ||
-                        model.selectedExecutionStrategy == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
-                ) {
-                    add(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
-                }
-                if (qaFullProfileSelectable) add(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
-            }.distinct()
+            val qaFullProfileEligible = fullProfileSelectable &&
+                facts.isolatedQaFullProfileEnabled && fullProfileVerdict?.isCreatable() == true
+            val publicFullProfileOptIn = fullProfileSelectable &&
+                !facts.isolatedQaFullProfileEnabled &&
+                facts.publicFullProfileEnabled &&
+                fullProfileVerdict?.isCreatable() == true
+            // Alpine's pinned minirootfs has no interchangeable QEMU/AVF catalog entry.
+            val alpineOnly = facts.umlFastProfileEnabled && model.distroId.equals("alpine", ignoreCase = true)
+            val umlOnlyAlpineFast = alpineOnly && facts.deviceFloor != null &&
+                verdict.umlSelectable() && pageSize == QA_HOST_PAGE_SIZE_BYTES
+            val alpineBlocked = alpineOnly && !umlOnlyAlpineFast
+            val selectable = if (alpineBlocked) {
+                emptyList()
+            } else if (umlOnlyAlpineFast) {
+                listOf(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+            } else {
+                buildList {
+                    addAll(verdict.selectableStrategies())
+                    if (verdict.canCreateInstance() && (fullProfileVerdict != null ||
+                            model.selectedExecutionStrategy == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+                    ) {
+                        add(FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+                    }
+                    if (fullProfileSelectable) add(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
+                }.distinct()
+            }
             val offerMode = when {
                 qaFullProfileEligible -> ExecutionStrategyAdmissionEvaluator.OfferMode.CONDITIONAL_RECOMMENDED
-                qaFullProfileSelectable -> ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN
+                publicFullProfileOptIn || fullProfileSelectable -> ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN
                 else -> verdict.offerMode()
             }
             val defaultStrategy = when {
+                umlOnlyAlpineFast -> FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 qaFullProfileEligible -> FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 fullProfileVerdict != null -> FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
                 else -> verdict.defaultStrategy()
@@ -510,7 +534,7 @@ data class WizardUiState(
                     existingStrategy -> verdict.existingStrategyCapabilities()
                     else -> ExecutionStrategyPresentation.baselineMatrixFor(strategy)
                 }
-            val resolvedUmlProfile = if (qaFullProfileSelectable) {
+            val resolvedUmlProfile = if (fullProfileSelectable) {
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
             } else {
                 null
@@ -530,25 +554,45 @@ data class WizardUiState(
             }
             val defaultNotice = when {
                 !verdict.canCreateInstance() -> verdict.userVisibleNotice()
+                alpineBlocked && preflight == null -> "正在检查 Alpine UML 快速档，请稍候。"
+                alpineBlocked && preflight?.status() == StandalonePreflightStatus.UNAVAILABLE ->
+                    preflight.detail().ifBlank { "当前设备不支持 Alpine UML 快速档。" }
+                alpineBlocked && (facts.deviceFloor == null || floor.emulatorNotice() != null ||
+                    pageSize != QA_HOST_PAGE_SIZE_BYTES) ->
+                    "Alpine UML 快速档需要已验证的 4 KB ARM64 物理设备。可改选支持 QEMU 的发行版。"
+                alpineBlocked -> "当前配置不支持 Alpine UML 快速档，请检查内核载荷并关闭未支持的启动选项。"
+                umlOnlyAlpineFast ->
+                    "Alpine Linux 3.22.2 已在 4 KB 物理设备开放 UML 快速档，适合终端与轻量命令行服务。"
                 qaFullProfileEligible -> {
-                    val distroName = WizardDistroCatalog.official.firstOrNull { it.id == model.distroId }?.name
+                    val distroName = WizardDistroCatalog.all.firstOrNull { it.id == model.distroId }?.name
                         ?: model.distroId
                     "$distroName ${fullProfileVerdict?.version().orEmpty()} 已通过 4 KB 物理设备的 UML 完整档隔离 QA 验证。预检和启动选项符合要求，建议用完整档新建实例。"
                 }
-                qaFullProfileSelectable && candidateLabel != null ->
+                publicFullProfileOptIn -> {
+                    val distroName = WizardDistroCatalog.all.firstOrNull { it.id == model.distroId }?.name
+                        ?: model.distroId
+                    "$distroName ${fullProfileVerdict?.version().orEmpty()} 已在 4 KB 物理设备开放 UML 完整档（支持原生 systemd）；默认使用 QEMU 兼容引擎，也可手动切换为 UML 完整档。"
+                }
+                fullProfileSelectable && candidateLabel != null ->
                     "$candidateLabel 候选，仅供 4 KB 真机隔离验收。新建实例默认使用软件模拟。$policyNotice"
                 fullProfilePreflightPending -> "正在检查 UML 完整档。等待预检结果，或选择兼容模式立即继续。"
                 fullProfileVerdict != null ->
                     "${fullProfileWorkloadBlocker ?: fullProfilePreflightBlocker(status)} 新建实例默认使用软件模拟。"
-                !facts.isolatedQaFullProfileEnabled &&
+                !facts.isolatedQaFullProfileEnabled && !facts.publicFullProfileEnabled &&
                     verdict.preflightVerdict().code() == ExecutionPolicyContract.PreflightCode.PROMOTION_GATE_LOCKED ->
-                    "新建实例沿用当前可用的执行策略。UML 完整档仅在 4 KB 物理设备的隔离 QA 通道开放。"
+                    "新建实例沿用当前可用的执行策略。独立 UML 仅对已验证的 4 KB 物理设备桶位开放。"
                 else -> verdict.userVisibleNotice()
             }
             val notice = when {
                 explicitSelection == FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION &&
                     (fullProfilePreflightPending || qaFullProfileEligible) ->
                     "已选择兼容模式。新建实例将使用软件模拟。"
+                explicitSelection == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+                    publicFullProfileOptIn -> {
+                    val distroName = WizardDistroCatalog.all.firstOrNull { it.id == model.distroId }?.name
+                        ?: model.distroId
+                    "已选择 UML 完整档（4 KB 物理设备）。$distroName ${fullProfileVerdict?.version().orEmpty()} 将使用用户态完整内核与原生 systemd（不含桌面与 9p 共享目录）。"
+                }
                 explicitSelection == FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION &&
                     fullProfileVerdict != null -> "已选择硬件虚拟化。启动时会重新检查设备条件，必要时改用软件模拟。"
                 else -> defaultNotice
@@ -560,12 +604,12 @@ data class WizardUiState(
                 selectableStrategies = selectable,
                 activeCapabilityMatrix = matrixFor(selected),
                 umlCapabilityMatrix = verdict.umlCapabilityMatrix(),
-                preflightCode = if (qaFullProfileSelectable) {
+                preflightCode = if (fullProfileSelectable) {
                     ExecutionPolicyContract.PreflightCode.READY
                 } else {
                     verdict.preflightVerdict().code()
                 },
-                fallbackReason = if (qaFullProfileSelectable) {
+                fallbackReason = if (fullProfileSelectable) {
                     ExecutionPolicyContract.FallbackReason.NONE
                 } else {
                     verdict.fallbackReason()
@@ -574,19 +618,19 @@ data class WizardUiState(
                 unsupportedUmlCapabilities = ExecutionStrategyPresentation.unverifiedCapabilities(
                     verdict.umlCapabilityMatrix(),
                 ),
-                shouldShowCard = verdict.canCreateInstance(),
+                shouldShowCard = verdict.canCreateInstance() && !alpineBlocked,
                 resolvedUmlKernelProfile = resolvedUmlProfile,
                 hasExplicitSelection = explicitSelection != null,
                 awaitingDefaultPreflight = fullProfilePreflightPending && explicitSelection == null,
                 persistQemuDefault = fullProfileVerdict != null,
             )
             return StrategyProjection(
-                deviceFloorRefusal = if (verdict.canCreateInstance()) null else verdict.userVisibleNotice(),
+                deviceFloorRefusal = if (verdict.canCreateInstance() && !alpineBlocked) null else defaultNotice,
                 strategyUi = strategyUi,
                 recommendation = WizardStrategyRecommendation(
-                    strategy = defaultStrategy.takeIf { verdict.canCreateInstance() && !fullProfilePreflightPending },
+                    strategy = defaultStrategy.takeIf { strategyUi.shouldShowCard && !fullProfilePreflightPending },
                     kernelProfile = strategyUi.kernelProfileFor(defaultStrategy),
-                    matrix = matrixFor(defaultStrategy).takeIf { verdict.canCreateInstance() && !fullProfilePreflightPending },
+                    matrix = matrixFor(defaultStrategy).takeIf { strategyUi.shouldShowCard && !fullProfilePreflightPending },
                     reason = defaultNotice,
                 ),
             )
@@ -601,13 +645,17 @@ data class WizardUiState(
         ): String? {
             val preflight = facts.umlPreflight
             val pageSize = preflight?.hostPageSizeBytes() ?: -1
+            val candidateAllowed = facts.isolatedQaFullProfileEnabled && facts.distroCandidateValidationEnabled
             return when {
                 !floor.canCreateFullLinuxInstance() -> floor.refusalReason() ?: "设备未满足实例创建条件。"
-                !facts.isolatedQaFullProfileEnabled -> "UML 完整档仅在 4 KB 物理设备的隔离 QA 通道开放。"
+                !facts.isolatedQaFullProfileEnabled && !facts.publicFullProfileEnabled ->
+                    "当前安装包未内置 UML 完整档内核，UML 完整档暂未开放。"
                 facts.recommendationRevoked -> "UML 完整档的新建推荐已撤回。"
-                !distro.canRunInQa(facts.distroCandidateValidationEnabled) -> "该发行版的 UML 完整档尚未通过验收。"
+                !distro.canRunInQa(candidateAllowed) -> "该发行版的 UML 完整档尚未通过验收。"
                 facts.deviceFloor == null -> "尚未确认宿主是否为 4 KB 物理设备。"
                 floor.emulatorNotice() != null -> "当前宿主为模拟器，UML 完整档仅在 4 KB 物理设备验证。"
+                preflight?.status() == StandalonePreflightStatus.UNAVAILABLE && preflight.detail().isNotBlank() ->
+                    preflight.detail()
                 pageSize == 16384 -> "当前宿主使用 16 KB 页，UML 完整档目前仅在 4 KB 物理设备验证。"
                 model.hardwareProfile.totalCores() < UmlLaunchSpec.MIN_SMP_VCPUS ->
                     "UML 完整档至少需要 ${UmlLaunchSpec.MIN_SMP_VCPUS} 个 vCPU，当前宿主无法分配。"
@@ -903,6 +951,8 @@ data class WizardFacts(
     val requiresSystemdOverride: Boolean? = null,
     val requiresGpuOverride: Boolean? = null,
     val isolatedQaFullProfileEnabled: Boolean = false,
+    val publicFullProfileEnabled: Boolean = false,
+    val umlFastProfileEnabled: Boolean = false,
     val distroCandidateValidationEnabled: Boolean = false,
     val cpuCoresEdited: Boolean = false,
     /** W04-08：UML 宿主 Vulkan 预检能力评估；null 表示 fail-closed 不可用（保持既有快照零漂移）。 */
@@ -1208,6 +1258,19 @@ object WizardDistroCatalog {
             iconRes = io.github.nyzeep.orchestella.R.drawable.ic_distro_rocky,
         ),
     )
+
+    val umlFastAlpine: DistroOptionUi = DistroOptionUi(
+        id = "alpine",
+        name = "Alpine Linux",
+        tag = "极致轻量 · UML 快速档 · 3.22.2",
+        desc = "内置离线 minirootfs，4 KB 设备约 2 秒冷启，精简 CLI 环境",
+        iconRes = io.github.nyzeep.orchestella.R.drawable.oe3_distro_alpinelinux,
+    )
+
+    val all: List<DistroOptionUi> = official + umlFastAlpine
+
+    fun optionsFor(includeAlpine: Boolean): List<DistroOptionUi> =
+        if (includeAlpine) all else official
 }
 
 /** Display order only; the model still serializes its original named steps. */

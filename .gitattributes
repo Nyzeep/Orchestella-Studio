@@ -18,6 +18,21 @@ guest-assets/** text eol=lf
 # Runtime manifests validate the exact packaged bytes, including license text.
 app/src/main/assets/** -text whitespace=cr-at-eol
 app/src/main/assets/NOTICE.GUEST-RUNTIME whitespace=-blank-at-eof,cr-at-eol
+# The Flutter preview and Android app bundle the same OFL license bytes.
+orchestella_flutter/assets/licenses/JetBrainsMono-OFL-1.1.txt -text
+# The UML corresponding-source manifest hashes these native build inputs.
+app/src/main/cpp/CMakeLists.txt text eol=lf
+app/src/main/cpp/uml_pty_jni.cpp text eol=lf
+app/src/main/cpp/uml_shm_jni.cpp text eol=lf
+# Both UML profiles need reproducible Linux configs and executable init scripts.
+research/uml-kernel-build/defconfigs/linux-bionic.config text eol=lf
+research/uml-kernel-build/defconfigs/linux-bionic-smp.config text eol=lf
+research/uml-fastboot/defconfig-fast text eol=lf
+research/uml-fastboot/defconfig-fast.fragment text eol=lf
+research/uml-fastboot/initramfs/init text eol=lf
+research/uml-full/defconfig-full text eol=lf
+research/uml-full/defconfig-full.fragment text eol=lf
+research/uml-full/initramfs/init text eol=lf
 
 # Unified diff files represent blank context lines as a single space; that is
 # wire format, not trailing whitespace in the change itself.

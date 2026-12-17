@@ -43,6 +43,7 @@ class InstanceDetailViewModel(
     private val isolatedQaFullProfileEnabled: Boolean =
         BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
     val portForwardingRulesProvider: (String) -> List<PortForwardingRule> = { emptyList() },
+    private val publicFullProfileEnabled: Boolean = BuildConfig.UML_BUNDLED_FULL_PROFILE,
 ) {
 
     sealed class UpdateHardwareResult {
@@ -288,6 +289,7 @@ class InstanceDetailViewModel(
                 distroId,
                 instance.kernelProfile(),
                 isolatedQaFullProfileEnabled,
+                publicFullProfileEnabled,
             ).isNotEmpty()
         val displayTransportBadge = resolveDisplayTransportBadge(isRunning, liveSession, capabilityMatrix)
         val unsupportedSummary = when {

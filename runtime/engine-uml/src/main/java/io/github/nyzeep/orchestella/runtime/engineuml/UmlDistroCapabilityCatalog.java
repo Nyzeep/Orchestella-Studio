@@ -580,6 +580,10 @@ public final class UmlDistroCapabilityCatalog {
         String id = verdict.distroId();
         DistroRuntimeSpec spec = DISTRO_RUNTIME_SPECS.getOrDefault(id, DEFAULT_RUNTIME_SPEC);
         String defaultHostname = "qa-uml-" + ("unknown".equals(id) ? "linux" : id);
+        // Verified CREATABLE full-profile distros (Alpine, Debian 13, Ubuntu 24.04) are admitted
+        // on 4 KB public builds when full-smp-arm64 is bundled; QA_CANDIDATE and REFUSED distros
+        // remain strictly restricted to isolated QA validation channels.
+        boolean requiresIsolatedQa = profile == KernelProfile.FULL_SMP_ARM64 && !verdict.isCreatable();
         return new UmlDistroRuntimeProfile(
                 id,
                 verdict.version(),
@@ -593,6 +597,6 @@ public final class UmlDistroCapabilityCatalog {
                 defaultHostname,
                 spec.provisionMemMb(),
                 spec.provisionTimeoutMs(),
-                profile == KernelProfile.FULL_SMP_ARM64);
+                requiresIsolatedQa);
     }
 }

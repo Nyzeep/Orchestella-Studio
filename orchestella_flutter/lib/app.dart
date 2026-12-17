@@ -10,6 +10,7 @@ import 'ui/core/glass/optical_glass_frame_gate.dart';
 import 'ui/core/glass/optical_glass_host.dart';
 import 'ui/core/glass/optical_glass_tier.dart';
 import 'ui/core/theme/optical_tokens.dart';
+import 'ui/core/theme/workstation_theme_cross_fade.dart';
 import 'ui/features/workstation/workstation_screen.dart';
 import 'ui/features/workstation/workstation_view_model.dart';
 
@@ -161,8 +162,10 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
       ),
       builder: (context, _, workstation) {
         final optical = vm.opticalTheme;
-        final still =
-            vm.reduceMotion || MediaQuery.disableAnimationsOf(context);
+        final systemDisablesAnimations = MediaQuery.disableAnimationsOf(
+          context,
+        );
+        final still = vm.reduceMotion || systemDisablesAnimations;
         final full =
             vm.requestedGlassTier == OpticalGlassTier.full &&
             vm.gpuRefractionEnabled;
@@ -182,50 +185,66 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
             highContrast: vm.highContrast,
             lowRamDevice: vm.lowRamDevice,
             refractionEnabled: vm.gpuRefractionEnabled,
-            appBuilder: (quality, home) => prism.PrismApp(
-              debugShowCheckedModeBanner: false,
-              title: 'Orchestella',
-              theme: optical.prismTheme,
-              liquidGlass: quality,
-              textScale: MediaQuery.textScalerOf(context).scale(14) / 14,
-              maxTextScale: 1.30,
-              localizationsDelegates: const [
-                _PrismStringsDelegate(),
-                DefaultMaterialLocalizations.delegate,
-              ],
-              builder: (context, child) => prism.ViewScope(
-                size: MediaQuery.sizeOf(context),
-                isMobile: MediaQuery.sizeOf(context).width < 780,
-                child: prism.LiquidGlassScope(
-                  enabled: quality != null && full && !still,
-                  quality: quality ?? prism.LiquidGlassQuality.standard,
-                  child: prism.ButtonTheme(
-                    data: optical.prismButtons,
-                    // Native forms, license viewer and error snackbars still
-                    // need the Flutter form theme and a messenger.
-                    child: AnimatedTheme(
-                      data: _materialFor(optical),
-                      duration: still
-                          ? Duration.zero
-                          : const Duration(milliseconds: 240),
-                      curve: Curves.easeOutCubic,
-                      child: ScaffoldMessenger(child: child!),
+            appBuilder: (quality, home) {
+              // Prism 0.1.3 snapshots before its boundary has a usable size.
+              // Disable only that internal crossfade, and restore the real
+              // motion preference below its wrapper for pages and controls.
+              return MediaQuery(
+                data: MediaQuery.of(context).copyWith(disableAnimations: true),
+                child: prism.PrismApp(
+                  debugShowCheckedModeBanner: false,
+                  title: 'Orchestella',
+                  theme: optical.prismTheme,
+                  liquidGlass: quality,
+                  textScale: MediaQuery.textScalerOf(context).scale(14) / 14,
+                  maxTextScale: 1.30,
+                  localizationsDelegates: const [
+                    _PrismStringsDelegate(),
+                    DefaultMaterialLocalizations.delegate,
+                  ],
+                  builder: (context, child) => MediaQuery(
+                    data: MediaQuery.of(context)
+                        .copyWith(disableAnimations: systemDisablesAnimations),
+                    child: WorkstationThemeCrossFade(
+                      theme: optical.prismTheme,
+                      animationsDisabled: still,
+                      child: prism.ViewScope(
+                        size: MediaQuery.sizeOf(context),
+                        isMobile: MediaQuery.sizeOf(context).width < 780,
+                        child: prism.LiquidGlassScope(
+                          enabled: quality != null && full && !still,
+                          quality: quality ?? prism.LiquidGlassQuality.standard,
+                          child: prism.ButtonTheme(
+                            data: optical.prismButtons,
+                            // Native forms, license viewer and error snackbars
+                            // still need the Flutter form theme and a messenger.
+                            child: AnimatedTheme(
+                              data: _materialFor(optical),
+                              duration: still
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 240),
+                              curve: Curves.easeOutCubic,
+                              child: ScaffoldMessenger(child: child!),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
+                  // Prism's animated card route needs a second snapshot host.
+                  // This single-page shell already animates its own sections.
+                  onGenerateRoute: (settings) =>
+                      settings.name == Navigator.defaultRouteName
+                      ? PageRouteBuilder<void>(
+                          settings: settings,
+                          transitionDuration: Duration.zero,
+                          reverseTransitionDuration: Duration.zero,
+                          pageBuilder: (_, _, _) => home,
+                        )
+                      : null,
                 ),
-              ),
-              // Prism's animated card route needs a second snapshot host.
-              // This single-page shell already animates its own sections.
-              onGenerateRoute: (settings) =>
-                  settings.name == Navigator.defaultRouteName
-                  ? PageRouteBuilder<void>(
-                      settings: settings,
-                      transitionDuration: Duration.zero,
-                      reverseTransitionDuration: Duration.zero,
-                      pageBuilder: (_, _, _) => home,
-                    )
-                  : null,
-            ),
+              );
+            },
             child: workstation!,
           ),
         );

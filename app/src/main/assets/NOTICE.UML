@@ -170,9 +170,9 @@ A UML kernel upgrade is one atomic change: a new fixed public tag, a new
 matching source record, and new PIN_MANIFEST values, updated in the same
 change as the binary. Shipped bytes and this notice must never disagree.
 
-full-smp-arm64 optional QA profile (staged via -Porchestella.uml.fullProfileDir)
+full-smp-arm64 optional profile (staged via -Porchestella.uml.fullProfileDir)
 --------------------------------------------------------------------------------
-When an isolated QA build stages the W01-02 full-profile payload, it ships
+When a release or isolated QA build stages the full-profile payload, it ships
 lib/arm64-v8a/libuml_kernel_full.so (linux-full) and
 lib/arm64-v8a/libuml_stub_full.so (16 KB relinked stub_exe_full) alongside the
 baseline components above:
@@ -196,6 +196,9 @@ baseline components above:
       lib/arm64-v8a/libuml_stub_full.so   (stub_exe_full)  87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12
       initramfs-full.cpio.gz                               ee1b03084b60eb846a3d1a2fd854904af9a4cd0fb3446ebbc5140439f4da7496
   - Accounting manifest: assets/uml-full-profile-v1.sha256.
+  - Public binaries with this profile require the standard+full source
+    archive, including both build recipes and the pinned upstream sources.
+    The full profile does not include the optional QA graphics components.
   - Licensing status: libuml_kernel_full.so and libuml_stub_full.so
     follow GPL-2.0-only as described under `stub_exe` above.
 
