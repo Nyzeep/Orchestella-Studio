@@ -250,7 +250,7 @@ public final class InstanceSnapshotManager {
         }
 
         try {
-            String content = Files.readString(indexFile, StandardCharsets.UTF_8).trim();
+            String content = new String(Files.readAllBytes(indexFile), StandardCharsets.UTF_8).trim();
             if (content.isEmpty() || !content.startsWith("[") || !content.endsWith("]")) {
                 return Collections.emptyList();
             }
@@ -291,7 +291,7 @@ public final class InstanceSnapshotManager {
         }
         sb.append("]\n");
 
-        Files.writeString(tmpFile, sb.toString(), StandardCharsets.UTF_8);
+        Files.write(tmpFile, sb.toString().getBytes(StandardCharsets.UTF_8));
 
         try {
             Files.move(tmpFile, indexFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

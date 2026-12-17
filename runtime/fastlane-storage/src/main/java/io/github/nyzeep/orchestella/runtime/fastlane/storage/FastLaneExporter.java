@@ -8,7 +8,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.Objects;
 import java.util.zip.GZIPOutputStream;
 
@@ -65,7 +64,7 @@ public final class FastLaneExporter {
                 manifest.add(new ExportManifest.Entry(
                         entry.path(),
                         entry.size(),
-                        HexFormat.of().formatHex(fileDigest.digest()),
+                        toHex(fileDigest.digest()),
                         entry.modifiedTime()));
             }
             writer.finish();
@@ -88,7 +87,7 @@ public final class FastLaneExporter {
                     manifest,
                     options.archiveName(),
                     counting.count(),
-                    HexFormat.of().formatHex(archiveHash));
+                    toHex(archiveHash));
         } catch (StorageIOException failure) {
             abortQuietly(sink);
             throw failure.storage();
@@ -113,6 +112,16 @@ public final class FastLaneExporter {
         if (token.isCancelled()) {
             throw new StorageException(StorageFailure.CANCELLED, "operation cancelled");
         }
+    }
+
+    private static String toHex(byte[] bytes) {
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = Character.forDigit(v >>> 4, 16);
+            out[i * 2 + 1] = Character.forDigit(v & 0x0F, 16);
+        }
+        return new String(out);
     }
 
     private static MessageDigest sha256() {

@@ -488,11 +488,21 @@ public final class Axp1Connection implements Closeable {
                 token = new byte[tokenLength];
                 in.readFully(token);
             }
-            byte[] capabilities = in.readAllBytes();
+            byte[] capabilities = readAllBytes(in);
             return new ParsedHandshake(role, nonce, token, Axp1Capabilities.decode(capabilities));
         } catch (IOException failure) {
             throw new Axp1Exception(Axp1Error.PROTOCOL_ERROR, "truncated handshake", failure);
         }
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
     }
 
     private static boolean tokenEquals(String expected, byte[] actual) {

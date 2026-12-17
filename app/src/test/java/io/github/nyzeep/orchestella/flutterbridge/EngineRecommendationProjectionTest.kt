@@ -117,7 +117,10 @@ class EngineRecommendationProjectionTest {
         assertTrue(umlFull.available)
         assertFalse(umlFull.recommended)
         assertEquals("4 KB 设备可选", umlFull.statusLabel)
-        assertTrue(umlFull.detail.contains("Docker Engine"))
+        assertTrue(umlFull.detail.contains("Debian 13"))
+        assertTrue(umlFull.detail.contains("Ubuntu 24.04"))
+        assertTrue(umlFull.detail.contains("systemd"))
+        assertFalse(umlFull.detail.contains("Docker"))
     }
 
     @Test

@@ -17,7 +17,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -157,7 +156,7 @@ public final class ReadOnlyStager implements AutoCloseable {
                 if (file.declaredBytes() >= 0 && count != file.declaredBytes()) {
                     throw new IOException("Source ended with a different declared size");
                 }
-                String digest = HexFormat.of().formatHex(hash.digest());
+                String digest = toHex(hash.digest());
                 if (file.expectedSha256() != null && !digest.equals(file.expectedSha256().toLowerCase(Locale.ROOT))) {
                     throw new IOException("Selected source hash mismatch");
                 }
@@ -238,7 +237,17 @@ public final class ReadOnlyStager implements AutoCloseable {
                 hash.update(buffer, 0, count);
             }
         }
-        return HexFormat.of().formatHex(hash.digest());
+        return toHex(hash.digest());
+    }
+
+    private static String toHex(byte[] bytes) {
+        char[] chars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int value = bytes[i] & 0xFF;
+            chars[i * 2] = Character.forDigit(value >>> 4, 16);
+            chars[i * 2 + 1] = Character.forDigit(value & 0x0F, 16);
+        }
+        return new String(chars);
     }
 
     /** Cleanup targets only names created by this transaction, without traversal or broad glob deletion. */

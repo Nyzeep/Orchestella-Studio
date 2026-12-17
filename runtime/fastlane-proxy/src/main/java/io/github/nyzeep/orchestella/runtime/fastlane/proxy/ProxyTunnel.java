@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.runtime.fastlane.proxy;
 
 import io.github.nyzeep.orchestella.runtime.fastlane.FastLaneChannel;
+import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,6 +18,23 @@ import java.util.concurrent.atomic.LongAdder;
  * shuts the target's output and downstream EOF closes the channel.
  */
 final class ProxyTunnel implements Closeable {
+    private static final OutputStream NULL_OUTPUT_STREAM = new OutputStream() {
+        @Override
+        public void write(int value) {
+            // Discard.
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) {
+            if (bytes == null) {
+                throw new NullPointerException();
+            }
+            if (offset < 0 || length < 0 || offset > bytes.length - length) {
+                throw new IndexOutOfBoundsException();
+            }
+        }
+    };
+
     private final InputStream clientInput;
     private final OutputStream clientOutput;
     private final Closeable clientCloseable;
@@ -135,7 +153,7 @@ final class ProxyTunnel implements Closeable {
             return target.getOutputStream();
         } catch (IOException failure) {
             close();
-            return OutputStream.nullOutputStream();
+            return NULL_OUTPUT_STREAM;
         }
     }
 
@@ -144,7 +162,7 @@ final class ProxyTunnel implements Closeable {
             return target.getInputStream();
         } catch (IOException failure) {
             close();
-            return InputStream.nullInputStream();
+            return new ByteArrayInputStream(new byte[0]);
         }
     }
 

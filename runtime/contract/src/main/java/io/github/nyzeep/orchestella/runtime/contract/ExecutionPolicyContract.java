@@ -677,7 +677,14 @@ public final class ExecutionPolicyContract {
         if (Files.isRegularFile(rootVolume)) {
             byte[] header = new byte[4];
             try (InputStream in = Files.newInputStream(rootVolume)) {
-                int read = in.readNBytes(header, 0, header.length);
+                int read = 0;
+                while (read < header.length) {
+                    int n = in.read(header, read, header.length - read);
+                    if (n < 0) {
+                        break;
+                    }
+                    read += n;
+                }
                 if (read == 4) {
                     if (matchesMagic(header, QCOW2_MAGIC)) {
                         return new PreflightVerdict(

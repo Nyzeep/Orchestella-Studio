@@ -209,7 +209,7 @@ public final class Fln1Payloads {
                 throw new IllegalArgumentException("argv element is too long");
             }
             writeU16(out, bytes.length);
-            out.writeBytes(bytes);
+            out.write(bytes, 0, bytes.length);
         }
         byte[] payload = out.toByteArray();
         if (payload.length > MAX_OPEN_PTY_PAYLOAD) {
