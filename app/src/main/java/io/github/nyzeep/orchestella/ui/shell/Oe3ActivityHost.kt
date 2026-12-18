@@ -1,6 +1,5 @@
 package io.github.nyzeep.orchestella.ui.shell
 
-import android.animation.ValueAnimator
 import android.app.ActivityManager
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -26,9 +25,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.nyzeep.orchestella.ui.oe3.glass.GlassDeviceCap
 import io.github.nyzeep.orchestella.ui.oe3.glass.GlassMode
 import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3ControlBackdrop
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassDeviceCap
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassEnabled
+import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassLowRam
 import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassStrategy
 import io.github.nyzeep.orchestella.ui.oe3.glass.oe3GlassSource
 import io.github.nyzeep.orchestella.ui.oe3.glass.rememberOe3GlassState
+import io.github.nyzeep.orchestella.ui.oe3.motion.rememberOe3ReducedMotion
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
@@ -40,7 +43,9 @@ private data class HostAppearance(
     val pureBlack: Boolean,
     val monoBody: Boolean,
     val textScale: Float,
-    val reduceMotion: Boolean,
+    val powerSave: Boolean,
+    val lowRam: Boolean,
+    val deviceCap: GlassDeviceCap,
     val cornerRadiusDp: Int?,
     val glassLevel: Oe3GlassLevel,
     val surfaceAlpha: Float,
@@ -50,18 +55,16 @@ private data class HostAppearance(
 private fun ComponentActivity.readAppearance(store: ThemeStore): HostAppearance {
     val theme = store.resolve()
     val mode = GlassMode.fromKey(store.uiGlassMode())
-    val still = !ValueAnimator.areAnimatorsEnabled()
-    val constrained = still || getSystemService(PowerManager::class.java)?.isPowerSaveMode == true ||
-        getSystemService(ActivityManager::class.java)?.isLowRamDevice == true ||
-        (mode != GlassMode.Always && GlassDeviceCap.fromKey(store.uiGlassDeviceCap()) == GlassDeviceCap.L0)
     return HostAppearance(
         theme = theme,
         pureBlack = theme.isDark && store.uiPureBlack(),
         monoBody = store.uiFontChoice() == "mono",
         textScale = store.textScaleFactor(),
-        reduceMotion = still,
-        glassLevel = if (constrained) Oe3GlassLevel.None else
-            Oe3GlassStrategy.resolveLevel(mode, store.uiGlassLevelKeyOrNull()),
+        powerSave = getSystemService(PowerManager::class.java)?.isPowerSaveMode == true,
+        lowRam = getSystemService(ActivityManager::class.java)?.isLowRamDevice == true,
+        glassLevel = Oe3GlassStrategy.resolveLevel(mode, store.uiGlassLevelKeyOrNull()),
+        deviceCap = if (mode == GlassMode.Always) GlassDeviceCap.Unlimited else
+            GlassDeviceCap.fromKey(store.uiGlassDeviceCap()),
         cornerRadiusDp = store.cornerRadiusDpOrNull(),
         surfaceAlpha = OeAppBackgroundSpec.surfaceAlpha(store.uiSurfaceOpacityPercent()),
         backgroundUri = store.backgroundUri(),
@@ -108,14 +111,17 @@ internal fun ComponentActivity.setOe3HostContent(
         }
 
         val current = appearance
+        val reducedMotion = rememberOe3ReducedMotion()
+        val constrained = reducedMotion || current.powerSave || current.lowRam || current.deviceCap == GlassDeviceCap.L0
+        val glassLevel = if (constrained) Oe3GlassLevel.None else current.glassLevel
         Oe3Theme(
             theme = current.theme,
             pureBlack = current.pureBlack,
             monoBody = current.monoBody,
             textScale = current.textScale,
-            reduceMotion = current.reduceMotion,
+            reduceMotion = reducedMotion,
             cornerRadiusDp = current.cornerRadiusDp,
-            glassLevel = current.glassLevel,
+            glassLevel = glassLevel,
         ) {
             val isDark = current.theme.isDark
             DisposableEffect(isDark) {
@@ -126,11 +132,14 @@ internal fun ComponentActivity.setOe3HostContent(
             }
             // Only the wallpaper/tonal field is a source. Never sample the
             // wizard content itself or the text fields above this sibling.
-            val backdrop = if (current.glassLevel == Oe3GlassLevel.None) null else rememberOe3GlassState()
+            val backdrop = if (glassLevel == Oe3GlassLevel.None) null else rememberOe3GlassState()
             CompositionLocalProvider(
                 LocalOe3ControlBackdrop provides backdrop,
                 LocalOe3PageBottomPadding provides 0.dp,
                 LocalOeSurfaceAlpha provides current.surfaceAlpha,
+                LocalOe3GlassEnabled provides !constrained,
+                LocalOe3GlassLowRam provides current.lowRam,
+                LocalOe3GlassDeviceCap provides current.deviceCap,
             ) {
                 Box(Modifier.fillMaxSize()) {
                     OeAppBackground(

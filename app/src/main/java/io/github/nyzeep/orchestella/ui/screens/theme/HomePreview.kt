@@ -58,7 +58,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DotMatrixBackdrop
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Ring
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3SegmentedTelemetryBar
+import io.github.nyzeep.orchestella.ui.oe3.components.oe3OpticalSurfaceRim
 import io.github.nyzeep.orchestella.ui.oe3.components.workspaceHeroLight
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3Icon
@@ -120,6 +123,17 @@ fun HomePreview(
                 },
             ),
     ) {
+        Oe3DotMatrixBackdrop(
+            primaryColor = colors.primary,
+            accentColor = colors.accent,
+            inkColor = colors.onSurface,
+            isDark = theme.isDark,
+            pureBlack = pureBlack && theme.isDark,
+            reducedMotion = true,
+            active = false,
+            ambientHalo = false,
+            topClearance = 24.dp,
+        )
         Column(Modifier.fillMaxSize()) {
             HomePreviewSpec.blocks.forEach { block ->
                 Box(
@@ -129,11 +143,11 @@ fun HomePreview(
                 ) {
                     when (block.kind) {
                         HomePreviewBlockKind.Title -> PreviewTitle(colors, fontFamily)
-                        HomePreviewBlockKind.Meta -> PreviewMeta(colors, fontFamily)
-                        HomePreviewBlockKind.HeroCard -> PreviewHero(colors, pureBlack && theme.isDark, cardRadius, fontFamily)
-                        HomePreviewBlockKind.StorageRing -> PreviewStorage(colors, cardRadius, fontFamily)
-                        HomePreviewBlockKind.Metrics -> PreviewMetrics(colors, cardRadius, fontFamily)
-                        HomePreviewBlockKind.RecentInstances -> PreviewRecent(colors, cardRadius, fontFamily)
+                        HomePreviewBlockKind.Meta -> PreviewMeta(colors, theme.isDark, pureBlack && theme.isDark, fontFamily)
+                        HomePreviewBlockKind.HeroCard -> PreviewHero(colors, theme.isDark, pureBlack && theme.isDark, cardRadius, fontFamily)
+                        HomePreviewBlockKind.StorageRing -> PreviewStorage(colors, theme.isDark, pureBlack && theme.isDark, cardRadius, fontFamily)
+                        HomePreviewBlockKind.Metrics -> PreviewMetrics(colors, theme.isDark, pureBlack && theme.isDark, cardRadius, fontFamily)
+                        HomePreviewBlockKind.RecentInstances -> PreviewRecent(colors, theme.isDark, pureBlack && theme.isDark, cardRadius, fontFamily)
                     }
                 }
             }
@@ -236,32 +250,47 @@ private fun PreviewTitle(colors: HomePreviewColors, fontFamily: FontFamily) {
 }
 
 @Composable
-private fun PreviewMeta(colors: HomePreviewColors, fontFamily: FontFamily) {
-    Text(
-        text = "2 个实例 · 1 个运行中",
-        modifier = Modifier.padding(horizontal = 10.dp),
-        style = TextStyle(fontFamily = fontFamily, fontSize = 4.5.sp, lineHeight = 6.sp),
-        color = Color(colors.onSurfaceVariant),
-        maxLines = 1,
-        overflow = TextOverflow.Clip,
-    )
+private fun PreviewMeta(colors: HomePreviewColors, isDark: Boolean, pureBlack: Boolean, fontFamily: FontFamily) {
+    val shape = RoundedCornerShape(6.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp)
+            .clip(shape)
+            .background(Color(colors.surface))
+            .oe3OpticalSurfaceRim(shape, isDark, pureBlack)
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Box(Modifier.size(3.dp).clip(CircleShape).background(Color(colors.primary)))
+        Text(
+            text = "2 个实例 · 1 个运行中",
+            style = TextStyle(fontFamily = fontFamily, fontSize = 4.5.sp, lineHeight = 6.sp, fontFeatureSettings = "tnum"),
+            color = Color(colors.onSurfaceVariant),
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+    }
 }
 
 @Composable
-private fun PreviewHero(colors: HomePreviewColors, pureBlack: Boolean, cardRadius: Dp, fontFamily: FontFamily) {
+private fun PreviewHero(colors: HomePreviewColors, isDark: Boolean, pureBlack: Boolean, cardRadius: Dp, fontFamily: FontFamily) {
     // The real hero is opaque even when the user's other preview surfaces are translucent.
     val surface = colors.surface or 0xFF000000.toInt()
     val raised = colors.surfaceRaised or 0xFF000000.toInt()
     val identityFill = ThemeColors.blend(raised, colors.surfaceHigh or 0xFF000000.toInt(), 0.16f)
     val caption = TextStyle(fontFamily = fontFamily, fontSize = 5.sp, lineHeight = 6.sp)
+    val heroShape = RoundedCornerShape(cardRadius)
     // The preview frame has a fixed aspect ratio; reclaim decorative space, not text height.
     val rowInset = if (LocalDensity.current.fontScale > 1.3f) 2.dp else 5.dp
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 8.dp, vertical = 3.dp)
-            .clip(RoundedCornerShape(cardRadius))
+            .clip(heroShape)
             .workspaceHeroLight(surface, colors.primary, colors.onSurface, colors.onSurfaceVariant, pureBlack)
+            .oe3OpticalSurfaceRim(heroShape, isDark, pureBlack, emphasized = true)
             .padding(horizontal = 7.dp, vertical = rowInset),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -297,38 +326,60 @@ private fun PreviewHero(colors: HomePreviewColors, pureBlack: Boolean, cardRadiu
                     style = caption, color = Color(colors.onSurfaceVariant))
             }
         }
-        Text(
-            stringResource(R.string.ui3_hardware_engine_qemu),
-            modifier = Modifier.background(Color(identityFill), RoundedCornerShape(5.dp))
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            style = caption, color = Color(ThemeColors.readable(colors.onSurface, identityFill)),
-            fontWeight = FontWeight.Medium,
-        )
         Row(
-            Modifier.fillMaxWidth().background(Color(raised), CircleShape).padding(1.5.dp)
-                .background(Color(colors.primary), CircleShape).heightIn(min = 15.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+            modifier = Modifier
+                .background(Color(identityFill), RoundedCornerShape(5.dp))
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Oe3Icon(Oe3Icons.Terminal, contentDescription = null, modifier = Modifier.size(8.dp), tint = Color(colors.onPrimary))
-            Text(stringResource(R.string.ui3_dashboard_open_terminal), style = caption, color = Color(colors.onPrimary),
-                fontWeight = FontWeight.SemiBold)
+            Box(Modifier.width(1.5.dp).height(6.dp).clip(CircleShape).background(Color(colors.onSurfaceVariant)))
+            Text(
+                stringResource(R.string.ui3_hardware_engine_qemu),
+                style = caption, color = Color(ThemeColors.readable(colors.onSurface, identityFill)),
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                Modifier.weight(1f).background(Color(raised), CircleShape).padding(1.5.dp)
+                    .background(Color(colors.primary), CircleShape).heightIn(min = 15.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Oe3Icon(Oe3Icons.Terminal, contentDescription = null, modifier = Modifier.size(8.dp), tint = Color(colors.onPrimary))
+                Text(stringResource(R.string.ui3_dashboard_open_terminal), style = caption, color = Color(colors.onPrimary),
+                    fontWeight = FontWeight.SemiBold)
+            }
+            Box(
+                Modifier.size(16.dp).clip(RoundedCornerShape(5.dp)).background(Color(colors.surfaceHigh)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Oe3Icon(Oe3Icons.Config, contentDescription = null, modifier = Modifier.size(8.dp), tint = Color(colors.onSurface))
+            }
         }
     }
 }
 
 @Composable
-private fun PreviewStorage(colors: HomePreviewColors, cardRadius: Dp, fontFamily: FontFamily) {
+private fun PreviewStorage(colors: HomePreviewColors, isDark: Boolean, pureBlack: Boolean, cardRadius: Dp, fontFamily: FontFamily) {
+    val cardShape = RoundedCornerShape(cardRadius)
     Row(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 8.dp, vertical = 3.dp)
-            .clip(RoundedCornerShape(cardRadius))
+            .clip(cardShape)
             .background(Color(colors.surface))
+            .oe3OpticalSurfaceRim(cardShape, isDark, pureBlack)
             .padding(horizontal = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
             Text(
                 text = "存储",
                 style = TextStyle(fontFamily = fontFamily, fontSize = 5.5.sp, lineHeight = 7.sp),
@@ -337,10 +388,17 @@ private fun PreviewStorage(colors: HomePreviewColors, cardRadius: Dp, fontFamily
             )
             Text(
                 text = "66 GB",
-                style = TextStyle(fontFamily = fontFamily, fontSize = 9.sp, lineHeight = 11.sp),
+                style = TextStyle(fontFamily = fontFamily, fontSize = 9.sp, lineHeight = 11.sp, fontFeatureSettings = "tnum"),
                 color = Color(colors.onSurface),
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
+            )
+            Oe3SegmentedTelemetryBar(
+                progress = 66f / 128f,
+                activeColor = Color(colors.primary),
+                trackColor = Color(colors.surfaceHigh),
+                segments = 10,
+                barHeight = 2.5.dp,
             )
             Text(
                 text = "共 128 GB",
@@ -359,7 +417,7 @@ private fun PreviewStorage(colors: HomePreviewColors, cardRadius: Dp, fontFamily
         ) {
             Text(
                 text = "52%",
-                style = TextStyle(fontFamily = fontFamily, fontSize = 6.sp, lineHeight = 8.sp),
+                style = TextStyle(fontFamily = fontFamily, fontSize = 6.sp, lineHeight = 8.sp, fontFeatureSettings = "tnum"),
                 color = Color(colors.onSurface),
                 fontWeight = FontWeight.SemiBold,
             )
@@ -368,18 +426,20 @@ private fun PreviewStorage(colors: HomePreviewColors, cardRadius: Dp, fontFamily
 }
 
 @Composable
-private fun PreviewMetrics(colors: HomePreviewColors, cardRadius: Dp, fontFamily: FontFamily) {
+private fun PreviewMetrics(colors: HomePreviewColors, isDark: Boolean, pureBlack: Boolean, cardRadius: Dp, fontFamily: FontFamily) {
+    val cardShape = RoundedCornerShape(cardRadius)
     Row(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 8.dp, vertical = 3.dp)
-            .clip(RoundedCornerShape(cardRadius))
+            .clip(cardShape)
             .background(Color(colors.surface))
+            .oe3OpticalSurfaceRim(cardShape, isDark, pureBlack)
             .padding(6.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        PreviewMetric("CPU", "4 vCPU", 0.5f, colors.primary, colors, cardRadius, fontFamily, Modifier.weight(1f))
-        PreviewMetric("内存", "5 GB", 0.625f, colors.accent, colors, cardRadius, fontFamily, Modifier.weight(1f))
+        PreviewMetric("CPU", "4 vCPU", 0.5f, colors.primary, colors, isDark, pureBlack, cardRadius, fontFamily, Modifier.weight(1f))
+        PreviewMetric("内存", "5 GB", 0.625f, colors.accent, colors, isDark, pureBlack, cardRadius, fontFamily, Modifier.weight(1f))
     }
 }
 
@@ -390,24 +450,31 @@ private fun PreviewMetric(
     fraction: Float,
     barColor: Int,
     colors: HomePreviewColors,
+    isDark: Boolean,
+    pureBlack: Boolean,
     cardRadius: Dp,
     fontFamily: FontFamily,
     modifier: Modifier = Modifier,
 ) {
+    val tileShape = RoundedCornerShape(cardRadius)
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(cardRadius))
+            .clip(tileShape)
             .background(Color(colors.surfaceRaised))
+            .oe3OpticalSurfaceRim(tileShape, isDark, pureBlack)
             .padding(6.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        Text(
-            text = label,
-            style = TextStyle(fontFamily = fontFamily, fontSize = 4.5.sp, lineHeight = 5.5.sp),
-            color = Color(colors.onSurfaceVariant),
-            maxLines = 1,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.5.dp)) {
+            Box(Modifier.size(3.dp).clip(CircleShape).background(Color(barColor)))
+            Text(
+                text = label,
+                style = TextStyle(fontFamily = fontFamily, fontSize = 4.5.sp, lineHeight = 5.5.sp),
+                color = Color(colors.onSurfaceVariant),
+                maxLines = 1,
+            )
+        }
         Text(
             text = value,
             style = TextStyle(fontFamily = fontFamily, fontSize = 8.sp, lineHeight = 10.sp, fontFeatureSettings = "tnum"),
@@ -417,26 +484,18 @@ private fun PreviewMetric(
             overflow = TextOverflow.Clip,
         )
         Spacer(Modifier.height(3.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(3.dp)
-                .clip(RoundedCornerShape(50))
-                .background(Color(colors.surfaceHigh)),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(fraction)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(barColor)),
-            )
-        }
+        Oe3SegmentedTelemetryBar(
+            progress = fraction,
+            activeColor = Color(barColor),
+            trackColor = Color(colors.surfaceHigh),
+            segments = 8,
+            barHeight = 3.dp,
+        )
     }
 }
 
 @Composable
-private fun PreviewRecent(colors: HomePreviewColors, cardRadius: androidx.compose.ui.unit.Dp, fontFamily: FontFamily) {
+private fun PreviewRecent(colors: HomePreviewColors, isDark: Boolean, pureBlack: Boolean, cardRadius: androidx.compose.ui.unit.Dp, fontFamily: FontFamily) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -444,8 +503,8 @@ private fun PreviewRecent(colors: HomePreviewColors, cardRadius: androidx.compos
             .padding(top = 2.dp, bottom = 31.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        PreviewRecentRow("Debian 12", "已停止", colors, cardRadius, fontFamily)
-        PreviewRecentRow("Alpine 3.20", "已停止", colors, cardRadius, fontFamily)
+        PreviewRecentRow("Debian 12", "已停止", colors, isDark, pureBlack, cardRadius, fontFamily)
+        PreviewRecentRow("Alpine 3.20", "已停止", colors, isDark, pureBlack, cardRadius, fontFamily)
     }
 }
 
@@ -454,15 +513,19 @@ private fun PreviewRecentRow(
     name: String,
     status: String,
     colors: HomePreviewColors,
+    isDark: Boolean,
+    pureBlack: Boolean,
     cardRadius: androidx.compose.ui.unit.Dp,
     fontFamily: FontFamily,
 ) {
+    val rowShape = RoundedCornerShape(cardRadius)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(18.dp)
-            .clip(RoundedCornerShape(cardRadius))
+            .clip(rowShape)
             .background(Color(colors.surface))
+            .oe3OpticalSurfaceRim(rowShape, isDark, pureBlack)
             .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

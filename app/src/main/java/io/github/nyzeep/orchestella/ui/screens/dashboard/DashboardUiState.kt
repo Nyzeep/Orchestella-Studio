@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.dashboard
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.Immutable
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.InstanceCardUiModel
@@ -18,6 +19,7 @@ import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
  * （单实例展示事实）折算成渲染输入。存储数字来自调用方传入的 [StorageFacts]，
  * 生产路径用 [StorageFacts.from] 复用快照里已有的磁盘统计读数，不新增测量。
  */
+@Immutable
 data class DashboardUiState(
     val instanceCount: Int,
     val runningCount: Int,
@@ -179,6 +181,7 @@ data class DashboardUiState(
 }
 
 /** 主实例卡的展示事实；状态词表见 [DashboardStatus]。 */
+@Immutable
 data class DashboardInstanceUi(
     val id: String,
     val distroId: String,
@@ -195,6 +198,7 @@ data class DashboardInstanceUi(
 )
 
 /** 存储环与已用/总量读数的纯数值形式；格式化留给页面。 */
+@Immutable
 data class DashboardStorageUi(
     val totalBytes: Long,
     val usedBytes: Long,
@@ -203,6 +207,7 @@ data class DashboardStorageUi(
 )
 
 /** CPU 紧凑卡：实例分配的 vCPU 相对宿主核心数。 */
+@Immutable
 data class DashboardCpuUi(
     val hostCores: Int,
     val instanceCores: Int,
@@ -211,6 +216,7 @@ data class DashboardCpuUi(
 )
 
 /** RAM 紧凑卡：宿主已用内存相对总量。 */
+@Immutable
 data class DashboardRamUi(
     val usedBytes: Long,
     val totalBytes: Long,
@@ -219,6 +225,7 @@ data class DashboardRamUi(
 )
 
 /** 最近实例行；点击进入实例详情由 [DashboardActions.openInstance] 承担。 */
+@Immutable
 data class DashboardRecentUi(
     val id: String,
     val distroId: String,

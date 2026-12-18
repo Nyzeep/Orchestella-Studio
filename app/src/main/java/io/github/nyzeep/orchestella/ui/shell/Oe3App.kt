@@ -5,9 +5,8 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -24,13 +23,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassChrome
 import io.github.nyzeep.orchestella.ui.oe3.glass.LocalOe3GlassEnabled
 import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassChromeState
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
+import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3WindowLayout
 import io.github.nyzeep.orchestella.ui.oe3.glass.oe3GlassSource
 import io.github.nyzeep.orchestella.ui.oe3.glass.rememberOe3GlassState
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
@@ -58,7 +60,7 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
  * the pager above it, and every page keeps its content transparent — so the
  * nav bar (and UI-06's panels) have something to sample. [cornerRadiusDp] is
  * now forwarded into [Oe3Theme] instead of being silently dropped, and
- * [navStyle] reaches [Oe3Pager], which turns it into the page bottom reserve.
+ * the dock's measured footprint supplies the page bottom reserve.
  *
  * v4 (UI-03) wraps the pager in [OeBackStackHost]: pushed secondary pages
  * ([OeDestination]) overlay the pager while the system back (and the
@@ -111,7 +113,6 @@ fun Oe3App(
         val stack = backStack ?: rememberOeBackStack()
         val backgroundMode = OeAppBackgroundSpec.resolve(backgroundUri, Oe3ThemeValues.info.pureBlack)
         val background = rememberOeBackground(backgroundMode)
-        val bottomReserve = pageBottomReserve(navStyle, WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())
         var reselectCounts by rememberSaveable { mutableStateOf(LongArray(Oe3Tab.entries.size)) }
         val wrappedPages = remember(pages) {
             pages?.let { raw ->
@@ -136,30 +137,9 @@ fun Oe3App(
             // 根背景逐像素重合（见 OePagePlate）。
             LocalOeShellBackgroundMode provides backgroundMode,
             LocalOeShellBackground provides background,
-            LocalOe3PageBottomPadding provides bottomReserve,
         ) {
             val horizontalInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-            Box(modifier.fillMaxSize()) {
-                // 背景层 + 页面内容一起作为 haze 源：底栏模糊的是"壁纸 + 卡片"，
-                // 而不是旧壳的纯色平面。
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .then(glassSourceModifier),
-                ) {
-                    OeAppBackground(mode = backgroundMode)
-                    OeBackStackHost(
-                        backStack = stack,
-                        modifier = Modifier.fillMaxSize().windowInsetsPadding(horizontalInsets),
-                    ) {
-                        Oe3Pager(
-                            selected = selectedTab,
-                            modifier = Modifier.fillMaxSize(),
-                            navStyle = navStyle,
-                            pages = wrappedPages,
-                        )
-                    }
-                }
+            Oe3DockViewport(modifier = modifier, dock = {
                 // 二级页面压栈时点坞 tab：先清栈再切页，栈语义不跨 tab 拖尾。
                 Oe3NavBar(
                     selected = selectedTab,
@@ -168,7 +148,7 @@ fun Oe3App(
                         onTabSelected(tab)
                     },
                     style = navStyle,
-                    modifier = Modifier.align(Alignment.BottomCenter).windowInsetsPadding(horizontalInsets),
+                    modifier = Modifier.windowInsetsPadding(horizontalInsets),
                     // 底栏独占实时采样。顶栏的滚动遮罩不影响它的玻璃档位。
                     glassState = glassState,
                     onTabReselected = { tab ->
@@ -179,7 +159,61 @@ fun Oe3App(
                         reselectCounts = next
                     },
                 )
+            }) { pageModifier ->
+                // 背景层 + 页面内容一起作为 haze 源：底栏模糊的是"壁纸 + 卡片"，
+                // 而不是旧壳的纯色平面。
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .then(glassSourceModifier),
+                ) {
+                    OeAppBackground(mode = backgroundMode)
+                    OeBackStackHost(
+                        backStack = stack,
+                        modifier = pageModifier.windowInsetsPadding(horizontalInsets),
+                    ) {
+                        Oe3Pager(
+                            selected = selectedTab,
+                            modifier = Modifier.fillMaxSize(),
+                            pages = wrappedPages,
+                        )
+                    }
+                }
             }
+        }
+    }
+}
+
+private enum class DockSlot { Bar, Page }
+
+/**
+ * Measure the real dock (including system inset and floating margin) before laying out pages.
+ * Tall windows keep the glass overlay. In a short window the page scroll viewport ends above
+ * it, so focus/bring-into-view and pointer hit testing agree about which CTAs are visible.
+ */
+@Composable
+private fun Oe3DockViewport(
+    modifier: Modifier,
+    dock: @Composable () -> Unit,
+    page: @Composable (Modifier) -> Unit,
+) {
+    SubcomposeLayout(modifier.fillMaxSize()) { constraints ->
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val dockPlaceable = subcompose(DockSlot.Bar, dock).single()
+            .measure(constraints.copy(minHeight = 0))
+        val reserve = dockPlaceable.height.toDp()
+        val short = Oe3WindowLayout.of(width.toDp(), height.toDp(), fontScale).isCompactHeight
+        val pagePlaceable = subcompose(DockSlot.Page) {
+            // Exactly one owner: scroll content padding OR a shorter viewport, never both.
+            CompositionLocalProvider(LocalOe3PageBottomPadding provides if (short) 0.dp else reserve) {
+                val viewport = if (short) Modifier.padding(bottom = reserve).clipToBounds() else Modifier
+                page(Modifier.fillMaxSize().then(viewport))
+            }
+        }.single().measure(constraints)
+        layout(width, height) {
+            pagePlaceable.place(0, 0)
+            dockPlaceable.place(0, height - dockPlaceable.height)
         }
     }
 }

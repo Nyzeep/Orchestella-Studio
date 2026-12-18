@@ -8,18 +8,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -31,7 +27,6 @@ import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageTopPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3MotionTokens
-import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Typography
@@ -144,12 +139,10 @@ object Oe3PageTransitionSpec {
 fun Oe3Pager(
     selected: Oe3Tab,
     modifier: Modifier = Modifier,
-    navStyle: Oe3NavStyle = Oe3NavStyle.Floating,
     pages: Oe3Pages? = null,
 ) {
     val motion = Oe3ThemeValues.motion
-    val systemBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val bottomReserve = pageBottomReserve(navStyle, systemBottom)
+    val bottomReserve = LocalOe3PageBottomPadding.current
     val stateHolder = rememberSaveableStateHolder()
 
     AnimatedContent(
@@ -175,17 +168,15 @@ fun Oe3Pager(
         label = "oe3Pager",
     ) { tab ->
         stateHolder.SaveableStateProvider(key = tab.key) {
-            CompositionLocalProvider(LocalOe3PageBottomPadding provides bottomReserve) {
-                // 底片挂在每一页内部：页全程不透明（W2-03 起转场不再做任何
-                // 整页 alpha），与根背景逐像素同源，两页交叠窗口互不透底。
-                Box(Modifier.fillMaxSize()) {
-                    OePagePlate()
-                    val page = pages?.slot(tab)
-                    if (page != null) {
-                        page()
-                    } else {
-                        Oe3Placeholder(title = tab.label, bottomReserve = bottomReserve)
-                    }
+            // 底片挂在每一页内部：页全程不透明（W2-03 起转场不再做任何
+            // 整页 alpha），与根背景逐像素同源，两页交叠窗口互不透底。
+            Box(Modifier.fillMaxSize()) {
+                OePagePlate()
+                val page = pages?.slot(tab)
+                if (page != null) {
+                    page()
+                } else {
+                    Oe3Placeholder(title = tab.label, bottomReserve = bottomReserve)
                 }
             }
         }

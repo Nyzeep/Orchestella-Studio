@@ -205,6 +205,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var oe3HardwareProfile: HostHardwareProfile? = null
     @Volatile
+    private var oe3CachedQemuAvailable: Boolean? = null
+    @Volatile
     private var oe3Storage: StorageFacts = StorageFacts.None
     private val oe3HostUiFacts = mutableStateOf(HostUiFacts.empty())
 
@@ -721,14 +723,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildOe3Pages(): Oe3Pages = Oe3Pages(
         workstation = {
             oe3DashboardState.value?.let { state ->
-                val recommendation = recommendedRuntime
-                DashboardScreen(
-                    state.copy(
-                        recommendedRuntime = recommendation?.identity,
-                        recommendationReason = recommendation?.reason,
-                    ),
-                    oe3DashboardActions,
-                )
+                DashboardScreen(state, oe3DashboardActions)
             }
         },
         instances = {
@@ -1009,19 +1004,28 @@ class MainActivity : AppCompatActivity() {
         oe3Storage = StorageFacts.from(snapshot)
 
         val primaryCard = snapshot.primary?.let(::buildInstanceUiModel)
-        oe3DashboardState.value = DashboardUiState.from(
+        val recommendation = recommendedRuntime
+        val nextDashboard = DashboardUiState.from(
             snapshot = snapshot,
             card = primaryCard,
             storage = oe3Storage,
+            recommendedRuntime = recommendation?.identity,
+            recommendationReason = recommendation?.reason,
             liveIds = liveIds, blockedIds = workspaceBlockedIds,
         )
+        if (oe3DashboardState.value != nextDashboard) {
+            oe3DashboardState.value = nextDashboard
+        }
         val cards = snapshot.instances.map(::buildInstanceUiModel)
-        oe3InstancesState.value = InstancesUiState.from(
+        val nextInstances = InstancesUiState.from(
             cards = cards,
             liveIds = liveIds, blockedIds = workspaceBlockedIds, listFailed = snapshot.listFailed,
             progress = InstancesProgressUi.of(oe3ProgressText.value, fraction = null),
             isRefreshing = oe3InstancesRefreshingState.value,
         )
+        if (oe3InstancesState.value != nextInstances) {
+            oe3InstancesState.value = nextInstances
+        }
         refreshOe3HardwareState()
         refreshOe3ConfigState()
         oe3InstancesRefreshingState.value = false
@@ -1054,6 +1058,14 @@ class MainActivity : AppCompatActivity() {
                         recommendation.availability,
                     )
                 }
+            oe3DashboardState.value?.let { current ->
+                val recommendation = recommendedRuntime
+                val next = current.copy(
+                    recommendedRuntime = recommendation?.identity,
+                    recommendationReason = recommendation?.reason,
+                )
+                if (current != next) oe3DashboardState.value = next
+            }
             refreshOe3ConfigState()
         }
     }
@@ -1079,11 +1091,13 @@ class MainActivity : AppCompatActivity() {
             ?: AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(this)).also {
                 avfReadiness = it
             }
+        val qemuAvailable = oe3CachedQemuAvailable ?: DeviceCapabilityEvaluator.evaluate(launchBindings.deviceProfile())
+            .canCreateFullLinuxInstance()
+            .also { oe3CachedQemuAvailable = it }
         val engines = HardwareEngineFacts(
             avfStatus = readiness.status(),
             avfReasons = readiness.reasons(),
-            qemuAvailable = DeviceCapabilityEvaluator.evaluate(launchBindings.deviceProfile())
-                .canCreateFullLinuxInstance(),
+            qemuAvailable = qemuAvailable,
             umlRunningWidth = UmlFaceStatusRegistry.runningWidth(),
             umlChannelWired = UmlFaceStatusRegistry.channelWired(),
         )
@@ -1100,24 +1114,30 @@ class MainActivity : AppCompatActivity() {
             gpuRenderer = facts.gpuRenderer,
             selinuxStatus = facts.selinuxStatus,
         )
-        oe3HardwareState.value = HardwareUiState.from(
+        val nextHardware = HardwareUiState.from(
             device = device,
             hardware = profile,
             storage = oe3Storage,
             engines = engines,
             battery = batteryFacts,
         )
+        if (oe3HardwareState.value != nextHardware) {
+            oe3HardwareState.value = nextHardware
+        }
     }
 
     private fun refreshOe3ConfigState() {
         val pending = updateCenter.pending(BuildConfig.VERSION_NAME)
-        oe3ConfigState.value = ConfigScreenState(
+        val nextConfig = ConfigScreenState(
             versionName = BuildConfig.VERSION_NAME,
             engineSummary = engineSummaryLine(),
             updateAvailable = pending?.version(),
             updateNote = pending?.summary(),
             options = configPreferences.readOptions(),
         )
+        if (oe3ConfigState.value != nextConfig) {
+            oe3ConfigState.value = nextConfig
+        }
     }
 
     /** 引擎与授权行的一句话判定（配置页与详情页共用同一套判定）。 */

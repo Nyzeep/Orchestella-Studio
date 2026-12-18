@@ -217,25 +217,31 @@ fun Oe3GlassSurface(
         // 无动画（初始组合不触发、金样安全）。Solid 留在外面：显式关闭玻璃的
         // 像素与引入玻璃前的基线一致，不过渡。
         Oe3GlassRender.Fallback, is Oe3GlassRender.Blurred -> Box(modifier.clip(shape)) {
-            Crossfade(
-                targetState = render,
-                animationSpec = if (info.reducedMotion) snap() else tween(OeMotion.DURATION_SHORT_MS),
-                label = "oe3-glass-tier-crossfade",
-            ) { target ->
-                when (target) {
-                    is Oe3GlassRender.Blurred -> GlassBlurBacking(
-                        render = target,
-                        tokens = tokens,
-                        state = state,
-                        shape = shape,
-                        l2Refraction = resolvedTier == GlassTier.L2,
-                        isDark = info.isDark,
-                    )
+            if (state == null && render == Oe3GlassRender.Fallback) {
+                // Bounded controls inside the shell source never sample a live backdrop;
+                // skip the extra Crossfade subcomposition on permanent L0 surfaces.
+                FallbackBacking(tokens)
+            } else {
+                Crossfade(
+                    targetState = render,
+                    animationSpec = if (info.reducedMotion) snap() else tween(OeMotion.DURATION_SHORT_MS),
+                    label = "oe3-glass-tier-crossfade",
+                ) { target ->
+                    when (target) {
+                        is Oe3GlassRender.Blurred -> GlassBlurBacking(
+                            render = target,
+                            tokens = tokens,
+                            state = state,
+                            shape = shape,
+                            l2Refraction = resolvedTier == GlassTier.L2,
+                            isDark = info.isDark,
+                        )
 
-                    Oe3GlassRender.Fallback -> FallbackBacking(tokens)
+                        Oe3GlassRender.Fallback -> FallbackBacking(tokens)
 
-                    // 不可达：Solid 在外层分流（Crossfade 键集只有 Blurred/Fallback）。
-                    Oe3GlassRender.Solid -> Unit
+                        // 不可达：Solid 在外层分流（Crossfade 键集只有 Blurred/Fallback）。
+                        Oe3GlassRender.Solid -> Unit
+                    }
                 }
             }
             if (role == Oe3MaterialRole.EmphasizedOverlay) {
