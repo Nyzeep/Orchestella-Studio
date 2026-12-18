@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.ui.screens.instances
 
 import io.github.nyzeep.orchestella.ui.screens.dashboard.WorkspaceInstanceStatus
 import androidx.annotation.StringRes
+import androidx.compose.runtime.Immutable
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation.RuntimeIdentity
 import io.github.nyzeep.orchestella.InstanceCardUiModel
 import io.github.nyzeep.orchestella.R
@@ -15,6 +16,7 @@ import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
  * [InstanceCardUiModel]（单实例展示事实，与旧列表同一份数据）折算成四组
  * 渲染输入。每行沿用该实例的运行时身份。
  */
+@Immutable
 data class InstancesUiState(
     val groups: List<InstanceGroupUi>,
     val totalCount: Int,
@@ -205,6 +207,7 @@ enum class InstancePrimaryAction(@StringRes val labelRes: Int) {
  * 单实例行的渲染事实。能力位来自 [InstanceCardUiModel] 的既有规则，
  * 页面不再二次推断。
  */
+@Immutable
 data class InstanceRowUi(
     val id: String,
     val shortId: String,
@@ -254,6 +257,7 @@ data class InstanceRowUi(
 }
 
 /** 一个状态组；组标题在卡外，组内行使用 24dp 大卡。 */
+@Immutable
 data class InstanceGroupUi(
     val kind: InstanceGroup,
     val items: List<InstanceRowUi>,
@@ -265,6 +269,7 @@ data class InstanceGroupUi(
  * 创建/导入进度横幅。只有存在状态文案时才显示；[fraction] 为 null 表示
  * 只报文字、不画确定进度。
  */
+@Immutable
 data class InstancesProgressUi(
     val statusText: String,
     val fraction: Float? = null,

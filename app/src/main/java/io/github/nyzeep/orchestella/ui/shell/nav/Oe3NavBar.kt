@@ -11,6 +11,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -58,6 +59,16 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
@@ -65,7 +76,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -302,12 +314,24 @@ fun Oe3NavBar(
                         native.drawRoundRect(shadowRect, radius, radius, paint)
                     }
                 }
-            }
-            .height(if (fixed) Oe3Sizes.navBar + systemBottom else Oe3Sizes.navBar),
+            },
     ) {
         val tabs = Oe3Tab.entries
         val cellWidth = (maxWidth - Oe3Sizes.navPadding * 2) / tabs.size
         val cellWidthPx = with(density) { cellWidth.toPx() }
+        // Measure at the narrowest pixel allocation of an equal-weight cell. Let full labels
+        // wrap instead of replacing the end of a tab name with an ellipsis at large font sizes.
+        val measurer = rememberTextMeasurer()
+        val labelStyle = Oe3Typography.style(Oe3TextRole.NavLabel)
+        val labelWidth = cellWidthPx.toInt().coerceAtLeast(1)
+        val labelHeight = remember(measurer, labelStyle, labelWidth) {
+            val constraints = Constraints(maxWidth = labelWidth)
+            tabs.maxOf { measurer.measure(it.label, style = labelStyle, constraints = constraints).size.height }
+        }
+        val contentHeight = Oe3Sizes.navIcon + Oe3Sizes.navIconLabelGap + with(density) { labelHeight.toDp() }
+        val scaleExtra = (info.fontScale - 1.35f).coerceAtLeast(0f)
+        val navHeight = maxOf(Oe3Sizes.navBar + (scaleExtra * 14f).dp, contentHeight + Oe3Sizes.navPadding * 2)
+        val pillHeight = maxOf(Oe3Sizes.navPill + (scaleExtra * 12f).dp, contentHeight)
         // Store absolute cell coordinates. Re-homing the pill no longer restarts it from the
         // previously selected cell while another selection or fling is still moving.
         val selectedIndex = selected.ordinal
@@ -326,7 +350,8 @@ fun Oe3NavBar(
         Oe3GlassSurface(
             level = info.glassLevel,
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .height(if (fixed) navHeight + systemBottom else navHeight)
                 // 测试锚点挂在玻璃背板（视觉坞体）上：语义边界即坞体几何，
                 // 不含悬浮形态的外边距（透传测试量 21dp 边距时依赖这一点）。
                 .testTag("shell:nav-bar"),
@@ -384,13 +409,14 @@ fun Oe3NavBar(
                     }
                 }
             }
+            val focusRequesters = remember(tabs.size) { List(tabs.size) { FocusRequester() } }
             Row(
                 modifier = Modifier
                     .then(scrubModifier)
                     .then(
                         if (fixed) {
                             Modifier
-                                .height(Oe3Sizes.navBar)
+                                .height(navHeight)
                                 .padding(horizontal = Oe3Sizes.navPadding)
                         } else {
                             Modifier
@@ -398,13 +424,18 @@ fun Oe3NavBar(
                                 .padding(Oe3Sizes.navPadding)
                         },
                     )
-                    .selectableGroup(),
+                    .selectableGroup()
+                    .focusGroup(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
                     val isSelected = index == selectedIndex
                     val interaction = remember { MutableInteractionSource() }
                     val pressed by interaction.collectIsPressedAsState()
+                    var focused by remember { mutableStateOf(false) }
+                    val focusRingColor = remember(colors.primary, colors.surfaceFloating) {
+                        Color(ThemeColors.readable(colors.primary, colors.surfaceFloating, 3.0))
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -413,6 +444,32 @@ fun Oe3NavBar(
                                 minWidth = Oe3Sizes.minTouchTarget,
                                 minHeight = Oe3Sizes.minTouchTarget,
                             )
+                            // Use selectable's own focus target, including explicit programmatic focus
+                            // before an Android input-mode switch. Do not insert another focusable.
+                            .focusProperties { canFocus = true }
+                            .focusRequester(focusRequesters[index])
+                            .onFocusChanged { focused = it.isFocused }
+                            .onPreviewKeyEvent { event ->
+                                val step = when (event.key) {
+                                    Key.DirectionLeft -> if (sign > 0f) -1 else 1
+                                    Key.DirectionRight -> if (sign > 0f) 1 else -1
+                                    else -> return@onPreviewKeyEvent false
+                                }
+                                if (event.type == KeyEventType.KeyDown) {
+                                    val next = (index + step).coerceIn(tabs.indices)
+                                    if (next != index) {
+                                        focusRequesters[next].requestFocus()
+                                        onSelect(tabs[next])
+                                    }
+                                }
+                                true
+                            }
+                            .drawBehind {
+                                if (focused) {
+                                    val outline = Oe3Shapes.pill.createOutline(size, layoutDirection, this)
+                                    drawOutline(outline, SolidColor(focusRingColor), style = Stroke(2.dp.toPx()))
+                                }
+                            }
                             .selectable(
                                 selected = isSelected,
                                 role = Role.Tab,
@@ -449,7 +506,7 @@ fun Oe3NavBar(
                                     // overflow inside the chrome.
                                     .testTag("shell:nav-pill")
                                     .requiredWidth(Oe3NavPillSpec.width(cellWidth))
-                                    .height(Oe3Sizes.navPill)
+                                    .height(pillHeight)
                                     .clip(Oe3Shapes.pill)
                                     .background(Color(selectionFill)),
                             )
@@ -511,8 +568,6 @@ private fun Oe3NavItemContent(
             style = Oe3Typography.style(Oe3TextRole.NavLabel),
             color = labelColor,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }
