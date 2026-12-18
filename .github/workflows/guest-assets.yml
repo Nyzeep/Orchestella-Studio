@@ -52,6 +52,17 @@ jobs:
       - name: Test guest-agent power escalation
         run: GUEST_RUNTIME_TEST_ROOT="$TICKET26_WORK_ROOT" python3 ./guest-assets/scripts/test-guest-agent-power.py
 
+      # Some hosted runners cannot reach musl.libc.org. Populate the shared
+      # cache before the first kernel check, with the same SHA-256 as build.sh.
+      - name: Fetch the pinned musl archive with a Buildroot fallback
+        shell: bash
+        run: |
+          source guest-assets/scripts/common.sh
+          archive="musl-$(lock_value MUSL_VERSION).tar.gz"
+          ORCHESTELLA_ASSET_MIRROR_URLS="https://sources.buildroot.net/musl/$archive" \
+            download_checked "$(lock_value MUSL_URL)" "$(lock_value MUSL_SHA256)" \
+              "$GUEST_ASSETS_DOWNLOAD_CACHE/$archive"
+
       - name: Verify a required kernel capability cannot be disabled
         run: ./guest-assets/scripts/check-config-rejection.sh
 
