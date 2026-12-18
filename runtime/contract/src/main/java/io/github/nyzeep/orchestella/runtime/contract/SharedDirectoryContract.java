@@ -230,7 +230,7 @@ public final class SharedDirectoryContract {
         @Override
         public String readString(String relativePath) throws IOException {
             Path target = resolveSafe(relativePath);
-            return Files.readString(target, StandardCharsets.UTF_8);
+            return new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
         }
 
         @Override

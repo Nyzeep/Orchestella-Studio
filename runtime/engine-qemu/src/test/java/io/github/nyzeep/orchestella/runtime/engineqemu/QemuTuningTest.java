@@ -25,6 +25,7 @@ public final class QemuTuningTest {
     public static void main(String[] args) {
         testDefaultsAreByteIdenticalToTheLegacyOverload();
         testDefaultLaunchArrayMatchesGoldenSnapshot();
+        testPrivateGatewayReconnect();
         testCpuMaxCandidate();
         testTbSizeIsMib();
         testIothreadCandidate();
@@ -56,6 +57,14 @@ public final class QemuTuningTest {
     /** One literal golden array; every candidate below is this array plus one delta. */
     private static void testDefaultLaunchArrayMatchesGoldenSnapshot() {
         assertArgs(QemuTuning.DEFAULTS, goldenDefaults(), "defaults");
+    }
+
+    private static void testPrivateGatewayReconnect() {
+        QemuTuning tuning = QemuTuning.builder().passtUnixSocketPath("/private/net.sock").build();
+        assertArgs(tuning, replace(goldenDefaults(),
+                "socket,id=orchestella-net,connect=127.0.0.1:12345",
+                "stream,id=orchestella-net,server=off,addr.type=unix,addr.path=/private/net.sock,reconnect-ms=1000"),
+                "private gateway reconnect");
     }
 
     private static void testCpuMaxCandidate() {

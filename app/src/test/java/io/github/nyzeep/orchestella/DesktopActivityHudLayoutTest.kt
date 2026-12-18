@@ -243,6 +243,37 @@ class DesktopActivityHudLayoutTest {
     }
 
     @Test
+    fun publicUmlActivityDenialStaysStableAcrossResume() {
+        org.junit.Assume.assumeFalse(BuildConfig.IS_ISOLATED_QA_BUILD)
+        val instanceId = "desktop-public-uml-rejected"
+        val temporary = org.junit.rules.TemporaryFolder()
+        temporary.create()
+        try {
+            val session = UmlDisplayChannelContractTest.newSession(
+                temporary.newFolder("runtime").toPath(), instanceId, "test-public-uml-generation",
+                null, null, { false },
+            )
+            ExecutionSessionRegistry.register(instanceId, session)
+            try {
+                assertTrue(ExecutionSessionRegistry.get(instanceId) === session)
+                org.junit.Assert.assertNull(DesktopActivity.desktopSessionForInstance(instanceId))
+                Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->
+                    val activity = controller.get()
+                    repeat(2) { controller.pause().resume() }
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertTrue(controller.get() === activity)
+                    assertEquals(0, activity.recreateRequestCountForQa())
+                }
+            } finally {
+                ExecutionSessionRegistry.unregister(instanceId, session)
+                session.close()
+            }
+        } finally {
+            temporary.delete()
+        }
+    }
+
+    @Test
     fun keyboardHasAnAccessibleEntryBeforeTheScrollableGuestKeys() {
         val instanceId = "desktop-keyboard-entry"
         Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(instanceId)).setup().use { controller ->

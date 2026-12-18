@@ -318,6 +318,30 @@ void main() {
   );
 
   testWidgets(
+    'wizard describes only engines actually available for the selected distro',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final bridge = _UmlCatalogBridge();
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(workspaceTarget('dock_item_distros'));
+      await tester.pumpAndSettle();
+      final install = find.byKey(const ValueKey('distro_install_ubuntu'));
+      await tester.ensureVisible(install);
+      await tester.tap(install);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('QEMU 或 UML 完整档'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('wizard_distro_alpine')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Alpine 使用 UML 快速档'), findsOneWidget);
+      expect(find.textContaining('QEMU 或 UML 完整档'), findsNothing);
+      expect(bridge.nativeInstallRequests, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'eligibility lost before handoff shows reason and never opens installer',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 892));
@@ -377,6 +401,22 @@ class _RetryCatalogBridge extends FakeWorkspaceBridgeService {
     if (reads == 2) return olderRetry.future;
     return _catalogMatrix(qemu: ids.toSet());
   }
+}
+
+class _UmlCatalogBridge extends FakeWorkspaceBridgeService {
+  _UmlCatalogBridge()
+    : super(initialSnapshot: buildSampleSnapshot(reduceMotion: true));
+
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async => [
+    _catalogMatrix(qemu: {'ubuntu'}).first..supportsUml = true,
+    _catalogMatrix(qemu: {}).first
+      ..id = 'alpine'
+      ..displayName = 'Alpine'
+      ..supportsUml = true
+      ..creatable = true
+      ..refusalReason = null,
+  ];
 }
 
 class _CapabilityBridge extends FakeWorkspaceBridgeService {

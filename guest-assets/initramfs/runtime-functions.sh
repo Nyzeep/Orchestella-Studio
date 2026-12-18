@@ -140,6 +140,28 @@ stage_guest_profile_identity() {
         fail guest-identity-write
     fi
 }
+refresh_guest_bridge_credential() (
+    # A restored instance has a new host bridge credential, but its ext4 volume
+    # still has the original one. Only use current boot input, never the old disk
+    # value or a guest login password, and do not log either credential.
+    bridge_input="$2/bridge.token"
+    [ -f "$bridge_input" ] && [ ! -L "$bridge_input" ] || exit 1
+    bridge_value="$(tr -d '\r\n' < "$bridge_input")" || exit 1
+    [ "${#bridge_value}" -eq 64 ] || exit 1
+    case "$bridge_value" in *[!0-9a-f]*) exit 1 ;; esac
+
+    bridge_dir="$1/etc/droidlayer"
+    bridge_path="$bridge_dir/bridge.token"
+    [ ! -L "$1/etc" ] && [ ! -L "$bridge_dir" ] && [ ! -L "$bridge_path" ] || exit 1
+    [ ! -e "$bridge_path" ] || [ -f "$bridge_path" ] || exit 1
+    umask 077
+    mkdir -p "$bridge_dir" && chown 0:0 "$bridge_dir" && chmod 0700 "$bridge_dir" || exit 1
+    bridge_next="$(mktemp "$bridge_dir/.bridge.token.XXXXXX")" || exit 1
+    trap 'rm -f "$bridge_next"' 0
+    printf '%s\n' "$bridge_value" > "$bridge_next" &&
+        chown 0:0 "$bridge_next" && chmod 0600 "$bridge_next" &&
+        mv -f "$bridge_next" "$bridge_path"
+)
 stage_pending_guest_credentials() {
     target_root="$1"; input_dir="$2"
     stage_guest_profile_identity "$target_root" "$input_dir"
@@ -359,7 +381,41 @@ if [ -f /var/lib/orchestella/provision/state ]; then
     if [ "$_os_status" != ready ]; then
         printf '\nOrchestella Linux baseline: %s\n' "$_os_status"
         sed -n '/^stage=/p; /^reason=/p' /var/lib/orchestella/provision/state
-        printf 'Inspect: orchestella-guest-provision --status; retry: orchestella-guest-provision --retry\n\n'
+        if [ "$_os_status" = running ]; then
+            printf 'Setup is running in the background. Check progress with orchestella-guest-provision --status\n\n'
+        else
+            printf 'Inspect: orchestella-guest-provision --status; retry: orchestella-guest-provision --retry\n\n'
+        fi
+    fi
+    # Only a first-login interactive shell can race our own APT index refresh.
+    # Leave scripts, user overrides, and all package-manager locks untouched.
+    if [ "$_os_status" = running ] && [ -n "${BASH_VERSION:-}" ] && [ -r /run/orchestella-provision.lock/pid ]; then
+        case "$-" in
+            *i*)
+                _orchestella_firstboot_apt() {
+                    local owner elapsed=0
+                    if [ "${2:-}" = update ]; then
+                        while read -r owner 2>/dev/null < /run/orchestella-provision.lock/pid; do
+                            case "$owner" in ''|0*|*[!0-9]*) break ;; esac
+                            kill -0 "$owner" 2>/dev/null || break
+                            grep -Eq '^stage=(start|package-recovery|certificate-bootstrap-(refresh|install)|repository-refresh)$' \
+                                /var/lib/orchestella/provision/state 2>/dev/null || break
+                            if [ "$elapsed" -eq 0 ]; then
+                                printf 'First setup is refreshing APT. Waiting for the index lock (Ctrl+C to cancel)…\n' >&2
+                            elif [ "$elapsed" -ge 120 ]; then
+                                printf 'Setup is still busy. Check orchestella-guest-provision --status and retry.\n' >&2
+                                return 75
+                            fi
+                            sleep 1 || return 130
+                            elapsed=$((elapsed + 1))
+                        done
+                    fi
+                    command "$@"
+                }
+                case "$(command -v apt)" in /*) alias apt='_orchestella_firstboot_apt apt' ;; esac
+                case "$(command -v apt-get)" in /*) alias apt-get='_orchestella_firstboot_apt apt-get' ;; esac
+                ;;
+        esac
     fi
     unset _os_status
 fi

@@ -29,7 +29,37 @@ class GuestFeatureSessionPolicyTest {
             ),
         )
 
-        // Standard/release build stays fail-closed even for debian/ubuntu + full-smp-arm64.
+        // Bundling the 4 KB full profile does not enable optional public integrations.
+        assertEquals(
+            emptyList<String>(),
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "debian",
+                "full-smp-arm64",
+                isolatedQaFullProfileEnabled = false,
+                publicFullProfileEnabled = true,
+            ),
+        )
+        assertTrue(
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "ubuntu",
+                "full-smp-arm64",
+                isolatedQaFullProfileEnabled = false,
+                publicFullProfileEnabled = true,
+            ).isEmpty(),
+        )
+        assertTrue(
+            GuestFeatureSessionPolicy.supportedProfilesFor(
+                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "debian",
+                "fast-up-arm64",
+                isolatedQaFullProfileEnabled = false,
+                publicFullProfileEnabled = true,
+            ).isEmpty(),
+        )
+
+        // Standard/release build without bundled full-profile stays fail-closed even for debian/ubuntu + full-smp-arm64.
         assertTrue(
             GuestFeatureSessionPolicy.supportedProfilesFor(
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
@@ -80,6 +110,16 @@ class GuestFeatureSessionPolicyTest {
                 isolatedQaFullProfileEnabled = true,
             ).isEmpty(),
         )
+    }
+
+    @Test
+    fun staleOptionalChoicesCannotReachThePublicUmlGuest() {
+        val uml = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        val qemu = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
+        assertFalse(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(uml, false))
+        assertTrue(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(uml, true))
+        assertTrue(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(qemu, false))
+        assertFalse(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(null, true))
     }
 
     @Test

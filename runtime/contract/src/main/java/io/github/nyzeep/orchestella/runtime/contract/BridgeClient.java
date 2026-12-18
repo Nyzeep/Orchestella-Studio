@@ -5,6 +5,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Objects;
@@ -405,9 +407,17 @@ public final class BridgeClient {
         if (title == null || title.isEmpty() || message == null || message.isEmpty()) {
             throw new IllegalArgumentException("title and message must not be empty");
         }
-        String encodedTitle = java.net.URLEncoder.encode(title, StandardCharsets.UTF_8);
-        String encodedMessage = java.net.URLEncoder.encode(message, StandardCharsets.UTF_8);
+        String encodedTitle = urlEncodeUtf8(title);
+        String encodedMessage = urlEncodeUtf8(message);
         return exchange("ORCHESTELLA/NOTIFY " + encodedTitle + " " + encodedMessage + "\n", "ok-notify", false);
+    }
+
+    private static String urlEncodeUtf8(String value) {
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException impossible) {
+            throw new AssertionError("UTF-8 charset unavailable", impossible);
+        }
     }
 
     /** Requests opening an HTTP/HTTPS URL on the host and classifies the agent's response. */
@@ -503,11 +513,11 @@ public final class BridgeClient {
                 if (buffer.size() == 0) {
                     throw new EOFException("bridge response stream ended");
                 }
-                return buffer.toString(StandardCharsets.US_ASCII);
+                return new String(buffer.toByteArray(), StandardCharsets.US_ASCII);
             }
             buffer.write(value);
             if (value == '\n') {
-                return buffer.toString(StandardCharsets.US_ASCII);
+                return new String(buffer.toByteArray(), StandardCharsets.US_ASCII);
             }
         }
         // Never treat the remainder of an oversized frame as a new guest command.

@@ -4,7 +4,6 @@ import io.github.nyzeep.orchestella.runtime.contract.NetworkContract;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Error;
 import java.security.SecureRandom;
 import java.util.Collection;
-import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -162,7 +161,17 @@ public final class AcceleratorUplink {
     public static String newToken() {
         byte[] bytes = new byte[16];
         RANDOM.nextBytes(bytes);
-        return HexFormat.of().formatHex(bytes);
+        return toHex(bytes);
+    }
+
+    private static String toHex(byte[] bytes) {
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = Character.forDigit(v >>> 4, 16);
+            out[i * 2 + 1] = Character.forDigit(v & 0x0F, 16);
+        }
+        return new String(out);
     }
 
     /**

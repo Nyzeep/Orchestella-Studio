@@ -2,10 +2,12 @@ package io.github.nyzeep.orchestella.runtime.fastlane.distcc;
 
 import io.github.nyzeep.orchestella.runtime.fastlane.FastLaneChannel;
 import java.io.Closeable;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -31,7 +33,7 @@ public final class DistccdInetdChannel implements FastLaneChannel {
             throws IOException {
         Objects.requireNonNull(distccd, "distccd");
         ProcessBuilder builder = new ProcessBuilder(distccd.toString(), "--inetd");
-        builder.redirectError(ProcessBuilder.Redirect.DISCARD);
+        builder.redirectError(ProcessBuilder.Redirect.to(osNullFile()));
         if (environment != null) {
             builder.environment().putAll(environment);
         }
@@ -63,6 +65,11 @@ public final class DistccdInetdChannel implements FastLaneChannel {
             Thread.currentThread().interrupt();
             process.destroyForcibly();
         }
+    }
+
+    private static File osNullFile() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        return new File(os.contains("win") ? "NUL" : "/dev/null");
     }
 
     private static void closeQuietly(Closeable closeable) {

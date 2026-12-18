@@ -10,7 +10,6 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +47,14 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     private static final int MAX_SEQLOCK_RETRIES = 3;
     private static final long READER_JOIN_TIMEOUT_MS = 500L;
     private static final int MAX_PENDING_WRITES = 512;
+    // API-1 full memory barrier: AtomicInteger.getAndAdd(0) executes an acquire+release atomic
+    // RMW (dmb ish on ARM64), strictly stronger than VarHandle.acquireFence() and compatible with
+    // Android API 26-32 where VarHandle is unavailable.
+    private static final AtomicInteger MEMORY_FENCE = new AtomicInteger();
+
+    private static void acquireFence() {
+        MEMORY_FENCE.getAndAdd(0);
+    }
 
     /** Read-only mapped SHM region seam (implemented by JNI mmap or JVM test region). */
     public interface ShmRegion extends UmlShmRingFormat.ShmMemoryView {
@@ -75,7 +82,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
             for (int i = 0; i < length; i++) {
                 dest[destOffset + i] = buf.get(offset + i);
             }
-            VarHandle.acquireFence();
+            UmlShmDisplayChannel.acquireFence();
         }
     }
 
@@ -125,14 +132,14 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         @Override
         public long loadAcquireLong(int offset) {
             long value = littleEndianView.getLong(offset);
-            VarHandle.acquireFence();
+            UmlShmDisplayChannel.acquireFence();
             return value;
         }
 
         @Override
         public int loadAcquireInt(int offset) {
             int value = littleEndianView.getInt(offset);
-            VarHandle.acquireFence();
+            UmlShmDisplayChannel.acquireFence();
             return value;
         }
 

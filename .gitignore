@@ -21,6 +21,7 @@ captures/
 skills-lock.json
 /app/src/main/jniLibs/
 /app/src/main/assets/*
+!/app/src/main/assets/lan-ssh-session.sh
 !/app/src/main/assets/third-party-notices.txt
 # W1-06: shipped font license (JetBrains Mono NL, SIL OFL-1.1); provenance is
 # pinned in NOTICE-jetbrains-mono.md and enforced by JetBrainsMonoNoticeTest.

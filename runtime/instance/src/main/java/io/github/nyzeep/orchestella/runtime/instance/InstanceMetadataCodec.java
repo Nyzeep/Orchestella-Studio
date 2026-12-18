@@ -4,6 +4,7 @@ import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -159,7 +160,7 @@ final class InstanceMetadataCodec {
                 long ts = Long.parseLong(crashTimestamp);
                 int exitCode = Integer.parseInt(required(properties, "crash.exitCode"));
                 String logPathStr = properties.getProperty("crash.logPath");
-                Path logPath = logPathStr != null ? Path.of(logPathStr) : null;
+                Path logPath = logPathStr != null ? Paths.get(logPathStr) : null;
                 String message = properties.getProperty("crash.message");
                 diagnostic = new InstanceLifecycle.CrashDiagnostic(ts, exitCode, logPath, message);
             }
@@ -264,7 +265,7 @@ final class InstanceMetadataCodec {
                     required(properties, "id"),
                     new InstanceLifecycle.DistroReference(
                             required(properties, "distroId"), required(properties, "distroVersion")),
-                    Path.of(required(properties, "rootVolume")),
+                    Paths.get(required(properties, "rootVolume")),
                     required(properties, "bridgeToken"),
                     guestPassword,
                     FullLinuxContract.RuntimeClass.valueOf(required(properties, "runtimeClass")),

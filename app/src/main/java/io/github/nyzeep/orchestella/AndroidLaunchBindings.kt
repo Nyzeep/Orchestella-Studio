@@ -223,10 +223,7 @@ internal class AndroidLaunchBindings(
             UmlInstanceLauncher(context, instanceStore).launch(params)
         },
         explicitUmlLaunchAllowed = BooleanSupplier(::explicitUmlPayloadAvailable),
-        umlAtomicFallbackEnabled = BooleanSupplier {
-            BuildConfig.IS_ISOLATED_QA_BUILD ||
-                NativeExecutableStore.isAvailable(context, UmlInstanceLauncher.KERNEL_LIBRARY_NAME)
-        },
+        umlAtomicFallbackEnabled = BooleanSupplier(::explicitUmlPayloadAvailable),
     )
 
     private val launchSettings = object : InstanceLaunchCoordinator.CompanionSettings {
@@ -266,11 +263,14 @@ internal class AndroidLaunchBindings(
         }
     }
 
-    fun explicitUmlPayloadAvailable(): Boolean =
-        BuildConfig.IS_ISOLATED_QA_BUILD || (
-            NativeExecutableStore.isAvailable(context, UmlInstanceLauncher.KERNEL_LIBRARY_NAME) &&
-                NativeExecutableStore.isAvailable(context, UmlInstanceLauncher.STUB_LIBRARY_NAME)
-        )
+    fun explicitUmlPayloadAvailable(): Boolean {
+        val profiles = StandaloneUmlPreflightProbe.installedProfiles(context)
+        return profiles.hostRestriction() == null && (profiles.fast() || profiles.full()) &&
+            StandaloneUmlPreflightProbe.allowsHostPageSize(
+                StandaloneUmlPreflightProbe.detectHostPageSizeBytes().toLong(),
+                false, // User-initiated launch is not a dedicated isolated page-size validation run.
+            )
+    }
 
     fun deviceProfile(): DeviceCapabilityEvaluator.DeviceProfile {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager

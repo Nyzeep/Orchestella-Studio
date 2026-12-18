@@ -843,6 +843,41 @@ class FullProfilePayloadGateTest(unittest.TestCase):
             ).encode("utf-8"),
         }
 
+    def test_release_full_profile_rejects_qa_header_and_gpu_even_with_matching_payload(self) -> None:
+        base = FullpkgSmokeTest()
+        base.setUp()
+        try:
+            entries = base._fullpkg_entries()
+        finally:
+            base.tearDown()
+        entries[LIB + "libuml_kernel_full.so"] = self.full_kernel
+        entries[LIB + "libuml_stub_full.so"] = self.full_stub
+        entries[NOTICE_UML_ENTRY] = NOTICE_UML_ASSET.read_bytes()
+        entries[UML_BUILD_INPUTS_ENTRY] = b"inputs"
+        entries[UML_GPL_SOURCES_ENTRY] = b"sources"
+        pin_source = self.root / "UmlKernelAssets.java"
+        pin_source.write_text(
+            f'"{_sha(self.full_kernel)}  linux-full"\n"{_sha(self.full_stub)}  stub_exe_full"\n',
+            encoding="utf-8",
+        )
+
+        def verify(**kwargs):
+            return gate.check_apk(
+                self._apk("dual.apk", entries), True, True, require_attribution_closed=True,
+                require_full_profile=True, pin_source=pin_source, **kwargs,
+            )
+
+        for marker in (b"# qa_purpose=uxfix\n", b"# build_channel=dev\n", b""):
+            with self.subTest(marker=marker):
+                entries[gate.FULL_MANIFEST_ENTRY] = marker + self._full_manifest()
+                self.assertIn("FULL_PROFILE_FORBIDDEN", verify().failure_codes)
+        entries[gate.FULL_MANIFEST_ENTRY] = b"# build_channel=release\n" + self._full_manifest()
+        result = verify()
+        self.assertEqual("ok", result.status, result.problems)
+        entries[LIB + "libuml_vk_host.so"] = b"QA only"
+        self.assertIn("GPU_BACKEND_FORBIDDEN", verify().failure_codes)
+        self.assertIn("GPU_BACKEND_FORBIDDEN", verify(require_gpu_backend=True).failure_codes)
+
     def test_require_full_profile_rejects_fast_only_apk_with_profile_mismatch(self) -> None:
         apk = self._apk("fast_only.apk", {
             KERNEL_ENTRY: self.fast_kernel,

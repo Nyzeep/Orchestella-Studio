@@ -21,6 +21,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
 import java.util.function.BooleanSupplier
+import java.util.function.IntSupplier
 
 /**
  * Isolated QA entry point for explicit execution-strategy metadata creation,
@@ -31,8 +32,9 @@ import java.util.function.BooleanSupplier
  * default instance creation flow untouched. Only builds explicitly assembled with
  * {@code -Porchestella.buildChannel=qa} may enter this seam.
  */
-class IsolatedQaExecutionEntry(
+class IsolatedQaExecutionEntry @JvmOverloads constructor(
     private val qaChannelEnabled: BooleanSupplier = BooleanSupplier { BuildConfig.IS_ISOLATED_QA_BUILD },
+    private val hostPageSizeBytes: IntSupplier = IntSupplier { StandaloneUmlPreflightProbe.detectHostPageSizeBytes() },
 ) {
     fun isEnabled(): Boolean = qaChannelEnabled.asBoolean
 
@@ -220,6 +222,8 @@ class IsolatedQaExecutionEntry(
             isolatedQaEnabled = isEnabled(),
             umlRootfsDownloadEnabled = BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
             kernelProfile = profile,
+            hostPageSizeBytes = hostPageSizeBytes.asInt,
+            allowIsolated16kValidation = true,
         )
         check(projection.creatable) {
             projection.refusalReason ?: "Distro $distroId is not creatable for $expectedProfileId"
@@ -325,6 +329,8 @@ class IsolatedQaExecutionEntry(
             filesDir = qaRootsDir.parent ?: qaRootsDir,
             isolatedQaEnabled = isEnabled(),
             umlRootfsDownloadEnabled = BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+            hostPageSizeBytes = hostPageSizeBytes.asInt,
+            allowIsolated16kValidation = true,
         )
         check(projection.creatable) {
             projection.refusalReason ?: "Distro $distroId is not creatable for USER_MODE_KERNEL"

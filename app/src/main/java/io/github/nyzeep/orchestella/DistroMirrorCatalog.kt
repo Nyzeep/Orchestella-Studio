@@ -54,6 +54,15 @@ object DistroMirrorCatalog {
     fun mirrorsFor(manifest: DistroManifest): List<String> {
         val source = manifest.source().toString()
         val candidates = when (manifest.id()) {
+            "alpine" -> if (source.contains("://dl-cdn.alpinelinux.org/")) {
+                listOf(
+                    substituteHost(source, "dl-cdn.alpinelinux.org", "mirrors.tuna.tsinghua.edu.cn"),
+                    substituteHost(source, "dl-cdn.alpinelinux.org", "mirrors.ustc.edu.cn"),
+                    source,
+                )
+            } else {
+                listOf(source) + githubMirrors(source)
+            }
             "ubuntu" -> if (source.startsWith("https://github.com/")) {
                 listOf(source) + githubMirrors(source)
             } else {

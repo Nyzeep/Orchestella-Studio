@@ -23,6 +23,59 @@ MANIFEST = Path(__file__).resolve().with_name("uml_corresponding_source_manifest
 
 
 class UmlCorrespondingSourceTest(unittest.TestCase):
+    def test_public_full_profile_has_a_distinct_source_scope_without_qa(self) -> None:
+        manifest = json.loads(MANIFEST.read_bytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            tar = Path(tmp) / "full.tar.gz"
+            index = Path(tmp) / "index.json"
+            bundle_tool.package_source_bundle(
+                REPO_ROOT, manifest, tar, include_qa=False, include_full_profile=True, out_index=index,
+            )
+            doc = json.loads(index.read_bytes())
+            self.assertEqual("standard+full", doc["scope"])
+            ids = {a["artifact_id"] for a in doc["artifacts"]}
+            self.assertTrue({"linux-full", "stub_exe_full", "linux-fast", "stub_exe"} <= ids)
+            self.assertFalse({"uml-vk-host", "uml-vk-guest-icd", "orchestella-shm-capture"} & ids)
+            for source in ("research/uml-full/build-full.sh", "research/uml-full/initramfs/init",
+                           "research/uml-full/defconfig-full", bundle_tool.JAVA_REGISTRY_REL):
+                self.assertIn(source, doc["files"])
+            self.assertFalse(any(path.startswith("tools/uml-vk-host/") for path in doc["files"]))
+            self.assertEqual([], bundle_tool.verify_source_bundle(
+                tar, include_qa=False, include_full_profile=True, manifest=manifest, root=REPO_ROOT,
+            ))
+            old = Path(tmp) / "fast.tar.gz"
+            bundle_tool.package_source_bundle(REPO_ROOT, manifest, old, include_qa=False)
+            errors = bundle_tool.verify_source_bundle(
+                old, include_qa=False, include_full_profile=True, manifest=manifest, root=REPO_ROOT,
+            )
+            self.assertTrue(any("linux-full" in e for e in errors), errors)
+            self.assertTrue(any("research/uml-full/build-full.sh" in e for e in errors), errors)
+
+    def test_release_scope_rejects_misclassified_artifacts_or_dropped_recipe(self) -> None:
+        for artifact_id, field, value in (
+            ("linux-full", "lane", "qa_optional"),
+            ("stub_exe_full", "apk_entry", "lib/arm64-v8a/libuml_stub.so"),
+            ("linux-full", "repo_sources", ["research/uml-full/manifest.md"]),
+            ("uml-vk-host", "lane", "full_optional"),
+            ("orchestella-shm-capture", "lane", "standard"),
+        ):
+            with self.subTest(artifact_id=artifact_id, field=field):
+                manifest = json.loads(MANIFEST.read_bytes())
+                target = next(a for a in manifest["artifacts"] if a["artifact_id"] == artifact_id)
+                target[field] = value
+                errors = bundle_tool.check_manifest(REPO_ROOT, manifest)
+                self.assertTrue(any(artifact_id in e for e in errors), errors)
+
+    def test_public_full_profile_cannot_skip_pinned_kernel_or_busybox_source(self) -> None:
+        manifest = json.loads(MANIFEST.read_bytes())
+        for record in manifest["upstream_archives"]:
+            if record["filename"].startswith(("linux-um-arm64-source-", "busybox-")):
+                with self.subTest(filename=record["filename"]):
+                    record["lane"] = "qa_optional"
+                    errors = bundle_tool.check_manifest(REPO_ROOT, manifest)
+                    self.assertTrue(any(record["filename"] in e for e in errors), errors)
+                    record["lane"] = "standard"
+
     def test_standard_bundle_covers_guest_pty_source_and_toolchain(self) -> None:
         manifest = json.loads(MANIFEST.read_bytes())
         guest = next(a for a in manifest["artifacts"] if a["artifact_id"] == "terminal-pty-guest")

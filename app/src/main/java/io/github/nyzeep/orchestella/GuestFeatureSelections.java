@@ -38,6 +38,14 @@ public final class GuestFeatureSelections {
         Set<String> selected = new HashSet<>(app.getSharedPreferences("optional-guest-features", Context.MODE_PRIVATE)
                 .getStringSet(instanceId, Set.of()));
         if (selected.isEmpty()) return;
+        ExecutionSession session = ExecutionSessionRegistry.get(instanceId);
+        if (session == null || session.bridgeClient() != client) return;
+        if (!GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(
+                session.capabilityMatrix().executionStrategy(), BuildConfig.IS_ISOLATED_QA_BUILD)) {
+            // Do not start stale optional choices persisted by another build or instance profile.
+            // Public UML currently only admits the base Linux workload.
+            return;
+        }
         synchronized (GuestFeatureSelections.class) {
             BooleanSupplier previous = ACTIVE.get(instanceId);
             if (previous != null && previous.getAsBoolean()) return;

@@ -125,6 +125,7 @@ public final class NetworkGatewayDaemonTest {
 
     private static final class ExitControlledProcess extends Process {
         boolean exited;
+        boolean exitOnDestroy;
 
         @Override public OutputStream getOutputStream() { return OutputStream.nullOutputStream(); }
         @Override public InputStream getInputStream() { return InputStream.nullInputStream(); }
@@ -132,7 +133,7 @@ public final class NetworkGatewayDaemonTest {
         @Override public int waitFor() { return exitValue(); }
         @Override public boolean waitFor(long timeout, TimeUnit unit) { return exited; }
         @Override public boolean isAlive() { return !exited; }
-        @Override public void destroy() {}
+        @Override public void destroy() { if (exitOnDestroy) exited = true; }
         @Override public int exitValue() {
             if (!exited) throw new IllegalThreadStateException();
             return 0;
@@ -237,6 +238,92 @@ public final class NetworkGatewayDaemonTest {
         assertFalse(yaml.contains("2222"));
         assertFalse(yaml.contains("0.0.0.0"));
         assertEquals("223.5.5.5", NetworkGatewayDaemon.GUEST_DNS);
+    }
+    @Test public void privateQemuEndpointDoesNotExposeAReconnectPort() throws Exception {
+        String yaml = NetworkGatewayDaemon.configuration(24101, "/private/api.sock",
+                List.of(), "/private/vm.sock");
+        assertTrue(yaml.contains("qemu: \"unix:///private/vm.sock\""));
+        assertTrue(yaml.contains("services: \"unix:///private/api.sock\""));
+        assertFalse(yaml.contains("tcp://"));
+        reject(() -> NetworkGatewayDaemon.configuration(24101, "/private/api.sock",
+                List.of(), "relative.sock"));
+    }
+
+    @Test public void lostGatewayIsReplacedWithoutRestartingTheVm() throws Exception {
+        ExitControlledProcess first = new ExitControlledProcess();
+        ExitControlledProcess second = new ExitControlledProcess();
+        java.util.ArrayDeque<ExitControlledProcess> starts =
+                new java.util.ArrayDeque<>(List.of(first, second));
+        QemuGateway gateway = new QemuGateway(() -> {
+            ExitControlledProcess child = starts.remove();
+            return new NetworkGatewayDaemon.Running("", 24101, child, "recovery",
+                    new File("unused"), new NetworkGatewayDaemon.ForwardingEngine(
+                            (method, endpoint, body) -> "[]", child::isAlive));
+        });
+        var oldEngine = gateway.forwardingEngine();
+        first.exited = true;
+        assertFalse(gateway.isAlive());
+        assertTrue(gateway.check(() -> true));
+        assertTrue(gateway.isAlive());
+        assertFalse(oldEngine.isRunning());
+        assertTrue(gateway.forwardingEngine().isRunning());
+        second.exited = true;
+        assertTrue(gateway.stop(0));
+        assertFalse(gateway.check(() -> true));
+    }
+
+    @Test public void recoveryIsBoundedAndNeverRunsAfterVmExit() throws Exception {
+        int[] starts = {0};
+        ExitControlledProcess child = new ExitControlledProcess();
+        QemuGateway gateway = new QemuGateway(() -> {
+            if (++starts[0] > 1) throw new IOException("gateway unavailable");
+            return new NetworkGatewayDaemon.Running("", 24101, child, "retry",
+                    new File("unused"), null);
+        });
+        child.exited = true;
+        assertFalse(gateway.check(() -> false));
+        assertEquals(1, starts[0]);
+        assertTrue(gateway.check(() -> true));
+        assertTrue(gateway.check(() -> true));
+        assertFalse(gateway.check(() -> true));
+        assertFalse(gateway.check(() -> true));
+        assertEquals(4, starts[0]);
+        assertFalse(gateway.isRecovering());
+        assertTrue(gateway.stop(0));
+    }
+
+    @Test(timeout = 10000) public void aLateReplacementCannotOutliveAnOverlappingStop() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var first = new ExitControlledProcess();
+        var next = new ExitControlledProcess();
+        next.exitOnDestroy = true;
+        int[] starts = {0};
+        QemuGateway gateway = new QemuGateway(() -> {
+            if (starts[0]++ == 0) {
+                return new NetworkGatewayDaemon.Running("", 24101, first, "race",
+                        new File("unused"), null);
+            }
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("test timeout");
+            } catch (InterruptedException interrupted) {
+                throw new IOException(interrupted);
+            }
+            return new NetworkGatewayDaemon.Running("", 24101, next, "race",
+                    new File("unused"), null);
+        });
+        first.exited = true;
+        var recovering = java.util.concurrent.CompletableFuture.supplyAsync(() -> gateway.check(() -> true));
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            assertFalse(gateway.stop(0));
+        } finally {
+            release.countDown();
+        }
+        assertFalse(recovering.get(3, TimeUnit.SECONDS));
+        assertFalse(next.isAlive());
+        assertTrue(gateway.stop(0));
     }
     @Test public void explicitTcpRuleTargetsVmNetstackAndKeepsExistingNetwork() throws Exception {
         String yaml = NetworkGatewayDaemon.configuration(24101, "/data/private/api.sock",

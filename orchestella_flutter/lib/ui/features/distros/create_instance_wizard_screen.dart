@@ -38,6 +38,16 @@ class _CreateInstanceWizardScreenState
   bool _opening = false;
   bool _checkInstances = false;
 
+  String _installHint(DistroCatalogEntryData entry) {
+    if (entry.supportsUml && entry.supportsQemu) {
+      return '可在下一步的「执行策略与能力边界」中选择 QEMU 或 UML 完整档。确认安装后才会创建实例。';
+    }
+    if (entry.supportsUml && entry.id == 'alpine') {
+      return 'Alpine 使用 UML 快速档，适合命令行服务。确认安装后才会创建实例。';
+    }
+    return '下一步将核对设备和镜像。确认安装后才会创建实例。';
+  }
+
   @override
   void initState() {
     super.initState();
@@ -253,7 +263,7 @@ class _CreateInstanceWizardScreenState
                                 ),
                                 const SizedBox(height: 12),
                                 Text(
-                                  '下一步将核对设备和镜像。确认安装后才会创建实例。',
+                                  _installHint(selected),
                                   style: Theme.of(context).textTheme.bodySmall
                                       ?.copyWith(
                                         color: OpticalSurfaceCard.inkOnPlane(

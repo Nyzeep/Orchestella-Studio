@@ -1,6 +1,8 @@
 package io.github.nyzeep.orchestella.runtime.engineqemu;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -60,6 +62,55 @@ public final class QemuProcessLauncher {
     }
 
     private static final class ProcessBuilderFactory implements ProcessFactory {
+        // Reflective lookup avoids emitting a direct Process.pid() reference in DEX (Android API 34+).
+        private static final Method PROCESS_PID_METHOD = resolveProcessPidMethod();
+
+        private static Method resolveProcessPidMethod() {
+            try {
+                return Process.class.getMethod("pid");
+            } catch (NoSuchMethodException | SecurityException ignored) {
+                return null;
+            }
+        }
+
+        private static long readProcessPid(Process process) {
+            if (PROCESS_PID_METHOD != null) {
+                try {
+                    Object value = PROCESS_PID_METHOD.invoke(process);
+                    if (value instanceof Number num) {
+                        long pid = num.longValue();
+                        if (pid > 0L) {
+                            return pid;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Fall through to reflective field lookup.
+                }
+            }
+            return readUnixProcessPidReflective(process);
+        }
+
+        private static long readUnixProcessPidReflective(Process process) {
+            for (Class<?> cls = process.getClass();
+                    cls != null && cls != Object.class;
+                    cls = cls.getSuperclass()) {
+                try {
+                    Field pidField = cls.getDeclaredField("pid");
+                    pidField.setAccessible(true);
+                    Object value = pidField.get(process);
+                    if (value instanceof Number num) {
+                        long pid = num.longValue();
+                        return pid > 0L ? pid : -1L;
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // Try superclass.
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
+            return -1L;
+        }
+
         @Override
         public ProcessHandle start(String[] spec) throws IOException {
             Process process = new ProcessBuilder(spec).start();
@@ -91,7 +142,7 @@ public final class QemuProcessLauncher {
 
                 @Override
                 public long pid() {
-                    return process.pid();
+                    return readProcessPid(process);
                 }
             };
         }

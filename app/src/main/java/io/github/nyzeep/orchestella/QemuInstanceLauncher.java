@@ -14,6 +14,7 @@ import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.engineqemu.GpuAccelerationStatus;
 import io.github.nyzeep.orchestella.runtime.engineqemu.QemuLaunchSpec;
 import io.github.nyzeep.orchestella.runtime.engineqemu.QemuProcessLauncher;
+import io.github.nyzeep.orchestella.runtime.engineqemu.QemuTuning;
 import io.github.nyzeep.orchestella.runtime.engineqemu.RuntimeArtifactManifest;
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglGpuLifecycle;
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge;
@@ -21,6 +22,7 @@ import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Clock;
 import java.util.concurrent.ExecutionException;
@@ -702,6 +704,12 @@ public final class QemuInstanceLauncher {
 
         @Override
         public String networkStatusHint() {
+            if (gateway instanceof QemuGateway managed && managed.isRecovering()) {
+                return "网络网关已断开，正在重新连接。恢复后请重试网络命令。";
+            }
+            if (gateway != null && !gateway.isAlive()) {
+                return "网络网关已退出。请保存工作并重启实例以恢复联网。";
+            }
             String initialDns = this.launchGuestDns;
             Context ctx = this.networkContext;
             if (initialDns != null && ctx != null) {
@@ -881,16 +889,23 @@ public final class QemuInstanceLauncher {
                 + " fastPath=" + credentialsOnly);
         // Starting gvproxy and staging the guest assets can overlap. The same
         // worker owns failure cleanup until the launcher takes the gateway.
+        // A reconnecting TCP client could attach to a different process after a gateway exit.
+        // Give each VM launch a fresh endpoint inside the private application directory.
+        Path frameSocket = context.getFilesDir().getCanonicalFile().toPath().resolve("net-api")
+                .resolve("vm-" + java.util.UUID.randomUUID().toString().substring(0, 16));
+        QemuTuning network = QemuTuning.builder().passtUnixSocketPath(frameSocket.toString()).build();
+        Context appContext = context.getApplicationContext();
+        String gatewayId = parameters.instanceId;
+        java.io.File gatewayDirectory = Paths.get(parameters.runtimeDirectory).toFile();
         ExecutorService gatewayExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "qemu-gateway-" + parameters.instanceId);
             thread.setDaemon(true);
             return thread;
         });
         QemuRuntimeBootstrapper.RuntimePaths paths;
-        NetworkGatewayDaemon.Running gateway;
-        Future<NetworkGatewayDaemon.Running> gatewayFuture = gatewayExecutor.submit(
-                () -> NetworkGatewayDaemon.start(context, parameters.instanceId,
-                        Paths.get(parameters.runtimeDirectory).toFile()));
+        QemuGateway gateway;
+        Future<QemuGateway> gatewayFuture = gatewayExecutor.submit(() -> new QemuGateway(
+                () -> NetworkGatewayDaemon.start(appContext, gatewayId, gatewayDirectory, frameSocket)));
         boolean assetsReady = false;
         try {
             stageTrace.onGate(ProductionStageRecorder.Stage.INPUTS_BEGIN);
@@ -1000,8 +1015,8 @@ public final class QemuInstanceLauncher {
                 controlSocket,
                 terminalSocket,
                 config,
-                String.valueOf(gateway.tcpPort),
-                guestKernelArgs);
+                String.valueOf(NetworkGatewayDaemon.listenPortFor(gatewayId)),
+                guestKernelArgs, network);
 
         // G-06: the GPU decision (not the hardcoded downgrade) owns the gl-device →
         // 2D rebind; with an ACTIVE gate the gl-device arguments pass through.
@@ -1077,6 +1092,7 @@ public final class QemuInstanceLauncher {
                 parameters.bridgeToken, handle, parameters.instanceId, gateway, timeline,
                 stageTrace);
         startingSession.set(session);
+        gateway.monitor(handle::isAlive);
         if (terminalProgram != null) session.startSecondaryTransport(privatePtyPath);
         // G-06: carry the launch's GPU gate outcome for the UI layer (G-07 reads it
         // through ExecutionSession). Attach is best-effort and never null.

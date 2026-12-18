@@ -1227,6 +1227,30 @@ class ModernTerminalViewCanvasTest {
     }
 
     @Test
+    fun softKeyboardEnterSendsPreeditOnceEvenWithKeyRepeats() {
+        val view = ModernTerminalView(context)
+        val bytes = ByteArrayOutputStream()
+        view.setInputSink { bytes.write(it) }
+        val input = view.currentInputConnection
+        assertTrue(input.setComposingText("pwd", 1))
+        fun enter(action: Int, repeat: Int) = KeyEvent(
+            0L, 1L, action, KeyEvent.KEYCODE_ENTER, repeat, 0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_SOFT_KEYBOARD
+        )
+        assertTrue(input.sendKeyEvent(enter(KeyEvent.ACTION_DOWN, 0)))
+        assertTrue(input.sendKeyEvent(enter(KeyEvent.ACTION_DOWN, 1)))
+        assertTrue(input.sendKeyEvent(enter(KeyEvent.ACTION_UP, 0)))
+        assertTrue(input.finishComposingText())
+        assertEquals("pwd\r", bytes.toString(Charsets.UTF_8.name()))
+
+        // A keyboard calling InputConnection directly need not set FLAG_SOFT_KEYBOARD.
+        assertTrue(input.setComposingText("id", 1))
+        assertTrue(input.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+        assertTrue(input.finishComposingText())
+        assertEquals("pwd\rid\r", bytes.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
     fun cancellingPreeditRejectsOldImeCallbacksAndKeepsEnterRepeatSuppression() {
         val view = ModernTerminalView(context)
         val bytes = ByteArrayOutputStream()

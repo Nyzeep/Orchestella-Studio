@@ -19,7 +19,7 @@ class IsolatedQaExecutionEntryFullProfileTest {
 
     @Test
     fun selectKernelPayloadRejectsNonQaBuilds() {
-        val entry = IsolatedQaExecutionEntry { false }
+        val entry = IsolatedQaExecutionEntry({ false })
         val libDir = tmp.newFolder("libs")
         assertThrows(IllegalStateException::class.java) {
             entry.selectKernelPayload(
@@ -33,7 +33,7 @@ class IsolatedQaExecutionEntryFullProfileTest {
 
     @Test
     fun selectKernelPayloadSeparatesFullAndFastProfilesExplicitly() {
-        val entry = IsolatedQaExecutionEntry { true }
+        val entry = IsolatedQaExecutionEntry({ true }, { 4096 })
         val libDir = tmp.newFolder("libs")
         val fastKernel = File(libDir, "libuml_kernel.so").apply {
             writeText("fast-k")
@@ -73,6 +73,26 @@ class IsolatedQaExecutionEntryFullProfileTest {
     }
 
     @Test
+    fun unknownHostDoesNotCreateQaUmlMetadataOrRoot() {
+        val root = tmp.newFolder("qa-page-unknown").toPath()
+        val store = io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.FileStore(
+            root.resolve("instances"),
+        )
+        val controller = io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Controller(
+            store,
+            java.time.Clock.systemUTC(),
+        )
+        val qaRoots = root.resolve("qa-uml-roots")
+        val entry = IsolatedQaExecutionEntry({ true }, { -1 })
+        val failure = assertThrows(IllegalStateException::class.java) {
+            entry.ensurePersistentDebianInstance(store, controller, qaRoots)
+        }
+        assertTrue(failure.message!!.contains("无法读取宿主页大小"))
+        assertFalse(Files.exists(qaRoots))
+        assertTrue(store.list().isEmpty())
+    }
+
+    @Test
     fun ensurePersistentDebianInstanceBindsFullSmpProfileTwoVcpuAndOneGibRam() {
         val root = tmp.newFolder("qa-debian-instance").toPath()
         val filesDir = Files.createDirectories(root.resolve("files"))
@@ -83,7 +103,7 @@ class IsolatedQaExecutionEntryFullProfileTest {
             store,
             java.time.Clock.systemUTC(),
         )
-        val qaEntry = IsolatedQaExecutionEntry { true }
+        val qaEntry = IsolatedQaExecutionEntry({ true }, { 4096 })
         val instance = qaEntry.ensurePersistentDebianInstance(
             store = store,
             controller = controller,
@@ -118,7 +138,7 @@ class IsolatedQaExecutionEntryFullProfileTest {
             store,
             java.time.Clock.systemUTC(),
         )
-        val qaEntry = IsolatedQaExecutionEntry { true }
+        val qaEntry = IsolatedQaExecutionEntry({ true }, { 4096 })
         val instance = qaEntry.ensurePersistentDebianInstance(
             store = store,
             controller = controller,
@@ -223,8 +243,8 @@ class IsolatedQaExecutionEntryFullProfileTest {
             store,
             java.time.Clock.systemUTC(),
         )
-        val qaEntry = IsolatedQaExecutionEntry { true }
-        val nonQaEntry = IsolatedQaExecutionEntry { false }
+        val qaEntry = IsolatedQaExecutionEntry({ true }, { 4096 })
+        val nonQaEntry = IsolatedQaExecutionEntry({ false })
         val debianInstance = qaEntry.ensurePersistentDebianInstance(
             store = store,
             controller = controller,

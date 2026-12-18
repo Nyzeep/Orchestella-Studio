@@ -39,10 +39,8 @@ log "Starting NDK cross-compilation of libvirglrenderer.so (ARM64-v8a, 16KB alig
 NDK_CANDIDATES=(
   "${ANDROID_NDK_HOME:-}"
   "${ANDROID_NDK_ROOT:-}"
-  "S:/ndk/27.0.12077973"
-  "/s/ndk/27.0.12077973"
-  "D:/Development project(开发项目)/DroidLayer开发目录/.toolchains/ndk"
-  "C:/Users/${USER:-Nyzee}/AppData/Local/Android/Sdk/ndk/27.0.12077973"
+  "${ANDROID_HOME:+${ANDROID_HOME}/ndk/27.0.12077973}"
+  "${ANDROID_SDK_ROOT:+${ANDROID_SDK_ROOT}/ndk/27.0.12077973}"
 )
 
 NDK_DIR=""

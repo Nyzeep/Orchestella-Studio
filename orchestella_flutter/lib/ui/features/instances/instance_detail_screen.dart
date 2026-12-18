@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/repositories/workspace_repository.dart'
+    show CommandFeedbackPhase;
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/prism_controls.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
@@ -15,6 +19,7 @@ import '../shared/session_commands.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
+import '../hardware/lan_ssh_card.dart';
 import '../workstation/workstation_view_model.dart';
 
 enum _DetailSection { overview, hardware, network, diagnostics }
@@ -44,7 +49,8 @@ class InstanceDetailScreen extends StatefulWidget {
   State<InstanceDetailScreen> createState() => _InstanceDetailScreenState();
 }
 
-class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
+class _InstanceDetailScreenState extends State<InstanceDetailScreen>
+    with WidgetsBindingObserver {
   _DetailSection _section = _DetailSection.overview;
   InstanceDetailData? _detail;
   HostHardwareInfoData? _hostInfo;
@@ -52,6 +58,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
   bool _loading = true;
   String? _statusMessage;
   bool _statusIsError = false;
+  String? _statusLifecycleAction;
+  int _loadEpoch = 0;
+  (InstanceSummary?, PendingCommandInfo?)? _observedLifecycle;
 
   // Hardware editor draft state
   int _draftCpu = 2;
@@ -68,34 +77,100 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _loadAll();
+    _observedLifecycle = _workspaceLifecycle;
+    widget.viewModel.addListener(_workspaceChanged);
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_loadAll());
+  }
+
+  (InstanceSummary?, PendingCommandInfo?) get _workspaceLifecycle {
+    final snapshot = widget.viewModel.snapshot;
+    final pending = snapshot?.pendingCommand;
+    return (
+      snapshot?.instances
+          .where((item) => item.id == widget.instanceId)
+          .firstOrNull,
+      pending?.instanceId == widget.instanceId ? pending : null,
+    );
+  }
+
+  void _workspaceChanged() {
+    _reconcileLifecycleFeedback();
+    final next = _workspaceLifecycle;
+    if (next == _observedLifecycle) return;
+    _observedLifecycle = next;
+    unawaited(_loadAll(background: true));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      // Native terminal sits above this Flutter route without disposing it.
+      unawaited(_loadAll(background: true));
+    }
+  }
+
+  @override
+  void didUpdateWidget(InstanceDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.viewModel == widget.viewModel &&
+        oldWidget.instanceId == widget.instanceId) {
+      return;
+    }
+    oldWidget.viewModel.removeListener(_workspaceChanged);
+    widget.viewModel.addListener(_workspaceChanged);
+    _observedLifecycle = _workspaceLifecycle;
+    _detail = null;
+    _hostInfo = null;
+    _portRules = const [];
+    _statusMessage = null;
+    _statusLifecycleAction = null;
+    _savingHardware = false;
+    _loading = true;
+    unawaited(_loadAll());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.viewModel.removeListener(_workspaceChanged);
     _hostPortCtrl.dispose();
     _guestPortCtrl.dispose();
     _pfDescCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadAll() async {
-    setState(() => _loading = true);
+  Future<void> _loadAll({bool background = false}) async {
+    if (!mounted) return;
+    final epoch = ++_loadEpoch;
+    final vm = widget.viewModel;
+    final id = widget.instanceId;
+    final cachedHostInfo = _hostInfo;
     try {
       final results = await Future.wait([
-        widget.viewModel.getInstanceDetail(widget.instanceId),
-        widget.viewModel.getHostHardwareInfo(),
-        widget.viewModel.listPortForwards(widget.instanceId),
+        vm.getInstanceDetail(id),
+        if (!background || cachedHostInfo == null)
+          vm.getHostHardwareInfo()
+        else
+          Future.value(cachedHostInfo),
+        vm.listPortForwards(id),
       ]);
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       final detail = results[0] as InstanceDetailData?;
       final hostInfo = results[1] as HostHardwareInfoData;
       final rules = results[2] as List<PortForwardRuleData>;
+      final oldDetail = _detail;
+      final editedHardware =
+          oldDetail != null &&
+          (_draftCpu != oldDetail.summary.cpuCores ||
+              _draftRamMb != oldDetail.summary.ramMb ||
+              _draftDiskGb != oldDetail.summary.diskGb ||
+              _draftGpu != oldDetail.gpuAccelerationEnabled);
       setState(() {
         _detail = detail;
         _hostInfo = hostInfo;
         _portRules = rules;
-        if (detail != null) {
+        if (detail != null && (!background || !editedHardware)) {
           _draftCpu = detail.summary.cpuCores;
           _draftRamMb = detail.summary.ramMb;
           _draftDiskGb = detail.summary.diskGb;
@@ -104,33 +179,80 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         _loading = false;
-        _statusMessage = '读取实例详情失败：$e';
-        _statusIsError = true;
+        if (!background || _detail == null) {
+          _statusLifecycleAction = null;
+          _statusMessage = '读取实例详情失败：$e';
+          _statusIsError = true;
+        }
       });
     }
   }
 
-  void _setFeedback(String message, {bool isError = false}) {
+  bool _isViewing(WorkstationViewModel vm, String id) =>
+      mounted && identical(widget.viewModel, vm) && widget.instanceId == id;
+
+  void _setFeedback(
+    String message, {
+    bool isError = false,
+    String? lifecycleAction,
+  }) {
     if (!mounted) return;
     setState(() {
       _statusMessage = message;
       _statusIsError = isError;
+      _statusLifecycleAction = lifecycleAction;
     });
   }
 
+  void _reconcileLifecycleFeedback() {
+    final action = _statusLifecycleAction;
+    if (action == null) return;
+    final feedback = widget.viewModel.commandFeedback;
+    if (feedback.instanceId != widget.instanceId || feedback.action != action) {
+      return;
+    }
+    if (feedback.phase == CommandFeedbackPhase.success ||
+        feedback.phase == CommandFeedbackPhase.failure) {
+      _setFeedback(
+        feedback.message ?? _statusMessage!,
+        isError: feedback.phase == CommandFeedbackPhase.failure,
+      );
+    }
+  }
+
+  void _setLifecycleResult(
+    CommandResult result,
+    String action,
+    String fallback,
+  ) {
+    final failed =
+        result.status == CommandStatus.failed ||
+        result.status == CommandStatus.rejected ||
+        result.status == CommandStatus.staleVersion;
+    _setFeedback(
+      result.message ?? (failed ? '操作失败，请重试' : fallback),
+      isError: failed,
+      lifecycleAction: result.status == CommandStatus.accepted ? action : null,
+    );
+    // A fresh host snapshot can settle the action before the method call returns.
+    _reconcileLifecycleFeedback();
+  }
+
   Future<void> _saveHardware() async {
+    final vm = widget.viewModel;
+    final id = widget.instanceId;
     setState(() => _savingHardware = true);
-    final res = await widget.viewModel.updateInstanceHardware(
-      instanceId: widget.instanceId,
+    final res = await vm.updateInstanceHardware(
+      instanceId: id,
       cpuCores: _draftCpu,
       ramMb: _draftRamMb,
       diskGb: _draftDiskGb,
       gpuAccelerationEnabled: _draftGpu,
     );
-    if (!mounted) return;
+    if (!_isViewing(vm, id)) return;
     setState(() => _savingHardware = false);
     _setFeedback(
       res.message ?? '硬件配额已处理',
@@ -144,14 +266,16 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
   Future<void> _addPortForward() async {
     final hostPort = int.tryParse(_hostPortCtrl.text.trim()) ?? -1;
     final guestPort = int.tryParse(_guestPortCtrl.text.trim()) ?? -1;
-    final res = await widget.viewModel.addPortForward(
-      instanceId: widget.instanceId,
+    final vm = widget.viewModel;
+    final id = widget.instanceId;
+    final res = await vm.addPortForward(
+      instanceId: id,
       protocol: PortProtocolValue.tcp,
       hostPort: hostPort,
       guestPort: guestPort,
       description: _pfDescCtrl.text.trim(),
     );
-    if (!mounted) return;
+    if (!_isViewing(vm, id)) return;
     _setFeedback(
       res.message ?? '端口转发已处理',
       isError: res.status != CommandStatus.completed,
@@ -167,7 +291,13 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
   Future<void> _confirmDelete() async {
     final detail = _detail;
     if (detail == null) return;
-    if (!detail.canDelete) {
+    final vm = widget.viewModel;
+    final id = widget.instanceId;
+    final workspaceStatus = _workspaceLifecycle.$1?.status;
+    if (!detail.canDelete ||
+        workspaceStatus == InstanceStatus.running ||
+        workspaceStatus == InstanceStatus.preparing ||
+        workspaceStatus == InstanceStatus.stopping) {
       _setFeedback('请先彻底关机后再删除该实例', isError: true);
       return;
     }
@@ -180,12 +310,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
       destructive: true,
       requiredPhrase: '确认删除',
     );
-    if (phrase == null || !mounted) return;
-    final res = await widget.viewModel.deleteInstanceById(
-      widget.instanceId,
-      confirmPhrase: phrase,
-    );
-    if (!mounted) return;
+    if (phrase == null || !_isViewing(vm, id)) return;
+    final res = await vm.deleteInstanceById(id, confirmPhrase: phrase);
+    if (!_isViewing(vm, id)) return;
     if (res.status != CommandStatus.completed) {
       _setFeedback(res.message ?? '删除失败', isError: true);
     }
@@ -287,9 +414,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                                           'detail_error_banner',
                                         ),
                                         message: _statusMessage!,
-                                        onDismiss: () => setState(
-                                          () => _statusMessage = null,
-                                        ),
+                                        onDismiss: () => setState(() {
+                                          _statusMessage = null;
+                                          _statusLifecycleAction = null;
+                                        }),
                                       )
                                     else
                                       OpticalInfoBanner(
@@ -331,11 +459,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
     OpticalThemeData theme,
   ) {
     final vm = widget.viewModel;
-    final summary =
-        vm.snapshot?.instances
-            .where((item) => item.id == widget.instanceId)
-            .firstOrNull ??
-        detail.summary;
+    final summary = _workspaceLifecycle.$1 ?? detail.summary;
     final isRunning =
         summary.status == InstanceStatus.running && summary.canOpenTerminal;
     final reset = detail.canResetState && !isRunning && !summary.canLaunch;
@@ -353,18 +477,15 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                   : isRunning
                   ? await vm.openTerminalById(summary.id)
                   : await vm.startInstanceById(summary.id);
-              if (!mounted) return;
-              final failed =
-                  res.status == CommandStatus.failed ||
-                  res.status == CommandStatus.rejected;
-              _setFeedback(
-                res.message ??
-                    (failed
-                        ? '操作失败，请重试'
-                        : reset
-                        ? '已复位，可以重新启动'
-                        : '请求已提交'),
-                isError: failed,
+              if (!_isViewing(vm, summary.id)) return;
+              _setLifecycleResult(
+                res,
+                reset
+                    ? 'reset'
+                    : isRunning
+                    ? 'open_terminal'
+                    : 'start',
+                reset ? '已复位，可以重新启动' : '请求已提交',
               );
               if (!isRunning) await _loadAll();
             },
@@ -471,15 +592,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                     child: TextButton.icon(
                       key: const ValueKey('detail_restart_btn'),
                       onPressed: () async {
-                        final res = await widget.viewModel.restartInstanceById(
-                          summary.id,
-                        );
-                        _setFeedback(
-                          res.message ?? '重启请求已提交',
-                          isError:
-                              res.status == CommandStatus.failed ||
-                              res.status == CommandStatus.rejected,
-                        );
+                        final res = await vm.restartInstanceById(summary.id);
+                        if (!_isViewing(vm, summary.id)) return;
+                        _setLifecycleResult(res, 'restart', '重启请求已提交');
                       },
                       style: TextButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -498,15 +613,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                     child: TextButton.icon(
                       key: const ValueKey('detail_stop_btn'),
                       onPressed: () async {
-                        final res = await widget.viewModel.stopInstanceById(
-                          summary.id,
-                        );
-                        _setFeedback(
-                          res.message ?? '停止请求已提交',
-                          isError:
-                              res.status == CommandStatus.failed ||
-                              res.status == CommandStatus.rejected,
-                        );
+                        final res = await vm.stopInstanceById(summary.id);
+                        if (!_isViewing(vm, summary.id)) return;
+                        _setLifecycleResult(res, 'stop', '停止请求已提交');
                         await _loadAll();
                       },
                       style: TextButton.styleFrom(
@@ -833,11 +942,12 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
     InstanceDetailData detail,
     OpticalThemeData theme,
   ) {
-    final sshCmd =
-        detail.sshCommand ?? 'ssh -p 2222 ${detail.defaultUser}@127.0.0.1';
+    final sshCmd = detail.sshCommand;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        LanSshCard(instances: [detail.summary], preferredId: detail.summary.id),
+        const SizedBox(height: 12),
         OpticalSurfaceCard(
           padding: const EdgeInsets.all(16),
           child: Column(
@@ -853,7 +963,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'SSH 快速接入命令',
+                      '本机 SSH 命令（已保存的规则）',
                       style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         color: theme.text,
                         fontWeight: FontWeight.w700,
@@ -871,7 +981,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: SelectableText(
-                  sshCmd,
+                  sshCmd ?? '尚未配置本机 SSH 转发。可在下方添加指向实例 22 端口的规则。',
                   key: const ValueKey('detail_ssh_command_text'),
                   style: TextStyle(
                     fontFamily: 'monospace',
@@ -885,10 +995,12 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                 constraints: const BoxConstraints(minHeight: 48),
                 child: OutlinedButton.icon(
                   key: const ValueKey('detail_copy_ssh_btn'),
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: sshCmd));
-                    _setFeedback('已复制 SSH 命令：$sshCmd');
-                  },
+                  onPressed: sshCmd == null
+                      ? null
+                      : () {
+                          Clipboard.setData(ClipboardData(text: sshCmd));
+                          _setFeedback('已复制 SSH 命令：$sshCmd');
+                        },
                   icon: OrchestellaIcon(
                     OrchestellaIconAssets.icSymContentCopy,
                     size: 16,
@@ -955,7 +1067,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '127.0.0.1:${rule.hostPort} → Guest:${rule.guestPort} (TCP)',
+                                '${rule.canToggle ? '127.0.0.1' : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
                                 style: Theme.of(context).textTheme.labelLarge
                                     ?.copyWith(
                                       color: theme.text,
@@ -979,12 +1091,14 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                             value: rule.enabled,
                             onChanged: rule.canToggle
                                 ? (v) async {
-                                    final res = await widget.viewModel
-                                        .togglePortForward(
-                                          widget.instanceId,
-                                          rule.id,
-                                          v,
-                                        );
+                                    final vm = widget.viewModel;
+                                    final id = widget.instanceId;
+                                    final res = await vm.togglePortForward(
+                                      id,
+                                      rule.id,
+                                      v,
+                                    );
+                                    if (!_isViewing(vm, id)) return;
                                     _setFeedback(
                                       res.message ?? '已更新转发监听',
                                       isError:
@@ -1002,11 +1116,13 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen> {
                             key: ValueKey('detail_pf_delete_${rule.id}'),
                             tooltip: '删除规则',
                             onPressed: () async {
-                              final res = await widget.viewModel
-                                  .deletePortForward(
-                                    widget.instanceId,
-                                    rule.id,
-                                  );
+                              final vm = widget.viewModel;
+                              final id = widget.instanceId;
+                              final res = await vm.deletePortForward(
+                                id,
+                                rule.id,
+                              );
+                              if (!_isViewing(vm, id)) return;
                               _setFeedback(
                                 res.message ?? '已删除规则',
                                 isError: res.status != CommandStatus.completed,

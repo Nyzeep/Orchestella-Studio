@@ -48,7 +48,7 @@ public final class AvfSessionDiagnostics {
         for (String event : observedEvents) {
             report.append(event).append('\n');
         }
-        Files.writeString(target, report.toString(), StandardCharsets.UTF_8);
+        Files.write(target, report.toString().getBytes(StandardCharsets.UTF_8));
         return target;
     }
 }

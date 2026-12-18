@@ -193,6 +193,43 @@ public final class TerminalInputConnectionTest {
         assertArrayEquals(new byte[]{0x0d, 0x0d}, ptyStream.toByteArray());
     }
 
+    @Test public void editorGoSubmitsTheVisibleCompositionAndEnterExactlyOnce() {
+        inputConnection.commitText("echo ", 1);
+        inputConnection.setComposingText("te", 1);
+        inputConnection.setComposingText("test", 1);
+        assertTrue(inputConnection.performEditorAction(EditorInfo.IME_ACTION_GO));
+        assertTrue(inputConnection.finishComposingText());
+        assertEquals("echo test\r", ptyStream.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test public void editorGoNeverSubmitsThePreviousLineWhenPasteConfirmationIsPending() {
+        List<String> intercepted = new ArrayList<>();
+        inputConnection.setBulkCommitHandler(text -> intercepted.add(text));
+        inputConnection.setComposingText("first\nsecond", 1);
+        assertTrue(inputConnection.performEditorAction(EditorInfo.IME_ACTION_GO));
+        assertEquals(List.of("first\nsecond"), intercepted);
+        assertEquals(0, ptyStream.size());
+    }
+
+    @Test public void editorGoRetainsTheWholeCompositionWhenTheInputQueueIsFull() {
+        List<String> attempts = new ArrayList<>();
+        TerminalInputSink sink = new TerminalInputSink() {
+            @Override public void sendBytes(byte[] bytes) { throw new AssertionError(); }
+            @Override public boolean trySendBytes(byte[] bytes) {
+                attempts.add(new String(bytes, StandardCharsets.UTF_8));
+                return attempts.size() > 1;
+            }
+        };
+        TerminalInputConnection editor = new TerminalInputConnection(
+                sink, stickyStateMachine, (accent, base) -> 0);
+        editor.setComposingText("pwd", 1);
+        assertFalse(editor.performEditorAction(EditorInfo.IME_ACTION_GO));
+        assertEquals("pwd", editor.getTextBeforeCursor(8, 0));
+        assertTrue(editor.performEditorAction(EditorInfo.IME_ACTION_GO));
+        assertEquals(List.of("pwd\r", "pwd\r"), attempts);
+        assertEquals("", editor.getTextBeforeCursor(8, 0));
+    }
+
     @Test public void compositionReplacementCommitsExactlyOnce() {
         inputConnection.setComposingText("n", 1);
         inputConnection.setComposingText("ni", 1);

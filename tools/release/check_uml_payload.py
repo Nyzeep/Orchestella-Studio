@@ -160,7 +160,7 @@ _NOTICE_OPEN_MARKER = re.compile(r"\bOPEN:")
 _NOTICE_LIST_ITEM_RE = re.compile(r"^\s*-\s+")
 _NOTICE_HEADING_RULE_RE = re.compile(r"^\s*[-=]{3,}\s*$")
 _NOTICE_OPTIONAL_FULL_SECTION_RE = re.compile(
-    r"(?ms)^full-smp-arm64 optional QA profile.*?(?=^[A-Za-z0-9_./() -]+\n[-=]{3,}\s*$|\Z)"
+    r"(?ms)^full-smp-arm64 optional (?:QA )?profile.*?(?=^[A-Za-z0-9_./() -]+\n[-=]{3,}\s*$|\Z)"
 )
 _NOTICE_OPTIONAL_GPU_SECTION_RE = re.compile(
     r"(?ms)^uml-vk-host-arm64 optional QA GPU backend.*?(?=^[A-Za-z0-9_./() -]+\n[-=]{3,}\s*$|\Z)"
@@ -391,7 +391,7 @@ def parse_notice_uml_entries(text: str) -> tuple[set[str], set[str]]:
     jniLibs unpacking rule the accounting manifests use (apk_entry_for), so
     both spellings land on the same APK entry.
 
-    The optional QA `full-smp-arm64` and `uml-vk-host-arm64` sections are parsed
+    The optional `full-smp-arm64` and QA `uml-vk-host-arm64` sections are parsed
     separately by `parse_notice_uml_full_entries` and
     `parse_notice_uml_gpu_entries` so historical fast-only `--fullpkg` builds
     and baseline declaration tests keep exact parity.
@@ -430,7 +430,7 @@ def check_notice_uml_consistency(
     W1-04 (R-08, 2026-11-22): the notice says "Shipped bytes and this notice
     must never disagree", so the fullpkg smoke enforces exactly that, in both
     directions. When `include_full_profile` or `include_gpu_backend` is True,
-    the corresponding optional QA libraries must also agree with NOTICE.UML.
+    the corresponding optional libraries must also agree with NOTICE.UML.
     """
     problems: list[Problem] = []
     names = set(archive.namelist())
@@ -633,20 +633,19 @@ def _classify_manifest_problems(problems: list[Problem]) -> list[Problem]:
 
 
 def _detect_forbidden_full_profile_entries(names: set[str]) -> list[Problem]:
-    """Standard/release builds must never carry full-smp-arm64 QA artifacts."""
+    """Fast-only verification must never silently accept a second kernel profile."""
     forbidden: list[Problem] = []
     if FULL_MANIFEST_ENTRY in names:
         forbidden.append(Problem(
             FULL_MANIFEST_ENTRY,
-            "full-smp-arm64 accounting manifest is restricted to isolated QA builds "
-            "(rebuild in a clean workspace without -Porchestella.uml.fullProfileDir)",
+            "full-smp-arm64 manifest requires explicit --require-full-profile or --qa-full-profile",
             code="FULL_PROFILE_FORBIDDEN",
         ))
     for entry in sorted(names):
         if _FULL_PROFILE_LIB_ENTRY.match(entry):
             forbidden.append(Problem(
                 entry,
-                "full-smp-arm64 native payload is restricted to isolated QA builds",
+                "full-smp-arm64 native payload requires explicit full-profile verification",
                 code="FULL_PROFILE_FORBIDDEN",
             ))
     return forbidden
@@ -1128,6 +1127,8 @@ def _check_full_profile_manifest_hygiene(
     archive: zipfile.ZipFile,
     names: set[str],
     pin_source: Path | None,
+    *,
+    release: bool = False,
 ) -> list[Problem]:
     if FULL_MANIFEST_ENTRY not in names:
         return []
@@ -1142,6 +1143,18 @@ def _check_full_profile_manifest_hygiene(
         header_match = _FULL_PROFILE_HEADER_RE.match(raw.strip())
         if header_match:
             profile_headers.append(header_match.group(1))
+    if release:
+        markers = [line.strip() for line in text.splitlines() if re.match(r"^\s*#\s*(build_channel|qa_purpose)\s*=", line)]
+        if markers != ["# build_channel=release"]:
+            problems.append(Problem(
+                FULL_MANIFEST_ENTRY, "release full-profile requires one release channel and no QA marker",
+                code="FULL_PROFILE_FORBIDDEN",
+            ))
+        if pin_source is None:
+            problems.append(Problem(
+                FULL_MANIFEST_ENTRY, "release full-profile requires --pin-source for both shipped libraries",
+                code="MANIFEST_APK_MISMATCH",
+            ))
     if profile_headers != ["full-smp-arm64"]:
         problems.append(Problem(
             FULL_MANIFEST_ENTRY,
@@ -1301,6 +1314,13 @@ def check_apk(
     verified: list[Verified] = []
     notice_open_items: list[str] = []
     allow_gpu_backend = require_gpu_backend or qa_gpu_backend
+    if require_attribution_closed and (allow_gpu_backend or qa_full_profile):
+        problem = Problem(
+            GPU_BACKEND_MANIFEST_ENTRY if allow_gpu_backend else FULL_MANIFEST_ENTRY,
+            "release attribution cannot be combined with QA-only verification flags",
+            code="GPU_BACKEND_FORBIDDEN" if allow_gpu_backend else "FULL_PROFILE_FORBIDDEN",
+        )
+        return Result(status="fail", problems=[problem], failure_codes=[problem.code])
     with zipfile.ZipFile(apk) as archive:
         names = set(archive.namelist())
         if qa_full_profile:
@@ -1335,7 +1355,9 @@ def check_apk(
             full_problems, full_verified, full_present = reconcile_manifest(
                 archive, FULL_MANIFEST_ENTRY, REQUIRED_FULL_NAMES)
             problems.extend(_classify_manifest_problems(full_problems))
-            problems.extend(_check_full_profile_manifest_hygiene(archive, names, pin_source))
+            problems.extend(_check_full_profile_manifest_hygiene(
+                archive, names, pin_source, release=require_attribution_closed,
+            ))
             verified.extend(full_verified)
             if not full_present:
                 problems.append(_missing_full_manifest_problem(fast_present, names))
@@ -2147,7 +2169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "shipped GPU backend digest against the build-input lock")
     parser.add_argument("--pin-source", type=Path,
                         help="optional UmlKernelAssets.java source file to verify full-profile "
-                             "or GPU backend pins against fake accounting manifests in QA mode")
+                             "or GPU backend pins; required for release full-profile attribution")
     parser.add_argument("--json", type=Path, help="write a machine-readable result")
     parser.add_argument("--selftest", action="store_true",
                         help="run the built-in synthetic fixture cases and exit")
