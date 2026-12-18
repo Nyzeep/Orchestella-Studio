@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.runtime.contract;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
@@ -113,9 +114,11 @@ final class BridgeRequestParser {
                 byte[] decoded = Base64.getDecoder().decode(field.substring(7));
                 return new String(decoded, StandardCharsets.UTF_8);
             }
-            return URLDecoder.decode(field, StandardCharsets.UTF_8);
+            return URLDecoder.decode(field, StandardCharsets.UTF_8.name());
         } catch (IllegalArgumentException malformedEncoding) {
             return null;
+        } catch (UnsupportedEncodingException impossible) {
+            throw new AssertionError("UTF-8 charset unavailable", impossible);
         }
     }
 

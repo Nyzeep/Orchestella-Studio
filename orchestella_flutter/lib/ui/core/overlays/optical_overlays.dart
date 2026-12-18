@@ -387,7 +387,7 @@ class _OpticalConfirmDialogState extends State<OpticalConfirmDialog> {
     final theme = OpticalTheme.of(context);
     final phrase = widget.requiredPhrase;
     final danger = widget.destructive;
-    return prism.AlertDialog(
+    final dialog = prism.AlertDialog(
       title: widget.title,
       destructive: danger,
       hasFields: phrase != null,
@@ -477,6 +477,11 @@ class _OpticalConfirmDialogState extends State<OpticalConfirmDialog> {
         ),
       ),
     );
+    // Prism inserts/removes a glass wrapper as the IME opens and closes.
+    // Keep the field in the same subtree for the lifetime of the dialog.
+    return phrase == null
+        ? dialog
+        : prism.LiquidGlassScope(enabled: false, child: dialog);
   }
 }
 

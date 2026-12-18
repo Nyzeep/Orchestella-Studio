@@ -86,12 +86,14 @@ class InstanceFileStore implements InstanceLifecycle.Store {
                                 path -> {
                                     try {
                                         instances.add(read(path));
-                                    } catch (IOException exception) {
-                                        throw new ReadFailure(exception);
+                                    } catch (IOException | RuntimeException | LinkageError failure) {
+                                        System.err.println(
+                                                "InstanceFileStore: skipping unreadable metadata "
+                                                        + path.getFileName()
+                                                        + ": "
+                                                        + failure.getClass().getSimpleName());
                                     }
                                 });
-            } catch (ReadFailure failure) {
-                throw failure.cause;
             }
             instances.sort(Comparator.comparing(InstanceLifecycle.Instance::id));
             return Collections.unmodifiableList(instances);
@@ -181,6 +183,8 @@ class InstanceFileStore implements InstanceLifecycle.Store {
         Properties properties = new Properties();
         try (InputStream input = Files.newInputStream(path)) {
             properties.load(input);
+        } catch (IllegalArgumentException malformed) {
+            throw new IOException("invalid instance metadata", malformed);
         }
         try {
             return InstanceLifecycle.Instance.fromProperties(properties);
@@ -192,15 +196,5 @@ class InstanceFileStore implements InstanceLifecycle.Store {
     private Path metadataPath(String id) {
         InstanceLifecycle.requireInstanceId(id);
         return directory.resolve(id + ".properties");
-    }
-
-    private static final class ReadFailure extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        private final IOException cause;
-
-        private ReadFailure(IOException cause) {
-            this.cause = cause;
-        }
     }
 }

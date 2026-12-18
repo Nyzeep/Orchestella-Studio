@@ -55,6 +55,15 @@ public final class UmlDisplayChannelContractTest {
     public final TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void onlyIsolatedQaCanInitializeUmlHostDesktopTransport() {
+        assertEquals(BuildConfig.IS_ISOLATED_QA_BUILD,
+                UmlInstanceLauncher.isUmlDesktopTransportEnabledForBuild());
+        if ("release".equals(BuildConfig.BUILD_CHANNEL)) {
+            assertFalse(UmlInstanceLauncher.isUmlDesktopTransportEnabledForBuild());
+        }
+    }
+
+    @Test
     public void audioConsumerSocketNameIsolatesByInstanceAndGeneration() {
         String nameA1 = UmlInstanceLauncher.audioConsumerSocketName("inst-alpha-00112233", "gen-1111aaaa");
         String nameA2 = UmlInstanceLauncher.audioConsumerSocketName("inst-alpha-00112233", "gen-2222bbbb");
@@ -340,7 +349,17 @@ public final class UmlDisplayChannelContractTest {
             RfbDisplayChannel.StreamConnector displayConnector,
             String displayToken,
             java.util.function.BooleanSupplier qaDesktopSwitchProvider) throws Exception {
-        Path runtimeDir = tmp.newFolder("rt-" + instanceId).toPath();
+        return newSession(tmp.newFolder("rt-" + instanceId).toPath(), instanceId, generation,
+                displayConnector, displayToken, qaDesktopSwitchProvider);
+    }
+
+    static UmlInstanceLauncher.Session newSession(
+            Path runtimeDir,
+            String instanceId,
+            String generation,
+            RfbDisplayChannel.StreamConnector displayConnector,
+            String displayToken,
+            java.util.function.BooleanSupplier qaDesktopSwitchProvider) throws Exception {
         Path rootVolume = runtimeDir.resolve("root.img");
         UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
         UmlRootReservationRegistry.Reservation reservation =

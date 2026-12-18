@@ -15,11 +15,13 @@ import java.util.Set;
  * device support floor enforcement, capability-matrix intersection gating,
  * and preflight incomplete/timeout fallback decisions.
  *
- * <p>Strictly fail-closed: standalone UML opt-in or conditional recommendation is
- * unlocked only for matching CLI workloads after Phase 1 sign-off, 4 KB and 16 KB
- * physical host-page matrices, ACR approval, full-package payload + license closure,
- * and paired cold/warm benchmarks meeting every p95 and >=20% QEMU speedup threshold
- * with zero unexplained timeouts. Never reads ride-along compile face state.
+ * <p>Strictly fail-closed per host page-size bucket: standalone UML opt-in or conditional
+ * recommendation is unlocked only for matching CLI workloads on a verified host page-size bucket
+ * (e.g., 4 KB when {@code host4kMatrixPassed} and {@code verifiedHostPageSizes} contains 4096)
+ * after Phase 1 sign-off, ACR approval, full-package payload + license closure, and paired
+ * cold/warm benchmarks meeting every p95 and >=20% QEMU speedup threshold with zero unexplained
+ * timeouts. Unverified host page-size buckets (such as physical 16 KB before 16 KB matrix
+ * sign-off) remain strictly fail-closed on QEMU. Never reads ride-along compile face state.
  */
 public final class ExecutionStrategyAdmissionEvaluator {
     public static final int MIN_SAMPLE_PAIRS_PER_BUCKET = 30;
@@ -132,6 +134,7 @@ public final class ExecutionStrategyAdmissionEvaluator {
     /** Machine-readable reason why UML opt-in or recommendation is locked or refused. */
     public enum GateBlockerCode {
         DEVICE_FLOOR_UNSUPPORTED,
+        PHYSICAL_HOST_REQUIRED,
         PHASE1_NOT_SIGNED_OFF,
         HOST_4K_MATRIX_MISSING,
         HOST_16K_MATRIX_MISSING,
@@ -255,6 +258,11 @@ public final class ExecutionStrategyAdmissionEvaluator {
 
         // 2. Evaluate release, governance, matrix, payload, and paired performance evidence.
         List<GateBlocker> promotionBlockers = evaluatePromotionEvidence(evidence, umlPreflight);
+        if (deviceFloor.emulatorNotice() != null) {
+            promotionBlockers.add(new GateBlocker(
+                    GateBlockerCode.PHYSICAL_HOST_REQUIRED,
+                    "当前宿主为模拟器，独立 UML 需要 ARM64 物理设备。"));
+        }
         if (recommendationRevoked) {
             promotionBlockers.add(new GateBlocker(
                     GateBlockerCode.RECOMMENDATION_REVOKED,
@@ -374,13 +382,22 @@ public final class ExecutionStrategyAdmissionEvaluator {
             blockers.add(new GateBlocker(
                     GateBlockerCode.PHASE1_NOT_SIGNED_OFF, "Phase 1（R-00 至 R-04）尚未全部签收"));
         }
-        if (!evidence.host4kMatrixPassed()) {
-            blockers.add(new GateBlocker(
-                    GateBlockerCode.HOST_4K_MATRIX_MISSING, "4 KB 宿主页真机矩阵未通过"));
-        }
-        if (!evidence.host16kMatrixPassed()) {
-            blockers.add(new GateBlocker(
-                    GateBlockerCode.HOST_16K_MATRIX_MISSING, "16 KB 宿主页物理真机矩阵待补"));
+        int hostPageSize = umlPreflight != null ? umlPreflight.hostPageSizeBytes() : -1;
+        if (hostPageSize == 16384) {
+            if (!evidence.host16kMatrixPassed()) {
+                blockers.add(new GateBlocker(
+                        GateBlockerCode.HOST_16K_MATRIX_MISSING, "16 KB 宿主页物理真机矩阵待补"));
+            }
+        } else if (hostPageSize == 4096) {
+            if (!evidence.host4kMatrixPassed()) {
+                blockers.add(new GateBlocker(
+                        GateBlockerCode.HOST_4K_MATRIX_MISSING, "4 KB 宿主页真机矩阵未通过"));
+            }
+        } else {
+            if (!evidence.host4kMatrixPassed()) {
+                blockers.add(new GateBlocker(
+                        GateBlockerCode.HOST_4K_MATRIX_MISSING, "4 KB 宿主页真机矩阵未通过"));
+            }
         }
         if (!evidence.acrApproved()) {
             String ref = evidence.acrReference().isEmpty() ? "ACR" : evidence.acrReference();

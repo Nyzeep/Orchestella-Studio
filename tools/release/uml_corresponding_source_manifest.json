@@ -303,7 +303,7 @@
     {
       "apk_entry": "lib/arm64-v8a/libuml_kernel_full.so",
       "artifact_id": "linux-full",
-      "lane": "qa_optional",
+      "lane": "full_optional",
       "java_pin_name": "linux-full",
       "sha256": "d1ef40e68cdf73cadfb235e746b878d011209f677d8751b888768fa387f3b47f",
       "size_bytes": 14393208,
@@ -314,6 +314,8 @@
       "repo_sources": [
         "research/uml-full/build-full.sh",
         "research/uml-full/verify-reproducible.sh",
+        "app/src/main/java/io/github/nyzeep/orchestella/UmlKernelAssets.java",
+        "research/uml-kernel-build/check-16kb-kernel.sh",
         "research/uml-full/defconfig-full",
         "research/uml-full/defconfig-full.fragment",
         "research/uml-full/initramfs/init",
@@ -327,7 +329,7 @@
     {
       "apk_entry": "lib/arm64-v8a/libuml_stub_full.so",
       "artifact_id": "stub_exe_full",
-      "lane": "qa_optional",
+      "lane": "full_optional",
       "java_pin_name": "stub_exe_full",
       "sha256": "87666f9167de09d0bf84b414618c39d9f460417a641f212f5f0f28c498a09a12",
       "size_bytes": 2056,

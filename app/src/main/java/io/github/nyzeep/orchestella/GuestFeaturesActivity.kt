@@ -177,7 +177,9 @@ class GuestFeaturesActivity : AppCompatActivity() {
         val generation = requestGeneration.get()
         val requestedId = id
         val requestedSession = ExecutionSessionRegistry.get(requestedId)
-        val targets = if (selected == null) statusMap.keys.toList() else listOf(selected)
+        val allowedProfiles = statusMap.keys.toSet()
+        if (selected != null && selected !in allowedProfiles) return
+        val targets = if (selected == null) allowedProfiles.toList() else listOf(selected)
         busy = true
         worker.execute {
             val result = mutableMapOf<String, String>()
@@ -267,6 +269,7 @@ class GuestFeaturesActivity : AppCompatActivity() {
             distroId = distro,
             kernelProfile = loadedInstance?.kernelProfile(),
             isolatedQaFullProfileEnabled = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE,
+            publicFullProfileEnabled = BuildConfig.UML_BUNDLED_FULL_PROFILE,
         ).toSet()
 
         val filtered = ALL_PROFILES.filterKeys { profile -> profile in allowedProfileIds }

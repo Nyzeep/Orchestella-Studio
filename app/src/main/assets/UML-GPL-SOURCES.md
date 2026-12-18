@@ -65,7 +65,7 @@ release gate opens.
   - `initramfs.cpio.gz` (embedded in `linux-fast`, gzip-only):
     `7523c9a20b956a3104d04540559422a7b566ef630a592c9d4ca8fdb2e5bd8381` (661,899 bytes)
 
-### 1b. Optional QA Full-Profile ARM64 SMP Kernel and Stub (W01-02)
+### 1b. Optional Full-Profile ARM64 SMP Kernel and Stub (W01-02)
 
 - Profile identifier: `full-smp-arm64` (staged optionally via
   `-Porchestella.uml.fullProfileDir` into `lib/arm64-v8a/libuml_kernel_full.so`,
@@ -218,14 +218,17 @@ the separately embedded BusyBox r20 build.
 `tools/release/uml_corresponding_source_manifest.json` names the upstream
 source archives, recipes, license texts, Gradle and CMake inputs, JNI
 sources, and QA GPU and SHM materials. Generate and verify the archive
-against the exact commit used for the APKs.
+against the exact commit used for the APK. The following commands are for
+public APKs that ship the full profile in addition to the fast profile. Omit
+--include-full-profile from both commands for fast-only releases. Use
+--include-qa instead only for isolated QA builds that include graphics.
 
 ```sh
 python -B tools/release/uml_corresponding_source.py package \
   --revision "$SOURCE_COMMIT" --upstream-dir "$UML_UPSTREAM_SOURCES" \
-  --include-qa --out-tar "$UML_SOURCE_ARCHIVE" --out-index "$UML_SOURCE_INDEX"
+  --include-full-profile --out-tar "$UML_SOURCE_ARCHIVE" --out-index "$UML_SOURCE_INDEX"
 python -B tools/release/uml_corresponding_source.py verify-bundle \
-  --revision "$SOURCE_COMMIT" --require-complete --include-qa --tar "$UML_SOURCE_ARCHIVE"
+  --revision "$SOURCE_COMMIT" --require-complete --include-full-profile --tar "$UML_SOURCE_ARCHIVE"
 ```
 
 Publish the matching archive and SHA-256 alongside public binaries. The

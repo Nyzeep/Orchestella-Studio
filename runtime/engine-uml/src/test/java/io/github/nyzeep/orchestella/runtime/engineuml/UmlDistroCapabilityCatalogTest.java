@@ -174,7 +174,7 @@ public final class UmlDistroCapabilityCatalogTest {
         assertEquals(
                 UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS,
                 runtime.provisionTimeoutMs());
-        assertTrue(runtime.requiresIsolatedQaChannel());
+        assertFalse(runtime.requiresIsolatedQaChannel());
         assertTrue(
                 UmlDistroCapabilityCatalog.listKnownForProfile(
                                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
@@ -256,7 +256,7 @@ public final class UmlDistroCapabilityCatalogTest {
         assertEquals(
                 UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS,
                 debianFull.provisionTimeoutMs());
-        assertTrue(debianFull.requiresIsolatedQaChannel());
+        assertFalse(debianFull.requiresIsolatedQaChannel());
         assertTrue(debianFull.verdict().isCreatable());
 
         UmlDistroRuntimeProfile debianFast =
@@ -295,7 +295,7 @@ public final class UmlDistroCapabilityCatalogTest {
             assertTrue(pm.defaultSignatureVerificationRequired());
         }
         assertFalse(fast.requiresIsolatedQaChannel());
-        assertTrue(full.requiresIsolatedQaChannel());
+        assertFalse(full.requiresIsolatedQaChannel());
         // Unverified UML distros must not enter the verified package manager matrix.
         assertEquals(null, UmlDistroCapabilityCatalog.packageManagerSpecFor("arch"));
     }

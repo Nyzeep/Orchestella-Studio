@@ -18,6 +18,7 @@ import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
@@ -254,7 +255,7 @@ public final class InstanceStorageManager {
 
         Path metadataPath = destinationDirectory.resolve(StorageContract.METADATA_FILE_NAME);
         String metadataJson = metadata.toJson();
-        Files.writeString(metadataPath, metadataJson, StandardCharsets.UTF_8);
+        Files.write(metadataPath, metadataJson.getBytes(StandardCharsets.UTF_8));
 
         String metadataSha256 = StorageContract.sha256Hex(metadataJson.getBytes(StandardCharsets.UTF_8));
 
@@ -264,7 +265,7 @@ public final class InstanceStorageManager {
         StorageContract.ChecksumManifest manifest = new StorageContract.ChecksumManifest(checksumEntries);
 
         Path checksumPath = destinationDirectory.resolve(StorageContract.CHECKSUMS_FILE_NAME);
-        Files.writeString(checksumPath, manifest.format(), StandardCharsets.UTF_8);
+        Files.write(checksumPath, manifest.format().getBytes(StandardCharsets.UTF_8));
 
         return metadata;
     }
@@ -385,7 +386,7 @@ public final class InstanceStorageManager {
             throw new IOException("missing exported checksum manifest: " + checksumPath);
         }
 
-        String checksumContent = Files.readString(checksumPath, StandardCharsets.UTF_8);
+        String checksumContent = new String(Files.readAllBytes(checksumPath), StandardCharsets.UTF_8);
         StorageContract.ChecksumManifest manifest = StorageContract.ChecksumManifest.parse(checksumContent);
 
         String expectedVolumeHash = manifest.getHash(StorageContract.ROOT_VOLUME_FILE_NAME);
@@ -405,7 +406,7 @@ public final class InstanceStorageManager {
         if (expectedMetaHash == null) {
             throw new IOException("SHA256SUMS does not include instance-metadata.json");
         }
-        String metadataContent = Files.readString(metadataPath, StandardCharsets.UTF_8);
+        String metadataContent = new String(Files.readAllBytes(metadataPath), StandardCharsets.UTF_8);
         String actualMetaHash = StorageContract.sha256Hex(metadataContent.getBytes(StandardCharsets.UTF_8));
         if (!expectedMetaHash.equalsIgnoreCase(actualMetaHash)) {
             throw new IOException("instance-metadata.json checksum mismatch: expected "
@@ -1030,7 +1031,7 @@ public final class InstanceStorageManager {
             throw new IOException("unsafe archive entry name: " + name);
         }
         try {
-            if (Path.of(name).isAbsolute()) {
+            if (Paths.get(name).isAbsolute()) {
                 throw new IOException("unsafe archive entry name: " + name);
             }
         } catch (InvalidPathException invalid) {

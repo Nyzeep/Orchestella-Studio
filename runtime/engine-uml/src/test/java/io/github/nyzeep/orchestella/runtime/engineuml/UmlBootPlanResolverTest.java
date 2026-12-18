@@ -97,18 +97,31 @@ public final class UmlBootPlanResolverTest {
     }
 
     @Test
-    public void fullProfileRefusesOutsideIsolatedQaChannel() {
-        UmlBootPlan plan = UmlBootPlanResolver.resolve(
+    public void fullProfileAllowsVerifiedDistrosOutsideQaAndRefusesQaCandidates() {
+        UmlBootPlan verifiedDebian = UmlBootPlanResolver.resolve(
                 new UmlBootPlanResolver.RequestInputs("debian", "full-smp-arm64", VOL_A),
                 UmlBootPlanResolver.PersistedMetadata.absent(),
                 new UmlVolumeInspector.VolumeInspection(
                         UmlVolumeInspector.VolumeState.EXT4_READY, 4096L, "ext4"),
                 false);
 
-        assertEquals(UmlBootPlan.Status.REFUSED, plan.status());
-        assertEquals(UmlBootPlan.ResolutionKind.REFUSED_DETERMINISTIC, plan.resolutionKind());
-        assertEquals(UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, plan.refusalCode());
-        assertTrue(plan.detail().contains("full-smp-arm64"));
+        assertEquals(UmlBootPlan.Status.ALLOWED, verifiedDebian.status());
+        assertEquals(UmlBootPlan.BootMode.ASSEMBLED_REBOOT, verifiedDebian.bootMode());
+        assertEquals("full-smp-arm64", verifiedDebian.runtimeProfile().profileDescriptor().profileId());
+
+        for (String candidate : java.util.List.of("arch", "fedora", "almalinux", "rocky", "opensuse")) {
+            UmlBootPlan plan = UmlBootPlanResolver.resolve(
+                    new UmlBootPlanResolver.RequestInputs(candidate, "full-smp-arm64", VOL_A),
+                    UmlBootPlanResolver.PersistedMetadata.absent(),
+                    new UmlVolumeInspector.VolumeInspection(
+                            UmlVolumeInspector.VolumeState.EXT4_READY, 4096L, "ext4"),
+                    false);
+
+            assertEquals(candidate, UmlBootPlan.Status.REFUSED, plan.status());
+            assertEquals(candidate, UmlBootPlan.ResolutionKind.REFUSED_DETERMINISTIC, plan.resolutionKind());
+            assertEquals(candidate, UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, plan.refusalCode());
+            assertTrue(candidate, plan.detail().contains("full-smp-arm64"));
+        }
     }
 
     @Test
@@ -298,14 +311,14 @@ public final class UmlBootPlanResolverTest {
         assertFalse(fullReboot.requireRootfsSeed());
         assertEquals("full-smp-arm64", fullReboot.runtimeProfile().profileDescriptor().profileId());
 
-        // full-smp-arm64 Alpine is refused outside isolated QA channel
+        // Verified CREATABLE Alpine on full-smp-arm64 reboots cleanly outside isolated QA channel.
         UmlBootPlan fullOutsideQa = UmlBootPlanResolver.resolve(
                 new UmlBootPlanResolver.RequestInputs("alpine", "full-smp-arm64", VOL_A),
                 persistedAlpineFull,
                 ext4Ready,
                 false);
-        assertEquals(UmlBootPlan.Status.REFUSED, fullOutsideQa.status());
-        assertEquals(UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, fullOutsideQa.refusalCode());
+        assertEquals(UmlBootPlan.Status.ALLOWED, fullOutsideQa.status());
+        assertEquals(UmlBootPlan.BootMode.ASSEMBLED_REBOOT, fullOutsideQa.bootMode());
 
         // Legacy Schema 0 Alpine (persistedProfile == null) is bound to fast-up-arm64 and
         // must refuse explicit full-smp-arm64 override with CONFIG_MISMATCH.

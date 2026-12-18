@@ -72,7 +72,7 @@ public final class StorageLayout {
                     throw new StorageException(
                             StorageFailure.LAYOUT_INVALID, "layout marker is too large");
                 }
-                final String content = Files.readString(marker, StandardCharsets.UTF_8);
+                final String content = new String(Files.readAllBytes(marker), StandardCharsets.UTF_8);
                 if (!"version=1\n".equals(content)) {
                     throw new StorageException(
                             StorageFailure.LAYOUT_INVALID, "unsupported layout version");
@@ -91,7 +91,7 @@ public final class StorageLayout {
                 marker.getParent(), ".fastlane-layout", ".tmp");
         try {
             setPermissions(temporary, FILE_PERMISSIONS);
-            Files.writeString(temporary, "version=1\n", StandardCharsets.UTF_8);
+            Files.write(temporary, "version=1\n".getBytes(StandardCharsets.UTF_8));
             Files.move(temporary, marker, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException failure) {
             Files.deleteIfExists(temporary);

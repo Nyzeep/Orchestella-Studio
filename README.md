@@ -6,8 +6,8 @@
 
 **在 ARM64 Android 上运行带独立内核的完整 Linux 移动工作站，无需 Root**
 
-[![Release](https://img.shields.io/badge/Release-v0.7.0-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0)
-[![Platform](https://img.shields.io/badge/Android-8.0%2B%20ARM64-3DDC84.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0)
+[![Release](https://img.shields.io/badge/Release-v0.7.1-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)
+[![Platform](https://img.shields.io/badge/Android-8.0%2B%20ARM64-3DDC84.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Nyzeep/Orchestella-Studio/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/actions)
 
@@ -19,7 +19,7 @@
 
 ---
 
-**Orchestella Studio** 是一个面向 ARM64 Android 设备的开源 Linux 运行环境与移动开发工作站。无需 Root 权限，即可在手机或平板上选择官方 Linux 发行版、自由分配 vCPU / 内存 / 稀疏磁盘，运行真实 Linux 内核（含原生 `systemd` 与已验证的 Docker 容器工作流），并提供液态玻璃工作站界面、原生多会话终端、端口转发与冷备份恢复能力。
+**Orchestella Studio** 是一个面向 ARM64 Android 设备的开源 Linux 运行环境与移动开发工作站。无需 Root 权限，即可在手机或平板上选择官方 Linux 发行版、自由分配 vCPU / 内存 / 稀疏磁盘，运行真实 Linux 内核（默认采用 QEMU 兼容引擎，支持原生 `systemd` 与已验证的 Docker 容器工作流；在 4 KB 宿主页 ARM64 真机上同步开放 ARM64 UML 独立用户态内核），并提供液态玻璃工作站界面、原生多会话终端、本机端口转发、显式局域网 SSH 与冷备份恢复能力。
 
 ## 界面预览
 
@@ -45,7 +45,7 @@
   <tr>
     <td align="center" width="25%">
       <img src="docs/assets/screenshots/04-distros-catalog.jpg" width="200" alt="发行版目录" /><br />
-      <sub><b>发行版目录</b><br />7 种官方 ARM64 镜像</sub>
+      <sub><b>发行版目录</b><br />官方 ARM64 镜像与校验</sub>
     </td>
     <td align="center" width="25%">
       <img src="docs/assets/screenshots/05-distros-cached.jpg" width="200" alt="本地镜像已缓存状态" /><br />
@@ -64,35 +64,41 @@
 
 ## 核心功能
 
-- **免 Root 完整 Linux 内核**：基于内置 **QEMU 11.1.1（TCG）+ Linux 7.2.3** 内核，每个实例拥有独立的稀疏 `ext4` 根文件系统，支持原生 `systemd` 与完整包管理体验。
-- **7 种官方 ARM64 发行版**：内置 **Ubuntu 24.04 LTS、Debian 13、Fedora 43、Arch Linux ARM、openSUSE 15.6、AlmaLinux 9、Rocky Linux 9.6**；下载支持多镜像源测速自动回退、SHA-256 严格校验与本地离线缓存复用。
-- **Docker 与开发工作流实测可用**：客体 Linux 7.2.3 内核已补齐容器网桥与 `nftables` 伪装等配置，已在真机 QEMU Debian 13 实例上验证 **Docker Engine** 容器运行、数据卷持久化、本地 HTTP 服务、日志与 Git 开发操作；应用内提供 Docker 引擎状态控制卡与各发行版开发工具链快捷命令。
-- **原生多会话终端与网络互联**：内置高帧率原生终端视图、移动辅助键条（`ESC` / `TAB` / `CTRL` / `ALT` / 方向键）、多会话切换抽屉、独立终端配色，以及 `127.0.0.1` 本机回环端口转发、SSH 配置管理与宿主共享目录编辑。
-- **可靠生命周期与 SAF 冷备份**：支持前台保活、异常状态复位；实例完全停机后可通过 Android 存储访问框架（SAF）导出带摘要校验的冷备份归档，换机或重装后可校验导入恢复。
-- **液态玻璃工作站与主题工作室**：基于 **Flutter 3.50.2 Add-to-App + Impeller 三档液态玻璃** 重构的五页工作站（工作站 / 实例 / 硬件 / 发行版 / 配置），支持实时遥测点阵、多套主题预设、全色相色轮自定义、圆角/不透明度/壁纸与字体调节，以及应用内 GitHub Release 检查更新。
+- **双内核免 Root Linux 运行环境**：**QEMU 11.1.1（TCG）+ Linux 7.2.3** 继续作为默认兼容引擎，提供独立稀疏 `ext4` 根盘；在 **4 KB 宿主页的物理 ARM64 设备（Android 11+）** 上现已正式开放 **ARM64 UML 独立用户态内核**，支持 **Alpine 3.22.2 快速档** 与 **Debian 13 / Ubuntu 24.04 LTS 完整档** 按需选用。
+- **8 种官方 ARM64 发行版**：内置 **Ubuntu 24.04 LTS、Debian 13、Alpine 3.22.2（4 KB UML）、Fedora 43、Arch Linux ARM、openSUSE 15.6、AlmaLinux 9、Rocky Linux 9.6**；下载支持多镜像源测速自动回退、SHA-256 严格校验与本地离线缓存复用。
+- **Docker 与开发工作流实测可用**：QEMU 客体 Linux 7.2.3 内核已补齐容器网桥与 `nftables` 伪装等配置，已在真机 QEMU Debian 13 实例上验证 **Docker Engine** 容器运行、数据卷持久化、本地 HTTP 服务、日志与 Git 开发操作；应用内提供 Docker 引擎状态控制卡与各发行版开发工具链快捷命令。
+- **原生多会话终端与网络互联（含局域网 SSH）**：内置高帧率原生终端视图、移动辅助键条（`ESC` / `TAB` / `CTRL` / `ALT` / 方向键）、多会话切换抽屉、独立终端配色、`127.0.0.1` 本机回环端口转发、SSH 配置管理与宿主共享目录编辑，并在 QEMU 与 UML 实例上新增默认关闭、显式确认的 **局域网 SSH（LAN SSH）** 入口。
+- **可靠生命周期、故障隔离与 SAF 冷备份**：支持前台保活、异常状态复位、QEMU 网关恢复、实例删除二次口令确认与损坏元数据单条隔离保护；实例完全停机后可通过 Android 存储访问框架（SAF）导出带摘要校验的冷备份归档，重装或换机后可校验导入恢复。
+- **液态玻璃工作站与广泛系统兼容**：基于 **Flutter 3.50.2 Add-to-App + Impeller 三档液态玻璃** 打造的五页工作站（工作站 / 实例 / 硬件 / 发行版 / 配置），支持实时遥测点阵、多套主题预设、全色相色轮自定义、圆角/不透明度/壁纸与字体调节、应用内 GitHub Release 检查更新，并全面通过 Android 8.0（API 26）+ 运行时兼容门禁校验。
 
 ## 引擎架构与现状
 
 ```mermaid
 flowchart LR
     A["Flutter 液态玻璃工作站<br/>(工作站 · 实例 · 硬件 · 发行版 · 配置)"] <-->|"Pigeon / MethodChannel"| B["Android 宿主编排层<br/>(实例生命周期 · 预检 · 保活 · SAF 归档)"]
-    B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(公开版默认路径)"| C["独立 ext4 根盘<br/>7 种发行版 · systemd · Docker"]
-    B <-->|"PTY 多会话 · Bridge · 127.0.0.1 转发"| D["原生终端 · SSH · 端口转发"]
-    B -.->|"隔离 QA 通道验证中"| E["ARM64 UML 独立内核 / AVF pVM"]
+    B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(默认兼容路径)"| C["独立 ext4 根盘<br/>7 种发行版 · systemd · Docker"]
+    B <-->|"PTY 多会话 · Bridge · 127.0.0.1 转发 · 局域网 SSH"| D["原生终端 · 局域网 SSH · 端口转发"]
+    B -->|"已开放：4 KB ARM64 真机可选"| E["ARM64 UML 独立内核<br/>(Alpine 快启 · Debian/Ubuntu 完整档)"]
+    B -.->|"实验探测"| F["AVF pVM"]
 ```
 
-| 执行路径 | `v0.7.0` 公开版状态 | 说明 |
+| 执行路径 | v0.7.1 开放状态 | 说明 |
 | --- | --- | --- |
-| **QEMU / TCG（Linux 7.2.3）** | **默认推荐 · 公开可用** | 公开版全部新建实例统一走 QEMU 完整内核路径，支持 7 种官方发行版、原生 `systemd`、端口转发与 Docker 容器部署。 |
-| **ARM64 UML 独立内核** | **暂未完全公开（隔离 QA 通道）** | 已在 4 KB ARM64 真机隔离 QA 通道验证 Debian / Ubuntu / Alpine / Arch / AlmaLinux / Rocky 与 Docker；公开版已内置轻量快速档载荷并补齐对应源码闭环，但独立新建入口暂保持锁闭，待物理 16 KB Android 宿主页真机矩阵签收后开放。 |
+| **QEMU / TCG（Linux 7.2.3）** | **默认兼容引擎（已开放）** | 对同时提供 QEMU 和 UML 的发行版默认选择 QEMU，现有实例不会自动切换引擎。已验证的 Docker 容器工作流以 QEMU Debian 13 为基准。 |
+| **ARM64 UML 快速档（`fast-up-arm64`）** | **已开放（Alpine 3.22.2 · 单 vCPU）** | 面向宿主页为 **4 KB**、Android 11（API 30）及以上且通过预检的物理 ARM64 设备。该 Alpine 目录条目仅使用 UML 内核，不满足条件时不可创建。 |
+| **ARM64 UML 完整档（`full-smp-arm64`）** | **已开放（Debian 13 / Ubuntu 24.04 LTS · SMP）** | 同样面向 4 KB ARM64 真机与 Android 11+，提供原生 `systemd`、多核终端、签名软件源、基础网络与局域网 SSH。宿主页为 16 KB 或未知时不开放独立 UML；此范围不包括 UML 受管 Docker、图形桌面或 GPU 加速。 |
 | **AVF / pVM 加速** | **实验探测** | 运行时按设备实际权限与系统支持情况诚实探测，默认关闭，不替代常规实例引擎。 |
-| **图形桌面与 GPU 加速** | **研究验证中** | Wayland 轻量桌面（`labwc`）与 Vulkan / Zink / VirGL 分级能力已在隔离通道验证，公开版默认保持纯终端优先。 |
+| **UML 图形桌面与 GPU 加速** | **隔离验证（未开放）** | 本版本暂不开放公开 UML 图形桌面或 GPU 加速。 |
+
+### 局域网 SSH
+
+本机通用端口转发仍只绑定 `127.0.0.1`。局域网 SSH 是单独的入口，覆盖 **QEMU 与 UML** 实例且默认关闭；联网后在实例页或硬件页显式确认开启，只在可信 Wi-Fi 或有线私网的同一 IPv4 子网使用。可用实例须已有 OpenSSH 服务端和普通用户；Debian / Ubuntu 若缺少服务端，应用会给出指引且不会开启监听，请先在来宾终端从发行版官方软件源安装 `openssh-server`。仅允许 Ed25519 公钥认证：只向应用提供 `.pub` 公钥，私钥留在客户端；登录前核对应用显示的主机指纹。关闭入口、切换网络或停止实例会撤销本次接入，不会在下次开机自动恢复。此入口不提供公网访问、密码或 root 登录，也不扩展通用局域网端口转发。
 
 ## 安装与校验
 
-- **系统要求**：ARM64（`arm64-v8a`）架构，Android 8.0（API 26）及以上。
-- **下载安装**：前往 [v0.7.0 Release 页面](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0) 下载 `Orchestella-Studio-v0.7.0-release.apk` 与 `SHA256SUMS`。
-- **覆盖升级**：从旧版公开签名包升级时，**直接覆盖安装即可**（切勿先卸载，否则会清除应用私有目录中的已有实例与配置）；跨设备迁移请先停机导出 SAF 冷备份归档。
+- **系统要求**：ARM64（`arm64-v8a`）架构，Android 8.0（API 26）及以上（使用独立 UML 需 4 KB 宿主页且 Android 11+）。
+- **下载安装**：前往 [v0.7.1 Release 页面](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1) 下载 `Orchestella-Studio-v0.7.1-release.apk` 与 `SHA256SUMS`。
+- **从旧版升级（重要）**：从 `v0.7.0` 或更早版本升级到 `v0.7.1` 时，**无法直接覆盖安装**。请务必先在旧版本中将需要保留的实例停机并导出 **SAF 冷备份归档**（或自行备份重要数据），再**完全卸载旧版安装包**，随后全新安装 `v0.7.1` 并按需导入备份。
 - **完整性与对应源码核验**：Release 同步提供 `SHA256SUMS` 以及完整的 4 份 GPL 对应源码归档（`QEMU-kernel-corresponding-source.tar`、`QEMU-engine-corresponding-source.tar`、`Guest-initramfs-corresponding-source.tar.gz`、`UML-corresponding-source.tar.gz`），下载后可执行：
 
 ```bash
@@ -113,7 +119,7 @@ cd Orchestella-Studio
 
 ## 下一步路线
 
-- **开放 ARM64 UML 独立内核**：补齐物理 16 KB Android 宿主页大小真机验证与准入签收后，向公开版逐步开放独立 UML 快速档 / 完整档创建入口，进一步缩短启动耗时并降低内存与 CPU 开销。
+- **扩大 ARM64 UML 适用范围**：下一阶段单独验证 16 KB Android 宿主页和更多机型；通过对应真机验证前不扩大准入。
 - **容器与开发体验打磨**：持续优化 Docker / Podman 客体部署体验、开发工作区模板、镜像源与本地编辑器联动。
 - **图形桌面与 GPU 加速落地**：将隔离通道已跑通的 Wayland 桌面与 Vulkan / Zink / VirGL 加速能力打磨至可公开启用的稳定状态。
 - **AVF / pVM 硬件虚拟化适配**：持续适配支持 Android 虚拟化框架（AVF）的机型与编译加速扩展能力。

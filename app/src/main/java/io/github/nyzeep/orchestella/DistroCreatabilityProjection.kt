@@ -50,9 +50,20 @@ object DistroCreatabilityProjection {
         catalog: DistroCatalogRegistry = DistroCatalogRegistry.getInstance(),
         kernelProfile: UmlDistroCapabilityCatalog.KernelProfile =
             UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+        hostPageSizeBytes: Int = StandaloneUmlPreflightProbe.detectHostPageSizeBytes(),
+        publicUmlProfileAllowed: Boolean = defaultPublicProfileAllowed(kernelProfile),
+        allowIsolated16kValidation: Boolean = false,
     ): List<CreatableDistroStatus> {
         if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
-            return projectForUml(filesDir, isolatedQaEnabled, umlRootfsDownloadEnabled, kernelProfile)
+            return projectForUml(
+                filesDir,
+                isolatedQaEnabled,
+                umlRootfsDownloadEnabled,
+                kernelProfile,
+                hostPageSizeBytes,
+                publicUmlProfileAllowed,
+                allowIsolated16kValidation,
+            )
         }
         return catalog.listAll().map { manifest ->
             val inputPath = filesDir.resolve("distro-inputs").resolve(manifest.rootfsFileName())
@@ -83,6 +94,9 @@ object DistroCreatabilityProjection {
         catalog: DistroCatalogRegistry = DistroCatalogRegistry.getInstance(),
         kernelProfile: UmlDistroCapabilityCatalog.KernelProfile =
             UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+        hostPageSizeBytes: Int = StandaloneUmlPreflightProbe.detectHostPageSizeBytes(),
+        publicUmlProfileAllowed: Boolean = defaultPublicProfileAllowed(kernelProfile),
+        allowIsolated16kValidation: Boolean = false,
     ): CreatableDistroStatus {
         val normalized = distroId.trim().lowercase(Locale.ROOT)
         val existing = project(
@@ -92,6 +106,9 @@ object DistroCreatabilityProjection {
             umlRootfsDownloadEnabled = umlRootfsDownloadEnabled,
             catalog = catalog,
             kernelProfile = kernelProfile,
+            hostPageSizeBytes = hostPageSizeBytes,
+            publicUmlProfileAllowed = publicUmlProfileAllowed,
+            allowIsolated16kValidation = allowIsolated16kValidation,
         ).firstOrNull { it.distroId == normalized }
         if (existing != null) {
             return existing
@@ -124,10 +141,16 @@ object DistroCreatabilityProjection {
         } else {
             VerificationState.NOT_STAGED
         }
-        val creatable = umlVerdict.isCreatable() && isolatedQaEnabled
+        val pageBucketAllowed = StandaloneUmlPreflightProbe.allowsHostPageSize(
+            hostPageSizeBytes.toLong(),
+            isolatedQaEnabled && allowIsolated16kValidation,
+        )
+        val channelAllowed = isolatedQaEnabled || publicUmlProfileAllowed
+        val creatable = umlVerdict.isCreatable() && channelAllowed && pageBucketAllowed
         val refusalReason = when {
             !umlVerdict.isCreatable() -> umlVerdict.summary()
-            !isolatedQaEnabled -> "USER_MODE_KERNEL creation is gated to isolated QA builds."
+            !pageBucketAllowed -> pageSizeRefusal(hostPageSizeBytes)
+            !channelAllowed -> "当前安装包未内置对应 UML 内核档位。"
             else -> null
         }
         return CreatableDistroStatus(
@@ -144,17 +167,38 @@ object DistroCreatabilityProjection {
         )
     }
 
+    private fun defaultPublicProfileAllowed(
+        kernelProfile: UmlDistroCapabilityCatalog.KernelProfile,
+    ): Boolean = when (kernelProfile) {
+        UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64 -> BuildConfig.UML_BUNDLED_FAST_PROFILE
+        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64 -> BuildConfig.UML_BUNDLED_FULL_PROFILE
+    }
+
+    private fun pageSizeRefusal(bytes: Int): String = when {
+        bytes <= 0 -> "无法读取宿主页大小，暂不可用 UML，请使用 QEMU 兼容引擎。"
+        bytes == 16384 -> "16 KB 宿主页尚未通过 UML 真机验证，请使用 QEMU 兼容引擎。"
+        else -> "UML 不支持当前宿主页大小（${bytes} B），请使用 QEMU 兼容引擎。"
+    }
+
     private fun projectForUml(
         filesDir: Path,
         isolatedQaEnabled: Boolean,
         umlRootfsDownloadEnabled: Boolean,
         kernelProfile: UmlDistroCapabilityCatalog.KernelProfile,
+        hostPageSizeBytes: Int,
+        publicUmlProfileAllowed: Boolean,
+        allowIsolated16kValidation: Boolean,
     ): List<CreatableDistroStatus> {
+        val pageBucketAllowed = StandaloneUmlPreflightProbe.allowsHostPageSize(
+            hostPageSizeBytes.toLong(),
+            isolatedQaEnabled && allowIsolated16kValidation,
+        )
+        val channelAllowed = isolatedQaEnabled || publicUmlProfileAllowed
         val alpineEntry = UmlKernelAssets.RootfsDownload.Entry.alpineMinirootfsAarch64()
         val alpineTar = filesDir
             .resolve(UmlRootfsProvisioner.UML_ROOTFS_DIR_NAME)
             .resolve(alpineEntry.fileName())
-        val alpineVerification = if (!umlRootfsDownloadEnabled) {
+        fun alpineVerification(): VerificationState = if (!umlRootfsDownloadEnabled) {
             VerificationState.DISABLED
         } else {
             val readiness = try {
@@ -185,8 +229,12 @@ object DistroCreatabilityProjection {
                 val fileName = if (isAlpine) alpineEntry.fileName() else (verdict.expectedFileName() ?: "")
                 val expectedSha = if (isAlpine) alpineEntry.sha256Pin() else (verdict.expectedSha256() ?: "")
                 val expectedSize = if (isAlpine) alpineEntry.sizeBytes() else verdict.expectedSizeBytes()
-                val verificationState = if (isAlpine) {
-                    alpineVerification
+                // A refused profile must not reread a potentially multi-hundred-MB
+                // archive on every catalog refresh merely to show it as unavailable.
+                val verificationState = if (!verdict.isCreatable() || !pageBucketAllowed || !channelAllowed) {
+                    VerificationState.DISABLED
+                } else if (isAlpine) {
+                    alpineVerification()
                 } else {
                     try {
                         when (UmlKernelAssets.probeStagedDistroSeed(filesDir, verdict).status()) {
@@ -200,11 +248,13 @@ object DistroCreatabilityProjection {
                     }
                 }
                 val creatable = verdict.isCreatable()
-                    && isolatedQaEnabled
+                    && channelAllowed
+                    && pageBucketAllowed
                     && (!isAlpine || umlRootfsDownloadEnabled)
                 val refusalReason = when {
                     !verdict.isCreatable() -> verdict.summary()
-                    !isolatedQaEnabled -> "USER_MODE_KERNEL creation is gated to isolated QA builds."
+                    !pageBucketAllowed -> pageSizeRefusal(hostPageSizeBytes)
+                    !channelAllowed -> "当前安装包未内置对应 UML 内核档位。"
                     isAlpine && !umlRootfsDownloadEnabled -> "UML rootfs provisioning is disabled by build flag."
                     else -> null
                 }

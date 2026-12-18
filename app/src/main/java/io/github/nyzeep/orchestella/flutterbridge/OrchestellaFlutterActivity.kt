@@ -19,6 +19,7 @@ import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
+import io.github.nyzeep.orchestella.LanSshServer
 import io.github.nyzeep.orchestella.AndroidLaunchBindings
 import io.github.nyzeep.orchestella.AvfHostFactsProbe
 import io.github.nyzeep.orchestella.ErrorCopy
@@ -28,6 +29,8 @@ import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.OrchestellaApplication
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool
 import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import java.io.IOException
@@ -63,6 +66,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
     private var recentChannel: MethodChannel? = null
+    private var lanSshChannel: LanSshServer.Binding? = null
     private var aboutChannel: AboutChannel? = null
     @Volatile
     private var pendingExportInstanceId: String? = null
@@ -181,14 +185,22 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
                     .findDuplicateImportCandidate(instanceStore, inspected)
             }.getOrNull()
-            val needsUmlMigrationPrompt = !io.github.nyzeep.orchestella.BuildConfig.IS_ISOLATED_QA_BUILD &&
-                io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
+            val blocker = if (io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
                     .isUmlFullProfileArchive(inspected)
-
-            if (needsUmlMigrationPrompt || duplicate != null) {
+            ) {
+                AndroidWorkspaceHostPort.umlProfileBlocker(
+                    inspected.kernelProfile(), inspected.distroId(),
+                    StandaloneUmlPreflightProbe.installedProfiles(this),
+                    StandaloneUmlPreflightProbe.detectHostPageSizeBytes().toLong(),
+                )
+            } else null
+            val canMigrateToQemu = blocker != null &&
+                DistroCatalogRegistry.getInstance().get(inspected.distroId()) != null &&
+                CatalogPayloadFacts.installed(this) == CatalogPayloadStatus.VERIFIED
+            if (blocker != null || duplicate != null) {
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
-                    promptSafImportConfirmation(uri, inspected, duplicate, needsUmlMigrationPrompt)
+                    promptSafImportConfirmation(uri, inspected, duplicate, blocker, canMigrateToQemu)
                 }
             } else {
                 executeSafImport(uri, migrateUmlFullToQemu = false)
@@ -200,7 +212,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         uri: android.net.Uri,
         metadata: io.github.nyzeep.orchestella.runtime.contract.StorageContract.InstanceExportMetadata,
         duplicate: io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Instance?,
-        needsUmlMigrationPrompt: Boolean,
+        umlBlocker: String?,
+        canMigrateToQemu: Boolean,
     ) {
         val theme = io.github.nyzeep.orchestella.ui.theme.ThemeStore(this).resolve()
         val tonalFill = io.github.nyzeep.orchestella.ui.theme.ThemeColors.surfaceHigh(theme)
@@ -240,21 +253,20 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             }
         }
 
-        val titleText = if (needsUmlMigrationPrompt) {
+        val titleText = if (umlBlocker != null) {
             "检测到 UML 完整档实例（full-smp-arm64）"
         } else {
             "检测到重复备份归档"
         }
-        val bodyText = if (needsUmlMigrationPrompt) {
+        val bodyText = if (umlBlocker != null) {
             val dupNote = if (duplicate != null) {
                 "\n\n注意：当前列表已存在来自同一备份的实例（${duplicate.hostname()}），本次导入将分配独立新 ID，不覆盖既有实例。"
             } else {
                 ""
             }
             "目标发行版：${metadata.distroId()} ${metadata.distroVersion()}（${metadata.hostname()}）。\n\n" +
-                "当前版本不含 QA 隔离的 UML 完整档内核，请选择导入方式（绝不静默降级或修改源包）：\n" +
-                "• 迁移至 QEMU 完整内核（推荐）：保留原发行版、用户数据、应用和权限，使用正式版 Linux 7.2.3 完整内核运行，支持 systemd 与 Docker。\n" +
-                "• 仅保留原元数据导入：保留原始 full-smp-arm64 声明（在正式版不可直接启动）。" +
+                "$umlBlocker。按原策略导入会保留 UML 实例和数据，但暂时不能在本机启动。源备份不会更改。" +
+                (if (canMigrateToQemu) "\n也可以选择迁移，仅将导入的新副本改用 QEMU。首次启动时会检查根盘兼容性。" else "") +
                 dupNote
         } else {
             "当前工作区已存在来自同一源实例的副本（${duplicate?.hostname() ?: metadata.hostname()}）。是否仍以新的独立实例 ID 导入？"
@@ -302,22 +314,24 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             )
         }
 
-        if (needsUmlMigrationPrompt) {
+        if (umlBlocker != null) {
             addActionButton(
-                label = "迁移至 QEMU 运行（推荐）",
+                label = "按原 UML 策略导入",
                 fillColor = theme.primary,
                 inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.onColor(theme.primary),
             ) {
                 decided = true
-                backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = true) }
-            }
-            addActionButton(
-                label = "仅保留原元数据",
-                fillColor = tonalFill,
-                inkColor = tonalInk,
-            ) {
-                decided = true
                 backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = false) }
+            }
+            if (canMigrateToQemu) {
+                addActionButton(
+                    label = "将导入副本迁移至 QEMU",
+                    fillColor = tonalFill,
+                    inkColor = tonalInk,
+                ) {
+                    decided = true
+                    backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = true) }
+                }
             }
             addActionButton(
                 label = "取消",
@@ -367,7 +381,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             settingsManager.lastActiveInstanceId = imported.id()
             bridgeController?.buildAndPublishSnapshot()
             val detail = if (migrateUmlFullToQemu) {
-                "已成功导入并迁移至 QEMU 完整内核：${imported.hostname()}"
+                "已按 QEMU 策略导入副本：${imported.hostname()}。首次启动时会检查根盘兼容性。"
             } else {
                 "已成功导入实例：${imported.hostname()}"
             }
@@ -464,6 +478,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         aboutChannel = AboutChannel(this, messenger)
+        lanSshChannel = LanSshServer.attach(applicationContext, messenger)
         // Separate private storage, separate serial IO queue. There is no
         // instance controller or filesystem mutation on this channel.
         val app = applicationContext
@@ -535,6 +550,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
         recentChannel?.setMethodCallHandler(null)
         recentChannel = null
+        lanSshChannel?.detach()
+        lanSshChannel = null
         aboutChannel?.detach()
         aboutChannel = null
         installHandoff.detachChannel()
@@ -645,7 +662,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private fun openInstaller(id: String, distro: String, callback: (Result<CreateInstanceResultData>) -> Unit) {
         fun reject(code: String, detail: String, retry: Boolean) =
             callback(Result.success(CreateInstanceResultData(id, CommandStatus.REJECTED, null, code, detail, retry)))
-        if (io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry.getInstance().get(distro)?.id() != distro)
+        if (!io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.isKnownWizardDistro(distro))
             return reject("INSTALL_DISTRO_UNKNOWN", "发行版目录已变化，请重新选择。", true)
         if (!installHandoff.begin(id, callback)) return reject("INSTALL_IN_PROGRESS", "已有安装请求，请先核对其结果。", false)
         try {

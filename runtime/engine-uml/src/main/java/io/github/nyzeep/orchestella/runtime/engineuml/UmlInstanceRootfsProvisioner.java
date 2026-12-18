@@ -1366,7 +1366,7 @@ public final class UmlInstanceRootfsProvisioner {
                     "provision guest failed to stop cleanly at stage=" + stopEvidence.stage()
                             + " pid=" + stopEvidence.pid());
         }
-        String consoleLog = captured.toString(StandardCharsets.UTF_8);
+        String consoleLog = new String(captured.toByteArray(), StandardCharsets.UTF_8);
         if (timedOut) {
             throw new ProvisionException(
                     REASON_GUEST_TIMEOUT,
@@ -1844,17 +1844,17 @@ public final class UmlInstanceRootfsProvisioner {
                 fi
                 """
                 + packageManagerChecks
-                + """
+                + String.format(Locale.ROOT, """
                 "$BB" rm -f /mnt/target/etc/machine-id || fail_prov clear_machine_id $?
                 "$BB" cp /guest-assets/etc/machine-id /mnt/target/etc/machine-id || fail_prov copy_machine_id $?
                 "$BB" chmod 0444 /mnt/target/etc/machine-id || fail_prov chmod_machine_id $?
                 available_kib=$("$BB" df -Pk /mnt/target | "$BB" awk 'NR == 2 {print $4}')
                 [ "$available_kib" -ge %d ] || fail_prov upgrade_headroom 1
-                """.formatted(RPM_UPGRADE_HEADROOM_BYTES / 1024L);
+                """, RPM_UPGRADE_HEADROOM_BYTES / 1024L);
     }
 
     private static String prepareArchGuest() {
-        return """
+        return String.format(Locale.ROOT, """
                 alpm_uid=$("$BB" chroot /mnt/target /usr/bin/id -u alpm) || fail_prov alpm_account $?
                 [ "$alpm_uid" -gt 0 ] || fail_prov alpm_account 1
                 download_user=$("$BB" chroot /mnt/target /usr/bin/pacman-conf DownloadUser) || fail_prov pacman_download_user $?
@@ -1877,7 +1877,7 @@ public final class UmlInstanceRootfsProvisioner {
                 "$BB" ln -s ../../../etc/machine-id /mnt/target/var/lib/dbus/machine-id || fail_prov link_dbus_id $?
                 available_kib=$("$BB" df -Pk /mnt/target | "$BB" awk 'NR == 2 {print $4}')
                 [ "$available_kib" -ge %d ] || fail_prov upgrade_headroom 1
-                """.formatted(ARCH_UPGRADE_HEADROOM_BYTES / 1024L);
+                """, ARCH_UPGRADE_HEADROOM_BYTES / 1024L);
     }
 
     private static String buildProvisionPreamble(
@@ -2031,7 +2031,7 @@ public final class UmlInstanceRootfsProvisioner {
                 }
                 for (int i = 0; i < n; i++) {
                     if (buf[i] == '\n') {
-                        reportGuestProgress(progress, line.toString(StandardCharsets.US_ASCII).trim());
+                        reportGuestProgress(progress, new String(line.toByteArray(), StandardCharsets.US_ASCII).trim());
                         line.reset();
                     } else if (line.size() < 96) {
                         line.write(buf[i]);

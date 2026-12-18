@@ -568,8 +568,8 @@ public final class QemuLaunchSpec {
 
     private static String passtNetdevArg(String passtTcpPort, QemuTuning tuning) {
         if (tuning.passtUnixSocketPath() != null) {
-            return "stream,id=orchestella-net,addr.type=unix,addr.path="
-                    + tuning.passtUnixSocketPath();
+            return "stream,id=orchestella-net,server=off,addr.type=unix,addr.path="
+                    + tuning.passtUnixSocketPath() + ",reconnect-ms=1000";
         }
         return "socket,id=orchestella-net,connect=127.0.0.1:" + passtTcpPort;
     }

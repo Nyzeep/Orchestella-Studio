@@ -51,6 +51,28 @@ public final class UmlRootfsEmbeddedChannelTest {
     }
 
     @Test
+    public void wizardSeedProvisionsOfflineWithoutMovingOrTrustingTheSharedArchive() throws Exception {
+        byte[] payload = readinessPayload();
+        var entry = readinessEntry(payload);
+        CountingTransport transport = new CountingTransport(payload);
+        Path filesDir = tempFolder.newFolder("wizard").toPath();
+        Path archive = Files.createDirectories(filesDir.resolve("distro-inputs")).resolve(entry.fileName());
+        Files.write(archive, payload);
+        var receipt = UmlRootfsProvisioner.provision(transport, entry, filesDir, true, null);
+        assertTrue(Files.isDirectory(receipt.extractedDir()));
+        assertTrue(Files.isRegularFile(archive));
+        assertEquals(entry.sha256Pin(), receipt.sha256());
+        assertEquals(0, transport.downloads.get());
+
+        Path damaged = tempFolder.newFolder("damaged").toPath();
+        Files.write(Files.createDirectories(damaged.resolve("distro-inputs")).resolve(entry.fileName()),
+                new byte[payload.length]);
+        var repaired = UmlRootfsProvisioner.provision(transport, entry, damaged, true, null);
+        assertEquals(entry.sha256Pin(), repaired.sha256());
+        assertEquals(1, transport.downloads.get());
+    }
+
+    @Test
     public void anEmbeddedAssetMatchingThePinProvisionsWithoutAnyTransportCall() throws Exception {
         byte[] payload = readinessPayload();
         CountingTransport transport = new CountingTransport(payload);
