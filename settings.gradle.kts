@@ -54,10 +54,18 @@ dependencyResolutionManagement {
         }
         google()
         mavenCentral()
-        // Project-local Flutter Add-to-App AAR Maven repo (compatible with FAIL_ON_PROJECT_REPOS).
-        maven {
+        // flutter build aar publishes these modules locally. A remote mirror
+        // must never resolve or block them, even if the local build is missing.
+        val flutterRepo = maven {
             name = "orchestellaFlutterRepo"
             url = uri(rootDir.resolve("orchestella_flutter/build/host/outputs/repo"))
+        }
+        exclusiveContent {
+            forRepositories(flutterRepo)
+            filter {
+                includeGroup("io.github.nyzeep.orchestella.orchestella_flutter")
+                includeGroup("dev.flutter.plugins.integration_test")
+            }
         }
         maven {
             name = "flutterStorage"
