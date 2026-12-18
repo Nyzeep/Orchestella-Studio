@@ -6,8 +6,8 @@
 
 **A rootless mobile Linux workstation with dedicated guest kernels on ARM64 Android**
 
-[![Release](https://img.shields.io/badge/Release-v0.7.0-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0)
-[![Platform](https://img.shields.io/badge/Android-8.0%2B%20ARM64-3DDC84.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0)
+[![Release](https://img.shields.io/badge/Release-v0.7.1-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)
+[![Platform](https://img.shields.io/badge/Android-8.0%2B%20ARM64-3DDC84.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Nyzeep/Orchestella-Studio/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/actions)
 
@@ -19,7 +19,7 @@
 
 ---
 
-**Orchestella Studio** is an open-source Linux runtime and mobile developer workstation for ARM64 Android devices. Without root access, you can pick an official Linux distribution, allocate vCPU, RAM, and a sparse `ext4` root volume, boot a real Linux kernel (including native `systemd` and verified Docker container workloads), and work through a liquid-glass workstation UI, native multi-session terminal, loopback port forwarding, and cold backup/restore.
+**Orchestella Studio** is an open-source Linux runtime and mobile developer workstation for ARM64 Android devices. Without root access, you can pick an official Linux distribution, allocate vCPU, RAM, and a sparse `ext4` root volume, and boot a real Linux kernel (defaulting to QEMU with native `systemd` and verified Docker workloads, alongside standalone ARM64 UML kernels on eligible 4 KB ARM64 devices), all inside a liquid-glass workstation UI with a native multi-session terminal, loopback port forwarding, opt-in LAN SSH, and cold backup/restore.
 
 ## Screenshots
 
@@ -45,7 +45,7 @@
   <tr>
     <td align="center" width="25%">
       <img src="docs/assets/screenshots/04-distros-catalog.jpg" width="200" alt="Distribution catalog" /><br />
-      <sub><b>Distro Catalog</b><br />7 official ARM64 images</sub>
+      <sub><b>Distro Catalog</b><br />Official ARM64 images & verification</sub>
     </td>
     <td align="center" width="25%">
       <img src="docs/assets/screenshots/05-distros-cached.jpg" width="200" alt="Cached local rootfs image" /><br />
@@ -64,43 +64,41 @@
 
 ## Features
 
-- **Linux Kernels Without Root**: **QEMU 11.1.1 (TCG) + Linux 7.2.3** remains the default compatibility engine, with isolated sparse `ext4` root volumes. The next release is planned to add standalone UML options for eligible devices, as listed below.
-- **7 Official ARM64 Distributions**: Supports **Ubuntu 24.04 LTS, Debian 13, Fedora 43, Arch Linux ARM, openSUSE 15.6, AlmaLinux 9, and Rocky Linux 9.6** with automatic mirror speed probing/fallback, strict SHA-256 verification, and offline cache reuse.
-- **Verified Docker & Developer Workflows**: The guest Linux 7.2.3 kernel includes container bridge and `nftables` masquerading support; real-device runs on QEMU Debian 13 verified **Docker Engine** container execution, persistent volumes, local HTTP services, log inspection, and Git workflows, paired with an in-app Docker control card and one-tap toolchain commands.
-- **Native Multi-Session Terminal & Networking**: High-frame-rate native terminal view, mobile auxiliary key bar (`ESC` / `TAB` / `CTRL` / `ALT` / arrows), multi-session drawer, independent terminal palette, `127.0.0.1` loopback port forwarding, SSH profiles, and shared-directory editing.
-- **Lifecycle Resilience & SAF Cold Backups**: Foreground keep-alive, clean recovery after interrupted sessions, and full cold backup/restore via Android's Storage Access Framework (SAF) with digest verification.
-- **Liquid-Glass Workstation & Theme Studio**: Five-tab **Flutter 3.50.2 Add-to-App + Impeller** workstation (Workstation / Instances / Hardware / Distros / Settings) with live telemetry dot matrix, presets, full hue wheel, corner radius/opacity/wallpaper/font customization, and built-in GitHub Releases update checking.
+- **Dual-Kernel Linux Without Root**: **QEMU 11.1.1 (TCG) + Linux 7.2.3** remains the default compatibility engine with isolated sparse `ext4` root volumes. On **physical ARM64 devices with 4 KB host pages (Android 11+)**, **standalone ARM64 UML** is now open as an opt-in engine with **Alpine 3.22.2 (Fast)** and **Debian 13 / Ubuntu 24.04 LTS (Full SMP)**.
+- **8 Official ARM64 Distributions**: Supports **Ubuntu 24.04 LTS, Debian 13, Alpine 3.22.2 (4 KB UML), Fedora 43, Arch Linux ARM, openSUSE 15.6, AlmaLinux 9, and Rocky Linux 9.6** with automatic mirror speed probing/fallback, strict SHA-256 verification, and offline cache reuse.
+- **Verified Docker & Developer Workflows**: The QEMU guest Linux 7.2.3 kernel includes container bridge and `nftables` masquerading support; real-device runs on QEMU Debian 13 verified **Docker Engine** container execution, persistent volumes, local HTTP services, log inspection, and Git workflows, paired with an in-app Docker control card and one-tap toolchain commands.
+- **Native Multi-Session Terminal & Networking (with LAN SSH)**: High-frame-rate native terminal view, mobile auxiliary key bar (`ESC` / `TAB` / `CTRL` / `ALT` / arrows), multi-session drawer, independent terminal palette, `127.0.0.1` loopback port forwarding, SSH profiles, shared-directory editing, and opt-in **LAN SSH** across both QEMU and UML instances.
+- **Lifecycle Resilience, Fault Isolation & SAF Cold Backups**: Foreground keep-alive, clean recovery after interrupted sessions, QEMU gateway recovery, passphrase-confirmed deletion, single-entry corrupt metadata isolation, and full cold backup/restore via Android's Storage Access Framework (SAF) with digest verification.
+- **Liquid-Glass Workstation & Broad Android Compatibility**: Five-tab **Flutter 3.50.2 Add-to-App + Impeller** workstation (Workstation / Instances / Hardware / Distros / Settings) with live telemetry dot matrix, presets, full hue wheel, corner radius/opacity/wallpaper/font customization, built-in GitHub Releases update checking, and Android 8.0 (API 26)+ bytecode compatibility gating.
 
 ## Architecture and Status
 
 ```mermaid
 flowchart LR
     A["Flutter Liquid-Glass Workstation<br/>(Workstation · Instances · Hardware · Distros · Settings)"] <-->|"Pigeon / MethodChannel"| B["Android Host Orchestrator<br/>(Lifecycle · Preflight · Keep-Alive · SAF Backup)"]
-    B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(Public default path)"| C["Isolated ext4 Root Volume<br/>7 Distros · systemd · Docker"]
-    B <-->|"PTY Multi-Session · Bridge · 127.0.0.1 Forward"| D["Native Terminal · SSH · Port Forwarding"]
-    B -.->|"Next release candidate: eligible 4 KB hosts"| E["ARM64 Standalone UML"]
+    B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(Default compatibility path)"| C["Isolated ext4 Root Volume<br/>7 Distros · systemd · Docker"]
+    B <-->|"PTY Multi-Session · Bridge · 127.0.0.1 Forward · LAN SSH"| D["Native Terminal · LAN SSH · Port Forwarding"]
+    B -->|"Open: opt-in on 4 KB ARM64 hosts"| E["ARM64 Standalone UML<br/>(Alpine Fast · Debian/Ubuntu Full)"]
     B -.->|"Experimental probe"| F["AVF pVM"]
 ```
 
-> This table includes the proposed scope of the next release. The download below still points to `v0.7.0`, which does not offer standalone UML instance creation.
-
-| Execution Path | Next Release Candidate | Notes |
+| Execution Path | v0.7.1 Status | Notes |
 | --- | --- | --- |
-| **QEMU / TCG (Linux 7.2.3)** | **Default compatibility engine** | QEMU remains the default for distributions offered on both engines. Existing instances do not switch engines automatically. The verified Docker baseline is Debian 13 on QEMU. |
-| **ARM64 UML Fast** | **Alpine; one vCPU** | Available only after preflight passes on a physical ARM64 device with **4 KB host pages** and Android 11 (API 30) or later. This Alpine catalog entry has no interchangeable QEMU root filesystem and cannot be created on ineligible devices. |
-| **ARM64 UML Full** | **Debian 13 / Ubuntu 24.04 LTS; SMP** | Requires the same 4 KB ARM64 hardware and Android 11+. This scope covers terminal use, signed package sources, and basic networking. Standalone UML stays unavailable on 16 KB or unknown host page sizes, and this scope excludes managed Docker, a graphical desktop, and GPU acceleration under UML. |
+| **QEMU / TCG (Linux 7.2.3)** | **Default compatibility engine (Open)** | QEMU remains the default for distributions offered on both engines. Existing instances do not switch engines automatically. The verified Docker baseline is Debian 13 on QEMU. |
+| **ARM64 UML Fast (`fast-up-arm64`)** | **Open (Alpine 3.22.2 · 1 vCPU)** | Available after preflight passes on a physical ARM64 device with **4 KB host pages** and Android 11 (API 30) or later. This Alpine catalog entry uses UML and cannot be created on ineligible devices. |
+| **ARM64 UML Full (`full-smp-arm64`)** | **Open (Debian 13 / Ubuntu 24.04 LTS · SMP)** | Requires the same 4 KB ARM64 hardware and Android 11+. Provides native `systemd`, multi-core terminal, signed package sources, basic networking, and LAN SSH. Standalone UML stays unavailable on 16 KB or unknown host page sizes, and excludes managed Docker, graphical desktop, and GPU acceleration under UML. |
 | **AVF / pVM Acceleration** | **Experimental Probe** | Probed honestly at runtime based on actual device/system support; disabled by default and never replaces the primary instance engine. |
-| **Desktop Display & GPU** | **Isolated testing** | Public UML desktop access and GPU acceleration are outside this release scope. |
+| **UML Desktop Display & GPU** | **Isolated testing (Closed)** | Public UML desktop access and GPU acceleration remain outside this release scope. |
 
-### LAN SSH (next release candidate)
+### LAN SSH
 
-General host port forwarding still binds only to `127.0.0.1`. LAN SSH is a separate feature, off by default. Confirm it for a running instance and use it only on the same private IPv4 subnet over trusted Wi-Fi or Ethernet. The guest needs OpenSSH server and a regular Linux account. If the server is missing in Debian or Ubuntu, install `openssh-server` from the distribution's official package sources in the guest terminal. Use Ed25519 public-key authentication: give the app only the `.pub` file, keep the private key on the client, and check the host fingerprint shown by the app. Closing access, switching networks, or stopping the instance revokes the session. It does not reopen automatically on boot. Public internet access, password or root login, and general LAN port forwarding are outside this feature's scope.
+General host port forwarding still binds only to `127.0.0.1`. LAN SSH is a separate, opt-in feature available for both **QEMU and UML** instances, off by default. Confirm it for a running instance and use it only on the same private IPv4 subnet over trusted Wi-Fi or Ethernet. The guest needs OpenSSH server and a regular Linux account; if the server is missing in Debian or Ubuntu, the app shows actionable guidance without opening a listener so you can install `openssh-server` from official distribution repositories in the guest terminal. Only Ed25519 public-key authentication is permitted: provide only the `.pub` file, keep the private key on the client, and verify the host fingerprint shown by the app. Closing access, switching networks, or stopping the instance revokes the session and never reopens automatically on boot. Public internet access, password or root login, and general LAN port forwarding remain outside scope.
 
 ## Installation and Verification
 
-- **Requirements**: ARM64 (`arm64-v8a`) device running Android 8.0 (API 26) or later.
-- **Install**: Download `Orchestella-Studio-v0.7.0-release.apk` and `SHA256SUMS` from the [v0.7.0 Release page](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.0).
-- **In-Place Upgrade**: Install directly over an existing public release APK to keep all instances and settings (do not uninstall first). To move instances across devices, stop them and export a SAF cold backup archive.
+- **Requirements**: ARM64 (`arm64-v8a`) device running Android 8.0 (API 26) or later (standalone UML requires 4 KB host pages and Android 11+).
+- **Install**: Download `Orchestella-Studio-v0.7.1-release.apk` and `SHA256SUMS` from the [v0.7.1 Release page](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1).
+- **Upgrading from Older Versions (Important)**: Upgrading from `v0.7.0` or earlier to `v0.7.1` **cannot be installed in place**. Before installing, stop your instances in the old version and export **SAF cold backup archives** (or back up any important files), then **completely uninstall the old package**, clean-install `v0.7.1`, and import your backups as needed.
 - **Integrity & GPL Corresponding Sources**: The release includes `SHA256SUMS` together with all four verified corresponding source archives (`QEMU-kernel-corresponding-source.tar`, `QEMU-engine-corresponding-source.tar`, `Guest-initramfs-corresponding-source.tar.gz`, and `UML-corresponding-source.tar.gz`). Verify downloads with:
 
 ```bash

@@ -8,6 +8,28 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-18
+
+本版本（`0.7.1` / `versionCode = 701`）在保持 QEMU 默认兼容路径的同时，正式面向 4 KB 宿主页 ARM64 真机开放独立 UML 双档位与局域网 SSH，并集中修复了 Android 10–13 新建实例闪退、冷启动稳定性、终端输入与网络恢复等关键问题。
+
+> **升级提示（必读）**：从 `v0.7.0` 或更早版本升级到 `v0.7.1` 时，**无法直接覆盖安装**。请务必先在旧版中停机并导出 SAF 冷备份（或自行备份重要数据），再**完全卸载旧版安装包**，随后全新安装 `v0.7.1`。
+
+### Added
+
+- **4 KB ARM64 独立 UML 正式开放（可选）**：
+  - **UML 快速档（`fast-up-arm64`）**：开放 **Alpine 3.22.2** 轻量命令行实例（单 vCPU、BusyBox init、签名 `apk`）。
+  - **UML 完整档（`full-smp-arm64`）**：开放 **Debian 13** 与 **Ubuntu 24.04 LTS** 完整多核实例（原生 `systemd`、签名软件源与基础网络）。
+  - QEMU 继续作为默认兼容引擎；16 KB 宿主页设备、模拟器以及 UML 图形桌面、GPU 加速与 UML 受管 Docker 继续保持关闭。
+- **局域网 SSH（LAN SSH，覆盖 QEMU 与 UML）**：默认关闭，联网后可在实例页或硬件页显式开启，仅限可信私网同一 IPv4 子网与 Ed25519 公钥登录并展示主机公钥指纹；缺少 `openssh-server` 时提供可操作安装提示且严格不监听；关闭入口、切网或停机后立即撤销。不开放公网 SSH、密码/root 登录或通用局域网端口转发。
+- **Android 8.0（API 26）字节码兼容门禁**：新增零外部依赖静态检查工具 `tools/release/check_api26_compat.py` 及 18 项单元测试，覆盖 `.class` 与发布 APK DEX，防止纯 JVM 运行时模块再次引入高版本 Android API。
+
+### Fixed
+
+- **Android 10–13（API 26–33）新建 Linux 实例后闪退**：根因是 `InstanceMetadataCodec.decode()` 及运行时模块调用了仅在 Android 14+（或非 Android SDK）存在的 `Path.of` 等 Java 11+ 标准库方法导致 `NoSuchMethodError`。现已全面替换全项目 `runtime/*` 全部 **51 处** `>API 26` 调用（20 个文件），并经 DEX 门禁清零验证。
+- **损坏实例元数据容错**：`InstanceFileStore.list()` 改为按单个文件隔离故障，跳过损坏元数据并记录脱敏警告，不篡改不删除原文件，不再拖垮整个应用启动。
+- **冷启动首帧渲染与主题过渡（#62 缓解）**：重构 `WorkstationThemeCrossFade` 启动快照与主题过渡逻辑，已在 4 KB 真机三主题冷启验证通过（注：报告者 OPPO Reno9 尚未复验，Issue #62 保持开放）。
+- **日常稳定性与交互修复**：完善实例删除口令二次确认、终端回车输入处理（注：真实中文 IME 组词回车尚待人工复验）、APT 锁等待处理、QEMU 网关异常恢复与端口转发状态同步。
+
 ## [0.7.0] - 2026-12-16
 
 本版本是 Orchestella Studio 的正式大版本发布（`0.7.0` / `versionCode = 700`），整合了全新 Flutter 液态玻璃工作站、主题与材质工作室、QEMU 11.1.1 + Linux 7.2.3 容器网络增强、原生多会话终端重构以及完整的 4 份 GPL 对应源码交付闭环。
