@@ -11,7 +11,8 @@ pluginManagement {
                 content {
                     includeGroupByRegex("androidx(\\..*)?")
                     includeGroupByRegex("com\\.android(\\..*)?")
-                    includeGroupByRegex("com\\.google(\\..*)?")
+                    // Guava and other Central artifacts must not hit the Android mirror.
+                    includeGroupByRegex("com\\.google\\.(android|testing)(\\..*)?")
                 }
             }
             maven {
@@ -42,7 +43,8 @@ dependencyResolutionManagement {
                 content {
                     includeGroupByRegex("androidx(\\..*)?")
                     includeGroupByRegex("com\\.android(\\..*)?")
-                    includeGroupByRegex("com\\.google(\\..*)?")
+                    // Keep this in sync with pluginManagement above.
+                    includeGroupByRegex("com\\.google\\.(android|testing)(\\..*)?")
                 }
             }
             maven {
