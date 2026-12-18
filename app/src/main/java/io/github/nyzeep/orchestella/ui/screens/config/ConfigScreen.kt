@@ -58,6 +58,7 @@ import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Typography
+import io.github.nyzeep.orchestella.ui.shell.Oe3ScrollToTopOnTabReselect
 import io.github.nyzeep.orchestella.ui.shell.OeScaffold
 import io.github.nyzeep.orchestella.ui.shell.oeCardShape
 import io.github.nyzeep.orchestella.ui.shell.oeScrollOffsetPx
@@ -96,6 +97,7 @@ fun ConfigScreen(
     onBack: (() -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
+    Oe3ScrollToTopOnTabReselect(listState)
     OeScaffold(
         title = stringResource(R.string.config_page_title),
         modifier = modifier,

@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -154,11 +155,9 @@ fun Oe3Card(
         }
         pressFraction.animateTo(if (pressed) 1f else 0f, spec)
     }
-    val fill = lerp(
-        colors.surface.oe3Color(),
-        ThemeColors.pressedFill(colors.surface, colors.onSurface).oe3Color(),
-        pressFraction.value,
-    )
+    val surfaceColor = colors.surface.oe3Color()
+    val pressedSurfaceColor = ThemeColors.pressedFill(colors.surface, colors.onSurface).oe3Color()
+    val surfaceAlpha = LocalOeSurfaceAlpha.current
 
     Column(
         modifier = modifier
@@ -172,7 +171,12 @@ fun Oe3Card(
                 scaleY = scale
             }
             .clip(resolvedShape)
-            .background(fill.copy(alpha = fill.alpha * LocalOeSurfaceAlpha.current))
+            // Read pressFraction in draw phase so card press animations never
+            // recompose the entire card subtree on every frame.
+            .drawBehind {
+                val fill = lerp(surfaceColor, pressedSurfaceColor, pressFraction.value)
+                drawRect(fill.copy(alpha = fill.alpha * surfaceAlpha))
+            }
             .then(
                 if (onClick != null) {
                     Modifier

@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.ui.screens.hardware
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -76,11 +78,13 @@ object HardwareSpec {
     val summaryCellPadding = 12.dp
 }
 
-/** 72dp 环心读数；八级 token 之外的页面局部样式（与工作站页同口径）。 */
-private val RingFigureTextStyle = TextStyle(
+/** 72dp 环心读数；继承主题基础字体族并启用等宽数字。 */
+@Composable
+private fun ringFigureTextStyle(): TextStyle = Oe3Typography.style(Oe3TextRole.Section).copy(
     fontSize = 18.sp,
     lineHeight = 22.sp,
     fontWeight = FontWeight.SemiBold,
+    fontFeatureSettings = "tnum",
 )
 
 /**
@@ -275,25 +279,114 @@ private fun SummaryFact(
 
 @Composable
 private fun RingsCard(rings: HardwareRingsUi) {
+    val fontScale = Oe3ThemeValues.info.fontScale.coerceAtLeast(1f)
     Oe3Card(modifier = Modifier.fillMaxWidth(), shape = oeCardShape()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val stacked = maxWidth < 260.dp * fontScale
+            if (stacked) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(Oe3Spacing.sm),
+                ) {
+                    RingRow(
+                        label = stringResource(R.string.ui3_hardware_ring_memory),
+                        ring = rings.memory,
+                        tag = "hardware:ring:memory",
+                        ringScale = fontScale.coerceIn(1f, 1.35f),
+                    )
+                    RingRow(
+                        label = stringResource(R.string.ui3_hardware_ring_storage),
+                        ring = rings.storage,
+                        tag = "hardware:ring:storage",
+                        ringScale = fontScale.coerceIn(1f, 1.35f),
+                    )
+                    RingRow(
+                        label = stringResource(R.string.ui3_hardware_ring_battery),
+                        ring = rings.battery,
+                        tag = "hardware:ring:battery",
+                        ringScale = fontScale.coerceIn(1f, 1.35f),
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+                ) {
+                    RingColumn(
+                        label = stringResource(R.string.ui3_hardware_ring_memory),
+                        ring = rings.memory,
+                        tag = "hardware:ring:memory",
+                    )
+                    RingColumn(
+                        label = stringResource(R.string.ui3_hardware_ring_storage),
+                        ring = rings.storage,
+                        tag = "hardware:ring:storage",
+                    )
+                    RingColumn(
+                        label = stringResource(R.string.ui3_hardware_ring_battery),
+                        ring = rings.battery,
+                        tag = "hardware:ring:battery",
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RingRow(
+    label: String,
+    ring: HardwareRingUi,
+    tag: String,
+    ringScale: Float,
+) {
+    val colors = Oe3ThemeValues.colors
+    val placeholder = stringResource(R.string.ui3_hardware_value_placeholder)
+    val percentText = ring.percent?.let(HardwareFormat::percent)
+    val chargingText = when (ring.charging) {
+        HardwareBatteryCharging.Charging -> stringResource(R.string.ui3_hardware_charging)
+        HardwareBatteryCharging.Full -> stringResource(R.string.ui3_hardware_charged)
+        else -> null
+    }
+    val detailText = listOfNotNull(ring.detail, chargingText).joinToString(" · ").ifEmpty { placeholder }
+    val description = if (percentText == null) {
+        stringResource(R.string.ui3_hardware_ring_unavailable, label)
+    } else {
+        stringResource(R.string.ui3_hardware_ring_description, label, percentText, detailText)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Oe3Ring(
+            progress = ring.fraction,
+            diameter = HardwareSpec.ringDiameter * ringScale,
+            ringWidth = HardwareSpec.ringStroke,
+            color = colors.primary.oe3Color(),
+            trackColor = colors.surfaceHigh.oe3Color(),
+            contentDescription = description,
         ) {
-            RingColumn(
-                label = stringResource(R.string.ui3_hardware_ring_memory),
-                ring = rings.memory,
-                tag = "hardware:ring:memory",
+            Text(
+                text = percentText ?: placeholder,
+                style = ringFigureTextStyle(),
+                color = colors.onSurface.oe3Color(),
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {},
             )
-            RingColumn(
-                label = stringResource(R.string.ui3_hardware_ring_storage),
-                ring = rings.storage,
-                tag = "hardware:ring:storage",
+        }
+        Spacer(Modifier.width(Oe3Spacing.md))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = Oe3Typography.style(Oe3TextRole.BodyStrong),
+                color = colors.onSurface.oe3Color(),
             )
-            RingColumn(
-                label = stringResource(R.string.ui3_hardware_ring_battery),
-                ring = rings.battery,
-                tag = "hardware:ring:battery",
+            Text(
+                text = detailText,
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.onSurfaceVariant.oe3Color(),
             )
         }
     }
@@ -338,7 +431,7 @@ private fun RowScope.RingColumn(
         ) {
             Text(
                 text = percentText ?: placeholder,
-                style = RingFigureTextStyle,
+                style = ringFigureTextStyle(),
                 color = colors.onSurface.oe3Color(),
                 modifier = Modifier.clearAndSetSemantics {},
             )
