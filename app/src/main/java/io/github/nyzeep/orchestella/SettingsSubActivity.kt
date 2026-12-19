@@ -19,8 +19,12 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.ui.motion.OrchestellaMotion
+import java.io.File
+import java.time.Clock
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigPreferences
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigSections
 import io.github.nyzeep.orchestella.ui.screens.config.DefaultMirror
@@ -167,7 +171,10 @@ class SettingsSubActivity : AppCompatActivity() {
             // Status mirrors the launch-time decision; re-probe on return so the
             // verdict never goes stale while the page is backgrounded.
             SECTION_ADVANCED -> setupAcceleratorSection()
-            SECTION_SYSTEM -> setupSystemSection()
+            SECTION_SYSTEM -> {
+                setupSystemSection()
+                refreshServerBaseSection()
+            }
         }
     }
 
@@ -406,6 +413,11 @@ class SettingsSubActivity : AppCompatActivity() {
     // id 保持，旧入口删除后配置页仍能两级内到达。
     // =====================================================================
 
+    private var serverBaseBatteryStatus: TextView? = null
+    private var serverBaseLeaseStatus: TextView? = null
+    private var serverBaseBootSwitch: MaterialSwitch? = null
+    private var serverBaseInstancesHost: LinearLayout? = null
+
     private fun bindSystem(container: LinearLayout) {
         currentSection = SECTION_SYSTEM
         toolbarTitle(R.string.config_system_section_title)
@@ -417,6 +429,169 @@ class SettingsSubActivity : AppCompatActivity() {
         }
         setupSystemSection()
         setupFallbackExplanationSection()
+        setupServerBaseSection(container)
+        refreshServerBaseSection()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun setupServerBaseSection(container: LinearLayout) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_oe_card_surface)
+            val pad = dp(16)
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        val primaryColor = MaterialColors.getColor(
+            this, com.google.android.material.R.attr.colorOnSurface, Color.WHITE,
+        )
+        val secondaryColor = MaterialColors.getColor(
+            this, com.google.android.material.R.attr.colorOnSurfaceVariant, Color.LTGRAY,
+        )
+        val header = TextView(this).apply {
+            text = "服务器底座与后台保活"
+            textSize = 16f
+            setTextColor(primaryColor)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val batteryStatus = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val batteryBtn = MaterialButton(this).apply {
+            text = "打开系统电池优化设置"
+            setOnClickListener {
+                try {
+                    startActivity(BatteryOptimizationHelper.buildExemptionSettingsIntent(this@SettingsSubActivity))
+                } catch (_: RuntimeException) {
+                    Toast.makeText(this@SettingsSubActivity, "无法打开系统电池优化设置", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        val leaseStatus = TextView(this).apply {
+            textSize = 13f
+            setTextColor(secondaryColor)
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        val bootSwitch = MaterialSwitch(this).apply {
+            text = "允许开机自启服务器实例"
+            setTextColor(primaryColor)
+        }
+        val instancesHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        card.addView(header)
+        card.addView(batteryStatus)
+        card.addView(batteryBtn)
+        card.addView(leaseStatus)
+        card.addView(bootSwitch)
+        card.addView(instancesHost)
+        container.addView(card)
+
+        serverBaseBatteryStatus = batteryStatus
+        serverBaseLeaseStatus = leaseStatus
+        serverBaseBootSwitch = bootSwitch
+        serverBaseInstancesHost = instancesHost
+    }
+
+    private fun refreshServerBaseSection() {
+        val batteryStatus = serverBaseBatteryStatus ?: return
+        val leaseStatus = serverBaseLeaseStatus ?: return
+        val bootSwitch = serverBaseBootSwitch ?: return
+        val instancesHost = serverBaseInstancesHost ?: return
+
+        val exempt = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(this)
+        batteryStatus.text = if (exempt) {
+            "电池优化豁免：已豁免（后台服务不易被系统休眠）"
+        } else {
+            "电池优化豁免：未豁免（长期运行 SSH / 转发建议豁免电池优化）"
+        }
+        batteryStatus.setTextColor(getColor(if (exempt) R.color.zone_green else R.color.zone_yellow))
+
+        val snapshot = OrchestellaForegroundService.leaseSnapshot()
+        val leaseSummary = snapshot.activeLeaseSummary().ifBlank { "当前无活跃服务租约" }
+        val bootMsg = BootAutoStartCoordinator.lastStatusMessage()
+        val bootLine = if (bootMsg.isNotBlank()) "\n• 开机自启状态：$bootMsg" else ""
+        leaseStatus.text = buildString {
+            append("• WakeLock：").append(if (snapshot.wakeLockHeld()) "已持有" else "未持有")
+            append(" · WifiLock：").append(if (snapshot.wifiLockHeld()) "已持有" else "未持有")
+            append("\n• 活跃租约数：").append(snapshot.activeCount())
+            append("\n• 租约摘要：").append(leaseSummary)
+            append(bootLine)
+        }
+
+        bootSwitch.setOnCheckedChangeListener(null)
+        bootSwitch.isChecked = settingsManager.isBootAutoStartEnabled
+        bootSwitch.setOnCheckedChangeListener { _, checked ->
+            settingsManager.isBootAutoStartEnabled = checked
+        }
+
+        backgroundExecutor.execute {
+            val primaryColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorOnSurface, Color.WHITE,
+            )
+            val secondaryColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorOnSurfaceVariant, Color.LTGRAY,
+            )
+            val store = InstanceLifecycle.FileStore(File(filesDir, "instances").toPath())
+            val controller = InstanceLifecycle.Controller(store, Clock.systemUTC())
+            val instances = runCatching { store.list() }.getOrDefault(emptyList())
+            val watchdog = InstanceCrashWatchdog.getInstance()
+            runOnUiThread {
+                if (isDestroyed || currentSection != SECTION_SYSTEM) return@runOnUiThread
+                instancesHost.removeAllViews()
+                if (instances.isEmpty()) {
+                    instancesHost.addView(TextView(this).apply {
+                        text = "暂无已创建实例（创建实例后可分别配置开机自启与崩溃看门狗）"
+                        textSize = 12f
+                        setTextColor(secondaryColor)
+                    })
+                    return@runOnUiThread
+                }
+                for (inst in instances) {
+                    val wdStatus = watchdog.status(inst.id(), inst.crashWatchdogEnabled())
+                    val label = TextView(this).apply {
+                        text = "${inst.id()} · 看门狗 ${wdStatus.state()} (${wdStatus.attemptCount()}/${wdStatus.maxAttempts()})"
+                        textSize = 13f
+                        setTextColor(primaryColor)
+                        setPadding(0, dp(6), 0, dp(2))
+                    }
+                    val bootInstSwitch = MaterialSwitch(this).apply {
+                        text = "实例开机自启"
+                        isChecked = inst.bootAutoStart()
+                        setTextColor(secondaryColor)
+                        setOnCheckedChangeListener { _, checked ->
+                            backgroundExecutor.execute {
+                                runCatching { controller.setBootAutoStart(inst.id(), checked) }
+                            }
+                        }
+                    }
+                    val wdInstSwitch = MaterialSwitch(this).apply {
+                        text = "崩溃自动拉起看门狗"
+                        isChecked = inst.crashWatchdogEnabled()
+                        setTextColor(secondaryColor)
+                        setOnCheckedChangeListener { _, checked ->
+                            backgroundExecutor.execute {
+                                runCatching {
+                                    controller.setCrashWatchdogEnabled(inst.id(), checked)
+                                    watchdog.setEnabled(inst.id(), checked)
+                                }
+                            }
+                        }
+                    }
+                    instancesHost.addView(label)
+                    instancesHost.addView(bootInstSwitch)
+                    instancesHost.addView(wdInstSwitch)
+                }
+            }
+        }
     }
 
     private fun setupSystemSection() {

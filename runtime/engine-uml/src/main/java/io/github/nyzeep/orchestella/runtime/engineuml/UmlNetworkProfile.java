@@ -11,6 +11,14 @@ public final class UmlNetworkProfile {
     public static final int GUEST_AUDIO_RELAY_PORT = 65355;
     public static final int GUEST_GPU_RELAY_PORT = 65356;
 
+    public static final int MIN_FORWARD_SLOTS = 12;
+    public static final int DEFAULT_MAX_FORWARD_SLOTS = 32;
+    public static final int MAX_FORWARD_SLOTS = 128;
+
+    public static final int MIN_TCP_IDLE_SECONDS = 60;
+    public static final int DEFAULT_TCP_IDLE_SECONDS = 300;
+    public static final int MAX_TCP_IDLE_SECONDS = 1800;
+
     public static boolean isInternalRelayPort(int port) {
         return port == GUEST_RELAY_PORT
                 || port == GUEST_DISPLAY_RELAY_PORT

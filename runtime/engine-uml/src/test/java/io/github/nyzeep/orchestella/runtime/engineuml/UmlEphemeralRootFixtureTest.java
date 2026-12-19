@@ -72,8 +72,8 @@ public class UmlEphemeralRootFixtureTest {
         assertTrue(umCommand.contains("poweroff"));
 
         assertTrue(forwardScript.contains(Integer.toString(UmlNetworkProfile.GUEST_RELAY_PORT)));
-        assertTrue(forwardScript.contains("nc -w 60 127.0.0.1 \"$port\""));
-        assertFalse(forwardScript.contains("nc -w 3"));
+        assertTrue(forwardScript.contains("nc -w 300 127.0.0.1 \"$port\""));
+        assertFalse(forwardScript.contains("nc -w 3 "));
         assertFalse(forwardScript.contains("timeout -k 1 300"));
 
         assertTrue(agentScript.contains("stty raw -echo"));

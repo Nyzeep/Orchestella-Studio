@@ -198,6 +198,40 @@ interface WorkspaceHostPort {
         completed = true,
         message = "已打开日志导出分享",
     )
+
+    // --- Server Base host ports ---
+    fun readServerPowerStatus(): ServerPowerStatusData = ServerPowerStatusData(
+        isIgnoringBatteryOptimizations = false,
+        wakeLockHeld = false,
+        wifiLockHeld = false,
+        activeLeaseCount = 0L,
+        activeLeaseSummary = "",
+    )
+    fun openBatteryOptimizationSettings(): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "BATTERY_SETTINGS_UNAVAILABLE",
+        message = "当前宿主未挂载电池优化设置引导",
+    )
+    fun readWatchdogStatus(instanceId: String): WatchdogStatusData = WatchdogStatusData(
+        instanceId = instanceId,
+        enabled = false,
+        bootAutoStart = false,
+        state = "IDLE",
+        attemptCount = 0L,
+        maxAttempts = 3L,
+        nextRetryAtMillis = null,
+        lastError = null,
+    )
+    fun setInstanceBootAutoStart(instanceId: String, enabled: Boolean): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "BOOT_AUTO_START_UNSUPPORTED",
+        message = "当前宿主未挂载实例开机自启配置",
+    )
+    fun setInstanceCrashWatchdog(instanceId: String, enabled: Boolean): HostActionOutcome = HostActionOutcome(
+        accepted = false,
+        errorCode = "WATCHDOG_UNSUPPORTED",
+        message = "当前宿主未挂载崩溃看门狗配置",
+    )
 }
 
 data class HostInstanceRecord(
@@ -874,8 +908,12 @@ class FlutterWorkspaceController(
         if (!recordRequestId(request.requestId)) {
             return deduplicatedResult(request.requestId)
         }
-        if (request.protocol != PortProtocolValue.TCP) {
-            return rejectedResult(request.requestId, "UNSUPPORTED_PROTOCOL", "当前会话仅支持本机 TCP 端口转发")
+        val bindAddr = request.bindAddress.trim().ifEmpty { "127.0.0.1" }
+        if (bindAddr != "127.0.0.1" && bindAddr != "0.0.0.0") {
+            return rejectedResult(request.requestId, "INVALID_BIND_ADDRESS", "绑定地址仅支持 127.0.0.1 或已确认的 0.0.0.0")
+        }
+        if (bindAddr == "0.0.0.0" && !request.allowLanExposure) {
+            return rejectedResult(request.requestId, "LAN_EXPOSURE_UNCONFIRMED", "暴露到 0.0.0.0 必须先经用户明确确认")
         }
         if (request.hostPort < 1024L || request.hostPort > 65535L) {
             return rejectedResult(request.requestId, "INVALID_HOST_PORT", "宿主端口必须在 1024 到 65535 之间（非特权端口）")
@@ -1102,6 +1140,27 @@ class FlutterWorkspaceController(
         val safeKind = if (kind == "app") "app" else "guest"
         val outcome = hostPort.exportLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
         return mapMutationOutcome("logs:export:$safeKind", outcome, refreshOnSuccess = false, defaultError = "LOG_EXPORT_FAILED")
+    }
+
+    override fun getServerPowerStatus(): ServerPowerStatusData =
+        hostPort.readServerPowerStatus()
+
+    override fun openBatteryOptimizationSettings(): CommandResult {
+        val outcome = hostPort.openBatteryOptimizationSettings()
+        return mapMutationOutcome("server:open_battery_settings", outcome, refreshOnSuccess = false, defaultError = "BATTERY_SETTINGS_FAILED")
+    }
+
+    override fun getWatchdogStatus(instanceId: String): WatchdogStatusData =
+        hostPort.readWatchdogStatus(instanceId)
+
+    override fun setInstanceBootAutoStart(instanceId: String, enabled: Boolean): CommandResult {
+        val outcome = hostPort.setInstanceBootAutoStart(instanceId, enabled)
+        return mapMutationOutcome("server:boot_auto:$instanceId:$enabled", outcome, refreshOnSuccess = true, defaultError = "BOOT_AUTO_START_FAILED")
+    }
+
+    override fun setInstanceCrashWatchdog(instanceId: String, enabled: Boolean): CommandResult {
+        val outcome = hostPort.setInstanceCrashWatchdog(instanceId, enabled)
+        return mapMutationOutcome("server:watchdog:$instanceId:$enabled", outcome, refreshOnSuccess = true, defaultError = "WATCHDOG_FAILED")
     }
 
     private fun mapMutationOutcome(

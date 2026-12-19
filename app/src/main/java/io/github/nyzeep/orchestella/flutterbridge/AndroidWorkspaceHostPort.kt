@@ -19,6 +19,7 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.time.Clock
 import io.github.nyzeep.orchestella.BuildConfig
+import io.github.nyzeep.orchestella.BatteryOptimizationHelper
 import io.github.nyzeep.orchestella.PvmCompileGate
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.ColdBackupGuard
@@ -29,15 +30,18 @@ import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.HostHardwareDetector
 import io.github.nyzeep.orchestella.InstanceActionSafety
+import io.github.nyzeep.orchestella.InstanceCrashWatchdog
 import io.github.nyzeep.orchestella.InstanceDetailActionRules
 import io.github.nyzeep.orchestella.InstanceDetailActivity
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.LocalEditorActivity
+import io.github.nyzeep.orchestella.OrchestellaForegroundService
 import io.github.nyzeep.orchestella.PackagedAssetStreams
 import io.github.nyzeep.orchestella.PortForwardingRuleValidator
 import io.github.nyzeep.orchestella.QemuInstanceLauncher
+import io.github.nyzeep.orchestella.ServerLeaseRegistry
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
 import io.github.nyzeep.orchestella.TerminalActivity
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
@@ -94,12 +98,16 @@ internal fun projectPortForwardRule(
     rule: PortForwardingRule,
     engine: PortForwardingEngine.Live?,
 ): PortForwardRuleData {
-    val loopbackTcp = PortForwardingEngine.Live.supportsIpv4LoopbackTcp(rule)
-    val supported = loopbackTcp && (engine == null || engine.supportsRule(rule))
+    val validBind = PortForwardingRule.LOOPBACK_ADDRESS == rule.bindAddress() ||
+        (PortForwardingRule.LAN_EXPOSED_ADDRESS == rule.bindAddress() && rule.isLanExposed())
+    val validProtocol = rule.protocol() == Protocol.TCP || rule.protocol() == Protocol.UDP
+    val supported = !PortForwardingRule.isReservedHostPort(rule.hostPort()) &&
+        validBind && validProtocol && (engine == null || engine.supportsRule(rule))
     val applied = engine != null && supported && engine.isApplied(rule)
     val statusLabel = when {
         PortForwardingRule.isReservedHostPort(rule.hostPort()) -> "宿主编译通道保留端口"
-        !loopbackTcp -> "仅支持 TCP 127.0.0.1"
+        !validBind -> "仅支持 127.0.0.1 或已确认的 0.0.0.0"
+        !validProtocol -> "不支持的协议"
         !supported -> "当前运行时不支持此规则"
         applied -> "已在当前会话生效"
         // Pausing the listener is session-only; its saved rule is not removed.
@@ -116,6 +124,8 @@ internal fun projectPortForwardRule(
         statusLabel = statusLabel,
         enabled = applied,
         canToggle = engine != null && supported,
+        bindAddress = rule.bindAddress(),
+        lanExposed = rule.isLanExposed(),
     )
 }
 
@@ -813,10 +823,14 @@ class AndroidWorkspaceHostPort(
                 appContext.filesDir.toPath().resolve("network"),
             )
             val existing = manager.listRules()
+            val protocol = if (request.protocol == PortProtocolValue.UDP) Protocol.UDP else Protocol.TCP
+            val bindAddress = PortForwardingRuleValidator.normalizeBindAddress(request.bindAddress)
             val validation = PortForwardingRuleValidator.validateRule(
                 request.hostPort.toString(),
                 request.guestPort.toString(),
-                Protocol.TCP,
+                protocol,
+                bindAddress,
+                request.allowLanExposure,
                 existing,
             )
             if (!validation.isValid) {
@@ -830,6 +844,9 @@ class AndroidWorkspaceHostPort(
             val rule = PortForwardingRule.builder()
                 .hostPort(request.hostPort.toInt())
                 .guestPort(request.guestPort.toInt())
+                .protocol(protocol)
+                .bindAddress(bindAddress)
+                .allowLanExposure(request.allowLanExposure)
                 .description(request.description.trim())
                 .build()
             val session = ExecutionSessionRegistry.get(request.instanceId)
@@ -1324,6 +1341,96 @@ class AndroidWorkspaceHostPort(
             HostActionOutcome(accepted = true, completed = true, message = "已打开系统日志分享面板")
         } catch (ex: Exception) {
             HostActionOutcome(false, errorCode = "LOG_EXPORT_FAILED", message = ex.message ?: "导出日志失败")
+        }
+    }
+
+    override fun readServerPowerStatus(): ServerPowerStatusData {
+        val snapshot = OrchestellaForegroundService.leaseSnapshot()
+        val registry = ServerLeaseRegistry.getInstance()
+        val activeCount = maxOf(snapshot.activeCount(), registry.activeLeaseCount())
+        val summary = snapshot.activeLeaseSummary().ifBlank { registry.activeLeaseSummary() }
+        return ServerPowerStatusData(
+            isIgnoringBatteryOptimizations = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(appContext),
+            wakeLockHeld = snapshot.wakeLockHeld(),
+            wifiLockHeld = snapshot.wifiLockHeld(),
+            activeLeaseCount = activeCount.toLong(),
+            activeLeaseSummary = summary,
+        )
+    }
+
+    override fun openBatteryOptimizationSettings(): HostActionOutcome {
+        return try {
+            val intent = BatteryOptimizationHelper.buildExemptionSettingsIntent(appContext).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            activity.startActivity(intent)
+            HostActionOutcome(
+                accepted = true,
+                completed = true,
+                message = "已打开系统电池优化设置",
+            )
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "BATTERY_SETTINGS_OPEN_FAILED",
+                message = ex.message ?: "无法打开系统电池优化设置",
+            )
+        }
+    }
+
+    override fun readWatchdogStatus(instanceId: String): WatchdogStatusData {
+        val instance = runCatching { instanceStore.load(instanceId) }.getOrNull()
+        val enabled = instance?.crashWatchdogEnabled() == true
+        val bootAutoStart = instance?.bootAutoStart() == true
+        val status = InstanceCrashWatchdog.getInstance().status(instanceId, enabled)
+        return WatchdogStatusData(
+            instanceId = instanceId,
+            enabled = status.enabled(),
+            bootAutoStart = bootAutoStart,
+            state = status.state(),
+            attemptCount = status.attemptCount().toLong(),
+            maxAttempts = status.maxAttempts().toLong(),
+            nextRetryAtMillis = status.nextRetryAtMillis(),
+            lastError = status.lastError(),
+        )
+    }
+
+    override fun setInstanceBootAutoStart(instanceId: String, enabled: Boolean): HostActionOutcome {
+        return try {
+            lifecycleController.setBootAutoStart(instanceId, enabled)
+            // Match the native settings page. Selecting an instance must not opt every
+            // previously selected instance into boot recovery by changing the global switch.
+            HostActionOutcome(
+                accepted = true,
+                completed = true,
+                message = if (enabled) "已开启该实例的开机自启" else "已关闭该实例的开机自启",
+            )
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "BOOT_AUTO_START_UPDATE_FAILED",
+                message = ex.message ?: "更新实例开机自启状态失败",
+            )
+        }
+    }
+
+    override fun setInstanceCrashWatchdog(instanceId: String, enabled: Boolean): HostActionOutcome {
+        return try {
+            lifecycleController.setCrashWatchdogEnabled(instanceId, enabled)
+            val watchdog = InstanceCrashWatchdog.getInstance()
+            watchdog.configureAndroid(appContext)
+            watchdog.setEnabled(instanceId, enabled)
+            HostActionOutcome(
+                accepted = true,
+                completed = true,
+                message = if (enabled) "已开启崩溃自动拉起看门狗" else "已关闭崩溃自动拉起看门狗",
+            )
+        } catch (ex: Exception) {
+            HostActionOutcome(
+                accepted = false,
+                errorCode = "WATCHDOG_UPDATE_FAILED",
+                message = ex.message ?: "更新崩溃看门狗状态失败",
+            )
         }
     }
 

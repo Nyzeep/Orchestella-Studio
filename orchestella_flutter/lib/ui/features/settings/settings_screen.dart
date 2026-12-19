@@ -35,6 +35,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _feedback;
   bool _feedbackError = false;
   bool _themeBannerFocused = false;
+  ServerPowerStatusData? _powerStatus;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPowerStatus();
+  }
+
+  Future<void> _loadPowerStatus() async {
+    try {
+      final status = await widget.viewModel.getServerPowerStatus();
+      if (mounted) {
+        setState(() => _powerStatus = status);
+      }
+    } catch (_) {
+      // Optional on legacy fakes; leave null cleanly.
+    }
+  }
 
   void _showFeedback(String message, {bool isError = false}) {
     if (!mounted) return;
@@ -341,6 +359,63 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ],
                           ),
                         );
+                        final powerStatus = _powerStatus;
+                        final serverBase = OpticalSurfaceCard(
+                          key: const ValueKey('settings_server_base_card'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          hasBackdropArtwork: theme.hasWallpaper,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _GroupTitle(label: '服务器底座状态'),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 6,
+                                ),
+                                child: Text(
+                                  powerStatus == null
+                                      ? '正在读取 WakeLock / WifiLock 与电池豁免状态…'
+                                      : '电池优化：${powerStatus.isIgnoringBatteryOptimizations ? '已豁免' : '受系统限制'} · '
+                                            'WakeLock：${powerStatus.wakeLockHeld ? '持有中' : '未持有'} · '
+                                            'WifiLock：${powerStatus.wifiLockHeld ? '持有中' : '未持有'}\n'
+                                            '活跃租约（${powerStatus.activeLeaseCount}）：'
+                                            '${powerStatus.activeLeaseSummary.isEmpty ? '无' : powerStatus.activeLeaseSummary}',
+                                  key: const ValueKey('settings_hub_power_summary'),
+                                  style: Theme.of(context).textTheme.bodySmall
+                                      ?.copyWith(
+                                        color: OpticalSurfaceCard.inkOnCard(
+                                          context,
+                                          theme.textDim,
+                                        ),
+                                      ),
+                                ),
+                              ),
+                              _SettingsNavTile(
+                                key: const ValueKey('settings_hub_battery_btn'),
+                                iconAsset: OrchestellaIconAssets.icSymBolt,
+                                title: '打开系统电池优化设置',
+                                subtitle: powerStatus?.isIgnoringBatteryOptimizations == true
+                                    ? '当前已加入后台白名单'
+                                    : '建议设为不受限制，保障长驻 SSH 与服务稳定',
+                                onTap: () async {
+                                  final res = await vm
+                                      .openBatteryOptimizationSettings();
+                                  _showFeedback(
+                                    res.message ?? '已打开系统电池优化设置',
+                                    isError:
+                                        res.status == CommandStatus.failed ||
+                                        res.status == CommandStatus.rejected,
+                                  );
+                                  await _loadPowerStatus();
+                                },
+                              ),
+                            ],
+                          ),
+                        );
                         final scale =
                             MediaQuery.textScalerOf(context).scale(14) / 14;
                         if (box.maxWidth < 720 * scale) {
@@ -353,6 +428,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               connections,
                               backup,
                               about,
+                              serverBase,
                             ],
                           );
                         }
@@ -370,7 +446,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     spacing: 16,
                                     crossAxisAlignment:
                                         CrossAxisAlignment.stretch,
-                                    children: [system, connections],
+                                    children: [system, connections, serverBase],
                                   ),
                                 ),
                                 Expanded(

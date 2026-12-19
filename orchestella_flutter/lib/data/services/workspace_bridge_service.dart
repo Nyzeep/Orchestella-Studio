@@ -137,6 +137,23 @@ abstract class WorkspaceBridgeService {
 
   Future<CommandResult> exportLogs(String kind, String? instanceId);
 
+  // --- Server Base: Power, Battery Optimization, Boot Auto-Start & Watchdog ---
+  Future<ServerPowerStatusData> getServerPowerStatus();
+
+  Future<CommandResult> openBatteryOptimizationSettings();
+
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId);
+
+  Future<CommandResult> setInstanceBootAutoStart(
+    String instanceId,
+    bool enabled,
+  );
+
+  Future<CommandResult> setInstanceCrashWatchdog(
+    String instanceId,
+    bool enabled,
+  );
+
   void attachCallbacks({
     required void Function(WorkspaceSnapshot snapshot) onSnapshot,
     required void Function(CommandResult result) onCommandEvent,
@@ -468,6 +485,38 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
         requestId: 'logs:export:$kind',
         action: () => _hostApi.exportLogs(kind, instanceId),
       );
+
+  @override
+  Future<ServerPowerStatusData> getServerPowerStatus() =>
+      _hostApi.getServerPowerStatus();
+
+  @override
+  Future<CommandResult> openBatteryOptimizationSettings() => _guardCommand(
+    requestId: 'server:open_battery_settings',
+    action: _hostApi.openBatteryOptimizationSettings,
+  );
+
+  @override
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId) =>
+      _hostApi.getWatchdogStatus(instanceId);
+
+  @override
+  Future<CommandResult> setInstanceBootAutoStart(
+    String instanceId,
+    bool enabled,
+  ) => _guardCommand(
+    requestId: 'server:boot_auto:$instanceId:$enabled',
+    action: () => _hostApi.setInstanceBootAutoStart(instanceId, enabled),
+  );
+
+  @override
+  Future<CommandResult> setInstanceCrashWatchdog(
+    String instanceId,
+    bool enabled,
+  ) => _guardCommand(
+    requestId: 'server:watchdog:$instanceId:$enabled',
+    action: () => _hostApi.setInstanceCrashWatchdog(instanceId, enabled),
+  );
 
   Future<CommandResult> _guardCommand({
     required String requestId,

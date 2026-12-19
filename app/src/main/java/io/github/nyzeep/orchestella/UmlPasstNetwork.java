@@ -86,8 +86,6 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private static final long FORCE_AFTER_MS = 250L;
     private static final long CLOSE_TIMEOUT_MS = 1_500L;
     private static final long READINESS_JOIN_TIMEOUT_MS = 500L;
-    private static final int DEFAULT_CONNECTION_LIMIT = 12;
-    private static final int TCP_IDLE_TIMEOUT_MS = 60_000;
     private static final Set<Integer> RESERVED_RELAY_PORTS = ConcurrentHashMap.newKeySet();
 
     private static final class Attempt {
@@ -124,8 +122,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private final Map<String, LoopbackEndpointRegistry.EndpointLease> ownedEndpoints =
             new LinkedHashMap<>();
     private final SecureRandom random = new SecureRandom();
-    private final SocketPortForwarder forwarding = new SocketPortForwarder(
-            this::connectGuest, DEFAULT_CONNECTION_LIMIT, TCP_IDLE_TIMEOUT_MS);
+    private final NetworkLimitPolicy limitPolicy;
+    private final SocketPortForwarder forwarding;
     private volatile Status status = Status.WAITING_FOR_SHELL;
     private String executable;
     private HostRoute route;
@@ -154,6 +152,15 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             String token, ParcelFileDescriptor guestSocket,
             LoopbackEndpointRegistry endpointRegistry,
             boolean allowHostLoopbackForGpu) {
+        this(context, runtimeDir, instanceId, generation, token, guestSocket, endpointRegistry,
+                allowHostLoopbackForGpu, NetworkLimitPolicy.defaults());
+    }
+
+    UmlPasstNetwork(Context context, Path runtimeDir, String instanceId, String generation,
+            String token, ParcelFileDescriptor guestSocket,
+            LoopbackEndpointRegistry endpointRegistry,
+            boolean allowHostLoopbackForGpu,
+            NetworkLimitPolicy limitPolicy) {
         this(
                 runtimeDir,
                 context.getFilesDir().toPath().resolve("network"),
@@ -166,7 +173,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 androidPasstLauncher(),
                 new AndroidRouteMonitor(context.getSystemService(ConnectivityManager.class)),
                 endpointRegistry,
-                allowHostLoopbackForGpu);
+                allowHostLoopbackForGpu,
+                limitPolicy);
     }
 
     UmlPasstNetwork(
@@ -213,6 +221,25 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             RouteMonitor routeMonitor,
             LoopbackEndpointRegistry endpointRegistry,
             boolean allowHostLoopbackForGpu) {
+        this(runtimeDir, networkStoreRoot, instanceId, generation, token, executableSupplier,
+                guestFd, guestSocketCloser, passtLauncher, routeMonitor, endpointRegistry,
+                allowHostLoopbackForGpu, NetworkLimitPolicy.defaults());
+    }
+
+    UmlPasstNetwork(
+            Path runtimeDir,
+            Path networkStoreRoot,
+            String instanceId,
+            String generation,
+            String token,
+            ExecutableSupplier executableSupplier,
+            int guestFd,
+            Closeable guestSocketCloser,
+            PasstLauncher passtLauncher,
+            RouteMonitor routeMonitor,
+            LoopbackEndpointRegistry endpointRegistry,
+            boolean allowHostLoopbackForGpu,
+            NetworkLimitPolicy limitPolicy) {
         this.runtimeDir = Objects.requireNonNull(runtimeDir, "runtimeDir");
         this.store = new FilePortForwardingStore(Objects.requireNonNull(networkStoreRoot, "networkStoreRoot"));
         this.instanceId = Objects.requireNonNull(instanceId, "instanceId");
@@ -225,6 +252,14 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         this.routeMonitor = Objects.requireNonNull(routeMonitor, "routeMonitor");
         this.endpointRegistry = Objects.requireNonNull(endpointRegistry, "endpointRegistry");
         this.allowHostLoopbackForGpu = allowHostLoopbackForGpu;
+        this.limitPolicy = limitPolicy != null ? limitPolicy : NetworkLimitPolicy.defaults();
+        this.forwarding = new SocketPortForwarder(
+                this::connectGuest,
+                this::connectUdpGuest,
+                this.limitPolicy.umlMaxConnections(),
+                this.limitPolicy.umlTcpIdleTimeoutMs(),
+                SocketPortForwarder.DEFAULT_UDP_IDLE_TIMEOUT_MS,
+                io.github.nyzeep.orchestella.runtime.network.PortForwardingObserver.NOOP);
     }
 
     void restoreBeforePublish() {
@@ -537,7 +572,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         args.add("none");
         args.add("-P");
         args.add(pidFile.toAbsolutePath().toString());
-        return args.toArray(String[]::new);
+        return args.toArray(new String[0]);
     }
 
     private void confirmReadiness(Attempt candidate, Path pidFile) {
@@ -594,7 +629,18 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     private Socket connectGuest(PortForwardingRule rule) throws IOException {
-        return connectAuthenticatedGuest(rule.guestPort(), false);
+        return connectAuthenticatedGuest("F1", rule.guestPort(), false);
+    }
+
+    private SocketPortForwarder.UdpRelaySession connectUdpGuest(PortForwardingRule rule) throws IOException {
+        Socket socket = connectAuthenticatedGuest("U1", rule.guestPort(), false);
+        try {
+            socket.setSoTimeout(0);
+            return SocketPortForwarder.wrapUdpStream(socket);
+        } catch (IOException | RuntimeException failure) {
+            closeQuietly(socket);
+            throw failure;
+        }
     }
 
     /**
@@ -606,10 +652,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         if (guestPort <= 0 || guestPort > 65535 || guestPort == UmlNetworkProfile.GUEST_RELAY_PORT) {
             throw new IllegalArgumentException("invalid UML guest loopback port: " + guestPort);
         }
-        return connectAuthenticatedGuest(guestPort, true);
+        return connectAuthenticatedGuest("F1", guestPort, true);
     }
 
-    private Socket connectAuthenticatedGuest(int guestPort, boolean lowLatencyStream)
+    private Socket connectAuthenticatedGuest(String commandPrefix, int guestPort, boolean lowLatencyStream)
             throws IOException {
         final Attempt active;
         synchronized (lock) {
@@ -618,7 +664,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             }
             active = attempt;
         }
-        Socket connection = authenticate(active.relayPort, guestPort);
+        Socket connection = authenticate(active.relayPort, commandPrefix, guestPort);
         boolean handedOff = false;
         try {
             if (lowLatencyStream) {
@@ -640,6 +686,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     private Socket authenticate(int port, Integer guestPort) throws IOException {
+        return authenticate(port, "F1", guestPort);
+    }
+
+    private Socket authenticate(int port, String commandPrefix, Integer guestPort) throws IOException {
         byte[] nonce = new byte[32];
         random.nextBytes(nonce);
         String challenge = StorageContract.bytesToHex(nonce);
@@ -658,8 +708,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 throw new IOException("guest forwarding relay did not authenticate");
             }
             if (guestPort != null) {
-                String proof = digest("F1:" + response[2] + ":" + guestPort + ":" + token);
-                output.write(("F1 " + guestPort + " " + proof + "\n").getBytes(StandardCharsets.US_ASCII));
+                String proof = digest(commandPrefix + ":" + response[2] + ":" + guestPort + ":" + token);
+                output.write((commandPrefix + " " + guestPort + " " + proof + "\n")
+                        .getBytes(StandardCharsets.US_ASCII));
                 output.flush();
                 if (!"OK".equals(readLine(socket, authDeadline))) {
                     throw new IOException("guest forwarding relay declined");
@@ -740,6 +791,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private void finishClose() {
         loopbackReadyListener = null;
         forwarding.close();
+        ServerLeaseRegistry.getInstance().unregisterLanForwardingForInstance(instanceId);
         for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
             endpointRegistry.release(lease);
         }
@@ -756,8 +808,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     @Override
     public boolean supportsRule(PortForwardingRule rule) {
-        return rule.protocol() == Protocol.TCP && LOOPBACK.equals(rule.bindAddress())
-                && !PortForwardingRule.isReservedHostPort(rule.hostPort())
+        return PortForwardingEngine.Live.supportsControlledTcpUdp(rule)
                 && !UmlNetworkProfile.isInternalRelayPort(rule.guestPort());
     }
 
@@ -797,7 +848,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             throws IOException {
         LoopbackEndpointRegistry.EndpointLease existing = ownedEndpoints.get(target.id());
         LoopbackEndpointRegistry.EndpointLease acquired = endpointRegistry.acquire(
-                target.bindAddress(), target.hostPort(), instanceId, generation, target.id());
+                target.protocol(), target.bindAddress(), target.hostPort(), instanceId, generation, target.id());
         try {
             if (previous != null) {
                 forwarding.replaceRule(previous, target);
@@ -811,6 +862,12 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             throw failure;
         }
         ownedEndpoints.put(target.id(), acquired);
+        if (previous != null && previous.isLanExposed() && !target.isLanExposed()) {
+            ServerLeaseRegistry.getInstance().unregisterLanForwarding(previous.id());
+        }
+        if (target.isLanExposed()) {
+            ServerLeaseRegistry.getInstance().registerLanForwarding(target.id(), instanceId);
+        }
         if (existing != null && existing != acquired) {
             endpointRegistry.release(existing);
         }
@@ -820,8 +877,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     public void removeRule(PortForwardingRule rule) throws IOException {
         synchronized (lock) {
             forwarding.removeRule(rule);
+            ServerLeaseRegistry.getInstance().unregisterLanForwarding(rule.id());
             LoopbackEndpointRegistry.EndpointLease lease = ownedEndpoints.get(rule.id());
             if (lease != null
+                    && lease.protocol() == rule.protocol()
                     && lease.hostPort() == rule.hostPort()
                     && Objects.equals(lease.bindAddress(), rule.bindAddress())) {
                 ownedEndpoints.remove(rule.id());

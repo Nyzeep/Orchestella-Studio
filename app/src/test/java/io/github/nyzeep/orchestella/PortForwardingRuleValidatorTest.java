@@ -114,5 +114,25 @@ public final class PortForwardingRuleValidatorTest {
                 PortForwardingRuleValidator.validateRule("3000", "5000", Protocol.TCP, existing);
         assertFalse(conflict.isValid());
         assertEquals(PortForwardingRuleValidator.ValidationStatus.CONFLICT_HOST_PORT, conflict.getStatus());
+
+        // Unconfirmed 0.0.0.0 rejected; confirmed 0.0.0.0 accepted; non-standard bind rejected
+        PortForwardingRuleValidator.Result unconfirmedLan = PortForwardingRuleValidator.validateRule(
+                "8080", "80", Protocol.UDP, "0.0.0.0", false, existing);
+        assertFalse(unconfirmedLan.isValid());
+        assertEquals(PortForwardingRuleValidator.ValidationStatus.LAN_EXPOSURE_UNCONFIRMED, unconfirmedLan.getStatus());
+
+        PortForwardingRuleValidator.Result confirmedLanUdp = PortForwardingRuleValidator.validateRule(
+                "3000", "3000", Protocol.UDP, "0.0.0.0", true, existing);
+        assertTrue(confirmedLanUdp.isValid());
+
+        PortForwardingRuleValidator.Result overlappingLanTcp = PortForwardingRuleValidator.validateRule(
+                "3000", "3000", Protocol.TCP, "0.0.0.0", true, existing);
+        assertFalse(overlappingLanTcp.isValid());
+        assertEquals(PortForwardingRuleValidator.ValidationStatus.CONFLICT_HOST_PORT, overlappingLanTcp.getStatus());
+
+        PortForwardingRuleValidator.Result customBind = PortForwardingRuleValidator.validateRule(
+                "8080", "80", Protocol.TCP, "192.168.1.2", true, existing);
+        assertFalse(customBind.isValid());
+        assertEquals(PortForwardingRuleValidator.ValidationStatus.INVALID_BIND_ADDRESS, customBind.getStatus());
     }
 }

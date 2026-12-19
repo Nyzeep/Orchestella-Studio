@@ -333,13 +333,18 @@ public final class NetworkGatewayDaemonTest {
         assertTrue(yaml.contains("gatewayIP: 192.168.127.1"));
         assertFalse(yaml.contains("services: \"tcp:"));
     }
-    @Test public void unsupportedAndReservedRulesNeverExpandListeningSurface() throws Exception {
+    @Test public void controlledUdpAndConfirmedLanRulesEmitGvproxyForwardsAndKeepReservedBlocked() throws Exception {
         String yaml = NetworkGatewayDaemon.configuration(24101, "/data/private/api.sock", List.of(
-                rule("udp", Protocol.UDP, 2222, 22, false), rule("lan", Protocol.TCP, 3333, 22, true),
-                rule("compiler", Protocol.TCP, 3632, 22, false), rule("submitter", Protocol.TCP, 3633, 22, false)));
-        assertTrue(yaml.contains("forwards: {}"));
-        assertFalse(yaml.contains("3333"));
-        assertFalse(yaml.contains("0.0.0.0"));
+                rule("udp", Protocol.UDP, 2222, 22, false),
+                rule("lan-tcp", Protocol.TCP, 3333, 22, true),
+                rule("lan-udp", Protocol.UDP, 3333, 5353, true),
+                rule("compiler", Protocol.TCP, 3632, 22, false),
+                rule("submitter", Protocol.TCP, 3633, 22, false)));
+        assertTrue(yaml.contains("    \"udp:127.0.0.1:2222\": \"192.168.127.15:22\""));
+        assertTrue(yaml.contains("    \"0.0.0.0:3333\": \"192.168.127.15:22\""));
+        assertTrue(yaml.contains("    \"udp:0.0.0.0:3333\": \"192.168.127.15:5353\""));
+        assertFalse(yaml.contains("3632"));
+        assertFalse(yaml.contains("3633"));
     }
     @Test public void conflictingOrInjectedConfigurationIsRejected() {
         reject(() -> NetworkGatewayDaemon.configuration(24101, "/data/private/api.sock",
@@ -385,18 +390,44 @@ public final class NetworkGatewayDaemonTest {
         assertFalse(engine.isApplied(rule));
         assertTrue("unconfirmed API addition must be rolled back", api.mappings.isEmpty());
     }
-    @Test public void unsafeRuleNeverReachesApi() {
+    @Test public void controlledUdpAndConfirmedLanReachApiWhileReservedAndNonStandardRulesStayBlocked() throws Exception {
         FakeApi api = new FakeApi();
-        NetworkGatewayDaemon.ForwardingEngine engine = new NetworkGatewayDaemon.ForwardingEngine(api, () -> true);
-        reject(() -> engine.addRule(rule("lan", Protocol.TCP, 2222, 22, true)));
-        reject(() -> engine.addRule(rule("udp", Protocol.UDP, 2222, 22, false)));
-        reject(() -> engine.addRule(rule("compiler", Protocol.TCP, 3632, 22, false)));
-        reject(() -> engine.addRule(rule("submitter", Protocol.TCP, 3633, 22, false)));
-        assertEquals(0, api.calls);
+        NetworkGatewayDaemon.ForwardingEngine engine = new NetworkGatewayDaemon.ForwardingEngine("gw-inst", api, () -> true);
+        ServerLeaseRegistry.getInstance().clear();
+        try {
+            PortForwardingRule lanTcp = rule("lan", Protocol.TCP, 2222, 22, true);
+            PortForwardingRule udpLoop = rule("udp", Protocol.UDP, 2222, 5353, false);
+            engine.addRule(lanTcp);
+            engine.addRule(udpLoop);
+            assertTrue(engine.isApplied(lanTcp));
+            assertTrue(engine.isApplied(udpLoop));
+            assertEquals("192.168.127.15:22", api.mappings.get("0.0.0.0:2222"));
+            assertEquals("192.168.127.15:5353", api.mappings.get("udp:127.0.0.1:2222"));
+            assertTrue(ServerLeaseRegistry.getInstance().hasNetworkServingLease());
+            engine.removeRule(lanTcp);
+            assertFalse(ServerLeaseRegistry.getInstance().hasNetworkServingLease());
+
+            int beforeCalls = api.calls;
+            reject(() -> engine.addRule(rule("compiler", Protocol.TCP, 3632, 22, false)));
+            reject(() -> engine.addRule(rule("submitter", Protocol.TCP, 3633, 22, false)));
+            PortForwardingRule customIp = PortForwardingRule.builder()
+                    .id("custom").protocol(Protocol.TCP).hostPort(4040).guestPort(80)
+                    .bindAddress("192.168.1.10").allowLanExposure(true).build();
+            reject(() -> engine.addRule(customIp));
+            assertEquals(beforeCalls, api.calls);
+        } finally {
+            ServerLeaseRegistry.getInstance().clear();
+        }
     }
-    @Test public void unknownProtocolHostAndOversizedResponsesFailClosed() {
-        for (String invalid : List.of("{}", "[{\"local\":\"127.0.0.1:2222\",\"remote\":\"192.168.127.15:22\",\"protocol\":\"udp\"}]",
-                "[{\"local\":\"0.0.0.0:2222\",\"remote\":\"192.168.127.15:22\",\"protocol\":\"tcp\"}]",
+    @Test public void unknownProtocolHostAndOversizedResponsesFailClosed() throws Exception {
+        Map<String, String> validBoth = NetworkGatewayDaemon.parseForwards(
+                "[{\"local\":\"127.0.0.1:2222\",\"remote\":\"192.168.127.15:22\",\"protocol\":\"udp\"},"
+                        + "{\"local\":\"0.0.0.0:2222\",\"remote\":\"192.168.127.15:22\",\"protocol\":\"tcp\"}]");
+        assertEquals("192.168.127.15:22", validBoth.get("udp:127.0.0.1:2222"));
+        assertEquals("192.168.127.15:22", validBoth.get("0.0.0.0:2222"));
+
+        for (String invalid : List.of("{}", "[{\"local\":\"127.0.0.1:2222\",\"remote\":\"192.168.127.15:22\",\"protocol\":\"sctp\"}]",
+                "[{\"local\":\"192.168.1.10:2222\",\"remote\":\"192.168.127.15:22\",\"protocol\":\"tcp\"}]",
                 "[{\"local\":\"127.0.0.1:2222\",\"remote\":\"127.0.0.1:22\",\"protocol\":\"tcp\"}]",
                 "[" + " ".repeat(33 * 1024) + "]")) {
             reject(() -> NetworkGatewayDaemon.parseForwards(invalid));
@@ -569,20 +600,24 @@ public final class NetworkGatewayDaemonTest {
                 StringBuilder json = new StringBuilder("[");
                 for (Map.Entry<String, String> entry : mappings.entrySet()) {
                     if (json.length() > 1) json.append(',');
-                    json.append("{\"local\":\"").append(entry.getKey()).append("\",\"remote\":\"")
-                        .append(entry.getValue()).append("\",\"protocol\":\"tcp\"}");
+                    boolean isUdp = entry.getKey().startsWith("udp:");
+                    String localAddrPort = isUdp ? entry.getKey().substring(4) : entry.getKey();
+                    json.append("{\"local\":\"").append(localAddrPort).append("\",\"remote\":\"")
+                        .append(entry.getValue()).append("\",\"protocol\":\"")
+                        .append(isUdp ? "udp" : "tcp").append("\"}");
                 }
                 return json.append(']').toString();
             }
             assertEquals("POST", method);
-            assertTrue(body.contains("\"protocol\":\"tcp\""));
+            String proto = body.contains("\"protocol\":\"udp\"") ? "udp" : "tcp";
             String local = body.split("\"local\":\"")[1].split("\"")[0];
             String remote = body.split("\"remote\":\"")[1].split("\"")[0];
+            String mapKey = "udp".equals(proto) ? "udp:" + local : local;
             if (endpoint.equals("/services/forwarder/expose")) {
                 if (failExpose) throw new IOException("synthetic bind conflict");
                 exposes++;
-                mappings.put(local, remote);
-            } else if (endpoint.equals("/services/forwarder/unexpose")) mappings.remove(local);
+                mappings.put(mapKey, remote);
+            } else if (endpoint.equals("/services/forwarder/unexpose")) mappings.remove(mapKey);
             else throw new AssertionError("unexpected API path");
             return "";
         }

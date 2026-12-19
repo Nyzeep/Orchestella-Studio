@@ -502,6 +502,25 @@ class WorkstationViewModel extends ChangeNotifier {
   Future<CommandResult> exportLogs(String kind, String? instanceId) =>
       _repository.exportLogs(kind, instanceId);
 
+  Future<ServerPowerStatusData> getServerPowerStatus() =>
+      _repository.getServerPowerStatus();
+
+  Future<CommandResult> openBatteryOptimizationSettings() =>
+      _repository.openBatteryOptimizationSettings();
+
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId) =>
+      _repository.getWatchdogStatus(instanceId);
+
+  Future<CommandResult> setInstanceBootAutoStart(
+    String instanceId,
+    bool enabled,
+  ) => _repository.setInstanceBootAutoStart(instanceId, enabled);
+
+  Future<CommandResult> setInstanceCrashWatchdog(
+    String instanceId,
+    bool enabled,
+  ) => _repository.setInstanceCrashWatchdog(instanceId, enabled);
+
   void openWizard({String? distroId}) {
     _detailSheetOpen = false;
     _themeStudioOpen = false;
@@ -631,12 +650,16 @@ class WorkstationViewModel extends ChangeNotifier {
     required int hostPort,
     required int guestPort,
     required String description,
+    String bindAddress = '127.0.0.1',
+    bool allowLanExposure = false,
   }) => _repository.addPortForward(
     instanceId: instanceId,
     protocol: protocol,
     hostPort: hostPort,
     guestPort: guestPort,
     description: description,
+    bindAddress: bindAddress,
+    allowLanExposure: allowLanExposure,
   );
 
   Future<CommandResult> togglePortForward(

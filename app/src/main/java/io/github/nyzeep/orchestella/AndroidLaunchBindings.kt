@@ -22,6 +22,10 @@ internal class AndroidLaunchBindings(
     private val settingsManager: SettingsManager,
     private val avfReadiness: () -> AvfCapabilityEvaluator.AvfReadiness?,
 ) {
+    init {
+        InstanceCrashWatchdog.getInstance().configureAndroid(context)
+    }
+
     private val filesDir get() = context.filesDir
 
     // Lane A（2026-11-13）：随行 UML face 的 Android 侧绑定。face 经装配槽的

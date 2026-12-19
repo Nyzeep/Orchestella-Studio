@@ -1,9 +1,7 @@
 package io.github.nyzeep.orchestella.terminal;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -98,6 +96,16 @@ public final class PtyMultiplexerProtocol {
         return encodeFrame(FRAME_TYPE_DATA, sessionId, data);
     }
 
+    /** Copies a slice straight into the queued frame. The caller may immediately reuse its array. */
+    public static byte[] encodeDataFrame(String sessionId, byte[] data, int offset, int length) {
+        Objects.requireNonNull(data, "data must not be null");
+        if (offset < 0 || length < 0 || length > data.length || offset > data.length - length) {
+            throw new IndexOutOfBoundsException(
+                    "Range [" + offset + ", " + offset + " + " + length + ") out of bounds for length " + data.length);
+        }
+        return encodeFrame(FRAME_TYPE_DATA, sessionId, data, offset, length);
+    }
+
     /**
      * Encodes a text payload for a specific session.
      */
@@ -127,30 +135,20 @@ public final class PtyMultiplexerProtocol {
      * Low-level frame encoder.
      */
     public static byte[] encodeFrame(byte type, String sessionId, byte[] payload) {
+        return encodeFrame(type, sessionId, payload, 0, payload == null ? 0 : payload.length);
+    }
+
+    private static byte[] encodeFrame(byte type, String sessionId, byte[] payload, int offset, int length) {
         Objects.requireNonNull(sessionId, "sessionId must not be null");
         byte[] sessionBytes = sessionId.getBytes(StandardCharsets.UTF_8);
         if (sessionBytes.length > 0xFFFF) {
             throw new IllegalArgumentException("Session ID too long (max 65535 bytes)");
         }
-        int payloadLen = payload != null ? payload.length : 0;
-
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(2 + 1 + 2 + sessionBytes.length + 4 + payloadLen);
-        DataOutputStream dos = new DataOutputStream(baos);
-        try {
-            dos.writeByte(MAGIC_0);
-            dos.writeByte(MAGIC_1);
-            dos.writeByte(type);
-            dos.writeShort(sessionBytes.length);
-            dos.write(sessionBytes);
-            dos.writeInt(payloadLen);
-            if (payloadLen > 0) {
-                dos.write(payload, 0, payloadLen);
-            }
-            dos.flush();
-            return baos.toByteArray();
-        } catch (IOException e) {
-            throw new RuntimeException("Unexpected serialization failure", e);
-        }
+        ByteBuffer frame = ByteBuffer.allocate(9 + sessionBytes.length + length);
+        frame.put(MAGIC_0).put(MAGIC_1).put(type);
+        frame.putShort((short) sessionBytes.length).put(sessionBytes).putInt(length);
+        if (length > 0) frame.put(payload, offset, length);
+        return frame.array();
     }
 
     /**

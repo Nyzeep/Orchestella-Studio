@@ -29,6 +29,8 @@ final class InstanceMetadataCodec {
     private static final String KEY_EXECUTION_STRATEGY = "execution.strategy";
     private static final String KEY_ROOT_VOLUME_FORMAT = "storage.rootVolumeFormat";
     private static final String KEY_KERNEL_PROFILE = "execution.kernelProfile";
+    static final String KEY_BOOT_AUTO_START = "lifecycle.bootAutoStart";
+    static final String KEY_CRASH_WATCHDOG_ENABLED = "lifecycle.crashWatchdogEnabled";
     private static final int CURRENT_METADATA_SCHEMA_VERSION = 1;
     /**
      * Keys this codec understands. Everything else is preserved verbatim on
@@ -63,6 +65,8 @@ final class InstanceMetadataCodec {
             KEY_EXECUTION_STRATEGY,
             KEY_ROOT_VOLUME_FORMAT,
             KEY_KERNEL_PROFILE,
+            KEY_BOOT_AUTO_START,
+            KEY_CRASH_WATCHDOG_ENABLED,
             KEY_PROVISIONING_MARKER_VERSION,
             KEY_PROVISIONING_ROOTFS_SHA256,
             KEY_PROVISIONING_RECORDED_AT);
@@ -138,6 +142,8 @@ final class InstanceMetadataCodec {
         if (instance.kernelProfile() != null) {
             properties.setProperty(KEY_KERNEL_PROFILE, instance.kernelProfile());
         }
+        properties.setProperty(KEY_BOOT_AUTO_START, Boolean.toString(instance.bootAutoStart()));
+        properties.setProperty(KEY_CRASH_WATCHDOG_ENABLED, Boolean.toString(instance.crashWatchdogEnabled()));
         for (Map.Entry<String, String> entry : instance.unknownMetadata().entrySet()) {
             if (!KNOWN_METADATA_KEYS.contains(entry.getKey())) {
                 properties.setProperty(entry.getKey(), entry.getValue());
@@ -254,6 +260,8 @@ final class InstanceMetadataCodec {
                 throw new IllegalArgumentException("blank kernel profile declaration");
             }
             String kernelProfile = rawKernelProfile != null ? rawKernelProfile.trim() : null;
+            boolean bootAutoStart = parseOptionalBoolean(properties, KEY_BOOT_AUTO_START, false);
+            boolean crashWatchdogEnabled = parseOptionalBoolean(properties, KEY_CRASH_WATCHDOG_ENABLED, false);
 
             Map<String, String> unknownMetadata = new TreeMap<>();
             for (String name : properties.stringPropertyNames()) {
@@ -280,10 +288,27 @@ final class InstanceMetadataCodec {
                     provisioningEvidence,
                     executionIdentity,
                     kernelProfile,
+                    bootAutoStart,
+                    crashWatchdogEnabled,
                     unknownMetadata);
         } catch (IllegalArgumentException malformed) {
             throw new InvalidMetadataException(malformed);
         }
+    }
+
+    private static boolean parseOptionalBoolean(
+            Properties properties, String key, boolean defaultValue) {
+        String raw = properties.getProperty(key);
+        if (raw == null) {
+            return defaultValue;
+        }
+        if ("true".equals(raw)) {
+            return true;
+        }
+        if ("false".equals(raw)) {
+            return false;
+        }
+        throw new IllegalArgumentException("invalid boolean metadata field: " + key);
     }
 
     private static String required(Properties properties, String name) {
