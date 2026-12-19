@@ -6,6 +6,7 @@ import static org.junit.Assert.fail;
 
 import io.github.nyzeep.orchestella.WakeLockPolicy.UmlSessionDecision;
 import org.junit.Test;
+import static org.junit.Assert.assertFalse;
 
 public final class WakeLockPolicyTest {
     private static final long TIMEOUT_MS = 2L * 60 * 60 * 1000;
@@ -139,5 +140,60 @@ public final class WakeLockPolicyTest {
         } catch (IllegalArgumentException expected) {
             // Fixed policy contract.
         }
+    }
+
+    @Test
+    public void leaseEvaluationNeverHoldsLocksWithoutActiveLeaseAndSelectsWifiLockModeBySdk() {
+        WakeLockPolicy.WakeLockDecision noLease = WakeLockPolicy.evaluate(
+                BatteryPolicy.PERFORMANCE, false, true, true, 100, true);
+        assertFalse(noLease.holdWakeLock());
+        assertFalse(noLease.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision perfNet = WakeLockPolicy.evaluate(
+                BatteryPolicy.PERFORMANCE, true, true, false, 5, false);
+        assertTrue(perfNet.holdWakeLock());
+        assertTrue(perfNet.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision balancedNet = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, true, false, 50, false);
+        assertTrue(balancedNet.holdWakeLock());
+        assertTrue(balancedNet.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision balancedCritical = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, true, true, 9, false);
+        assertFalse(balancedCritical.holdWakeLock());
+        assertFalse(balancedCritical.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision balancedCharging = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, true, false, 5, true);
+        assertTrue(balancedCharging.holdWakeLock());
+        assertTrue(balancedCharging.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision balancedVmOnlyLow = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, false, false, 14, false);
+        assertFalse(balancedVmOnlyLow.holdWakeLock());
+        assertFalse(balancedVmOnlyLow.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision recoveryPowerSave = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, false, false, 50, false, true, true, true);
+        assertTrue(recoveryPowerSave.holdWakeLock());
+        assertFalse(recoveryPowerSave.holdWifiLock());
+        assertEquals("balanced_watchdog_recovery", recoveryPowerSave.reason());
+
+        WakeLockPolicy.WakeLockDecision recoveryLowBattery = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, false, false, 12, false, true, false, true);
+        assertTrue(recoveryLowBattery.holdWakeLock());
+        assertFalse(recoveryLowBattery.holdWifiLock());
+
+        WakeLockPolicy.WakeLockDecision recoveryCriticalBattery = WakeLockPolicy.evaluate(
+                BatteryPolicy.BALANCED, true, false, false, 9, false, true, true, true);
+        assertFalse(recoveryCriticalBattery.holdWakeLock());
+        assertFalse(recoveryCriticalBattery.holdWifiLock());
+        assertEquals("critical_low_battery", recoveryCriticalBattery.reason());
+
+        assertEquals(WakeLockPolicy.WIFI_MODE_FULL_HIGH_PERF, WakeLockPolicy.chooseWifiLockMode(26, true));
+        assertEquals(WakeLockPolicy.WIFI_MODE_FULL_HIGH_PERF, WakeLockPolicy.chooseWifiLockMode(28, true));
+        assertEquals(WakeLockPolicy.WIFI_MODE_FULL_LOW_LATENCY, WakeLockPolicy.chooseWifiLockMode(29, true));
+        assertEquals(WakeLockPolicy.WIFI_MODE_FULL_HIGH_PERF, WakeLockPolicy.chooseWifiLockMode(29, false));
     }
 }

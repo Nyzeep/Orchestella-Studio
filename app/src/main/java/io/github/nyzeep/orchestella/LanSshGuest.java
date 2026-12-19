@@ -104,13 +104,28 @@ final class LanSshGuest implements Closeable {
         if (!"PREPARED".equals(awaitEvent())) throw new IOException("独立终端握手失败");
         // Only the fixed APK asset and validated, strictly alphanumeric fields
         // are sent to this guest shell. No user-provided script or key options.
-        send("set -- " + access.account + " " + access.encodedKey + " " + address + " "
-                + rule.guestPort() + " " + marker + "\n" + script.replace("\r\n", "\n") + "\n");
+        String argsHeader = buildLaunchArgs(access, address, rule.guestPort(), marker);
+        send(argsHeader + "\n" + script.replace("\r\n", "\n") + "\n");
         String event = awaitEvent();
         if (!event.matches("HOST:SHA256:[a-zA-Z0-9+/]{43}")) {
             throw new IOException("实例未返回有效的 SSH 主机指纹");
         }
         hostFingerprint = event.substring(5);
+    }
+
+    static String buildLaunchArgs(
+            LanSshPolicy.Access access, String address, int guestPort, String marker) {
+        String base = "set -- " + access.account + " " + access.encodedKey + " "
+                + address + " " + guestPort + " " + marker;
+        long idleSec = Math.max(
+                LanSshPolicy.MIN_IDLE_TIMEOUT_MS / 1000L,
+                Math.min(LanSshPolicy.MAX_IDLE_TIMEOUT_MS / 1000L, access.idleTimeoutMs / 1000L));
+        boolean customIdle = idleSec != (LanSshPolicy.DEFAULT_IDLE_TIMEOUT_MS / 1000L);
+        if (access.allowTcpForwarding && !access.permitOpenTargets.isEmpty()) {
+            String withFwd = base + " yes " + String.join(",", access.permitOpenTargets);
+            return customIdle ? (withFwd + " " + idleSec) : withFwd;
+        }
+        return customIdle ? (base + " " + idleSec) : base;
     }
 
     private void send(String content) throws IOException {
@@ -147,6 +162,7 @@ final class LanSshGuest implements Closeable {
                 case "policy" -> "无法确认账号权限，请检查实例的 sudo 配置";
                 case "key" -> "实例拒绝该 Ed25519 公钥，请检查 .pub 文件";
                 case "config" -> "实例的 OpenSSH 配置检查失败，请检查版本和 /run/sshd";
+                case "request" -> "SSH 启动参数校验未通过，请检查端口与转发目标";
                 default -> "实例 SSH 会话未启动，请检查网络、端口和 OpenSSH 服务";
             });
         }

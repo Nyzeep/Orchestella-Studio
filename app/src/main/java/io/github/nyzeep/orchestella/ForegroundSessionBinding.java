@@ -118,6 +118,15 @@ public final class ForegroundSessionBinding {
         return null;
     }
 
+    public synchronized BatteryPolicy effectiveBatteryPolicy() {
+        for (Lease lease : leases.values()) {
+            if (lease.batteryPolicy() == BatteryPolicy.PERFORMANCE) {
+                return BatteryPolicy.PERFORMANCE;
+            }
+        }
+        return BatteryPolicy.BALANCED;
+    }
+
     public synchronized List<String> activeInstanceIds() {
         return Collections.unmodifiableList(new ArrayList<>(leases.keySet()));
     }

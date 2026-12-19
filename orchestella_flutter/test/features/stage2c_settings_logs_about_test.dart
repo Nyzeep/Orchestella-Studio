@@ -1,10 +1,30 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 
 import '../helpers/workspace_finder.dart';
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
+
+class _DelayedWatchdogBridge extends FakeWorkspaceBridgeService {
+  _DelayedWatchdogBridge()
+    : super(initialSnapshot: buildSampleSnapshot(reduceMotion: true));
+
+  final debian = Completer<WatchdogStatusData>();
+  int debianRequests = 0;
+
+  @override
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId) {
+    if (instanceId == 'inst-debian') {
+      debianRequests++;
+      return debian.future;
+    }
+    return super.getWatchdogStatus(instanceId);
+  }
+}
 
 void main() {
   setUpAll(() async {
@@ -202,6 +222,117 @@ void main() {
           find.byKey(const ValueKey('shell_settings_screen')),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets('a late watchdog reply cannot switch the edited instance', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(540, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final bridge = _DelayedWatchdogBridge();
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(workspaceTarget('dock_item_config'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('settings_nav_system')));
+      await tester.pumpAndSettle();
+      for (final id in ['inst-debian', 'inst-ubuntu']) {
+        final instance = find.byKey(ValueKey('settings_auto_inst_$id'));
+        await tester.ensureVisible(instance);
+        await tester.pumpAndSettle();
+        await tester.tap(instance);
+        await tester.pumpAndSettle();
+      }
+      expect(bridge.debianRequests, 1);
+      bridge.debian.complete(bridge.watchdogStatuses['inst-debian']!);
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(
+        const ValueKey('settings_switch_instance_boot_auto'),
+      );
+      await tester.ensureVisible(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(bridge.watchdogStatuses['inst-ubuntu']!.bootAutoStart, isTrue);
+      expect(bridge.watchdogStatuses['inst-debian']!.bootAutoStart, isFalse);
+      expect(bridge.appSettings.bootAutoStart, isFalse);
+    });
+
+    testWidgets(
+      'displays battery exemption status, WakeLock/WifiLock state, and per-instance boot/watchdog toggles',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final bridge = FakeWorkspaceBridgeService(
+          initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+        );
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+
+        await tester.tap(workspaceTarget('dock_item_config'));
+        await tester.pumpAndSettle();
+
+        // Settings hub shows power status summary & battery settings action
+        await tester.drag(
+          find.byKey(const ValueKey('settings_hub_scroll_view')),
+          const Offset(0, -650),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('settings_hub_power_summary')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings_hub_battery_btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.openBatterySettingsCalls, 1);
+
+        // System sub-page shows detailed WakeLock/WifiLock & per-instance automation
+        await tester.drag(
+          find.byKey(const ValueKey('settings_hub_scroll_view')),
+          const Offset(0, 650),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('settings_nav_system')));
+        await tester.pumpAndSettle();
+
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('settings_battery_exemption_btn')),
+        );
+        expect(
+          find.byKey(const ValueKey('settings_wakelock_status')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('settings_wifilock_status')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings_battery_exemption_btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.openBatterySettingsCalls, 2);
+
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('settings_switch_instance_boot_auto')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings_switch_instance_boot_auto')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.watchdogStatuses['inst-ubuntu']!.bootAutoStart, isTrue);
+
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('settings_switch_instance_watchdog')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('settings_switch_instance_watchdog')),
+        );
+        await tester.pumpAndSettle();
+        expect(bridge.watchdogStatuses['inst-ubuntu']!.enabled, isTrue);
       },
     );
   });

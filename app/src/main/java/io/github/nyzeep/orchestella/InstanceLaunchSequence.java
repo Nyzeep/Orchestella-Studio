@@ -50,12 +50,23 @@ public final class InstanceLaunchSequence {
     public static final class ExitResult {
         private final ExitStatus status;
         private final int exitCode;
+        private final PersistentTerminalSessionPool.StopIntent stopIntent;
+
         ExitResult(ExitStatus status, int exitCode) {
+            this(status, exitCode, PersistentTerminalSessionPool.StopIntent.NONE);
+        }
+
+        ExitResult(ExitStatus status, int exitCode, PersistentTerminalSessionPool.StopIntent stopIntent) {
             this.status = status;
             this.exitCode = exitCode;
+            this.stopIntent = stopIntent != null
+                    ? stopIntent
+                    : PersistentTerminalSessionPool.StopIntent.NONE;
         }
+
         public ExitStatus status() { return status; }
         public int exitCode() { return exitCode; }
+        public PersistentTerminalSessionPool.StopIntent stopIntent() { return stopIntent; }
     }
 
     /** Public watcher seam used by MainActivity; terminal I/O remains in the single pool pump. */
@@ -85,9 +96,14 @@ public final class InstanceLaunchSequence {
             return new ExitResult(ExitStatus.STOP_UNCONFIRMED, exitCode);
         }
         final boolean[] normal = {exitCode == 0};
+        final PersistentTerminalSessionPool.StopIntent[] stopIntentBox = {
+                PersistentTerminalSessionPool.StopIntent.NONE
+        };
         boolean completed = ExecutionSessionRegistry.completeExit(instanceId, session, () -> {
-            normal[0] |= ExecutionSessionRegistry.stopIntent(instanceId, session)
-                    == PersistentTerminalSessionPool.StopIntent.FORCE;
+            PersistentTerminalSessionPool.StopIntent intent =
+                    ExecutionSessionRegistry.stopIntent(instanceId, session);
+            stopIntentBox[0] = intent;
+            normal[0] |= intent == PersistentTerminalSessionPool.StopIntent.FORCE;
             if (normal[0]) afterGuestExit(controller, instanceId);
             else controller.recordCrash(instanceId, exitCode, null, "Virtual machine exited unexpectedly");
             InstanceLaunchGuard.end(instanceId, generation);
@@ -97,7 +113,7 @@ public final class InstanceLaunchSequence {
         if (completed) onConfirmedExit.run();
         else cancelStageTrace(session);
         return new ExitResult(!completed ? ExitStatus.STALE
-                : normal[0] ? ExitStatus.NORMAL : ExitStatus.CRASHED, exitCode);
+                : normal[0] ? ExitStatus.NORMAL : ExitStatus.CRASHED, exitCode, stopIntentBox[0]);
     }
 
     /** Observation only: a late, superseded trace is cancelled, not completed. */

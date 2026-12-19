@@ -2505,6 +2505,45 @@ val buildGuestTerminalPty by tasks.registering(Exec::class) {
 }
 android.sourceSets.getByName("main").resources.srcDir(terminalPtyRoot)
 
+val udpRelayRoot = layout.buildDirectory.dir("generated/guestUdpRelay")
+val udpRelaySource = rootProject.file("guest-assets/agent/udp-relay.c")
+val buildGuestUdpRelay by tasks.registering(Exec::class) {
+    inputs.file(udpRelaySource)
+    inputs.property("ndk", terminalPtyRevision)
+    inputs.property("host", System.getProperty("os.name"))
+    outputs.dir(udpRelayRoot)
+    val output = udpRelayRoot.get().asFile
+    val binary = output.resolve("udp_relay_guest")
+    doFirst {
+        val ndk = terminalPtyNdk.get().asFile
+        val host = when {
+            System.getProperty("os.name").startsWith("Windows") -> "windows-x86_64/bin/clang.exe"
+            System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64/bin/clang"
+            else -> "linux-x86_64/bin/clang"
+        }
+        val version = Properties().apply { ndk.resolve("source.properties").inputStream().use { load(it) } }
+        check(version.getProperty("Pkg.Revision") == terminalPtyRevision)
+        output.mkdirs()
+        commandLine(ndk.resolve("toolchains/llvm/prebuilt/" + host), "--target=aarch64-linux-android28",
+            "-Oz", "-Wall", "-Wextra", "-Werror", "-static", "-fPIE", "-fstack-protector-strong",
+            "-fdata-sections", "-ffunction-sections", "-Wl,-z,max-page-size=16384", "-Wl,--gc-sections",
+            "-s", "-o", binary, udpRelaySource)
+    }
+    doLast {
+        fun digest(file: File): String = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        check(binary.length() in 1L..524288L)
+        output.resolve("udp_relay_guest.properties").writeText(
+            "schema=1\nndk=" + terminalPtyRevision + "\nsource=guest-assets/agent/udp-relay.c\n" +
+            "source_sha256=" + digest(udpRelaySource) + "\nsha256=" + digest(binary) + "\n")
+        for (name in listOf("NOTICE", "NOTICE.toolchain")) {
+            terminalPtyNdk.get().asFile.resolve(name)
+                .copyTo(output.resolve("notices/udp-relay/" + name + ".txt"), overwrite = true)
+        }
+    }
+}
+android.sourceSets.getByName("main").resources.srcDir(udpRelayRoot)
+
 val syncGuestShellAssets by tasks.registering(Sync::class) {
     from(rootProject.file("guest-assets/shell"))
     into(file("src/main/assets/shell"))
@@ -2540,7 +2579,7 @@ tasks.matching {
         "processReleaseJavaRes",
     )
 }.configureEach {
-    dependsOn(syncGuestShellAssets, syncGuestInitAndRelay, buildGuestTerminalPty)
+    dependsOn(syncGuestShellAssets, syncGuestInitAndRelay, buildGuestTerminalPty, buildGuestUdpRelay)
 }
 
 // The payload gate sits at the very front of assembly, next to

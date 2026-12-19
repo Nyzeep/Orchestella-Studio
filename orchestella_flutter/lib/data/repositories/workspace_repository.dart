@@ -483,6 +483,8 @@ class WorkspaceRepository extends ChangeNotifier {
     required int hostPort,
     required int guestPort,
     required String description,
+    String bindAddress = '127.0.0.1',
+    bool allowLanExposure = false,
   }) async {
     final reqId = 'req-${++_requestSequence}-pf-$instanceId';
     final res = await _bridge.addPortForward(
@@ -493,6 +495,8 @@ class WorkspaceRepository extends ChangeNotifier {
         hostPort: hostPort,
         guestPort: guestPort,
         description: description,
+        bindAddress: bindAddress,
+        allowLanExposure: allowLanExposure,
       ),
     );
     return res;
@@ -610,6 +614,25 @@ class WorkspaceRepository extends ChangeNotifier {
 
   Future<CommandResult> exportLogs(String kind, String? instanceId) =>
       _bridge.exportLogs(kind, instanceId);
+
+  Future<ServerPowerStatusData> getServerPowerStatus() =>
+      _bridge.getServerPowerStatus();
+
+  Future<CommandResult> openBatteryOptimizationSettings() =>
+      _bridge.openBatteryOptimizationSettings();
+
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId) =>
+      _bridge.getWatchdogStatus(instanceId);
+
+  Future<CommandResult> setInstanceBootAutoStart(
+    String instanceId,
+    bool enabled,
+  ) => _bridge.setInstanceBootAutoStart(instanceId, enabled);
+
+  Future<CommandResult> setInstanceCrashWatchdog(
+    String instanceId,
+    bool enabled,
+  ) => _bridge.setInstanceCrashWatchdog(instanceId, enabled);
 
   void clearCommandFeedback() {
     if (_commandFeedback.phase != CommandFeedbackPhase.idle) {

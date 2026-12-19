@@ -32,6 +32,8 @@ public final class PortForwardingPresenter {
         private final Protocol protocol;
         private final int hostPort;
         private final int guestPort;
+        private final String bindAddress;
+        private final boolean lanExposed;
         private final String description;
         private final String savedDescription;
         private final boolean enabled;
@@ -44,6 +46,8 @@ public final class PortForwardingPresenter {
             this.protocol = rule.protocol();
             this.hostPort = rule.hostPort();
             this.guestPort = rule.guestPort();
+            this.bindAddress = rule.bindAddress();
+            this.lanExposed = rule.isLanExposed();
             this.savedDescription = rule.description();
             this.description = savedDescription.isEmpty() ? status : savedDescription + " · " + status;
             this.enabled = enabled;
@@ -55,6 +59,8 @@ public final class PortForwardingPresenter {
         public Protocol getProtocol() { return protocol; }
         public int getHostPort() { return hostPort; }
         public int getGuestPort() { return guestPort; }
+        public String getBindAddress() { return bindAddress; }
+        public boolean isLanExposed() { return lanExposed; }
         public String getDescription() { return description; }
         public String getSavedDescription() { return savedDescription; }
         public boolean isEnabled() { return enabled; }
@@ -124,14 +130,14 @@ public final class PortForwardingPresenter {
             boolean supported = supportsRule(rule, engine);
             boolean applied = live && supported && engine.isApplied(rule);
             boolean reservedGuestPort = !supported
-                    && PortForwardingEngine.Live.supportsIpv4LoopbackTcp(rule);
+                    && PortForwardingEngine.Live.supportsControlledTcpUdp(rule);
             String status;
             if (PortForwardingRule.isReservedHostPort(rule.hostPort())) {
                 status = "此宿主端口由编译通道保留";
             } else if (reservedGuestPort) {
                 status = "当前运行时保留的 Guest 端口";
             } else if (!supported) {
-                status = "仅支持 TCP 127.0.0.1";
+                status = "仅支持 127.0.0.1 或已确认的 0.0.0.0";
             } else {
                 status = applied ? "已应用到当前会话" : "已保存配置，当前未确认生效";
             }
@@ -148,13 +154,13 @@ public final class PortForwardingPresenter {
 
     private static boolean supportsRule(PortForwardingRule rule, PortForwardingEngine.Live engine) {
         return !PortForwardingRule.isReservedHostPort(rule.hostPort())
-                && (engine == null ? PortForwardingEngine.Live.supportsIpv4LoopbackTcp(rule)
+                && (engine == null ? PortForwardingEngine.Live.supportsControlledTcpUdp(rule)
                         : engine.supportsRule(rule));
     }
 
     private boolean rejectReservedGuestPort(PortForwardingRule rule, PortForwardingEngine.Live engine) {
         if (engine != null && !engine.supportsRule(rule)
-                && PortForwardingEngine.Live.supportsIpv4LoopbackTcp(rule)) {
+                && PortForwardingEngine.Live.supportsControlledTcpUdp(rule)) {
             View attached = view;
             if (attached != null) {
                 attached.showValidationError(
@@ -166,15 +172,27 @@ public final class PortForwardingPresenter {
     }
 
     public synchronized void addRule(String hostText, String guestText, Protocol protocol, String description) {
-        if (protocol != null && protocol != Protocol.TCP) {
-            View attached = view;
-            if (attached != null) attached.showValidationError("当前会话只支持本机 TCP 转发");
+        addRule(hostText, guestText, protocol, PortForwardingRule.LOOPBACK_ADDRESS, false, description);
+    }
+
+    public synchronized void addRule(
+            String hostText,
+            String guestText,
+            Protocol protocol,
+            String bindAddress,
+            boolean allowLanExposure,
+            String description) {
+        Protocol effectiveProtocol = protocol != null ? protocol : Protocol.TCP;
+        String effectiveBind = PortForwardingRuleValidator.normalizeBindAddress(bindAddress);
+        if (!validateInput(hostText, guestText, effectiveProtocol, effectiveBind, allowLanExposure, null)) {
             return;
         }
-        if (!validateInput(hostText, guestText, null)) return;
         PortForwardingRule rule = PortForwardingRule.builder()
+                .protocol(effectiveProtocol)
                 .hostPort(Integer.parseInt(hostText.trim()))
                 .guestPort(Integer.parseInt(guestText.trim()))
+                .bindAddress(effectiveBind)
+                .allowLanExposure(allowLanExposure)
                 .description(description)
                 .build();
         PortForwardingEngine.Live engine = liveEngine();
@@ -205,18 +223,47 @@ public final class PortForwardingPresenter {
             loadRules();
             return;
         }
+        updateRule(ruleId, hostText, guestText, previous.protocol(),
+                previous.bindAddress(), previous.isLanExposed(), description);
+    }
+
+    public synchronized void updateRule(
+            String ruleId,
+            String hostText,
+            String guestText,
+            Protocol protocol,
+            String bindAddress,
+            boolean allowLanExposure,
+            String description) {
+        PortForwardingRule previous = manager.getRule(ruleId).orElse(null);
+        if (previous == null) {
+            View attached = view;
+            if (attached != null) {
+                attached.clearInputForm();
+                attached.showError("规则已变化，请重新打开");
+            }
+            loadRules();
+            return;
+        }
         PortForwardingEngine.Live engine = liveEngine();
         boolean editable = supportsRule(previous, engine)
-                || PortForwardingEngine.Live.supportsIpv4LoopbackTcp(previous);
+                || PortForwardingEngine.Live.supportsControlledTcpUdp(previous);
         if (!editable) {
             View attached = view;
             if (attached != null) attached.showValidationError("此规则当前无法编辑");
             return;
         }
-        if (!validateInput(hostText, guestText, ruleId)) return;
+        Protocol effectiveProtocol = protocol != null ? protocol : previous.protocol();
+        String effectiveBind = PortForwardingRuleValidator.normalizeBindAddress(bindAddress);
+        if (!validateInput(hostText, guestText, effectiveProtocol, effectiveBind, allowLanExposure, ruleId)) {
+            return;
+        }
         PortForwardingRule replacement = PortForwardingRule.builder(previous)
+                .protocol(effectiveProtocol)
                 .hostPort(Integer.parseInt(hostText.trim()))
                 .guestPort(Integer.parseInt(guestText.trim()))
+                .bindAddress(effectiveBind)
+                .allowLanExposure(allowLanExposure)
                 .description(description)
                 .build();
         if (rejectReservedGuestPort(replacement, engine)) return;
@@ -242,11 +289,17 @@ public final class PortForwardingPresenter {
         loadRules();
     }
 
-    private boolean validateInput(String host, String guest, String editingRuleId) {
+    private boolean validateInput(
+            String host,
+            String guest,
+            Protocol protocol,
+            String bindAddress,
+            boolean allowLanExposure,
+            String editingRuleId) {
         List<PortForwardingRule> others = new ArrayList<>(manager.listRules());
         if (editingRuleId != null) others.removeIf(rule -> rule.id().equals(editingRuleId));
         PortForwardingRuleValidator.Result validation = PortForwardingRuleValidator.validateRule(
-                host, guest, Protocol.TCP, others);
+                host, guest, protocol, bindAddress, allowLanExposure, others);
         View attached = view;
         if (!validation.isValid() && attached != null) {
             attached.showValidationError(validation.getErrorMessage());

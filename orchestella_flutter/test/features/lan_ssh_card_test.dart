@@ -26,6 +26,8 @@ class _Server {
   bool failStart = false;
   String? prerequisiteError;
   Completer<void>? delayStart;
+  Map<String, Object?>? lastPrepareArgs;
+  String? lastDisconnectedId;
 
   void ready() {
     active = {..._example, 'hostFingerprint': 'SHA256:synthetic-host'};
@@ -39,6 +41,7 @@ class _Server {
         expect(args['instanceId'], _example['instanceId']);
         expect(args['account'], _example['account']);
         expect(args['port'], _example['port']);
+        lastPrepareArgs = Map<String, Object?>.from(args);
         return _example;
       case 'start':
         expect(args['confirmed'], isTrue);
@@ -71,6 +74,14 @@ class _Server {
         expect(args['token'], _example['token']);
         expect(args['instanceId'], _example['instanceId']);
         active = null;
+      case 'disconnectClient':
+        lastDisconnectedId = args['connectionId'] as String?;
+        if (active != null && active!['connections'] is List) {
+          final remaining = (active!['connections'] as List)
+              .where((c) => (c as Map)['id'] != lastDisconnectedId)
+              .toList();
+          active = {...active!, 'connections': remaining};
+        }
       case 'status':
         break;
       default:
@@ -182,6 +193,8 @@ void main() {
       await tap(tester, 'lan_ssh_prepare');
       expect(find.textContaining('192.168.77.142:2222'), findsOneWidget);
       expect(find.textContaining('SHA256:synthetic-client'), findsOneWidget);
+      expect(find.textContaining('断网或切至蜂窝/VPN 时暂停监听'), findsOneWidget);
+      expect(find.textContaining('网络切换或实例停止时自动关闭'), findsNothing);
       expect(server.count('start'), 0);
       await tap(tester, 'confirm_dialog_cancel_btn');
       expect(server.count('cancel'), 1);
@@ -288,6 +301,82 @@ void main() {
       expect(find.text('测试：端口已被占用'), findsOneWidget);
       expect(workspaceTarget('lan_ssh_copy_ssh'), findsNothing);
       expect(workspaceTarget('lan_ssh_stop'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'active connections list supports per-client disconnect and WAITING_FOR_NETWORK banner',
+    (tester) async {
+      final server = _Server()
+        ..active = {
+          ..._example,
+          'hostFingerprint': 'SHA256:synthetic-host',
+          'allowTcpForwarding': true,
+          'permitOpenTargets': ['127.0.0.1:8080'],
+          'maxClients': 12,
+          'networkState': 'WAITING_FOR_NETWORK',
+          'connections': [
+            {
+              'id': 'conn-1',
+              'remoteAddress': '192.168.77.50',
+              'remotePort': 51234,
+              'connectedAtMillis':
+                  DateTime.now().millisecondsSinceEpoch - 12000,
+              'lastActivityMillis': DateTime.now().millisecondsSinceEpoch,
+              'bytesToGuest': 2048,
+              'bytesFromGuest': 4096,
+            },
+          ],
+        };
+      await open(tester, server);
+      expect(
+        workspaceTarget('lan_ssh_waiting_network_banner'),
+        findsOneWidget,
+      );
+      expect(workspaceTarget('lan_ssh_forwarding_badge'), findsOneWidget);
+      expect(find.text('TCP 转发受限开启'), findsOneWidget);
+      expect(find.textContaining('192.168.77.50:51234'), findsOneWidget);
+      await tap(tester, 'lan_ssh_disconnect_conn-1');
+      expect(server.lastDisconnectedId, 'conn-1');
+      expect(find.textContaining('192.168.77.50:51234'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'forwarding toggle validates explicit 127.0.0.1 targets and forwards limits',
+    (tester) async {
+      final server = _Server();
+      await open(tester, server);
+      await fill(tester);
+      await tap(tester, 'lan_ssh_max_clients_16');
+      await tap(tester, 'lan_ssh_idle_1800000');
+      await tap(tester, 'lan_ssh_allow_forwarding');
+      await tester.ensureVisible(workspaceTarget('lan_ssh_permit_open'));
+      await tester.enterText(
+        workspaceTarget('lan_ssh_permit_open'),
+        '0.0.0.0:8080',
+      );
+      await tap(tester, 'lan_ssh_prepare');
+      expect(server.count('prepare'), 0);
+      expect(find.textContaining('127.0.0.1:<port>'), findsOneWidget);
+
+      await tester.enterText(
+        workspaceTarget('lan_ssh_permit_open'),
+        '127.0.0.1:8080, 127.0.0.1:3000',
+      );
+      await tap(tester, 'lan_ssh_auto_resume');
+      await tap(tester, 'lan_ssh_prepare');
+      expect(server.count('prepare'), 1);
+      expect(server.lastPrepareArgs?['allowTcpForwarding'], isTrue);
+      expect(server.lastPrepareArgs?['permitOpenTargets'], [
+        '127.0.0.1:8080',
+        '127.0.0.1:3000',
+      ]);
+      expect(server.lastPrepareArgs?['maxClients'], 16);
+      expect(server.lastPrepareArgs?['idleTimeoutMs'], 1800000);
+      expect(server.lastPrepareArgs?['autoResumeOnRestart'], isTrue);
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      expect(server.count('start'), 1);
     },
   );
 }

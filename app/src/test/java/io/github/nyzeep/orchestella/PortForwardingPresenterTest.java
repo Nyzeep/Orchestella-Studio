@@ -234,14 +234,10 @@ public final class PortForwardingPresenterTest {
         assertNotNull(view.lastErrorMessage);
     }
 
-    @Test public void deleteUnsupportedPersistedUdpWhileGatewayRunsWithoutLiveMutation() throws IOException {
-        assertUnappliedLegacyDeletion(PortForwardingRule.defaultRule("legacy-udp", Protocol.UDP, 4022, 22));
-    }
-
-    @Test public void deleteUnsupportedPersistedLanWhileGatewayRunsWithoutLiveMutation() throws IOException {
-        assertUnappliedLegacyDeletion(PortForwardingRule.builder().id("legacy-lan")
+    @Test public void deleteUnsupportedPersistedCustomBindWhileGatewayRunsWithoutLiveMutation() throws IOException {
+        assertUnappliedLegacyDeletion(PortForwardingRule.builder().id("legacy-custom-bind")
                 .protocol(Protocol.TCP).hostPort(4022).guestPort(22)
-                .bindAddress("0.0.0.0").allowLanExposure(true).build());
+                .bindAddress("192.168.1.50").allowLanExposure(true).build());
     }
 
     private void assertUnappliedLegacyDeletion(PortForwardingRule rule) throws IOException {
@@ -276,14 +272,29 @@ public final class PortForwardingPresenterTest {
         assertEquals(null, view.lastSuccessMessage);
     }
 
-    @Test public void missingEngineAndUdpCannotPretendToToggleLive() throws IOException {
+    @Test public void missingEngineCannotPretendToToggleLiveAndSupportsUdpAndConfirmedLan() throws IOException {
         PortForwardingRule rule = manager.addRule(PortForwardingRule.defaultRule("ssh", Protocol.TCP, 2222, 22));
         presenter.toggleRule(rule.id(), true);
         assertFalse(view.displayedRules.get(0).isEnabled());
         assertNotNull(view.lastErrorMessage);
-        presenter.addRule("4022", "22", Protocol.UDP, "unsupported");
+
+        // Unconfirmed 0.0.0.0 must be rejected cleanly by validation.
+        presenter.addRule("4022", "22", Protocol.UDP, "0.0.0.0", false, "unconfirmed lan");
         assertEquals(1, manager.listRules().size());
         assertNotNull(view.lastValidationError);
+
+        // UDP and confirmed 0.0.0.0 rules are saved and applied when live engine supports them.
+        view.lastValidationError = null;
+        FakeEngine live = new FakeEngine();
+        presenter = new PortForwardingPresenter("inst-test", manager, live);
+        presenter.attachView(view);
+        presenter.addRule("4022", "5353", Protocol.UDP, "0.0.0.0", true, "LAN DNS");
+        assertEquals(2, manager.listRules().size());
+        PortForwardingPresenter.RuleItemModel udpItem = view.displayedRules.get(1);
+        assertEquals(Protocol.UDP, udpItem.getProtocol());
+        assertEquals("0.0.0.0", udpItem.getBindAddress());
+        assertTrue(udpItem.isLanExposed());
+        assertTrue(udpItem.isEnabled());
     }
 
     @Test public void activeSessionProjectionControlsOperationsAndRefreshesAfterReplacement()
@@ -471,31 +482,34 @@ public final class PortForwardingPresenterTest {
     }
 
     private static final class FakeEngine implements PortForwardingPresenter.LiveEngine {
-        final Map<Integer, PortForwardingRule> applied = new HashMap<>();
+        final Map<String, PortForwardingRule> applied = new HashMap<>();
         boolean failAdd;
         int busyPort;
         int reservedGuestPort;
         int addCalls;
         int removeCalls;
         InMemoryStore requireEmptyStore;
+        private static String key(PortForwardingRule rule) {
+            return rule.protocol().wireName() + ":" + rule.hostPort();
+        }
         @Override public boolean supportsRule(PortForwardingRule rule) {
             return io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine.Live
-                    .supportsIpv4LoopbackTcp(rule)
+                    .supportsControlledTcpUdp(rule)
                     && rule.guestPort() != reservedGuestPort;
         }
         @Override public void addRule(PortForwardingRule rule) throws IOException {
             addCalls++;
             if (requireEmptyStore != null) assertTrue(requireEmptyStore.loadRules("inst-test").isEmpty());
             if (failAdd || rule.hostPort() == busyPort) throw new IOException("synthetic apply failure");
-            applied.put(rule.hostPort(), rule);
+            applied.put(key(rule), rule);
         }
         @Override public void removeRule(PortForwardingRule rule) {
             removeCalls++;
-            applied.remove(rule.hostPort());
+            applied.remove(key(rule));
         }
         @Override public boolean isRunning() { return true; }
         @Override public boolean isApplied(PortForwardingRule rule) {
-            PortForwardingRule active = applied.get(rule.hostPort());
+            PortForwardingRule active = applied.get(key(rule));
             return active != null && active.hasSameListener(rule) && active.guestPort() == rule.guestPort();
         }
         @Override public void refresh() { }
