@@ -18,6 +18,7 @@ import argparse
 from dataclasses import dataclass
 import hmac
 import json
+import math
 import os
 import pwd
 import re
@@ -27,6 +28,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 TOKEN_FILE = "/etc/droidlayer/bridge.token"
@@ -47,6 +49,14 @@ WRITE_TIMEOUT = 10.0
 READY = b"ORCHESTELLA/DISPLAY READY 1\n"
 PREAMBLE = b"ORCHESTELLA/DISPLAY 1 "
 SHM_PREAMBLE = b"ORCHESTELLA/DISPLAY-SHM 1 "
+LAYERS_PREAMBLE = b"ORCHESTELLA/LAYERS 1 "
+LAYERS_READY = b"ORCHESTELLA/LAYERS READY 1\n"
+LAYERS_FRAME_PREFIX = b"ORCHESTELLA/LAYERS FRAME "
+LAYERS_SOCKET_NAME = "orchestella-layers.sock"
+MAX_SCENE_LAYERS = 32
+MAX_LAYER_EDGE = 4096
+MAX_LAYER_COORD = 32768
+MAX_LAYERS_LINE = 16384
 SHM_CAPTURE_BIN = "/usr/local/lib/orchestella/orchestella-shm-capture"
 SHM_MIN_SIZE = 4096
 MAX_KEYMAP_CODEPOINTS = 120
@@ -656,7 +666,7 @@ def write_all(fd, data, timeout=WRITE_TIMEOUT):
 
 
 def write_error(fd, code):
-    if code not in ("auth", "protocol", "timeout", "unavailable", "shm-unavailable", "limit"):
+    if code not in ("auth", "protocol", "timeout", "unavailable", "shm-unavailable", "layers-unavailable", "limit"):
         raise ValueError("unknown static display error")
     write_all(fd, b"ORCHESTELLA/DISPLAY ERROR " + code.encode("ascii") + b"\n")
 
@@ -685,10 +695,16 @@ def read_auth_line(fd, timeout=AUTH_TIMEOUT):
     raise Rejected("auth-framing")
 
 
-def authorize_mode(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS, allow_shm=False):
+def authorize_mode(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS,
+                   allow_shm=False, allow_layers=False):
     if not re.fullmatch(b"[0-9a-f]{64}", token):
         raise Rejected("token-format")
-    preambles = ((PREAMBLE, "rfb"), (SHM_PREAMBLE, "shm")) if allow_shm else ((PREAMBLE, "rfb"),)
+    preambles = [(PREAMBLE, "rfb")]
+    if allow_shm:
+        preambles.append((SHM_PREAMBLE, "shm"))
+    if allow_layers:
+        preambles.append((LAYERS_PREAMBLE, "layers"))
+    preambles = tuple(preambles)
     for _ in range(max_attempts):
         try:
             line = read_auth_line(read_fd, timeout)
@@ -850,11 +866,210 @@ def serve_session(read_fd, write_fd, connect_backend, unicode_injector=None):
         backend.close()
 
 
+def _clamp_int_field(raw, key, low, high, default=0):
+    val = raw.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise Rejected("layer-field")
+    if val < low:
+        return low
+    if val > high:
+        return high
+    return val
+
+
+def sanitize_layer_entry(raw):
+    """Validate and bound-clamp one multi-surface scene layer metadata descriptor."""
+    if not isinstance(raw, dict):
+        raise Rejected("layer-entry")
+    surface_id = raw.get("surface_id")
+    if isinstance(surface_id, bool) or not isinstance(surface_id, int):
+        raise Rejected("layer-surface-id")
+    if surface_id <= 0 or surface_id > 0x7FFFFFFFFFFFFFFF:
+        raise Rejected("layer-surface-id")
+    alpha = raw.get("alpha", 1.0)
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+        raise Rejected("layer-alpha")
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f):
+        raise Rejected("layer-alpha")
+    if alpha_f < 0.0:
+        alpha_f = 0.0
+    elif alpha_f > 1.0:
+        alpha_f = 1.0
+    visible = raw.get("visible", True)
+    if not isinstance(visible, bool):
+        raise Rejected("layer-visible")
+    return {
+        "surface_id": surface_id,
+        "z_order": _clamp_int_field(raw, "z_order", -32768, 32768, 0),
+        "x": _clamp_int_field(raw, "x", -MAX_LAYER_COORD, MAX_LAYER_COORD, 0),
+        "y": _clamp_int_field(raw, "y", -MAX_LAYER_COORD, MAX_LAYER_COORD, 0),
+        "w": _clamp_int_field(raw, "w", 0, MAX_LAYER_EDGE, 0),
+        "h": _clamp_int_field(raw, "h", 0, MAX_LAYER_EDGE, 0),
+        "crop_x": _clamp_int_field(raw, "crop_x", 0, MAX_LAYER_EDGE, 0),
+        "crop_y": _clamp_int_field(raw, "crop_y", 0, MAX_LAYER_EDGE, 0),
+        "crop_w": _clamp_int_field(raw, "crop_w", 0, MAX_LAYER_EDGE, 0),
+        "crop_h": _clamp_int_field(raw, "crop_h", 0, MAX_LAYER_EDGE, 0),
+        "transform": _clamp_int_field(raw, "transform", 0, 7, 0),
+        "alpha": alpha_f,
+        "visible": visible,
+    }
+
+
+def sanitize_layers_payload(payload):
+    """Validate scene layer list size, duplicate surface IDs, and deterministic Z-order."""
+    if not isinstance(payload, dict):
+        raise Rejected("layers-payload")
+    gen = _clamp_int_field(payload, "generation", 0, (1 << 63) - 1, 0)
+    raw_layers = payload.get("layers")
+    if not isinstance(raw_layers, list):
+        raise Rejected("layers-list")
+    if len(raw_layers) > MAX_SCENE_LAYERS:
+        raise Rejected("layers-count")
+    seen_ids = set()
+    sanitized = []
+    for entry in raw_layers:
+        clean = sanitize_layer_entry(entry)
+        sid = clean["surface_id"]
+        if sid in seen_ids:
+            raise Rejected("layers-duplicate")
+        seen_ids.add(sid)
+        sanitized.append(clean)
+    sanitized.sort(key=lambda item: (item["z_order"], item["surface_id"]))
+    return {"generation": gen, "layers": sanitized}
+
+
+def _reject_json_constant(_constant):
+    raise Rejected("layers-json-constant")
+
+
+def encode_layers_frame(payload):
+    """Encode a sanitized multi-surface scene metadata frame line."""
+    clean = sanitize_layers_payload(payload)
+    encoded = json.dumps(clean, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    frame = LAYERS_FRAME_PREFIX + encoded + b"\n"
+    if len(frame) > MAX_LAYERS_LINE:
+        raise Rejected("layers-frame-size")
+    return frame
+
+
+def decode_layers_frame(line_bytes):
+    """Decode and validate a wire-format ORCHESTELLA/LAYERS FRAME line."""
+    if not isinstance(line_bytes, (bytes, bytearray)):
+        raise Rejected("layers-frame-type")
+    if len(line_bytes) > MAX_LAYERS_LINE or not line_bytes.endswith(b"\n"):
+        raise Rejected("layers-frame-size")
+    raw_line = bytes(line_bytes[:-1])
+    if raw_line.startswith(LAYERS_FRAME_PREFIX):
+        json_bytes = raw_line[len(LAYERS_FRAME_PREFIX):]
+    else:
+        raise Rejected("layers-frame-prefix")
+    try:
+        parsed = json.loads(json_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise Rejected("layers-json") from None
+    return sanitize_layers_payload(parsed)
+
+
+def serve_layers_session(read_fd, write_fd, connect_layers_backend, stall_timeout=WRITE_TIMEOUT):
+    """Authorized multi-surface scene metadata session. Returns False only on connect failure."""
+    try:
+        backend = connect_layers_backend()
+    except (OSError, Rejected):
+        write_error(write_fd, "layers-unavailable")
+        return False
+    try:
+        write_all(write_fd, LAYERS_READY)
+        backend_fd = backend.fileno()
+        in_buf = bytearray()
+        out_buf = bytearray()
+        progress = time.monotonic()
+        same_fd = read_fd == write_fd
+        while True:
+            now = time.monotonic()
+            if out_buf and now - progress >= stall_timeout:
+                raise Rejected("stream-stalled")
+            read_fds = [backend_fd]
+            if not same_fd:
+                read_fds.append(read_fd)
+            elif len(out_buf) == 0:
+                read_fds.append(read_fd)
+            write_fds = [write_fd] if out_buf else []
+            wait = (stall_timeout - (now - progress)) if out_buf else None
+            readable, writable, _ = select.select(read_fds, write_fds, [], wait)
+            if write_fd in writable and out_buf:
+                try:
+                    written = os.write(write_fd, out_buf)
+                except BlockingIOError:
+                    written = 0
+                if written < 0:
+                    raise Rejected("stream-ended")
+                if written > 0:
+                    del out_buf[:written]
+                    progress = time.monotonic()
+            if read_fd in readable:
+                try:
+                    peer_data = os.read(read_fd, 4096)
+                except BlockingIOError:
+                    peer_data = None
+                if peer_data == b"":
+                    return True
+            if backend_fd in readable:
+                try:
+                    chunk = os.read(backend_fd, CHUNK)
+                except BlockingIOError:
+                    chunk = None
+                if chunk == b"":
+                    while out_buf:
+                        now_inner = time.monotonic()
+                        remaining = stall_timeout - (now_inner - progress)
+                        if remaining <= 0 or not select.select([], [write_fd], [], remaining)[1]:
+                            raise Rejected("stream-stalled")
+                        try:
+                            written = os.write(write_fd, out_buf)
+                        except BlockingIOError:
+                            continue
+                        if written <= 0:
+                            raise Rejected("stream-ended")
+                        del out_buf[:written]
+                        progress = time.monotonic()
+                    return True
+                if chunk:
+                    in_buf.extend(chunk)
+                    if len(in_buf) > MAX_LAYERS_LINE * 4:
+                        raise Rejected("layers-line-overflow")
+                    while True:
+                        nl = in_buf.find(b"\n")
+                        if nl < 0:
+                            break
+                        line = bytes(in_buf[:nl + 1])
+                        del in_buf[:nl + 1]
+                        if not line.strip():
+                            continue
+                        if len(line) > MAX_LAYERS_LINE:
+                            raise Rejected("layers-frame-size")
+                        if line.startswith(LAYERS_FRAME_PREFIX):
+                            payload = decode_layers_frame(line)
+                        else:
+                            try:
+                                parsed = json.loads(line[:-1].decode("utf-8"), parse_constant=_reject_json_constant)
+                            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                                raise Rejected("layers-json") from None
+                            payload = sanitize_layers_payload(parsed)
+                        frame = encode_layers_frame(payload)
+                        if not out_buf:
+                            progress = time.monotonic()
+                        out_buf.extend(frame)
+    finally:
+        backend.close()
+
+
 def serve_host(read_fd, write_fd, token, start_session,
                auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS,
-               start_shm_session=None):
+               start_shm_session=None, start_layers_session=None):
     """Root preamble loop. Callbacks perform isolated privilege drop/exec or a local test peer."""
     allow_shm = start_shm_session is not None
+    allow_layers = start_layers_session is not None
     while True:
         mode = authorize_mode(
             read_fd,
@@ -863,10 +1078,16 @@ def serve_host(read_fd, write_fd, token, start_session,
             timeout=auth_timeout,
             max_attempts=max_attempts,
             allow_shm=allow_shm,
+            allow_layers=allow_layers,
         )
         if mode is None:
             return False
-        starter = start_shm_session if mode == "shm" else start_session
+        if mode == "shm":
+            starter = start_shm_session
+        elif mode == "layers":
+            starter = start_layers_session
+        else:
+            starter = start_session
         if starter():
             return True
 
@@ -938,7 +1159,11 @@ def private_socket_path(user):
     return "/run/user/" + str(user.pw_uid) + "/orchestella/wayvnc.sock"
 
 
-def connect_private_backend(user):
+def private_layers_socket_path(user):
+    return "/run/user/" + str(user.pw_uid) + "/orchestella/" + LAYERS_SOCKET_NAME
+
+
+def _connect_private_unix_socket(user, sock_name):
     """Pin checked runtime directories, verify socket ownership/mode and Linux peer credentials."""
     if os.geteuid() != user.pw_uid or os.getegid() != user.pw_gid or os.getgroups():
         raise Rejected("worker-identity")
@@ -949,13 +1174,13 @@ def connect_private_backend(user):
         directories.append(_checked_directory("user", 0, dir_fd=directories[-1]))
         directories.append(_checked_directory(str(user.pw_uid), user.pw_uid, 0o700, directories[-1]))
         directories.append(_checked_directory("orchestella", user.pw_uid, 0o700, directories[-1]))
-        info = os.stat("wayvnc.sock", dir_fd=directories[-1], follow_symlinks=False)
+        info = os.stat(sock_name, dir_fd=directories[-1], follow_symlinks=False)
         if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != user.pw_uid
                 or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
             raise Rejected("socket-permissions")
         backend = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         backend.settimeout(5)
-        backend.connect("/proc/self/fd/" + str(directories[-1]) + "/wayvnc.sock")
+        backend.connect("/proc/self/fd/" + str(directories[-1]) + "/" + sock_name)
         _pid, uid, _gid = struct.unpack("3i", backend.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if uid != user.pw_uid:
             raise Rejected("socket-peer")
@@ -968,6 +1193,14 @@ def connect_private_backend(user):
     finally:
         for fd in reversed(directories):
             os.close(fd)
+
+
+def connect_private_backend(user):
+    return _connect_private_unix_socket(user, "wayvnc.sock")
+
+
+def connect_private_layers_backend(user):
+    return _connect_private_unix_socket(user, LAYERS_SOCKET_NAME)
 
 
 def open_display_device():
@@ -1029,7 +1262,7 @@ def create_uml_loopback_listener(port=UML_LOOPBACK_PORT):
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((UML_LOOPBACK_HOST, port))
-        listener.listen(1)
+        listener.listen(4)
         return listener
     except BaseException:
         listener.close()
@@ -1050,35 +1283,56 @@ def _enable_tcp_keepalive(sock):
                 pass
 
 
-def serve_uml_loopback(listener, supervisor, max_connections=None):
-    """Accept loopback peers sequentially; recover cleanly across disconnects and reconnects."""
+def serve_uml_loopback(listener, supervisor, max_connections=None, max_concurrent=4):
+    """Accept bounded concurrent loopback peers so SHM/RFB and LAYERS streams coexist cleanly."""
     handled = 0
-    while max_connections is None or handled < max_connections:
-        host, address = listener.accept()
-        handled += 1
-        with host:
+    slots = threading.Semaphore(max(1, int(max_concurrent)))
+    workers = []
+
+    def _run_peer(host_sock):
+        try:
+            with host_sock:
+                try:
+                    host_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                _enable_tcp_keepalive(host_sock)
+                host_sock.setblocking(False)
+                try:
+                    supervisor(host_sock.fileno(), host_sock.fileno())
+                except (OSError, Rejected):
+                    pass
+        finally:
+            slots.release()
+
+    try:
+        while max_connections is None or handled < max_connections:
+            host, address = listener.accept()
+            handled += 1
             if not address or address[0] != UML_LOOPBACK_HOST:
-                continue
-            try:
-                host.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            _enable_tcp_keepalive(host)
-            host.setblocking(False)
-            try:
-                supervisor(host.fileno(), host.fileno())
-            except (OSError, Rejected):
-                pass
+                with host:
+                    continue
+            if not slots.acquire(blocking=False):
+                with host:
+                    continue
+            t = threading.Thread(target=_run_peer, args=(host,), daemon=True)
+            t.start()
+            workers = [w for w in workers if w.is_alive()]
+            workers.append(t)
+    finally:
+        if max_connections is not None:
+            for t in workers:
+                t.join(timeout=5.0)
 
 
-def launch_worker(user, read_fd, write_fd):
+def _launch_unprivileged_worker(flag, user, read_fd, write_fd):
     """Exec clears root token memory. No shell, user text, environment credentials or control FDs."""
     script = os.path.realpath(__file__)
     info = os.stat(script, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
         raise Rejected("worker-source-permissions")
     child = subprocess.Popen(
-        [sys.executable, "-I", "-B", script, "--session", str(read_fd), str(write_fd), user.pw_name],
+        [sys.executable, "-I", "-B", script, flag, str(read_fd), str(write_fd), user.pw_name],
         pass_fds=tuple(set((read_fd, write_fd))), close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         user=user.pw_uid, group=user.pw_gid, extra_groups=(), cwd="/", env={"LANG": "C.UTF-8"})
@@ -1092,6 +1346,14 @@ def launch_worker(user, read_fd, write_fd):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
+
+
+def launch_worker(user, read_fd, write_fd):
+    return _launch_unprivileged_worker("--session", user, read_fd, write_fd)
+
+
+def launch_layers_worker(user, read_fd, write_fd):
+    return _launch_unprivileged_worker("--layers-session", user, read_fd, write_fd)
 
 
 def _verify_shm_capture_binary(user):
@@ -1231,6 +1493,13 @@ def create_supervisor(transport, user, token):
                     write_error(write_fd, "shm-unavailable")
                     return False
                 return result[0] != 2
+        def start_layers():
+            try:
+                result[0] = launch_layers_worker(user, read_fd, write_fd)
+            except (OSError, Rejected):
+                write_error(write_fd, "layers-unavailable")
+                return False
+            return result[0] != 2
         auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if transport == "uml-loopback" else AUTH_TIMEOUT
         max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
         serve_host(
@@ -1241,6 +1510,7 @@ def create_supervisor(transport, user, token):
             auth_timeout=auth_timeout,
             max_attempts=max_attempts,
             start_shm_session=start_shm,
+            start_layers_session=start_layers,
         )
         return result[0]
     return supervisor
@@ -1251,7 +1521,16 @@ def main(argv=None):
     parser.add_argument("--user", default="orchestella")
     parser.add_argument("--transport", choices=("virtio", "vsock", "uml-loopback"), default="virtio")
     parser.add_argument("--session", nargs=3, help=argparse.SUPPRESS)
+    parser.add_argument("--layers-session", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.layers_session is not None:
+        read_fd, write_fd = int(args.layers_session[0]), int(args.layers_session[1])
+        if read_fd < 3 or write_fd < 3:
+            raise Rejected("worker-descriptors")
+        user = normal_user(args.layers_session[2])
+        return 0 if serve_layers_session(
+            read_fd, write_fd, lambda: connect_private_layers_backend(user),
+        ) else 2
     if args.session is not None:
         read_fd, write_fd = int(args.session[0]), int(args.session[1])
         if read_fd < 3 or write_fd < 3:

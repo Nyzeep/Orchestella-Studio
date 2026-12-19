@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001u
@@ -128,8 +129,10 @@ static bool wl_api_ensure_loaded(void) {
     return true;
 }
 
-#define ICD_WL_SURFACE_MAGIC   0x4F574C53u /* "OWLS" */
-#define ICD_SWAPCHAIN_MAX_IMGS 8u
+#define ICD_WL_SURFACE_MAGIC               0x4F574C53u /* "OWLS" */
+#define ICD_SWAPCHAIN_MAX_IMGS             8u
+#define ICD_COMP_NOT_READY_MAX_RETRIES     5u
+#define ICD_COMP_SUSTAINED_NOT_READY_LIMIT 3u
 
 typedef struct WsiWlState {
     struct wl_display     *display;
@@ -258,6 +261,8 @@ static void wsi_wl_state_destroy(WsiWlState *ws) {
     }
 }
 
+static atomic_uint g_wsi_surface_seq = 1u;
+
 typedef struct IcdSwapchainImage {
     VkImage           image;
     VkDeviceMemory    image_mem;
@@ -276,6 +281,17 @@ typedef struct IcdSwapchain {
     WsiWlState          wl;
     bool                wl_active;
     bool                force_opaque_alpha;
+    bool                comp_present;
+    uint64_t            surface_id;
+    uint32_t            comp_busy_mask;
+    uint32_t            comp_slot_busy_mask;
+    uint32_t            comp_slot_to_img[VKREM_COMP_SLOTS_PER_SURFACE];
+    uint8_t             comp_img_inflight[ICD_SWAPCHAIN_MAX_IMGS];
+    uint32_t            comp_consecutive_not_ready;
+    uint32_t            comp_frame_flags;
+    uint32_t            comp_direct_frames;
+    uint32_t            comp_readback_frames;
+    bool                readback_inited;
     uint32_t            width;
     uint32_t            height;
     VkFormat            format;
@@ -640,6 +656,110 @@ static void wsi_destroy_swapchain_resources(IcdSwapchain *sc) {
     }
 }
 
+static VkResult wsi_init_readback_buffers(IcdSwapchain *sc) {
+    if (!sc) return VK_ERROR_INITIALIZATION_FAILED;
+    if (sc->readback_inited) return VK_SUCCESS;
+    IcdDevice *dev = sc->dev;
+    VkDevice device = (VkDevice)dev;
+    uint64_t staging_sz = (uint64_t)sc->width * (uint64_t)sc->height * 4u;
+    uint32_t stride = sc->width * 4u;
+
+    if (sc->readback_fence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkResult vr = icd_CreateFence(device, &fci, NULL, &sc->readback_fence);
+        if (vr != VK_SUCCESS) return vr;
+    }
+
+    for (uint32_t i = 0u; i < sc->image_count; ++i) {
+        IcdSwapchainImage *im = &sc->images[i];
+        im->staging_size = staging_sz;
+        if (im->staging_buf == VK_NULL_HANDLE) {
+            VkBufferCreateInfo bci = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = staging_sz,
+                .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            VkResult vr = icd_CreateBuffer(device, &bci, NULL, &im->staging_buf);
+            if (vr != VK_SUCCESS) return vr;
+
+            VkMemoryRequirements bmr;
+            icd_GetBufferMemoryRequirements(device, im->staging_buf, &bmr);
+            uint32_t buf_mt = wsi_find_mem_type(
+                &dev->phys->mem_props, bmr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo bmai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = (bmr.size >= staging_sz) ? bmr.size : staging_sz,
+                .memoryTypeIndex = buf_mt,
+            };
+            vr = icd_AllocateMemory(device, &bmai, NULL, &im->staging_mem);
+            if (vr != VK_SUCCESS) return vr;
+            vr = icd_BindBufferMemory(device, im->staging_buf, im->staging_mem, 0u);
+            if (vr != VK_SUCCESS) return vr;
+        }
+        if (!im->shm_pixels) {
+            im->shm_size = (size_t)staging_sz;
+            if (sc->wl_active && sc->wl.wl_shm && g_wl.loaded) {
+                int fd = wsi_create_shm_fd(im->shm_size);
+                if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                void *map = mmap(NULL, im->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (map == MAP_FAILED) {
+                    close(fd);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                im->shm_pixels = (uint8_t *)map;
+                im->shm_is_mmap = true;
+
+                struct wl_proxy *pool = g_wl.proxy_marshal_constructor(
+                    (struct wl_proxy *)sc->wl.wl_shm, WL_SHM_CREATE_POOL_OP,
+                    g_wl.shm_pool_interface, NULL, (int32_t)fd, (int32_t)im->shm_size);
+                close(fd);
+                if (!pool) return VK_ERROR_SURFACE_LOST_KHR;
+                struct wl_proxy *wbuf = g_wl.proxy_marshal_constructor(
+                    pool, WL_SHM_POOL_CREATE_BUFFER_OP,
+                    g_wl.buffer_interface, NULL,
+                    (int32_t)0, (int32_t)sc->width, (int32_t)sc->height, (int32_t)stride,
+                    sc->wl_shm_format);
+                g_wl.proxy_marshal(pool, WL_SHM_POOL_DESTROY_OP);
+                g_wl.proxy_destroy(pool);
+                if (!wbuf) return VK_ERROR_SURFACE_LOST_KHR;
+                im->wl_buffer = (struct wl_buffer *)wbuf;
+                (void)g_wl.proxy_add_listener(wbuf, (void (**)(void))&g_wsi_buffer_listener, im);
+            } else {
+                im->shm_pixels = (uint8_t *)calloc(1u, im->shm_size);
+                if (!im->shm_pixels) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                im->shm_is_mmap = false;
+            }
+        }
+    }
+    sc->readback_inited = true;
+    return VK_SUCCESS;
+}
+
+static VkResult wsi_comp_surface_ctrl(IcdSwapchain *sc, uint32_t ctrl_op) {
+    RemBuf req;
+    rb_init(&req, 96u);
+    rb_u64(&req, sc->dev->remote_id);
+    rb_u64(&req, sc->surface_id);
+    rb_u32(&req, ctrl_op);
+    rb_u32(&req, sc->width);
+    rb_u32(&req, sc->height);
+    rb_u32(&req, (uint32_t)sc->format);
+    rb_i32(&req, 1); /* z_order */
+    rb_i32(&req, 0); rb_i32(&req, 0); rb_i32(&req, (int32_t)sc->width); rb_i32(&req, (int32_t)sc->height);
+    rb_i32(&req, 0); rb_i32(&req, 0); rb_i32(&req, 0); rb_i32(&req, 0); /* auto-fit dst */
+    rb_u32(&req, 0u);    /* transform */
+    rb_u32(&req, 1000u); /* alpha_milli */
+    RemBuf resp;
+    rb_init(&resp, 16u);
+    VkResult vr = icd_dev_rpc(sc->dev, OP_COMPOSITOR_SURFACE_CTRL, 0u, &req, &resp, NULL);
+    rb_free(&req);
+    rb_free(&resp);
+    return vr;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
         VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo,
         const VkAllocationCallbacks *pAllocator, VkSwapchainKHR *pSwapchain) {
@@ -690,24 +810,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     }
     sc->image_count = img_count;
     sc->cmd_pool_qf = dev->primary_qf;
+    for (uint32_t s = 0u; s < VKREM_COMP_SLOTS_PER_SURFACE; ++s) {
+        sc->comp_slot_to_img[s] = UINT32_MAX;
+    }
     pthread_mutex_init(&sc->lock, NULL);
 
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkResult vr = icd_CreateFence(device, &fci, NULL, &sc->readback_fence);
-    if (vr != VK_SUCCESS) {
-        pthread_mutex_destroy(&sc->lock);
-        free(sc);
-        return vr;
+    sc->comp_present = dev->host_composite_enabled &&
+                       (pCreateInfo->imageArrayLayers == 1u) &&
+                       width <= VKREM_COMP_MAX_EDGE && height <= VKREM_COMP_MAX_EDGE;
+    if (sc->comp_present) {
+        uint32_t seq = atomic_fetch_add(&g_wsi_surface_seq, 1u);
+        sc->surface_id = (((uint64_t)(uint32_t)getpid()) << 32) | (uint64_t)(seq ? seq : 1u);
+        sc->comp_frame_flags = want_opaque ? VKREM_COMP_FRAME_FLAG_OPAQUE : VKREM_COMP_FRAME_FLAG_PREMULT;
     }
 
     uint64_t staging_sz = (uint64_t)width * (uint64_t)height * 4u;
-    uint32_t stride = width * 4u;
+    VkResult vr = VK_SUCCESS;
 
     for (uint32_t i = 0u; i < img_count; ++i) {
         IcdSwapchainImage *im = &sc->images[i];
         im->staging_size = staging_sz;
 
-        /* 1. Host VkImage (+ TRANSFER_SRC_BIT for readback) */
+        /* 1. Host VkImage (+ TRANSFER_SRC_BIT for host composite or readback) */
         VkImageCreateInfo ici = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = VK_IMAGE_TYPE_2D,
@@ -739,84 +863,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
         if (vr != VK_SUCCESS) goto fail;
         vr = icd_BindImageMemory(device, im->image, im->image_mem, 0u);
         if (vr != VK_SUCCESS) goto fail;
+    }
 
-        /* 2. Host staging VkBuffer (TRANSFER_DST + HOST_VISIBLE | HOST_COHERENT) */
-        VkBufferCreateInfo bci = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = staging_sz,
-            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        };
-        vr = icd_CreateBuffer(device, &bci, NULL, &im->staging_buf);
-        if (vr != VK_SUCCESS) goto fail;
-
-        VkMemoryRequirements bmr;
-        icd_GetBufferMemoryRequirements(device, im->staging_buf, &bmr);
-        uint32_t buf_mt = wsi_find_mem_type(
-            &dev->phys->mem_props, bmr.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        VkMemoryAllocateInfo bmai = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = (bmr.size >= staging_sz) ? bmr.size : staging_sz,
-            .memoryTypeIndex = buf_mt,
-        };
-        vr = icd_AllocateMemory(device, &bmai, NULL, &im->staging_mem);
-        if (vr != VK_SUCCESS) goto fail;
-        vr = icd_BindBufferMemory(device, im->staging_buf, im->staging_mem, 0u);
-        if (vr != VK_SUCCESS) goto fail;
-
-        /* 3. Guest memfd + mmap + wl_shm wl_buffer (when real Wayland surface has wl_shm) */
-        im->shm_size = (size_t)staging_sz;
-        if (sc->wl_active && sc->wl.wl_shm && g_wl.loaded) {
-            int fd = wsi_create_shm_fd(im->shm_size);
-            if (fd < 0) {
-                vr = VK_ERROR_OUT_OF_HOST_MEMORY;
-                goto fail;
-            }
-            void *map = mmap(NULL, im->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (map == MAP_FAILED) {
-                close(fd);
-                vr = VK_ERROR_OUT_OF_HOST_MEMORY;
-                goto fail;
-            }
-            im->shm_pixels = (uint8_t *)map;
-            im->shm_is_mmap = true;
-
-            struct wl_proxy *pool = g_wl.proxy_marshal_constructor(
-                (struct wl_proxy *)sc->wl.wl_shm, WL_SHM_CREATE_POOL_OP,
-                g_wl.shm_pool_interface, NULL, (int32_t)fd, (int32_t)im->shm_size);
-            close(fd);
-            if (!pool) {
-                vr = VK_ERROR_SURFACE_LOST_KHR;
-                goto fail;
-            }
-            struct wl_proxy *wbuf = g_wl.proxy_marshal_constructor(
-                pool, WL_SHM_POOL_CREATE_BUFFER_OP,
-                g_wl.buffer_interface, NULL,
-                (int32_t)0, (int32_t)width, (int32_t)height, (int32_t)stride,
-                sc->wl_shm_format);
-            g_wl.proxy_marshal(pool, WL_SHM_POOL_DESTROY_OP);
-            g_wl.proxy_destroy(pool);
-            if (!wbuf) {
-                vr = VK_ERROR_SURFACE_LOST_KHR;
-                goto fail;
-            }
-            im->wl_buffer = (struct wl_buffer *)wbuf;
-            (void)g_wl.proxy_add_listener(wbuf, (void (**)(void))&g_wsi_buffer_listener, im);
-        } else {
-            im->shm_pixels = (uint8_t *)calloc(1u, im->shm_size);
-            if (!im->shm_pixels) {
-                vr = VK_ERROR_OUT_OF_HOST_MEMORY;
-                goto fail;
-            }
-            im->shm_is_mmap = false;
+    if (sc->comp_present) {
+        if (wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_CREATE) != VK_SUCCESS) {
+            sc->comp_present = false;
+            sc->surface_id = 0u;
         }
+    }
+    if (!sc->comp_present) {
+        vr = wsi_init_readback_buffers(sc);
+        if (vr != VK_SUCCESS) goto fail;
     }
 
     if (g_icd_debug) {
-        fprintf(stderr, "[orchestella-vk-icd] CreateSwapchain %ux%u fmt=%u imgs=%u wl_active=%d shm_fmt=%u\n",
-                width, height, (unsigned)sc->format, img_count, (int)sc->wl_active, sc->wl_shm_format);
+        fprintf(stderr, "[orchestella-vk-icd] CreateSwapchain %ux%u fmt=%u imgs=%u comp=%d wl_active=%d shm_fmt=%u\n",
+                width, height, (unsigned)sc->format, img_count, (int)sc->comp_present,
+                (int)sc->wl_active, sc->wl_shm_format);
     }
     *pSwapchain = (VkSwapchainKHR)(uintptr_t)sc;
     return VK_SUCCESS;
@@ -834,6 +897,9 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroySwapchainKHR(
     (void)pAllocator;
     if (swapchain == VK_NULL_HANDLE) return;
     IcdSwapchain *sc = (IcdSwapchain *)(uintptr_t)swapchain;
+    if (sc->surface_id != 0u && sc->dev && !sc->dev->inst->lost) {
+        (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
+    }
     wsi_destroy_swapchain_resources(sc);
     pthread_mutex_destroy(&sc->lock);
     free(sc);
@@ -857,6 +923,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetSwapchainImagesKHR(
     return (copy < sc->image_count) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
+static void wsi_comp_release_slot_locked(IcdSwapchain *sc, uint32_t slot_idx) {
+    if (!sc || slot_idx >= VKREM_COMP_SLOTS_PER_SURFACE) return;
+    sc->comp_slot_busy_mask &= ~(1u << slot_idx);
+    uint32_t mapped_img = sc->comp_slot_to_img[slot_idx];
+    sc->comp_slot_to_img[slot_idx] = UINT32_MAX;
+    if (mapped_img < sc->image_count) {
+        if (sc->comp_img_inflight[mapped_img] > 0u) {
+            sc->comp_img_inflight[mapped_img]--;
+        }
+        if (sc->comp_img_inflight[mapped_img] == 0u) {
+            sc->comp_busy_mask &= ~(1u << (mapped_img & 31u));
+        }
+    }
+}
+
+static void wsi_comp_apply_retired_mask_locked(IcdSwapchain *sc, uint32_t retired_mask) {
+    if (!sc || retired_mask == 0u) return;
+    for (uint32_t s = 0u; s < VKREM_COMP_SLOTS_PER_SURFACE; ++s) {
+        if ((retired_mask & (1u << s)) != 0u) {
+            wsi_comp_release_slot_locked(sc, s);
+        }
+    }
+}
+
+static void wsi_comp_bind_slot_locked(IcdSwapchain *sc, uint32_t slot_idx, uint32_t img_idx) {
+    if (!sc || slot_idx >= VKREM_COMP_SLOTS_PER_SURFACE || img_idx >= sc->image_count) return;
+    /* Host reused slot_idx -> any previous image occupying this AHB slot has been retired. */
+    wsi_comp_release_slot_locked(sc, slot_idx);
+    sc->comp_slot_to_img[slot_idx] = img_idx;
+    sc->comp_slot_busy_mask |= (1u << slot_idx);
+    sc->comp_img_inflight[img_idx]++;
+    sc->comp_busy_mask |= (1u << (img_idx & 31u));
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
         VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
         VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex) {
@@ -871,19 +971,49 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
         (void)g_wl.display_dispatch_queue_pending(sc->wl.display, sc->wl.wl_queue);
     }
     uint32_t chosen = sc->next_acquire_idx;
-    for (uint32_t k = 0u; k < sc->image_count; ++k) {
-        uint32_t idx = (sc->next_acquire_idx + k) % sc->image_count;
-        if (!sc->images[idx].wl_busy) {
-            chosen = idx;
-            break;
+    if (sc->comp_present) {
+        for (uint32_t k = 0u; k < sc->image_count; ++k) {
+            uint32_t idx = (sc->next_acquire_idx + k) % sc->image_count;
+            bool busy = ((sc->comp_busy_mask & (1u << (idx & 31u))) != 0u)
+                        || (sc->readback_inited && sc->images[idx].wl_busy);
+            if (!busy) {
+                chosen = idx;
+                break;
+            }
+        }
+    } else {
+        for (uint32_t k = 0u; k < sc->image_count; ++k) {
+            uint32_t idx = (sc->next_acquire_idx + k) % sc->image_count;
+            if (!sc->images[idx].wl_busy) {
+                chosen = idx;
+                break;
+            }
         }
     }
     sc->next_acquire_idx = (chosen + 1u) % sc->image_count;
     *pImageIndex = chosen;
+    bool use_coalesce = sc->comp_present && dev->batch_rpc_enabled &&
+                        semaphore != VK_NULL_HANDLE && fence == VK_NULL_HANDLE;
     pthread_mutex_unlock(&sc->lock);
 
-    /* Signal Host semaphore and/or fence via an empty OP_QUEUE_SUBMIT so subsequent
-     * vkQueueSubmit calls waiting on them never deadlock on the Host GPU! */
+    if (use_coalesce) {
+        IcdQueue *q = wsi_get_device_queue(dev);
+        if (!q) return VK_ERROR_DEVICE_LOST;
+        pthread_mutex_lock(&dev->batch_lock);
+        if (dev->pending_acq_sem != 0u) {
+            VkResult pvr = dev_append_pending_acq_sem_locked(dev);
+            if (pvr != VK_SUCCESS) {
+                pthread_mutex_unlock(&dev->batch_lock);
+                return pvr;
+            }
+        }
+        dev->pending_acq_sem = (uint64_t)semaphore;
+        dev->pending_acq_queue_id = q->remote_id;
+        pthread_mutex_unlock(&dev->batch_lock);
+        return VK_SUCCESS;
+    }
+
+    /* Signal Host semaphore and/or fence via an empty OP_QUEUE_SUBMIT when not coalesced. */
     if (semaphore != VK_NULL_HANDLE || fence != VK_NULL_HANDLE) {
         IcdQueue *q = wsi_get_device_queue(dev);
         if (!q) return VK_ERROR_DEVICE_LOST;
@@ -914,6 +1044,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
     IcdDevice *dev = q->dev;
     if (dev->inst->lost) return VK_ERROR_DEVICE_LOST;
     if (pPresentInfo->swapchainCount == 0u) return VK_SUCCESS;
+    if (pPresentInfo->waitSemaphoreCount > VKREM_MAX_SEMAPHORES ||
+        (pPresentInfo->waitSemaphoreCount && !pPresentInfo->pWaitSemaphores) ||
+        !pPresentInfo->pSwapchains || !pPresentInfo->pImageIndices) {
+        return VK_ERROR_UNKNOWN;
+    }
 
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0u; i < pPresentInfo->swapchainCount; ++i) {
@@ -927,6 +1062,120 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
 
         pthread_mutex_lock(&sc->lock);
         IcdSwapchainImage *im = &sc->images[img_idx];
+        uint32_t wcnt = (i == 0u) ? pPresentInfo->waitSemaphoreCount : 0u;
+        if (wcnt > VKREM_MAX_SEMAPHORES) wcnt = VKREM_MAX_SEMAPHORES;
+
+        if (sc->comp_present && sc->surface_id != 0u) {
+            VkResult cvr = VK_SUCCESS;
+            uint32_t comp_rflags = 0u;
+            uint32_t retired_mask = 0u;
+            RemBuf cresp;
+            rb_init(&cresp, 16u);
+            for (uint32_t attempt = 0u; attempt <= ICD_COMP_NOT_READY_MAX_RETRIES; ++attempt) {
+                RemBuf creq;
+                rb_init(&creq, 64u + (size_t)wcnt * 8u);
+                rb_u64(&creq, dev->remote_id);
+                rb_u64(&creq, q->remote_id);
+                rb_u64(&creq, sc->surface_id);
+                rb_u64(&creq, (uint64_t)im->image);
+                rb_u32(&creq, sc->comp_frame_flags);
+                rb_u32(&creq, wcnt);
+                for (uint32_t w = 0u; w < wcnt; ++w) {
+                    rb_u64(&creq, (uint64_t)pPresentInfo->pWaitSemaphores[w]);
+                }
+                rb_reset(&cresp);
+                comp_rflags = 0u;
+                retired_mask = 0u;
+                cvr = dev_batch_flush_and_call(dev, OP_QUEUE_PRESENT_COMPOSITE, 0u,
+                                               &creq, &cresp, &comp_rflags, &retired_mask);
+                rb_free(&creq);
+                if ((comp_rflags & VKREM_RESP_FLAG_SEMAPHORES_CONSUMED) != 0u) {
+                    /* Host already submitted vkQueueSubmit consuming binary wait semaphores;
+                     * never re-wait on them during retry or readback fallback. */
+                    wcnt = 0u;
+                }
+                if (cvr == VK_SUCCESS) {
+                    uint32_t host_slot = img_idx % VKREM_COMP_SLOTS_PER_SURFACE;
+                    if (cresp.len >= 4u) {
+                        RemReader crr;
+                        rr_init(&crr, cresp.data, cresp.len);
+                        uint32_t decoded = rr_u32(&crr);
+                        if (!crr.err && decoded < VKREM_COMP_SLOTS_PER_SURFACE) {
+                            host_slot = decoded;
+                        }
+                    }
+                    wsi_comp_bind_slot_locked(sc, host_slot, img_idx);
+                    wsi_comp_apply_retired_mask_locked(sc, retired_mask);
+                    sc->comp_consecutive_not_ready = 0u;
+                    sc->comp_direct_frames++;
+                    break;
+                }
+                wsi_comp_apply_retired_mask_locked(sc, retired_mask);
+                if (cvr != VK_NOT_READY || attempt == ICD_COMP_NOT_READY_MAX_RETRIES) {
+                    break;
+                }
+                /* Transient host AHB ring backpressure: bounded backoff before retry. */
+                struct timespec backoff = {
+                    .tv_sec = 0,
+                    .tv_nsec = (long)((attempt + 1u) * 2000000L),
+                };
+                (void)nanosleep(&backoff, NULL);
+            }
+            rb_free(&cresp);
+            if (cvr == VK_SUCCESS) {
+                pthread_mutex_unlock(&sc->lock);
+                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_SUCCESS;
+                continue;
+            }
+            if (cvr == VK_ERROR_FEATURE_NOT_PRESENT) {
+                sc->comp_present = false;
+                if (sc->surface_id != 0u && !dev->inst->lost) {
+                    (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
+                    sc->surface_id = 0u;
+                }
+                VkResult fvr = wsi_init_readback_buffers(sc);
+                if (fvr != VK_SUCCESS) {
+                    pthread_mutex_unlock(&sc->lock);
+                    if (pPresentInfo->pResults) pPresentInfo->pResults[i] = fvr;
+                    if (overall == VK_SUCCESS) overall = fvr;
+                    continue;
+                }
+            } else if (cvr == VK_NOT_READY) {
+                sc->comp_consecutive_not_ready++;
+                if (sc->comp_consecutive_not_ready >= ICD_COMP_SUSTAINED_NOT_READY_LIMIT) {
+                    /* Sustained unrecoverable backpressure across multiple frames: downgrade
+                     * and tear down the host composite layer so it cannot freeze over wl_shm. */
+                    sc->comp_present = false;
+                    if (sc->surface_id != 0u && !dev->inst->lost) {
+                        (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
+                        sc->surface_id = 0u;
+                    }
+                }
+                VkResult fvr = wsi_init_readback_buffers(sc);
+                if (fvr != VK_SUCCESS) {
+                    pthread_mutex_unlock(&sc->lock);
+                    if (pPresentInfo->pResults) pPresentInfo->pResults[i] = fvr;
+                    if (overall == VK_SUCCESS) overall = fvr;
+                    continue;
+                }
+            } else {
+                pthread_mutex_unlock(&sc->lock);
+                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = cvr;
+                if (overall == VK_SUCCESS) overall = cvr;
+                continue;
+            }
+        }
+
+        if (!sc->readback_inited) {
+            VkResult fvr = wsi_init_readback_buffers(sc);
+            if (fvr != VK_SUCCESS) {
+                pthread_mutex_unlock(&sc->lock);
+                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = fvr;
+                if (overall == VK_SUCCESS) overall = fvr;
+                continue;
+            }
+        }
+        sc->comp_readback_frames++;
         VkResult vr = wsi_ensure_readback_cmd(sc, q->qf);
         if (vr == VK_SUCCESS) {
             vr = icd_ResetCommandBuffer(sc->readback_cb, 0u);
@@ -999,9 +1248,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             vr = icd_ResetFences((VkDevice)dev, 1u, &sc->readback_fence);
         }
         if (vr == VK_SUCCESS) {
-            uint32_t wcnt = (i == 0u) ? pPresentInfo->waitSemaphoreCount : 0u;
             VkPipelineStageFlags wstages[VKREM_MAX_SEMAPHORES];
-            if (wcnt > VKREM_MAX_SEMAPHORES) wcnt = VKREM_MAX_SEMAPHORES;
             for (uint32_t w = 0u; w < wcnt; ++w) {
                 wstages[w] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             }

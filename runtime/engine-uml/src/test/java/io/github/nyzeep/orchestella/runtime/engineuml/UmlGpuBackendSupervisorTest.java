@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -944,6 +945,81 @@ public final class UmlGpuBackendSupervisorTest {
         } else {
             assertEquals("/dev/null", nullSink.getPath());
         }
+    }
+
+    @Test
+    public void passesCompositeSockWhenConfiguredAndRejectsOverlongCompositePath()
+            throws Exception {
+        Path runtimeDir = tempFolder.newFolder("rt-comp").toPath();
+        Path fakeBinary = createFakeBinary("libuml_vk_host.so");
+        UmlGpuQuotaPolicy quota = UmlGpuQuotaPolicy.forHostRamMb(4096L, 2048L);
+        List<List<String>> capturedArgvs = Collections.synchronizedList(new ArrayList<>());
+
+        FakeGpuProcess daemon = new FakeGpuProcess(7788L, 0, true, "");
+        daemon.exitOnDestroy = true;
+
+        UmlGpuBackendSupervisor supervisor =
+                new UmlGpuBackendSupervisor(
+                        (argv, env, wd) -> {
+                            capturedArgvs.add(List.copyOf(argv));
+                            if (argv.contains("--probe")) {
+                                Path probeOut = Path.of(argValue(argv, "--probe-out"));
+                                Files.writeString(probeOut, HARDWARE_PROBE_JSON, StandardCharsets.UTF_8);
+                                return new FakeGpuProcess(7787L, 0, false, "");
+                            }
+                            Path readyFile = Path.of(argValue(argv, "--ready-file"));
+                            Files.writeString(readyFile, "READY 65356 7788\n", StandardCharsets.UTF_8);
+                            return daemon;
+                        },
+                        null,
+                        100L);
+
+        Path overlongSock = runtimeDir.resolve("a".repeat(110) + ".sock");
+        UmlGpuBackendSupervisor.StartOutcome rejected =
+                supervisor.start(
+                        new UmlGpuBackendSupervisor.StartRequest(
+                                "inst-comp",
+                                "gen-bad",
+                                runtimeDir,
+                                fakeBinary,
+                                65356,
+                                VALID_TOKEN,
+                                quota,
+                                true,
+                                200L,
+                                200L,
+                                overlongSock));
+        assertEquals(UmlGpuBackendSupervisor.State.UNAVAILABLE, rejected.state());
+        assertTrue(rejected.diagnosticReason().contains("sun_path"));
+        assertTrue(capturedArgvs.isEmpty());
+
+        Path validCompositeSock =
+                UmlGpuEndpointLayout.resolve(
+                                runtimeDir,
+                                Paths.get("/tmp/c2"),
+                                "inst-comp",
+                                "gen-ok")
+                        .compositeSocketFile();
+        UmlGpuBackendSupervisor.StartOutcome started =
+                supervisor.start(
+                        new UmlGpuBackendSupervisor.StartRequest(
+                                "inst-comp",
+                                "gen-ok",
+                                runtimeDir,
+                                fakeBinary,
+                                65356,
+                                VALID_TOKEN,
+                                quota,
+                                true,
+                                500L,
+                                500L,
+                                validCompositeSock));
+        assertEquals(UmlGpuBackendSupervisor.State.RUNNING, started.state());
+        List<String> daemonArgv = capturedArgvs.get(1);
+        assertEquals(
+                validCompositeSock.toAbsolutePath().normalize().toString(),
+                argValue(daemonArgv, "--composite-sock"));
+        assertEquals(UmlGpuBackendSupervisor.StopResult.CONFIRMED, supervisor.stop(100L).result());
     }
 
     private Path createFakeBinary(String name) throws IOException {

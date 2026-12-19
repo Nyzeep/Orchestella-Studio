@@ -879,4 +879,225 @@ public final class UmlShmDisplayChannelTest {
             guestToHost.close();
         }
     }
+
+    @Test(timeout = 5000)
+    public void parsesAndValidatesLayersFrameLinesAndClampsAlpha() {
+        UmlShmDisplayChannel.SceneLayersFrame parsed =
+                UmlShmDisplayChannel.parseLayersFrameLine(
+                        "ORCHESTELLA/LAYERS FRAME {\"generation\":42,\"layers\":["
+                                + "{\"surface_id\":7,\"z_order\":2,\"x\":10,\"y\":20,"
+                                + "\"w\":800,\"h\":600,\"crop_x\":1,\"crop_y\":2,"
+                                + "\"crop_w\":798,\"crop_h\":596,\"transform\":3,"
+                                + "\"alpha\":1.5,\"visible\":true},"
+                                + "{\"surface_id\":8,\"z_order\":1,\"visible\":false}]}");
+        assertEquals(42L, parsed.generation());
+        assertEquals(2, parsed.layers().size());
+        UmlShmDisplayChannel.LayerMetadata first = parsed.layers().get(0);
+        assertEquals(7L, first.surfaceId());
+        assertEquals(2, first.zOrder());
+        assertEquals(10, first.x());
+        assertEquals(20, first.y());
+        assertEquals(800, first.width());
+        assertEquals(600, first.height());
+        assertEquals(1, first.cropX());
+        assertEquals(2, first.cropY());
+        assertEquals(798, first.cropWidth());
+        assertEquals(596, first.cropHeight());
+        assertEquals(3, first.transform());
+        assertEquals(1.0f, first.alpha(), 0.0001f);
+        assertTrue(first.visible());
+
+        UmlShmDisplayChannel.LayerMetadata second = parsed.layers().get(1);
+        assertEquals(8L, second.surfaceId());
+        assertEquals(1, second.zOrder());
+        assertFalse(second.visible());
+
+        StringBuilder tooMany = new StringBuilder("ORCHESTELLA/LAYERS FRAME {\"generation\":1,\"layers\":[");
+        for (int i = 0; i <= UmlShmDisplayChannel.MAX_LAYERS_PER_FRAME; i++) {
+            if (i > 0) {
+                tooMany.append(',');
+            }
+            tooMany.append("{\"surface_id\":").append(i + 1).append('}');
+        }
+        tooMany.append("]}");
+        boolean rejected = false;
+        try {
+            UmlShmDisplayChannel.parseLayersFrameLine(tooMany.toString());
+        } catch (IllegalArgumentException expected) {
+            rejected = true;
+        }
+        assertTrue("layer count > MAX_LAYERS_PER_FRAME must be rejected", rejected);
+
+        // 64-bit (pid << 32) | seq surface_id is valid; surface_id == 0 is rejected.
+        long pidSurfaceId = (1234L << 32) | 5L;
+        UmlShmDisplayChannel.SceneLayersFrame wide = UmlShmDisplayChannel.parseLayersFrameLine(
+                "ORCHESTELLA/LAYERS FRAME {\"generation\":2,\"layers\":[{\"surface_id\":"
+                        + pidSurfaceId + ",\"z_order\":1}]}");
+        assertEquals(pidSurfaceId, wide.layers().get(0).surfaceId());
+        boolean zeroRejected = false;
+        try {
+            UmlShmDisplayChannel.parseLayersFrameLine(
+                    "ORCHESTELLA/LAYERS FRAME {\"generation\":2,\"layers\":[{\"surface_id\":0}]}");
+        } catch (IllegalArgumentException expected) {
+            zeroRejected = true;
+        }
+        assertTrue("surface_id == 0 must be rejected", zeroRejected);
+    }
+
+    @Test(timeout = 5000)
+    public void layersClientAuthenticatesAndDeliversSceneUpdates() throws Exception {
+        BytePipe hostToClient = new BytePipe();
+        BytePipe clientToHost = new BytePipe();
+        BlockingQueue<UmlShmDisplayChannel.SceneLayersFrame> received = new LinkedBlockingQueue<>();
+        CountDownLatch handshakeSeen = new CountDownLatch(1);
+        AtomicBoolean authOk = new AtomicBoolean(false);
+
+        Thread mockRelay = new Thread(() -> {
+            try {
+                byte[] lineBuf = new byte[512];
+                int len = 0;
+                InputStream in = clientToHost.input();
+                while (len < lineBuf.length) {
+                    int b = in.read();
+                    if (b < 0 || b == '\n') {
+                        break;
+                    }
+                    lineBuf[len++] = (byte) b;
+                }
+                String preamble = new String(lineBuf, 0, len, StandardCharsets.US_ASCII);
+                authOk.set((UmlShmDisplayChannel.LAYERS_PREAMBLE_PREFIX + TOKEN).equals(preamble));
+                handshakeSeen.countDown();
+                OutputStream out = hostToClient.output();
+                out.write((UmlShmDisplayChannel.LAYERS_READY_LINE + "\n")
+                        .getBytes(StandardCharsets.US_ASCII));
+                out.write(("ORCHESTELLA/LAYERS FRAME {\"generation\":9,\"layers\":[{\"surface_id\":55,"
+                        + "\"z_order\":1,\"x\":4,\"y\":8,\"w\":640,\"h\":480,\"alpha\":0.75,\"visible\":true}]}\n")
+                        .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            } catch (IOException ignored) {
+            }
+        }, "mock-layers-relay");
+        mockRelay.setDaemon(true);
+        mockRelay.start();
+
+        try (UmlShmDisplayChannel.LayersClient client =
+                new UmlShmDisplayChannel.LayersClient(
+                        () -> new RfbDisplayChannel.Streams(
+                                hostToClient.input(),
+                                clientToHost.output(),
+                                () -> {
+                                    hostToClient.close();
+                                    clientToHost.close();
+                                }),
+                        TOKEN,
+                        received::offer)) {
+            assertTrue(client.connect());
+            assertTrue(handshakeSeen.await(2, TimeUnit.SECONDS));
+            assertTrue(authOk.get());
+            UmlShmDisplayChannel.SceneLayersFrame frame = received.poll(2, TimeUnit.SECONDS);
+            assertNotNull(frame);
+            assertEquals(9L, frame.generation());
+            assertEquals(1, frame.layers().size());
+            assertEquals(55L, frame.layers().get(0).surfaceId());
+            assertEquals(0.75f, frame.layers().get(0).alpha(), 0.001f);
+        } finally {
+            hostToClient.close();
+            clientToHost.close();
+        }
+    }
+
+    @Test(timeout = 5000)
+    public void readerRecoversFrameOnSocketTimeoutAndPreservesPartialNotifyOffset() throws Exception {
+        ByteBuffer backing = allocateRing(GEN_1);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(backing);
+        byte[] pixels1 = new byte[4 * 2 * 4];
+        byte[] pixels2 = new byte[4 * 2 * 4];
+
+        BytePipe clientToHost = new BytePipe();
+        CountDownLatch timeoutTriggered = new CountDownLatch(1);
+        CountDownLatch partialReadDone = new CountDownLatch(1);
+        AtomicBoolean emitNextNotify = new AtomicBoolean(false);
+        byte[] notify2 = new byte[UmlShmDisplayChannel.NOTIFY_FRAME_BYTES];
+        notify2[0] = (byte) UmlShmDisplayChannel.NOTIFY_FRAME;
+        notify2[1] = 1;
+        notify2[8] = 2;
+
+        InputStream flakyIn = new InputStream() {
+            private int phase;
+            private int secondPos;
+            private final byte[] readyBytes =
+                    (UmlShmDisplayChannel.READY_LINE + "\n").getBytes(StandardCharsets.US_ASCII);
+            private int readyPos;
+
+            @Override
+            public int read() throws IOException {
+                if (readyPos < readyBytes.length) {
+                    return readyBytes[readyPos++] & 0xFF;
+                }
+                return -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (phase == 0) {
+                    phase = 1;
+                    int take = Math.min(5, len);
+                    System.arraycopy(notify2, 0, b, off, take);
+                    secondPos = take;
+                    return take;
+                }
+                if (phase == 1) {
+                    partialReadDone.countDown();
+                    if (!emitNextNotify.get()) {
+                        try {
+                            Thread.sleep(10L);
+                        } catch (InterruptedException stop) {
+                            return -1;
+                        }
+                        timeoutTriggered.countDown();
+                        throw new java.net.SocketTimeoutException("simulated stalled wakeup");
+                    }
+                    phase = 2;
+                }
+                if (secondPos < notify2.length) {
+                    int take = Math.min(notify2.length - secondPos, len);
+                    System.arraycopy(notify2, secondPos, b, off, take);
+                    secondPos += take;
+                    return take;
+                }
+                try {
+                    Thread.sleep(100L);
+                } catch (InterruptedException stop) {
+                    return -1;
+                }
+                return -1;
+            }
+        };
+
+        BlockingQueue<Long> seqs = new LinkedBlockingQueue<>();
+        try (UmlShmDisplayChannel channel = new UmlShmDisplayChannel(
+                () -> new RfbDisplayChannel.Streams(flakyIn, clientToHost.output(), clientToHost::close),
+                () -> region,
+                TOKEN,
+                GEN_1)) {
+            channel.registerFrameListener(frame -> seqs.offer(frame.frameId()));
+            assertTrue(channel.connect());
+            assertTrue(partialReadDone.await(2, TimeUnit.SECONDS));
+            assertTrue(timeoutTriggered.await(2, TimeUnit.SECONDS));
+            // Publish frame 1 into mmap without sending any TCP notify; next timeout must recover it.
+            publishFrame(backing, 0, 2L, 1L, 1000L, 4, 2, 16, 0, 0, 4, 2, true, pixels1);
+            Long seq1 = seqs.poll(2, TimeUnit.SECONDS);
+            assertEquals(Long.valueOf(1L), seq1);
+            assertTrue(channel.timeoutRecoveryFrames() >= 1L);
+
+            // Now publish frame 2 and release the remaining 11 bytes of the partial notify frame.
+            publishFrame(backing, 1, 2L, 2L, 2000L, 4, 2, 16, 0, 0, 4, 2, true, pixels2);
+            emitNextNotify.set(true);
+            Long seq2 = seqs.poll(2, TimeUnit.SECONDS);
+            assertEquals(Long.valueOf(2L), seq2);
+        } finally {
+            clientToHost.close();
+        }
+    }
 }

@@ -44,11 +44,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_EndCommandBuffer(VkCommandBuffer comma
     }
     rb_u32(&req, (uint32_t)cb->stream.len);
     if (cb->stream.len > 0u) rb_write(&req, cb->stream.data, cb->stream.len);
-    RemBuf resp;
-    rb_init(&resp, 64u);
-    VkResult vr = icd_rpc(cb->dev->inst, OP_SUBMIT_COMMAND_STREAM, 0u, &req, &resp, NULL);
+    VkResult vr = dev_batch_enqueue(cb->dev, OP_SUBMIT_COMMAND_STREAM, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
     return vr;
 }
 
@@ -63,11 +60,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetCommandBuffer(
     rb_u64(&req, cb->dev->remote_id);
     rb_u64(&req, cb->remote_id);
     rb_u32(&req, flags);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(cb->dev->inst, OP_RESET_COMMAND_BUFFER, 0u, &req, &resp, NULL);
+    VkResult vr = dev_batch_enqueue(cb->dev, OP_RESET_COMMAND_BUFFER, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
     return vr;
 }
 

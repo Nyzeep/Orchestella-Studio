@@ -59,6 +59,19 @@ public:
     bool isReady() const { return isReady_; }
     float getLastPresentTimeMs() const { return lastPresentTimeMs_; }
 
+    // Additive accessors for HostCompositor multi-layer base texture sharing
+    EGLDisplay eglDisplay() const { return eglDisplay_; }
+    EGLSurface eglSurface() const { return eglSurface_; }
+    EGLContext eglContext() const { return eglContext_; }
+    GLuint targetTexture() const { return targetTexture_; }
+    int textureWidth() const { return textureWidth_; }
+    int textureHeight() const { return textureHeight_; }
+    int surfaceWidth() const { return surfaceWidth_; }
+    int surfaceHeight() const { return surfaceHeight_; }
+    bool drawBaseLayerInCurrentContext(int viewportWidth, int viewportHeight);
+    bool flushDeferredSwap();
+    void setDeferSwap(bool defer) { deferSwap_ = defer; }
+
 private:
     bool initEgl();
     void terminateEgl();
@@ -92,6 +105,7 @@ private:
     GLuint targetTexture_ = 0;
     int textureWidth_ = 0;
     int textureHeight_ = 0;
+    ViewportRect lastViewport_{0, 0, 0, 0, 0, 0};
 
     // Ping-pong PBO streaming buffers
     GLuint pboIds_[2] = {0, 0};
@@ -99,8 +113,10 @@ private:
     bool pboInitialized_ = false;
     size_t pboCapacityBytes_ = 0;
     bool firstFrame_ = true;
+    bool needGlErrorCheck_ = true;
 
     bool isReady_ = false;
+    bool deferSwap_ = false;
     float lastPresentTimeMs_ = 0.0f;
 };
 

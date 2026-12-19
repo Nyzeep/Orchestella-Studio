@@ -183,6 +183,9 @@ class CodegenVkRemotingTests(unittest.TestCase):
             self.assertIn("0x4F52564Bu", limits_hdr)
             self.assertIn("GUEST_GPU_RELAY_PORT", limits_hdr)
             self.assertIn("65356", limits_hdr)
+            self.assertIn("VKREM_MAX_BATCH_OPS", limits_hdr)
+            self.assertIn("VKREM_MAX_BATCH_BYTES", limits_hdr)
+            self.assertIn("VKREM_COMP_MAX_SURFACES", limits_hdr)
 
     def test_real_vk_xml_verify_sha256_and_check_checked_in_headers(self) -> None:
         real_xml = find_real_vk_xml()

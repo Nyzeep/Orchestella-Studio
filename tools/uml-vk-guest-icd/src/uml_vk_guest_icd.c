@@ -89,6 +89,10 @@ struct IcdInstance {
     bool            lost;
     bool            host_supports_hostfs;
     bool            host_supports_pipeline_rendering;
+    bool            host_supports_host_composite;
+    bool            host_supports_batch_rpc;
+    bool            host_supports_async_present;
+    bool            enable_host_composite;
     atomic_bool     hostfs_read_ok;
     uint32_t        negotiated_version;
     char            hostfs_dir[512];
@@ -112,6 +116,14 @@ struct IcdDevice {
     IcdInstance     *inst;
     IcdPhysDev      *phys;
     uint32_t         primary_qf;
+    bool             host_composite_enabled;
+    bool             batch_rpc_enabled;
+    bool             async_present_enabled;
+    pthread_mutex_t  batch_lock;
+    RemBuf           batch_buf;
+    uint32_t         batch_count;
+    uint64_t         pending_acq_sem;
+    uint64_t         pending_acq_queue_id;
     pthread_mutex_t  mem_lock;
     IcdMem          *mems;
     IcdBufMeta      *bufs;
@@ -196,6 +208,11 @@ static bool icd_connect(IcdInstance *inst) {
     inst->fd = fd;
     inst->host_supports_hostfs = (aresp.flags & VKREM_FLAG_HOSTFS) != 0u;
     inst->host_supports_pipeline_rendering = (aresp.flags & VKREM_FLAG_PIPELINE_RENDERING) != 0u;
+    inst->host_supports_host_composite = (aresp.flags & VKREM_FLAG_HOST_COMPOSITE) != 0u;
+    inst->host_supports_batch_rpc = (aresp.flags & VKREM_FLAG_BATCH_RPC) != 0u;
+    inst->host_supports_async_present = (aresp.flags & VKREM_FLAG_ASYNC_PRESENT) != 0u;
+    const char *hc_env = getenv("ORCHESTELLA_VK_HOST_COMPOSITE");
+    inst->enable_host_composite = !(hc_env && strcmp(hc_env, "0") == 0);
     bool hfs_read_ok = false;
     if (inst->host_supports_hostfs && inst->hostfs_dir[0] != '\0') {
         struct stat hst;
@@ -217,8 +234,9 @@ static bool icd_connect(IcdInstance *inst) {
     return true;
 }
 
-static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
-                        const RemBuf *req, RemBuf *resp, uint32_t *out_flags) {
+static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t flags,
+                                const RemBuf *req, RemBuf *resp, uint32_t *out_flags,
+                                void *read_dst, size_t read_size, uint32_t *out_reserved) {
     if (!inst) return VK_ERROR_DEVICE_LOST;
     if (req && req->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pthread_mutex_lock(&inst->lock);
@@ -239,7 +257,15 @@ static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
     memset(&rhdr, 0, sizeof(rhdr));
     if (ok) ok = sock_recv_all(inst->fd, &rhdr, sizeof(rhdr));
     if (ok && rhdr.payload_len > VKREM_MAX_PAYLOAD_BYTES) ok = false;
-    if (ok && rhdr.payload_len > 0u) {
+    if (ok && read_dst) {
+        /* Never grow or free the caller's mapping on length mismatch. */
+        if (rhdr.vk_result == VK_SUCCESS) {
+            ok = (rhdr.payload_len == read_size) &&
+                 (read_size == 0u || sock_recv_all(inst->fd, read_dst, read_size));
+        } else {
+            ok = (rhdr.payload_len == 0u);
+        }
+    } else if (ok && rhdr.payload_len > 0u) {
         if (!resp) {
             ok = false;
         } else {
@@ -265,8 +291,190 @@ static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
         return VK_ERROR_DEVICE_LOST;
     }
     if (out_flags) *out_flags = rhdr.flags;
+    if (out_reserved) *out_reserved = rhdr.reserved;
     pthread_mutex_unlock(&inst->lock);
     return (VkResult)rhdr.vk_result;
+}
+
+static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
+                        const RemBuf *req, RemBuf *resp, uint32_t *out_flags) {
+    return icd_rpc_receive(inst, opcode, flags, req, resp, out_flags, NULL, 0u, NULL);
+}
+
+static VkResult dev_batch_flush_locked(IcdDevice *dev, uint32_t tail_op, uint32_t tail_flags,
+                                       const RemBuf *tail_req, RemBuf *tail_resp,
+                                       uint32_t *tail_out_flags, uint32_t *out_reserved);
+
+static VkResult dev_append_pending_acq_sem_locked(IcdDevice *dev) {
+    if (dev->pending_acq_sem == 0u) return VK_SUCCESS;
+    uint64_t sem_id = dev->pending_acq_sem;
+    uint64_t qid = dev->pending_acq_queue_id;
+    dev->pending_acq_sem = 0u;
+    dev->pending_acq_queue_id = 0u;
+    RemBuf sreq;
+    rb_init(&sreq, 64u);
+    rb_u64(&sreq, dev->remote_id);
+    rb_u64(&sreq, qid);
+    rb_u32(&sreq, 1u);
+    rb_u64(&sreq, 0ULL); /* fence */
+    rb_u32(&sreq, 0u);   /* waitCount */
+    rb_u32(&sreq, 0u);   /* cmdCount */
+    rb_u32(&sreq, 1u);   /* signalCount */
+    rb_u32(&sreq, 0u);   /* has_tl */
+    rb_u64(&sreq, sem_id);
+    if (sreq.oom) {
+        rb_free(&sreq);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (dev->batch_count >= VKREM_MAX_BATCH_OPS ||
+        4u + dev->batch_buf.len + 12u + sreq.len > (size_t)VKREM_MAX_BATCH_BYTES) {
+        VkResult fvr = dev_batch_flush_locked(dev, 0u, 0u, NULL, NULL, NULL, NULL);
+        if (fvr != VK_SUCCESS) {
+            rb_free(&sreq);
+            return fvr;
+        }
+    }
+    rb_u32(&dev->batch_buf, OP_QUEUE_SUBMIT);
+    rb_u32(&dev->batch_buf, 0u);
+    rb_u32(&dev->batch_buf, (uint32_t)sreq.len);
+    rb_write(&dev->batch_buf, sreq.data, sreq.len);
+    dev->batch_count++;
+    bool oom = dev->batch_buf.oom;
+    rb_free(&sreq);
+    return oom ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+}
+
+static VkResult dev_batch_flush_locked(IcdDevice *dev, uint32_t tail_op, uint32_t tail_flags,
+                                       const RemBuf *tail_req, RemBuf *tail_resp,
+                                       uint32_t *tail_out_flags, uint32_t *out_reserved) {
+    if (tail_req && tail_req->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (dev->pending_acq_sem != 0u) {
+        VkResult pvr = dev_append_pending_acq_sem_locked(dev);
+        if (pvr != VK_SUCCESS) return pvr;
+    }
+    if (!dev->batch_rpc_enabled || dev->batch_count == 0u) {
+        if (tail_op == 0u) return VK_SUCCESS;
+        return icd_rpc_receive(dev->inst, tail_op, tail_flags, tail_req,
+                               tail_resp, tail_out_flags, NULL, 0u, out_reserved);
+    }
+
+    uint32_t tail_len = (tail_op && tail_req) ? (uint32_t)tail_req->len : 0u;
+    uint32_t total = dev->batch_count + (tail_op ? 1u : 0u);
+    size_t combined_bytes = 4u + dev->batch_buf.len + (tail_op ? (12u + (size_t)tail_len) : 0u);
+    if (tail_op != 0u &&
+        (total > VKREM_MAX_BATCH_OPS || combined_bytes > (size_t)VKREM_MAX_BATCH_BYTES)) {
+        VkResult pre_vr = dev_batch_flush_locked(dev, 0u, 0u, NULL, NULL, NULL, NULL);
+        if (pre_vr != VK_SUCCESS) return pre_vr;
+        return icd_rpc_receive(dev->inst, tail_op, tail_flags, tail_req,
+                               tail_resp, tail_out_flags, NULL, 0u, out_reserved);
+    }
+    RemBuf batch_req;
+    rb_init(&batch_req, 16u + dev->batch_buf.len + tail_len + 16u);
+    rb_u32(&batch_req, total);
+    if (dev->batch_buf.len > 0u) {
+        rb_write(&batch_req, dev->batch_buf.data, dev->batch_buf.len);
+    }
+    if (tail_op) {
+        rb_u32(&batch_req, tail_op);
+        rb_u32(&batch_req, tail_flags);
+        rb_u32(&batch_req, tail_len);
+        if (tail_len > 0u && tail_req->data) {
+            rb_write(&batch_req, tail_req->data, tail_len);
+        }
+    }
+    rb_reset(&dev->batch_buf);
+    dev->batch_count = 0u;
+
+    RemBuf batch_resp;
+    rb_init(&batch_resp, 256u);
+    VkResult outer_vr = icd_rpc_receive(dev->inst, OP_BATCH_RPC, 0u, &batch_req, &batch_resp,
+                                        NULL, NULL, 0u, out_reserved);
+    rb_free(&batch_req);
+
+    if (batch_resp.len >= 8u) {
+        RemReader rr;
+        rr_init(&rr, batch_resp.data, batch_resp.len);
+        int32_t first_failed = rr_i32(&rr);
+        uint32_t exec_cnt = rr_u32(&rr);
+        VkResult first_err = outer_vr;
+        for (uint32_t i = 0u; i < exec_cnt; ++i) {
+            int32_t sub_vr = rr_i32(&rr);
+            uint32_t sub_flags = rr_u32(&rr);
+            uint32_t sub_len = rr_u32(&rr);
+            const uint8_t *sub_data = rr_view(&rr, sub_len);
+            if (rr.err) {
+                first_err = VK_ERROR_DEVICE_LOST;
+                break;
+            }
+            if ((int32_t)i == first_failed) {
+                first_err = (VkResult)sub_vr;
+            }
+            if (tail_op != 0u && i == total - 1u &&
+                (first_failed == -1 || first_failed == (int32_t)i)) {
+                if (tail_out_flags) *tail_out_flags = sub_flags;
+                if (tail_resp) {
+                    rb_reset(tail_resp);
+                    if (sub_len > 0u && sub_data) rb_write(tail_resp, sub_data, sub_len);
+                }
+            }
+        }
+        rb_free(&batch_resp);
+        return (first_failed == -1) ? outer_vr : first_err;
+    }
+    rb_free(&batch_resp);
+    return outer_vr;
+}
+
+static VkResult dev_batch_flush_and_call(IcdDevice *dev, uint32_t tail_op, uint32_t tail_flags,
+                                         const RemBuf *tail_req, RemBuf *tail_resp,
+                                         uint32_t *tail_out_flags, uint32_t *out_reserved) {
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    pthread_mutex_lock(&dev->batch_lock);
+    VkResult vr = dev_batch_flush_locked(dev, tail_op, tail_flags, tail_req,
+                                         tail_resp, tail_out_flags, out_reserved);
+    pthread_mutex_unlock(&dev->batch_lock);
+    return vr;
+}
+
+static VkResult icd_dev_rpc(IcdDevice *dev, uint32_t opcode, uint32_t flags,
+                            const RemBuf *req, RemBuf *resp, uint32_t *out_flags) {
+    return dev_batch_flush_and_call(dev, opcode, flags, req, resp, out_flags, NULL);
+}
+
+static VkResult dev_batch_enqueue(IcdDevice *dev, uint32_t opcode, uint32_t flags, const RemBuf *req) {
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    if (req && req->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    size_t rlen = req ? req->len : 0u;
+    if (!dev->batch_rpc_enabled || rlen > (size_t)(VKREM_BATCH_FLUSH_THRESHOLD / 2u)) {
+        return dev_batch_flush_and_call(dev, opcode, flags, req, NULL, NULL, NULL);
+    }
+    pthread_mutex_lock(&dev->batch_lock);
+    if (dev->pending_acq_sem != 0u) {
+        VkResult pvr = dev_append_pending_acq_sem_locked(dev);
+        if (pvr != VK_SUCCESS) {
+            pthread_mutex_unlock(&dev->batch_lock);
+            return pvr;
+        }
+    }
+    if (dev->batch_count >= VKREM_MAX_BATCH_OPS - 1u ||
+        dev->batch_buf.len + 12u + rlen > (size_t)VKREM_BATCH_FLUSH_THRESHOLD ||
+        4u + dev->batch_buf.len + 12u + rlen > (size_t)VKREM_MAX_BATCH_BYTES) {
+        VkResult fvr = dev_batch_flush_locked(dev, 0u, 0u, NULL, NULL, NULL, NULL);
+        if (fvr != VK_SUCCESS) {
+            pthread_mutex_unlock(&dev->batch_lock);
+            return fvr;
+        }
+    }
+    rb_u32(&dev->batch_buf, opcode);
+    rb_u32(&dev->batch_buf, flags);
+    rb_u32(&dev->batch_buf, (uint32_t)rlen);
+    if (rlen > 0u && req->data) {
+        rb_write(&dev->batch_buf, req->data, rlen);
+    }
+    dev->batch_count++;
+    bool oom = dev->batch_buf.oom;
+    pthread_mutex_unlock(&dev->batch_lock);
+    return oom ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
 }
 
 /* -------------------------------------------------------------------------
@@ -292,18 +500,9 @@ static VkResult mem_read_inline_chunked(IcdDevice *dev, uint64_t mem_remote_id,
         rb_u64(&req, mem_remote_id);
         rb_u64(&req, off + pos);
         rb_u64(&req, chunk);
-        RemBuf resp;
-        rb_init(&resp, (size_t)chunk + 64u);
-        VkResult vr = icd_rpc(dev->inst, OP_MEM_READ, 0u, &req, &resp, NULL);
-        if (vr == VK_SUCCESS) {
-            if (resp.len != chunk) {
-                vr = VK_ERROR_MEMORY_MAP_FAILED;
-            } else {
-                memcpy(out + pos, resp.data, (size_t)chunk);
-            }
-        }
+        VkResult vr = icd_rpc_receive(dev->inst, OP_MEM_READ, 0u, &req, NULL, NULL,
+                                      out + pos, (size_t)chunk, NULL);
         rb_free(&req);
-        rb_free(&resp);
         if (vr != VK_SUCCESS) return vr;
         pos += chunk;
     }
@@ -314,6 +513,10 @@ static VkResult mem_read_into_dst(IcdDevice *dev, uint64_t mem_remote_id,
                                   uint64_t off, uint64_t sz, void *dst) {
     if (sz == 0u) return VK_SUCCESS;
     if (!dev || !dst) return VK_ERROR_MEMORY_MAP_FAILED;
+    if (dev->batch_rpc_enabled) {
+        VkResult fvr = dev_batch_flush_and_call(dev, 0u, 0u, NULL, NULL, NULL, NULL);
+        if (fvr != VK_SUCCESS) return fvr;
+    }
     bool use_hostfs = dev->inst->host_supports_hostfs &&
                       atomic_load(&dev->inst->hostfs_read_ok) &&
                       dev->inst->hostfs_dir[0] != '\0' && sz >= 16384u;
@@ -329,7 +532,7 @@ static VkResult mem_read_into_dst(IcdDevice *dev, uint64_t mem_remote_id,
     RemBuf resp;
     rb_init(&resp, 64u);
     uint32_t rflags = 0u;
-    VkResult vr = icd_rpc(dev->inst, OP_MEM_READ, VKREM_FLAG_HOSTFS, &req, &resp, &rflags);
+    VkResult vr = icd_dev_rpc(dev, OP_MEM_READ, VKREM_FLAG_HOSTFS, &req, &resp, &rflags);
     bool need_tcp_fallback = false;
     if (vr == VK_SUCCESS) {
         if (rflags & VKREM_FLAG_HOSTFS) {
@@ -390,14 +593,11 @@ static VkResult mem_push_range(IcdDevice *dev, IcdMem *m, uint64_t off, uint64_t
             rb_u64(&req, off);
             rb_u64(&req, sz);
             rb_u32(&req, seq);
-            RemBuf resp;
-            rb_init(&resp, 32u);
-            VkResult vr = icd_rpc(dev->inst, OP_MEM_WRITE, VKREM_FLAG_HOSTFS, &req, &resp, NULL);
+            VkResult vr = dev_batch_enqueue(dev, OP_MEM_WRITE, VKREM_FLAG_HOSTFS, &req);
             if (vr == VK_SUCCESS && m->last_synced) {
                 memcpy(m->last_synced + off, m->shadow + off, (size_t)sz);
             }
             rb_free(&req);
-            rb_free(&resp);
             return vr;
         }
     }
@@ -412,11 +612,8 @@ static VkResult mem_push_range(IcdDevice *dev, IcdMem *m, uint64_t off, uint64_t
         rb_u64(&req, off + pos);
         rb_u64(&req, chunk);
         rb_write(&req, m->shadow + off + pos, (size_t)chunk);
-        RemBuf resp;
-        rb_init(&resp, 32u);
-        VkResult vr = icd_rpc(dev->inst, OP_MEM_WRITE, 0u, &req, &resp, NULL);
+        VkResult vr = dev_batch_enqueue(dev, OP_MEM_WRITE, 0u, &req);
         rb_free(&req);
-        rb_free(&resp);
         if (vr != VK_SUCCESS) return vr;
         if (m->last_synced) {
             memcpy(m->last_synced + off + pos, m->shadow + off + pos, (size_t)chunk);
@@ -1310,7 +1507,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
 
     RemBuf resp;
     rb_init(&resp, 64u);
-    VkResult vr = icd_rpc(pd->inst, OP_CREATE_DEVICE, 0u, &req, &resp, NULL);
+    uint32_t want = 0u;
+    if (pd->inst->host_supports_host_composite && pd->inst->enable_host_composite) {
+        want |= VKREM_FLAG_HOST_COMPOSITE;
+    }
+    if (pd->inst->host_supports_batch_rpc) {
+        want |= VKREM_FLAG_BATCH_RPC;
+    }
+    if (pd->inst->host_supports_async_present) {
+        want |= VKREM_FLAG_ASYNC_PRESENT;
+    }
+    uint32_t accepted = 0u;
+    VkResult vr = icd_rpc(pd->inst, OP_CREATE_DEVICE, want, &req, &resp, &accepted);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -1334,6 +1542,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             dev->inst = pd->inst;
             dev->phys = pd;
             dev->primary_qf = primary_qf;
+            dev->host_composite_enabled = ((want & accepted & VKREM_FLAG_HOST_COMPOSITE) != 0u);
+            dev->batch_rpc_enabled = ((want & accepted & VKREM_FLAG_BATCH_RPC) != 0u);
+            dev->async_present_enabled = ((want & accepted & VKREM_FLAG_ASYNC_PRESENT) != 0u);
+            pthread_mutex_init(&dev->batch_lock, NULL);
+            rb_init(&dev->batch_buf, 4096u);
             dev->next_local_tpl_id = 1u;
             pthread_mutex_init(&dev->mem_lock, NULL);
             *pDevice = (VkDevice)dev;
@@ -1355,10 +1568,12 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyDevice(
         rb_u64(&req, dev->remote_id);
         RemBuf resp;
         rb_init(&resp, 32u);
-        (void)icd_rpc(dev->inst, OP_DESTROY_DEVICE, 0u, &req, &resp, NULL);
+        (void)icd_dev_rpc(dev, OP_DESTROY_DEVICE, 0u, &req, &resp, NULL);
         rb_free(&req);
         rb_free(&resp);
     }
+    pthread_mutex_destroy(&dev->batch_lock);
+    rb_free(&dev->batch_buf);
     while (dev->cmd_bufs) {
         IcdCmdBuf *cb = dev->cmd_bufs;
         dev->cmd_bufs = cb->next;
@@ -1415,7 +1630,7 @@ static void icd_get_device_queue_common(VkDevice device, uint32_t opcode, uint32
     rb_u32(&req, queueIndex);
     RemBuf resp;
     rb_init(&resp, 32u);
-    if (icd_rpc(dev->inst, opcode, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+    if (icd_dev_rpc(dev, opcode, 0u, &req, &resp, NULL) == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         uint64_t qid = rr_u64(&rr);
@@ -1463,7 +1678,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_DeviceWaitIdle(VkDevice device) {
     rb_u64(&req, dev->remote_id);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_DEVICE_WAIT_IDLE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_DEVICE_WAIT_IDLE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
@@ -1479,7 +1694,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueWaitIdle(VkQueue queue) {
     rb_u64(&req, q->remote_id);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(q->dev->inst, OP_QUEUE_WAIT_IDLE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(q->dev, OP_QUEUE_WAIT_IDLE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(q->dev);
@@ -1512,7 +1727,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateMemory(
     rb_u32(&req, afi ? afi->flags : 0u);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_ALLOCATE_MEMORY, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_ALLOCATE_MEMORY, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -1526,7 +1741,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateMemory(
                 rb_u64(&freq, dev->remote_id);
                 rb_u64(&freq, id);
                 rb_init(&fresp, 32u);
-                (void)icd_rpc(dev->inst, OP_FREE_MEMORY, 0u, &freq, &fresp, NULL);
+                (void)icd_dev_rpc(dev, OP_FREE_MEMORY, 0u, &freq, &fresp, NULL);
                 rb_free(&freq);
                 rb_free(&fresp);
             }
@@ -1574,11 +1789,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_FreeMemory(
     rb_init(&req, 32u);
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, id);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_FREE_MEMORY, 0u, &req, &resp, NULL);
+    (void)dev_batch_enqueue(dev, OP_FREE_MEMORY, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL icd_MapMemory(
@@ -1665,10 +1877,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_FlushMappedMemoryRanges(
     pthread_mutex_unlock(&dev->mem_lock);
 
     if (vr == VK_SUCCESS) {
-        RemBuf resp;
-        rb_init(&resp, 32u);
-        vr = icd_rpc(dev->inst, OP_FLUSH_MAPPED_MEMORY_RANGES, 0u, &req, &resp, NULL);
-        rb_free(&resp);
+        vr = dev_batch_enqueue(dev, OP_FLUSH_MAPPED_MEMORY_RANGES, 0u, &req);
     }
     rb_free(&req);
     return vr;
@@ -1691,7 +1900,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_InvalidateMappedMemoryRanges(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_INVALIDATE_MAPPED_MEMORY_RANGES, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_INVALIDATE_MAPPED_MEMORY_RANGES, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     if (vr != VK_SUCCESS) return vr;
@@ -1722,7 +1931,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceMemoryCommitment(
     RemBuf resp;
     rb_init(&resp, 32u);
     *pCommittedMemoryInBytes = 0u;
-    if (icd_rpc(dev->inst, OP_GET_DEVICE_MEMORY_COMMITMENT, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+    if (icd_dev_rpc(dev, OP_GET_DEVICE_MEMORY_COMMITMENT, 0u, &req, &resp, NULL) == VK_SUCCESS &&
         resp.len >= 8u) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -1765,7 +1974,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateBuffer(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_BUFFER, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_BUFFER, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -1805,11 +2014,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyBuffer(
     rb_init(&req, 32u);
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, id);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_BUFFER, 0u, &req, &resp, NULL);
+    (void)dev_batch_enqueue(dev, OP_DESTROY_BUFFER, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
 }
 
 static VKAPI_ATTR void VKAPI_CALL icd_GetBufferMemoryRequirements(
@@ -1822,7 +2028,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetBufferMemoryRequirements(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
-    if (icd_rpc(dev->inst, OP_GET_BUFFER_MEM_REQ, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+    if (icd_dev_rpc(dev, OP_GET_BUFFER_MEM_REQ, 0u, &req, &resp, NULL) == VK_SUCCESS &&
         resp.len >= sizeof(*pMemoryRequirements)) {
         memcpy(pMemoryRequirements, resp.data, sizeof(*pMemoryRequirements));
     }
@@ -1841,7 +2047,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetBufferMemoryRequirements2(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
-    if (icd_rpc(dev->inst, OP_GET_BUFFER_MEMORY_REQUIREMENTS2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+    if (icd_dev_rpc(dev, OP_GET_BUFFER_MEMORY_REQUIREMENTS2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
@@ -1873,7 +2079,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceBufferMemoryRequirements(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
-    if (icd_rpc(dev->inst, OP_GET_DEVICE_BUFFER_MEMORY_REQUIREMENTS, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+    if (icd_dev_rpc(dev, OP_GET_DEVICE_BUFFER_MEMORY_REQUIREMENTS, 0u, &req, &resp, NULL) == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
@@ -1914,7 +2120,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_BindBufferMemory(
     rb_u64(&req, memoryOffset);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_BIND_BUFFER_MEM, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_BIND_BUFFER_MEM, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -1939,7 +2145,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_BindBufferMemory2(
     pthread_mutex_unlock(&dev->mem_lock);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_BIND_BUFFER_MEMORY2, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_BIND_BUFFER_MEMORY2, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -1955,7 +2161,7 @@ static VKAPI_ATTR VkDeviceAddress VKAPI_CALL icd_GetBufferDeviceAddress(
     RemBuf resp;
     rb_init(&resp, 32u);
     VkDeviceAddress addr = 0u;
-    if (icd_rpc(dev->inst, OP_GET_BUFFER_DEVICE_ADDRESS, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+    if (icd_dev_rpc(dev, OP_GET_BUFFER_DEVICE_ADDRESS, 0u, &req, &resp, NULL) == VK_SUCCESS &&
         resp.len >= 8u) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -1981,7 +2187,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateBufferView(
     rb_u64(&req, pCreateInfo->range);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_BUFFER_VIEW, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_BUFFER_VIEW, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2003,7 +2209,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyBufferView(
     rb_u64(&req, (uint64_t)bufferView);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_BUFFER_VIEW, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_BUFFER_VIEW, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2045,7 +2251,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateImage(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_IMAGE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_IMAGE, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2065,11 +2271,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyImage(
     rb_init(&req, 32u);
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, (uint64_t)image);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_IMAGE, 0u, &req, &resp, NULL);
+    (void)dev_batch_enqueue(dev, OP_DESTROY_IMAGE, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
 }
 
 static VKAPI_ATTR void VKAPI_CALL icd_GetImageMemoryRequirements(
@@ -2082,7 +2285,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetImageMemoryRequirements(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
-    if (icd_rpc(dev->inst, OP_GET_IMAGE_MEM_REQ, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+    if (icd_dev_rpc(dev, OP_GET_IMAGE_MEM_REQ, 0u, &req, &resp, NULL) == VK_SUCCESS &&
         resp.len >= sizeof(*pMemoryRequirements)) {
         memcpy(pMemoryRequirements, resp.data, sizeof(*pMemoryRequirements));
     }
@@ -2101,7 +2304,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetImageMemoryRequirements2(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
-    if (icd_rpc(dev->inst, OP_GET_IMAGE_MEMORY_REQUIREMENTS2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+    if (icd_dev_rpc(dev, OP_GET_IMAGE_MEMORY_REQUIREMENTS2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
@@ -2141,7 +2344,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetDeviceImageMemoryRequirements(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
-    if (icd_rpc(dev->inst, OP_GET_DEVICE_IMAGE_MEMORY_REQUIREMENTS, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+    if (icd_dev_rpc(dev, OP_GET_DEVICE_IMAGE_MEMORY_REQUIREMENTS, 0u, &req, &resp, NULL) == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         rr_read(&rr, &pMemoryRequirements->memoryRequirements, sizeof(VkMemoryRequirements));
@@ -2168,7 +2371,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_BindImageMemory(
     rb_u64(&req, memoryOffset);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_BIND_IMAGE_MEM, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_BIND_IMAGE_MEM, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -2194,7 +2397,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_BindImageMemory2(
     pthread_mutex_unlock(&dev->mem_lock);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_BIND_IMAGE_MEMORY2, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_BIND_IMAGE_MEMORY2, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -2212,7 +2415,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetImageSubresourceLayout(
     RemBuf resp;
     rb_init(&resp, 64u);
     memset(pLayout, 0, sizeof(*pLayout));
-    if (icd_rpc(dev->inst, OP_GET_IMAGE_SUBRESOURCE_LAYOUT, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+    if (icd_dev_rpc(dev, OP_GET_IMAGE_SUBRESOURCE_LAYOUT, 0u, &req, &resp, NULL) == VK_SUCCESS &&
         resp.len >= sizeof(*pLayout)) {
         memcpy(pLayout, resp.data, sizeof(*pLayout));
     }
@@ -2243,7 +2446,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateImageView(
     if (uci) rb_u32(&req, uci->usage);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_IMAGE_VIEW, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_IMAGE_VIEW, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2265,7 +2468,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyImageView(
     rb_u64(&req, (uint64_t)imageView);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_IMAGE_VIEW, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_IMAGE_VIEW, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2293,7 +2496,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSampler(
     if (red) rb_u32(&req, (uint32_t)red->reductionMode);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_SAMPLER, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_SAMPLER, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2315,7 +2518,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroySampler(
     rb_u64(&req, (uint64_t)sampler);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_SAMPLER, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_SAMPLER, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2333,7 +2536,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateShaderModule(
     rb_write(&req, pCreateInfo->pCode, pCreateInfo->codeSize);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_SHADER_MODULE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_SHADER_MODULE, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2355,7 +2558,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyShaderModule(
     rb_u64(&req, (uint64_t)shaderModule);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_SHADER_MODULE, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_SHADER_MODULE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2400,7 +2603,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorSetLayout(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_DESC_SET_LAYOUT, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_DESC_SET_LAYOUT, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2423,7 +2626,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyDescriptorSetLayout(
     rb_u64(&req, (uint64_t)descriptorSetLayout);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_DESC_SET_LAYOUT, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_DESC_SET_LAYOUT, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2456,7 +2659,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreatePipelineLayout(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_PIPELINE_LAYOUT, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_PIPELINE_LAYOUT, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2478,7 +2681,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyPipelineLayout(
     rb_u64(&req, (uint64_t)pipelineLayout);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_PIPELINE_LAYOUT, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_PIPELINE_LAYOUT, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2500,7 +2703,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorPool(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_DESC_POOL, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_DESC_POOL, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2522,7 +2725,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyDescriptorPool(
     rb_u64(&req, (uint64_t)descriptorPool);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_DESC_POOL, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_DESC_POOL, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2537,7 +2740,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetDescriptorPool(
     rb_u32(&req, flags);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_RESET_DESC_POOL, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_RESET_DESC_POOL, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -2567,7 +2770,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateDescriptorSets(
     }
     RemBuf resp;
     rb_init(&resp, 256u);
-    VkResult vr = icd_rpc(dev->inst, OP_ALLOC_DESC_SETS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_ALLOC_DESC_SETS, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -2592,7 +2795,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_FreeDescriptorSets(
     for (uint32_t i = 0u; i < descriptorSetCount; ++i) rb_u64(&req, (uint64_t)pDescriptorSets[i]);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_FREE_DESC_SETS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_FREE_DESC_SETS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -2619,7 +2822,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_UpdateDescriptorSets(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_UPDATE_DESC_SETS, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_UPDATE_DESC_SETS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -2682,7 +2885,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorUpdateTemplate(
         }
         RemBuf resp;
         rb_init(&resp, 32u);
-        VkResult vr = icd_rpc(dev->inst, OP_CREATE_DESC_UPDATE_TEMPLATE, 0u, &req, &resp, NULL);
+        VkResult vr = icd_dev_rpc(dev, OP_CREATE_DESC_UPDATE_TEMPLATE, 0u, &req, &resp, NULL);
         if (vr == VK_SUCCESS) {
             RemReader rr;
             rr_init(&rr, resp.data, resp.len);
@@ -2733,7 +2936,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyDescriptorUpdateTemplate(
         rb_u64(&req, remote_id);
         RemBuf resp;
         rb_init(&resp, 32u);
-        (void)icd_rpc(dev->inst, OP_DESTROY_DESC_UPDATE_TEMPLATE, 0u, &req, &resp, NULL);
+        (void)icd_dev_rpc(dev, OP_DESTROY_DESC_UPDATE_TEMPLATE, 0u, &req, &resp, NULL);
         rb_free(&req);
         rb_free(&resp);
     }
@@ -2849,7 +3052,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_UpdateDescriptorSetWithTemplate(
         rb_write(&req, pData, data_size);
         RemBuf resp;
         rb_init(&resp, 32u);
-        (void)icd_rpc(dev->inst, OP_UPDATE_DESC_SET_WITH_TEMPLATE, 0u, &req, &resp, NULL);
+        (void)icd_dev_rpc(dev, OP_UPDATE_DESC_SET_WITH_TEMPLATE, 0u, &req, &resp, NULL);
         rb_free(&req);
         rb_free(&resp);
         return;
@@ -2967,7 +3170,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateRenderPass(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_RENDER_PASS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_RENDER_PASS, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3044,7 +3247,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateRenderPass2(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_RENDER_PASS2, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_RENDER_PASS2, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3066,7 +3269,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyRenderPass(
     rb_u64(&req, (uint64_t)renderPass);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_RENDER_PASS, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_RENDER_PASS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3082,7 +3285,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetRenderAreaGranularity(
     rb_init(&resp, 32u);
     pGranularity->width = 1u;
     pGranularity->height = 1u;
-    if (icd_rpc(dev->inst, OP_GET_RENDER_AREA_GRANULARITY, 0u, &req, &resp, NULL) == VK_SUCCESS &&
+    if (icd_dev_rpc(dev, OP_GET_RENDER_AREA_GRANULARITY, 0u, &req, &resp, NULL) == VK_SUCCESS &&
         resp.len >= sizeof(*pGranularity)) {
         memcpy(pGranularity, resp.data, sizeof(*pGranularity));
     }
@@ -3129,7 +3332,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateFramebuffer(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_FRAMEBUFFER, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_FRAMEBUFFER, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3151,7 +3354,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyFramebuffer(
     rb_u64(&req, (uint64_t)framebuffer);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_FRAMEBUFFER, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_FRAMEBUFFER, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3171,7 +3374,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreatePipelineCache(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_PIPELINE_CACHE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_PIPELINE_CACHE, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3193,7 +3396,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyPipelineCache(
     rb_u64(&req, (uint64_t)pipelineCache);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_PIPELINE_CACHE, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_PIPELINE_CACHE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3207,7 +3410,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetPipelineCacheData(
     rb_u64(&req, (uint64_t)pipelineCache);
     RemBuf resp;
     rb_init(&resp, 4096u);
-    VkResult vr = icd_rpc(dev->inst, OP_GET_PIPELINE_CACHE_DATA, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_GET_PIPELINE_CACHE_DATA, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3238,7 +3441,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_MergePipelineCaches(
     for (uint32_t i = 0u; i < srcCacheCount; ++i) rb_u64(&req, (uint64_t)pSrcCaches[i]);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_MERGE_PIPELINE_CACHES, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_MERGE_PIPELINE_CACHES, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -3409,7 +3612,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
     }
     RemBuf resp;
     rb_init(&resp, 128u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_GRAPHICS_PIPELINES, flags, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_GRAPHICS_PIPELINES, flags, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3456,7 +3659,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateComputePipelines(
     }
     RemBuf resp;
     rb_init(&resp, 128u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_COMPUTE_PIPELINES, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_COMPUTE_PIPELINES, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3478,7 +3681,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyPipeline(
     rb_u64(&req, (uint64_t)pipeline);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_PIPELINE, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_PIPELINE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3498,7 +3701,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateCommandPool(
     rb_u32(&req, pCreateInfo->queueFamilyIndex);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_COMMAND_POOL, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_COMMAND_POOL, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3534,7 +3737,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyCommandPool(
     rb_u64(&req, (uint64_t)commandPool);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_COMMAND_POOL, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_COMMAND_POOL, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3549,7 +3752,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetCommandPool(
     rb_u32(&req, flags);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_RESET_COMMAND_POOL, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_RESET_COMMAND_POOL, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -3567,7 +3770,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AllocateCommandBuffers(
     rb_u32(&req, pAllocateInfo->commandBufferCount);
     RemBuf resp;
     rb_init(&resp, 256u);
-    VkResult vr = icd_rpc(dev->inst, OP_ALLOC_COMMAND_BUFFERS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_ALLOC_COMMAND_BUFFERS, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3618,7 +3821,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_FreeCommandBuffers(
     pthread_mutex_unlock(&dev->mem_lock);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_FREE_COMMAND_BUFFERS, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_FREE_COMMAND_BUFFERS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3634,7 +3837,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateFence(
     rb_u32(&req, pCreateInfo->flags);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_FENCE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_FENCE, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3654,11 +3857,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyFence(
     rb_init(&req, 32u);
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, (uint64_t)fence);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_FENCE, 0u, &req, &resp, NULL);
+    (void)dev_batch_enqueue(dev, OP_DESTROY_FENCE, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
@@ -3675,7 +3875,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
     for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_WAIT_FOR_FENCES, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_WAIT_FOR_FENCES, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
@@ -3690,11 +3890,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetFences(
     rb_u64(&req, dev->remote_id);
     rb_u32(&req, fenceCount);
     for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_RESET_FENCES, 0u, &req, &resp, NULL);
+    VkResult vr = dev_batch_enqueue(dev, OP_RESET_FENCES, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
     return vr;
 }
 
@@ -3706,7 +3903,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetFenceStatus(VkDevice device, VkFenc
     rb_u64(&req, (uint64_t)fence);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_GET_FENCE_STATUS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_GET_FENCE_STATUS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
@@ -3732,7 +3929,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSemaphore(
     rb_u64(&req, is_tl ? st->initialValue : 0ULL);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_SEMAPHORE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_SEMAPHORE, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3752,11 +3949,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroySemaphore(
     rb_init(&req, 32u);
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, (uint64_t)semaphore);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_SEMAPHORE, 0u, &req, &resp, NULL);
+    (void)dev_batch_enqueue(dev, OP_DESTROY_SEMAPHORE, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL icd_GetSemaphoreCounterValue(
@@ -3768,7 +3962,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetSemaphoreCounterValue(
     rb_u64(&req, (uint64_t)semaphore);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_GET_SEMAPHORE_COUNTER_VALUE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_GET_SEMAPHORE_COUNTER_VALUE, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS && resp.len >= 8u) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3794,7 +3988,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitSemaphores(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_WAIT_SEMAPHORES, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_WAIT_SEMAPHORES, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
@@ -3811,7 +4005,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_SignalSemaphore(
     rb_u64(&req, pSignalInfo->value);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_SIGNAL_SEMAPHORE, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_SIGNAL_SEMAPHORE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -3828,7 +4022,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateEvent(
     rb_u32(&req, pCreateInfo->flags);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_EVENT, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_EVENT, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3850,7 +4044,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyEvent(
     rb_u64(&req, (uint64_t)event);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_EVENT, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_EVENT, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3863,7 +4057,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetEventStatus(VkDevice device, VkEven
     rb_u64(&req, (uint64_t)event);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_GET_EVENT_STATUS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_GET_EVENT_STATUS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -3877,7 +4071,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_SetEvent(VkDevice device, VkEvent even
     rb_u64(&req, (uint64_t)event);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_SET_EVENT, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_SET_EVENT, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -3891,7 +4085,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_ResetEvent(VkDevice device, VkEvent ev
     rb_u64(&req, (uint64_t)event);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_RESET_EVENT, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_RESET_EVENT, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
     return vr;
@@ -3911,7 +4105,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateQueryPool(
     rb_u32(&req, pCreateInfo->pipelineStatistics);
     RemBuf resp;
     rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_CREATE_QUERY_POOL, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_CREATE_QUERY_POOL, 0u, &req, &resp, NULL);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -3933,7 +4127,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyQueryPool(
     rb_u64(&req, (uint64_t)queryPool);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_DESTROY_QUERY_POOL, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_DESTROY_QUERY_POOL, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3953,7 +4147,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetQueryPoolResults(
     rb_u32(&req, flags);
     RemBuf resp;
     rb_init(&resp, dataSize + 32u);
-    VkResult vr = icd_rpc(dev->inst, OP_GET_QUERY_POOL_RESULTS, 0u, &req, &resp, NULL);
+    VkResult vr = icd_dev_rpc(dev, OP_GET_QUERY_POOL_RESULTS, 0u, &req, &resp, NULL);
     if ((vr == VK_SUCCESS || vr == VK_NOT_READY) && pData && resp.len >= dataSize) {
         memcpy(pData, resp.data, dataSize);
     }
@@ -3973,7 +4167,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
     rb_u32(&req, queryCount);
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_rpc(dev->inst, OP_RESET_QUERY_POOL, 0u, &req, &resp, NULL);
+    (void)icd_dev_rpc(dev, OP_RESET_QUERY_POOL, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
 }
@@ -3981,7 +4175,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
 static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
         VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
     IcdQueue *q = (IcdQueue *)queue;
-    if (!q || !q->dev) return VK_ERROR_DEVICE_LOST;
+    if (!q || !q->dev || q->dev->inst->lost) return VK_ERROR_DEVICE_LOST;
     VkResult pvr = dev_push_coherent_before_submit(q->dev);
     if (pvr != VK_SUCCESS) return pvr;
     RemBuf req;
@@ -4018,11 +4212,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
             for (uint32_t j = 0u; j < tsi->signalSemaphoreValueCount; ++j) rb_u64(&req, tsi->pSignalSemaphoreValues[j]);
         }
     }
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(q->dev->inst, OP_QUEUE_SUBMIT, 0u, &req, &resp, NULL);
+    VkResult vr = dev_batch_enqueue(q->dev, OP_QUEUE_SUBMIT, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
     if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
     return vr;
 }
@@ -4030,7 +4221,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
 static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
         VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence) {
     IcdQueue *q = (IcdQueue *)queue;
-    if (!q || !q->dev) return VK_ERROR_DEVICE_LOST;
+    if (!q || !q->dev || q->dev->inst->lost) return VK_ERROR_DEVICE_LOST;
     VkResult pvr = dev_push_coherent_before_submit(q->dev);
     if (pvr != VK_SUCCESS) return pvr;
     RemBuf req;
@@ -4062,11 +4253,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
             rb_u32(&req, si->pSignalSemaphoreInfos[j].deviceIndex);
         }
     }
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    VkResult vr = icd_rpc(q->dev->inst, OP_QUEUE_SUBMIT2, 0u, &req, &resp, NULL);
+    VkResult vr = dev_batch_enqueue(q->dev, OP_QUEUE_SUBMIT2, 0u, &req);
     rb_free(&req);
-    rb_free(&resp);
     if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
     return vr;
 }

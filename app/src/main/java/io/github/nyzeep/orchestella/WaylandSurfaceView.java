@@ -45,6 +45,10 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
     private DisplayChannel.FrameListener sizeObserver;
     private final java.util.concurrent.atomic.AtomicBoolean mappingPending = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile int pendingWidth, pendingHeight;
+    private ViewportAspectCalculator.ViewportMapping inputViewport;
+    private int activePointerId = -1;
+    private float lastTouchX;
+    private float lastTouchY;
 
     private void updateFrameSize(int frameWidth, int frameHeight, DisplayChannel expected) {
         if (boundChannel != expected || pendingWidth == frameWidth && pendingHeight == frameHeight) return;
@@ -55,6 +59,8 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
             post(() -> {
                 mappingPending.set(false);
                 if (boundChannel == null || touchGestureMapper == null) return;
+                // Keep active touch gestures locked to the presented viewport until lifted/cancelled.
+                if (inputViewport != null && activePointerId >= 0) return;
                 int frameWidthNow = pendingWidth, frameHeightNow = pendingHeight;
                 int width = controller.getRenderer().getViewportWidth();
                 int height = controller.getRenderer().getViewportHeight();
@@ -233,9 +239,18 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
         if (imeBridge != null) imeBridge.closeConnection();
         if (boundChannel != null) boundChannel.unregisterFrameListener(sizeObserver);
         boundChannel = waylandChannel;
+        inputViewport = null;
+        activePointerId = -1;
         pendingWidth = 0; pendingHeight = 0;
         sizeObserver = frame -> updateFrameSize(frame.width(), frame.height(), waylandChannel);
         controller.bind(displayControl, waylandChannel);
+        if (controller.getRenderer() != null
+                && controller.getRenderer().getPresenter() instanceof NativeGlesSurfacePresenter glesPresenter) {
+            glesPresenter.setHostCompositorBridge(
+                    waylandChannel instanceof UmlDisplaySession umlDisplay
+                            ? umlDisplay.hostCompositorBridge()
+                            : null);
+        }
         if (waylandChannel != null) {
             int cw = (displayControl != null && displayControl.currentMode() != null)
                     ? displayControl.currentMode().width() : 1920;
@@ -254,10 +269,7 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
             this.touchGestureMapper = new TouchGestureMapper(waylandChannel, mapping);
             applyScaledTouchSlop(this.touchGestureMapper);
             this.touchGestureMapper.setPinchListener(this::applyPinchZoom);
-            this.imeBridge = new ImeBridgeInputConnection(
-                    waylandChannel, modifierStateMachine, onModifierConsumed);
-            this.imeBridge.setUnsupportedInputListener(message -> post(() -> android.widget.Toast.makeText(
-                    getContext(), message, android.widget.Toast.LENGTH_SHORT).show()));
+            this.imeBridge = newImeBridge(waylandChannel);
             waylandChannel.registerFrameListener(sizeObserver);
         }
     }
@@ -266,6 +278,12 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
         if (imeBridge != null) imeBridge.closeConnection();
         if (boundChannel != null) boundChannel.unregisterFrameListener(sizeObserver);
         boundChannel = null;
+        inputViewport = null;
+        activePointerId = -1;
+        if (controller != null && controller.getRenderer() != null
+                && controller.getRenderer().getPresenter() instanceof NativeGlesSurfacePresenter glesPresenter) {
+            glesPresenter.setHostCompositorBridge(null);
+        }
         resetViewportZoom();
         controller.unbind();
         this.touchGestureMapper = null;
@@ -279,6 +297,7 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
     }
 
     public void onPause() {
+        cancelActiveGestureForViewportChange(System.nanoTime());
         controller.onPause();
     }
 
@@ -307,10 +326,40 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
     public boolean onTouchEvent(MotionEvent event) {
         if (event != null) {
             int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_UP
+            if (action == MotionEvent.ACTION_DOWN) {
+                activePointerId = event.getPointerId(0);
+                lastTouchX = event.getX(0);
+                lastTouchY = event.getY(0);
+            } else if (action == MotionEvent.ACTION_MOVE && event.getPointerCount() > 0) {
+                lastTouchX = event.getX(0);
+                lastTouchY = event.getY(0);
+            } else if (action == MotionEvent.ACTION_UP
                     || action == MotionEvent.ACTION_CANCEL
                     || action == MotionEvent.ACTION_POINTER_UP) {
                 pinchGestureActive = false;
+                if (action != MotionEvent.ACTION_POINTER_UP) {
+                    activePointerId = -1;
+                }
+            }
+            if (touchGestureMapper != null && controller != null && controller.getRenderer() != null) {
+                int vw = getWidth();
+                int vh = getHeight();
+                if (vw > 0 && vh > 0) {
+                    ViewportAspectCalculator.ViewportMapping visible =
+                            controller.getRenderer().presentedViewport(vw, vh);
+                    if (visible != null) {
+                        if (!sameGeometry(inputViewport, visible)) {
+                            cancelActiveGestureForViewportChange(event.getEventTime() * 1_000_000L);
+                            inputViewport = visible;
+                            touchGestureMapper.setViewportMapping(visible);
+                        }
+                        if (action == MotionEvent.ACTION_DOWN
+                                && !visible.isInsideContent(event.getX(), event.getY())) {
+                            activePointerId = -1;
+                            return true;
+                        }
+                    }
+                }
             }
         }
         if (touchGestureMapper != null && touchGestureMapper.onTouchEvent(event)) {
@@ -338,7 +387,45 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_FULLSCREEN;
         }
+        DisplayChannel channel = boundChannel;
+        if (channel != null) {
+            if (imeBridge != null) {
+                imeBridge.closeConnection();
+            }
+            imeBridge = newImeBridge(channel);
+        }
         return imeBridge;
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return boundChannel != null && boundChannel.isConnected();
+    }
+
+    private ImeBridgeInputConnection newImeBridge(DisplayChannel channel) {
+        ImeBridgeInputConnection result = new ImeBridgeInputConnection(
+                channel, modifierStateMachine, onModifierConsumed);
+        result.setUnsupportedInputListener(message -> post(() -> android.widget.Toast.makeText(
+                getContext(), message, android.widget.Toast.LENGTH_SHORT).show()));
+        return result;
+    }
+
+    private void cancelActiveGestureForViewportChange(long timestampNs) {
+        if (touchGestureMapper != null && activePointerId >= 0) {
+            touchGestureMapper.onCancel(activePointerId, lastTouchX, lastTouchY, timestampNs);
+            activePointerId = -1;
+        }
+        inputViewport = null;
+    }
+
+    private static boolean sameGeometry(
+            ViewportAspectCalculator.ViewportMapping oldViewport,
+            ViewportAspectCalculator.ViewportMapping newViewport) {
+        return oldViewport == newViewport || (oldViewport != null && newViewport != null
+                && oldViewport.contentWidth() == newViewport.contentWidth()
+                && oldViewport.contentHeight() == newViewport.contentHeight()
+                && oldViewport.viewportWidth() == newViewport.viewportWidth()
+                && oldViewport.viewportHeight() == newViewport.viewportHeight());
     }
 
     @Override
@@ -349,6 +436,7 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         controller.onSurfaceChanged(holder, format, width, height);
+        cancelActiveGestureForViewportChange(System.nanoTime());
         if (touchGestureMapper != null && width > 0 && height > 0) {
             DisplayChannel.FrameData front = controller.getRenderer() != null
                     ? controller.getRenderer().getFrontBuffer() : null;
@@ -374,6 +462,7 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        cancelActiveGestureForViewportChange(System.nanoTime());
         controller.onSurfaceDestroyed(holder);
     }
 }

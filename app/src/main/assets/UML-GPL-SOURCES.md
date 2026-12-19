@@ -150,7 +150,7 @@ the separately embedded BusyBox r20 build.
   - `lib/arm64-v8a/liborchestella_uml_shm.so` — source `app/src/main/cpp/uml_shm_jni.cpp`
     (SHA-256 `b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d`)
 - Build control: `app/src/main/cpp/CMakeLists.txt`
-  (SHA-256 `fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb`),
+  (SHA-256 `5fbe590d82d09132551e6d4e4cdaeaa80cf26c860c7a34605ba52fd5178c9d62`),
   linked with `-Wl,-z,max-page-size=16384` (16 KB PT_LOAD aligned).
 - License: GPL-3.0-or-later (project root `LICENSE`).
 
@@ -196,7 +196,7 @@ the separately embedded BusyBox r20 build.
   16 KB `PT_LOAD` aligned with `GNU_RELRO`.
 - Pinned product (`UmlKernelAssets.GpuBackend.PIN_MANIFEST`):
   - `lib/arm64-v8a/libuml_vk_host.so` (`uml-vk-host`):
-    `d9e2442235b353e30879f80b13927c7daf894e6d99fc83b7e8a0c1115d803340` (160,096 bytes)
+    `c4d613e59fedd061b57a738f1c871f428cceb9077997353570b8c00b0a133b1a` (190,288 bytes)
 
 ## 5. Stub Attribution Record
 

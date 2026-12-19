@@ -581,6 +581,135 @@ public final class RfbDisplayChannelTest {
         }
     }
 
+    @Test(timeout = 5000)
+    public void overlappingAndOutOfOrderUpdatesMustFillTheLastHoleEvenAfterResize() throws Exception {
+        Deflater deflater = new Deflater();
+        try (Wire wire = new Wire(RfbDisplayChannel.InputCapabilities.NONE,
+                new RfbDisplayChannel.Options(8, 2000, 2000, true))) {
+            wire.channel.connect();
+            wire.handshakeZrle(65, 3);
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass == 1) {
+                    wire.expectRequest(true, 65, 3);
+                    wire.out.write(new byte[] {0, 0, 0, 1});
+                    wire.rectangle(0, 0, 65, 3, -223);
+                    wire.out.flush();
+                }
+                wire.expectRequest(false, 65, 3);
+                wire.zrle(0, 2, 65, 1, encodeSolidZrleRect(deflater, 65, 1, (byte) 1, (byte) 2, (byte) 3));
+                wire.expectRequest(false, 65, 3);
+                wire.raw(0, 0, 64, 3, new byte[64 * 3 * 4]);
+                wire.expectRequest(false, 65, 3);
+                wire.raw(0, 0, 65, 1, new byte[65 * 4]);
+                wire.expectRequest(false, 65, 3);
+                assertTrue(wire.frames.isEmpty());
+                wire.zrle(64, 1, 1, 1, encodeSolidZrleRect(deflater, 1, 1, (byte) 4, (byte) 5, (byte) 6));
+                DisplayChannel.FrameData frame = wire.frame();
+                assertTrue(frame.isFullFrameDirty());
+                byte[] expected = new byte[65 * 3 * 4];
+                fillReferenceRect(expected, 65, 0, 0, 65, 3, (byte) 0, (byte) 0, (byte) 0);
+                fillReferenceRect(expected, 65, 64, 2, 1, 1, (byte) 1, (byte) 2, (byte) 3);
+                fillReferenceRect(expected, 65, 64, 1, 1, 1, (byte) 4, (byte) 5, (byte) 6);
+                assertArrayEquals(expected, frame.data());
+            }
+        } finally {
+            deflater.end();
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void sparseChangesAcrossSlotsDoNotCopyTheCleanGapOrOverwritePinnedPixels() throws Exception {
+        int w = 320, h = 180;
+        byte[] expected = new byte[w * h * 4];
+        fillReferenceRect(expected, w, 0, 0, w, h, (byte) 0, (byte) 0, (byte) 0);
+        try (Wire wire = new Wire()) {
+            wire.channel.connect();
+            wire.handshake(w, h);
+            DisplayChannel.FrameData pinned = null;
+            for (int i = 0; i < 3; i++) {
+                wire.expectRequest(i != 0, w, h);
+                if (i == 0) {
+                    wire.raw(0, 0, w, h, new byte[expected.length]);
+                } else {
+                    wire.raw(0, 0, 1, 1, new byte[4]); // initialize both spare slots
+                }
+                pinned = wire.frame();
+            }
+            assertTrue(pinned.acquireRead());
+            byte[] snapshot = pinned.data();
+            RfbProtocol protocol = wire.channel.activeProtocol();
+            long before = protocol.dirtySyncBytes();
+            try {
+                for (int i = 1; i <= 12; i++) {
+                    int x = i % 2;
+                    wire.expectRequest(true, w, h);
+                    wire.out.write(new byte[] {0, 0, 0, 2});
+                    for (int[] point : new int[][] {{x, 0}, {w - x - 1, h - 1}}) {
+                        wire.rectangle(point[0], point[1], 1, 1, 0);
+                        wire.out.write(new byte[] {3, 2, (byte) i, 0});
+                        fillReferenceRect(expected, w, point[0], point[1], 1, 1, (byte) i, (byte) 2, (byte) 3);
+                    }
+                    wire.out.flush();
+                    DisplayChannel.FrameData frame = wire.frame();
+                    assertEquals(x, frame.dirtyX());
+                    assertEquals(w - 2 * x, frame.dirtyWidth());
+                    assertEquals(h, frame.dirtyHeight());
+                    assertArrayEquals(expected, frame.data());
+                }
+                assertArrayEquals(snapshot, pinned.data());
+            } finally {
+                pinned.releaseRead();
+            }
+            long copied = protocol.dirtySyncBytes() - before;
+            assertTrue("Sparse slot sync copied " + copied + " bytes", copied <= 12 * 4 * 4);
+            assertEquals(3, protocol.slotAllocations());
+            assertEquals(0, protocol.fullFrameClones());
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void batchedRawRowsAndFragmentedDamageStayExactAcrossSlotReuse() throws Exception {
+        int w = 257, h = 159;
+        byte[] expected = new byte[w * h * 4];
+        try (Wire wire = new Wire()) {
+            wire.channel.connect();
+            wire.handshake(w, h);
+            for (int i = 0; i < 8; i++) {
+                wire.expectRequest(i != 0, w, h);
+                if (i == 2) {
+                    // More disjoint changes than the slot history retains. The next uses of
+                    // both spare slots must include every point, including after compaction.
+                    wire.out.write(new byte[] {0, 0, 0, 64});
+                    for (int j = 0; j < 64; j++) {
+                        int x = (j % 8) * 31, y = (j / 8) * 20;
+                        wire.rectangle(x, y, 1, 1, 0);
+                        wire.out.write(new byte[] {1, 2, (byte) j, 3});
+                        fillReferenceRect(expected, w, x, y, 1, 1, (byte) j, (byte) 2, (byte) 1);
+                    }
+                    wire.out.flush();
+                } else {
+                    int x = i * 2, y = i * 3;
+                    int rw = i < 2 ? w - x : 5;
+                    int rh = i < 2 ? h - y : 7;
+                    byte[] raw = new byte[rw * rh * 4];
+                    for (int row = 0; row < rh; row++) {
+                        for (int col = 0; col < rw; col++) {
+                            int src = (row * rw + col) * 4;
+                            int dst = ((row + y) * w + x + col) * 4;
+                            raw[src] = expected[dst + 2] = (byte) row;
+                            raw[src + 1] = expected[dst + 1] = (byte) col;
+                            raw[src + 2] = expected[dst] = (byte) i;
+                            expected[dst + 3] = (byte) 255;
+                        }
+                    }
+                    wire.raw(x, y, rw, rh, raw);
+                }
+                assertArrayEquals("Update " + i, expected, wire.frame().data());
+            }
+            assertEquals(3, wire.channel.activeProtocol().slotAllocations());
+        }
+    }
+
     @Test(timeout = 15000)
     public void fiftyConsecutivePartialRawAndZrleUpdatesZeroCloneBoundedSlotsExactDirtyRectAndPixels() throws Exception {
         // Part 1: 50 consecutive 64x64 Raw partial updates + multi-rect dirty union

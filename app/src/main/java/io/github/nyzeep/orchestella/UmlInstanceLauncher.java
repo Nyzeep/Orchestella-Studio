@@ -873,7 +873,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             long daemonPid,
             String authTokenHex,
             Path hostfsDir,
-            String probeJson) {
+            String probeJson,
+            HostCompositorBridge compositorBridge) {
         static StartedGpuBackend inactive(UmlGpuBackendSupervisor.State state) {
             return new StartedGpuBackend(
                     state != null ? state : UmlGpuBackendSupervisor.State.UNAVAILABLE,
@@ -881,6 +882,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     null,
                     0,
                     -1L,
+                    null,
                     null,
                     null,
                     null);
@@ -972,7 +974,47 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         };
         UmlGpuBackendSupervisor supervisor =
                 new UmlGpuBackendSupervisor(umlGpuProcessFactory, diagListener);
+        HostCompositorBridge compositorBridge = null;
         try {
+            UmlGpuPreflightResult effectivePreflight = preVerifiedPreflight;
+            if (effectivePreflight == null) {
+                effectivePreflight = supervisor.preflight(
+                        hostBinaryPath,
+                        runtimeDir,
+                        instanceId,
+                        generation,
+                        quotaPolicy,
+                        UML_GPU_PREFLIGHT_TIMEOUT_MS);
+            }
+            Path compositeSocketPath = null;
+            if (effectivePreflight.available() && HostCompositorBridge.isNativeAvailable()) {
+                Path cacheDir = context != null ? context.getCacheDir().toPath() : null;
+                try {
+                    UmlGpuEndpointLayout.EndpointPaths resolved =
+                            UmlGpuEndpointLayout.resolve(runtimeDir, cacheDir, instanceId, generation);
+                    Path sock = resolved.compositeSocketFile();
+                    if (sock != null) {
+                        Path sockParent = sock.getParent();
+                        if (sockParent != null) {
+                            Files.createDirectories(sockParent);
+                            applyDirModeBestEffort(sockParent, 0700);
+                        }
+                        HostCompositorBridge candidateBridge = new HostCompositorBridge();
+                        if (candidateBridge.startSocket(sock, tokenHex)) {
+                            compositorBridge = candidateBridge;
+                            compositeSocketPath = sock;
+                        } else {
+                            candidateBridge.close();
+                        }
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    if (compositorBridge != null) {
+                        compositorBridge.close();
+                        compositorBridge = null;
+                    }
+                    compositeSocketPath = null;
+                }
+            }
             UmlGpuBackendSupervisor.StartRequest startRequest =
                     new UmlGpuBackendSupervisor.StartRequest(
                             instanceId,
@@ -984,9 +1026,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             quotaPolicy,
                             true,
                             UML_GPU_READY_TIMEOUT_MS,
-                            UML_GPU_PREFLIGHT_TIMEOUT_MS);
+                            UML_GPU_PREFLIGHT_TIMEOUT_MS,
+                            compositeSocketPath);
             UmlGpuBackendSupervisor.StartOutcome outcome =
-                    supervisor.start(startRequest, preVerifiedPreflight);
+                    supervisor.start(startRequest, effectivePreflight);
             if (outcome.state() == UmlGpuBackendSupervisor.State.RUNNING
                     && outcome.endpointPaths() != null) {
                 String probeJson = readOrSerializeGpuProbeJson(
@@ -999,7 +1042,11 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         outcome.daemonPid(),
                         tokenHex,
                         outcome.endpointPaths().hostfsDir(),
-                        probeJson);
+                        probeJson,
+                        compositorBridge);
+            }
+            if (compositorBridge != null) {
+                compositorBridge.close();
             }
             logWarnSafe("uml-gpu-supervisor-fallback state=" + outcome.state()
                     + " reason=" + outcome.diagnosticReason());
@@ -1013,6 +1060,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             : UmlGpuBackendSupervisor.State.FALLBACK;
             return StartedGpuBackend.inactive(fallbackState);
         } catch (RuntimeException startFailure) {
+            if (compositorBridge != null) {
+                compositorBridge.close();
+            }
             logWarnSafe("uml-gpu-supervisor-start-failed: " + startFailure.getMessage());
             try {
                 supervisor.stop(UmlGpuBackendSupervisor.DEFAULT_FORCE_WAIT_MS);
@@ -1692,6 +1742,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     startedGpu.daemonPid(),
                     true);
             liveSessionRef.set(session);
+            if (startedGpu.compositorBridge() != null) {
+                session.attachHostCompositorBridge(startedGpu.compositorBridge());
+            }
             if (startedGpu.supervisor() != null
                     && startedGpu.supervisor().state() == UmlGpuBackendSupervisor.State.FALLBACK) {
                 session.onHostGpuSupervisorFallback(null);
@@ -2469,6 +2522,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private final LoopbackEndpointRegistry endpointRegistry;
         private final Path extraBootCredsDir;
         private volatile long gpuDaemonPid;
+        private volatile HostCompositorBridge hostCompositorBridge;
         private volatile Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuVerdictChangeListener;
         private final AtomicReference<UmlGpuCapabilityEvaluator.RuntimeVerdict> umlGpuRuntimeVerdict =
                 new AtomicReference<>();
@@ -2853,6 +2907,14 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     // Best-effort teardown of UML audio relay before network shutdown.
                 }
             }
+            HostCompositorBridge compositorToClose = hostCompositorBridge;
+            hostCompositorBridge = null;
+            if (compositorToClose != null) {
+                try {
+                    compositorToClose.close();
+                } catch (RuntimeException ignored) {
+                }
+            }
             if (displayChannel != null) {
                 try {
                     displayChannel.close();
@@ -2882,6 +2944,17 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+
+        void attachHostCompositorBridge(HostCompositorBridge bridge) {
+            this.hostCompositorBridge = bridge;
+            if (displayChannel != null) {
+                displayChannel.setHostCompositorBridge(bridge);
+            }
+        }
+
+        public HostCompositorBridge hostCompositorBridge() {
+            return hostCompositorBridge;
         }
 
         void attachAudioRelay(AudioHostRelay relay, String consumerSocketName) {
@@ -3071,6 +3144,19 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         null);
                 umlGpuRuntimeVerdict.set(updated);
                 listener = umlGpuVerdictChangeListener;
+            }
+            if (displayChannel != null) {
+                displayChannel.downgradeHostComposite(
+                        HostCompositePolicy.ReasonCode.HOST_COMPOSITE_SOCKET_DISCONNECTED);
+                displayChannel.setHostCompositorBridge(null);
+            }
+            HostCompositorBridge compositorToClose = hostCompositorBridge;
+            hostCompositorBridge = null;
+            if (compositorToClose != null) {
+                try {
+                    compositorToClose.close();
+                } catch (RuntimeException ignored) {
+                }
             }
             if (listener != null) {
                 try {
