@@ -41,6 +41,10 @@ public final class SettingsManager {
     public static final String KEY_DESKTOP_CLIPBOARD_SYNC = "desktop_clipboard_sync";
     /** W04-10: UML dirty-rect lock-free SHM display transport; falls back to 60 FPS ZRLE when disabled. */
     public static final String KEY_UML_DISPLAY_SHM_ENABLED = "uml_display_shm_enabled";
+    public static final String KEY_UML_MAX_CONNECTIONS = "network_uml_max_connections";
+    public static final String KEY_UML_TCP_IDLE_TIMEOUT_MS = "network_uml_tcp_idle_timeout_ms";
+    public static final String KEY_LAN_SSH_MAX_CLIENTS = "network_lan_ssh_max_clients";
+    public static final String KEY_LAN_SSH_IDLE_TIMEOUT_MS = "network_lan_ssh_idle_timeout_ms";
 
     private final SharedPreferences preferences;
 
@@ -226,6 +230,28 @@ public final class SettingsManager {
 
     public void setUmlDisplayShmEnabled(boolean enabled) {
         preferences.edit().putBoolean(KEY_UML_DISPLAY_SHM_ENABLED, enabled).apply();
+    }
+
+    public NetworkLimitPolicy getNetworkLimitPolicy() {
+        int umlMax = preferences.getInt(
+                KEY_UML_MAX_CONNECTIONS, NetworkLimitPolicy.DEFAULT_UML_MAX_CONNECTIONS);
+        int umlIdle = preferences.getInt(
+                KEY_UML_TCP_IDLE_TIMEOUT_MS, NetworkLimitPolicy.DEFAULT_UML_TCP_IDLE_TIMEOUT_MS);
+        int sshMax = preferences.getInt(
+                KEY_LAN_SSH_MAX_CLIENTS, NetworkLimitPolicy.DEFAULT_LAN_SSH_MAX_CLIENTS);
+        int sshIdle = preferences.getInt(
+                KEY_LAN_SSH_IDLE_TIMEOUT_MS, NetworkLimitPolicy.DEFAULT_LAN_SSH_IDLE_TIMEOUT_MS);
+        return NetworkLimitPolicy.clamped(umlMax, umlIdle, sshMax, sshIdle);
+    }
+
+    public void setNetworkLimitPolicy(NetworkLimitPolicy policy) {
+        Objects.requireNonNull(policy, "policy");
+        preferences.edit()
+                .putInt(KEY_UML_MAX_CONNECTIONS, policy.umlMaxConnections())
+                .putInt(KEY_UML_TCP_IDLE_TIMEOUT_MS, policy.umlTcpIdleTimeoutMs())
+                .putInt(KEY_LAN_SSH_MAX_CLIENTS, policy.lanSshMaxClients())
+                .putInt(KEY_LAN_SSH_IDLE_TIMEOUT_MS, policy.lanSshIdleTimeoutMs())
+                .apply();
     }
 
     /** Keep the listener strongly referenced; register in onStart and remove in onStop. */

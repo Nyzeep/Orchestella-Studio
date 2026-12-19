@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.runtime.network;
 
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
+import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -15,9 +16,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class LoopbackEndpointRegistry {
     private static final LoopbackEndpointRegistry DEFAULT_INSTANCE = new LoopbackEndpointRegistry();
 
-    private record EndpointKey(String bindAddress, int hostPort) {}
+    private record EndpointKey(Protocol protocol, String bindAddress, int hostPort) {}
 
     public static final class EndpointLease {
+        private final Protocol protocol;
         private final String bindAddress;
         private final int hostPort;
         private final String instanceId;
@@ -26,16 +28,22 @@ public final class LoopbackEndpointRegistry {
         private final AtomicBoolean released = new AtomicBoolean(false);
 
         private EndpointLease(
+                Protocol protocol,
                 String bindAddress,
                 int hostPort,
                 String instanceId,
                 String generation,
                 String ruleId) {
+            this.protocol = protocol;
             this.bindAddress = bindAddress;
             this.hostPort = hostPort;
             this.instanceId = instanceId;
             this.generation = generation;
             this.ruleId = ruleId;
+        }
+
+        public Protocol protocol() {
+            return protocol;
         }
 
         public String bindAddress() {
@@ -81,6 +89,18 @@ public final class LoopbackEndpointRegistry {
             String generation,
             String ruleId)
             throws IOException {
+        return acquire(Protocol.TCP, bindAddress, hostPort, instanceId, generation, ruleId);
+    }
+
+    public EndpointLease acquire(
+            Protocol protocol,
+            String bindAddress,
+            int hostPort,
+            String instanceId,
+            String generation,
+            String ruleId)
+            throws IOException {
+        Protocol effectiveProtocol = protocol != null ? protocol : Protocol.TCP;
         if (bindAddress == null || bindAddress.isBlank()) {
             throw new IOException("bindAddress must not be blank");
         }
@@ -99,7 +119,7 @@ public final class LoopbackEndpointRegistry {
             throw new IOException("host port is reserved for the compiler bridge");
         }
 
-        EndpointKey key = new EndpointKey(bindAddress, hostPort);
+        EndpointKey key = new EndpointKey(effectiveProtocol, bindAddress, hostPort);
         synchronized (lock) {
             EndpointLease existing = leases.get(key);
             if (existing != null) {
@@ -112,15 +132,22 @@ public final class LoopbackEndpointRegistry {
                 throw new IOException("loopback endpoint already owned by another session");
             }
             for (Map.Entry<EndpointKey, EndpointLease> entry : leases.entrySet()) {
-                if (entry.getKey().hostPort() == hostPort
+                EndpointKey otherKey = entry.getKey();
+                EndpointLease otherLease = entry.getValue();
+                boolean sameOwner = Objects.equals(otherLease.instanceId(), instanceId)
+                        && Objects.equals(otherLease.generation(), generation)
+                        && Objects.equals(otherLease.ruleId(), ruleId);
+                if (!sameOwner
+                        && otherKey.protocol() == effectiveProtocol
+                        && otherKey.hostPort() == hostPort
                         && (PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(bindAddress)
                                 || PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(
-                                        entry.getKey().bindAddress()))) {
+                                        otherKey.bindAddress()))) {
                     throw new IOException("loopback endpoint already owned by another session");
                 }
             }
             EndpointLease lease =
-                    new EndpointLease(bindAddress, hostPort, instanceId, generation, ruleId);
+                    new EndpointLease(effectiveProtocol, bindAddress, hostPort, instanceId, generation, ruleId);
             leases.put(key, lease);
             return lease;
         }
@@ -130,7 +157,7 @@ public final class LoopbackEndpointRegistry {
         if (lease == null) {
             return false;
         }
-        EndpointKey key = new EndpointKey(lease.bindAddress(), lease.hostPort());
+        EndpointKey key = new EndpointKey(lease.protocol(), lease.bindAddress(), lease.hostPort());
         synchronized (lock) {
             if (leases.get(key) != lease) {
                 return false;
@@ -144,11 +171,16 @@ public final class LoopbackEndpointRegistry {
     }
 
     public EndpointLease ownerOf(String bindAddress, int hostPort) {
+        return ownerOf(Protocol.TCP, bindAddress, hostPort);
+    }
+
+    public EndpointLease ownerOf(Protocol protocol, String bindAddress, int hostPort) {
         if (bindAddress == null) {
             return null;
         }
+        Protocol effectiveProtocol = protocol != null ? protocol : Protocol.TCP;
         synchronized (lock) {
-            return leases.get(new EndpointKey(bindAddress, hostPort));
+            return leases.get(new EndpointKey(effectiveProtocol, bindAddress, hostPort));
         }
     }
 

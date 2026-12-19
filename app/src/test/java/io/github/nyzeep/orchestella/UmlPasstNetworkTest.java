@@ -133,8 +133,9 @@ public final class UmlPasstNetworkTest {
                 new FakeRouteMonitor(null, null));
 
         assertTrue(network.supportsRule(rule("ok", Protocol.TCP, 18080, 8080, false)));
-        assertFalse(network.supportsRule(rule("udp", Protocol.UDP, 18080, 8080, false)));
-        assertFalse(network.supportsRule(rule("lan", Protocol.TCP, 18080, 8080, true)));
+        assertTrue(network.supportsRule(rule("udp", Protocol.UDP, 18080, 8080, false)));
+        assertTrue(network.supportsRule(rule("lan-tcp", Protocol.TCP, 18080, 8080, true)));
+        assertTrue(network.supportsRule(rule("lan-udp", Protocol.UDP, 18080, 8080, true)));
         assertFalse(network.supportsRule(rule("compile-w", Protocol.TCP, 3632, 3632, false)));
         assertFalse(network.supportsRule(rule("compile-s", Protocol.TCP, 3633, 3633, false)));
         assertFalse(network.supportsRule(rule(
@@ -143,6 +144,129 @@ public final class UmlPasstNetworkTest {
                 "display-relay", Protocol.TCP, 18081, UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT, false)));
         assertFalse(network.supportsRule(rule(
                 "audio-relay", Protocol.TCP, 18082, UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT, false)));
+        assertFalse(network.supportsRule(rule(
+                "udp-relay", Protocol.UDP, 18083, UmlNetworkProfile.GUEST_RELAY_PORT, false)));
+        assertThrows(SecurityException.class, () -> PortForwardingRule.builder()
+                .id("unconfirmed-lan").protocol(Protocol.TCP).hostPort(18084).guestPort(8080)
+                .bindAddress("0.0.0.0").allowLanExposure(false).build());
+    }
+
+    @Test(timeout = 15000)
+    public void udpForwardingAuthenticatesU1AndRegistersLanForwardingLease() throws Exception {
+        Path runtimeDir = tmp.newFolder("runtime-udp").toPath();
+        Path netRoot = tmp.newFolder("network-udp").toPath();
+        ServerLeaseRegistry.getInstance().clear();
+        int udpHostPort = freePort();
+        PortForwardingRule lanUdp = rule("lan-udp-1", Protocol.UDP, udpHostPort, 5353, true);
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            FakeRouteMonitor routes = new FakeRouteMonitor("wifi-net", "8.8.8.8");
+            UmlPasstNetwork network = new UmlPasstNetwork(
+                    runtimeDir, netRoot, "inst-udp", TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
+                    routes);
+            try {
+                network.restoreBeforePublish();
+                network.start();
+                awaitStatus(network, UmlPasstNetwork.Status.READY, 5_000L);
+
+                network.addRule(lanUdp);
+                assertTrue(network.isApplied(lanUdp));
+                assertTrue(ServerLeaseRegistry.getInstance().hasNetworkServingLease());
+                assertEquals(1, ServerLeaseRegistry.getInstance().lanForwardingLeaseCount());
+
+                try (java.net.DatagramSocket client = new java.net.DatagramSocket()) {
+                    client.setSoTimeout(3_000);
+                    byte[] payload = "ping-u1".getBytes(StandardCharsets.US_ASCII);
+                    client.send(new java.net.DatagramPacket(
+                            payload, payload.length, InetAddress.getByName("127.0.0.1"), udpHostPort));
+                    byte[] respBuf = new byte[1024];
+                    java.net.DatagramPacket resp = new java.net.DatagramPacket(respBuf, respBuf.length);
+                    client.receive(resp);
+                    assertEquals("udp-guest:5353:ping-u1",
+                            new String(resp.getData(), resp.getOffset(), resp.getLength(), StandardCharsets.US_ASCII));
+                }
+
+                network.removeRule(lanUdp);
+                assertFalse(network.isApplied(lanUdp));
+                assertEquals(0, ServerLeaseRegistry.getInstance().lanForwardingLeaseCount());
+            } finally {
+                network.closeAfterGuestExit();
+                ServerLeaseRegistry.getInstance().clear();
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void tcpAndUdpCoexistOnSameHostPortAndBindUpgradeAndUdpRetargetWork() throws Exception {
+        Path runtimeDir = tmp.newFolder("runtime-coexist").toPath();
+        Path netRoot = tmp.newFolder("network-coexist").toPath();
+        ServerLeaseRegistry.getInstance().clear();
+        int sharedPort = freePort();
+        int upgradePort = freePort();
+        PortForwardingRule lanTcp = rule("coexist-tcp", Protocol.TCP, sharedPort, 9100, true);
+        PortForwardingRule lanUdp = rule("coexist-udp", Protocol.UDP, sharedPort, 5353, true);
+        PortForwardingRule lanUdpRetarget = rule("coexist-udp", Protocol.UDP, sharedPort, 5354, true);
+        PortForwardingRule loopTcp = rule("upgrade-tcp", Protocol.TCP, upgradePort, 9200, false);
+        PortForwardingRule upgradedLanTcp = rule("upgrade-tcp", Protocol.TCP, upgradePort, 9200, true);
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            FakeRouteMonitor routes = new FakeRouteMonitor("wifi-net", "8.8.8.8");
+            UmlPasstNetwork network = new UmlPasstNetwork(
+                    runtimeDir, netRoot, "inst-coexist", "gen-c", TOKEN,
+                    () -> "/fake/libuml_passt.so",
+                    10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
+                    routes,
+                    new io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry());
+            try {
+                network.restoreBeforePublish();
+                network.start();
+                awaitStatus(network, UmlPasstNetwork.Status.READY, 5_000L);
+
+                // TCP + UDP on the exact same 0.0.0.0:sharedPort must coexist.
+                network.addRule(lanTcp);
+                network.addRule(lanUdp);
+                assertTrue(network.isApplied(lanTcp));
+                assertTrue(network.isApplied(lanUdp));
+                assertEquals("guest:9100", echoRoundTrip(sharedPort, "tcp-ok"));
+
+                // Same UDP client socket must switch from guest 5353 -> 5354 after replaceRule.
+                try (java.net.DatagramSocket client = new java.net.DatagramSocket()) {
+                    client.setSoTimeout(3_000);
+                    byte[] p1 = "pkt1".getBytes(StandardCharsets.US_ASCII);
+                    client.send(new java.net.DatagramPacket(
+                            p1, p1.length, InetAddress.getByName("127.0.0.1"), sharedPort));
+                    byte[] r1Buf = new byte[256];
+                    java.net.DatagramPacket r1 = new java.net.DatagramPacket(r1Buf, r1Buf.length);
+                    client.receive(r1);
+                    assertEquals("udp-guest:5353:pkt1",
+                            new String(r1.getData(), r1.getOffset(), r1.getLength(), StandardCharsets.US_ASCII));
+
+                    network.replaceRule(lanUdp, lanUdpRetarget);
+                    assertTrue(network.isApplied(lanUdpRetarget));
+
+                    byte[] p2 = "pkt2".getBytes(StandardCharsets.US_ASCII);
+                    client.send(new java.net.DatagramPacket(
+                            p2, p2.length, InetAddress.getByName("127.0.0.1"), sharedPort));
+                    byte[] r2Buf = new byte[256];
+                    java.net.DatagramPacket r2 = new java.net.DatagramPacket(r2Buf, r2Buf.length);
+                    client.receive(r2);
+                    assertEquals("udp-guest:5354:pkt2",
+                            new String(r2.getData(), r2.getOffset(), r2.getLength(), StandardCharsets.US_ASCII));
+                }
+
+                // Upgrading 127.0.0.1:upgradePort -> 0.0.0.0:upgradePort on the same rule must succeed.
+                network.addRule(loopTcp);
+                assertTrue(network.isApplied(loopTcp));
+                network.replaceRule(loopTcp, upgradedLanTcp);
+                assertTrue(network.isApplied(upgradedLanTcp));
+                assertEquals("guest:9200", echoRoundTrip(upgradePort, "upgraded"));
+            } finally {
+                network.closeAfterGuestExit();
+                ServerLeaseRegistry.getInstance().clear();
+            }
+        }
     }
 
     @Test(timeout = 15000)
@@ -620,13 +744,36 @@ public final class UmlPasstNetworkTest {
                     String f1 = reader.readLine();
                     if (f1 == null) return;
                     String[] parts = f1.split(" ");
-                    if (parts.length != 3 || !"F1".equals(parts[0])) return;
+                    if (parts.length != 3 || (!"F1".equals(parts[0]) && !"U1".equals(parts[0]))) return;
                     int guestPort = Integer.parseInt(parts[1]);
-                    String expectedF1 = StorageContract.sha256Hex(
-                            ("F1:" + nonce + ":" + guestPort + ":" + token).getBytes(StandardCharsets.US_ASCII));
-                    if (!expectedF1.equals(parts[2])) return;
+                    String expectedProof = StorageContract.sha256Hex(
+                            (parts[0] + ":" + nonce + ":" + guestPort + ":" + token)
+                                    .getBytes(StandardCharsets.US_ASCII));
+                    if (!expectedProof.equals(parts[2])) return;
                     out.write("OK\n".getBytes(StandardCharsets.US_ASCII));
                     out.flush();
+
+                    if ("U1".equals(parts[0])) {
+                        java.io.DataInputStream din = new java.io.DataInputStream(s.getInputStream());
+                        java.io.DataOutputStream dout = new java.io.DataOutputStream(out);
+                        while (true) {
+                            int len;
+                            try {
+                                len = din.readUnsignedShort();
+                            } catch (java.io.EOFException eof) {
+                                break;
+                            }
+                            byte[] data = new byte[len];
+                            din.readFully(data);
+                            byte[] reply = ("udp-guest:" + guestPort + ":"
+                                    + new String(data, StandardCharsets.US_ASCII))
+                                    .getBytes(StandardCharsets.US_ASCII);
+                            dout.writeShort(reply.length);
+                            dout.write(reply);
+                            dout.flush();
+                        }
+                        return;
+                    }
 
                     String payload = reader.readLine();
                     if (payload != null) {

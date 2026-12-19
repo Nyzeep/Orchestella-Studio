@@ -55,6 +55,9 @@ public final class FilePortForwardingStore implements PortForwardingStore {
             String hostPortStr = properties.getProperty(prefix + "hostPort");
             String guestPortStr = properties.getProperty(prefix + "guestPort");
             String bindAddress = properties.getProperty(prefix + "bindAddress");
+            if (bindAddress == null || bindAddress.trim().isEmpty()) {
+                bindAddress = PortForwardingRule.LOOPBACK_ADDRESS;
+            }
             String lanExposedStr = properties.getProperty(prefix + "lanExposed", "false");
             String createdAtStr = properties.getProperty(prefix + "createdAtMillis", "0");
             String description = properties.getProperty(prefix + "description", "");

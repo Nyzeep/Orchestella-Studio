@@ -69,7 +69,130 @@ public final class WakeLockPolicy {
     /** How often the keep-alive seam polls this policy (the glue's tick). */
     public static final long UML_CHECK_INTERVAL_MS = 60L * 1000;
 
+    /** Main foreground service lease-driven WakeLock ceiling (2 hours). */
+    public static final long WAKE_LOCK_TIMEOUT_MS = 2L * 60 * 60 * 1000;
+    /** Renew main foreground service WakeLock when <= 1 hour remains. */
+    public static final long WAKE_LOCK_RENEW_THRESHOLD_MS = 60L * 60 * 1000;
+    /** Main foreground service periodic check interval (15 minutes). */
+    public static final long WAKE_LOCK_CHECK_INTERVAL_MS = 15L * 60 * 1000;
+
+    /** Mirrors {@code WifiManager.WIFI_MODE_FULL_HIGH_PERF} (API 12+). */
+    public static final int WIFI_MODE_FULL_HIGH_PERF = 3;
+    /** Mirrors {@code WifiManager.WIFI_MODE_FULL_LOW_LATENCY} (API 29+ / Build.VERSION_CODES.Q). */
+    public static final int WIFI_MODE_FULL_LOW_LATENCY = 4;
+
+    public static final int LOW_BATTERY_THRESHOLD_PERCENT = 15;
+    public static final int CRITICAL_LOW_BATTERY_PERCENT = 10;
+
+    public record WakeLockDecision(boolean holdWakeLock, boolean holdWifiLock, String reason) {}
+
     private WakeLockPolicy() {
+    }
+
+    public static WakeLockDecision evaluate(
+            BatteryPolicy policy,
+            boolean hasAnyLease,
+            boolean hasNetworkServingLease,
+            boolean interactiveSession,
+            int batteryPercent,
+            boolean isCharging) {
+        return evaluate(
+                policy,
+                hasAnyLease,
+                hasNetworkServingLease,
+                interactiveSession,
+                batteryPercent,
+                isCharging,
+                true);
+    }
+
+    public static WakeLockDecision evaluate(
+            BatteryPolicy policy,
+            boolean hasAnyLease,
+            boolean hasNetworkServingLease,
+            boolean interactiveSession,
+            int batteryPercent,
+            boolean isCharging,
+            boolean allowLowBatterySuspend) {
+        return evaluate(
+                policy,
+                hasAnyLease,
+                hasNetworkServingLease,
+                interactiveSession,
+                batteryPercent,
+                isCharging,
+                allowLowBatterySuspend,
+                false);
+    }
+
+    public static WakeLockDecision evaluate(
+            BatteryPolicy policy,
+            boolean hasAnyLease,
+            boolean hasNetworkServingLease,
+            boolean interactiveSession,
+            int batteryPercent,
+            boolean isCharging,
+            boolean allowLowBatterySuspend,
+            boolean powerSaveMode) {
+        return evaluate(
+                policy,
+                hasAnyLease,
+                hasNetworkServingLease,
+                interactiveSession,
+                batteryPercent,
+                isCharging,
+                allowLowBatterySuspend,
+                powerSaveMode,
+                false);
+    }
+
+    public static WakeLockDecision evaluate(
+            BatteryPolicy policy,
+            boolean hasAnyLease,
+            boolean hasNetworkServingLease,
+            boolean interactiveSession,
+            int batteryPercent,
+            boolean isCharging,
+            boolean allowLowBatterySuspend,
+            boolean powerSaveMode,
+            boolean hasWatchdogRecoveryLease) {
+        if (!hasAnyLease) {
+            return new WakeLockDecision(false, false, "no_active_lease");
+        }
+        BatteryPolicy effectivePolicy = policy != null ? policy : BatteryPolicy.BALANCED;
+        if (effectivePolicy == BatteryPolicy.PERFORMANCE) {
+            return new WakeLockDecision(true, hasNetworkServingLease, "performance_policy");
+        }
+        boolean knownBattery = batteryPercent >= 0;
+        if (hasNetworkServingLease || interactiveSession || hasWatchdogRecoveryLease) {
+            if (allowLowBatterySuspend
+                    && knownBattery
+                    && batteryPercent < CRITICAL_LOW_BATTERY_PERCENT
+                    && !isCharging) {
+                return new WakeLockDecision(false, false, "critical_low_battery");
+            }
+            String reason = (hasNetworkServingLease || interactiveSession)
+                    ? "balanced_active_serving"
+                    : "balanced_watchdog_recovery";
+            return new WakeLockDecision(true, hasNetworkServingLease, reason);
+        }
+        if (allowLowBatterySuspend && !isCharging && powerSaveMode) {
+            return new WakeLockDecision(false, false, "balanced_power_save_mode");
+        }
+        if (allowLowBatterySuspend
+                && knownBattery
+                && batteryPercent < LOW_BATTERY_THRESHOLD_PERCENT
+                && !isCharging) {
+            return new WakeLockDecision(false, false, "balanced_low_battery");
+        }
+        return new WakeLockDecision(true, false, "balanced_vm_running");
+    }
+
+    public static int chooseWifiLockMode(int sdkInt, boolean interactiveOrLowLatency) {
+        if (sdkInt >= 29 && interactiveOrLowLatency) {
+            return WIFI_MODE_FULL_LOW_LATENCY;
+        }
+        return WIFI_MODE_FULL_HIGH_PERF;
     }
 
     /**

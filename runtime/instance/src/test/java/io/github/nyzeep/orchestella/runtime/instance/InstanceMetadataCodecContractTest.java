@@ -23,6 +23,7 @@ public final class InstanceMetadataCodecContractTest {
         preservesUnknownMetadataKeysVerbatim();
         roundTripsExecutionIdentityAndRejectsBlankTruncatedValues();
         roundTripsKernelProfileAndPreservesLegacyAbsence();
+        roundTripsBootAutoStartAndCrashWatchdogDefaultsFalse();
         failsClosedOnMalformedMetadata();
         failsClosedOnNewerSchemaVersion();
     }
@@ -187,6 +188,46 @@ public final class InstanceMetadataCodecContractTest {
         assertThrows(IllegalArgumentException.class,
                 () -> InstanceLifecycle.Instance.fromProperties(blankProfile),
                 "blank execution.kernelProfile must fail closed");
+    }
+
+    private static void roundTripsBootAutoStartAndCrashWatchdogDefaultsFalse() throws Exception {
+        java.nio.file.Path storeDir = java.nio.file.Files.createTempDirectory("codec-boot-watchdog");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, CLOCK);
+
+        InstanceLifecycle.Instance created = controller.create(
+                new InstanceLifecycle.DistroReference("alpine", "3.22.2"),
+                storeTestRoot("boot-watchdog"));
+        assertEquals(false, created.bootAutoStart(), "bootAutoStart defaults to false");
+        assertEquals(false, created.crashWatchdogEnabled(), "crashWatchdogEnabled defaults to false");
+
+        // Legacy properties without lifecycle.bootAutoStart / lifecycle.crashWatchdogEnabled decode as false.
+        Properties legacyProps = created.toProperties();
+        legacyProps.remove(InstanceMetadataCodec.KEY_BOOT_AUTO_START);
+        legacyProps.remove(InstanceMetadataCodec.KEY_CRASH_WATCHDOG_ENABLED);
+        InstanceLifecycle.Instance legacyDecoded = InstanceLifecycle.Instance.fromProperties(legacyProps);
+        assertEquals(false, legacyDecoded.bootAutoStart(), "legacy absent bootAutoStart is false");
+        assertEquals(false, legacyDecoded.crashWatchdogEnabled(), "legacy absent crashWatchdogEnabled is false");
+
+        controller.setBootAutoStart(created.id(), true);
+        controller.setCrashWatchdogEnabled(created.id(), true);
+        InstanceLifecycle.Instance reloaded = store.load(created.id());
+        assertEquals(true, reloaded.bootAutoStart(), "bootAutoStart persisted true");
+        assertEquals(true, reloaded.crashWatchdogEnabled(), "crashWatchdogEnabled persisted true");
+
+        // Survives lifecycle transitions.
+        controller.beginProvisioning(created.id());
+        controller.completeProvisioning(created.id());
+        InstanceLifecycle.Instance afterProv = store.load(created.id());
+        assertEquals(true, afterProv.bootAutoStart(), "bootAutoStart survives transitions");
+        assertEquals(true, afterProv.crashWatchdogEnabled(), "crashWatchdogEnabled survives transitions");
+
+        // Malformed boolean value fails closed.
+        Properties malformedBoot = reloaded.toProperties();
+        malformedBoot.setProperty(InstanceMetadataCodec.KEY_BOOT_AUTO_START, "maybe");
+        assertThrows(IllegalArgumentException.class,
+                () -> InstanceLifecycle.Instance.fromProperties(malformedBoot),
+                "malformed bootAutoStart must fail closed");
     }
 
     private static void failsClosedOnMalformedMetadata() {

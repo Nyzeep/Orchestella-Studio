@@ -153,6 +153,8 @@ class PortForwardRuleData {
     required this.statusLabel,
     required this.enabled,
     required this.canToggle,
+    this.bindAddress = '127.0.0.1',
+    this.lanExposed = false,
   });
 
   final String id;
@@ -164,6 +166,8 @@ class PortForwardRuleData {
   final String statusLabel;
   final bool enabled;
   final bool canToggle;
+  final String bindAddress;
+  final bool lanExposed;
 }
 
 class PortForwardMutationRequest {
@@ -175,6 +179,8 @@ class PortForwardMutationRequest {
     required this.hostPort,
     required this.guestPort,
     required this.description,
+    this.bindAddress = '127.0.0.1',
+    this.allowLanExposure = false,
   });
 
   final String requestId;
@@ -184,6 +190,46 @@ class PortForwardMutationRequest {
   final int hostPort;
   final int guestPort;
   final String description;
+  final String bindAddress;
+  final bool allowLanExposure;
+}
+
+class ServerPowerStatusData {
+  ServerPowerStatusData({
+    required this.isIgnoringBatteryOptimizations,
+    required this.wakeLockHeld,
+    required this.wifiLockHeld,
+    required this.activeLeaseCount,
+    required this.activeLeaseSummary,
+  });
+
+  final bool isIgnoringBatteryOptimizations;
+  final bool wakeLockHeld;
+  final bool wifiLockHeld;
+  final int activeLeaseCount;
+  final String activeLeaseSummary;
+}
+
+class WatchdogStatusData {
+  WatchdogStatusData({
+    required this.instanceId,
+    required this.enabled,
+    required this.bootAutoStart,
+    required this.state,
+    required this.attemptCount,
+    required this.maxAttempts,
+    this.nextRetryAtMillis,
+    this.lastError,
+  });
+
+  final String instanceId;
+  final bool enabled;
+  final bool bootAutoStart;
+  final String state;
+  final int attemptCount;
+  final int maxAttempts;
+  final int? nextRetryAtMillis;
+  final String? lastError;
 }
 
 class EngineCapabilityEntry {
@@ -935,6 +981,18 @@ abstract class OrchestellaHostApi {
   CommandResult clearLogs(String kind, String? instanceId);
 
   CommandResult exportLogs(String kind, String? instanceId);
+
+  // --- Server Base: Power, Battery Optimization, Boot Auto-Start & Crash Watchdog ---
+
+  ServerPowerStatusData getServerPowerStatus();
+
+  CommandResult openBatteryOptimizationSettings();
+
+  WatchdogStatusData getWatchdogStatus(String instanceId);
+
+  CommandResult setInstanceBootAutoStart(String instanceId, bool enabled);
+
+  CommandResult setInstanceCrashWatchdog(String instanceId, bool enabled);
 }
 
 @FlutterApi()

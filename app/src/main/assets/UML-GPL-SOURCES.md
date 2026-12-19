@@ -167,6 +167,17 @@ the separately embedded BusyBox r20 build.
   and binary hashes, and `notices/terminal-pty/NOTICE.txt` and
   `notices/terminal-pty/NOTICE.toolchain.txt` for NDK attribution.
 
+### 4a-udp. Guest-only UDP datagram relay executable (UML)
+
+- `udp_relay_guest` is the separately built static ARM64 executable, not a
+  host JNI library. Its project source is `guest-assets/agent/udp-relay.c`
+  (SHA-256 `ec317d394e3d8cb20d24d0baa08c3e61139cab338d78d1a40de3d6e9a537f4ec`,
+  GPL-3.0-or-later). Its host UDP tests are in `guest-assets/agent/test_udp_relay.py`.
+- Build with `./gradlew :app:buildGuestUdpRelay` from the matching checkout.
+  Consult the APK's `udp_relay_guest.properties` for the exact NDK revision,
+  source and binary hashes, and `notices/udp-relay/NOTICE.txt` and
+  `notices/udp-relay/NOTICE.toolchain.txt` for NDK attribution.
+
 ### 4b. Optional QA Vulkan Remoting Host GPU Backend (W04-07, GPL-3.0-or-later)
 
 - Profile identifier: `uml-vk-host-arm64` (staged optionally for isolated QA

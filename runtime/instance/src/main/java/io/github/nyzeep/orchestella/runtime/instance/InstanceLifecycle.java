@@ -225,6 +225,8 @@ public final class InstanceLifecycle {
         private final ProvisioningEvidence provisioningEvidence;
         private final ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity;
         private final String kernelProfile;
+        private final boolean bootAutoStart;
+        private final boolean crashWatchdogEnabled;
         private final Map<String, String> unknownMetadata;
 
         private Instance(
@@ -363,6 +365,33 @@ public final class InstanceLifecycle {
                 ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
                 String kernelProfile,
                 Map<String, String> unknownMetadata) {
+            this(id, distro, rootVolume, bridgeToken, guestPassword, runtimeClass, state,
+                    createdAtMillis, updatedAtMillis, crashDiagnostic, hardwareConfig,
+                    hostname, defaultUser, hasSudo, provisioningEvidence,
+                    executionIdentity, kernelProfile, false, false, unknownMetadata);
+        }
+
+        Instance(
+                String id,
+                DistroReference distro,
+                Path rootVolume,
+                String bridgeToken,
+                String guestPassword,
+                FullLinuxContract.RuntimeClass runtimeClass,
+                State state,
+                long createdAtMillis,
+                long updatedAtMillis,
+                CrashDiagnostic crashDiagnostic,
+                VmHardwareConfig hardwareConfig,
+                String hostname,
+                String defaultUser,
+                boolean hasSudo,
+                ProvisioningEvidence provisioningEvidence,
+                ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
+                String kernelProfile,
+                boolean bootAutoStart,
+                boolean crashWatchdogEnabled,
+                Map<String, String> unknownMetadata) {
             requireInstanceId(id);
             this.id = id;
             this.distro = Objects.requireNonNull(distro, "distro");
@@ -390,6 +419,8 @@ public final class InstanceLifecycle {
                 throw new IllegalArgumentException("blank kernel profile declaration");
             }
             this.kernelProfile = kernelProfile != null ? kernelProfile.trim() : null;
+            this.bootAutoStart = bootAutoStart;
+            this.crashWatchdogEnabled = crashWatchdogEnabled;
             this.unknownMetadata = Collections.unmodifiableMap(
                     new TreeMap<>(Objects.requireNonNull(unknownMetadata, "unknownMetadata")));
         }
@@ -501,6 +532,16 @@ public final class InstanceLifecycle {
             return kernelProfile;
         }
 
+        /** Whether this instance participates in device-boot auto-start (opt-in, default false). */
+        public boolean bootAutoStart() {
+            return bootAutoStart;
+        }
+
+        /** Whether unexpected VM exits trigger bounded crash watchdog restarts (default false). */
+        public boolean crashWatchdogEnabled() {
+            return crashWatchdogEnabled;
+        }
+
         /** Package-private read access for {@link InstanceMetadataCodec#encode(Instance)}. */
         Map<String, String> unknownMetadata() {
             return unknownMetadata;
@@ -516,7 +557,25 @@ public final class InstanceLifecycle {
                     id, distro, rootVolume, bridgeToken, guestPassword, runtimeClass,
                     state, createdAtMillis, now, crashDiagnostic, hardwareConfig,
                     hostname, defaultUser, hasSudo, provisioningEvidence,
-                    executionIdentity, kernelProfile, updatedMetadata);
+                    executionIdentity, kernelProfile, bootAutoStart, crashWatchdogEnabled, updatedMetadata);
+        }
+
+        Instance withBootAutoStart(boolean enabled, Clock clock) {
+            long now = Objects.requireNonNull(clock, "clock").millis();
+            return new Instance(
+                    id, distro, rootVolume, bridgeToken, guestPassword, runtimeClass,
+                    state, createdAtMillis, now, crashDiagnostic, hardwareConfig,
+                    hostname, defaultUser, hasSudo, provisioningEvidence,
+                    executionIdentity, kernelProfile, enabled, crashWatchdogEnabled, unknownMetadata);
+        }
+
+        Instance withCrashWatchdogEnabled(boolean enabled, Clock clock) {
+            long now = Objects.requireNonNull(clock, "clock").millis();
+            return new Instance(
+                    id, distro, rootVolume, bridgeToken, guestPassword, runtimeClass,
+                    state, createdAtMillis, now, crashDiagnostic, hardwareConfig,
+                    hostname, defaultUser, hasSudo, provisioningEvidence,
+                    executionIdentity, kernelProfile, bootAutoStart, enabled, unknownMetadata);
         }
 
         Instance transitioned(State next, Clock clock) {
@@ -545,6 +604,8 @@ public final class InstanceLifecycle {
                     provisioningEvidence,
                     executionIdentity,
                     kernelProfile,
+                    bootAutoStart,
+                    crashWatchdogEnabled,
                     unknownMetadata);
         }
 
@@ -567,6 +628,8 @@ public final class InstanceLifecycle {
                     provisioningEvidence,
                     executionIdentity,
                     kernelProfile,
+                    bootAutoStart,
+                    crashWatchdogEnabled,
                     unknownMetadata);
         }
 
@@ -589,6 +652,8 @@ public final class InstanceLifecycle {
                     provisioningEvidence,
                     executionIdentity,
                     kernelProfile,
+                    bootAutoStart,
+                    crashWatchdogEnabled,
                     unknownMetadata);
         }
 
@@ -611,6 +676,8 @@ public final class InstanceLifecycle {
                     provisioningEvidence,
                     executionIdentity,
                     kernelProfile,
+                    bootAutoStart,
+                    crashWatchdogEnabled,
                     unknownMetadata);
         }
 
@@ -633,6 +700,8 @@ public final class InstanceLifecycle {
                     Objects.requireNonNull(evidence, "evidence"),
                     executionIdentity,
                     kernelProfile,
+                    bootAutoStart,
+                    crashWatchdogEnabled,
                     unknownMetadata);
         }
 

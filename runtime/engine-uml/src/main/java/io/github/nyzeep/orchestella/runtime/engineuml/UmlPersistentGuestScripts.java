@@ -47,6 +47,14 @@ public final class UmlPersistentGuestScripts {
                             cp /run/orchestella-creds/terminal_pty_guest /run/orchestella/terminal-pty \
                                 && chmod 0700 /run/orchestella/terminal-pty || :
                         fi
+                        if [ -r /run/orchestella-creds/udp_relay_guest ]; then
+                            cp /run/orchestella-creds/udp_relay_guest /run/orchestella/udp-relay \
+                                && chmod 0755 /run/orchestella/udp-relay || :
+                        fi
+                        if [ -r /run/orchestella-creds/network.limits ]; then
+                            cp /run/orchestella-creds/network.limits /run/orchestella/network.limits 2>/dev/null || :
+                            chmod 0644 /run/orchestella/network.limits 2>/dev/null || :
+                        fi
                         if [ -r /run/orchestella-creds/bridge.token ]; then
                             cp /run/orchestella-creds/bridge.token /run/orchestella/bridge.token 2>/dev/null || :
                             chmod 0600 /run/orchestella/bridge.token 2>/dev/null || :
@@ -170,14 +178,38 @@ public final class UmlPersistentGuestScripts {
     }
 
     static String forwardConnectionScript() {
-        return forwardConnectionScript("#!/bin/sh", "/bin/busybox");
+        return forwardConnectionScript(
+                UmlNetworkProfile.DEFAULT_MAX_FORWARD_SLOTS,
+                UmlNetworkProfile.DEFAULT_TCP_IDLE_SECONDS);
+    }
+
+    public static String forwardConnectionScript(int maxForwardSlots, int tcpIdleSeconds) {
+        return forwardConnectionScript(
+                "#!/bin/sh", "/bin/busybox", maxForwardSlots, tcpIdleSeconds);
     }
 
     static String debianForwardConnectionScript() {
-        return forwardConnectionScript("#!/usr/lib/orchestella/busybox sh", "/usr/lib/orchestella/busybox");
+        return debianForwardConnectionScript(
+                UmlNetworkProfile.DEFAULT_MAX_FORWARD_SLOTS,
+                UmlNetworkProfile.DEFAULT_TCP_IDLE_SECONDS);
     }
 
-    private static String forwardConnectionScript(String shellShebang, String busyboxBin) {
+    public static String debianForwardConnectionScript(int maxForwardSlots, int tcpIdleSeconds) {
+        return forwardConnectionScript(
+                "#!/usr/lib/orchestella/busybox sh",
+                "/usr/lib/orchestella/busybox",
+                maxForwardSlots,
+                tcpIdleSeconds);
+    }
+
+    private static String forwardConnectionScript(
+            String shellShebang, String busyboxBin, int maxForwardSlots, int tcpIdleSeconds) {
+        int clampedSlots = Math.max(
+                UmlNetworkProfile.MIN_FORWARD_SLOTS,
+                Math.min(UmlNetworkProfile.MAX_FORWARD_SLOTS, maxForwardSlots));
+        int clampedIdleSeconds = Math.max(
+                UmlNetworkProfile.MIN_TCP_IDLE_SECONDS,
+                Math.min(UmlNetworkProfile.MAX_TCP_IDLE_SECONDS, tcpIdleSeconds));
         return """
                 @SHELL@
                 set -u
@@ -192,16 +224,51 @@ public final class UmlPersistentGuestScripts {
                     case "$1" in *[!0-9a-f]*) return 1 ;; esac
                 }
                 is_hex64 "$token" || exit 1
+                max_slots=@MAX_FORWARD_SLOTS@
+                idle_sec=@TCP_IDLE_SECONDS@
+                if [ -r /run/orchestella/network.limits ]; then
+                    while IFS='=' read -r _k _v; do
+                        case "$_k" in
+                            MAX_FORWARD_SLOTS)
+                                case "$_v" in
+                                    ''|*[!0-9]*) ;;
+                                    *)
+                                        if [ "${#_v}" -le 3 ] && [ "$_v" -ge @MIN_FORWARD_SLOTS@ ] && [ "$_v" -le @MAX_ALLOWED_SLOTS@ ]; then
+                                            max_slots=$_v
+                                        fi
+                                        ;;
+                                esac
+                                ;;
+                            TCP_IDLE_SECONDS)
+                                case "$_v" in
+                                    ''|*[!0-9]*) ;;
+                                    *)
+                                        if [ "${#_v}" -le 4 ] && [ "$_v" -ge @MIN_TCP_IDLE_SECONDS@ ] && [ "$_v" -le @MAX_ALLOWED_IDLE_SECONDS@ ]; then
+                                            idle_sec=$_v
+                                        fi
+                                        ;;
+                                esac
+                                ;;
+                        esac
+                    done < /run/orchestella/network.limits
+                fi
                 slot=
-                for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+                i=1
+                while [ "$i" -le "$max_slots" ]; do
                     candidate=/run/orchestella/forward-slots/$i
                     if mkdir "$candidate" 2>/dev/null; then
                         slot=$candidate
                         break
                     fi
+                    i=$((i + 1))
                 done
                 [ -n "$slot" ] || exit 1
-                trap 'rmdir "$slot" 2>/dev/null' EXIT
+                cleanup_slot() {
+                    trap - EXIT HUP INT TERM PIPE
+                    rmdir "$slot" 2>/dev/null || :
+                }
+                trap cleanup_slot EXIT
+                trap 'cleanup_slot; exit 143' HUP INT TERM PIPE
 
                 # Authenticate both ends before relaying application bytes. The token
                 # is never written to the socket, command line, environment or logs.
@@ -213,26 +280,51 @@ public final class UmlPersistentGuestScripts {
                 printf 'G1 %s %s\\n' "${proof%% *}" "$nonce"
 
                 IFS=' ' read -r -t 3 -n 80 request port proof extra || exit 1
-                [ "$request" = F1 ] && [ -z "$extra" ] && is_hex64 "$proof" || exit 1
+                [ -z "$extra" ] && is_hex64 "$proof" || exit 1
+                case "$request" in
+                    F1|U1) ;;
+                    *) exit 1 ;;
+                esac
                 case "$port" in ''|0*|*[!0-9]*) exit 1 ;; esac
                 [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] && [ "$port" -ne @RELAY_PORT@ ] || exit 1
-                expected=$(printf 'F1:%s:%s:%s' "$nonce" "$port" "$token" | @BUSYBOX@ sha256sum)
+                expected=$(printf '%s:%s:%s:%s' "$request" "$nonce" "$port" "$token" | @BUSYBOX@ sha256sum)
                 [ "$proof" = "${expected%% *}" ] || exit 1
+                if [ "$request" = U1 ]; then
+                    case "$port" in
+                        @DISPLAY_RELAY_PORT@|@AUDIO_RELAY_PORT@|@GPU_RELAY_PORT@) exit 1 ;;
+                    esac
+                    [ -x /run/orchestella/udp-relay ] || exit 1
+                    printf 'OK\\n'
+                    # Do NOT exec: shell EXIT trap must run to release $slot when udp-relay exits.
+                    /run/orchestella/udp-relay 127.0.0.1 "$port" "$idle_sec"
+                    exit $?
+                fi
                 printf 'OK\\n'
                 case "$port" in
                     @DISPLAY_RELAY_PORT@|@AUDIO_RELAY_PORT@)
                         @BUSYBOX@ nc 127.0.0.1 "$port"
                         ;;
                     *)
-                        @BUSYBOX@ nc -w 60 127.0.0.1 "$port"
+                        if [ "$idle_sec" -eq @TCP_IDLE_SECONDS@ ]; then
+                            @BUSYBOX@ nc -w @TCP_IDLE_SECONDS@ 127.0.0.1 "$port"
+                        else
+                            @BUSYBOX@ nc -w "$idle_sec" 127.0.0.1 "$port"
+                        fi
                         ;;
                 esac
                 """
                 .replace("@SHELL@", shellShebang)
                 .replace("@BUSYBOX@", busyboxBin)
+                .replace("@MAX_FORWARD_SLOTS@", Integer.toString(clampedSlots))
+                .replace("@MIN_FORWARD_SLOTS@", Integer.toString(UmlNetworkProfile.MIN_FORWARD_SLOTS))
+                .replace("@MAX_ALLOWED_SLOTS@", Integer.toString(UmlNetworkProfile.MAX_FORWARD_SLOTS))
+                .replace("@TCP_IDLE_SECONDS@", Integer.toString(clampedIdleSeconds))
+                .replace("@MIN_TCP_IDLE_SECONDS@", Integer.toString(UmlNetworkProfile.MIN_TCP_IDLE_SECONDS))
+                .replace("@MAX_ALLOWED_IDLE_SECONDS@", Integer.toString(UmlNetworkProfile.MAX_TCP_IDLE_SECONDS))
                 .replace("@RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_RELAY_PORT))
                 .replace("@DISPLAY_RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_DISPLAY_RELAY_PORT))
-                .replace("@AUDIO_RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT));
+                .replace("@AUDIO_RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_AUDIO_RELAY_PORT))
+                .replace("@GPU_RELAY_PORT@", Integer.toString(UmlNetworkProfile.GUEST_GPU_RELAY_PORT));
     }
 
     private static String loginShellScript(
@@ -431,6 +523,14 @@ public final class UmlPersistentGuestScripts {
                         if [ -r /run/orchestella-creds/terminal_pty_guest ]; then
                             "$BB" cp /run/orchestella-creds/terminal_pty_guest /run/orchestella/terminal-pty \
                                 && "$BB" chmod 0700 /run/orchestella/terminal-pty || :
+                        fi
+                        if [ -r /run/orchestella-creds/udp_relay_guest ]; then
+                            "$BB" cp /run/orchestella-creds/udp_relay_guest /run/orchestella/udp-relay \
+                                && "$BB" chmod 0755 /run/orchestella/udp-relay || :
+                        fi
+                        if [ -r /run/orchestella-creds/network.limits ]; then
+                            "$BB" cp /run/orchestella-creds/network.limits /run/orchestella/network.limits 2>/dev/null || :
+                            "$BB" chmod 0644 /run/orchestella/network.limits 2>/dev/null || :
                         fi
                         if [ -r /run/orchestella-creds/hostname ]; then
                             "$BB" cp /run/orchestella-creds/hostname /run/orchestella/hostname 2>/dev/null || :

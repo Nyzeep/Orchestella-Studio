@@ -139,6 +139,13 @@ is distributed under the same project license. It is built with the Android
 NDK (static arm64); see notices/terminal-pty/NOTICE.txt and
 notices/terminal-pty/NOTICE.toolchain.txt in the APK for the NDK notices.
 
+The separate udp_relay_guest executable relays authenticated guest UDP
+datagrams for UML port forwarding. Its first-party source
+guest-assets/agent/udp-relay.c is distributed under the same project license.
+It is built with the Android NDK (static arm64); see
+notices/udp-relay/NOTICE.txt and notices/udp-relay/NOTICE.toolchain.txt in
+the APK for the NDK notices.
+
 liborchestella_uml_shm.so is this project's own JNI read-only mmap/seqlock
 bridge for UML shared-memory display frames, compiled from
 app/src/main/cpp/uml_shm_jni.cpp (via app/src/main/cpp/CMakeLists.txt with

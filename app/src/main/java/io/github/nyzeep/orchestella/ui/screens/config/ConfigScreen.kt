@@ -64,6 +64,17 @@ import io.github.nyzeep.orchestella.ui.shell.oeScrollOffsetPx
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 
+/** Server-base power, lease, and watchdog snapshot shown on Config when provided. */
+@Immutable
+data class ServerPowerSummary(
+    val batteryExempt: Boolean,
+    val wakeLockHeld: Boolean,
+    val wifiLockHeld: Boolean,
+    val activeLeaseCount: Int,
+    val leaseSummary: String = "",
+    val watchdogSummary: String = "",
+)
+
 /** Live values the page needs besides [ConfigOptions]. */
 @Immutable
 data class ConfigScreenState(
@@ -75,6 +86,7 @@ data class ConfigScreenState(
     /** Release-note summary shipped with [updateAvailable]. */
     val updateNote: String? = null,
     val options: ConfigOptions = ConfigOptions(),
+    val serverPowerSummary: ServerPowerSummary? = null,
 )
 
 /**
@@ -94,6 +106,7 @@ fun ConfigScreen(
     onOptionsChange: (ConfigOptions) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
+    onOpenBatterySettings: (() -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
     OeScaffold(
@@ -165,6 +178,55 @@ fun ConfigScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+            state.serverPowerSummary?.let { power ->
+                item(key = "config-header:SERVER_BASE") {
+                    Oe3SectionHeader(
+                        title = "服务器底座与电源",
+                        modifier = Modifier.semantics { heading() },
+                    )
+                }
+                item(key = "config-card:SERVER_BASE") {
+                    Oe3Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(0.dp),
+                        shape = oeCardShape(),
+                    ) {
+                        Oe3ListRow(
+                            title = if (power.batteryExempt) "电池优化已豁免" else "电池优化未豁免",
+                            subtitle = if (power.batteryExempt) {
+                                "后台服务器保活已获系统豁免"
+                            } else {
+                                "点此前往系统电池优化设置以防后台断连"
+                            },
+                            modifier = Modifier.testTag("config:server-base:battery"),
+                            showDivider = true,
+                            onClick = {
+                                if (onOpenBatterySettings != null) {
+                                    onOpenBatterySettings()
+                                } else {
+                                    onRoute(ConfigRoute.ENGINE)
+                                }
+                            },
+                        )
+                        Oe3ListRow(
+                            title = "WakeLock / WifiLock · 租约 ${power.activeLeaseCount}",
+                            subtitle = buildString {
+                                append("WakeLock: ").append(if (power.wakeLockHeld) "持有" else "空闲")
+                                append(" · WifiLock: ").append(if (power.wifiLockHeld) "持有" else "空闲")
+                                if (power.leaseSummary.isNotBlank()) {
+                                    append(" · ").append(power.leaseSummary)
+                                }
+                                if (power.watchdogSummary.isNotBlank()) {
+                                    append(" · ").append(power.watchdogSummary)
+                                }
+                            },
+                            modifier = Modifier.testTag("config:server-base:leases"),
+                            showDivider = false,
+                            onClick = { onRoute(ConfigRoute.ENGINE) },
+                        )
                     }
                 }
             }

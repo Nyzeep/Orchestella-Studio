@@ -3,16 +3,18 @@ package io.github.nyzeep.orchestella;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
-import java.io.File;
+import android.os.Build;
+import android.util.Log;
 
 /**
  * Handles device boot completion (ADR-0011 §4, US-35, AC-3).
  *
- * <p>Strictly disabled by default. If enabled by user, cold-restores the last
- * active instance.
+ * <p>Strictly disabled by default. When enabled by the user, delegates to
+ * {@link OrchestellaForegroundService#startForBootAutoStart(Context)} and handles
+ * Android 12+ {@code ForegroundServiceStartNotAllowedException} gracefully.
  */
 public class BootCompletedReceiver extends BroadcastReceiver {
+    private static final String TAG = "OrchestellaBootReceiver";
     public static final String ACTION_BOOT_COMPLETED = Intent.ACTION_BOOT_COMPLETED;
 
     @Override
@@ -29,29 +31,22 @@ public class BootCompletedReceiver extends BroadcastReceiver {
             return; // strictly disabled by default; 0 background consumption
         }
 
-        String lastId = settings.getLastActiveInstanceId();
-        if (lastId == null || lastId.isBlank()) {
-            return;
-        }
-
         try {
-            File instancesDir = new File(context.getFilesDir(), "instances");
-            InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(instancesDir.toPath());
-            InstanceLifecycle.Instance instance = store.load(lastId);
-            if (instance != null) {
-                // Instance found; launch foreground service notification notifying user of auto-start
-                String distroName = instance.distro().id();
-                String displayName = distroName.substring(0, 1).toUpperCase(java.util.Locale.ROOT)
-                        + distroName.substring(1) + " " + instance.distro().version();
-                OrchestellaForegroundService.start(
-                        context,
-                        instance.id(),
-                        displayName,
-                        "开机自启动就绪",
-                        settings.getBatteryPolicy());
-            }
-        } catch (Exception ignored) {
-            // Cold restore failure upon reboot is non-fatal
+            OrchestellaForegroundService.startForBootAutoStart(context);
+        } catch (IllegalStateException restricted) {
+            String kind = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && restricted.getClass().getSimpleName().contains("ForegroundServiceStartNotAllowed"))
+                    ? "fgs_start_not_allowed"
+                    : "illegal_state";
+            BootAutoStartCoordinator.recordDiagnostic("boot start blocked: " + kind);
+            Log.w(TAG, "boot-auto-start-blocked reason=" + kind);
+        } catch (SecurityException denied) {
+            BootAutoStartCoordinator.recordDiagnostic("boot start blocked: security_exception");
+            Log.w(TAG, "boot-auto-start-blocked reason=security_exception");
+        } catch (RuntimeException failure) {
+            BootAutoStartCoordinator.recordDiagnostic(
+                    "boot start failed: " + failure.getClass().getSimpleName());
+            Log.w(TAG, "boot-auto-start-failed type=" + failure.getClass().getSimpleName());
         }
     }
 }

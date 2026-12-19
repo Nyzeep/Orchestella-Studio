@@ -119,6 +119,7 @@ UML_SOURCE_FIELDS = {'build_entrypoint': 'research/uml-fastboot/build-fast.sh', 
 # The guest PTY is built separately from the JNI PTY; both source receipts
 # must match the raw bytes, without changing the historical binary pins.
 UML_SOURCE_FIELDS["terminal_pty_guest_source"] = "guest-assets/agent/terminal-pty.c"
+UML_SOURCE_FIELDS["udp_relay_guest_source"] = "guest-assets/agent/udp-relay.c"
 
 # In the pinned notice/Java registry these SHA-256 fields occur in stable order.
 # A new manifest shape requires review instead of silently skipping an unknown pin.
