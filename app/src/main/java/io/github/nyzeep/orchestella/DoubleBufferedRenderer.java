@@ -172,6 +172,9 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
 
     private final AtomicReference<PendingFrame> pendingFrame = new AtomicReference<>();
     private final AtomicReference<DisplayChannel.FrameData> frontBuffer = new AtomicReference<>();
+    private record PresentedViewport(long generation, ViewportAspectCalculator.ViewportMapping mapping) {}
+    private final AtomicLong renderGeneration = new AtomicLong();
+    private volatile PresentedViewport presentedViewport;
 
     private final AtomicBoolean vsyncRequested = new AtomicBoolean(false);
     private final AtomicBoolean presentInFlight = new AtomicBoolean(false);
@@ -272,6 +275,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
      * producer and dispatches upload/swap onto the presenter's owning execution context.
      */
     public void tickVsync() {
+        long frameGeneration = renderGeneration.get();
         vsyncRequested.set(false);
 
         if (!active.get() || released.get()) {
@@ -297,7 +301,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
                     @Override
                     public void run() {
                         try {
-                            presentConsumedFrame(pending);
+                            presentConsumedFrame(pending, frameGeneration);
                         } finally {
                             if (finalized.compareAndSet(false, true)) {
                                 pending.frame.releaseRead();
@@ -342,10 +346,10 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         }
     }
 
-    private void presentConsumedFrame(PendingFrame pending) {
+    private void presentConsumedFrame(PendingFrame pending, long frameGeneration) {
         DisplayChannel.FrameData frame = pending.frame;
         synchronized (consumerLock) {
-            if (!active.get() || released.get()) {
+            if (!active.get() || released.get() || frameGeneration != renderGeneration.get()) {
                 forceFullFrameNext.set(true);
                 return;
             }
@@ -422,8 +426,14 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
                 return;
             }
 
+            if (!active.get() || released.get() || frameGeneration != renderGeneration.get()) {
+                forceFullFrameNext.set(true);
+                return;
+            }
+
             lastPresentedWidth = width;
             lastPresentedHeight = height;
+            presentedViewport = new PresentedViewport(frameGeneration, mapping);
 
             renderedFramesCount.incrementAndGet();
             long nowNs = System.nanoTime();
@@ -431,7 +441,8 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             updateFpsMetrics(nowNs);
 
             java.util.function.Consumer<DisplayChannel.FrameData> observer = presentationObserver;
-            if (observer != null && active.get() && !released.get()) {
+            if (observer != null && active.get() && !released.get()
+                    && frameGeneration == renderGeneration.get()) {
                 observer.accept(frame);
             }
         }
@@ -517,6 +528,18 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
         return frontBuffer.get();
     }
 
+    /** Returns the presented viewport mapping iff it matches {@code width x height} and the current generation. */
+    public ViewportAspectCalculator.ViewportMapping presentedViewport(int width, int height) {
+        PresentedViewport received = presentedViewport;
+        ViewportAspectCalculator.ViewportMapping mapping =
+                (received != null && received.generation() == renderGeneration.get())
+                        ? received.mapping()
+                        : null;
+        return mapping != null && mapping.viewportWidth() == width && mapping.viewportHeight() == height
+                ? mapping
+                : null;
+    }
+
     public DisplayChannel.FrameData getBackBuffer() {
         PendingFrame pending = pendingFrame.get();
         return pending == null ? null : pending.frame;
@@ -534,10 +557,12 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     }
 
     public void reset() {
+        renderGeneration.incrementAndGet();
         vsyncScheduler.cancel();
         vsyncRequested.set(false);
         clearPendingFrame();
         frontBuffer.set(null);
+        presentedViewport = null;
         forceFullFrameNext.set(true);
     }
 

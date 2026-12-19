@@ -62,8 +62,19 @@ typedef struct MockHostState {
     char            expected_token[VKREM_TOKEN_HEX_LEN + 1u];
     char            hostfs_dir[512];
     bool            enable_hostfs;
+    bool            enable_batch_rpc;
+    bool            enable_host_composite;
+    bool            auto_retire_on_present;
+    bool            fail_next_composite_present;
+    bool            fail_next_composite_consumed_sems;
+    uint32_t        not_ready_remaining;
+    bool            not_ready_consumed_sems;
+    bool            fail_next_reset_fences;
     bool            corrupt_hostfs_read;
     bool            kill_on_next_submit;
+    uint32_t        last_submit_wait_count;
+    uint32_t        last_comp_present_wait_count;
+    uint32_t        next_comp_slot;
 
     /* Observed protocol telemetry */
     uint32_t        last_auth_version;
@@ -98,6 +109,15 @@ typedef struct MockHostState {
     uint32_t        seen_hostfs_write;
     uint32_t        seen_hostfs_read;
     uint32_t        seen_inline_read;
+    uint32_t        seen_mem_write;
+    uint32_t        total_rpc_packets;
+    uint32_t        seen_batch_rpcs;
+    uint32_t        seen_batched_inner_ops;
+    uint32_t        seen_compositor_surface_ctrl;
+    uint32_t        seen_compositor_surface_destroy;
+    uint32_t        seen_queue_present_composite;
+    int32_t         last_presented_slot;
+    uint32_t        pending_retired_slot_mask;
 
     /* Command stream observations */
     uint32_t        seen_cmd_begin_rendering;
@@ -336,6 +356,9 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
             }
         }
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
     }
     case OP_DESTROY_INSTANCE:
@@ -347,16 +370,26 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
     case OP_FREE_COMMAND_BUFFERS:
     case OP_RESET_COMMAND_BUFFER:
     case OP_DESTROY_FENCE:
-    case OP_RESET_FENCES:
     case OP_WAIT_FOR_FENCES:
     case OP_DESTROY_SEMAPHORE:
     case OP_DEVICE_WAIT_IDLE:
     case OP_QUEUE_WAIT_IDLE:
         return VK_SUCCESS;
+    case OP_RESET_FENCES:
+        if (m->fail_next_reset_fences) {
+            m->fail_next_reset_fences = false;
+            *resp_flags = VKREM_RESP_FLAG_SEMAPHORES_CONSUMED;
+            rb_u32(resp, 999u);
+            return VK_NOT_READY;
+        }
+        return VK_SUCCESS;
 
     case OP_ENUMERATE_PHYSICAL_DEVICES:
         rb_u32(resp, 1u);
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
 
     case OP_GET_PHYS_DEV_PROPERTIES2: {
@@ -541,12 +574,18 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
             }
         }
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
     }
     case OP_GET_DEVICE_QUEUE:
     case OP_GET_DEVICE_QUEUE2:
         if (opcode == OP_GET_DEVICE_QUEUE2) m->seen_get_dev_queue2++;
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
 
     case OP_ALLOCATE_MEMORY: {
@@ -558,9 +597,13 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
             m->mem_store_size = (size_t)sz;
         }
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
     }
     case OP_MEM_WRITE: {
+        m->seen_mem_write++;
         (void)rr_u64(&r); (void)rr_u64(&r);
         uint64_t off = rr_u64(&r), sz = rr_u64(&r);
         if (off + sz > m->mem_store_size) return VK_ERROR_MEMORY_MAP_FAILED;
@@ -614,6 +657,9 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
     case OP_CREATE_FENCE:
     case OP_CREATE_SEMAPHORE:
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
 
     case OP_GET_BUFFER_MEM_REQ:
@@ -649,6 +695,9 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
     case OP_CREATE_DESC_UPDATE_TEMPLATE:
         m->seen_create_tpl++;
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
     case OP_UPDATE_DESC_SET_WITH_TEMPLATE:
         m->seen_update_tpl++;
@@ -671,6 +720,9 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         assert(rr_u32(&r) == VK_FORMAT_D24_UNORM_S8_UINT);
         assert(!r.err);
         rb_u64(resp, m->next_handle++);
+        *resp_flags = req_flags & (
+            (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+            (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
     }
     case OP_ALLOC_COMMAND_BUFFERS: {
@@ -698,10 +750,12 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         uint64_t fence_id = rr_u64(&r);
         if (scnt == 1u) {
             uint32_t wc = rr_u32(&r), cc = rr_u32(&r), sc = rr_u32(&r);
+            m->last_submit_wait_count = wc;
             if (wc == 0u && cc == 0u && (sc > 0u || fence_id != 0u)) {
                 m->seen_empty_signal_submit++;
             }
         } else if (scnt == 0u && fence_id != 0u) {
+            m->last_submit_wait_count = 0u;
             m->seen_empty_signal_submit++;
         }
         if (m->kill_on_next_submit) {
@@ -710,6 +764,118 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
             return VK_ERROR_DEVICE_LOST;
         }
         return VK_SUCCESS;
+    }
+    case OP_COMPOSITOR_SURFACE_CTRL: {
+        m->seen_compositor_surface_ctrl++;
+        (void)rr_u64(&r); /* dev_id */
+        (void)rr_u64(&r); /* surface_id */
+        uint32_t ctrl_op = rr_u32(&r);
+        if (ctrl_op == VKREM_COMP_CTRL_DESTROY) {
+            m->seen_compositor_surface_destroy++;
+        }
+        return VK_SUCCESS;
+    }
+    case OP_QUEUE_PRESENT_COMPOSITE: {
+        m->seen_queue_present_composite++;
+        (void)rr_u64(&r); /* dev_id */
+        (void)rr_u64(&r); /* queue_id */
+        (void)rr_u64(&r); /* surface_id */
+        (void)rr_u64(&r); /* img_id */
+        (void)rr_u32(&r); /* frame_flags */
+        uint32_t wcnt = rr_u32(&r);
+        m->last_comp_present_wait_count = wcnt;
+        for (uint32_t w = 0u; w < wcnt; ++w) (void)rr_u64(&r);
+        if (m->not_ready_remaining > 0u) {
+            m->not_ready_remaining--;
+            if (m->not_ready_consumed_sems) {
+                m->not_ready_consumed_sems = false;
+                *resp_flags |= VKREM_RESP_FLAG_SEMAPHORES_CONSUMED;
+            }
+            return VK_NOT_READY;
+        }
+        if (m->fail_next_composite_present) {
+            m->fail_next_composite_present = false;
+            if (m->fail_next_composite_consumed_sems) {
+                m->fail_next_composite_consumed_sems = false;
+                *resp_flags |= VKREM_RESP_FLAG_SEMAPHORES_CONSUMED;
+            }
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        uint32_t slot = m->next_comp_slot % VKREM_COMP_SLOTS_PER_SURFACE;
+        m->next_comp_slot = (slot + 1u) % VKREM_COMP_SLOTS_PER_SURFACE;
+        if (m->auto_retire_on_present) {
+            if (m->last_presented_slot >= 0 && (uint32_t)m->last_presented_slot != slot) {
+                m->pending_retired_slot_mask |= (1u << (uint32_t)m->last_presented_slot);
+            }
+            m->last_presented_slot = (int32_t)slot;
+        }
+        m->pending_retired_slot_mask &= ~(1u << slot);
+        rb_u32(resp, slot);
+        return VK_SUCCESS;
+    }
+    case OP_BATCH_RPC: {
+        m->seen_batch_rpcs++;
+        uint32_t count = rr_u32(&r);
+        if (r.err || count == 0u || count > VKREM_MAX_BATCH_OPS) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        int32_t first_failed = -1;
+        uint32_t exec_cnt = 0u;
+        RemBuf *entry_resps = (RemBuf *)calloc(count, sizeof(RemBuf));
+        int32_t *entry_vr = (int32_t *)calloc(count, sizeof(int32_t));
+        uint32_t *entry_rflags = (uint32_t *)calloc(count, sizeof(uint32_t));
+        assert(entry_resps && entry_vr && entry_rflags);
+        VkResult batch_vr = VK_SUCCESS;
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint32_t sub_op = rr_u32(&r);
+            uint32_t sub_flags = rr_u32(&r);
+            uint32_t sub_len = rr_u32(&r);
+            const uint8_t *sub_data = rr_view(&r, sub_len);
+            if (r.err || (!sub_data && sub_len > 0u)) {
+                first_failed = (int32_t)i;
+                batch_vr = VK_ERROR_UNKNOWN;
+                break;
+            }
+            if (sub_op == OP_BATCH_RPC) {
+                first_failed = (int32_t)i;
+                batch_vr = VK_ERROR_FEATURE_NOT_PRESENT;
+                rb_init(&entry_resps[i], 16u);
+                entry_vr[i] = (int32_t)batch_vr;
+                exec_cnt++;
+                break;
+            }
+            rb_init(&entry_resps[i], 256u);
+            m->seen_batched_inner_ops++;
+            VkResult svr = mock_handle_rpc(m, cfd, sub_op, sub_flags, sub_data, sub_len,
+                                           &entry_resps[i], &entry_rflags[i], drop_conn);
+            entry_vr[i] = (int32_t)svr;
+            exec_cnt++;
+            if (svr != VK_SUCCESS && first_failed == -1) {
+                first_failed = (int32_t)i;
+                batch_vr = svr;
+                break;
+            }
+            if (*drop_conn) {
+                break;
+            }
+        }
+        if (!*drop_conn) {
+            rb_i32(resp, first_failed);
+            rb_u32(resp, exec_cnt);
+            for (uint32_t i = 0u; i < exec_cnt; ++i) {
+                rb_i32(resp, entry_vr[i]);
+                rb_u32(resp, entry_rflags[i]);
+                rb_u32(resp, (uint32_t)entry_resps[i].len);
+                if (entry_resps[i].len > 0u) {
+                    rb_write(resp, entry_resps[i].data, entry_resps[i].len);
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < count; ++i) rb_free(&entry_resps[i]);
+        free(entry_resps);
+        free(entry_vr);
+        free(entry_rflags);
+        return batch_vr;
     }
     default:
         return VK_SUCCESS;
@@ -731,7 +897,10 @@ static void *mock_host_thread(void *arg) {
         VkRemAuthResp aresp = {
             .magic = VKREM_MAGIC,
             .status = VKREM_AUTH_FAILED,
-            .flags = (m->enable_hostfs ? VKREM_FLAG_HOSTFS : 0u) | VKREM_FLAG_PIPELINE_RENDERING,
+            .flags = (m->enable_hostfs ? VKREM_FLAG_HOSTFS : 0u) |
+                     (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
+                     (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u) |
+                     VKREM_FLAG_PIPELINE_RENDERING,
             .reserved = VKREM_PROTO_VERSION,
         };
         if (areq.magic == VKREM_MAGIC &&
@@ -758,6 +927,7 @@ static void *mock_host_thread(void *arg) {
         while (!atomic_load(&m->stop)) {
             VkRemReqHdr hdr;
             if (!sock_recv_all(cfd, &hdr, sizeof(hdr))) break;
+            m->total_rpc_packets++;
             if (hdr.payload_len > req_cap) {
                 uint8_t *nb = (uint8_t *)realloc(req_buf, hdr.payload_len ? hdr.payload_len : 1u);
                 assert(nb != NULL);
@@ -775,11 +945,13 @@ static void *mock_host_thread(void *arg) {
                 cfd = -1;
                 break;
             }
+            uint32_t retired_mask = m->pending_retired_slot_mask;
+            m->pending_retired_slot_mask = 0u;
             VkRemRespHdr rhdr = {
                 .vk_result = (int32_t)vr,
                 .flags = rflags,
                 .payload_len = (uint32_t)resp.len,
-                .reserved = 0u,
+                .reserved = retired_mask,
             };
             if (!sock_send_all(cfd, &rhdr, sizeof(rhdr))) break;
             if (resp.len > 0u && !sock_send_all(cfd, resp.data, resp.len)) break;
@@ -794,6 +966,7 @@ static void *mock_host_thread(void *arg) {
 static void mock_host_start(MockHostState *m, bool enable_hostfs, const char *hostfs_dir) {
     memset(m, 0, sizeof(*m));
     m->next_handle = 100u;
+    m->last_presented_slot = -1;
     m->enable_hostfs = enable_hostfs;
     snprintf(m->expected_token, sizeof(m->expected_token), "%s", TEST_TOKEN);
     if (hostfs_dir) snprintf(m->hostfs_dir, sizeof(m->hostfs_dir), "%s", hostfs_dir);
@@ -1484,11 +1657,483 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     printf("PASS test_hostfs_bulk_transfer_and_device_lost\n");
 }
 
+static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
+    MockHostState mock;
+    mock_host_start(&mock, false, NULL);
+    mock.enable_batch_rpc = true;
+
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", mock.port);
+    clear_vk_env();
+    setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
+    setenv("ORCHESTELLA_VK_PORT", port_s, 1);
+    setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
+
+    PFN_vkCreateInstance fn_ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance inst = VK_NULL_HANDLE;
+    assert(fn_ci(&ici, NULL, &inst) == VK_SUCCESS);
+
+    PFN_vkEnumeratePhysicalDevices fn_epd = (PFN_vkEnumeratePhysicalDevices)vk_icdGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
+    uint32_t cnt = 1u;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    assert(fn_epd(inst, &cnt, &pd) == VK_SUCCESS);
+
+    PFN_vkCreateDevice fn_cd = (PFN_vkCreateDevice)vk_icdGetInstanceProcAddr(inst, "vkCreateDevice");
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo dqci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1u, .pQueuePriorities = &prio };
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &dqci };
+    VkDevice dev = VK_NULL_HANDLE;
+    assert(fn_cd(pd, &dci, NULL, &dev) == VK_SUCCESS);
+
+    PFN_vkGetDeviceProcAddr fn_gdpa = (PFN_vkGetDeviceProcAddr)vk_icdGetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
+    PFN_vkGetDeviceQueue fn_gdq = (PFN_vkGetDeviceQueue)fn_gdpa(dev, "vkGetDeviceQueue");
+    PFN_vkCreateCommandPool fn_ccp = (PFN_vkCreateCommandPool)fn_gdpa(dev, "vkCreateCommandPool");
+    PFN_vkAllocateCommandBuffers fn_acb = (PFN_vkAllocateCommandBuffers)fn_gdpa(dev, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer fn_bcb = (PFN_vkBeginCommandBuffer)fn_gdpa(dev, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer fn_ecb = (PFN_vkEndCommandBuffer)fn_gdpa(dev, "vkEndCommandBuffer");
+    PFN_vkResetCommandBuffer fn_rcb = (PFN_vkResetCommandBuffer)fn_gdpa(dev, "vkResetCommandBuffer");
+    PFN_vkCmdBeginRendering fn_br = (PFN_vkCmdBeginRendering)fn_gdpa(dev, "vkCmdBeginRendering");
+    PFN_vkCmdEndRendering fn_er = (PFN_vkCmdEndRendering)fn_gdpa(dev, "vkCmdEndRendering");
+    PFN_vkAllocateMemory fn_am = (PFN_vkAllocateMemory)fn_gdpa(dev, "vkAllocateMemory");
+    PFN_vkMapMemory fn_mm = (PFN_vkMapMemory)fn_gdpa(dev, "vkMapMemory");
+    PFN_vkUnmapMemory fn_um = (PFN_vkUnmapMemory)fn_gdpa(dev, "vkUnmapMemory");
+    PFN_vkFlushMappedMemoryRanges fn_fl = (PFN_vkFlushMappedMemoryRanges)fn_gdpa(dev, "vkFlushMappedMemoryRanges");
+    PFN_vkCreateFence fn_cf = (PFN_vkCreateFence)fn_gdpa(dev, "vkCreateFence");
+    PFN_vkResetFences fn_rf = (PFN_vkResetFences)fn_gdpa(dev, "vkResetFences");
+    PFN_vkQueueSubmit fn_qs = (PFN_vkQueueSubmit)fn_gdpa(dev, "vkQueueSubmit");
+    PFN_vkWaitForFences fn_wf = (PFN_vkWaitForFences)fn_gdpa(dev, "vkWaitForFences");
+    PFN_vkCreateBuffer fn_cb = (PFN_vkCreateBuffer)fn_gdpa(dev, "vkCreateBuffer");
+    PFN_vkDestroyBuffer fn_db = (PFN_vkDestroyBuffer)fn_gdpa(dev, "vkDestroyBuffer");
+    PFN_vkDestroyFence fn_df = (PFN_vkDestroyFence)fn_gdpa(dev, "vkDestroyFence");
+    PFN_vkFreeMemory fn_fm = (PFN_vkFreeMemory)fn_gdpa(dev, "vkFreeMemory");
+    PFN_vkDestroyDevice fn_dd = (PFN_vkDestroyDevice)fn_gdpa(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance fn_di = (PFN_vkDestroyInstance)vk_icdGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    VkQueue q = VK_NULL_HANDLE;
+    fn_gdq(dev, 0u, 0u, &q);
+    VkCommandPool cp = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
+    assert(fn_ccp(dev, &cpci, NULL, &cp) == VK_SUCCESS);
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1u };
+    assert(fn_acb(dev, &cbai, &cmd) == VK_SUCCESS);
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 8192u, .memoryTypeIndex = 1u };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    assert(fn_am(dev, &mai, NULL, &mem) == VK_SUCCESS);
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    assert(fn_cf(dev, &fci, NULL, &fence) == VK_SUCCESS);
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 1024u, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT };
+    VkBuffer buf = VK_NULL_HANDLE;
+    assert(fn_cb(dev, &bci, NULL, &buf) == VK_SUCCESS);
+
+    void *ptr = NULL;
+    assert(fn_mm(dev, mem, 0u, 8192u, 0u, &ptr) == VK_SUCCESS);
+    memset(ptr, 0x3Cu, 8192u);
+    VkMappedMemoryRange mmr = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = mem, .offset = 0u, .size = 8192u };
+
+    uint32_t rpc_before = mock.total_rpc_packets;
+
+    /* 1. Queued operations: Flush #1, Flush #2 (identical -> dirty-page skipped!), ResetCmdBuf, EndCmdBuf, ResetFences, QueueSubmit */
+    assert(fn_fl(dev, 1u, &mmr) == VK_SUCCESS);
+    assert(fn_fl(dev, 1u, &mmr) == VK_SUCCESS); /* identical contents -> OP_MEM_WRITE skipped */
+    assert(fn_rcb(cmd, 0u) == VK_SUCCESS);
+    VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    assert(fn_bcb(cmd, &cbbi) == VK_SUCCESS);
+    VkRenderingAttachmentInfo ratt = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkRenderingInfo rinfo = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .layerCount = 1u, .colorAttachmentCount = 1u, .pColorAttachments = &ratt };
+    fn_br(cmd, &rinfo);
+    fn_er(cmd);
+    assert(fn_ecb(cmd) == VK_SUCCESS);
+    assert(fn_rf(dev, 1u, &fence) == VK_SUCCESS);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1u, .pCommandBuffers = &cmd };
+    assert(fn_qs(q, 1u, &si, fence) == VK_SUCCESS);
+    assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+
+    uint32_t rpc_after_frame = mock.total_rpc_packets - rpc_before;
+    assert(mock.seen_mem_write == 1u);
+    assert(mock.seen_batch_rpcs >= 1u);
+    assert(mock.seen_batched_inner_ops >= 4u);
+    /* ResetCmdBuf + EndCmdBuf + MemWrite + FlushRanges*2 + ResetFences + QueueSubmit + WaitForFences = 8 ops -> coalesced into 1 RPC packet */
+    assert(rpc_after_frame == 1u);
+
+    /* Mutate second page only -> second Flush emits exactly 1 more OP_MEM_WRITE */
+    ((uint8_t *)ptr)[4096] ^= 0xFFu;
+    assert(fn_fl(dev, 1u, &mmr) == VK_SUCCESS);
+    assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    assert(mock.seen_mem_write == 2u);
+
+    /* Destroy/Free queued and flushed on DeviceWaitIdle / DestroyDevice */
+    fn_um(dev, mem);
+    fn_db(dev, buf, NULL);
+    fn_df(dev, fence, NULL);
+    fn_fm(dev, mem, NULL);
+    fn_dd(dev, NULL);
+    fn_di(inst, NULL);
+    mock_host_stop(&mock);
+    clear_vk_env();
+    printf("PASS test_batch_rpc_coalescing_and_dirty_page_skip (rpc_frame=%u, batched_ops=%u)\n",
+           rpc_after_frame, mock.seen_batched_inner_ops);
+}
+
+static void test_host_composite_zero_readback_and_wl_shm_fallback(void) {
+    MockHostState mock;
+    mock_host_start(&mock, false, NULL);
+    mock.enable_batch_rpc = true;
+    mock.enable_host_composite = true;
+    mock.auto_retire_on_present = true;
+
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", mock.port);
+    clear_vk_env();
+    setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
+    setenv("ORCHESTELLA_VK_PORT", port_s, 1);
+    setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
+
+    PFN_vkCreateInstance fn_ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance inst = VK_NULL_HANDLE;
+    assert(fn_ci(&ici, NULL, &inst) == VK_SUCCESS);
+
+    PFN_vkEnumeratePhysicalDevices fn_epd = (PFN_vkEnumeratePhysicalDevices)vk_icdGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
+    uint32_t cnt = 1u;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    assert(fn_epd(inst, &cnt, &pd) == VK_SUCCESS);
+
+    PFN_vkCreateDevice fn_cd = (PFN_vkCreateDevice)vk_icdGetInstanceProcAddr(inst, "vkCreateDevice");
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo dqci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1u, .pQueuePriorities = &prio };
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &dqci };
+    VkDevice dev = VK_NULL_HANDLE;
+    assert(fn_cd(pd, &dci, NULL, &dev) == VK_SUCCESS);
+
+    PFN_vkGetDeviceProcAddr fn_gdpa = (PFN_vkGetDeviceProcAddr)vk_icdGetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
+    PFN_vkGetDeviceQueue fn_gdq = (PFN_vkGetDeviceQueue)fn_gdpa(dev, "vkGetDeviceQueue");
+    PFN_vkCreateSwapchainKHR fn_csc = (PFN_vkCreateSwapchainKHR)fn_gdpa(dev, "vkCreateSwapchainKHR");
+    PFN_vkDestroySwapchainKHR fn_dsc = (PFN_vkDestroySwapchainKHR)fn_gdpa(dev, "vkDestroySwapchainKHR");
+    PFN_vkAcquireNextImageKHR fn_ani = (PFN_vkAcquireNextImageKHR)fn_gdpa(dev, "vkAcquireNextImageKHR");
+    PFN_vkQueuePresentKHR fn_qp = (PFN_vkQueuePresentKHR)fn_gdpa(dev, "vkQueuePresentKHR");
+    PFN_vkCreateSemaphore fn_csem = (PFN_vkCreateSemaphore)fn_gdpa(dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore fn_dsem = (PFN_vkDestroySemaphore)fn_gdpa(dev, "vkDestroySemaphore");
+    PFN_vkQueueSubmit fn_qs = (PFN_vkQueueSubmit)fn_gdpa(dev, "vkQueueSubmit");
+    PFN_vkDeviceWaitIdle fn_dwi = (PFN_vkDeviceWaitIdle)fn_gdpa(dev, "vkDeviceWaitIdle");
+    PFN_vkDestroyDevice fn_dd = (PFN_vkDestroyDevice)fn_gdpa(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance fn_di = (PFN_vkDestroyInstance)vk_icdGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    VkQueue q = VK_NULL_HANDLE;
+    fn_gdq(dev, 0u, 0u, &q);
+    VkSemaphore sem = VK_NULL_HANDLE;
+    VkSemaphoreCreateInfo semci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    assert(fn_csem(dev, &semci, NULL, &sem) == VK_SUCCESS);
+
+    VkSwapchainCreateInfoKHR scci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .minImageCount = 3u,
+        .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+        .imageExtent = { 64u, 64u },
+        .imageArrayLayers = 1u,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    };
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    assert(fn_csc(dev, &scci, NULL, &sc) == VK_SUCCESS);
+    assert(mock.seen_compositor_surface_ctrl >= 1u);
+
+    /* Present 4 frames cleanly -> zero readback, zero-RPC AcquireNextImageKHR, retire piggybacked */
+    uint32_t rpc_loop_start = mock.total_rpc_packets;
+    for (uint32_t frame = 0u; frame < 4u; ++frame) {
+        uint32_t idx = UINT32_MAX;
+        uint32_t rpc_pre = mock.total_rpc_packets;
+        assert(fn_ani(dev, sc, UINT64_MAX, sem, VK_NULL_HANDLE, &idx) == VK_SUCCESS);
+        assert(idx < 3u);
+        assert(mock.total_rpc_packets == rpc_pre); /* Zero-RPC AcquireNextImageKHR! */
+
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1u, .pWaitSemaphores = &sem, .pWaitDstStageMask = &wait_stage,
+        };
+        assert(fn_qs(q, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+
+        VkPresentInfoKHR pi = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx,
+        };
+        assert(fn_qp(q, &pi) == VK_SUCCESS);
+    }
+    assert(mock.seen_queue_present_composite == 4u);
+    assert(mock.seen_cmd_copy_i2b_v1 == 0u);
+    /* 4 frames x 1 batched RPC (coalesced sem signal + QueueSubmit + QueuePresentComposite) == 4 RPCs total */
+    assert(mock.total_rpc_packets - rpc_loop_start == 4u);
+
+    /* Verify unbusy/round-robin zero-RPC acquisition across all 3 slots without blocking */
+    uint32_t held[3] = { 99u, 99u, 99u };
+    uint32_t rpc_pre_held = mock.total_rpc_packets;
+    assert(fn_ani(dev, sc, 0u, VK_NULL_HANDLE, VK_NULL_HANDLE, &held[0]) == VK_SUCCESS && held[0] < 3u);
+    assert(fn_ani(dev, sc, 0u, VK_NULL_HANDLE, VK_NULL_HANDLE, &held[1]) == VK_SUCCESS && held[1] < 3u);
+    assert(fn_ani(dev, sc, 0u, VK_NULL_HANDLE, VK_NULL_HANDLE, &held[2]) == VK_SUCCESS && held[2] < 3u);
+    assert(held[0] != held[1] && held[1] != held[2]);
+    assert(mock.total_rpc_packets == rpc_pre_held);
+
+    /* Present held[0] with host failing composite present AFTER consuming wait semaphores:
+     * fallback readback must NOT re-wait on already-consumed binary semaphores! */
+    mock.fail_next_composite_present = true;
+    mock.fail_next_composite_consumed_sems = true;
+    mock.last_submit_wait_count = 99u;
+    VkPresentInfoKHR pi_fb = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1u, .pWaitSemaphores = &sem,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &held[0],
+    };
+    assert(fn_qp(q, &pi_fb) == VK_SUCCESS);
+    assert(mock.seen_cmd_copy_i2b_v1 >= 1u);
+    assert(mock.last_submit_wait_count == 0u);
+
+    /* Regression: 63 queued ops + pending_acq_sem + tail op must NOT overflow VKREM_MAX_BATCH_OPS (64)
+     * or VKREM_MAX_BATCH_BYTES; and FIFO order between pending_acq_sem and queued destroys is preserved. */
+    {
+        PFN_vkCreateFence fn_cf = (PFN_vkCreateFence)fn_gdpa(dev, "vkCreateFence");
+        PFN_vkDestroyFence fn_df = (PFN_vkDestroyFence)fn_gdpa(dev, "vkDestroyFence");
+        PFN_vkResetFences fn_rf = (PFN_vkResetFences)fn_gdpa(dev, "vkResetFences");
+        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkFence f = VK_NULL_HANDLE;
+        assert(fn_cf(dev, &fci, NULL, &f) == VK_SUCCESS);
+        uint32_t idx_ovf = UINT32_MAX;
+        assert(fn_ani(dev, sc, UINT64_MAX, sem, VK_NULL_HANDLE, &idx_ovf) == VK_SUCCESS);
+        /* Enqueue 63 ResetFences ops (each batched) -> must split cleanly without hitting >64 ops */
+        for (uint32_t k = 0u; k < VKREM_MAX_BATCH_OPS; ++k) {
+            assert(fn_rf(dev, 1u, &f) == VK_SUCCESS);
+        }
+        assert(fn_dwi(dev) == VK_SUCCESS);
+        fn_df(dev, f, NULL);
+    }
+
+    assert(fn_dwi(dev) == VK_SUCCESS);
+    fn_dsc(dev, sc, NULL);
+    assert(mock.seen_compositor_surface_ctrl >= 2u);
+    fn_dsem(dev, sem, NULL);
+    fn_dd(dev, NULL);
+    fn_di(inst, NULL);
+    mock_host_stop(&mock);
+    clear_vk_env();
+    printf("PASS test_host_composite_zero_readback_and_wl_shm_fallback\n");
+}
+
+static void test_host_composite_4img_slot_mapping_and_transient_not_ready(void) {
+    MockHostState mock;
+    mock_host_start(&mock, false, NULL);
+    mock.enable_batch_rpc = true;
+    mock.enable_host_composite = true;
+    mock.auto_retire_on_present = false;
+
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", mock.port);
+    clear_vk_env();
+    setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
+    setenv("ORCHESTELLA_VK_PORT", port_s, 1);
+    setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
+
+    PFN_vkCreateInstance fn_ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    VkInstance inst = VK_NULL_HANDLE;
+    assert(fn_ci(&ici, NULL, &inst) == VK_SUCCESS);
+
+    PFN_vkEnumeratePhysicalDevices fn_epd = (PFN_vkEnumeratePhysicalDevices)vk_icdGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
+    uint32_t cnt = 1u;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    assert(fn_epd(inst, &cnt, &pd) == VK_SUCCESS);
+
+    PFN_vkCreateDevice fn_cd = (PFN_vkCreateDevice)vk_icdGetInstanceProcAddr(inst, "vkCreateDevice");
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo dqci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1u, .pQueuePriorities = &prio };
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &dqci };
+    VkDevice dev = VK_NULL_HANDLE;
+    assert(fn_cd(pd, &dci, NULL, &dev) == VK_SUCCESS);
+
+    PFN_vkGetDeviceProcAddr fn_gdpa = (PFN_vkGetDeviceProcAddr)vk_icdGetInstanceProcAddr(inst, "vkGetDeviceProcAddr");
+    PFN_vkGetDeviceQueue fn_gdq = (PFN_vkGetDeviceQueue)fn_gdpa(dev, "vkGetDeviceQueue");
+    PFN_vkCreateSwapchainKHR fn_csc = (PFN_vkCreateSwapchainKHR)fn_gdpa(dev, "vkCreateSwapchainKHR");
+    PFN_vkDestroySwapchainKHR fn_dsc = (PFN_vkDestroySwapchainKHR)fn_gdpa(dev, "vkDestroySwapchainKHR");
+    PFN_vkAcquireNextImageKHR fn_ani = (PFN_vkAcquireNextImageKHR)fn_gdpa(dev, "vkAcquireNextImageKHR");
+    PFN_vkQueuePresentKHR fn_qp = (PFN_vkQueuePresentKHR)fn_gdpa(dev, "vkQueuePresentKHR");
+    PFN_vkCreateSemaphore fn_csem = (PFN_vkCreateSemaphore)fn_gdpa(dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore fn_dsem = (PFN_vkDestroySemaphore)fn_gdpa(dev, "vkDestroySemaphore");
+    PFN_vkDeviceWaitIdle fn_dwi = (PFN_vkDeviceWaitIdle)fn_gdpa(dev, "vkDeviceWaitIdle");
+    PFN_vkDestroyDevice fn_dd = (PFN_vkDestroyDevice)fn_gdpa(dev, "vkDestroyDevice");
+    PFN_vkDestroyInstance fn_di = (PFN_vkDestroyInstance)vk_icdGetInstanceProcAddr(inst, "vkDestroyInstance");
+
+    VkQueue q = VK_NULL_HANDLE;
+    fn_gdq(dev, 0u, 0u, &q);
+    VkSemaphore sem = VK_NULL_HANDLE;
+    VkSemaphoreCreateInfo semci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    assert(fn_csem(dev, &semci, NULL, &sem) == VK_SUCCESS);
+
+    /* 1. 4-image swapchain vs 3-slot host AHB ring: bit 3 must NOT stick and host slot retirement
+     * must accurately clear whichever swapchain image index occupies that host slot. */
+    VkSwapchainCreateInfoKHR scci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .minImageCount = 4u,
+        .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+        .imageExtent = { 64u, 64u },
+        .imageArrayLayers = 1u,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    };
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    assert(fn_csc(dev, &scci, NULL, &sc) == VK_SUCCESS);
+
+    /* Present images 0, 1, 2 -> occupy host slots 0, 1, 2. */
+    for (uint32_t f = 0u; f < 3u; ++f) {
+        uint32_t idx = 99u;
+        assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx) == VK_SUCCESS);
+        assert(idx == f);
+        VkPresentInfoKHR pi = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx,
+        };
+        assert(fn_qp(q, &pi) == VK_SUCCESS);
+    }
+    /* Acquire image 3 (only free image) and present -> host reuses slot 0 (retiring img 0 -> slot 0 now holds img 3). */
+    uint32_t idx3 = 99u;
+    assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx3) == VK_SUCCESS);
+    assert(idx3 == 3u);
+    VkPresentInfoKHR pi3 = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx3,
+    };
+    assert(fn_qp(q, &pi3) == VK_SUCCESS);
+
+    /* Next acquire MUST pick img 0 (released when host reused slot 0), NOT stuck img 1/2/3! */
+    uint32_t next_after_3 = 99u;
+    assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &next_after_3) == VK_SUCCESS);
+    assert(next_after_3 == 0u);
+
+    /* Present img 0 (host reuses slot 1 -> releases img 1) AND piggyback retire ACK for slot 0 (which holds img 3!). */
+    mock.pending_retired_slot_mask = (1u << 0);
+    VkPresentInfoKHR pi0 = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &next_after_3,
+    };
+    assert(fn_qp(q, &pi0) == VK_SUCCESS);
+    /* Now img 1 and img 3 are FREE while img 0 and img 2 are BUSY.
+     * Starting from next_acquire_idx=1: first acquire -> img 1, next acquire -> img 3 (skipping busy img 2)! */
+    uint32_t a1 = 99u, a2 = 99u;
+    assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &a1) == VK_SUCCESS);
+    assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &a2) == VK_SUCCESS);
+    assert(a1 == 1u);
+    assert(a2 == 3u);
+    assert(mock.seen_cmd_copy_i2b_v1 == 0u);
+
+    /* 2. Transient VK_NOT_READY (3 retries) recovers on host composite with ZERO readbacks,
+     * and does NOT re-send already-consumed binary wait semaphores on retry. */
+    mock.not_ready_remaining = 3u;
+    mock.not_ready_consumed_sems = true;
+    mock.last_comp_present_wait_count = 99u;
+    uint32_t comp_before = mock.seen_queue_present_composite;
+    VkPresentInfoKHR pi_retry = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1u, .pWaitSemaphores = &sem,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &a1,
+    };
+    assert(fn_qp(q, &pi_retry) == VK_SUCCESS);
+    assert(mock.seen_queue_present_composite == comp_before + 4u); /* 3 VK_NOT_READY + 1 VK_SUCCESS */
+    assert(mock.last_comp_present_wait_count == 0u); /* consumed on 1st response -> not re-sent */
+    assert(mock.seen_cmd_copy_i2b_v1 == 0u);
+
+    /* 3. Single-frame exhausted VK_NOT_READY falls back for that frame ONLY; next frame recovers host composite! */
+    const uint32_t max_retries = 5u;
+    const uint32_t sustained_limit = 3u;
+    mock.not_ready_remaining = max_retries + 1u;
+    VkPresentInfoKHR pi_once_fb = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1u, .pWaitSemaphores = &sem,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &a2,
+    };
+    assert(fn_qp(q, &pi_once_fb) == VK_SUCCESS);
+    assert(mock.seen_cmd_copy_i2b_v1 == 1u); /* fell back for this frame */
+    /* Next frame succeeds on host composite again (comp_present was NOT permanently killed!) */
+    uint32_t comp_recover_before = mock.seen_queue_present_composite;
+    uint32_t idx_rec = 99u;
+    assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx_rec) == VK_SUCCESS);
+    VkPresentInfoKHR pi_rec = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx_rec,
+    };
+    assert(fn_qp(q, &pi_rec) == VK_SUCCESS);
+    assert(mock.seen_queue_present_composite == comp_recover_before + 1u);
+    assert(mock.seen_cmd_copy_i2b_v1 == 1u);
+
+    /* 4. Sustained unrecoverable VK_NOT_READY across 3 consecutive frames permanently downgrades
+     * AND immediately emits VKREM_COMP_CTRL_DESTROY so Android tears down any stale AHB layer. */
+    uint32_t destroys_before = mock.seen_compositor_surface_destroy;
+    mock.not_ready_remaining = 100u;
+    for (uint32_t k = 0u; k < sustained_limit; ++k) {
+        uint32_t idx_s = 99u;
+        assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx_s) == VK_SUCCESS);
+        VkPresentInfoKHR pi_s = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx_s,
+        };
+        assert(fn_qp(q, &pi_s) == VK_SUCCESS);
+    }
+    assert(mock.seen_compositor_surface_destroy == destroys_before + 1u);
+    uint32_t comp_after_downgrade = mock.seen_queue_present_composite;
+    uint32_t idx_post = 99u;
+    assert(fn_ani(dev, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx_post) == VK_SUCCESS);
+    VkPresentInfoKHR pi_post = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &idx_post,
+    };
+    assert(fn_qp(q, &pi_post) == VK_SUCCESS);
+    assert(mock.seen_queue_present_composite == comp_after_downgrade); /* Permanently downgraded */
+
+    /* 5. Regression: when an earlier queued op in OP_BATCH_RPC fails before OP_QUEUE_PRESENT_COMPOSITE
+     * executes, dev_batch_flush_locked MUST NOT copy the earlier op's sub_flags into tail_out_flags
+     * (which would falsely clear waitSemaphoreCount on the retry of OP_QUEUE_PRESENT_COMPOSITE!). */
+    {
+        PFN_vkCreateFence fn_cf = (PFN_vkCreateFence)fn_gdpa(dev, "vkCreateFence");
+        PFN_vkDestroyFence fn_df = (PFN_vkDestroyFence)fn_gdpa(dev, "vkDestroyFence");
+        PFN_vkResetFences fn_rf = (PFN_vkResetFences)fn_gdpa(dev, "vkResetFences");
+        VkSwapchainKHR sc2 = VK_NULL_HANDLE;
+        assert(fn_csc(dev, &scci, NULL, &sc2) == VK_SUCCESS);
+        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkFence f = VK_NULL_HANDLE;
+        assert(fn_cf(dev, &fci, NULL, &f) == VK_SUCCESS);
+        uint32_t idx_b = 99u;
+        assert(fn_ani(dev, sc2, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx_b) == VK_SUCCESS);
+        assert(fn_rf(dev, 1u, &f) == VK_SUCCESS); /* queued in batch_buf before tail present */
+        mock.not_ready_remaining = 0u;
+        mock.fail_next_reset_fences = true;
+        mock.last_comp_present_wait_count = 99u;
+        VkPresentInfoKHR pi_b = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .waitSemaphoreCount = 1u, .pWaitSemaphores = &sem,
+            .swapchainCount = 1u, .pSwapchains = &sc2, .pImageIndices = &idx_b,
+        };
+        assert(fn_qp(q, &pi_b) == VK_SUCCESS);
+        /* Retry must still pass waitSemaphoreCount=1 since OP_QUEUE_PRESENT_COMPOSITE never ran in attempt 0! */
+        assert(mock.last_comp_present_wait_count == 1u);
+        fn_dsc(dev, sc2, NULL);
+        fn_df(dev, f, NULL);
+    }
+
+    assert(fn_dwi(dev) == VK_SUCCESS);
+    fn_dsc(dev, sc, NULL);
+    fn_dsem(dev, sem, NULL);
+    fn_dd(dev, NULL);
+    fn_di(inst, NULL);
+    mock_host_stop(&mock);
+    clear_vk_env();
+    printf("PASS test_host_composite_4img_slot_mapping_and_transient_not_ready\n");
+}
+
 int main(void) {
     test_config_auto_discovery();
     test_icd_loader_negotiation_and_extensions();
     test_protocol_v2_opcodes_and_wsi_filtering();
     test_hostfs_bulk_transfer_and_device_lost();
+    test_batch_rpc_coalescing_and_dirty_page_skip();
+    test_host_composite_zero_readback_and_wl_shm_fallback();
+    test_host_composite_4img_slot_mapping_and_transient_not_ready();
     printf("ALL_GUEST_ICD_TESTS_PASSED\n");
     return 0;
 }

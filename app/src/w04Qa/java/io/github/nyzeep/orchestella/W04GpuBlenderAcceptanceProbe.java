@@ -18,7 +18,11 @@ import android.view.WindowManager;
 import androidx.test.uiautomator.UiDevice;
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayMode;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
+import io.github.nyzeep.orchestella.runtime.contract.KeyEvent;
+import io.github.nyzeep.orchestella.runtime.contract.PointerEvent;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
@@ -46,8 +50,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -93,9 +100,11 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     private static final long UI_TIMEOUT_MS = 15_000L;
     private static final long FAULT_FALLBACK_TIMEOUT_MS = 6_000L;
     private static final int MAX_RAW_TEXT_CHARS = 4096;
+    private static final int LINUX_KEY_LEFTALT = 56;
 
     private static final Set<String> VALID_PHASES = Set.of(
-            "all", "driver_truth", "paired_bench", "blender", "stress_fault");
+            "all", "driver_truth", "paired_bench", "blender", "stress_fault",
+            "host_present", "host_composite_ab", "host_composite_soak");
 
     private static final String[] UML_PROC_MARKERS = {
         "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt"
@@ -123,6 +132,11 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     private String runToken;
     private String phase;
     private String requestedInstanceId;
+    private String abWorkloadsArg;
+    private int abRounds;
+    private int abWarmupSeconds;
+    private int soakMinutes;
+    private int soakWarmupSeconds;
     private int stressSeconds;
     private int benchSeconds;
     private boolean skipStop;
@@ -153,6 +167,11 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             runToken = arguments.getString("run_token", "");
             phase = arguments.getString("phase", "all");
             requestedInstanceId = arguments.getString("instance_id", "");
+            abWorkloadsArg = arguments.getString("workloads", "vkcube");
+            abRounds = parseBoundedInt(arguments.getString("rounds", ""), 10, 1, 50);
+            abWarmupSeconds = parseBoundedInt(arguments.getString("warmup_seconds", ""), 120, 0, 300);
+            soakMinutes = parseBoundedInt(arguments.getString("soak_minutes", ""), 30, 1, 60);
+            soakWarmupSeconds = parseBoundedInt(arguments.getString("soak_warmup_seconds", ""), 120, 0, 300);
             stressSeconds = parseBoundedInt(
                     arguments.getString("stress_seconds", ""), DEFAULT_STRESS_SECONDS, 30, 360);
             benchSeconds = parseBoundedInt(
@@ -176,7 +195,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
             JSONObject phases = new JSONObject();
             payload.put("phases", phases);
-            executePipeline(phases);
+            executePipeline(phases, payload);
 
             payload.put("instance_id", instanceId == null ? JSONObject.NULL : instanceId)
                     .put("status", "ok")
@@ -208,12 +227,13 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         }
     }
 
-    private void executePipeline(JSONObject results) throws Exception {
+    private void executePipeline(JSONObject results, JSONObject payload) throws Exception {
         device = UiDevice.getInstance(this);
         Application application = (Application) target.getApplicationContext();
         SettingsManager settings = new SettingsManager(target);
         boolean previousKeepScreenOn = settings.isTerminalKeepScreenOn();
         boolean previousClipboardSync = settings.isDesktopClipboardSyncEnabled();
+        String previousTransport = DesktopEntryPolicy.getQaUmlDisplayTransportOverride();
 
         application.registerActivityLifecycleCallbacks(activities);
         try {
@@ -222,6 +242,12 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             settings.setDesktopClipboardSyncEnabled(true);
 
             boolean runAll = "all".equals(phase);
+            boolean hostCompositePhase = "host_present".equals(phase)
+                    || "host_composite_ab".equals(phase)
+                    || "host_composite_soak".equals(phase);
+            if (hostCompositePhase) {
+                DesktopEntryPolicy.setQaUmlDisplayTransportOverride("shm");
+            }
             results.put("boot_and_desktop", ensureDesktopReady(true));
 
             if (runAll || "driver_truth".equals(phase)) {
@@ -232,6 +258,15 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
             if (runAll || "paired_bench".equals(phase)) {
                 results.put("paired_bench", runPairedBenchPhase());
+            }
+
+            // Deliberately excluded from "all" and from desktop readiness gate.
+            if ("host_present".equals(phase)) {
+                runHostPresent(results);
+            } else if ("host_composite_ab".equals(phase)) {
+                runHostCompositeAb(results, payload);
+            } else if ("host_composite_soak".equals(phase)) {
+                runHostCompositeSoak(results, payload);
             }
 
             if (runAll || "blender".equals(phase)) {
@@ -255,6 +290,11 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 device.unfreezeRotation();
             } catch (Exception ignored) {
                 // Best-effort rotation restore.
+            }
+            if ("host_present".equals(phase)
+                    || "host_composite_ab".equals(phase)
+                    || "host_composite_soak".equals(phase)) {
+                DesktopEntryPolicy.setQaUmlDisplayTransportOverride(previousTransport);
             }
             application.unregisterActivityLifecycleCallbacks(activities);
             settings.setTerminalKeepScreenOn(previousKeepScreenOn);
@@ -410,8 +450,20 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 require(installRes.accepted(), "desktop_install_rejected_" + installRes.responseKind());
             }
             long installDeadline = SystemClock.elapsedRealtime() + INSTALL_TIMEOUT_MS;
+            int transientUnavailable = 0;
             while (SystemClock.elapsedRealtime() < installDeadline) {
-                statusJson = queryDesktopStatus(bridge);
+                try {
+                    statusJson = queryDesktopStatus(bridge);
+                    transientUnavailable = 0;
+                } catch (ProbeFailure transientStatus) {
+                    if (transientStatus.getMessage() != null
+                            && transientStatus.getMessage().contains("features-unavailable")
+                            && ++transientUnavailable <= 10) {
+                        SystemClock.sleep(3_000L);
+                        continue;
+                    }
+                    throw transientStatus;
+                }
                 String st = statusJson.optString("state");
                 if ("failed".equals(st) || "cancelled".equals(st)) {
                     throw new ProbeFailure("desktop_install_" + st + "_" + statusJson.optString("reason", "unknown"));
@@ -685,6 +737,734 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     }
 
     // ------------------------------------------------------------------ 4. Phase 2: paired_bench
+
+    private void runHostPresent(JSONObject results) throws Exception {
+        stage = "host_present";
+        waitForDesktopReadyState();
+        long pid = session.getGpuDaemonPid();
+        require(pid > 0 && pid <= Integer.MAX_VALUE, "qa_present_no_daemon");
+        require(session.displayChannel() instanceof UmlDisplaySession, "qa_present_no_display");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && !display.wasShmFallbackTriggered(), "qa_present_requires_shm");
+        HostCompositorBridge compositorBridge = session.hostCompositorBridge();
+        require(compositorBridge != null && compositorBridge.isSocketListening(),
+                "qa_present_compositor_socket_missing");
+
+        W04GuestShell.CommandResult find = guestShell.run(
+                "if command -v vkcube-wayland >/dev/null; then echo CUBE_WL; "
+                        + "elif command -v vkcube >/dev/null; then echo CUBE_GENERIC; else false; fi",
+                5000);
+        require(find.completed() && find.exitCode() == 0, "qa_present_missing_cube");
+        String cube = find.output().contains("CUBE_WL") ? "vkcube-wayland" : "vkcube --wsi wayland";
+        JSONArray samples = new JSONArray();
+        results.put("host_present", samples);
+
+        for (String mode : List.of("readback", "direct", "direct", "readback", "disconnect")) {
+            boolean direct = !"readback".equals(mode);
+            int stopAfter = "disconnect".equals(mode) ? 20 : 0;
+            require(session.getGpuDaemonPid() == pid && activities.desktop != null && !activities.desktopPaused,
+                    "qa_present_generation_changed");
+            DesktopActivity owner = activities.desktop;
+            DoubleBufferedRenderer renderer =
+                    owner.surfaceControllerForQa().view().getController().getRenderer();
+            int beforeFrames = renderer.getRenderedFrameCount();
+            W04HostPresent overlay = direct ? onUi(() -> new W04HostPresent(owner, compositorBridge)) : null;
+            try {
+                if (overlay != null) {
+                    await(overlay::ready, UI_TIMEOUT_MS, "qa_present_surface");
+                    overlay.start(stopAfter);
+                }
+                String command = "ORCHESTELLA_VK_HOST_COMPOSITE=" + (direct ? "1" : "0")
+                        + " VK_ICD_FILENAMES=/etc/orchestella/vulkan/orchestella_icd.json timeout 45 "
+                        + cube + " --c 120 --width 800 --height 600 2>&1";
+                ProcSample before = sampleHostProcs(pid);
+                long started = SystemClock.elapsedRealtime();
+                W04GuestShell.CommandResult run = guestShell.run(asDesktopUserWithGfx(false, command), 55_000L);
+                long elapsed = SystemClock.elapsedRealtime() - started;
+                JSONObject sample = new JSONObject()
+                        .put("mode", mode)
+                        .put("elapsed_ms", elapsed)
+                        .put("host_metrics", diffHostProcs(before, sampleHostProcs(pid)));
+                samples.put(sample);
+                require(run.completed() && run.exitCode() == 0, "qa_present_cube_failed");
+                int ack = overlay == null ? 0 : overlay.frames();
+                int desktopFrames = renderer.getRenderedFrameCount() - beforeFrames;
+                HostCompositorBridge.Stats compStats = compositorBridge.getStats();
+                sample.put("egl_acks", ack)
+                        .put("desktop_frames", desktopFrames)
+                        .put("composite_frames_total", compStats.compositeFrames())
+                        .put("ahb_cache_hits", compStats.ahbCacheHits())
+                        .put("ahb_errors", compStats.ahbErrors())
+                        .put("transport", display.activeTransportLabel());
+                require(display.isShmActive() && !display.wasShmFallbackTriggered(),
+                        "qa_present_shm_lost");
+                if (direct) {
+                    int expectedMin = stopAfter > 0 ? stopAfter : 60;
+                    require(ack >= expectedMin, "qa_present_insufficient_composite_frames");
+                }
+                require(session.getGpuDaemonPid() == pid && activities.desktop == owner && !activities.desktopPaused,
+                        "qa_present_generation_changed");
+            } finally {
+                if (overlay != null) {
+                    onUi(overlay::remove);
+                }
+            }
+        }
+    }
+
+    /**
+     * Paired alternating AB/BA host-composite sign-off phase invoked by
+     * {@code tools/device-validation/gfx_host_composite_ab.py} with {@code -e phase host_composite_ab}.
+     */
+    private void runHostCompositeAb(JSONObject results, JSONObject payload) throws Exception {
+        stage = "host_composite_ab";
+        waitForDesktopReadyState();
+        long pid = session.getGpuDaemonPid();
+        require(pid > 0 && pid <= Integer.MAX_VALUE, "ab_no_daemon");
+        require(session.displayChannel() instanceof UmlDisplaySession, "ab_no_display");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && !display.wasShmFallbackTriggered(), "ab_requires_shm");
+        HostCompositorBridge compositorBridge = session.hostCompositorBridge();
+        require(compositorBridge != null && compositorBridge.isSocketListening(),
+                "ab_compositor_socket_missing");
+
+        W04GuestShell.CommandResult find = guestShell.run(
+                "if command -v vkcube-wayland >/dev/null; then echo CUBE_WL; "
+                        + "elif command -v vkcube >/dev/null; then echo CUBE_GENERIC; else false; fi",
+                5_000L);
+        require(find.completed() && find.exitCode() == 0, "ab_missing_cube");
+        String cube = find.output().contains("CUBE_WL") ? "vkcube-wayland" : "vkcube --wsi wayland";
+
+        List<String> workloads = new ArrayList<>();
+        for (String token : (abWorkloadsArg == null ? "vkcube" : abWorkloadsArg).split(",")) {
+            String cleaned = token.trim().toLowerCase(Locale.ROOT);
+            if (!cleaned.isEmpty() && !workloads.contains(cleaned)) {
+                workloads.add(cleaned);
+            }
+        }
+        if (workloads.isEmpty()) {
+            workloads.add("vkcube");
+        }
+
+        if (abWarmupSeconds > 0) {
+            long warmupEnd = SystemClock.elapsedRealtime() + (abWarmupSeconds * 1000L);
+            while (SystemClock.elapsedRealtime() < warmupEnd) {
+                long remainingSec = Math.max(5L, Math.min(30L, (warmupEnd - SystemClock.elapsedRealtime()) / 1000L));
+                String warmCmd = "ORCHESTELLA_VK_HOST_COMPOSITE=1"
+                        + " VK_ICD_FILENAMES=/etc/orchestella/vulkan/orchestella_icd.json timeout "
+                        + remainingSec + " " + cube + " --c 120 --width 800 --height 600 >/dev/null 2>&1 || true";
+                guestShell.run(asDesktopUserWithGfx(false, warmCmd), (remainingSec + 10L) * 1000L);
+            }
+            SystemClock.sleep(250L);
+        }
+
+        JSONArray runs = new JSONArray();
+        for (String workload : workloads) {
+            for (int round = 1; round <= abRounds; round++) {
+                List<String> pairOrder = (round % 2 == 0)
+                        ? List.of("CANDIDATE_HOST_COMPOSITE", "BASELINE_SHM_READBACK")
+                        : List.of("BASELINE_SHM_READBACK", "CANDIDATE_HOST_COMPOSITE");
+                for (String mode : pairOrder) {
+                    boolean candidate = "CANDIDATE_HOST_COMPOSITE".equals(mode);
+                    require(session.getGpuDaemonPid() == pid && activities.desktop != null
+                            && !activities.desktopPaused, "ab_generation_changed");
+                    DesktopActivity owner = activities.desktop;
+                    DoubleBufferedRenderer renderer =
+                            owner.surfaceControllerForQa().view().getController().getRenderer();
+                    NativeGlesSurfacePresenter glesPresenter =
+                            (renderer.getPresenter() instanceof NativeGlesSurfacePresenter p) ? p : null;
+                    require(glesPresenter != null, "ab_requires_present_timestamps");
+
+                    int targetFrames = 120;
+                    boolean isTwoWindow = "two_window_vulkan_terminal".equals(workload);
+                    boolean isDrag = "desktop_compositor_drag".equals(workload);
+
+                    List<Long> compositePresentNs = new ArrayList<>(256);
+                    List<Long> allPresentNs = new ArrayList<>(256);
+                    List<Double> inputToDisplaySamplesMs = new ArrayList<>(256);
+                    AtomicLong pendingInputSendNs = new AtomicLong(0L);
+                    AtomicInteger dragEventsSent = new AtomicInteger(0);
+                    AtomicBoolean dragStop = new AtomicBoolean(false);
+                    AtomicBoolean firstFrameSeen = new AtomicBoolean(false);
+
+                    LongConsumer onPresented = tsNs -> {
+                        if (candidate) return;
+                        synchronized (allPresentNs) {
+                            allPresentNs.add(tsNs);
+                            if (allPresentNs.size() >= 2) {
+                                firstFrameSeen.set(true);
+                            }
+                        }
+                        long sentNs = pendingInputSendNs.getAndSet(0L);
+                        if (sentNs > 0L && tsNs >= sentNs) {
+                            synchronized (inputToDisplaySamplesMs) {
+                                inputToDisplaySamplesMs.add((tsNs - sentNs) / 1_000_000.0);
+                            }
+                        }
+                    };
+                    LongConsumer onCompositePresented = tsNs -> {
+                        if (!candidate) return;
+                        firstFrameSeen.set(true);
+                        synchronized (compositePresentNs) {
+                            compositePresentNs.add(tsNs);
+                        }
+                        long sentNs = pendingInputSendNs.getAndSet(0L);
+                        if (sentNs > 0L && tsNs >= sentNs) {
+                            synchronized (inputToDisplaySamplesMs) {
+                                inputToDisplaySamplesMs.add((tsNs - sentNs) / 1_000_000.0);
+                            }
+                        }
+                    };
+
+                    String terminalLauncher = "";
+                    if (isTwoWindow) {
+                        guestShell.run("pkill -f 'w04-ab-term' 2>/dev/null || true; rm -f /tmp/w04-ab-term.sh /tmp/w04-ab-term.log", 5_000L);
+                        terminalLauncher = "cat > /tmp/w04-ab-term.sh <<'W04EOF'\n"
+                                + "#!/bin/sh\n"
+                                + "i=0\n"
+                                + "while [ \"$i\" -lt 300 ]; do printf 'W04_AB_TERM_%04d %s\\n' \"$i\" \"$(date +%s.%N)\"; i=$((i+1)); sleep 0.05; done\n"
+                                + "W04EOF\n"
+                                + "chmod +x /tmp/w04-ab-term.sh && "
+                                + "if command -v foot >/dev/null 2>&1; then "
+                                + "setsid -f foot --app-id=w04-ab-term /tmp/w04-ab-term.sh </dev/null >/tmp/w04-ab-term.log 2>&1; "
+                                + "elif command -v weston-terminal >/dev/null 2>&1; then "
+                                + "setsid -f weston-terminal --shell=/tmp/w04-ab-term.sh </dev/null >/tmp/w04-ab-term.log 2>&1; "
+                                + "elif command -v xterm >/dev/null 2>&1; then "
+                                + "setsid -f xterm -T w04-ab-term -e /tmp/w04-ab-term.sh </dev/null >/tmp/w04-ab-term.log 2>&1; "
+                                + "else exit 127; fi";
+                        W04GuestShell.CommandResult termStart =
+                                guestShell.run(asDesktopUserWithGfx(false, terminalLauncher), 8_000L);
+                        require(termStart.completed() && termStart.exitCode() == 0,
+                                "ab_two_window_terminal_launch_failed");
+                        W04GuestShell.CommandResult termAlive = guestShell.run(
+                                "sh -c 'i=0; while [ \"$i\" -lt 20 ]; do "
+                                        + "if pgrep -f \"w04-ab-term\" >/dev/null 2>&1 "
+                                        + "|| ps -ef 2>/dev/null | grep -v grep | grep -q \"w04-ab-term\"; then exit 0; fi; "
+                                        + "i=$((i+1)); sleep 0.1; done; exit 1'",
+                                5_000L);
+                        if (!termAlive.completed() || termAlive.exitCode() != 0) {
+                            W04GuestShell.CommandResult termLog = guestShell.run(
+                                    "cat /tmp/w04-ab-term.log 2>/dev/null || true", 3_000L);
+                            Log.w(TAG, "ab_two_window_terminal_diag completed=" + termAlive.completed()
+                                    + " rc=" + termAlive.exitCode()
+                                    + " log=" + sanitizeText(termLog.output(), 512));
+                        }
+                        require(termAlive.completed() && termAlive.exitCode() == 0,
+                                "ab_two_window_terminal_not_running");
+                        SystemClock.sleep(400L);
+                    }
+
+                    int cubeW = isDrag ? 640 : 800;
+                    int cubeH = isDrag ? 480 : 600;
+                    String command = "ORCHESTELLA_VK_HOST_COMPOSITE=" + (candidate ? "1" : "0")
+                            + " VK_ICD_FILENAMES=/etc/orchestella/vulkan/orchestella_icd.json timeout 45 "
+                            + cube + " --c " + targetFrames + " --width " + cubeW + " --height " + cubeH + " 2>&1";
+
+                    int desktopFramesBefore = renderer.getRenderedFrameCount();
+                    HostCompositorBridge.Stats compBefore = compositorBridge.getStats();
+                    glesPresenter.setPresentationTimestampListener(onPresented);
+                    compositorBridge.setCompositePresentedListener(onCompositePresented);
+
+                    Thread dragThread = null;
+                    if (isDrag) {
+                        DisplayMode currentMode = display.currentMode();
+                        int frameW = Math.max(320, currentMode.width());
+                        int frameH = Math.max(240, currentMode.height());
+                        dragThread = new Thread(() -> {
+                            // Wait until the active Vulkan window has rendered its first frame so
+                            // input-to-display samples measure live window drag latency rather than
+                            // vkcube process cold-start time.
+                            long readyDeadline = SystemClock.elapsedRealtime() + 4_000L;
+                            while (!dragStop.get() && !firstFrameSeen.get()
+                                    && SystemClock.elapsedRealtime() < readyDeadline) {
+                                SystemClock.sleep(15L);
+                            }
+                            if (dragStop.get()) return;
+                            double baseX = frameW * 0.5;
+                            double baseY = frameH * 0.5;
+                            double ampX = Math.max(80.0, frameW * 0.18);
+                            double ampY = Math.max(40.0, frameH * 0.12);
+                            long ts = System.nanoTime();
+                            display.sendInputEvent(PointerEvent.motion(baseX, baseY, 0.0, 0.0, ts));
+                            display.sendInputEvent(KeyEvent.press(LINUX_KEY_LEFTALT, KeyEvent.MOD_ALT, ts + 500L));
+                            display.sendInputEvent(PointerEvent.buttonDown(baseX, baseY, PointerEvent.BUTTON_LEFT, ts + 1_000L));
+                            double prevX = baseX;
+                            double prevY = baseY;
+                            int step = 0;
+                            try {
+                                while (!dragStop.get()) {
+                                    double angle = step * 0.20;
+                                    double nextX = Math.max(40.0, Math.min(frameW - 40.0, baseX + Math.sin(angle) * ampX));
+                                    double nextY = Math.max(40.0, Math.min(frameH - 40.0, baseY + Math.cos(angle) * ampY));
+                                    long motionSendNs = System.nanoTime();
+                                    if (display.sendInputEvent(PointerEvent.motion(
+                                            nextX, nextY, nextX - prevX, nextY - prevY, motionSendNs))) {
+                                        pendingInputSendNs.compareAndSet(0L, motionSendNs);
+                                        dragEventsSent.incrementAndGet();
+                                    }
+                                    prevX = nextX;
+                                    prevY = nextY;
+                                    step++;
+                                    SystemClock.sleep(33L);
+                                }
+                            } finally {
+                                long endTs = System.nanoTime();
+                                display.sendInputEvent(PointerEvent.buttonUp(prevX, prevY, PointerEvent.BUTTON_LEFT, endTs));
+                                display.sendInputEvent(KeyEvent.release(LINUX_KEY_LEFTALT, 0, endTs + 500L));
+                            }
+                        }, "w04-ab-drag-injector");
+                        dragThread.setDaemon(true);
+                    }
+
+                    ProcSample procBefore = sampleHostProcs(pid);
+                    long startMs = SystemClock.elapsedRealtime();
+                    W04GuestShell.CommandResult run;
+                    long elapsedMs;
+                    JSONObject hostMetrics;
+                    try {
+                        if (dragThread != null) {
+                            dragThread.start();
+                        }
+                        run = guestShell.run(asDesktopUserWithGfx(false, command), 55_000L);
+                        elapsedMs = Math.max(1L, SystemClock.elapsedRealtime() - startMs);
+                        hostMetrics = diffHostProcs(procBefore, sampleHostProcs(pid));
+                    } finally {
+                        dragStop.set(true);
+                        if (dragThread != null) {
+                            try {
+                                dragThread.join(2_000L);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        compositorBridge.setCompositePresentedListener(null);
+                        glesPresenter.setPresentationTimestampListener(null);
+                        if (isTwoWindow) {
+                            guestShell.run("pkill -f 'w04-ab-term' 2>/dev/null || true; rm -f /tmp/w04-ab-term.sh /tmp/w04-ab-term.log", 5_000L);
+                        }
+                    }
+                    require(run.completed() && run.exitCode() == 0, "ab_workload_failed_" + workload + "_" + mode);
+                    require(session.getGpuDaemonPid() == pid && activities.desktop == owner
+                            && !activities.desktopPaused && display.isShmActive()
+                            && !display.wasShmFallbackTriggered()
+                            && session.hostCompositorBridge() == compositorBridge, "ab_generation_changed");
+
+                    HostCompositorBridge.Stats compAfter = compositorBridge.getStats();
+                    long compDelta = Math.max(0L, compAfter.compositeFrames() - compBefore.compositeFrames());
+                    int desktopDelta = Math.max(0, renderer.getRenderedFrameCount() - desktopFramesBefore);
+                    long measuredFrames = candidate ? compDelta : desktopDelta;
+
+                    List<Long> primaryTimestamps;
+                    if (candidate) {
+                        synchronized (compositePresentNs) {
+                            primaryTimestamps = new ArrayList<>(compositePresentNs);
+                        }
+                    } else {
+                        synchronized (allPresentNs) {
+                            primaryTimestamps = new ArrayList<>(allPresentNs);
+                        }
+                    }
+                    double[] intervalsMs = computePositiveIntervalsMs(primaryTimestamps);
+                    Log.i(TAG, String.format(Locale.US,
+                            "ab_round workload=%s round=%d mode=%s elapsedMs=%d desktopDelta=%d compDelta=%d "
+                                    + "allPresent=%d compPresent=%d intervals=%d glesReady=%b presentCalls=%d "
+                                    + "dropped=%d activeLayers=%d ahbHits=%d ahbErr=%d",
+                            workload, round, mode, elapsedMs, desktopDelta, compDelta,
+                            allPresentNs.size(), compositePresentNs.size(), intervalsMs.length,
+                            glesPresenter.isReady(), glesPresenter.getPresentCallCount(),
+                            renderer.getDroppedFrameCount(), compAfter.activeLayers(),
+                            compAfter.ahbCacheHits(), compAfter.ahbErrors()));
+                    if (intervalsMs.length < 1) {
+                        W04GuestShell.CommandResult diag = guestShell.run(
+                                "ps -eo pid,ppid,stat,comm | grep -E 'labwc|shm|display|vkcube' || true; "
+                                        + "echo '---'; ls -la /run/user/1000/orchestella 2>/dev/null || true",
+                                5_000L);
+                        Log.e(TAG, "ab_zero_intervals_diag output=" + sanitizeText(diag.output(), 512)
+                                + " workloadOut=" + sanitizeText(run.output(), 256));
+                    }
+                    require(candidate ? compDelta >= 2 : compDelta == 0, "ab_unexpected_composite_count");
+                    require(compAfter.ahbErrors() == compBefore.ahbErrors(), "ab_ahb_errors");
+                    require(intervalsMs.length >= 1,
+                            "ab_no_frame_interval_samples_" + workload + "_" + mode
+                                    + "[desktopDelta=" + desktopDelta
+                                    + ",compDelta=" + compDelta
+                                    + ",allPresent=" + allPresentNs.size()
+                                    + ",compPresent=" + compositePresentNs.size()
+                                    + ",activeLayers=" + compAfter.activeLayers()
+                                    + ",glesReady=" + glesPresenter.isReady() + "]");
+                    double intervalP50Ms = W04ProcSampler.percentile(intervalsMs, 0.50);
+                    double intervalP95Ms = W04ProcSampler.percentile(intervalsMs, 0.95);
+                    double fpsMedian;
+                    if (intervalsMs.length >= 2 && intervalP50Ms > 0.0) {
+                        fpsMedian = W04ProcSampler.round2(1000.0 / intervalP50Ms);
+                    } else if (primaryTimestamps.size() >= 2) {
+                        long spanNs = Math.max(1L,
+                                primaryTimestamps.get(primaryTimestamps.size() - 1) - primaryTimestamps.get(0));
+                        fpsMedian = W04ProcSampler.round2(
+                                ((primaryTimestamps.size() - 1) * 1_000_000_000.0) / (double) spanNs);
+                    } else {
+                        fpsMedian = W04ProcSampler.round2((double) measuredFrames / (elapsedMs / 1000.0));
+                    }
+
+                    double[] inputLatArr;
+                    synchronized (inputToDisplaySamplesMs) {
+                        inputLatArr = new double[inputToDisplaySamplesMs.size()];
+                        for (int k = 0; k < inputToDisplaySamplesMs.size(); k++) {
+                            inputLatArr[k] = inputToDisplaySamplesMs.get(k);
+                        }
+                    }
+                    if (isDrag) {
+                        require(dragEventsSent.get() > 0 && inputLatArr.length > 0,
+                                "ab_drag_no_input_latency_samples_" + mode);
+                    }
+                    boolean hasInputSamples = inputLatArr.length > 0;
+                    double p50Ms = hasInputSamples
+                            ? W04ProcSampler.percentile(inputLatArr, 0.50)
+                            : intervalP50Ms;
+                    double p95Ms = hasInputSamples
+                            ? W04ProcSampler.percentile(inputLatArr, 0.95)
+                            : intervalP95Ms;
+                    double totalCpuPct = W04ProcSampler.round2(
+                            hostMetrics.optDouble("app_cpu_pct", 0.0)
+                                    + hostMetrics.optDouble("gpu_daemon_cpu_pct", 0.0)
+                                    + hostMetrics.optDouble("uml_cpu_pct", 0.0));
+                    String actualTier = (candidate && compDelta > 0L
+                            && display.presentationPolicyDecision().tier()
+                                    == HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE)
+                            ? HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE.name()
+                            : (display.isShmActive()
+                                    ? HostCompositePolicy.PresentationTier.FALLBACK_SHM.name()
+                                    : HostCompositePolicy.PresentationTier.FALLBACK_ZRLE.name());
+
+                    runs.put(new JSONObject()
+                            .put("workload", workload)
+                            .put("round", round)
+                            .put("mode", mode)
+                            .put("actual_tier", actualTier)
+                            .put("fps_median", fpsMedian)
+                            .put("frame_interval_p50_ms", intervalP50Ms)
+                            .put("frame_interval_p95_ms", intervalP95Ms)
+                            .put("input_to_display_p50_ms", p50Ms)
+                            .put("input_to_display_p95_ms", p95Ms)
+                            .put("latency_source", hasInputSamples ? "input_to_present" : "frame_interval")
+                            .put("latency_sample_count", hasInputSamples ? inputLatArr.length : intervalsMs.length)
+                            .put("drag_events_sent", dragEventsSent.get())
+                            .put("total_cpu_pct", totalCpuPct)
+                            .put("elapsed_ms", elapsedMs)
+                            .put("target_frames", targetFrames)
+                            .put("presented_frames", measuredFrames)
+                            .put("composite_frames", compDelta)
+                            .put("desktop_frames", desktopDelta)
+                            .put("ahb_errors", compAfter.ahbErrors() - compBefore.ahbErrors()));
+                }
+            }
+        }
+        payload.put("runs", runs);
+        results.put("host_composite_ab", new JSONObject()
+                .put("workloads", new JSONArray(workloads))
+                .put("rounds", abRounds)
+                .put("warmup_seconds", abWarmupSeconds)
+                .put("runs_count", runs.length()));
+    }
+
+    /**
+     * Sustained host-composite soak phase invoked with {@code -e phase host_composite_soak}.
+     * Keeps {@code ORCHESTELLA_VK_HOST_COMPOSITE=1} active across mixed {@code vkcube},
+     * {@code w04-ab-term}, and periodic Alt+drag input while recording baseline, periodic,
+     * and end samples of RSS/PSS, FD counts, AHB errors, presented/composite counts, tier,
+     * and GPU stop evidence. Host-side logcat monitors ANR and EGL/VK error counts.
+     */
+    private void runHostCompositeSoak(JSONObject results, JSONObject payload) throws Exception {
+        stage = "host_composite_soak";
+        waitForDesktopReadyState();
+        long pid = session.getGpuDaemonPid();
+        require(pid > 0 && pid <= Integer.MAX_VALUE, "soak_no_daemon");
+        require(session.displayChannel() instanceof UmlDisplaySession, "soak_no_display");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && !display.wasShmFallbackTriggered(), "soak_requires_shm");
+        HostCompositorBridge compositorBridge = session.hostCompositorBridge();
+        require(compositorBridge != null && compositorBridge.isSocketListening(),
+                "soak_compositor_socket_missing");
+
+        DesktopActivity owner = activities.desktop;
+        require(owner != null && !activities.desktopPaused, "soak_desktop_not_active");
+        DoubleBufferedRenderer renderer =
+                owner.surfaceControllerForQa().view().getController().getRenderer();
+        NativeGlesSurfacePresenter glesPresenter =
+                (renderer.getPresenter() instanceof NativeGlesSurfacePresenter p) ? p : null;
+        require(glesPresenter != null, "soak_requires_present_timestamps");
+
+        W04GuestShell.CommandResult find = guestShell.run(
+                "if command -v vkcube-wayland >/dev/null; then echo CUBE_WL; "
+                        + "elif command -v vkcube >/dev/null; then echo CUBE_GENERIC; else false; fi",
+                5_000L);
+        require(find.completed() && find.exitCode() == 0, "soak_missing_cube");
+        String cube = find.output().contains("CUBE_WL") ? "vkcube-wayland" : "vkcube --wsi wayland";
+
+        if (soakWarmupSeconds > 0) {
+            long warmupEnd = SystemClock.elapsedRealtime() + (soakWarmupSeconds * 1000L);
+            while (SystemClock.elapsedRealtime() < warmupEnd) {
+                long remainingSec = Math.max(5L, Math.min(30L, (warmupEnd - SystemClock.elapsedRealtime()) / 1000L));
+                String warmCmd = "ORCHESTELLA_VK_HOST_COMPOSITE=1"
+                        + " VK_ICD_FILENAMES=/etc/orchestella/vulkan/orchestella_icd.json timeout "
+                        + remainingSec + " " + cube + " --c 120 --width 800 --height 600 >/dev/null 2>&1 || true";
+                guestShell.run(asDesktopUserWithGfx(false, warmCmd), (remainingSec + 10L) * 1000L);
+            }
+        }
+
+        // Launch persistent updating terminal alongside Vulkan workload for mixed multi-layer churn.
+        guestShell.run("pkill -f 'w04-ab-term' 2>/dev/null || true; rm -f /tmp/w04-ab-term.sh /tmp/w04-ab-term.log", 5_000L);
+        String terminalLauncher = "cat > /tmp/w04-ab-term.sh <<'W04EOF'\n"
+                + "#!/bin/sh\n"
+                + "i=0\n"
+                + "while true; do printf 'W04_SOAK_TERM_%06d %s\\n' \"$i\" \"$(date +%s.%N)\"; i=$((i+1)); sleep 0.2; done\n"
+                + "W04EOF\n"
+                + "chmod +x /tmp/w04-ab-term.sh && "
+                + "if command -v foot >/dev/null 2>&1; then "
+                + "setsid -f foot --app-id=w04-ab-term /tmp/w04-ab-term.sh </dev/null >/tmp/w04-ab-term.log 2>&1; "
+                + "elif command -v weston-terminal >/dev/null 2>&1; then "
+                + "setsid -f weston-terminal --shell=/tmp/w04-ab-term.sh </dev/null >/tmp/w04-ab-term.log 2>&1; "
+                + "elif command -v xterm >/dev/null 2>&1; then "
+                + "setsid -f xterm -T w04-ab-term -e /tmp/w04-ab-term.sh </dev/null >/tmp/w04-ab-term.log 2>&1; "
+                + "else exit 127; fi";
+        W04GuestShell.CommandResult termStart =
+                guestShell.run(asDesktopUserWithGfx(false, terminalLauncher), 8_000L);
+        require(termStart.completed() && termStart.exitCode() == 0, "soak_terminal_launch_failed");
+
+        AtomicLong desktopPresentedCount = new AtomicLong(0L);
+        AtomicLong compositePresentedCount = new AtomicLong(0L);
+        LongConsumer onPresented = tsNs -> desktopPresentedCount.incrementAndGet();
+        glesPresenter.setPresentationTimestampListener(onPresented);
+        compositorBridge.setCompositePresentedListener(tsNs -> compositePresentedCount.incrementAndGet());
+
+        JSONArray samples = new JSONArray();
+        long soakStartMs = SystemClock.elapsedRealtime();
+        long soakEndMs = soakStartMs + (soakMinutes * 60_000L);
+        long nextPeriodicMs = soakStartMs + 60_000L;
+        int cycle = 0;
+        JSONObject baselineSample;
+        JSONObject endSample;
+
+        try {
+            baselineSample = sampleSoakPoint(
+                    pid, compositorBridge, display, desktopPresentedCount, compositePresentedCount,
+                    soakStartMs, "baseline");
+            samples.put(baselineSample);
+            endSample = baselineSample;
+            DisplayMode currentMode = display.currentMode();
+            int frameW = Math.max(320, currentMode.width());
+            int frameH = Math.max(240, currentMode.height());
+            while (SystemClock.elapsedRealtime() < soakEndMs) {
+                require(session.getGpuDaemonPid() == pid && activities.desktop == owner
+                        && !activities.desktopPaused && display.isShmActive()
+                        && !display.wasShmFallbackTriggered()
+                        && session.hostCompositorBridge() == compositorBridge, "soak_generation_changed");
+
+                boolean doDrag = (cycle % 3 == 0);
+                AtomicBoolean dragStop = new AtomicBoolean(false);
+                Thread dragThread = null;
+                if (doDrag) {
+                    dragThread = new Thread(() -> {
+                        double baseX = frameW * 0.5;
+                        double baseY = frameH * 0.5;
+                        double ampX = Math.max(80.0, frameW * 0.16);
+                        double ampY = Math.max(40.0, frameH * 0.10);
+                        long ts = System.nanoTime();
+                        display.sendInputEvent(PointerEvent.motion(baseX, baseY, 0.0, 0.0, ts));
+                        display.sendInputEvent(KeyEvent.press(LINUX_KEY_LEFTALT, KeyEvent.MOD_ALT, ts + 500L));
+                        display.sendInputEvent(PointerEvent.buttonDown(baseX, baseY, PointerEvent.BUTTON_LEFT, ts + 1_000L));
+                        double prevX = baseX;
+                        double prevY = baseY;
+                        int step = 0;
+                        try {
+                            while (!dragStop.get() && step < 40) {
+                                double angle = step * 0.25;
+                                double nextX = Math.max(40.0, Math.min(frameW - 40.0, baseX + Math.sin(angle) * ampX));
+                                double nextY = Math.max(40.0, Math.min(frameH - 40.0, baseY + Math.cos(angle) * ampY));
+                                display.sendInputEvent(PointerEvent.motion(
+                                        nextX, nextY, nextX - prevX, nextY - prevY, System.nanoTime()));
+                                prevX = nextX;
+                                prevY = nextY;
+                                step++;
+                                SystemClock.sleep(50L);
+                            }
+                        } finally {
+                            long endTs = System.nanoTime();
+                            display.sendInputEvent(PointerEvent.buttonUp(prevX, prevY, PointerEvent.BUTTON_LEFT, endTs));
+                            display.sendInputEvent(KeyEvent.release(LINUX_KEY_LEFTALT, 0, endTs + 500L));
+                        }
+                    }, "w04-soak-drag");
+                    dragThread.setDaemon(true);
+                    dragThread.start();
+                }
+
+                long remSec = Math.max(3L, Math.min(20L, (soakEndMs - SystemClock.elapsedRealtime() + 999L) / 1000L));
+                String cmd = "ORCHESTELLA_VK_HOST_COMPOSITE=1"
+                        + " VK_ICD_FILENAMES=/etc/orchestella/vulkan/orchestella_icd.json timeout "
+                        + remSec + " " + cube + " --c 120 --width 800 --height 600 >/dev/null 2>&1 || true";
+                try {
+                    guestShell.run(asDesktopUserWithGfx(false, cmd), (remSec + 10L) * 1000L);
+                } finally {
+                    dragStop.set(true);
+                    if (dragThread != null) {
+                        try {
+                            dragThread.join(2_000L);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+                cycle++;
+
+                long nowMs = SystemClock.elapsedRealtime();
+                if (nowMs >= nextPeriodicMs && nowMs < soakEndMs) {
+                    JSONObject periodic = sampleSoakPoint(
+                            pid, compositorBridge, display, desktopPresentedCount, compositePresentedCount,
+                            soakStartMs, "periodic_" + samples.length());
+                    samples.put(periodic);
+                    Log.i(TAG, "soak_sample " + periodic.toString());
+                    nextPeriodicMs = nowMs + 60_000L;
+                }
+            }
+            endSample = sampleSoakPoint(
+                    pid, compositorBridge, display, desktopPresentedCount, compositePresentedCount,
+                    soakStartMs, "end");
+            samples.put(endSample);
+            Log.i(TAG, "soak_end " + endSample.toString());
+        } finally {
+            compositorBridge.setCompositePresentedListener(null);
+            glesPresenter.setPresentationTimestampListener(null);
+            guestShell.run("pkill -f 'w04-ab-term' 2>/dev/null || true; rm -f /tmp/w04-ab-term.sh /tmp/w04-ab-term.log", 5_000L);
+        }
+
+        double durationMin = W04ProcSampler.round2((SystemClock.elapsedRealtime() - soakStartMs) / 60_000.0);
+        long appRssBase = baselineSample.optLong("app_rss_kb", -1L);
+        long appRssEnd = endSample.optLong("app_rss_kb", -1L);
+        long gpuRssBase = baselineSample.optLong("gpu_rss_kb", -1L);
+        long gpuRssEnd = endSample.optLong("gpu_rss_kb", -1L);
+        long appPssBase = baselineSample.optLong("app_pss_kb", -1L);
+        long appPssEnd = endSample.optLong("app_pss_kb", -1L);
+        long gpuPssBase = baselineSample.optLong("gpu_pss_kb", -1L);
+        long gpuPssEnd = endSample.optLong("gpu_pss_kb", -1L);
+        long appFdBase = baselineSample.optLong("app_fd_count", -1L);
+        long appFdEnd = endSample.optLong("app_fd_count", -1L);
+        long gpuFdBase = baselineSample.optLong("gpu_fd_count", -1L);
+        long gpuFdEnd = endSample.optLong("gpu_fd_count", -1L);
+        require(appRssBase >= 0L && appRssEnd >= 0L && gpuRssBase >= 0L && gpuRssEnd >= 0L,
+                "soak_unreadable_rss");
+        require(appPssBase >= 0L && appPssEnd >= 0L && gpuPssBase >= 0L && gpuPssEnd >= 0L,
+                "soak_unreadable_pss");
+        require(appFdBase >= 0L && appFdEnd >= 0L && gpuFdBase >= 0L && gpuFdEnd >= 0L,
+                "soak_unreadable_fd_count");
+
+        long appRssDeltaKb = appRssEnd - appRssBase;
+        long gpuRssDeltaKb = gpuRssEnd - gpuRssBase;
+        long rssDeltaKb = appRssDeltaKb + gpuRssDeltaKb;
+        long appPssDeltaKb = appPssEnd - appPssBase;
+        long gpuPssDeltaKb = gpuPssEnd - gpuPssBase;
+        long pssDeltaKb = appPssDeltaKb + gpuPssDeltaKb;
+        long appFdDelta = appFdEnd - appFdBase;
+        long gpuFdDelta = gpuFdEnd - gpuFdBase;
+        long fdDelta = Math.max(appFdDelta, gpuFdDelta);
+
+        String gpuStopResult = "skipped";
+        if (!skipStop && session != null && ExecutionSessionRegistry.get(instanceId) == session) {
+            JSONObject stopEv = stopInstanceCleanly();
+            results.put("stop", stopEv);
+            gpuStopResult = stopEv.optString("gpu_stop_result", "unknown");
+        }
+
+        JSONObject soakObj = new JSONObject()
+                .put("duration_minutes", durationMin)
+                .put("soak_minutes_requested", soakMinutes)
+                .put("warmup_seconds", soakWarmupSeconds)
+                .put("cycles_completed", cycle)
+                .put("app_rss_growth_mb", W04ProcSampler.round2(appRssDeltaKb / 1024.0))
+                .put("gpu_rss_growth_mb", W04ProcSampler.round2(gpuRssDeltaKb / 1024.0))
+                .put("rss_growth_mb", W04ProcSampler.round2(rssDeltaKb / 1024.0))
+                .put("app_pss_growth_mb", W04ProcSampler.round2(appPssDeltaKb / 1024.0))
+                .put("gpu_pss_growth_mb", W04ProcSampler.round2(gpuPssDeltaKb / 1024.0))
+                .put("pss_growth_mb", W04ProcSampler.round2(pssDeltaKb / 1024.0))
+                .put("app_fd_delta", appFdDelta)
+                .put("gpu_fd_delta", gpuFdDelta)
+                .put("fd_delta", fdDelta)
+                .put("ahb_errors", Math.max(0L, endSample.optLong("ahb_errors", 0L) - baselineSample.optLong("ahb_errors", 0L)))
+                .put("presented_frames", endSample.optLong("presented_frames", 0L))
+                .put("composite_presented_frames", endSample.optLong("composite_presented_frames", 0L))
+                .put("composite_frames", Math.max(0L, endSample.optLong("composite_frames", 0L) - baselineSample.optLong("composite_frames", 0L)))
+                .put("actual_tier", endSample.optString("actual_tier", "UNKNOWN"))
+                .put("gpu_stop_result", gpuStopResult)
+                .put("anr_count_source", "external_logcat_required")
+                .put("egl_vk_error_count_source", "external_logcat_required")
+                .put("samples", samples);
+        results.put("host_composite_soak", soakObj);
+        payload.put("host_composite_soak", soakObj);
+    }
+
+    private JSONObject sampleSoakPoint(
+            long gpuPid,
+            HostCompositorBridge bridge,
+            UmlDisplaySession display,
+            AtomicLong desktopPresentedCount,
+            AtomicLong compositePresentedCount,
+            long soakStartMs,
+            String label) throws JSONException {
+        Debug.MemoryInfo memInfo = new Debug.MemoryInfo();
+        Debug.getMemoryInfo(memInfo);
+        long appPssKb = memInfo.getTotalPss();
+        if (appPssKb <= 0L) appPssKb = Math.max(0L, Debug.getPss());
+        long appRssKb = readVmRssKb(Paths.get("/proc/self/status"));
+        long gpuPssKb = gpuPid > 0L ? readSmapsRollupPssKb(Paths.get("/proc", Long.toString(gpuPid), "smaps_rollup")) : -1L;
+        long gpuRssKb = gpuPid > 0L ? readVmRssKb(Paths.get("/proc", Long.toString(gpuPid), "status")) : -1L;
+        long appFdCount = countOpenFds(Paths.get("/proc/self/fd"));
+        long gpuFdCount = gpuPid > 0L ? countOpenFds(Paths.get("/proc", Long.toString(gpuPid), "fd")) : -1L;
+        HostCompositorBridge.Stats st = bridge.getStats();
+        String actualTier = display.presentationPolicyDecision().tier().name();
+        return new JSONObject()
+                .put("label", label)
+                .put("elapsed_ms", Math.max(0L, SystemClock.elapsedRealtime() - soakStartMs))
+                .put("app_rss_kb", appRssKb)
+                .put("app_pss_kb", appPssKb)
+                .put("gpu_rss_kb", gpuRssKb)
+                .put("gpu_pss_kb", gpuPssKb)
+                .put("app_fd_count", appFdCount)
+                .put("gpu_fd_count", gpuFdCount)
+                .put("ahb_errors", st.ahbErrors())
+                .put("presented_frames", desktopPresentedCount.get())
+                .put("composite_presented_frames", compositePresentedCount.get())
+                .put("composite_frames", st.compositeFrames())
+                .put("actual_tier", actualTier);
+    }
+
+    private static long countOpenFds(Path fdDir) {
+        long count = 0L;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(fdDir)) {
+            for (Path ignored : entries) {
+                count++;
+            }
+            return count;
+        } catch (IOException | SecurityException ignored) {
+            return -1L;
+        }
+    }
+
+    private static double[] computePositiveIntervalsMs(List<Long> timestampsNs) {
+        if (timestampsNs == null || timestampsNs.size() < 2) {
+            return new double[0];
+        }
+        List<Double> out = new ArrayList<>(timestampsNs.size() - 1);
+        for (int i = 1; i < timestampsNs.size(); i++) {
+            long deltaNs = timestampsNs.get(i) - timestampsNs.get(i - 1);
+            if (deltaNs > 0L) {
+                out.add(deltaNs / 1_000_000.0);
+            }
+        }
+        double[] arr = new double[out.size()];
+        for (int i = 0; i < out.size(); i++) {
+            arr[i] = out.get(i);
+        }
+        return arr;
+    }
 
     private JSONObject runPairedBenchPhase() throws Exception {
         stage = "paired_bench";
