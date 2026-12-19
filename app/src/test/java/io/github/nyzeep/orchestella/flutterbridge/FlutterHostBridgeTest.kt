@@ -211,6 +211,9 @@ class FlutterHostBridgeTest {
             legacyRoutes.add(routeKey)
             return HostActionOutcome(accepted = true, completed = true)
         }
+
+        override fun addPortForward(request: PortForwardMutationRequest): HostActionOutcome =
+            HostActionOutcome(accepted = true, completed = true, message = "规则已添加")
     }
 
     @Test
@@ -856,18 +859,23 @@ class FlutterHostBridgeTest {
         assertEquals(CommandStatus.REJECTED, hwShrink.status)
         assertEquals("DISK_SHRINK_FORBIDDEN", hwShrink.errorCode)
 
-        // Port forward rejects privileged host port (<1024) and UDP protocol
+        // Port forward rejects privileged host port (<1024), accepts UDP, and rejects unconfirmed 0.0.0.0
         val badPort = controller.addPortForward(
-            PortForwardMutationRequest("pf-1", "inst-ubuntu", null, PortProtocolValue.TCP, 80L, 80L, "http"),
+            PortForwardMutationRequest("pf-1", "inst-ubuntu", null, PortProtocolValue.TCP, 80L, 80L, "http", "127.0.0.1", false),
         )
         assertEquals(CommandStatus.REJECTED, badPort.status)
         assertEquals("INVALID_HOST_PORT", badPort.errorCode)
 
-        val badProto = controller.addPortForward(
-            PortForwardMutationRequest("pf-2", "inst-ubuntu", null, PortProtocolValue.UDP, 8080L, 8080L, "udp"),
+        val udpAccepted = controller.addPortForward(
+            PortForwardMutationRequest("pf-2", "inst-ubuntu", null, PortProtocolValue.UDP, 8080L, 8080L, "udp", "127.0.0.1", false),
         )
-        assertEquals(CommandStatus.REJECTED, badProto.status)
-        assertEquals("UNSUPPORTED_PROTOCOL", badProto.errorCode)
+        assertEquals(CommandStatus.COMPLETED, udpAccepted.status)
+
+        val unconfirmedLan = controller.addPortForward(
+            PortForwardMutationRequest("pf-3", "inst-ubuntu", null, PortProtocolValue.TCP, 8081L, 8081L, "lan", "0.0.0.0", false),
+        )
+        assertEquals(CommandStatus.REJECTED, unconfirmedLan.status)
+        assertEquals("LAN_EXPOSURE_UNCONFIRMED", unconfirmedLan.errorCode)
 
         // Cold backup rejects running instance
         val backupRunning = controller.exportInstanceBackup(
@@ -1185,5 +1193,133 @@ class FlutterHostBridgeTest {
         val reloaded = controller2.getAppSettings()
         assertEquals(listOf("Metrics", "Primary", "Recent", "Storage"), reloaded.dashboardCardOrder)
         assertEquals(listOf("Storage"), reloaded.dashboardHiddenCards)
+    }
+
+    @Test
+    fun portForwardingAllowsUdpAndConfirmedLanAndRejectsUnconfirmedLan() {
+        val captured = mutableListOf<PortForwardMutationRequest>()
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun addPortForward(request: PortForwardMutationRequest): HostActionOutcome {
+                captured.add(request)
+                return HostActionOutcome(accepted = true, completed = true, message = "已添加")
+            }
+        }
+        val controller = FlutterWorkspaceController(
+            port,
+            SettingsManager(InMemorySharedPreferences()),
+            ThemeStore(InMemorySharedPreferences()),
+        )
+
+        val unconfirmed = controller.addPortForward(
+            PortForwardMutationRequest(
+                requestId = "pf-unconfirmed",
+                instanceId = "inst-ubuntu",
+                protocol = PortProtocolValue.UDP,
+                hostPort = 5353L,
+                guestPort = 5353L,
+                description = "mDNS",
+                bindAddress = "0.0.0.0",
+                allowLanExposure = false,
+            ),
+        )
+        assertEquals(CommandStatus.REJECTED, unconfirmed.status)
+        assertEquals("LAN_EXPOSURE_UNCONFIRMED", unconfirmed.errorCode)
+        assertTrue(captured.isEmpty())
+
+        val badBind = controller.addPortForward(
+            PortForwardMutationRequest(
+                requestId = "pf-badbind",
+                instanceId = "inst-ubuntu",
+                protocol = PortProtocolValue.TCP,
+                hostPort = 8080L,
+                guestPort = 80L,
+                description = "bad",
+                bindAddress = "192.168.1.10",
+                allowLanExposure = true,
+            ),
+        )
+        assertEquals(CommandStatus.REJECTED, badBind.status)
+        assertEquals("INVALID_BIND_ADDRESS", badBind.errorCode)
+        assertTrue(captured.isEmpty())
+
+        val confirmedLanUdp = controller.addPortForward(
+            PortForwardMutationRequest(
+                requestId = "pf-confirmed",
+                instanceId = "inst-ubuntu",
+                protocol = PortProtocolValue.UDP,
+                hostPort = 5353L,
+                guestPort = 5353L,
+                description = "mDNS",
+                bindAddress = "0.0.0.0",
+                allowLanExposure = true,
+            ),
+        )
+        assertEquals(CommandStatus.COMPLETED, confirmedLanUdp.status)
+        assertEquals(1, captured.size)
+        assertEquals(PortProtocolValue.UDP, captured.single().protocol)
+        assertEquals("0.0.0.0", captured.single().bindAddress)
+        assertTrue(captured.single().allowLanExposure)
+    }
+
+    @Test
+    fun serverBasePowerAndWatchdogEndpointsDelegateToHostPort() {
+        var batteryOpened = 0
+        var bootAuto = false
+        var watchdogEnabled = false
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun readServerPowerStatus(): ServerPowerStatusData = ServerPowerStatusData(
+                isIgnoringBatteryOptimizations = true,
+                wakeLockHeld = true,
+                wifiLockHeld = true,
+                activeLeaseCount = 2L,
+                activeLeaseSummary = "VM_INSTANCE(inst-ubuntu), LAN_SSH(inst-ubuntu:1)",
+            )
+
+            override fun openBatteryOptimizationSettings(): HostActionOutcome {
+                batteryOpened++
+                return HostActionOutcome(accepted = true, completed = true, message = "已打开电池设置")
+            }
+
+            override fun readWatchdogStatus(instanceId: String): WatchdogStatusData = WatchdogStatusData(
+                instanceId = instanceId,
+                enabled = watchdogEnabled,
+                bootAutoStart = bootAuto,
+                state = if (watchdogEnabled) "IDLE" else "DISABLED",
+                attemptCount = 1L,
+                maxAttempts = 3L,
+                nextRetryAtMillis = null,
+                lastError = null,
+            )
+
+            override fun setInstanceBootAutoStart(instanceId: String, enabled: Boolean): HostActionOutcome {
+                bootAuto = enabled
+                return HostActionOutcome(accepted = true, completed = true, message = "boot=$enabled")
+            }
+
+            override fun setInstanceCrashWatchdog(instanceId: String, enabled: Boolean): HostActionOutcome {
+                watchdogEnabled = enabled
+                return HostActionOutcome(accepted = true, completed = true, message = "watchdog=$enabled")
+            }
+        }
+        val controller = FlutterWorkspaceController(
+            port,
+            SettingsManager(InMemorySharedPreferences()),
+            ThemeStore(InMemorySharedPreferences()),
+        )
+
+        val power = controller.getServerPowerStatus()
+        assertTrue(power.isIgnoringBatteryOptimizations)
+        assertTrue(power.wakeLockHeld && power.wifiLockHeld)
+        assertEquals(2L, power.activeLeaseCount)
+
+        assertEquals(CommandStatus.COMPLETED, controller.openBatteryOptimizationSettings().status)
+        assertEquals(1, batteryOpened)
+
+        assertEquals(CommandStatus.COMPLETED, controller.setInstanceBootAutoStart("inst-ubuntu", true).status)
+        assertEquals(CommandStatus.COMPLETED, controller.setInstanceCrashWatchdog("inst-ubuntu", true).status)
+        val wd = controller.getWatchdogStatus("inst-ubuntu")
+        assertTrue(wd.bootAutoStart)
+        assertTrue(wd.enabled)
+        assertEquals("IDLE", wd.state)
     }
 }

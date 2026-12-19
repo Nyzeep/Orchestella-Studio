@@ -31,13 +31,24 @@ public interface PortForwardingEngine {
         boolean isApplied(PortForwardingRule rule);
 
         default boolean supportsRule(PortForwardingRule rule) {
-            return supportsIpv4LoopbackTcp(rule);
+            return supportsControlledTcpUdp(rule);
         }
 
         static boolean supportsIpv4LoopbackTcp(PortForwardingRule rule) {
             return rule.protocol() == Protocol.TCP
                     && PortForwardingRule.LOOPBACK_ADDRESS.equals(rule.bindAddress())
                     && !PortForwardingRule.isReservedHostPort(rule.hostPort());
+        }
+
+        static boolean supportsControlledTcpUdp(PortForwardingRule rule) {
+            if (rule == null) {
+                return false;
+            }
+            boolean validProto = rule.protocol() == Protocol.TCP || rule.protocol() == Protocol.UDP;
+            boolean validBind = PortForwardingRule.LOOPBACK_ADDRESS.equals(rule.bindAddress())
+                    || (PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(rule.bindAddress())
+                            && rule.isLanExposed());
+            return validProto && validBind && !PortForwardingRule.isReservedHostPort(rule.hostPort());
         }
 
         /**

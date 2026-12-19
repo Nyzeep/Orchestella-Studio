@@ -402,7 +402,9 @@ data class PortForwardRuleData (
   val description: String,
   val statusLabel: String,
   val enabled: Boolean,
-  val canToggle: Boolean
+  val canToggle: Boolean,
+  val bindAddress: String,
+  val lanExposed: Boolean
 )
  {
   companion object {
@@ -416,7 +418,9 @@ data class PortForwardRuleData (
       val statusLabel = pigeonVar_list[6] as String
       val enabled = pigeonVar_list[7] as Boolean
       val canToggle = pigeonVar_list[8] as Boolean
-      return PortForwardRuleData(id, instanceId, protocol, hostPort, guestPort, description, statusLabel, enabled, canToggle)
+      val bindAddress = pigeonVar_list[9] as String
+      val lanExposed = pigeonVar_list[10] as Boolean
+      return PortForwardRuleData(id, instanceId, protocol, hostPort, guestPort, description, statusLabel, enabled, canToggle, bindAddress, lanExposed)
     }
   }
   fun toList(): List<Any?> {
@@ -430,6 +434,8 @@ data class PortForwardRuleData (
       statusLabel,
       enabled,
       canToggle,
+      bindAddress,
+      lanExposed,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -452,7 +458,9 @@ data class PortForwardMutationRequest (
   val protocol: PortProtocolValue,
   val hostPort: Long,
   val guestPort: Long,
-  val description: String
+  val description: String,
+  val bindAddress: String,
+  val allowLanExposure: Boolean
 )
  {
   companion object {
@@ -464,7 +472,9 @@ data class PortForwardMutationRequest (
       val hostPort = pigeonVar_list[4] as Long
       val guestPort = pigeonVar_list[5] as Long
       val description = pigeonVar_list[6] as String
-      return PortForwardMutationRequest(requestId, instanceId, ruleId, protocol, hostPort, guestPort, description)
+      val bindAddress = pigeonVar_list[7] as String
+      val allowLanExposure = pigeonVar_list[8] as Boolean
+      return PortForwardMutationRequest(requestId, instanceId, ruleId, protocol, hostPort, guestPort, description, bindAddress, allowLanExposure)
     }
   }
   fun toList(): List<Any?> {
@@ -476,10 +486,101 @@ data class PortForwardMutationRequest (
       hostPort,
       guestPort,
       description,
+      bindAddress,
+      allowLanExposure,
     )
   }
   override fun equals(other: Any?): Boolean {
     if (other !is PortForwardMutationRequest) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class ServerPowerStatusData (
+  val isIgnoringBatteryOptimizations: Boolean,
+  val wakeLockHeld: Boolean,
+  val wifiLockHeld: Boolean,
+  val activeLeaseCount: Long,
+  val activeLeaseSummary: String
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): ServerPowerStatusData {
+      val isIgnoringBatteryOptimizations = pigeonVar_list[0] as Boolean
+      val wakeLockHeld = pigeonVar_list[1] as Boolean
+      val wifiLockHeld = pigeonVar_list[2] as Boolean
+      val activeLeaseCount = pigeonVar_list[3] as Long
+      val activeLeaseSummary = pigeonVar_list[4] as String
+      return ServerPowerStatusData(isIgnoringBatteryOptimizations, wakeLockHeld, wifiLockHeld, activeLeaseCount, activeLeaseSummary)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      isIgnoringBatteryOptimizations,
+      wakeLockHeld,
+      wifiLockHeld,
+      activeLeaseCount,
+      activeLeaseSummary,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is ServerPowerStatusData) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    return OrchestellaBridgePigeonUtils.deepEquals(toList(), other.toList())  }
+
+  override fun hashCode(): Int = toList().hashCode()
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class WatchdogStatusData (
+  val instanceId: String,
+  val enabled: Boolean,
+  val bootAutoStart: Boolean,
+  val state: String,
+  val attemptCount: Long,
+  val maxAttempts: Long,
+  val nextRetryAtMillis: Long? = null,
+  val lastError: String? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): WatchdogStatusData {
+      val instanceId = pigeonVar_list[0] as String
+      val enabled = pigeonVar_list[1] as Boolean
+      val bootAutoStart = pigeonVar_list[2] as Boolean
+      val state = pigeonVar_list[3] as String
+      val attemptCount = pigeonVar_list[4] as Long
+      val maxAttempts = pigeonVar_list[5] as Long
+      val nextRetryAtMillis = pigeonVar_list[6] as Long?
+      val lastError = pigeonVar_list[7] as String?
+      return WatchdogStatusData(instanceId, enabled, bootAutoStart, state, attemptCount, maxAttempts, nextRetryAtMillis, lastError)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      instanceId,
+      enabled,
+      bootAutoStart,
+      state,
+      attemptCount,
+      maxAttempts,
+      nextRetryAtMillis,
+      lastError,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other !is WatchdogStatusData) {
       return false
     }
     if (this === other) {
@@ -1865,125 +1966,135 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
       }
       142.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          EngineCapabilityEntry.fromList(it)
+          ServerPowerStatusData.fromList(it)
         }
       }
       143.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          HostHardwareInfoData.fromList(it)
+          WatchdogStatusData.fromList(it)
         }
       }
       144.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          DistroCatalogEntryData.fromList(it)
+          EngineCapabilityEntry.fromList(it)
         }
       }
       145.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CreateInstanceRequestData.fromList(it)
+          HostHardwareInfoData.fromList(it)
         }
       }
       146.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CreateInstanceResultData.fromList(it)
+          DistroCatalogEntryData.fromList(it)
         }
       }
       147.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          AppSettingsData.fromList(it)
+          CreateInstanceRequestData.fromList(it)
         }
       }
       148.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          GuestFeatureItemData.fromList(it)
+          CreateInstanceResultData.fromList(it)
         }
       }
       149.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          GuestFeaturesSnapshotData.fromList(it)
+          AppSettingsData.fromList(it)
         }
       }
       150.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CompatSectionData.fromList(it)
+          GuestFeatureItemData.fromList(it)
         }
       }
       151.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          AppAboutInfoData.fromList(it)
+          GuestFeaturesSnapshotData.fromList(it)
         }
       }
       152.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          LogEntryData.fromList(it)
+          CompatSectionData.fromList(it)
         }
       }
       153.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          LogSnapshotData.fromList(it)
+          AppAboutInfoData.fromList(it)
         }
       }
       154.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CustomThemeSlotData.fromList(it)
+          LogEntryData.fromList(it)
         }
       }
       155.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          InstanceSummary.fromList(it)
+          LogSnapshotData.fromList(it)
         }
       }
       156.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          TelemetrySnapshot.fromList(it)
+          CustomThemeSlotData.fromList(it)
         }
       }
       157.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeTokens.fromList(it)
+          InstanceSummary.fromList(it)
         }
       }
       158.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          HostCapabilities.fromList(it)
+          TelemetrySnapshot.fromList(it)
         }
       }
       159.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          BridgeError.fromList(it)
+          ThemeTokens.fromList(it)
         }
       }
       160.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          PendingCommandInfo.fromList(it)
+          HostCapabilities.fromList(it)
         }
       }
       161.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          WorkspaceSnapshot.fromList(it)
+          BridgeError.fromList(it)
         }
       }
       162.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandRequest.fromList(it)
+          PendingCommandInfo.fromList(it)
         }
       }
       163.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          CommandResult.fromList(it)
+          WorkspaceSnapshot.fromList(it)
         }
       }
       164.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeExportResult.fromList(it)
+          CommandRequest.fromList(it)
         }
       }
       165.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
-          ThemeImportResult.fromList(it)
+          CommandResult.fromList(it)
         }
       }
       166.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ThemeExportResult.fromList(it)
+        }
+      }
+      167.toByte() -> {
+        return (readValue(buffer) as? List<Any?>)?.let {
+          ThemeImportResult.fromList(it)
+        }
+      }
+      168.toByte() -> {
         return (readValue(buffer) as? List<Any?>)?.let {
           DockerEngineSnapshot.fromList(it)
         }
@@ -2045,104 +2156,112 @@ private open class OrchestellaBridgePigeonCodec : StandardMessageCodec() {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is EngineCapabilityEntry -> {
+      is ServerPowerStatusData -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is HostHardwareInfoData -> {
+      is WatchdogStatusData -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is DistroCatalogEntryData -> {
+      is EngineCapabilityEntry -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is CreateInstanceRequestData -> {
+      is HostHardwareInfoData -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is CreateInstanceResultData -> {
+      is DistroCatalogEntryData -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is AppSettingsData -> {
+      is CreateInstanceRequestData -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is GuestFeatureItemData -> {
+      is CreateInstanceResultData -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is GuestFeaturesSnapshotData -> {
+      is AppSettingsData -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is CompatSectionData -> {
+      is GuestFeatureItemData -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is AppAboutInfoData -> {
+      is GuestFeaturesSnapshotData -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is LogEntryData -> {
+      is CompatSectionData -> {
         stream.write(152)
         writeValue(stream, value.toList())
       }
-      is LogSnapshotData -> {
+      is AppAboutInfoData -> {
         stream.write(153)
         writeValue(stream, value.toList())
       }
-      is CustomThemeSlotData -> {
+      is LogEntryData -> {
         stream.write(154)
         writeValue(stream, value.toList())
       }
-      is InstanceSummary -> {
+      is LogSnapshotData -> {
         stream.write(155)
         writeValue(stream, value.toList())
       }
-      is TelemetrySnapshot -> {
+      is CustomThemeSlotData -> {
         stream.write(156)
         writeValue(stream, value.toList())
       }
-      is ThemeTokens -> {
+      is InstanceSummary -> {
         stream.write(157)
         writeValue(stream, value.toList())
       }
-      is HostCapabilities -> {
+      is TelemetrySnapshot -> {
         stream.write(158)
         writeValue(stream, value.toList())
       }
-      is BridgeError -> {
+      is ThemeTokens -> {
         stream.write(159)
         writeValue(stream, value.toList())
       }
-      is PendingCommandInfo -> {
+      is HostCapabilities -> {
         stream.write(160)
         writeValue(stream, value.toList())
       }
-      is WorkspaceSnapshot -> {
+      is BridgeError -> {
         stream.write(161)
         writeValue(stream, value.toList())
       }
-      is CommandRequest -> {
+      is PendingCommandInfo -> {
         stream.write(162)
         writeValue(stream, value.toList())
       }
-      is CommandResult -> {
+      is WorkspaceSnapshot -> {
         stream.write(163)
         writeValue(stream, value.toList())
       }
-      is ThemeExportResult -> {
+      is CommandRequest -> {
         stream.write(164)
         writeValue(stream, value.toList())
       }
-      is ThemeImportResult -> {
+      is CommandResult -> {
         stream.write(165)
         writeValue(stream, value.toList())
       }
-      is DockerEngineSnapshot -> {
+      is ThemeExportResult -> {
         stream.write(166)
+        writeValue(stream, value.toList())
+      }
+      is ThemeImportResult -> {
+        stream.write(167)
+        writeValue(stream, value.toList())
+      }
+      is DockerEngineSnapshot -> {
+        stream.write(168)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -2211,6 +2330,11 @@ interface OrchestellaHostApi {
   fun readLogs(kind: String, instanceId: String?): LogSnapshotData
   fun clearLogs(kind: String, instanceId: String?): CommandResult
   fun exportLogs(kind: String, instanceId: String?): CommandResult
+  fun getServerPowerStatus(): ServerPowerStatusData
+  fun openBatteryOptimizationSettings(): CommandResult
+  fun getWatchdogStatus(instanceId: String): WatchdogStatusData
+  fun setInstanceBootAutoStart(instanceId: String, enabled: Boolean): CommandResult
+  fun setInstanceCrashWatchdog(instanceId: String, enabled: Boolean): CommandResult
 
   companion object {
     /** The codec used by OrchestellaHostApi. */
@@ -3188,6 +3312,89 @@ interface OrchestellaHostApi {
             val instanceIdArg = args[1] as String?
             val wrapped: List<Any?> = try {
               listOf(api.exportLogs(kindArg, instanceIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getServerPowerStatus$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.getServerPowerStatus())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openBatteryOptimizationSettings$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              listOf(api.openBatteryOptimizationSettings())
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getWatchdogStatus$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val wrapped: List<Any?> = try {
+              listOf(api.getWatchdogStatus(instanceIdArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setInstanceBootAutoStart$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val enabledArg = args[1] as Boolean
+            val wrapped: List<Any?> = try {
+              listOf(api.setInstanceBootAutoStart(instanceIdArg, enabledArg))
+            } catch (exception: Throwable) {
+              OrchestellaBridgePigeonUtils.wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setInstanceCrashWatchdog$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val instanceIdArg = args[0] as String
+            val enabledArg = args[1] as Boolean
+            val wrapped: List<Any?> = try {
+              listOf(api.setInstanceCrashWatchdog(instanceIdArg, enabledArg))
             } catch (exception: Throwable) {
               OrchestellaBridgePigeonUtils.wrapError(exception)
             }

@@ -286,6 +286,30 @@ class InstanceLifecycleController {
         }
     }
 
+    public synchronized Instance setBootAutoStart(String id, boolean enabled) throws IOException {
+        synchronized (store.stateMonitor()) {
+            Instance current = store.load(id);
+            if (current.bootAutoStart() == enabled) {
+                return current;
+            }
+            Instance updated = current.withBootAutoStart(enabled, clock);
+            store.save(updated);
+            return updated;
+        }
+    }
+
+    public synchronized Instance setCrashWatchdogEnabled(String id, boolean enabled) throws IOException {
+        synchronized (store.stateMonitor()) {
+            Instance current = store.load(id);
+            if (current.crashWatchdogEnabled() == enabled) {
+                return current;
+            }
+            Instance updated = current.withCrashWatchdogEnabled(enabled, clock);
+            store.save(updated);
+            return updated;
+        }
+    }
+
     private Instance updateGuestPasswordLocked(String id, String newPassword) throws IOException {
         Objects.requireNonNull(newPassword, "newPassword");
         String trimmed = newPassword.trim();

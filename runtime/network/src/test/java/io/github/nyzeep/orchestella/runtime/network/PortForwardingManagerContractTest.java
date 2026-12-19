@@ -8,6 +8,8 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -21,6 +23,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Contract tests for port forwarding manager, conflict detector, persistent store,
@@ -46,6 +52,86 @@ public final class PortForwardingManagerContractTest {
     public static void main(String[] args) throws Exception {
         Path tempDir = args.length > 0 ? Paths.get(args[0]) : Files.createTempDirectory("pf-test");
         runAllScenarios(tempDir, guestServicePort -> new SocketPortForwarder());
+        runUdpAndLanSocketForwarderScenarios(tempDir);
+        replacingUdpRuleDiscardsLateHandshakesAndReplies();
+    }
+
+    private static void replacingUdpRuleDiscardsLateHandshakesAndReplies() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        int port;
+        try (DatagramSocket probe = new DatagramSocket(0, loopback)) {
+            port = probe.getLocalPort();
+        }
+        CountDownLatch connecting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch readerStarted = new CountDownLatch(1);
+        CountDownLatch lateReply = new CountDownLatch(1);
+        CountDownLatch replyReturned = new CountDownLatch(1);
+        AtomicInteger closed = new AtomicInteger();
+        LinkedBlockingQueue<Integer> destinations = new LinkedBlockingQueue<>();
+        SocketPortForwarder.UdpGuestConnector connector = rule -> {
+            int target = rule.guestPort();
+            if (target == 8101) {
+                connecting.countDown();
+                awaitLatch(release);
+            }
+            return new SocketPortForwarder.UdpRelaySession() {
+                @Override public void sendDatagram(byte[] data, int offset, int length) {
+                    destinations.add(target);
+                }
+
+                @Override public byte[] receiveDatagram() throws IOException {
+                    if (target == 8102) {
+                        readerStarted.countDown();
+                        // Simulate a reply already in the transport as the rule is revoked.
+                        while (lateReply.getCount() != 0) {
+                            try { lateReply.await(); } catch (InterruptedException ignored) { }
+                        }
+                        replyReturned.countDown();
+                        return new byte[] {2};
+                    }
+                    awaitLatch(lateReply);
+                    return null;
+                }
+
+                @Override public void close() { closed.incrementAndGet(); }
+            };
+        };
+        try (DatagramSocket client = new DatagramSocket(0, loopback);
+             SocketPortForwarder fwd = new SocketPortForwarder(r -> { throw new IOException(); },
+                     connector, 4, 0)) {
+            PortForwardingRule a = PortForwardingRule.defaultRule("hot", Protocol.UDP, port, 8101);
+            PortForwardingRule b = PortForwardingRule.builder(a).guestPort(8102).build();
+            PortForwardingRule c = PortForwardingRule.builder(a).guestPort(8103).build();
+            fwd.addRule(a);
+            DatagramPacket packet = new DatagramPacket(new byte[] {1}, 1, loopback, port);
+            client.send(packet);
+            awaitLatch(connecting);
+            fwd.replaceRule(a, b);
+            release.countDown();
+            client.send(packet);
+            assertEquals(8102, destinations.poll(3, TimeUnit.SECONDS), "old handshake must be discarded");
+            awaitLatch(readerStarted);
+            fwd.replaceRule(b, c);
+            lateReply.countDown();
+            awaitLatch(replyReturned);
+            client.setSoTimeout(300);
+            assertThrows(java.net.SocketTimeoutException.class, () -> client.receive(packet),
+                    "replaced guest must not deliver a late reply");
+            assertEquals(2, closed.get(), "each obsolete upstream must close exactly once");
+        } finally {
+            release.countDown();
+            lateReply.countDown();
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) throws IOException {
+        try {
+            if (!latch.await(3, TimeUnit.SECONDS)) throw new IOException("timed out waiting for UDP test");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException(interrupted);
+        }
     }
 
     /** Runs every scenario against the engine produced by {@code liveEngineFactory}. */
@@ -70,6 +156,67 @@ public final class PortForwardingManagerContractTest {
             System.out.println("PORT_FORWARDING_MANAGER_CONTRACT_TEST_OK");
         } finally {
             cleanDirectory(tempDir);
+        }
+    }
+
+    private static void runUdpAndLanSocketForwarderScenarios(Path dir) throws Exception {
+        cleanDirectory(dir);
+        Files.createDirectories(dir);
+        try (java.net.DatagramSocket guestUdp = new java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+            int guestUdpPort = guestUdp.getLocalPort();
+            Thread echoThread = new Thread(() -> {
+                byte[] buf = new byte[4096];
+                while (!guestUdp.isClosed()) {
+                    try {
+                        java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                        guestUdp.receive(p);
+                        byte[] reply = ("udp-echo:" + new String(p.getData(), p.getOffset(), p.getLength(), StandardCharsets.UTF_8))
+                                .getBytes(StandardCharsets.UTF_8);
+                        guestUdp.send(new java.net.DatagramPacket(reply, reply.length, p.getSocketAddress()));
+                    } catch (IOException ignored) {
+                        break;
+                    }
+                }
+            }, "udp-guest-echo");
+            echoThread.setDaemon(true);
+            echoThread.start();
+
+            int hostPort;
+            try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                hostPort = s.getLocalPort();
+            }
+
+            try (SocketPortForwarder forwarder = SocketPortForwarder.loopbackTcpUdp()) {
+                PortForwardingRule tcpRule = PortForwardingRule.builder()
+                        .id("coexist-tcp").protocol(Protocol.TCP).hostPort(hostPort).guestPort(guestUdpPort)
+                        .bindAddress("0.0.0.0").allowLanExposure(true).build();
+                PortForwardingRule udpRule = PortForwardingRule.builder()
+                        .id("coexist-udp").protocol(Protocol.UDP).hostPort(hostPort).guestPort(guestUdpPort)
+                        .bindAddress("0.0.0.0").allowLanExposure(true).build();
+                forwarder.addRule(tcpRule);
+                forwarder.addRule(udpRule);
+                assertTrue(forwarder.isApplied(tcpRule), "0.0.0.0 TCP rule must be applied");
+                assertTrue(forwarder.isApplied(udpRule), "0.0.0.0 UDP rule must coexist on same hostPort");
+
+                try (java.net.DatagramSocket client = new java.net.DatagramSocket()) {
+                    client.setSoTimeout(3_000);
+                    byte[] msg = "hello-udp".getBytes(StandardCharsets.UTF_8);
+                    client.send(new java.net.DatagramPacket(
+                            msg, msg.length, InetAddress.getByName("127.0.0.1"), hostPort));
+                    byte[] recv = new byte[1024];
+                    java.net.DatagramPacket resp = new java.net.DatagramPacket(recv, recv.length);
+                    client.receive(resp);
+                    assertEquals("udp-echo:hello-udp",
+                            new String(resp.getData(), resp.getOffset(), resp.getLength(), StandardCharsets.UTF_8),
+                            "UDP forwarding round-trip");
+                }
+
+                forwarder.removeRule(udpRule);
+                assertFalse(forwarder.isApplied(udpRule), "removed UDP rule must unbind");
+                assertTrue(forwarder.isApplied(tcpRule), "removing UDP rule must keep coexisting TCP rule");
+            }
+        } finally {
+            cleanDirectory(dir);
         }
     }
 

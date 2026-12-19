@@ -216,6 +216,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     private static final String GPU_GUEST_ICD_JSON_NAME = "orchestella_icd.json";
     private static final String DISPLAY_SHM_GUEST_ASSET_DIR = "uml-display-guest";
     private static final String DISPLAY_SHM_CAPTURE_BIN_NAME = "orchestella-shm-capture";
+    static final String UDP_RELAY_PAYLOAD_NAME = "udp_relay_guest";
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final ConcurrentMap<String, UmlGpuPreflightResult> HOST_UML_GPU_PREFLIGHT_CACHE =
             new ConcurrentHashMap<>();
@@ -1480,6 +1481,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         logWarnSafe("uml-terminal-pty-not-staged");
                     }
                 }
+                byte[] udpRelayProgram = loadVerifiedUdpRelayPayload(context);
+                if (udpRelayProgram != null) {
+                    try {
+                        java.nio.file.Files.write(bootCredsDir.resolve(UDP_RELAY_PAYLOAD_NAME),
+                                udpRelayProgram, java.nio.file.StandardOpenOption.CREATE_NEW);
+                    } catch (IOException unavailable) {
+                        logWarnSafe("uml-udp-relay-not-staged");
+                    }
+                }
+                stageNetworkLimitsCreds(bootCredsDir, context);
                 if (isUmlDesktopTransportEnabledForBuild()) {
                     try {
                         displayShmLayout = UmlShmDisplayLayout.prepare(
@@ -1629,10 +1640,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 } catch (IOException ignored) {
                     // The optional network owns its own diagnostic and cannot block the shell.
                 }
+                NetworkLimitPolicy limitPolicy = context != null
+                        ? new SettingsManager(context).getNetworkLimitPolicy()
+                        : NetworkLimitPolicy.defaults();
                 network = new UmlPasstNetwork(
                         context, runtimeDir, parameters.instanceId, generation,
                         parameters.bridgeToken, spawnedNetworkSocket, endpointRegistry,
-                        allowHostLoopbackForGpu);
+                        allowHostLoopbackForGpu, limitPolicy);
                 spawnedNetworkSocket = null;
                 spawnedNetwork = network;
             } else {
@@ -2234,6 +2248,33 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         return credsDir;
     }
 
+    private static void stageNetworkLimitsCreds(Path credsDir, Context appContext) {
+        if (credsDir == null) {
+            return;
+        }
+        try {
+            NetworkLimitPolicy policy = appContext != null
+                    ? new SettingsManager(appContext).getNetworkLimitPolicy()
+                    : NetworkLimitPolicy.defaults();
+            int slots = policy.umlMaxConnections();
+            int idleSec = Math.max(
+                    io.github.nyzeep.orchestella.runtime.engineuml.UmlNetworkProfile.MIN_TCP_IDLE_SECONDS,
+                    policy.umlTcpIdleTimeoutMs() / 1000);
+            String payload = "MAX_FORWARD_SLOTS=" + slots + "\nTCP_IDLE_SECONDS=" + idleSec + "\n";
+            Path limitsFile = credsDir.resolve("network.limits");
+            Files.write(
+                    limitsFile,
+                    payload.getBytes(StandardCharsets.US_ASCII),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE);
+            limitsFile.toFile().setReadable(true, false);
+            applyFileModeBestEffort(limitsFile, 0644);
+        } catch (IOException | RuntimeException ignored) {
+            // Optional limit override: guest script falls back cleanly to embedded defaults (32 / 300s).
+        }
+    }
+
     private static void applyDirModeBestEffort(Path target, int mode) {
         applyFileModeBestEffort(target, mode);
     }
@@ -2337,6 +2378,39 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     }
 
     private static final long UML_LOOPBACK_READY_TIMEOUT_MS = 5_000L;
+
+    static byte[] loadVerifiedUdpRelayPayload(Context context) {
+        if (context == null) return null;
+        try (InputStream binary = PackagedAssetStreams.openResource(context, UDP_RELAY_PAYLOAD_NAME);
+                InputStream record = PackagedAssetStreams.openResource(
+                        context, UDP_RELAY_PAYLOAD_NAME + ".properties")) {
+            if (binary == null || record == null) return null;
+            java.util.Properties manifest = new java.util.Properties();
+            manifest.load(record);
+            if (!"1".equals(manifest.getProperty("schema"))
+                    || !"guest-assets/agent/udp-relay.c".equals(manifest.getProperty("source"))
+                    || !manifest.getProperty("source_sha256", "").matches("[0-9a-f]{64}")) {
+                return null;
+            }
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] bytes = new byte[8192];
+            int n;
+            while ((n = binary.read(bytes)) >= 0) {
+                if (n == 0 || buffer.size() + n > 524288) return null;
+                buffer.write(bytes, 0, n);
+            }
+            byte[] result = buffer.toByteArray();
+            if (result.length < 64 || result[0] != 127 || result[1] != 'E' || result[2] != 'L'
+                    || result[3] != 'F' || result[4] != 2 || result[5] != 1 || result[16] != 2
+                    || result[17] != 0 || (result[18] & 255) != 183 || result[19] != 0) {
+                return null;
+            }
+            String actualHash = StorageContract.sha256Hex(result);
+            return actualHash.equals(manifest.getProperty("sha256")) ? result : null;
+        } catch (IOException | RuntimeException unavailable) {
+            return null;
+        }
+    }
 
     static String formatAudioRelayEvent(String event, String detail) {
         return "audio-relay " + event + (detail == null || detail.isEmpty() ? "" : " " + detail);

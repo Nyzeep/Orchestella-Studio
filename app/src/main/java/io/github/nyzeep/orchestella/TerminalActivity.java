@@ -118,6 +118,7 @@ public class TerminalActivity extends ComponentActivity {
                 return thread;
             });
     private final Runnable resizeTask = this::sendTerminalResize;
+    private final String interactiveUiToken = "terminal:" + java.util.UUID.randomUUID();
     private String instanceId;
     private String bridgeToken;
     private InstanceSessionReconciler sessionReconciler;
@@ -885,6 +886,7 @@ public class TerminalActivity extends ComponentActivity {
         super.onStart();
         foregroundActive = true;
         foregroundGeneration++;
+        ServerLeaseRegistry.getInstance().enterInteractiveUi(interactiveUiToken);
         if (themeStore != null) themeStore.addOnThemeChangeListener(appearanceListener);
         if (settingsManager != null) settingsManager.addOnSettingsChangeListener(appearanceListener);
         applyAppearance();
@@ -1244,6 +1246,7 @@ public class TerminalActivity extends ComponentActivity {
     @Override
     protected void onStop() {
         foregroundActive = false;
+        ServerLeaseRegistry.getInstance().exitInteractiveUi(interactiveUiToken);
         if (themeStore != null) themeStore.removeOnThemeChangeListener(appearanceListener);
         if (ui != null) ui.removeCallbacks(appearanceTask);
         if (settingsManager != null) settingsManager.removeOnSettingsChangeListener(appearanceListener);
@@ -1329,6 +1332,7 @@ public class TerminalActivity extends ComponentActivity {
 
     @Override
     protected void onDestroy() {
+        ServerLeaseRegistry.getInstance().exitInteractiveUi(interactiveUiToken);
         super.onDestroy();
         detachTerminalListener();
         terminalConnected = false;

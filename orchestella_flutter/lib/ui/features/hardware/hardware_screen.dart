@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
@@ -64,6 +65,8 @@ class _HardwareScreenState extends State<HardwareScreen> {
   final TextEditingController _pfHostCtrl = TextEditingController();
   final TextEditingController _pfGuestCtrl = TextEditingController();
   final TextEditingController _pfDescCtrl = TextEditingController();
+  PortProtocolValue _pfProtocol = PortProtocolValue.tcp;
+  String _pfBindAddress = '127.0.0.1';
 
   @override
   void initState() {
@@ -169,13 +172,29 @@ class _HardwareScreenState extends State<HardwareScreen> {
     }
     final hostPort = int.tryParse(_pfHostCtrl.text.trim()) ?? -1;
     final guestPort = int.tryParse(_pfGuestCtrl.text.trim()) ?? -1;
+    final isLan = _pfBindAddress == '0.0.0.0';
+    if (isLan) {
+      final confirmed = await OpticalConfirmDialog.show(
+        context,
+        title: '确认开启局域网 0.0.0.0 暴露？',
+        message:
+            '绑定 0.0.0.0:${hostPort > 0 ? hostPort : '?'} (${_pfProtocol.name.toUpperCase()}) '
+            '后，同一局域网下的任意设备均可直接访问该实例的 ${guestPort > 0 ? guestPort : '?'} 端口。\n\n'
+            '仅在信任当前局域网且目标服务已做好认证时确认。',
+        confirmLabel: '确认暴露到局域网',
+        destructive: true,
+      );
+      if (!mounted || confirmed == null) return;
+    }
     await _applyPortChange(
       widget.viewModel.addPortForward(
         instanceId: targetId,
-        protocol: PortProtocolValue.tcp,
+        protocol: _pfProtocol,
         hostPort: hostPort,
         guestPort: guestPort,
         description: _pfDescCtrl.text.trim(),
+        bindAddress: _pfBindAddress,
+        allowLanExposure: isLan,
       ),
       adding: true,
     );
@@ -830,7 +849,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '127.0.0.1:${rule.hostPort} → ${rule.guestPort}/TCP',
+                            '${rule.bindAddress}:${rule.hostPort} → ${rule.guestPort}/${rule.protocol.name.toUpperCase()}',
                             style: Theme.of(context).textTheme.labelLarge
                                 ?.copyWith(
                                   color: theme.text,
@@ -838,9 +857,14 @@ class _HardwareScreenState extends State<HardwareScreen> {
                                 ),
                           ),
                           Text(
-                            '${rule.description.isEmpty ? 'TCP 转发' : rule.description} · ${rule.statusLabel}',
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(color: theme.textDim),
+                            '${rule.description.isEmpty ? '${rule.protocol.name.toUpperCase()} 转发' : rule.description}'
+                            '${rule.lanExposed || rule.bindAddress == '0.0.0.0' ? ' · 局域网暴露' : ''}'
+                            ' · ${rule.statusLabel}',
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
+                                  ? theme.statusError
+                                  : theme.textDim,
+                            ),
                           ),
                         ],
                       ),
@@ -886,6 +910,42 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 ),
               ),
             ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              GlassChoices<PortProtocolValue>(
+                keyPrefix: 'hw_pf_protocol_',
+                items: const [
+                  (PortProtocolValue.tcp, 'TCP'),
+                  (PortProtocolValue.udp, 'UDP'),
+                ],
+                value: _pfProtocol,
+                onChanged: (next) => setState(() => _pfProtocol = next),
+              ),
+              GlassChoices<String>(
+                keyPrefix: 'hw_pf_bind_',
+                items: const [
+                  ('127.0.0.1', '127.0.0.1 本机'),
+                  ('0.0.0.0', '0.0.0.0 局域网'),
+                ],
+                value: _pfBindAddress == '0.0.0.0' ? '0.0.0.0' : '127.0.0.1',
+                onChanged: (next) => setState(() => _pfBindAddress = next),
+              ),
+            ],
+          ),
+          if (_pfBindAddress == '0.0.0.0') ...[
+            const SizedBox(height: 6),
+            Text(
+              '警告：0.0.0.0 将在添加前弹出二次安全确认，同一局域网设备将可访问该端口。',
+              key: const ValueKey('hw_pf_lan_warning'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: theme.statusError,
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           LayoutBuilder(
             builder: (context, box) {

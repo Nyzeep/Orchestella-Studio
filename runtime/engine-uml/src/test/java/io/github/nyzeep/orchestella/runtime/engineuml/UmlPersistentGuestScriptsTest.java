@@ -74,10 +74,39 @@ public final class UmlPersistentGuestScriptsTest {
         }) {
             assertTrue("script must special-case display and audio relay ports",
                     script.contains("65354|65355"));
-            assertTrue("long-lived internal display/audio stream must omit -w 60",
+            assertTrue("long-lived internal display/audio stream must omit -w timeout",
                     script.contains("nc 127.0.0.1 \"$port\""));
-            assertTrue("ordinary user port forwards must retain -w 60 idle timeout",
-                    script.contains("nc -w 60 127.0.0.1 \"$port\""));
+            assertTrue("ordinary user port forwards must use default 300s idle timeout",
+                    script.contains("nc -w 300 127.0.0.1 \"$port\""));
+            assertTrue("forward-slots must default to 32 max connections and support runtime override",
+                    script.contains("max_slots=32") && script.contains("/run/orchestella/network.limits"));
+            assertTrue("script must support authenticated U1 UDP relay without exec so EXIT trap cleans slot",
+                    script.contains("F1|U1")
+                            && script.contains("/run/orchestella/udp-relay 127.0.0.1 \"$port\" \"$idle_sec\"")
+                            && !script.contains("exec /run/orchestella/udp-relay"));
+            assertTrue("script must trap HUP/INT/TERM/PIPE alongside EXIT to prevent forward-slots leaks",
+                    script.contains("trap cleanup_slot EXIT")
+                            && script.contains("trap 'cleanup_slot; exit 143' HUP INT TERM PIPE"));
+        }
+        String custom = UmlPersistentGuestScripts.forwardConnectionScript(64, 600);
+        assertTrue(custom.contains("max_slots=64"));
+        assertTrue(custom.contains("idle_sec=600"));
+        assertTrue(custom.contains("nc -w 600 127.0.0.1 \"$port\""));
+        assertFalse(custom.contains("exec /run/orchestella/udp-relay"));
+    }
+
+    @Test
+    public void credsScriptsCopyUdpRelayGuestWhenPresent() {
+        for (String script : new String[] {
+                UmlPersistentGuestScripts.persistentUmCommandScript(),
+                UmlPersistentGuestScripts.debianCredsSetupScript()
+        }) {
+            assertTrue("must stage udp_relay_guest to /run/orchestella/udp-relay",
+                    script.contains("/run/orchestella-creds/udp_relay_guest")
+                            && script.contains("/run/orchestella/udp-relay"));
+            assertTrue("must stage network.limits to /run/orchestella/network.limits",
+                    script.contains("/run/orchestella-creds/network.limits")
+                            && script.contains("/run/orchestella/network.limits"));
         }
     }
 

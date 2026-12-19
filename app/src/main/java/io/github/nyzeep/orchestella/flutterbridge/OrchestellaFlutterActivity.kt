@@ -18,6 +18,7 @@ import org.json.JSONArray
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.InstanceCrashWatchdog
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LanSshServer
 import io.github.nyzeep.orchestella.AndroidLaunchBindings
@@ -479,6 +480,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         aboutChannel = AboutChannel(this, messenger)
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
+        InstanceCrashWatchdog.getInstance().configureAndroid(applicationContext)
         // Separate private storage, separate serial IO queue. There is no
         // instance controller or filesystem mutation on this channel.
         val app = applicationContext

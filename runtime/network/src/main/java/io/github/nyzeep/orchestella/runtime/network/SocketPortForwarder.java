@@ -4,16 +4,23 @@ import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
 import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import java.io.Closeable;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -32,36 +39,169 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * JVM-level live TCP socket port forwarder implementing {@link PortForwardingEngine}.
+ * JVM-level live TCP & UDP socket port forwarder implementing {@link PortForwardingEngine}.
  *
- * <p>Serves dynamic port forwarding rules by opening host-side {@link ServerSocket} listeners
- * and relaying bidirectional TCP byte streams to target guest endpoints.
- * Hot-removal immediately unbinds and closes the host port (Ticket 29 AC-1, AC-2).
- *
- * <p>Failures are reported to an optional {@link PortForwardingObserver}. Reporting must never
- * change forwarding behaviour: every callback is insulated ({@link #notify(Runnable)}), and
- * repeats of the same {@code ruleId + event + cause} class are throttled to at most one event
- * per second ({@value #THROTTLE_NANOS} ns) while a {@link PortForwardingObserver#onSummary} at
- * {@link #close()} accounts for the suppressed ones. Nothing is reported per connection or per
- * relayed buffer.
+ * <p>Serves dynamic port forwarding rules on {@code 127.0.0.1} or confirmed {@code 0.0.0.0}
+ * by opening host-side {@link ServerSocket} (TCP) or {@link DatagramSocket} (UDP) listeners
+ * and relaying traffic to target guest endpoints. Hot-removal immediately unbinds and closes
+ * the host port (Ticket 29 AC-1, AC-2).
  */
 public final class SocketPortForwarder implements PortForwardingEngine, Closeable {
+    public static final int MAX_UDP_SESSIONS_PER_RULE = 64;
+    public static final long DEFAULT_UDP_IDLE_TIMEOUT_MS = 60_000L;
+    public static final int MAX_UDP_PACKET = 65_507;
+
     @FunctionalInterface
     public interface GuestConnector {
         Socket connect(PortForwardingRule rule) throws IOException;
+    }
+
+    public interface UdpRelaySession extends Closeable {
+        void sendDatagram(byte[] data, int offset, int length) throws IOException;
+
+        /** Blocks until one datagram is received from guest, or returns {@code null} on EOF/idle close. */
+        byte[] receiveDatagram() throws IOException;
+    }
+
+    @FunctionalInterface
+    public interface UdpGuestConnector {
+        UdpRelaySession connectUdp(PortForwardingRule rule) throws IOException;
+    }
+
+    /** Wraps an authenticated length-prefixed ({@code uint16_be len + payload}) stream socket as a UDP session. */
+    public static UdpRelaySession wrapUdpStream(Socket socket) throws IOException {
+        Objects.requireNonNull(socket, "socket");
+        return new StreamUdpRelaySession(socket);
+    }
+
+    private static final class StreamUdpRelaySession implements UdpRelaySession {
+        private final Socket socket;
+        private final DataInputStream in;
+        private final DataOutputStream out;
+        private final Object writeLock = new Object();
+
+        StreamUdpRelaySession(Socket socket) throws IOException {
+            this.socket = socket;
+            this.in = new DataInputStream(socket.getInputStream());
+            this.out = new DataOutputStream(socket.getOutputStream());
+        }
+
+        @Override
+        public void sendDatagram(byte[] data, int offset, int length) throws IOException {
+            if (length < 0 || length > MAX_UDP_PACKET) {
+                throw new IOException("UDP datagram exceeds maximum payload size: " + length);
+            }
+            synchronized (writeLock) {
+                out.writeShort(length);
+                if (length > 0) {
+                    out.write(data, offset, length);
+                }
+                out.flush();
+            }
+        }
+
+        @Override
+        public byte[] receiveDatagram() throws IOException {
+            int len;
+            try {
+                len = in.readUnsignedShort();
+            } catch (EOFException eof) {
+                return null;
+            }
+            if (len > MAX_UDP_PACKET) {
+                throw new IOException("UDP relay returned oversized datagram: " + len);
+            }
+            byte[] buf = new byte[len];
+            if (len > 0) {
+                in.readFully(buf);
+            }
+            return buf;
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+    }
+
+    private static final class DirectLoopbackUdpSession implements UdpRelaySession {
+        private final DatagramSocket socket;
+        private final byte[] recvBuf = new byte[MAX_UDP_PACKET];
+
+        DirectLoopbackUdpSession(int guestPort, int idleTimeoutMs) throws IOException {
+            this.socket = new DatagramSocket();
+            this.socket.connect(new InetSocketAddress(PortForwardingRule.LOOPBACK_ADDRESS, guestPort));
+            if (idleTimeoutMs > 0) {
+                this.socket.setSoTimeout(idleTimeoutMs);
+            }
+        }
+
+        @Override
+        public void sendDatagram(byte[] data, int offset, int length) throws IOException {
+            socket.send(new DatagramPacket(data, offset, length));
+        }
+
+        @Override
+        public byte[] receiveDatagram() throws IOException {
+            DatagramPacket packet = new DatagramPacket(recvBuf, recvBuf.length);
+            try {
+                socket.receive(packet);
+            } catch (SocketException closed) {
+                return null;
+            }
+            byte[] copy = new byte[packet.getLength()];
+            System.arraycopy(packet.getData(), packet.getOffset(), copy, 0, packet.getLength());
+            return copy;
+        }
+
+        @Override
+        public void close() {
+            socket.close();
+        }
     }
 
     private static final long THROTTLE_NANOS = 1_000_000_000L;
     private static final long INITIAL_BACKOFF_MILLIS = 50L;
     private static final long MAX_BACKOFF_MILLIS = 1000L;
     private static final int MAX_CONSECUTIVE_ACCEPT_FAILURES = 10;
-    private static final int RELAY_BUFFER_BYTES = 4096;
+    private static final int RELAY_BUFFER_BYTES = 32 * 1024;
     private static final long LISTENER_CLOSE_WAIT_MILLIS = 1_000L;
+    private static final int UDP_POLL_SLICE_MS = 2_000;
 
     /** Per-rule totals reported once at {@link #close()}. */
     private static final class Counters {
         final AtomicLong suppressed = new AtomicLong();
         final AtomicLong failures = new AtomicLong();
+    }
+
+    private static final class UdpNatEntry {
+        final InetSocketAddress clientAddress;
+        final UdpRelaySession upstream;
+        final AtomicLong lastActivityMillis;
+        final AtomicBoolean closed = new AtomicBoolean();
+        volatile Future<?> readerFuture;
+
+        UdpNatEntry(InetSocketAddress clientAddress, UdpRelaySession upstream, long nowMillis) {
+            this.clientAddress = clientAddress;
+            this.upstream = upstream;
+            this.lastActivityMillis = new AtomicLong(nowMillis);
+        }
+
+        void touch(long nowMillis) {
+            lastActivityMillis.set(nowMillis);
+        }
+
+        void closeUpstream() {
+            if (closed.compareAndSet(false, true)) closeQuietly(upstream);
+        }
+
+        void close() {
+            closeUpstream();
+            Future<?> future = readerFuture;
+            if (future != null) {
+                future.cancel(true);
+            }
+        }
     }
 
     private final Map<String, ActiveListener> listeners = new ConcurrentHashMap<>();
@@ -71,8 +211,10 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     private final Map<String, long[]> throttle = new ConcurrentHashMap<>();
     private final PortForwardingObserver observer;
     private final GuestConnector connector;
+    private final UdpGuestConnector udpConnector;
     private final Semaphore connectionSlots;
     private final int idleTimeoutMillis;
+    private final long udpIdleTimeoutMillis;
     private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "orchestella-port-forwarder");
         t.setDaemon(true);
@@ -83,7 +225,11 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     private static final class ActiveListener {
         final ServerSocket serverSocket;
+        final DatagramSocket datagramSocket;
         final Set<Socket> clients = ConcurrentHashMap.newKeySet();
+        final ConcurrentHashMap<InetSocketAddress, UdpNatEntry> udpSessions = new ConcurrentHashMap<>();
+        // Guarded by this listener. Even switching A -> B -> A invalidates a pending handshake.
+        long udpGeneration;
         final AtomicBoolean closed = new AtomicBoolean(false);
         volatile PortForwardingRule rule;
         volatile Future<?> acceptFuture;
@@ -91,13 +237,48 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
         ActiveListener(ServerSocket serverSocket, PortForwardingRule rule) {
             this.serverSocket = serverSocket;
+            this.datagramSocket = null;
             this.rule = rule;
+        }
+
+        ActiveListener(DatagramSocket datagramSocket, PortForwardingRule rule) {
+            this.serverSocket = null;
+            this.datagramSocket = datagramSocket;
+            this.rule = rule;
+        }
+
+        boolean isClosed() {
+            if (closed.get()) return true;
+            if (serverSocket != null) return serverSocket.isClosed();
+            return datagramSocket == null || datagramSocket.isClosed();
+        }
+
+        synchronized void replaceTarget(PortForwardingRule next) {
+            boolean invalidate = datagramSocket != null && rule.guestPort() != next.guestPort();
+            rule = next;
+            if (invalidate) clearUdpSessions();
+        }
+
+        synchronized void clearUdpSessions() {
+            udpGeneration++;
+            for (UdpNatEntry entry : udpSessions.values()) entry.close();
+            udpSessions.clear();
+        }
+
+        boolean owns(UdpNatEntry entry) {
+            return !closed.get() && !entry.closed.get() && udpSessions.get(entry.clientAddress) == entry;
         }
 
         void closeSockets() {
             closed.set(true);
-            closeQuietly(serverSocket);
+            if (serverSocket != null) {
+                closeQuietly(serverSocket);
+            }
+            if (datagramSocket != null) {
+                datagramSocket.close();
+            }
             for (Socket client : clients) closeQuietly(client);
+            clearUdpSessions();
             Thread thread = acceptThread;
             if (thread != null && thread != Thread.currentThread()) {
                 thread.interrupt();
@@ -114,7 +295,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (CancellationException | ExecutionException | TimeoutException ignored) {
-                // Best-effort bound while waiting for accept() to finish unwinding the native fd.
+                // Best-effort bound while waiting for accept/receive to finish unwinding the native fd.
             }
         }
     }
@@ -126,18 +307,50 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     /** Reports forwarding failures to {@code observer}; {@code null} behaves like NOOP. */
     public SocketPortForwarder(PortForwardingObserver observer) {
         this(rule -> new Socket(PortForwardingRule.LOOPBACK_ADDRESS, rule.guestPort()),
-                Integer.MAX_VALUE, 0, observer);
+                null,
+                Integer.MAX_VALUE,
+                0,
+                DEFAULT_UDP_IDLE_TIMEOUT_MS,
+                observer);
+    }
+
+    /** Loopback TCP + UDP forwarder for contract verification without an explicit UML relay. */
+    public static SocketPortForwarder loopbackTcpUdp() {
+        return new SocketPortForwarder(
+                rule -> new Socket(PortForwardingRule.LOOPBACK_ADDRESS, rule.guestPort()),
+                rule -> new DirectLoopbackUdpSession(rule.guestPort(), (int) DEFAULT_UDP_IDLE_TIMEOUT_MS),
+                Integer.MAX_VALUE,
+                0,
+                DEFAULT_UDP_IDLE_TIMEOUT_MS,
+                PortForwardingObserver.NOOP);
     }
 
     public SocketPortForwarder(GuestConnector connector, int maxConnections, int idleTimeoutMillis) {
-        this(connector, maxConnections, idleTimeoutMillis, PortForwardingObserver.NOOP);
+        this(connector, null, maxConnections, idleTimeoutMillis, DEFAULT_UDP_IDLE_TIMEOUT_MS,
+                PortForwardingObserver.NOOP);
     }
 
-    private SocketPortForwarder(GuestConnector connector, int maxConnections, int idleTimeoutMillis,
+    public SocketPortForwarder(
+            GuestConnector connector,
+            UdpGuestConnector udpConnector,
+            int maxConnections,
+            int idleTimeoutMillis) {
+        this(connector, udpConnector, maxConnections, idleTimeoutMillis, DEFAULT_UDP_IDLE_TIMEOUT_MS,
+                PortForwardingObserver.NOOP);
+    }
+
+    public SocketPortForwarder(
+            GuestConnector connector,
+            UdpGuestConnector udpConnector,
+            int maxConnections,
+            int idleTimeoutMillis,
+            long udpIdleTimeoutMillis,
             PortForwardingObserver observer) {
         this.connector = Objects.requireNonNull(connector, "connector");
+        this.udpConnector = udpConnector;
         this.connectionSlots = new Semaphore(maxConnections);
         this.idleTimeoutMillis = idleTimeoutMillis;
+        this.udpIdleTimeoutMillis = udpIdleTimeoutMillis > 0 ? udpIdleTimeoutMillis : DEFAULT_UDP_IDLE_TIMEOUT_MS;
         this.observer = observer == null ? PortForwardingObserver.NOOP : observer;
     }
 
@@ -155,11 +368,11 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 }
                 ActiveListener previous = listeners.get(rule.id());
                 if (previous != null
-                        && (previous.closed.get() || previous.serverSocket.isClosed())
-                        && previous.rule.hostPort() == rule.hostPort()) {
+                        && previous.isClosed()
+                        && conflictsOnHostEndpoint(previous.rule, rule)) {
                     draining.add(previous);
                 }
-                pending = drainingForPort(rule.hostPort(), alreadyAwaited);
+                pending = drainingForListener(rule, alreadyAwaited);
                 if (pending == null) {
                     replaced = addRuleLocked(rule);
                     break;
@@ -181,28 +394,45 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
 
         ActiveListener previous = listeners.get(rule.id());
-        if (previous != null && !previous.closed.get() && !previous.serverSocket.isClosed()
-                && previous.rule.hasSameListener(rule)) {
-            previous.rule = rule;
+        if (previous != null && !previous.isClosed() && previous.rule.hasSameListener(rule)) {
+            previous.replaceTarget(rule);
             notify(() -> observer.onListenerReplaced(rule.id(), rule.hostPort()));
             return null;
         }
 
-        // Keep an existing listener usable until the new endpoint actually binds.
         InetAddress bindAddr = InetAddress.getByName(rule.bindAddress());
-        ServerSocket serverSocket = new ServerSocket();
-        try {
-            serverSocket.setReuseAddress(true);
-            serverSocket.bind(new InetSocketAddress(bindAddr, rule.hostPort()), 50);
-        } catch (IOException | RuntimeException failure) {
-            closeQuietly(serverSocket);
-            throw failure;
+        ActiveListener listener;
+        if (rule.protocol() == Protocol.TCP) {
+            ServerSocket serverSocket = new ServerSocket();
+            try {
+                serverSocket.setReuseAddress(true);
+                serverSocket.bind(new InetSocketAddress(bindAddr, rule.hostPort()), 50);
+            } catch (IOException | RuntimeException failure) {
+                closeQuietly(serverSocket);
+                throw failure;
+            }
+            listener = new ActiveListener(serverSocket, rule);
+        } else {
+            DatagramSocket datagramSocket = new DatagramSocket(null);
+            try {
+                datagramSocket.setReuseAddress(true);
+                datagramSocket.bind(new InetSocketAddress(bindAddr, rule.hostPort()));
+                int sliceMs = (int) Math.min(UDP_POLL_SLICE_MS, udpIdleTimeoutMillis);
+                datagramSocket.setSoTimeout(Math.max(100, sliceMs));
+            } catch (IOException | RuntimeException failure) {
+                datagramSocket.close();
+                throw failure;
+            }
+            listener = new ActiveListener(datagramSocket, rule);
         }
-        ActiveListener listener = new ActiveListener(serverSocket, rule);
+
         listeners.put(rule.id(), listener);
         counters.computeIfAbsent(rule.id(), id -> new Counters());
         try {
-            listener.acceptFuture = executor.submit(() -> acceptLoop(listener));
+            listener.acceptFuture = executor.submit(
+                    rule.protocol() == Protocol.TCP
+                            ? () -> acceptLoop(listener)
+                            : () -> udpLoop(listener));
         } catch (RejectedExecutionException rejected) {
             listeners.remove(rule.id(), listener);
             listener.closeSockets();
@@ -238,6 +468,37 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         Objects.requireNonNull(previous, "previous");
         Objects.requireNonNull(replacement, "replacement");
         validateRule(replacement);
+        ActiveListener overlappingPrevious = null;
+        synchronized (this) {
+            if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
+                throw new IOException("the previous forwarding listener is not active");
+            }
+            ActiveListener current = listeners.get(previous.id());
+            if (current != null
+                    && !current.isClosed()
+                    && !current.rule.hasSameListener(replacement)
+                    && conflictsOnHostEndpoint(current.rule, replacement)) {
+                // Close & drain an overlapping listener on the same (protocol, hostPort) before
+                // binding e.g. 127.0.0.1:P -> 0.0.0.0:P, restoring previous if the new bind fails.
+                listeners.remove(previous.id(), current);
+                current.closeSockets();
+                draining.add(current);
+                overlappingPrevious = current;
+            }
+        }
+        if (overlappingPrevious != null) {
+            awaitDraining(List.of(overlappingPrevious));
+            try {
+                addRule(replacement);
+                return;
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    addRule(previous);
+                } catch (IOException | RuntimeException ignored) {
+                }
+                throw failure;
+            }
+        }
         Set<ActiveListener> alreadyAwaited = new HashSet<>();
         ActiveListener replaced;
         while (true) {
@@ -246,7 +507,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
                     throw new IOException("the previous forwarding listener is not active");
                 }
-                pending = drainingForPort(replacement.hostPort(), alreadyAwaited);
+                pending = drainingForListener(replacement, alreadyAwaited);
                 if (pending == null) {
                     replaced = addRuleLocked(replacement);
                     break;
@@ -260,11 +521,12 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    private List<ActiveListener> drainingForPort(int hostPort, Set<ActiveListener> alreadyAwaited) {
+    private List<ActiveListener> drainingForListener(
+            PortForwardingRule target, Set<ActiveListener> alreadyAwaited) {
         List<ActiveListener> pending = null;
         Thread current = Thread.currentThread();
         for (ActiveListener listener : draining) {
-            if (listener.rule.hostPort() == hostPort
+            if (conflictsOnHostEndpoint(listener.rule, target)
                     && listener.acceptThread != current
                     && !alreadyAwaited.contains(listener)) {
                 if (pending == null) {
@@ -274,6 +536,20 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
             }
         }
         return pending;
+    }
+
+    private static boolean conflictsOnHostEndpoint(PortForwardingRule a, PortForwardingRule b) {
+        return a.protocol() == b.protocol()
+                && a.hostPort() == b.hostPort()
+                && isAddressOverlap(a.bindAddress(), b.bindAddress());
+    }
+
+    private static boolean isAddressOverlap(String addr1, String addr2) {
+        if (Objects.equals(addr1, addr2)) {
+            return true;
+        }
+        return PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(addr1)
+                || PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(addr2);
     }
 
     private void awaitDraining(List<ActiveListener> pending) {
@@ -288,9 +564,18 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    private static void validateRule(PortForwardingRule rule) throws IOException {
-        if (rule.protocol() != Protocol.TCP) {
-            throw new IOException("SocketPortForwarder supports TCP forwarding rules only");
+    private void validateRule(PortForwardingRule rule) throws IOException {
+        if (rule.protocol() != Protocol.TCP && rule.protocol() != Protocol.UDP) {
+            throw new IOException("SocketPortForwarder supports TCP and UDP rules only");
+        }
+        if (rule.protocol() == Protocol.UDP && udpConnector == null) {
+            throw new IOException("UDP forwarding connector is unavailable");
+        }
+        boolean validBind = PortForwardingRule.LOOPBACK_ADDRESS.equals(rule.bindAddress())
+                || (PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(rule.bindAddress())
+                        && rule.isLanExposed());
+        if (!validBind) {
+            throw new IOException("SocketPortForwarder only permits 127.0.0.1 or confirmed 0.0.0.0");
         }
         if (PortForwardingRule.isReservedHostPort(rule.hostPort())) {
             throw new IOException("host port is reserved for the compiler bridge");
@@ -299,7 +584,13 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     public boolean isApplied(PortForwardingRule rule) {
         ActiveListener active = listeners.get(rule.id());
-        return running && active != null && !active.serverSocket.isClosed() && active.rule.equals(rule);
+        return running && active != null && !active.isClosed() && active.rule.equals(rule);
+    }
+
+    /** Returns the active UDP NAT session count for a rule (useful for testing/diagnostics). */
+    public int activeUdpSessionCount(String ruleId) {
+        ActiveListener active = listeners.get(ruleId);
+        return active != null ? active.udpSessions.size() : 0;
     }
 
     @Override
@@ -368,8 +659,6 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                         releaseClient(listener, clientSocket);
                     }
                 } catch (SocketException closedByUs) {
-                    // Hot removal closes the server socket: accept fails with SocketException on a
-                    // socket we just closed. That is the normal path (AC-2) and stays silent.
                     break;
                 } catch (IOException failure) {
                     if (listener.closed.get() || listener.serverSocket.isClosed()) {
@@ -378,15 +667,11 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                     consecutiveFailures++;
                     boolean fatal = consecutiveFailures >= MAX_CONSECUTIVE_ACCEPT_FAILURES;
                     recordFailure(listener.rule.id());
-                    // A fatal event must always be delivered, so throttling only applies otherwise.
                     if (fatal || shouldEmit(listener.rule.id(), "accept", failure)) {
                         notify(() -> observer.onAcceptFailure(
                                 listener.rule.id(), listener.rule.hostPort(), failure, fatal));
                     }
                     if (fatal) {
-                        // Ten consecutive accept failures mean the listener cannot recover; closing it
-                        // ends the busy loop that used to burn a core forever. Register draining before
-                        // closing so concurrent addRule/replaceRule on this port awaits unwinding.
                         draining.add(listener);
                         listener.closeSockets();
                         listeners.remove(listener.rule.id(), listener);
@@ -401,6 +686,171 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         } finally {
             listener.acceptThread = null;
             draining.remove(listener);
+        }
+    }
+
+    private void udpLoop(ActiveListener listener) {
+        listener.acceptThread = Thread.currentThread();
+        byte[] buffer = new byte[MAX_UDP_PACKET];
+        DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+        long sweepInterval = Math.min(UDP_POLL_SLICE_MS, udpIdleTimeoutMillis);
+        long lastSweep = monotonicMillis();
+        try {
+            while (running && !listener.closed.get() && !listener.datagramSocket.isClosed()) {
+                try {
+                    packet.setLength(buffer.length);
+                    listener.datagramSocket.receive(packet);
+                    long now = monotonicMillis();
+                    if (now - lastSweep >= sweepInterval) {
+                        sweepIdleUdpSessions(listener, now);
+                        lastSweep = now;
+                    }
+
+                    InetSocketAddress clientAddr = new InetSocketAddress(
+                            packet.getAddress(), packet.getPort());
+                    PortForwardingRule rule = listener.rule;
+                    UdpNatEntry entry = getOrCreateUdpSession(listener, clientAddr, rule, now);
+                    if (entry != null && listener.owns(entry)) {
+                        entry.touch(monotonicMillis());
+                        try {
+                            entry.upstream.sendDatagram(
+                                    packet.getData(), packet.getOffset(), packet.getLength());
+                        } catch (IOException sendFailure) {
+                            if (!listener.udpSessions.remove(clientAddr, entry)) continue;
+                            entry.close();
+                            recordFailure(rule.id());
+                            if (shouldEmit(rule.id(), "udp-send", sendFailure)) {
+                                notify(() -> observer.onClientFailure(
+                                        rule.id(), rule.guestPort(), sendFailure));
+                            }
+                        }
+                    }
+                } catch (SocketTimeoutException idleTick) {
+                    lastSweep = monotonicMillis();
+                    sweepIdleUdpSessions(listener, lastSweep);
+                } catch (SocketException closedByUs) {
+                    break;
+                } catch (IOException failure) {
+                    if (listener.closed.get() || listener.datagramSocket.isClosed()) {
+                        break;
+                    }
+                    recordFailure(listener.rule.id());
+                    if (shouldEmit(listener.rule.id(), "udp-recv", failure)) {
+                        notify(() -> observer.onAcceptFailure(
+                                listener.rule.id(), listener.rule.hostPort(), failure, false));
+                    }
+                }
+            }
+        } finally {
+            listener.clearUdpSessions();
+            listener.acceptThread = null;
+            draining.remove(listener);
+        }
+    }
+
+    private UdpNatEntry getOrCreateUdpSession(
+            ActiveListener listener,
+            InetSocketAddress clientAddr,
+            PortForwardingRule rule,
+            long now) {
+        final long generation;
+        synchronized (listener) {
+            if (listener.isClosed() || listener.rule != rule) return null;
+            UdpNatEntry existing = listener.udpSessions.get(clientAddr);
+            if (existing != null) return existing;
+            generation = listener.udpGeneration;
+        }
+        if (listener.udpSessions.size() >= MAX_UDP_SESSIONS_PER_RULE) {
+            sweepIdleUdpSessions(listener, now);
+            if (listener.udpSessions.size() >= MAX_UDP_SESSIONS_PER_RULE) {
+                evictOldestUdpSession(listener);
+            }
+        }
+        if (listener.udpSessions.size() >= MAX_UDP_SESSIONS_PER_RULE) {
+            return null;
+        }
+        final UdpRelaySession upstream;
+        try {
+            upstream = udpConnector.connectUdp(rule);
+        } catch (IOException connectFailure) {
+            recordFailure(rule.id());
+            if (shouldEmit(rule.id(), "udp-connect", connectFailure)) {
+                notify(() -> observer.onClientFailure(rule.id(), rule.guestPort(), connectFailure));
+            }
+            return null;
+        }
+        // connectUdp may block on authentication. Only publish into the original generation
+        // and install the reader before replacement or teardown can detach this entry.
+        UdpNatEntry entry = new UdpNatEntry(clientAddr, upstream, monotonicMillis());
+        synchronized (listener) {
+            if (running && !listener.isClosed() && listener.udpGeneration == generation) {
+                listener.udpSessions.put(clientAddr, entry); // single receive loop per listener
+                try {
+                    entry.readerFuture = executor.submit(() -> udpReturnLoop(listener, entry, rule));
+                    return entry;
+                } catch (RejectedExecutionException stopping) {
+                    listener.udpSessions.remove(clientAddr, entry);
+                }
+            }
+        }
+        entry.close();
+        return null;
+    }
+
+    private void udpReturnLoop(ActiveListener listener, UdpNatEntry entry, PortForwardingRule rule) {
+        try {
+            while (running && listener.owns(entry)) {
+                byte[] payload = entry.upstream.receiveDatagram();
+                if (payload == null || !listener.owns(entry)) {
+                    break;
+                }
+                entry.touch(monotonicMillis());
+                DatagramPacket response = new DatagramPacket(
+                        payload, payload.length, entry.clientAddress);
+                listener.datagramSocket.send(response);
+            }
+        } catch (IOException failure) {
+            if (running && listener.owns(entry)) {
+                recordFailure(rule.id());
+                if (shouldEmit(rule.id(), "udp-relay", failure)) {
+                    notify(() -> observer.onRelayFailure(rule.id(), "s2c", failure));
+                }
+            }
+        } finally {
+            listener.udpSessions.remove(entry.clientAddress, entry);
+            entry.closeUpstream();
+        }
+    }
+
+    private static long monotonicMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+    }
+
+    private void sweepIdleUdpSessions(ActiveListener listener, long nowMillis) {
+        Iterator<Map.Entry<InetSocketAddress, UdpNatEntry>> it =
+                listener.udpSessions.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<InetSocketAddress, UdpNatEntry> pair = it.next();
+            UdpNatEntry entry = pair.getValue();
+            if (nowMillis - entry.lastActivityMillis.get() >= udpIdleTimeoutMillis) {
+                if (listener.udpSessions.remove(pair.getKey(), entry)) {
+                    entry.close();
+                }
+            }
+        }
+    }
+
+    private void evictOldestUdpSession(ActiveListener listener) {
+        Map.Entry<InetSocketAddress, UdpNatEntry> oldest = null;
+        for (Map.Entry<InetSocketAddress, UdpNatEntry> candidate : listener.udpSessions.entrySet()) {
+            if (oldest == null
+                    || candidate.getValue().lastActivityMillis.get()
+                            < oldest.getValue().lastActivityMillis.get()) {
+                oldest = candidate;
+            }
+        }
+        if (oldest != null && listener.udpSessions.remove(oldest.getKey(), oldest.getValue())) {
+            oldest.getValue().close();
         }
     }
 
@@ -420,6 +870,8 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
             try (Socket targetSocket = connector.connect(rule)) {
                 clientSocket.setSoTimeout(idleTimeoutMillis);
                 targetSocket.setSoTimeout(idleTimeoutMillis);
+                clientSocket.setTcpNoDelay(true);
+                targetSocket.setTcpNoDelay(true);
                 Thread upload = new Thread(
                         () -> relay(clientSocket, targetSocket, rule, "c2s"), "forward-c2s");
                 upload.setDaemon(true);
@@ -428,7 +880,6 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 upload.join();
             }
         } catch (IOException failure) {
-            // Guest service not listening/refused: per-connection failure, never listener-fatal.
             recordFailure(rule.id());
             if (shouldEmit(rule.id(), "client", failure)) {
                 notify(() -> observer.onClientFailure(rule.id(), rule.guestPort(), failure));
@@ -436,7 +887,6 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (RuntimeException failure) {
-            // A crash is not a network condition: report it, then let the pool see it.
             recordFailure(rule.id());
             IOException reported = new IOException("client-handler-crashed", failure);
             if (shouldEmit(rule.id(), "client-crash", reported)) {
@@ -455,6 +905,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     }
 
     private static void closeQuietly(Closeable resource) {
+        if (resource == null) return;
         try {
             resource.close();
         } catch (IOException ignored) {
@@ -462,10 +913,6 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    /**
-     * Copies bytes one way. A local close or a clean peer EOF ends the relay silently; any other
-     * {@link IOException} is recorded under a throttled key instead of being dropped.
-     */
     private void relay(Socket source, Socket dest, PortForwardingRule rule, String direction) {
         try {
             InputStream in = source.getInputStream();
@@ -493,10 +940,6 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         counters.computeIfAbsent(ruleId, id -> new Counters()).failures.incrementAndGet();
     }
 
-    /**
-     * Returns true when this failure key has not been reported within the throttle window; the
-     * first occurrence of a key always passes. Throttled occurrences are counted for the summary.
-     */
     private boolean shouldEmit(String ruleId, String eventKind, IOException cause) {
         String key = ruleId + "|" + eventKind + "|" + cause.getClass().getSimpleName();
         long[] slot = throttle.computeIfAbsent(key, unused -> new long[] {Long.MIN_VALUE});
@@ -512,10 +955,6 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    /**
-     * The only place an observer is called. An observer that throws must never break the accept
-     * loop or a relay, so {@link RuntimeException} is swallowed here and nowhere else.
-     */
     private void notify(Runnable event) {
         try {
             event.run();

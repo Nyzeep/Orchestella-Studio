@@ -55,7 +55,36 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
 
   int importArchiveCalls = 0;
   int exportLogsCalls = 0;
+  int openBatterySettingsCalls = 0;
   bool failNextCreate = false;
+
+  ServerPowerStatusData serverPowerStatus = ServerPowerStatusData(
+    isIgnoringBatteryOptimizations: false,
+    wakeLockHeld: true,
+    wifiLockHeld: false,
+    activeLeaseCount: 1,
+    activeLeaseSummary: 'VM_INSTANCE(inst-ubuntu)',
+  );
+
+  final Map<String, WatchdogStatusData> watchdogStatuses =
+      <String, WatchdogStatusData>{
+        'inst-ubuntu': WatchdogStatusData(
+          instanceId: 'inst-ubuntu',
+          enabled: false,
+          bootAutoStart: false,
+          state: 'IDLE',
+          attemptCount: 0,
+          maxAttempts: 3,
+        ),
+        'inst-debian': WatchdogStatusData(
+          instanceId: 'inst-debian',
+          enabled: false,
+          bootAutoStart: false,
+          state: 'IDLE',
+          attemptCount: 0,
+          maxAttempts: 3,
+        ),
+      };
 
   AppSettingsData appSettings = AppSettingsData(
     bootAutoStart: false,
@@ -1169,12 +1198,27 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         retryable: false,
       );
     }
+    if (request.bindAddress == '0.0.0.0' && !request.allowLanExposure) {
+      return CommandResult(
+        requestId: request.requestId,
+        status: CommandStatus.rejected,
+        resultingVersion: _snapshot.version,
+        errorCode: 'LAN_EXPOSURE_UNCONFIRMED',
+        message: '暴露到 0.0.0.0 必须先经用户明确确认',
+        retryable: false,
+      );
+    }
     final list = portForwards.putIfAbsent(
       request.instanceId,
       () => <PortForwardRuleData>[],
     );
     if (list.any(
-      (r) => r.hostPort == request.hostPort && r.protocol == request.protocol,
+      (r) =>
+          r.hostPort == request.hostPort &&
+          r.protocol == request.protocol &&
+          (r.bindAddress == request.bindAddress ||
+              r.bindAddress == '0.0.0.0' ||
+              request.bindAddress == '0.0.0.0'),
     )) {
       return CommandResult(
         requestId: request.requestId,
@@ -1196,6 +1240,8 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         statusLabel: '已在当前会话生效',
         enabled: true,
         canToggle: true,
+        bindAddress: request.bindAddress,
+        lanExposed: request.allowLanExposure && request.bindAddress == '0.0.0.0',
       ),
     );
     return CommandResult(
@@ -1600,6 +1646,84 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       resultingVersion: _snapshot.version,
       retryable: false,
       message: '已打开系统日志分享面板',
+    );
+  }
+
+  @override
+  Future<ServerPowerStatusData> getServerPowerStatus() async =>
+      serverPowerStatus;
+
+  @override
+  Future<CommandResult> openBatteryOptimizationSettings() async {
+    openBatterySettingsCalls++;
+    return CommandResult(
+      requestId: 'server:open_battery_settings',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: '已打开系统电池优化设置',
+    );
+  }
+
+  @override
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId) async =>
+      watchdogStatuses[instanceId] ??
+      WatchdogStatusData(
+        instanceId: instanceId,
+        enabled: false,
+        bootAutoStart: false,
+        state: 'IDLE',
+        attemptCount: 0,
+        maxAttempts: 3,
+      );
+
+  @override
+  Future<CommandResult> setInstanceBootAutoStart(
+    String instanceId,
+    bool enabled,
+  ) async {
+    final prev = await getWatchdogStatus(instanceId);
+    watchdogStatuses[instanceId] = WatchdogStatusData(
+      instanceId: instanceId,
+      enabled: prev.enabled,
+      bootAutoStart: enabled,
+      state: prev.state,
+      attemptCount: prev.attemptCount,
+      maxAttempts: prev.maxAttempts,
+      nextRetryAtMillis: prev.nextRetryAtMillis,
+      lastError: prev.lastError,
+    );
+    return CommandResult(
+      requestId: 'server:boot_auto:$instanceId:$enabled',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: enabled ? '已开启该实例开机自启' : '已关闭该实例开机自启',
+    );
+  }
+
+  @override
+  Future<CommandResult> setInstanceCrashWatchdog(
+    String instanceId,
+    bool enabled,
+  ) async {
+    final prev = await getWatchdogStatus(instanceId);
+    watchdogStatuses[instanceId] = WatchdogStatusData(
+      instanceId: instanceId,
+      enabled: enabled,
+      bootAutoStart: prev.bootAutoStart,
+      state: prev.state,
+      attemptCount: prev.attemptCount,
+      maxAttempts: prev.maxAttempts,
+      nextRetryAtMillis: prev.nextRetryAtMillis,
+      lastError: prev.lastError,
+    );
+    return CommandResult(
+      requestId: 'server:watchdog:$instanceId:$enabled',
+      status: CommandStatus.completed,
+      resultingVersion: _snapshot.version,
+      retryable: false,
+      message: enabled ? '已开启该实例崩溃看门狗' : '已关闭该实例崩溃看门狗',
     );
   }
 }
