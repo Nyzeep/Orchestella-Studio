@@ -37,6 +37,7 @@ final class RfbProtocol implements AutoCloseable {
                     | CLIP_ACTION_REQUEST
                     | CLIP_ACTION_PEEK;
     private static final int SLOT_COUNT = 3;
+    private static final int RAW_BATCH_BYTES = 64 * 1024;
     private static final byte[] VERSION = ascii("RFB 003.008\n");
     private static final byte[] PIXEL_FORMAT = {
         32, 24, 0, 1, 0, (byte) 255, 0, (byte) 255, 0, (byte) 255, 16, 8, 0, 0, 0, 0
@@ -66,14 +67,10 @@ final class RfbProtocol implements AutoCloseable {
     private AtomicInteger[] slotPins = new AtomicInteger[] {
         new AtomicInteger(), new AtomicInteger(), new AtomicInteger()
     };
-    private final boolean[] syncNeeded = new boolean[SLOT_COUNT];
-    private final int[] syncMinX = new int[SLOT_COUNT];
-    private final int[] syncMinY = new int[SLOT_COUNT];
-    private final int[] syncMaxX = new int[SLOT_COUNT];
-    private final int[] syncMaxY = new int[SLOT_COUNT];
+    private final RfbSlotDamage[] damage = new RfbSlotDamage[SLOT_COUNT];
     private int activeSlot;
     private int lastPublishedSlot = -1;
-    private byte[] rawRowBuffer = new byte[0];
+    private byte[] rawBatch;
     private boolean pixelsPublished;
     private boolean firstCompleteFramePending;
     private boolean frameDirtyValid;
@@ -82,7 +79,7 @@ final class RfbProtocol implements AutoCloseable {
     private int frameDirtyMaxX;
     private int frameDirtyMaxY;
     private final BitSet knownPixels = new BitSet();
-    private int knownCount;
+    private int firstUnknownPixel;
     private int width;
     private int height;
     private long pixelBytes;
@@ -306,7 +303,7 @@ final class RfbProtocol implements AutoCloseable {
                 fullFrameClones++;
             }
             activeSlot = nextSlot;
-            syncNeeded[activeSlot] = false;
+            damage[activeSlot].clear();
             pixelsPublished = false;
             return;
         }
@@ -314,29 +311,12 @@ final class RfbProtocol implements AutoCloseable {
             slots[nextSlot] = new byte[width * height * 4];
             slotAllocations++;
         }
-        if (!isFullFrame && syncNeeded[nextSlot]) {
-            int sx = syncMinX[nextSlot];
-            int sy = syncMinY[nextSlot];
-            int ex = syncMaxX[nextSlot];
-            int ey = syncMaxY[nextSlot];
-            boolean coveredByIncoming =
-                    x <= sx && y <= sy && x + rectangleWidth >= ex && y + rectangleHeight >= ey;
-            if (!coveredByIncoming) {
-                int sw = ex - sx;
-                int sh = ey - sy;
-                int copyRowBytes = sw * 4;
-                int strideBytes = width * 4;
-                byte[] src = slots[activeSlot];
-                byte[] dst = slots[nextSlot];
-                for (int dy = 0; dy < sh; dy++) {
-                    int offset = (sy + dy) * strideBytes + sx * 4;
-                    System.arraycopy(src, offset, dst, offset, copyRowBytes);
-                }
-                dirtySyncBytes += (long) sh * copyRowBytes;
-            }
+        if (!isFullFrame) {
+            dirtySyncBytes += damage[nextSlot].copyMissing(slots[activeSlot], slots[nextSlot],
+                    width, x, y, x + rectangleWidth, y + rectangleHeight);
         }
         activeSlot = nextSlot;
-        syncNeeded[activeSlot] = false;
+        damage[activeSlot].clear();
         pixelsPublished = false;
     }
 
@@ -359,18 +339,7 @@ final class RfbProtocol implements AutoCloseable {
             if (s == activeSlot) {
                 continue;
             }
-            if (!syncNeeded[s]) {
-                syncNeeded[s] = true;
-                syncMinX[s] = x;
-                syncMinY[s] = y;
-                syncMaxX[s] = endX;
-                syncMaxY[s] = endY;
-            } else {
-                if (x < syncMinX[s]) syncMinX[s] = x;
-                if (y < syncMinY[s]) syncMinY[s] = y;
-                if (endX > syncMaxX[s]) syncMaxX[s] = endX;
-                if (endY > syncMaxY[s]) syncMaxY[s] = endY;
-            }
+            damage[s].add(x, y, endX, endY);
         }
     }
 
@@ -383,15 +352,23 @@ final class RfbProtocol implements AutoCloseable {
     }
 
     private void markKnownRegion(int x, int y, int rectangleWidth, int rectangleHeight) {
-        for (int dy = 0; dy < rectangleHeight; dy++) {
-            int start = (y + dy) * width + x;
-            int end = start + rectangleWidth;
-            for (int missing = knownPixels.nextClearBit(start); missing < end;
-                    missing = knownPixels.nextClearBit(missing + 1)) {
-                knownCount++;
-            }
-            knownPixels.set(start, end);
+        // Coverage only grows until DesktopSize. Once complete, incremental updates never
+        // need the bitmap again. An initial full rectangle does not need one at all.
+        if (complete()) return;
+        if (rectangleWidth == width && rectangleHeight == height) {
+            firstUnknownPixel = width * height;
+            return;
         }
+        if (rectangleWidth == width) {
+            knownPixels.set(y * width, (y + rectangleHeight) * width);
+        } else {
+            for (int dy = 0; dy < rectangleHeight; dy++) {
+                int start = (y + dy) * width + x;
+                knownPixels.set(start, start + rectangleWidth);
+            }
+        }
+        // Never rescan a known prefix, even for overlapping or out-of-order rectangles.
+        firstUnknownPixel = knownPixels.nextClearBit(firstUnknownPixel);
     }
 
     private void readRaw(int x, int y, int rectangleWidth, int rectangleHeight) throws IOException {
@@ -400,20 +377,32 @@ final class RfbProtocol implements AutoCloseable {
             ensureWritablePixels(x, y, rectangleWidth, rectangleHeight);
             byte[] pixels = slots[activeSlot];
             int rowBytes = rectangleWidth * 4;
-            if (rawRowBuffer.length < rowBytes) {
-                rawRowBuffer = new byte[rowBytes];
+            int rowsPerBatch = Math.max(1, RAW_BATCH_BYTES / rowBytes);
+            boolean contiguous = rectangleWidth == width;
+            if (!contiguous && (rawBatch == null || rawBatch.length < rowBytes)) {
+                rawBatch = new byte[Math.max(RAW_BATCH_BYTES, rowBytes)];
             }
-            for (int dy = 0; dy < rectangleHeight; dy++) {
-                input.readFully(rawRowBuffer, 0, rowBytes);
-                pixelBytes += rowBytes;
-                int start = (y + dy) * width + x;
-                for (int pixel = 0; pixel < rectangleWidth; pixel++) {
-                    int source = pixel * 4;
-                    int destination = (start + pixel) * 4;
-                    pixels[destination] = rawRowBuffer[source + 2];
-                    pixels[destination + 1] = rawRowBuffer[source + 1];
-                    pixels[destination + 2] = rawRowBuffer[source];
-                    pixels[destination + 3] = (byte) 255;
+            for (int dy = 0; dy < rectangleHeight; dy += rowsPerBatch) {
+                int rows = Math.min(rowsPerBatch, rectangleHeight - dy);
+                int destination = ((y + dy) * width + x) * 4;
+                // Full-width rows can be read into the unpublished slot and swizzled in place.
+                // Narrow columns share a bounded scratch buffer instead of a read per row.
+                byte[] batch = contiguous ? pixels : rawBatch;
+                int source = contiguous ? destination : 0;
+                input.readFully(batch, source, rows * rowBytes);
+                pixelBytes += (long) rows * rowBytes;
+                for (int row = 0; row < rows; row++) {
+                    int end = source + rowBytes;
+                    while (source < end) {
+                        byte blue = batch[source];
+                        pixels[destination] = batch[source + 2];
+                        pixels[destination + 1] = batch[source + 1];
+                        pixels[destination + 2] = blue;
+                        pixels[destination + 3] = (byte) 255;
+                        source += 4;
+                        destination += 4;
+                    }
+                    destination += (width - rectangleWidth) * 4;
                 }
             }
             markKnownRegion(x, y, rectangleWidth, rectangleHeight);
@@ -452,16 +441,12 @@ final class RfbProtocol implements AutoCloseable {
         pixelsPublished = false;
         firstCompleteFramePending = true;
         resetFrameDirty();
-        syncNeeded[0] = false;
-        for (int s = 1; s < SLOT_COUNT; s++) {
-            syncNeeded[s] = true;
-            syncMinX[s] = 0;
-            syncMinY[s] = 0;
-            syncMaxX[s] = width;
-            syncMaxY[s] = height;
+        for (int s = 0; s < SLOT_COUNT; s++) {
+            damage[s] = new RfbSlotDamage();
+            if (s != activeSlot) damage[s].add(0, 0, width, height);
         }
         knownPixels.clear();
-        knownCount = 0;
+        firstUnknownPixel = 0;
         sizeGeneration++;
     }
 
@@ -506,7 +491,7 @@ final class RfbProtocol implements AutoCloseable {
     long slotAllocations() { return slotAllocations; }
     long dirtySyncBytes() { return dirtySyncBytes; }
     RfbZrleDecoder zrleDecoder() { return zrleDecoder; }
-    private boolean complete() { return knownCount == width * height; }
+    private boolean complete() { return firstUnknownPixel == width * height; }
 
     @Override
     public void close() {

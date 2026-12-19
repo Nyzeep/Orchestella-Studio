@@ -271,6 +271,18 @@ public class DesktopActivity extends ComponentActivity
         root.addView(buildTopBar(), new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            Insets reserved = insets.getInsets(WindowInsetsCompat.Type.displayCutout()
+                    | WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime());
+            FrameLayout.LayoutParams bounds = (FrameLayout.LayoutParams) surface.getLayoutParams();
+            if (bounds.leftMargin != reserved.left || bounds.topMargin != reserved.top
+                    || bounds.rightMargin != reserved.right || bounds.bottomMargin != reserved.bottom) {
+                bounds.setMargins(reserved.left, reserved.top, reserved.right, reserved.bottom);
+                surface.setLayoutParams(bounds);
+            }
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(root);
         root.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, oright, ob) -> {
             if (oright > ol && ob > ot && (r - l != oright - ol || b - t != ob - ot)) {
                 layoutResizeGeneration = sessionCoordinator.latestResizeTelemetry().generation();
@@ -685,18 +697,24 @@ public class DesktopActivity extends ComponentActivity
     @Override
     protected void onPause() {
         uiHandler.removeCallbacks(idleCollapse);
-        settleWindowKeys();
+        if (sessionCoordinator != null) {
+            settleWindowKeys();
+        }
         desktopForeground = false;
-        sessionCoordinator.onBackground();
-        hudController.stop();
-        peripheralController.onBackground();
-        surfaceController.onPause();
+        if (sessionCoordinator != null) {
+            sessionCoordinator.onBackground();
+            hudController.stop();
+            peripheralController.onBackground();
+            surfaceController.onPause();
+        }
         super.onPause();
     }
 
     @Override
     protected void onStop() {
-        surfaceController.onStop();
+        if (surfaceController != null) {
+            surfaceController.onStop();
+        }
         super.onStop();
     }
 
@@ -704,13 +722,15 @@ public class DesktopActivity extends ComponentActivity
     protected void onDestroy() {
         // Teardown order mirrors the pre-split activity: coordinator state, renderer
         // observer, HUD loop, peripherals, input, surface last.
-        observeDisplayEncoding(null);
-        sessionCoordinator.onActivityDestroyed();
-        surfaceController.clearPresentationObserver();
-        hudController.stop();
-        peripheralController.onActivityDestroyed();
-        inputController.detach();
-        surfaceController.onActivityDestroyed();
+        if (sessionCoordinator != null) {
+            observeDisplayEncoding(null);
+            sessionCoordinator.onActivityDestroyed();
+            surfaceController.clearPresentationObserver();
+            hudController.stop();
+            peripheralController.onActivityDestroyed();
+            inputController.detach();
+            surfaceController.onActivityDestroyed();
+        }
         super.onDestroy();
     }
 
@@ -750,6 +770,9 @@ public class DesktopActivity extends ComponentActivity
     @SuppressLint("RestrictedApi")
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (inputController == null) {
+            return super.dispatchKeyEvent(event);
+        }
         int key = event.getKeyCode();
         PhysicalKey id = new PhysicalKey(event.getDeviceId(), event.getScanCode(), key);
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN, up = event.getAction() == KeyEvent.ACTION_UP;

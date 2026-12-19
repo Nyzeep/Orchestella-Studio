@@ -31,6 +31,9 @@ public final class UmlGpuEndpointLayout {
     public static final String READY_FILE_NAME = "gpu.ready";
     public static final String HOSTFS_SUBDIR_NAME = "hostfs";
     public static final String PROBE_OUT_FILE_NAME = "gpu.probe.json";
+    public static final String COMPOSITE_SOCKET_FILE_NAME = "c.sock";
+    public static final String SHORT_SOCKET_DIR_PREFIX = "ug-";
+    public static final int MAX_UNIX_SUN_PATH_BYTES = 107;
     public static final int AUTH_TOKEN_HEX_LENGTH = 64;
 
     private static final Set<PosixFilePermission> DIR_MODE_0700 =
@@ -51,7 +54,30 @@ public final class UmlGpuEndpointLayout {
             Path tokenFile,
             Path readyFile,
             Path hostfsDir,
-            Path probeOutFile) {
+            Path probeOutFile,
+            Path compositeSocketFile) {
+        /** Legacy 8-argument constructor preserving binary/source compatibility. */
+        public EndpointPaths(
+                String instanceId,
+                String launchGeneration,
+                String safeGeneration,
+                Path endpointDir,
+                Path tokenFile,
+                Path readyFile,
+                Path hostfsDir,
+                Path probeOutFile) {
+            this(
+                    instanceId,
+                    launchGeneration,
+                    safeGeneration,
+                    endpointDir,
+                    tokenFile,
+                    readyFile,
+                    hostfsDir,
+                    probeOutFile,
+                    null);
+        }
+
         public EndpointPaths {
             Objects.requireNonNull(instanceId, "instanceId");
             Objects.requireNonNull(launchGeneration, "launchGeneration");
@@ -72,6 +98,25 @@ public final class UmlGpuEndpointLayout {
      */
     public static EndpointPaths resolve(
             Path runtimeDir, String instanceId, String launchGeneration) {
+        return resolveInternal(runtimeDir, null, instanceId, launchGeneration, false);
+    }
+
+    /**
+     * Resolves the private endpoint layout and enforces the 107-byte {@code sun_path} limit for
+     * {@code compositeSocketFile}, falling back to a deterministic SHA-256-shortened {@code 0700}
+     * directory under {@code cacheDir} when {@code runtimeDir} is too deep.
+     */
+    public static EndpointPaths resolve(
+            Path runtimeDir, Path cacheDir, String instanceId, String launchGeneration) {
+        return resolveInternal(runtimeDir, cacheDir, instanceId, launchGeneration, true);
+    }
+
+    private static EndpointPaths resolveInternal(
+            Path runtimeDir,
+            Path cacheDir,
+            String instanceId,
+            String launchGeneration,
+            boolean requireCompositeSocket) {
         if (runtimeDir == null) {
             throw new IllegalArgumentException("runtimeDir must not be null");
         }
@@ -88,6 +133,32 @@ public final class UmlGpuEndpointLayout {
                     "resolved GPU endpoint directory escapes runtimeDir: " + launchGeneration);
         }
 
+        Path primarySocket = endpointDir.resolve(COMPOSITE_SOCKET_FILE_NAME);
+        Path compositeSocket = null;
+        if (isValidUnixSocketPath(primarySocket)) {
+            compositeSocket = primarySocket;
+        } else if (cacheDir != null) {
+            String shortTag =
+                    sha256HexUtf8(validatedInstanceId + "\0" + safeGen).substring(0, 12);
+            Path fallbackParent = cacheDir.resolve(SHORT_SOCKET_DIR_PREFIX + shortTag);
+            Path normalizedCache = cacheDir.toAbsolutePath().normalize();
+            Path normalizedFallbackParent = fallbackParent.toAbsolutePath().normalize();
+            if (!normalizedCache.equals(normalizedFallbackParent.getParent())) {
+                throw new IllegalArgumentException(
+                        "resolved composite socket fallback directory escapes cacheDir");
+            }
+            Path fallbackSocket = fallbackParent.resolve(COMPOSITE_SOCKET_FILE_NAME);
+            if (isValidUnixSocketPath(fallbackSocket)) {
+                compositeSocket = fallbackSocket;
+            }
+        }
+        if (requireCompositeSocket && compositeSocket == null) {
+            throw new IllegalArgumentException(
+                    "composite socket path exceeds "
+                            + MAX_UNIX_SUN_PATH_BYTES
+                            + "-byte sun_path limit");
+        }
+
         return new EndpointPaths(
                 validatedInstanceId,
                 launchGeneration.trim(),
@@ -96,7 +167,21 @@ public final class UmlGpuEndpointLayout {
                 endpointDir.resolve(TOKEN_FILE_NAME),
                 endpointDir.resolve(READY_FILE_NAME),
                 endpointDir.resolve(HOSTFS_SUBDIR_NAME),
-                endpointDir.resolve(PROBE_OUT_FILE_NAME));
+                endpointDir.resolve(PROBE_OUT_FILE_NAME),
+                compositeSocket);
+    }
+
+    /** Returns {@code true} iff {@code socketPath}'s normalized UTF-8 path fits in {@code sun_path}. */
+    public static boolean isValidUnixSocketPath(Path socketPath) {
+        if (socketPath == null) {
+            return false;
+        }
+        String raw = socketPath.toString();
+        if (raw.isEmpty() || raw.indexOf('\0') >= 0) {
+            return false;
+        }
+        byte[] utf8 = socketPath.toAbsolutePath().normalize().toString().getBytes(StandardCharsets.UTF_8);
+        return utf8.length > 0 && utf8.length <= MAX_UNIX_SUN_PATH_BYTES;
     }
 
     /**
@@ -107,15 +192,45 @@ public final class UmlGpuEndpointLayout {
     public static EndpointPaths prepare(
             Path runtimeDir, String instanceId, String launchGeneration, String hexToken)
             throws IOException {
+        return prepareInternal(runtimeDir, null, instanceId, launchGeneration, hexToken, false);
+    }
+
+    /** Prepares the endpoint layout including a {@code 0700} parent for {@code compositeSocketFile}. */
+    public static EndpointPaths prepare(
+            Path runtimeDir,
+            Path cacheDir,
+            String instanceId,
+            String launchGeneration,
+            String hexToken)
+            throws IOException {
+        return prepareInternal(runtimeDir, cacheDir, instanceId, launchGeneration, hexToken, true);
+    }
+
+    private static EndpointPaths prepareInternal(
+            Path runtimeDir,
+            Path cacheDir,
+            String instanceId,
+            String launchGeneration,
+            String hexToken,
+            boolean requireCompositeSocket)
+            throws IOException {
         if (!isValidHexToken(hexToken)) {
             throw new IllegalArgumentException(
                     "auth token must be exactly "
                             + AUTH_TOKEN_HEX_LENGTH
                             + " lowercase hex characters");
         }
-        EndpointPaths paths = resolve(runtimeDir, instanceId, launchGeneration);
+        EndpointPaths paths =
+                resolveInternal(
+                        runtimeDir, cacheDir, instanceId, launchGeneration, requireCompositeSocket);
         createPrivateDirectory(paths.endpointDir());
         createPrivateDirectory(paths.hostfsDir());
+        if (paths.compositeSocketFile() != null) {
+            Path socketParent = paths.compositeSocketFile().getParent();
+            if (socketParent != null && !socketParent.equals(paths.endpointDir())) {
+                createPrivateDirectory(socketParent);
+            }
+        }
         writePrivateTokenFile(paths.tokenFile(), hexToken);
         return paths;
     }
@@ -195,9 +310,35 @@ public final class UmlGpuEndpointLayout {
             return true;
         }
         zeroAndDeleteFile(paths.tokenFile());
+        if (paths.compositeSocketFile() != null) {
+            try {
+                Files.deleteIfExists(paths.compositeSocketFile());
+            } catch (IOException ignored) {
+            }
+            Path socketParent = paths.compositeSocketFile().getParent();
+            if (socketParent != null && !socketParent.equals(paths.endpointDir())) {
+                deleteTreeBestEffort(socketParent);
+            }
+        }
         deleteTreeBestEffort(paths.hostfsDir());
         deleteTreeBestEffort(paths.endpointDir());
         return !Files.exists(paths.endpointDir());
+    }
+
+    private static String sha256HexUtf8(String input) {
+        try {
+            java.security.MessageDigest digest =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
     }
 
     static String validateInstanceId(String instanceId) {

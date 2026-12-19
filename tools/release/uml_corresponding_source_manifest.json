@@ -7,7 +7,7 @@
     "historical_commit": "ba876c28d808baa28a89bde021fcdde1faeec39b",
     "note": "The frozen W05 asset remains available at historical_commit (9/12 match). The current W06-06 asset records the LF CMake file and current PTY source by their raw byte hashes.",
     "candidate_current_source_sha256": {
-      "app/src/main/cpp/CMakeLists.txt": "fc3fa05c34eeeae0f4457d3185cf4a932df22bdba43746ebc6e40e76499940fb",
+      "app/src/main/cpp/CMakeLists.txt": "5fbe590d82d09132551e6d4e4cdaeaa80cf26c860c7a34605ba52fd5178c9d62",
       "app/src/main/cpp/uml_pty_jni.cpp": "9c7f603bfa4e4ce0d61c7ea576a9d79f3ccaa5d1479a04a7648ca47c40c3429b",
       "guest-assets/agent/terminal-pty.c": "ee109041e2a91b675754bfb0cdc57d6732f82be942b29b8889fcb6a894a420aa",
       "app/src/main/cpp/uml_shm_jni.cpp": "b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d"
@@ -347,8 +347,8 @@
       "artifact_id": "uml-vk-host",
       "lane": "qa_optional",
       "java_pin_name": "uml-vk-host",
-      "sha256": "d9e2442235b353e30879f80b13927c7daf894e6d99fc83b7e8a0c1115d803340",
-      "size_bytes": 160096,
+      "sha256": "c4d613e59fedd061b57a738f1c871f428cceb9077997353570b8c00b0a133b1a",
+      "size_bytes": 190288,
       "license": "GPL-3.0-or-later (build-time Khronos Vulkan-Headers v1.4.309 Apache-2.0 OR MIT)",
       "upstream_source": "First-party C + KhronosGroup/Vulkan-Headers@v1.4.309 (registry/vk.xml sha256 26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82)",
       "build_command": "bash tools/uml-vk-host/build-uml-vk-host.sh",

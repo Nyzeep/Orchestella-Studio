@@ -626,7 +626,7 @@ public final class UmlKernelAssets {
                 "26a2b1c954526c92fb4e2178e1b3ed3eddfacd6f1b64897c0e7ef6feebf30c82";
 
         public static final String PIN_MANIFEST =
-                "d9e2442235b353e30879f80b13927c7daf894e6d99fc83b7e8a0c1115d803340  uml-vk-host";
+                "c4d613e59fedd061b57a738f1c871f428cceb9077997353570b8c00b0a133b1a  uml-vk-host";
 
         private static final Map<String, String> PINS = parsePins(PIN_MANIFEST);
 

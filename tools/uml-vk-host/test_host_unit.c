@@ -15,6 +15,11 @@
 #include "src/uml_vk_spirv.inc"
 #include "src/vk_remoting_proto.h"
 
+#define UML_VK_HOST_TEST 1
+#define main uml_vk_daemon_main
+#include "src/uml_vk_host.c"
+#undef main
+
 static int g_failures = 0;
 
 #define CHECK(cond) do { \
@@ -556,6 +561,853 @@ static void test_spirv_pack_fragment_inputs(void) {
     CHECK(out == NULL);
 }
 
+static void append_batch_op(RemBuf *batch, uint32_t op, uint32_t flags, const RemBuf *sub) {
+    uint32_t slen = sub ? (uint32_t)sub->len : 0u;
+    rb_u32(batch, op);
+    rb_u32(batch, flags);
+    rb_u32(batch, slen);
+    if (slen > 0u && sub && sub->data) {
+        rb_write(batch, sub->data, slen);
+    }
+}
+
+static void test_host_batch_rpc_dispatch(void) {
+    UmlVkQuotaConfig cfg = {
+        .quota_bytes = 64u * 1024u * 1024u,
+        .max_single_alloc_bytes = 16u * 1024u * 1024u,
+        .max_alloc_count = 1024u,
+        .max_handles = 1024u,
+    };
+    CHECK(uml_vk_quota_init(&g_quota, &cfg));
+
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 1024u));
+
+    RemBuf req, resp;
+    rb_init(&req, 512u);
+    rb_init(&resp, 512u);
+    uint32_t rflags = 0u;
+
+    /* 1. Empty batch succeeds cleanly */
+    rb_u32(&req, 0u);
+    pthread_mutex_lock(&s.lock);
+    VkResult vr = handle_rpc(&s, OP_BATCH_RPC, 0u, req.data, req.len, &resp, &rflags);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(vr == VK_SUCCESS);
+    CHECK(resp.len == 8u);
+    RemReader rr;
+    rr_init(&rr, resp.data, resp.len);
+    CHECK(rr_i32(&rr) == -1);
+    CHECK(rr_u32(&rr) == 0u);
+
+    /* 2. Reject count > VKREM_MAX_BATCH_OPS and oversized payload */
+    rb_reset(&req);
+    rb_reset(&resp);
+    rb_u32(&req, VKREM_MAX_BATCH_OPS + 1u);
+    pthread_mutex_lock(&s.lock);
+    vr = handle_rpc(&s, OP_BATCH_RPC, 0u, req.data, req.len, &resp, &rflags);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(vr == VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    /* 3. Nested OP_BATCH_RPC must be rejected at index 0 */
+    RemBuf inner;
+    rb_init(&inner, 32u);
+    rb_u32(&inner, 0u);
+    rb_reset(&req);
+    rb_reset(&resp);
+    rb_u32(&req, 1u);
+    append_batch_op(&req, OP_BATCH_RPC, 0u, &inner);
+    pthread_mutex_lock(&s.lock);
+    vr = handle_rpc(&s, OP_BATCH_RPC, 0u, req.data, req.len, &resp, &rflags);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(vr == VK_ERROR_FEATURE_NOT_PRESENT);
+    rr_init(&rr, resp.data, resp.len);
+    CHECK(rr_i32(&rr) == 0);
+    CHECK(rr_u32(&rr) == 1u);
+
+    /* 4. FIFO ordering + first_failed_index attribution on mid-batch failure */
+    RemBuf op0, op1, op2;
+    rb_init(&op0, 16u);
+    rb_init(&op1, 16u);
+    rb_init(&op2, 32u);
+    rb_u64(&op2, 999999ull); /* unknown dev_id -> OP_CREATE_BUFFER fails with VK_ERROR_DEVICE_LOST */
+    rb_u64(&op2, 256u);
+    rb_u32(&op2, 1u);
+    rb_u32(&op2, 0u);
+
+    rb_reset(&req);
+    rb_reset(&resp);
+    rb_u32(&req, 4u);
+    append_batch_op(&req, OP_ENUMERATE_INSTANCE_VERSION, 0u, &op0);
+    append_batch_op(&req, OP_ENUMERATE_INSTANCE_VERSION, 0u, &op1);
+    append_batch_op(&req, OP_CREATE_BUFFER, 0u, &op2);
+    append_batch_op(&req, OP_ENUMERATE_INSTANCE_VERSION, 0u, &op0); /* must not execute */
+
+    pthread_mutex_lock(&s.lock);
+    vr = handle_rpc(&s, OP_BATCH_RPC, 0u, req.data, req.len, &resp, &rflags);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(vr == VK_ERROR_DEVICE_LOST);
+    rr_init(&rr, resp.data, resp.len);
+    CHECK(rr_i32(&rr) == 2);
+    CHECK(rr_u32(&rr) == 3u);
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        int32_t svr = rr_i32(&rr);
+        (void)rr_u32(&rr);
+        uint32_t slen = rr_u32(&rr);
+        (void)rr_view(&rr, slen);
+        if (i < 2u) CHECK(svr == VK_SUCCESS);
+        else CHECK(svr == VK_ERROR_DEVICE_LOST);
+    }
+    CHECK(!rr.err);
+
+    rb_free(&op0);
+    rb_free(&op1);
+    rb_free(&op2);
+    rb_free(&inner);
+    rb_free(&req);
+    rb_free(&resp);
+    uml_vk_ht_destroy(&s.ht);
+    pthread_mutex_destroy(&s.lock);
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_host_batch_rpc_dispatch\n");
+}
+
+static void send_retire_ack(int fd, uint64_t surface_id, uint32_t slot_idx, uint64_t generation, int sync_fd) {
+    VkCompRetireMsg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.magic = VKREM_COMP_RETIRE_MAGIC;
+    msg.version = VKREM_COMP_PROTO_VERSION;
+    msg.surface_id = surface_id;
+    msg.slot_idx = slot_idx;
+    msg.generation = generation;
+    msg.has_retire_fd = (sync_fd >= 0) ? 1u : 0u;
+
+    struct iovec iov = { &msg, sizeof(msg) };
+    uint8_t ctrl[CMSG_SPACE(sizeof(int))];
+    memset(ctrl, 0, sizeof(ctrl));
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    if (sync_fd >= 0) {
+        mh.msg_control = ctrl;
+        mh.msg_controllen = CMSG_SPACE(sizeof(int));
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&mh);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cmsg), &sync_fd, sizeof(int));
+    }
+    CHECK(sendmsg(fd, &mh, 0) == (ssize_t)sizeof(msg));
+}
+
+typedef struct {
+    CompSurface *surf;
+    atomic_bool  released;
+} InFlightReleaseCtx;
+
+typedef struct {
+    int peer_fd;
+    int fence_write_fd;
+    int fence_read_fd;
+} AsyncRetireTestCtx;
+
+static void *async_retire_and_signal_thread(void *arg) {
+    AsyncRetireTestCtx *ctx = (AsyncRetireTestCtx *)arg;
+    struct timespec t1 = { .tv_sec = 0, .tv_nsec = 5000000L }; /* 5ms */
+    nanosleep(&t1, NULL);
+    /* First wake poll() with an unrelated surface ACK (must NOT cause premature VK_NOT_READY). */
+    send_retire_ack(ctx->peer_fd, 999u, 0u, 1u, -1);
+    nanosleep(&t1, NULL);
+    /* Next deliver surface 42 slot 0 ACK carrying an unsignaled fence fd. */
+    send_retire_ack(ctx->peer_fd, 42u, 0u, 2u, ctx->fence_read_fd);
+    close(ctx->fence_read_fd);
+    ctx->fence_read_fd = -1;
+    struct timespec t2 = { .tv_sec = 0, .tv_nsec = 10000000L }; /* 10ms */
+    nanosleep(&t2, NULL);
+    /* Signal the GPU fence well inside the 50ms deadline. */
+    CHECK(write(ctx->fence_write_fd, "s", 1) == 1);
+    return NULL;
+}
+
+static void *release_in_flight_present_thread(void *arg) {
+    InFlightReleaseCtx *ctx = (InFlightReleaseCtx *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&g_comp_table.lock);
+    if (ctx->surf->in_flight_presents > 0u) {
+        ctx->surf->in_flight_presents--;
+        if (ctx->surf->in_flight_presents == 0u) {
+            atomic_store(&ctx->released, true);
+            pthread_cond_broadcast(&g_comp_table.slot_drain_cond);
+        }
+    }
+    pthread_mutex_unlock(&g_comp_table.lock);
+    return NULL;
+}
+
+static void test_host_composite_table_and_retire_state_machine(void) {
+    /* 1. Verify --composite-sock > 107 bytes is rejected cleanly */
+    char tok_path[] = "/tmp/uml-vk-tok-XXXXXX";
+    int tfd = mkstemp(tok_path);
+    CHECK(tfd >= 0);
+    const char *tok64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    CHECK(write(tfd, tok64, 64) == 64);
+    close(tfd);
+    char long_sock[120];
+    memset(long_sock, 'a', 108);
+    long_sock[108] = '\0';
+    char *argv_bad[] = {
+        "uml_vk_host", "--port", "45123", "--token-file", tok_path, "--composite-sock", long_sock
+    };
+    CHECK(uml_vk_daemon_main(7, argv_bad) == 2);
+    unlink(tok_path);
+
+    /* 2. HostCompositeTable lifecycle + generation bump + triple-buffer saturation + retire ACK */
+    UmlVkQuotaConfig cfg = {
+        .quota_bytes = 64u * 1024u * 1024u,
+        .max_single_alloc_bytes = 16u * 1024u * 1024u,
+        .max_alloc_count = 1024u,
+        .max_handles = 1024u,
+    };
+    CHECK(uml_vk_quota_init(&g_quota, &cfg));
+
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 1024u));
+
+    HostDevice *hd1 = (HostDevice *)calloc(1u, sizeof(HostDevice));
+    HostDevice *hd2 = (HostDevice *)calloc(1u, sizeof(HostDevice));
+    CHECK(hd1 != NULL && hd2 != NULL);
+    hd1->id = uml_vk_ht_insert(&s.ht, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd1, hd1);
+    hd2->id = uml_vk_ht_insert(&s.ht, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd2, hd2);
+    CHECK(hd1->id != 0u && hd2->id != 0u);
+
+    RemBuf req, resp;
+    rb_init(&req, 256u);
+    rb_init(&resp, 256u);
+    uint32_t rflags = 0u;
+
+    /* Invalid edge (0 and > VKREM_COMP_MAX_EDGE) rejected */
+    rb_u64(&req, hd1->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_UPDATE);
+    rb_u32(&req, VKREM_COMP_MAX_EDGE + 1u); rb_u32(&req, 480u); rb_u32(&req, 37u);
+    rb_i32(&req, 3);
+    for (int k = 0; k < 8; ++k) rb_i32(&req, 0);
+    rb_u32(&req, 0u); rb_u32(&req, 1000u);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags) == VK_ERROR_INITIALIZATION_FAILED);
+    pthread_mutex_unlock(&s.lock);
+
+    /* Create surface_id=42 640x480 */
+    rb_reset(&req); rb_reset(&resp);
+    rb_u64(&req, hd1->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_UPDATE);
+    rb_u32(&req, 640u); rb_u32(&req, 480u); rb_u32(&req, 37u);
+    rb_i32(&req, 3);
+    for (int k = 0; k < 8; ++k) rb_i32(&req, k);
+    rb_u32(&req, 1u); rb_u32(&req, 1500u); /* alpha clamped to 1000 */
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    RemReader rr;
+    rr_init(&rr, resp.data, resp.len);
+    CHECK(rr_u64(&rr) == 1u);
+
+    /* Cross-device surface_id collision rejected */
+    rb_reset(&req); rb_reset(&resp);
+    rb_u64(&req, hd2->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_UPDATE);
+    rb_u32(&req, 640u); rb_u32(&req, 480u); rb_u32(&req, 37u);
+    rb_i32(&req, 3);
+    for (int k = 0; k < 8; ++k) rb_i32(&req, 0);
+    rb_u32(&req, 0u); rb_u32(&req, 1000u);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags) == VK_ERROR_UNKNOWN);
+    pthread_mutex_unlock(&s.lock);
+
+    /* Metadata-only update preserves generation=1; resize bumps generation->2 */
+    rb_reset(&req); rb_reset(&resp);
+    rb_u64(&req, hd1->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_UPDATE);
+    rb_u32(&req, 640u); rb_u32(&req, 480u); rb_u32(&req, 37u);
+    rb_i32(&req, 5);
+    for (int k = 0; k < 8; ++k) rb_i32(&req, 0);
+    rb_u32(&req, 0u); rb_u32(&req, 800u);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    rr_init(&rr, resp.data, resp.len);
+    CHECK(rr_u64(&rr) == 1u);
+
+    rb_reset(&req); rb_reset(&resp);
+    rb_u64(&req, hd1->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_UPDATE);
+    rb_u32(&req, 800u); rb_u32(&req, 600u); rb_u32(&req, 37u);
+    rb_i32(&req, 5);
+    for (int k = 0; k < 8; ++k) rb_i32(&req, 0);
+    rb_u32(&req, 0u); rb_u32(&req, 800u);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    rr_init(&rr, resp.data, resp.len);
+    CHECK(rr_u64(&rr) == 2u);
+
+    /* Slot state machine + socketpair retire ACK handling */
+    int sv[2] = { -1, -1 };
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pthread_mutex_lock(&g_comp_table.lock);
+    g_comp_table.sock_fd = sv[0];
+    g_comp_table.connected = true;
+    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, 42u, hd1->id, false);
+    CHECK(surf != NULL && surf->alpha_milli == 800u && surf->generation == 2u);
+    for (uint32_t i = 0u; i < VKREM_COMP_SLOTS_PER_SURFACE; ++i) {
+        uint32_t slot = comp_pick_slot_locked(&g_comp_table, surf);
+        CHECK(slot < VKREM_COMP_SLOTS_PER_SURFACE);
+        surf->slots[slot].generation = surf->generation;
+        atomic_store(&surf->slots[slot].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    }
+    /* All 3 slots in-flight -> saturation */
+    CHECK(comp_pick_slot_locked(&g_comp_table, surf) == UINT32_MAX);
+    pthread_mutex_unlock(&g_comp_table.lock);
+
+    /* Stale gen=1 ACK + valid gen=2 slot=1 ACK over SCM_RIGHTS */
+    int p_stale[2], p_valid[2];
+    CHECK(pipe(p_stale) == 0 && pipe(p_valid) == 0);
+    send_retire_ack(sv[1], 42u, 2u, 1u, p_stale[0]);
+    send_retire_ack(sv[1], 42u, 1u, 2u, p_valid[0]);
+    close(p_stale[0]); close(p_stale[1]);
+    close(p_valid[0]);
+
+    pthread_mutex_lock(&g_comp_table.lock);
+    /* A retire message can arrive before its GPU fence. A duplicate ACK without a
+     * descriptor must not release the buffer while the original fence is pending. */
+    send_retire_ack(sv[1], 42u, 1u, 2u, -1);
+    CHECK(comp_pick_slot_locked(&g_comp_table, surf) == UINT32_MAX);
+    CHECK(surf->slots[1].release_sync_fd >= 0);
+    CHECK(write(p_valid[1], "x", 1) == 1);
+    uint32_t picked = comp_pick_slot_locked(&g_comp_table, surf);
+    CHECK(picked == 1u);
+    close(p_valid[1]);
+    CHECK(surf->retired_mask_pending == (1u << 1));
+    CHECK(atomic_load(&surf->slots[1].state) == COMP_SLOT_RETIRED);
+    CHECK(surf->slots[1].release_sync_fd == -1);
+    CHECK(atomic_load(&surf->slots[2].state) == COMP_SLOT_PRESENTED_IN_FLIGHT);
+    /* Fragmented (partial-read) retire ACK on AF_UNIX SOCK_STREAM must reassemble cleanly */
+    pthread_mutex_unlock(&g_comp_table.lock);
+    VkCompRetireMsg split_msg = {
+        .magic = VKREM_COMP_RETIRE_MAGIC,
+        .version = VKREM_COMP_PROTO_VERSION,
+        .surface_id = 42u,
+        .slot_idx = 2u,
+        .has_retire_fd = 0u,
+        .generation = 2u,
+    };
+    const uint8_t *raw_split = (const uint8_t *)&split_msg;
+    CHECK(send(sv[1], raw_split, 10u, 0) == 10);
+    CHECK(send(sv[1], raw_split + 10u, sizeof(split_msg) - 10u, 0) == (ssize_t)(sizeof(split_msg) - 10u));
+    pthread_mutex_lock(&g_comp_table.lock);
+    comp_poll_retire_acks_locked(&g_comp_table);
+    CHECK(atomic_load(&surf->slots[2].state) == COMP_SLOT_RETIRED);
+    CHECK((surf->retired_mask_pending & (1u << 2)) != 0u);
+    /* Async multi-event poll loop: unrelated surface ACK at +5ms, then unsignaled fence ACK
+     * at +10ms, then fence signaled at +20ms -> comp_pick_slot_locked must pick slot 0 within
+     * the 50ms deadline instead of prematurely returning UINT32_MAX (VK_NOT_READY). */
+    atomic_store(&surf->slots[0].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    atomic_store(&surf->slots[1].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    atomic_store(&surf->slots[2].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    int p_async[2] = { -1, -1 };
+    CHECK(pipe(p_async) == 0);
+    AsyncRetireTestCtx actx = {
+        .peer_fd = sv[1],
+        .fence_write_fd = p_async[1],
+        .fence_read_fd = p_async[0],
+    };
+    pthread_t async_tid;
+    CHECK(pthread_create(&async_tid, NULL, async_retire_and_signal_thread, &actx) == 0);
+    CHECK(comp_pick_slot_locked(&g_comp_table, surf) == 0u);
+    CHECK(pthread_join(async_tid, NULL) == 0);
+    close(p_async[1]);
+    CHECK(surf->slots[0].release_sync_fd == -1);
+
+    /* Peer EOF while all 3 slots are in-flight must disconnect table so caller downgrades promptly */
+    atomic_store(&surf->slots[0].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    atomic_store(&surf->slots[1].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    atomic_store(&surf->slots[2].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    close(sv[1]);
+    sv[1] = -1;
+    CHECK(comp_pick_slot_locked(&g_comp_table, surf) == UINT32_MAX);
+    CHECK(!g_comp_table.connected);
+    CHECK(g_comp_table.sock_fd < 0);
+    comp_disconnect_locked(&g_comp_table);
+    pthread_mutex_unlock(&g_comp_table.lock);
+
+    /* Reconnect a live composite socketpair so OP_COMPOSITOR_SURFACE_CTRL DESTROY
+     * verifies that VKREM_COMP_FRAME_FLAG_DESTROY is sent to Android HostCompositor. */
+    int sv_destroy[2] = { -1, -1 };
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv_destroy) == 0);
+    pthread_mutex_lock(&g_comp_table.lock);
+    g_comp_table.sock_fd = sv_destroy[0];
+    g_comp_table.connected = true;
+    /* In-flight present drain guard: concurrent OP_COMPOSITOR_SURFACE_CTRL DESTROY must wait
+     * until in_flight_presents drops to 0 without deadlocking against s.lock -> g_comp_table.lock. */
+    surf->in_flight_presents = 1u;
+    pthread_mutex_unlock(&g_comp_table.lock);
+    InFlightReleaseCtx rctx = { .surf = surf, .released = false };
+    pthread_t releaser;
+    CHECK(pthread_create(&releaser, NULL, release_in_flight_present_thread, &rctx) == 0);
+
+    /* Destroy surface via OP_COMPOSITOR_SURFACE_CTRL */
+    rb_reset(&req); rb_reset(&resp);
+    rb_u64(&req, hd1->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_DESTROY);
+    for (int k = 0; k < 14; ++k) rb_u32(&req, 0u);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(atomic_load(&rctx.released) == true);
+    CHECK(pthread_join(releaser, NULL) == 0);
+
+    VkCompFrameMsg destroy_msg;
+    memset(&destroy_msg, 0, sizeof(destroy_msg));
+    CHECK(sock_recv_all(sv_destroy[1], &destroy_msg, sizeof(destroy_msg)));
+    CHECK(destroy_msg.magic == VKREM_COMP_MAGIC);
+    CHECK(destroy_msg.version == VKREM_COMP_PROTO_VERSION);
+    CHECK(destroy_msg.surface_id == 42u);
+    CHECK(destroy_msg.generation == 2u);
+    CHECK((destroy_msg.flags & VKREM_COMP_FRAME_FLAG_DESTROY) != 0u);
+    CHECK(destroy_msg.sync_fd_present == 0u);
+    CHECK(destroy_msg.ahb_sent == 0u);
+    pthread_mutex_lock(&g_comp_table.lock);
+    comp_disconnect_locked(&g_comp_table);
+    pthread_mutex_unlock(&g_comp_table.lock);
+    close(sv_destroy[1]);
+
+    rb_free(&req);
+    rb_free(&resp);
+    uml_vk_ht_destroy(&s.ht);
+    pthread_mutex_destroy(&s.lock);
+    free(hd1);
+    free(hd2);
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_host_composite_table_and_retire_state_machine\n");
+}
+
+typedef struct {
+    int count;
+    VkPipelineStageFlags src_stage[4];
+    VkPipelineStageFlags dst_stage[4];
+    VkImageMemoryBarrier img_barrier[4];
+    uint32_t img_count[4];
+} MockBarrierLog;
+
+static MockBarrierLog g_mock_barriers;
+static VkResult g_mock_end_cb_result = VK_SUCCESS;
+static VkResult g_mock_submit_result = VK_SUCCESS;
+static VkResult g_mock_wait_result = VK_SUCCESS;
+static VkResult g_mock_fence_status = VK_NOT_READY;
+static int g_mock_wait_calls = 0;
+static int g_mock_destroy_calls = 0;
+static bool g_mock_wait_before_destroy = false;
+static VkPipelineStageFlags g_mock_last_wait_stage = 0u;
+static int g_mock_ahb_marker = 1;
+
+static VkResult mock_reset_fences(VkDevice d, uint32_t c, const VkFence *f) {
+    (void)d; (void)c; (void)f; return VK_SUCCESS;
+}
+static VkResult mock_reset_cb(VkCommandBuffer cb, VkCommandBufferResetFlags fl) {
+    (void)cb; (void)fl; return VK_SUCCESS;
+}
+static VkResult mock_begin_cb(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+    (void)cb; (void)bi; return VK_SUCCESS;
+}
+static void mock_cmd_barrier(VkCommandBuffer cb,
+                             VkPipelineStageFlags src_stage,
+                             VkPipelineStageFlags dst_stage,
+                             VkDependencyFlags dep,
+                             uint32_t mem_cnt, const VkMemoryBarrier *mem_b,
+                             uint32_t buf_cnt, const VkBufferMemoryBarrier *buf_b,
+                             uint32_t img_cnt, const VkImageMemoryBarrier *img_b) {
+    (void)cb; (void)dep; (void)mem_cnt; (void)mem_b; (void)buf_cnt; (void)buf_b;
+    if (g_mock_barriers.count < 4) {
+        int idx = g_mock_barriers.count++;
+        g_mock_barriers.src_stage[idx] = src_stage;
+        g_mock_barriers.dst_stage[idx] = dst_stage;
+        g_mock_barriers.img_count[idx] = img_cnt;
+        if (img_cnt > 0u && img_b) {
+            g_mock_barriers.img_barrier[idx] = img_b[0];
+        }
+    }
+}
+static void mock_cmd_copy_image(VkCommandBuffer cb, VkImage s, VkImageLayout sl,
+                                VkImage d, VkImageLayout dl, uint32_t cnt, const VkImageCopy *r) {
+    (void)cb; (void)s; (void)sl; (void)d; (void)dl; (void)cnt; (void)r;
+}
+static VkResult mock_end_cb(VkCommandBuffer cb) {
+    (void)cb; return g_mock_end_cb_result;
+}
+static VkResult mock_queue_submit(VkQueue q, uint32_t cnt, const VkSubmitInfo *si, VkFence f) {
+    (void)q; (void)f;
+    if (cnt > 0u && si && si->waitSemaphoreCount > 0u && si->pWaitDstStageMask) {
+        g_mock_last_wait_stage = si->pWaitDstStageMask[0];
+    }
+    return g_mock_submit_result;
+}
+static VkResult mock_wait_fences(VkDevice d, uint32_t c, const VkFence *f, VkBool32 all, uint64_t t) {
+    (void)d; (void)c; (void)f; (void)all; (void)t;
+    g_mock_wait_calls++;
+    if (g_mock_destroy_calls == 0) g_mock_wait_before_destroy = true;
+    return g_mock_wait_result;
+}
+static VkResult mock_get_fence_status(VkDevice d, VkFence f) {
+    (void)d; (void)f; return g_mock_fence_status;
+}
+static void mock_destroy_pool(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) {
+    (void)d; (void)p; (void)a; g_mock_destroy_calls++;
+}
+static void mock_destroy_fence(VkDevice d, VkFence f, const VkAllocationCallbacks *a) {
+    (void)d; (void)f; (void)a; g_mock_destroy_calls++;
+}
+static void mock_destroy_image(VkDevice d, VkImage i, const VkAllocationCallbacks *a) {
+    (void)d; (void)i; (void)a; g_mock_destroy_calls++;
+}
+static void mock_free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    (void)d; (void)m; (void)a; g_mock_destroy_calls++;
+}
+
+typedef struct {
+    HostSession *s;
+    HostDevice *hd;
+    CompSurface *surf;
+    atomic_bool done;
+    uint32_t picked;
+} LockFreePollCtx;
+
+static void *lock_free_poller_thread(void *arg) {
+    LockFreePollCtx *ctx = (LockFreePollCtx *)arg;
+    pthread_mutex_lock(&ctx->s->lock);
+    pthread_mutex_lock(&g_comp_table.lock);
+    ctx->picked = comp_pick_slot_ex_locked(&g_comp_table, ctx->s, ctx->hd, ctx->surf, NULL);
+    pthread_mutex_unlock(&g_comp_table.lock);
+    pthread_mutex_unlock(&ctx->s->lock);
+    atomic_store(&ctx->done, true);
+    return NULL;
+}
+
+typedef struct {
+    HostSession *s;
+    HostDevice *hd;
+    CompSurface *surf;
+} DisconnectRaceCtx;
+
+static void *disconnect_during_poll_thread(void *arg) {
+    DisconnectRaceCtx *ctx = (DisconnectRaceCtx *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 8000000L }; /* 8ms */
+    nanosleep(&ts, NULL);
+    /* Acquire s->lock while poller is sleeping in poll() — MUST NOT block or deadlock! */
+    pthread_mutex_lock(&ctx->s->lock);
+    pthread_mutex_lock(&g_comp_table.lock);
+    comp_disconnect_locked(&g_comp_table);
+    comp_destroy_surface_slots(&g_comp_table, ctx->hd, ctx->surf);
+    pthread_mutex_unlock(&g_comp_table.lock);
+    pthread_mutex_unlock(&ctx->s->lock);
+    return NULL;
+}
+
+static void test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll(void) {
+    UmlVkQuotaConfig cfg = {
+        .quota_bytes = 64u * 1024u * 1024u,
+        .max_single_alloc_bytes = 16u * 1024u * 1024u,
+        .max_alloc_count = 1024u,
+        .max_handles = 1024u,
+    };
+    CHECK(uml_vk_quota_init(&g_quota, &cfg));
+
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 1024u));
+
+    HostDevice *hd = (HostDevice *)calloc(1u, sizeof(HostDevice));
+    HostQueue *hq = (HostQueue *)calloc(1u, sizeof(HostQueue));
+    CHECK(hd != NULL && hq != NULL);
+    pthread_cond_init(&hd->drain_cond, NULL);
+    pthread_mutex_init(&hq->queue_lock, NULL);
+    hd->composite_enabled = true;
+    hd->has_external_fence_fd = false;
+    hd->dev = (VkDevice)(uintptr_t)0xD001u;
+    hd->fn.vkResetFences = mock_reset_fences;
+    hd->fn.vkResetCommandBuffer = mock_reset_cb;
+    hd->fn.vkBeginCommandBuffer = mock_begin_cb;
+    hd->fn.vkCmdPipelineBarrier = mock_cmd_barrier;
+    hd->fn.vkCmdCopyImage = mock_cmd_copy_image;
+    hd->fn.vkEndCommandBuffer = mock_end_cb;
+    hd->fn.vkQueueSubmit = mock_queue_submit;
+    hd->fn.vkWaitForFences = mock_wait_fences;
+    hd->fn.vkGetFenceStatus = mock_get_fence_status;
+    hd->id = uml_vk_ht_insert(&s.ht, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd, hd);
+    hq->queue = (VkQueue)(uintptr_t)0xF101u;
+    hq->family = 2u;
+    uint64_t qid = uml_vk_ht_insert(&s.ht, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)hq, hq);
+
+    CompImageMeta *meta = (CompImageMeta *)calloc(1u, sizeof(CompImageMeta));
+    CHECK(meta != NULL);
+    meta->width = 64u;
+    meta->height = 64u;
+    meta->format = VK_FORMAT_R8G8B8A8_UNORM;
+    meta->bound = true;
+    uint64_t img_id = uml_vk_ht_insert(&s.ht, UML_VK_HT_IMAGE, hd->id, (uint64_t)(uintptr_t)0xA001u, meta);
+    uint64_t sem_id = uml_vk_ht_insert(&s.ht, UML_VK_HT_SEMAPHORE, hd->id, (uint64_t)(uintptr_t)0xB001u, NULL);
+
+    /* 1. Verify narrowed barrier stages, split dst acquire barrier, and foreign_owned timing */
+    CompSlot sl;
+    memset(&sl, 0, sizeof(sl));
+    sl.release_sync_fd = -1;
+    sl.vk_image = (VkImage)(uintptr_t)0xC001u;
+    sl.cmd = (VkCommandBuffer)(uintptr_t)0xE001u;
+    sl.blit_fence = (VkFence)(uintptr_t)0xF001u;
+    sl.ahb = &g_mock_ahb_marker;
+    sl.width = 64u;
+    sl.height = 64u;
+    sl.pool_family = 2u;
+    sl.generation = 1u;
+    sl.foreign_owned = false;
+
+    memset(&g_mock_barriers, 0, sizeof(g_mock_barriers));
+    g_mock_end_cb_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    CHECK(comp_record_and_copy(hd, &sl, 2u, (VkImage)(uintptr_t)0xA001u, 64u, 64u) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(sl.foreign_owned == false);
+    CHECK(g_mock_barriers.count == 3);
+    CHECK(g_mock_barriers.src_stage[0] == (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT));
+    CHECK(g_mock_barriers.dst_stage[0] == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(g_mock_barriers.img_barrier[0].srcAccessMask == (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                                           VK_ACCESS_TRANSFER_WRITE_BIT |
+                                                           VK_ACCESS_SHADER_WRITE_BIT));
+    CHECK(g_mock_barriers.img_barrier[0].dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
+    CHECK(g_mock_barriers.src_stage[1] == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    CHECK(g_mock_barriers.dst_stage[1] == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(g_mock_barriers.img_barrier[1].srcAccessMask == 0u);
+    CHECK(g_mock_barriers.img_barrier[1].dstAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+    CHECK(g_mock_barriers.img_barrier[1].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+    CHECK(g_mock_barriers.img_barrier[1].newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    CHECK(g_mock_barriers.src_stage[2] == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(g_mock_barriers.dst_stage[2] == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    CHECK(g_mock_barriers.img_barrier[2].dstAccessMask == 0u);
+    CHECK(g_mock_barriers.img_barrier[2].newLayout == VK_IMAGE_LAYOUT_GENERAL);
+    CHECK(g_mock_barriers.img_barrier[2].srcQueueFamilyIndex == 2u);
+    CHECK(g_mock_barriers.img_barrier[2].dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT);
+
+    /* 2. Verify pWaitDstStageMask == TRANSFER_BIT, failed submit keeps foreign_owned=false,
+     *    and VK_TIMEOUT keeps slot COMP_SLOT_RENDERING with fence_pending=true. */
+    int sv[2] = { -1, -1 };
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pthread_mutex_lock(&g_comp_table.lock);
+    g_comp_table.sock_fd = sv[0];
+    g_comp_table.connected = true;
+    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, 77u, hd->id, true);
+    CHECK(surf != NULL);
+    surf->width = 64u;
+    surf->height = 64u;
+    surf->format = (uint32_t)VK_FORMAT_R8G8B8A8_UNORM;
+    surf->slots[0] = sl;
+    surf->slots[0].generation = surf->generation;
+    atomic_init(&surf->slots[0].state, COMP_SLOT_FREE);
+    surf->slots[1].release_sync_fd = -1;
+    atomic_init(&surf->slots[1].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    surf->slots[2].release_sync_fd = -1;
+    atomic_init(&surf->slots[2].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    pthread_mutex_unlock(&g_comp_table.lock);
+
+    RemBuf req, resp;
+    rb_init(&req, 128u);
+    rb_init(&resp, 128u);
+    rb_u64(&req, hd->id); rb_u64(&req, qid); rb_u64(&req, 77u); rb_u64(&req, img_id);
+    rb_u32(&req, 0u); rb_u32(&req, 1u); rb_u64(&req, sem_id);
+    uint32_t rflags = 0u, retired = 0u;
+
+    g_mock_end_cb_result = VK_SUCCESS;
+    g_mock_submit_result = VK_ERROR_DEVICE_LOST;
+    g_mock_last_wait_stage = 0u;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc_ex(&s, OP_QUEUE_PRESENT_COMPOSITE, 0u, req.data, req.len, &resp, &rflags, &retired) == VK_ERROR_DEVICE_LOST);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_mock_last_wait_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+    CHECK(surf->slots[0].foreign_owned == false);
+    CHECK(surf->slots[0].fence_pending == false);
+
+    g_mock_submit_result = VK_SUCCESS;
+    g_mock_wait_result = VK_TIMEOUT;
+    g_mock_fence_status = VK_NOT_READY;
+    rb_reset(&resp);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc_ex(&s, OP_QUEUE_PRESENT_COMPOSITE, 0u, req.data, req.len, &resp, &rflags, &retired) == VK_TIMEOUT);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(surf->slots[0].foreign_owned == true);
+    CHECK(surf->slots[0].fence_pending == true);
+    CHECK(atomic_load(&surf->slots[0].state) == COMP_SLOT_RENDERING);
+    CHECK((rflags & VKREM_RESP_FLAG_SEMAPHORES_CONSUMED) != 0u);
+
+    /* Pending fence still NOT_READY -> cannot reclaim yet */
+    pthread_mutex_lock(&g_comp_table.lock);
+    comp_reclaim_pending_fences_locked(hd, surf);
+    CHECK(atomic_load(&surf->slots[0].state) == COMP_SLOT_RENDERING);
+
+    /* Verify fence_pending poll timeout cap (<= 5ms per iteration) */
+    g_mock_fence_status = VK_NOT_READY;
+    int64_t t0 = comp_monotonic_ms();
+    CHECK(comp_pick_slot_ex_locked(&g_comp_table, NULL, hd, surf, NULL) == UINT32_MAX);
+    int64_t elapsed_ms = comp_monotonic_ms() - t0;
+    CHECK(elapsed_ms >= 40 && elapsed_ms < 250);
+
+    /* Verify comp_release_slot_resources waits on fence_pending BEFORE destroying resources,
+     * and detaches instead of destroying if vkWaitForFences keeps returning VK_TIMEOUT. */
+    hd->fn.vkDestroyCommandPool = mock_destroy_pool;
+    hd->fn.vkDestroyFence = mock_destroy_fence;
+    hd->fn.vkDestroyImage = mock_destroy_image;
+    hd->fn.vkFreeMemory = mock_free_memory;
+    CompSlot hung_sl;
+    memset(&hung_sl, 0, sizeof(hung_sl));
+    hung_sl.release_sync_fd = -1;
+    hung_sl.pool = (VkCommandPool)(uintptr_t)0x1111u;
+    hung_sl.blit_fence = (VkFence)(uintptr_t)0x2222u;
+    hung_sl.vk_image = (VkImage)(uintptr_t)0x3333u;
+    hung_sl.vk_mem = (VkDeviceMemory)(uintptr_t)0x4444u;
+    hung_sl.fence_pending = true;
+    g_mock_wait_result = VK_TIMEOUT;
+    g_mock_wait_calls = 0;
+    g_mock_destroy_calls = 0;
+    comp_release_slot_resources(&g_comp_table, hd, &hung_sl);
+    CHECK(g_mock_wait_calls == 1 && g_mock_destroy_calls == 0);
+    CHECK(hung_sl.pool == VK_NULL_HANDLE && hung_sl.vk_image == VK_NULL_HANDLE);
+
+    CompSlot sig_sl;
+    memset(&sig_sl, 0, sizeof(sig_sl));
+    sig_sl.release_sync_fd = -1;
+    sig_sl.pool = (VkCommandPool)(uintptr_t)0x1112u;
+    sig_sl.blit_fence = (VkFence)(uintptr_t)0x2223u;
+    sig_sl.vk_image = (VkImage)(uintptr_t)0x3334u;
+    sig_sl.vk_mem = (VkDeviceMemory)(uintptr_t)0x4445u;
+    sig_sl.fence_pending = true;
+    g_mock_wait_result = VK_SUCCESS;
+    g_mock_wait_calls = 0;
+    g_mock_destroy_calls = 0;
+    g_mock_wait_before_destroy = false;
+    comp_release_slot_resources(&g_comp_table, hd, &sig_sl);
+    CHECK(g_mock_wait_calls == 1 && g_mock_wait_before_destroy && g_mock_destroy_calls == 4);
+
+    /* Clear destroy hooks for the rest of the test */
+    hd->fn.vkDestroyCommandPool = NULL;
+    hd->fn.vkDestroyFence = NULL;
+    hd->fn.vkDestroyImage = NULL;
+    hd->fn.vkFreeMemory = NULL;
+
+    /* Verify monotonic surface generation across destroy+recreate (never reuses 1u) */
+    uint64_t gen_before = surf->generation;
+    comp_destroy_surface_slots(&g_comp_table, hd, surf);
+    CompSurface *recreated = comp_find_or_alloc_surface_locked(&g_comp_table, 77u, hd->id, true);
+    CHECK(recreated != NULL && recreated->generation > gen_before);
+    surf = recreated;
+    surf->width = 64u;
+    surf->height = 64u;
+    surf->format = (uint32_t)VK_FORMAT_R8G8B8A8_UNORM;
+    surf->slots[0] = sl;
+    surf->slots[0].generation = surf->generation;
+    surf->slots[0].fence_pending = true;
+    atomic_init(&surf->slots[0].state, COMP_SLOT_RENDERING);
+    surf->slots[1].release_sync_fd = -1;
+    atomic_init(&surf->slots[1].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    surf->slots[2].release_sync_fd = -1;
+    atomic_init(&surf->slots[2].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+
+    /* Verify pool_family mismatch triggers reallocation path cleanly (fails safely with no AHB loader) */
+    surf->slots[0].pool_family = 99u;
+    surf->slots[0].fence_pending = false;
+    atomic_store(&surf->slots[0].state, COMP_SLOT_FREE);
+    pthread_mutex_unlock(&g_comp_table.lock);
+    rb_reset(&resp);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc_ex(&s, OP_QUEUE_PRESENT_COMPOSITE, 0u, req.data, req.len, &resp, &rflags, &retired) == VK_ERROR_FEATURE_NOT_PRESENT);
+    pthread_mutex_unlock(&s.lock);
+    pthread_mutex_lock(&g_comp_table.lock);
+    CHECK(surf->slots[0].vk_image == VK_NULL_HANDLE);
+    surf->slots[0] = sl;
+    surf->slots[0].generation = surf->generation;
+    surf->slots[0].fence_pending = true;
+    atomic_store(&surf->slots[0].state, COMP_SLOT_RENDERING);
+
+    /* Fence signals -> reclaimed safely to FREE */
+    g_mock_fence_status = VK_SUCCESS;
+    comp_reclaim_pending_fences_locked(hd, surf);
+    CHECK(atomic_load(&surf->slots[0].state) == COMP_SLOT_FREE);
+    CHECK(surf->slots[0].fence_pending == false);
+
+    /* 3. POLLNVAL on release_sync_fd must NOT leak the slot forever */
+    int tmp_p[2];
+    CHECK(pipe(tmp_p) == 0);
+    int closed_fd = tmp_p[0];
+    close(tmp_p[0]);
+    close(tmp_p[1]);
+    surf->slots[0].release_sync_fd = closed_fd;
+    atomic_store(&surf->slots[0].state, COMP_SLOT_RETIRED);
+    surf->next_slot = 0u;
+    CHECK(comp_ready_slot_locked(surf) == 0u);
+    CHECK(surf->slots[0].release_sync_fd == -1);
+
+    /* 4. POLLERR on release_sync_fd (via shutdown/error or closed socketpair peer? On Linux
+     *    a newly-created unconnected AF_UNIX socketpair? Using a pipe with O_RDONLY...
+     *    Actually verify POLLNVAL already reclaimed cleanly; also verify unconnected socket
+     *    or zeroed pipe won't stay stuck when POLLERR/POLLHUP occurs). */
+    int err_sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, err_sv) == 0);
+    CHECK(shutdown(err_sv[0], SHUT_RDWR) == 0);
+    struct pollfd ep = { .fd = err_sv[0], .events = POLLIN, .revents = 0 };
+    CHECK(poll(&ep, 1u, 0) == 1);
+    if (ep.revents & (POLLIN | POLLERR | POLLNVAL)) {
+        surf->slots[0].release_sync_fd = err_sv[0];
+        atomic_store(&surf->slots[0].state, COMP_SLOT_RETIRED);
+        surf->next_slot = 0u;
+        CHECK(comp_ready_slot_locked(surf) == 0u);
+        CHECK(surf->slots[0].release_sync_fd == -1);
+    } else {
+        close(err_sv[0]);
+    }
+    close(err_sv[1]);
+
+    /* 5. Concurrent lock-free poll() + comp_disconnect_locked + comp_destroy_surface_slots */
+    atomic_store(&surf->slots[0].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    atomic_store(&surf->slots[1].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    atomic_store(&surf->slots[2].state, COMP_SLOT_PRESENTED_IN_FLIGHT);
+    pthread_mutex_unlock(&g_comp_table.lock);
+
+    LockFreePollCtx pctx = { .s = &s, .hd = hd, .surf = surf, .done = false, .picked = 0u };
+    DisconnectRaceCtx dctx = { .s = &s, .hd = hd, .surf = surf };
+    pthread_t ptid, dtid;
+    CHECK(pthread_create(&ptid, NULL, lock_free_poller_thread, &pctx) == 0);
+    CHECK(pthread_create(&dtid, NULL, disconnect_during_poll_thread, &dctx) == 0);
+    CHECK(pthread_join(dtid, NULL) == 0);
+    CHECK(pthread_join(ptid, NULL) == 0);
+    CHECK(atomic_load(&pctx.done) == true);
+    CHECK(pctx.picked == UINT32_MAX);
+    CHECK(!g_comp_table.connected);
+    CHECK(g_comp_table.sock_fd == -1);
+    CHECK(g_comp_table.sock_pollers == 0u);
+    CHECK(g_comp_table.pending_close_fd == -1);
+    close(sv[1]);
+
+    /* Clear mock pointers before freeing hd */
+    rb_free(&req);
+    rb_free(&resp);
+    free(meta);
+    uml_vk_ht_destroy(&s.ht);
+    pthread_mutex_destroy(&hq->queue_lock);
+    pthread_cond_destroy(&hd->drain_cond);
+    pthread_mutex_destroy(&s.lock);
+    free(hq);
+    free(hd);
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll\n");
+}
+
 int main(void) {
     test_quota_basic_and_boundaries();
     test_quota_overflow_single_count_handles_and_clamp();
@@ -564,6 +1416,9 @@ int main(void) {
     test_proto_buffers_overflow_and_ct_eq();
     test_probe_classification();
     test_spirv_pack_fragment_inputs();
+    test_host_batch_rpc_dispatch();
+    test_host_composite_table_and_retire_state_machine();
+    test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll();
 
     if (g_failures != 0) {
         fprintf(stderr, "UNIT TESTS FAILED: %d failure(s)\n", g_failures);

@@ -43,6 +43,8 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private final RfbDisplaySession rfbFallback;
     private final ShmChannelFactory shmChannelFactory;
     private final BooleanSupplier preferShmSupplier;
+    private final RfbDisplayChannel.StreamConnector layersConnector;
+    private final String layersToken;
 
     private final Set<StateListener> states = new CopyOnWriteArraySet<>();
     private final Set<FrameListener> frames = new CopyOnWriteArraySet<>();
@@ -53,6 +55,10 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private final AtomicLong acceptedInputs = new AtomicLong();
     private volatile ActiveTransport activeTransport = ActiveTransport.NONE;
     private volatile UmlShmDisplayChannel activeShm;
+    private volatile UmlShmDisplayChannel.LayersClient activeLayersClient;
+    private volatile Thread layersConnectThread;
+    private volatile long layersGeneration;
+    private volatile HostCompositorBridge hostCompositorBridge;
     private volatile FrameData latestFrame;
     private volatile long shmDimensions;
     private volatile String expectedGeneration;
@@ -61,6 +67,13 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private volatile int lastSharedUnmapErrno;
     private volatile boolean shmFallbackTriggered;
     private volatile String lastFallbackReason;
+    private final boolean requireShm;
+    private final HostCompositePolicy.SessionState compositePolicyState =
+            new HostCompositePolicy.SessionState(
+                    new HostCompositePolicy.Decision(
+                            HostCompositePolicy.PresentationTier.FALLBACK_ZRLE,
+                            HostCompositePolicy.ReasonCode.HOST_COMPOSITE_DISABLED,
+                            "display session initialized"));
 
     public UmlDisplaySession(
             RfbDisplayChannel.StreamConnector connector,
@@ -68,6 +81,16 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             Supplier<BridgeClient> control,
             UmlShmDisplayChannel.ShmRegionMapper shmRegionMapper,
             BooleanSupplier preferShmSupplier) {
+        this(connector, token, control, shmRegionMapper, preferShmSupplier, false);
+    }
+
+    UmlDisplaySession(
+            RfbDisplayChannel.StreamConnector connector,
+            String token,
+            Supplier<BridgeClient> control,
+            UmlShmDisplayChannel.ShmRegionMapper shmRegionMapper,
+            BooleanSupplier preferShmSupplier,
+            boolean requireShm) {
         this(
                 // UML display uses TCP loopback (listen backlog), not QEMU's single-FD virtio-serial,
                 // so a 350 ms virtio settle sleep adds pure resize latency without preventing races.
@@ -75,22 +98,53 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
                 shmRegionMapper != null
                         ? gen -> new UmlShmDisplayChannel(connector, shmRegionMapper, token, gen)
                         : null,
-                preferShmSupplier);
+                preferShmSupplier,
+                requireShm,
+                connector,
+                token);
     }
 
     UmlDisplaySession(
             RfbDisplaySession rfbFallback,
             ShmChannelFactory shmChannelFactory,
             BooleanSupplier preferShmSupplier) {
+        this(rfbFallback, shmChannelFactory, preferShmSupplier, false, null, null);
+    }
+
+    UmlDisplaySession(
+            RfbDisplaySession rfbFallback,
+            ShmChannelFactory shmChannelFactory,
+            BooleanSupplier preferShmSupplier,
+            boolean requireShm) {
+        this(rfbFallback, shmChannelFactory, preferShmSupplier, requireShm, null, null);
+    }
+
+    UmlDisplaySession(
+            RfbDisplaySession rfbFallback,
+            ShmChannelFactory shmChannelFactory,
+            BooleanSupplier preferShmSupplier,
+            boolean requireShm,
+            RfbDisplayChannel.StreamConnector layersConnector,
+            String layersToken) {
         this.rfbFallback = Objects.requireNonNull(rfbFallback, "rfbFallback");
         this.shmChannelFactory = shmChannelFactory;
         this.preferShmSupplier = preferShmSupplier != null ? preferShmSupplier : () -> false;
+        this.requireShm = requireShm;
+        this.layersConnector = layersConnector;
+        this.layersToken = layersToken;
 
         this.rfbFallback.addStateListener((state, detail) -> {
             if (closed || activeTransport != ActiveTransport.RFB) {
                 return;
             }
             message = detail;
+            if (state == ConnectionState.CONNECTED) {
+                synchronized (UmlDisplaySession.this) {
+                    if (!closed && activeTransport == ActiveTransport.RFB && isConnected()) {
+                        connectLayersClientIfEligibleLocked();
+                    }
+                }
+            }
             notifyStateListeners(state, detail);
         });
         this.rfbFallback.registerFrameListener(frame -> {
@@ -156,7 +210,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         if (closed) {
             return false;
         }
-        boolean wantShm = shmChannelFactory != null && preferShmSupplier.getAsBoolean();
+        boolean wantShm = shmChannelFactory != null && (requireShm || preferShmSupplier.getAsBoolean());
         if (!force && isConnected()) {
             if ((wantShm && activeTransport == ActiveTransport.SHM)
                     || (activeTransport == ActiveTransport.RFB && (!wantShm || shmFallbackTriggered))) {
@@ -169,14 +223,37 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
 
         if (wantShm) {
             if (connectShmLocked(capabilities)) {
+                connectLayersClientIfEligibleLocked();
                 return true;
             }
-            shmFallbackTriggered = true;
+            shmFallbackTriggered = !requireShm;
             lastFallbackReason = message;
         } else {
             closeActiveShmLocked();
         }
-        return connectRfbLocked(capabilities, true);
+        if (requireShm) {
+            return rejectDisplayWithoutShmLocked();
+        }
+        boolean rfbOk = connectRfbLocked(capabilities, true);
+        if (rfbOk) {
+            connectLayersClientIfEligibleLocked();
+        }
+        return rfbOk;
+    }
+
+    private boolean rejectDisplayWithoutShmLocked() {
+        closeActiveShmLocked();
+        latestFrame = null;
+        shmDimensions = 0L;
+        activeTransport = ActiveTransport.NONE;
+        message = "本机共享内存图形不可用；不会回退到 RFB，请返回终端";
+        compositePolicyState.update(
+                new HostCompositePolicy.Decision(
+                        HostCompositePolicy.PresentationTier.FALLBACK_SHM,
+                        HostCompositePolicy.ReasonCode.SHM_UNAVAILABLE,
+                        message));
+        notifyStateListeners(ConnectionState.ERROR, message);
+        return false;
     }
 
     private boolean connectShmLocked(RfbDisplayChannel.InputCapabilities capabilities) {
@@ -232,6 +309,14 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         activeTransport = ActiveTransport.SHM;
         if (candidate.connect()) {
             message = candidate.statusMessage();
+            if (compositePolicyState.current().tier()
+                    != HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE) {
+                compositePolicyState.update(
+                        new HostCompositePolicy.Decision(
+                                HostCompositePolicy.PresentationTier.FALLBACK_SHM,
+                                HostCompositePolicy.ReasonCode.SHM_ACTIVE,
+                                message));
+            }
             if (connectedNotified.compareAndSet(false, true)) {
                 notifyStateListeners(ConnectionState.CONNECTED, message);
             }
@@ -249,9 +334,13 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         if (closed || activeShm != failed) {
             return;
         }
-        shmFallbackTriggered = true;
+        shmFallbackTriggered = !requireShm;
         lastFallbackReason = detail;
-        connectRfbLocked(capabilities, true);
+        if (requireShm) {
+            rejectDisplayWithoutShmLocked();
+        } else {
+            connectRfbLocked(capabilities, true);
+        }
     }
 
     private boolean connectRfbLocked(RfbDisplayChannel.InputCapabilities capabilities, boolean force) {
@@ -260,6 +349,11 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         activeTransport = ActiveTransport.RFB;
         boolean ok = rfbFallback.connect(capabilities, force, expectedGeneration);
         message = rfbFallback.message();
+        compositePolicyState.update(
+                new HostCompositePolicy.Decision(
+                        HostCompositePolicy.PresentationTier.FALLBACK_ZRLE,
+                        HostCompositePolicy.ReasonCode.ZRLE_FALLBACK,
+                        message));
         notifyStateListeners(rfbFallback.state(), message);
         return ok;
     }
@@ -340,6 +434,36 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
 
     public String lastFallbackReason() {
         return lastFallbackReason;
+    }
+
+    public boolean isRequireShm() {
+        return requireShm;
+    }
+
+    public HostCompositePolicy.Decision presentationPolicyDecision() {
+        return compositePolicyState.current();
+    }
+
+    public HostCompositePolicy.ReasonCode presentationReasonCode() {
+        return compositePolicyState.current().reasonCode();
+    }
+
+    public void updatePresentationPolicy(HostCompositePolicy.Decision decision) {
+        if (decision != null) {
+            compositePolicyState.update(decision);
+        }
+    }
+
+    public HostCompositePolicy.Decision downgradeHostComposite(HostCompositePolicy.ReasonCode reason) {
+        // A second compositor error is not evidence that the independent SHM transport failed.
+        if (compositePolicyState.current().tier() != HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE) {
+            return compositePolicyState.current();
+        }
+        boolean preferShm = shmChannelFactory != null && (requireShm || preferShmSupplier.getAsBoolean());
+        boolean shmUp = isShmActive();
+        HostCompositePolicy.Decision next = compositePolicyState.downgrade(reason, preferShm, shmUp);
+        lastFallbackReason = next.diagnosticDetail();
+        return next;
     }
 
     public int lastSharedUnmapErrno() {
@@ -513,6 +637,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     @Override
     public void close() {
         UmlShmDisplayChannel shmToClose;
+        UmlShmDisplayChannel.LayersClient layersToClose;
         synchronized (this) {
             if (closed) {
                 return;
@@ -520,6 +645,14 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             closed = true;
             shmToClose = activeShm;
             activeShm = null;
+            layersToClose = activeLayersClient;
+            layersGeneration++;
+            activeLayersClient = null;
+            Thread connectThread = layersConnectThread;
+            layersConnectThread = null;
+            if (connectThread != null) {
+                connectThread.interrupt();
+            }
             shmDimensions = 0L;
             activeTransport = ActiveTransport.NONE;
             latestFrame = null;
@@ -533,12 +666,144 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         }
         // Close outside monitor so reader EOF callbacks invoking onShmStreamFailure()
         // see closed == true without waiting on this lock (prevents 500 ms join stall).
+        if (layersToClose != null) {
+            layersToClose.close();
+        }
         if (shmToClose != null) {
             logShmBenchmark(shmToClose);
             shmToClose.close();
             lastSharedUnmapErrno = shmToClose.statistics().sharedUnmapErrno();
         }
         rfbFallback.close();
+    }
+
+    public void setHostCompositorBridge(HostCompositorBridge bridge) {
+        UmlShmDisplayChannel.LayersClient toClose = null;
+        synchronized (this) {
+            HostCompositorBridge previous = this.hostCompositorBridge;
+            this.hostCompositorBridge = bridge;
+            if (previous != bridge) {
+                if (previous != null) {
+                    previous.setFirstCompositeListener(null);
+                    previous.setErrorListener(null);
+                    downgradeHostComposite(HostCompositePolicy.ReasonCode.HOST_COMPOSITE_SOCKET_DISCONNECTED);
+                }
+                if (bridge != null) {
+                    // Socket bind alone proves neither peer authentication nor an EGL swap.
+                    bridge.setFirstCompositeListener(() -> {
+                        synchronized (UmlDisplaySession.this) {
+                            if (!closed && hostCompositorBridge == bridge) {
+                                compositePolicyState.update(new HostCompositePolicy.Decision(
+                                        HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE,
+                                        HostCompositePolicy.ReasonCode.HOST_COMPOSITE_ACTIVE,
+                                        "Presented authenticated AHB frame"));
+                            }
+                        }
+                    });
+                    bridge.setErrorListener(reason -> {
+                        synchronized (UmlDisplaySession.this) {
+                            if (!closed && hostCompositorBridge == bridge) downgradeHostComposite(reason);
+                        }
+                    });
+                }
+            }
+            if (bridge == null || (previous != null && previous != bridge)) {
+                layersGeneration++;
+                toClose = activeLayersClient;
+                activeLayersClient = null;
+                Thread connectThread = layersConnectThread;
+                layersConnectThread = null;
+                if (connectThread != null) {
+                    connectThread.interrupt();
+                }
+            }
+        }
+        if (toClose != null) {
+            toClose.close();
+        }
+        if (bridge != null) {
+            synchronized (this) {
+                if (this.hostCompositorBridge == bridge && !closed && isConnected()) {
+                    connectLayersClientIfEligibleLocked();
+                }
+            }
+        }
+    }
+
+    public HostCompositorBridge hostCompositorBridge() {
+        return hostCompositorBridge;
+    }
+
+    public void onSceneLayersUpdated(UmlShmDisplayChannel.SceneLayersFrame frame) {
+        applySceneLayers(hostCompositorBridge, layersGeneration, frame);
+    }
+
+    private void applySceneLayers(HostCompositorBridge bridge, long generation,
+            UmlShmDisplayChannel.SceneLayersFrame frame) {
+        if (closed || bridge == null || frame == null || generation != layersGeneration
+                || hostCompositorBridge != bridge) {
+            return;
+        }
+        java.util.List<HostCompositorBridge.SceneLayer> mapped =
+                new java.util.ArrayList<>(frame.layers().size());
+        for (UmlShmDisplayChannel.LayerMetadata m : frame.layers()) {
+            mapped.add(new HostCompositorBridge.SceneLayer(
+                    m.surfaceId(),
+                    m.zOrder(),
+                    m.x(),
+                    m.y(),
+                    m.width(),
+                    m.height(),
+                    m.cropX(),
+                    m.cropY(),
+                    m.cropWidth(),
+                    m.cropHeight(),
+                    m.transform(),
+                    m.alpha(),
+                    m.visible()));
+        }
+        if (!closed && layersGeneration == generation && hostCompositorBridge == bridge) {
+            bridge.applySceneLayers(mapped);
+        }
+    }
+
+    private void connectLayersClientIfEligibleLocked() {
+        if (closed || activeLayersClient != null || layersConnectThread != null
+                || hostCompositorBridge == null
+                || layersConnector == null || layersToken == null) {
+            return;
+        }
+        final RfbDisplayChannel.StreamConnector connector = layersConnector;
+        final String token = layersToken;
+        final HostCompositorBridge targetBridge = hostCompositorBridge;
+        final long generation = ++layersGeneration;
+        final UmlShmDisplayChannel.LayersClient client;
+        try {
+            client = new UmlShmDisplayChannel.LayersClient(
+                    connector, token, frame -> applySceneLayers(targetBridge, generation, frame));
+        } catch (IllegalArgumentException invalidOptionalChannel) {
+            return;
+        }
+        activeLayersClient = client;
+        // Connect asynchronously off synchronized(this) so an optional ORCHESTELLA/LAYERS 1
+        // peer can never stall or deadlock the primary SHM/RFB display session.
+        Thread t = new Thread(() -> {
+            boolean connected = false;
+            try {
+                connected = client.connect();
+            } finally {
+                synchronized (UmlDisplaySession.this) {
+                    if (layersConnectThread == Thread.currentThread()) {
+                        layersConnectThread = null;
+                        if (!connected) activeLayersClient = null;
+                    }
+                }
+                if (!connected) client.close();
+            }
+        }, "uml-layers-connect");
+        t.setDaemon(true);
+        layersConnectThread = t;
+        t.start();
     }
 
     private static long packDimensions(int width, int height) {
@@ -603,12 +868,13 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         }
         String line = String.format(
                 Locale.US,
-                "shm=true frames=%d dirty=%d full=%d invalid=%d tornRetries=%d unmapErrno=%d fps=%.2f",
+                "shm=true frames=%d dirty=%d full=%d invalid=%d tornRetries=%d timeoutRecover=%d unmapErrno=%d fps=%.2f",
                 stats.frames(),
                 stats.dirtyFrames(),
                 stats.fullFrames(),
                 stats.invalidFrames(),
                 stats.tornRetries(),
+                channel.timeoutRecoveryFrames(),
                 stats.sharedUnmapErrno(),
                 fps);
         try {
