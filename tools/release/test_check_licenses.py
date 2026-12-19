@@ -504,7 +504,7 @@ class LicenseCheckTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, res_packaged.returncode, res_packaged.stdout + res_packaged.stderr)
-        self.assertIn("SUMMARY: 126 passed, 0 failed", res_packaged.stdout)
+        self.assertIn("SUMMARY: 127 passed, 0 failed", res_packaged.stdout)
         self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
                       res_packaged.stdout)
         self.assertIn("PASS  UML source receipt udp_relay_guest_source matches raw source bytes",
@@ -525,7 +525,7 @@ class LicenseCheckTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(0, res_cand.returncode, res_cand.stdout + res_cand.stderr)
-        self.assertIn("SUMMARY: 126 passed, 0 failed", res_cand.stdout)
+        self.assertIn("SUMMARY: 127 passed, 0 failed", res_cand.stdout)
         self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
                       res_cand.stdout)
         self.assertIn("PASS  UML source receipt udp_relay_guest_source matches raw source bytes",

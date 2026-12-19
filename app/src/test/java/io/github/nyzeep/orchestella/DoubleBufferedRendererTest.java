@@ -541,4 +541,27 @@ public final class DoubleBufferedRendererTest {
         assertEquals(2, releases.get());
         r.release();
     }
+
+    @Test
+    public void presentedViewportTracksGenerationAndClearsOnReset() {
+        TestPresenter presenter = new TestPresenter();
+        TestVsyncScheduler scheduler = new TestVsyncScheduler();
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(presenter, scheduler);
+        renderer.setViewportSize(800, 600);
+        assertEquals(null, renderer.presentedViewport(800, 600));
+
+        byte[] pixels = new byte[4 * 4];
+        renderer.onFrameAvailable(createFrame(2, 2, DisplayChannel.FrameData.FORMAT_RGBA_8888, pixels, 1));
+        scheduler.triggerVsync();
+
+        ViewportAspectCalculator.ViewportMapping mapping = renderer.presentedViewport(800, 600);
+        assertNotNull(mapping);
+        assertEquals(800, mapping.viewportWidth());
+        assertEquals(600, mapping.viewportHeight());
+        assertEquals(null, renderer.presentedViewport(640, 480));
+
+        renderer.reset();
+        assertEquals(null, renderer.presentedViewport(800, 600));
+        renderer.release();
+    }
 }
