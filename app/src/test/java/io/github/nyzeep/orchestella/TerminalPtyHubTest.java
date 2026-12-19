@@ -8,8 +8,11 @@ import java.io.IOException;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -21,14 +24,24 @@ public class TerminalPtyHubTest {
     private TerminalPtyHub hub;
     private PipedOutputStream guest;
     private final BlockingQueue<byte[]> host = new LinkedBlockingQueue<>();
+    private volatile CountDownLatch writerGate;
 
     @Before public void setUp() throws IOException {
         PipedInputStream input = new PipedInputStream(16384);
         guest = new PipedOutputStream(input);
         hub = new TerminalPtyHub(input, new ByteArrayOutputStream() {
-            @Override public void flush() {
+            @Override public void flush() throws IOException {
                 host.add(toByteArray());
                 reset();
+                CountDownLatch gate = writerGate;
+                if (gate != null) {
+                    try {
+                        gate.await();
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException(stopped);
+                    }
+                }
             }
         }, () -> { guest.close(); input.close(); });
     }
@@ -142,5 +155,113 @@ public class TerminalPtyHubTest {
         receive(invalid);
         assertEquals(-1, child.terminalOutput().read());
         assertFalse(hub.available());
+    }
+
+    @Test(timeout=10000) public void concurrentOpensReserveTheLastSlotBeforeGuestAck() throws Exception {
+        announce();
+        for (int i = 0; i < 14; i++) {
+            var pending = request();
+            receive(encodeFrame(FRAME_TYPE_CREATE, expect(FRAME_TYPE_CREATE).sessionId(), null));
+            pending.get(2, TimeUnit.SECONDS);
+        }
+        BlockingQueue<Boolean> availability = new LinkedBlockingQueue<>();
+        hub.observeAvailability(() -> availability.add(hub.available()));
+        CountDownLatch ready = new CountDownLatch(8);
+        CountDownLatch start = new CountDownLatch(1);
+        var requests = new ArrayList<FutureTask<ExecutionSession>>();
+        for (int i = 0; i < 8; i++) {
+            var open = new FutureTask<ExecutionSession>(() -> {
+                ready.countDown();
+                start.await();
+                return hub.open(80, 24);
+            });
+            requests.add(open);
+            new Thread(open).start();
+        }
+        try {
+            assertTrue(ready.await(2, TimeUnit.SECONDS));
+        } finally {
+            start.countDown();
+        }
+        String id = expect(FRAME_TYPE_CREATE).sessionId();
+        assertFalse(hub.available());
+        assertEquals(Boolean.FALSE, availability.poll(2, TimeUnit.SECONDS));
+        receive(encodeFrame(FRAME_TYPE_CREATE, id, null));
+        ExecutionSession last = null;
+        for (var request : requests) {
+            try {
+                ExecutionSession session = request.get(2, TimeUnit.SECONDS);
+                assertNull("only one final slot", last);
+                last = session;
+            } catch (ExecutionException refused) {
+                assertTrue(refused.getCause() instanceof IOException);
+            }
+        }
+        assertNotNull(last);
+        assertTrue(host.isEmpty());
+        last.close();
+        assertEquals(id, expect(FRAME_TYPE_CLOSE).sessionId());
+        assertEquals(Boolean.TRUE, availability.poll(2, TimeUnit.SECONDS));
+        assertTrue(hub.available());
+        assertTrue(availability.isEmpty());
+    }
+
+    @Test(timeout=5000) public void invalidSlicesCannotSendPartialDataOrConsumeGuestBytes() throws Exception {
+        announce();
+        var pending = request();
+        String id = expect(FRAME_TYPE_CREATE).sessionId();
+        receive(encodeFrame(FRAME_TYPE_CREATE, id, null));
+        ExecutionSession tab = pending.get(2, TimeUnit.SECONDS);
+        byte[] data = new byte[8199];
+        for (int i = 0; i < data.length; i++) data[i] = (byte) i;
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> tab.terminalInput().write(data, 5, data.length));
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> tab.terminalInput().write(data, 10, Integer.MAX_VALUE));
+        tab.terminalInput().write(data, 2, 8195);
+        byte[] expected = Arrays.copyOfRange(data, 2, 8197);
+        Arrays.fill(data, (byte) 0);
+        for (int i = 0; i < expected.length; i += 4096) {
+            PtyFrame frame = expect(FRAME_TYPE_DATA);
+            assertEquals(id, frame.sessionId());
+            assertArrayEquals(Arrays.copyOfRange(expected, i, Math.min(expected.length, i + 4096)),
+                    frame.payload());
+        }
+        receive(encodeDataFrame(id, new byte[] {(byte) 255, 0, 3}));
+        receive(encodeCloseFrame(id));
+        var input = tab.terminalOutput();
+        assertThrows(IndexOutOfBoundsException.class, () -> input.read(data, -1, 0));
+        assertEquals(255, input.read());
+        assertEquals(2, input.read(data, 3, 10));
+        assertEquals(0, data[3]);
+        assertEquals(3, data[4]);
+        assertEquals(-1, input.read());
+        assertEquals(-1, input.read());
+    }
+
+    @Test(timeout=6000) public void unsentCreatesCannotConsumeReservedCloseFrames() throws Exception {
+        announce();
+        var pending = request();
+        String id = expect(FRAME_TYPE_CREATE).sessionId();
+        receive(encodeFrame(FRAME_TYPE_CREATE, id, null));
+        ExecutionSession tab = pending.get(2, TimeUnit.SECONDS);
+        writerGate = new CountDownLatch(1);
+        try {
+            tab.terminalInput().write(1);
+            expect(FRAME_TYPE_DATA);
+            for (int i = 0; i < 128; i++) tab.terminalInput().write(i);
+            for (int i = 0; i < 20; i++) {
+                assertThrows(IOException.class, () -> hub.open(80, 24, 0));
+            }
+            assertTrue("a full queue must not tear down the PTY transport", hub.available());
+            tab.close();
+        } finally {
+            writerGate.countDown();
+        }
+        for (int i = 0; i < 128; i++) {
+            assertArrayEquals(new byte[] {(byte) i}, expect(FRAME_TYPE_DATA).payload());
+        }
+        assertEquals(id, expect(FRAME_TYPE_CLOSE).sessionId());
+        assertTrue(host.isEmpty());
     }
 }

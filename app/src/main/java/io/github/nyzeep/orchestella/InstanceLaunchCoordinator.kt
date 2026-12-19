@@ -84,6 +84,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
     private val qemuFallbackDistroSupport: QemuFallbackDistroSupport = QemuFallbackDistroSupport { distroId ->
         DistroCatalogRegistry.getInstance().get(distroId) != null
     },
+    private val crashWatchdog: InstanceCrashWatchdog? = InstanceCrashWatchdog.getInstance(),
 ) {
 
     /** Settings values the orchestration consumes (SettingsManager handle). */
@@ -482,16 +483,49 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
             val capabilityMatrix = session.capabilityMatrix()
             val sessionGeneration = ExecutionSessionRegistry.generation(instance.id(), session)
                 ?: throw IOException("运行会话已变化")
+            crashWatchdog?.onRuntimeReady(instance.id())
             Thread {
                 try {
+                    var stopForegroundOnExit = false
                     val exit = InstanceLaunchSequence.awaitGuestExit(controller, instance.id(), session) {
-                        foreground.stop(instance.id(), sessionGeneration)
+                        stopForegroundOnExit = true
                     }
-                    // The guest session is over (or no longer ours): the
-                    // accelerator lane must not outlive the launch that
-                    // armed it. A WAIT_FAILED keeps both lanes untouched.
-                    if (exit.status() != InstanceLaunchSequence.ExitStatus.WAIT_FAILED) {
-                        closeAndDisarmAccelerator(acceleratorCoordinator, instance.id())
+                    try {
+                        // The guest session is over (or no longer ours): the
+                        // accelerator lane must not outlive the launch that
+                        // armed it. A WAIT_FAILED keeps both lanes untouched.
+                        if (exit.status() != InstanceLaunchSequence.ExitStatus.WAIT_FAILED) {
+                            closeAndDisarmAccelerator(acceleratorCoordinator, instance.id())
+                        }
+                        if (exit.status() == InstanceLaunchSequence.ExitStatus.NORMAL ||
+                            (exit.status() == InstanceLaunchSequence.ExitStatus.CRASHED &&
+                                exit.stopIntent() != PersistentTerminalSessionPool.StopIntent.NONE)
+                        ) {
+                            LanSshServer.onExplicitStop(instance.id())
+                        }
+                        // Arm the watchdog recovery lease BEFORE releasing the VM's foreground
+                        // service lease so Android 12+ keeps the FGS + WakeLock continuously active
+                        // across crash backoff and restart without hitting FGS background restrictions.
+                        if (exit.status() == InstanceLaunchSequence.ExitStatus.CRASHED) {
+                            val latestWatchdogEnabled = runCatching {
+                                store.load(instance.id()).crashWatchdogEnabled()
+                            }.getOrDefault(instance.crashWatchdogEnabled())
+                            crashWatchdog?.onSessionExited(
+                                instance.id(),
+                                exit.stopIntent(),
+                                latestWatchdogEnabled,
+                                exit.exitCode(),
+                                "exitCode=${exit.exitCode()}",
+                            )
+                        } else if (exit.status() == InstanceLaunchSequence.ExitStatus.NORMAL &&
+                            exit.stopIntent() != PersistentTerminalSessionPool.StopIntent.NONE
+                        ) {
+                            crashWatchdog?.onExplicitStop(instance.id())
+                        }
+                    } finally {
+                        if (stopForegroundOnExit) {
+                            foreground.stop(instance.id(), sessionGeneration)
+                        }
                     }
                     if (exit.status() != InstanceLaunchSequence.ExitStatus.STALE) ui.runOnUi {
                         if (!InstanceLaunchGuard.isLatest(instance.id(), sessionGeneration)) return@runOnUi

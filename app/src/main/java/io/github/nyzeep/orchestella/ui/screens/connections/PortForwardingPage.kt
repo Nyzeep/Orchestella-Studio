@@ -39,6 +39,7 @@ import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
 import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageTopPadding
 import io.github.nyzeep.orchestella.PortForwardingPresenter
 import io.github.nyzeep.orchestella.R
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
 import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
@@ -74,6 +75,8 @@ data class PortForwardingRuleRow(
     val canToggle: Boolean,
     val savedDescription: String = "",
     val canEdit: Boolean = false,
+    val bindAddress: String = PortForwardingRule.LOOPBACK_ADDRESS,
+    val lanExposed: Boolean = false,
 )
 
 /** Which input the presenter's validation message belongs to. */
@@ -84,6 +87,8 @@ data class PortForwardingPageUiState(
     val rules: List<PortForwardingRuleRow> = emptyList(),
     val hostPort: String = "",
     val guestPort: String = "",
+    val protocol: Protocol = Protocol.TCP,
+    val bindAddress: String = PortForwardingRule.LOOPBACK_ADDRESS,
     val description: String = "",
     val editingRuleId: String? = null,
     val hostPortError: String? = null,
@@ -161,6 +166,8 @@ class PortForwardingPageState(
                         canToggle = model.canToggle(),
                         savedDescription = model.savedDescription,
                         canEdit = model.canEdit(),
+                        bindAddress = model.bindAddress,
+                        lanExposed = model.isLanExposed,
                     )
                 },
                 hostPortError = null,
@@ -189,6 +196,8 @@ class PortForwardingPageState(
             state = state.copy(
                 hostPort = "",
                 guestPort = "",
+                protocol = Protocol.TCP,
+                bindAddress = PortForwardingRule.LOOPBACK_ADDRESS,
                 description = "",
                 editingRuleId = null,
                 hostPortError = null,
@@ -224,11 +233,21 @@ class PortForwardingPageState(
         state = state.copy(description = value)
     }
 
+    fun onProtocolChange(value: Protocol) {
+        state = state.copy(protocol = value, hostPortError = null, generalError = null)
+    }
+
+    fun onBindAddressChange(value: String) {
+        state = state.copy(bindAddress = value, hostPortError = null, generalError = null)
+    }
+
     fun editRule(rule: PortForwardingRuleRow) {
         state = state.copy(
             editingRuleId = rule.id,
             hostPort = rule.hostPort.toString(),
             guestPort = rule.guestPort.toString(),
+            protocol = if (rule.protocol == Protocol.UDP.name) Protocol.UDP else Protocol.TCP,
+            bindAddress = rule.bindAddress,
             description = rule.savedDescription,
             hostPortError = null,
             guestPortError = null,
@@ -285,24 +304,46 @@ fun PortForwardingPage(
         adapter.consumeMessage()
     }
 
+    val submitRule: (Boolean) -> Unit = { allowLanExposure ->
+        runOffMain(executor) {
+            val editingRuleId = state.editingRuleId
+            if (editingRuleId == null) {
+                presenter.addRule(
+                    state.hostPort,
+                    state.guestPort,
+                    state.protocol,
+                    state.bindAddress,
+                    allowLanExposure,
+                    state.description,
+                )
+            } else {
+                presenter.updateRule(
+                    editingRuleId,
+                    state.hostPort,
+                    state.guestPort,
+                    state.protocol,
+                    state.bindAddress,
+                    allowLanExposure,
+                    state.description,
+                )
+            }
+        }
+    }
+
     PortForwardingContent(
         state = state,
         onBack = onBack,
         onHostPortChange = adapter::onHostPortChange,
         onGuestPortChange = adapter::onGuestPortChange,
         onDescriptionChange = adapter::onDescriptionChange,
+        onProtocolChange = adapter::onProtocolChange,
+        onBindAddressChange = adapter::onBindAddressChange,
         onEditRule = adapter::editRule,
         onCancelEdit = adapter::clearInputForm,
         onAddRule = {
-            runOffMain(executor) {
-                val editingRuleId = state.editingRuleId
-                if (editingRuleId == null) {
-                    presenter.addRule(state.hostPort, state.guestPort, Protocol.TCP, state.description)
-                } else {
-                    presenter.updateRule(editingRuleId, state.hostPort, state.guestPort, state.description)
-                }
-            }
+            submitRule(false)
         },
+        onConfirmLanRule = { submitRule(true) },
         onToggleRule = { id, enabled ->
             runOffMain(executor) { presenter.toggleRule(id, enabled) }
         },
@@ -342,10 +383,21 @@ fun PortForwardingContent(
     modifier: Modifier = Modifier,
     onEditRule: (PortForwardingRuleRow) -> Unit = {},
     onCancelEdit: () -> Unit = {},
+    onProtocolChange: ((Protocol) -> Unit)? = null,
+    onBindAddressChange: ((String) -> Unit)? = null,
+    onConfirmLanRule: (() -> Unit)? = null,
 ) {
     val colors = Oe3ThemeValues.colors
     var pendingDelete by remember { mutableStateOf<PortForwardingRuleRow?>(null) }
+    var pendingLanConfirm by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+    val submitWithLanGuard = {
+        if (state.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS && onConfirmLanRule != null) {
+            pendingLanConfirm = true
+        } else {
+            onAddRule()
+        }
+    }
 
     OeScaffold(
         title = stringResource(R.string.connections_port_forwarding_title),
@@ -404,12 +456,17 @@ fun PortForwardingContent(
                     )
                     Spacer(Modifier.height(Oe3Spacing.sm))
                     PortForwardingFields(
-                        state, onHostPortChange, onGuestPortChange, onDescriptionChange,
+                        state,
+                        onHostPortChange,
+                        onGuestPortChange,
+                        onDescriptionChange,
+                        onProtocolChange,
+                        onBindAddressChange,
                     )
                     Spacer(Modifier.height(Oe3Spacing.md))
                     Oe3Button(
                         text = stringResource(R.string.port_forwarding_add_rule),
-                        onClick = onAddRule,
+                        onClick = submitWithLanGuard,
                         modifier = Modifier.fillMaxWidth().testTag("connections:pf:add"),
                     )
                 }
@@ -426,14 +483,19 @@ fun PortForwardingContent(
                 text = {
                     Column {
                         PortForwardingFields(
-                            state, onHostPortChange, onGuestPortChange, onDescriptionChange,
+                            state,
+                            onHostPortChange,
+                            onGuestPortChange,
+                            onDescriptionChange,
+                            onProtocolChange,
+                            onBindAddressChange,
                         )
                     }
                 },
                 confirmButton = {
                     Oe3DialogButton(
                         text = stringResource(R.string.connections_pf_save),
-                        onClick = onAddRule,
+                        onClick = submitWithLanGuard,
                         modifier = Modifier.testTag("connections:pf:edit-save"),
                     )
                 },
@@ -441,6 +503,43 @@ fun PortForwardingContent(
                     Oe3DialogButton(
                         text = stringResource(R.string.connections_cancel),
                         onClick = onCancelEdit,
+                    )
+                },
+            )
+        }
+    }
+
+    if (pendingLanConfirm) {
+        Oe3DialogEnterMotion {
+            AlertDialog(
+                onDismissRequest = { pendingLanConfirm = false },
+                shape = RoundedCornerShape(OeShape.alert),
+                title = {
+                    Text(
+                        text = "确认开放局域网端口转发",
+                        style = Oe3Typography.style(Oe3TextRole.Section),
+                    )
+                },
+                text = {
+                    Text(
+                        text = "监听 0.0.0.0 将允许同一局域网下的其他设备直接访问宿主机端口 ${state.hostPort.ifBlank { "?" }} (${state.protocol.name})，且无额外密码鉴权。请仅在可信网络中开启。",
+                    )
+                },
+                confirmButton = {
+                    Oe3DialogButton(
+                        text = "确认开放 0.0.0.0",
+                        onClick = {
+                            pendingLanConfirm = false
+                            onConfirmLanRule?.invoke()
+                        },
+                        modifier = Modifier.testTag("connections:pf:lan-confirm"),
+                        destructive = true,
+                    )
+                },
+                dismissButton = {
+                    Oe3DialogButton(
+                        text = stringResource(R.string.connections_cancel),
+                        onClick = { pendingLanConfirm = false },
                     )
                 },
             )
@@ -496,6 +595,8 @@ private fun PortForwardingFields(
     onHostPortChange: (String) -> Unit,
     onGuestPortChange: (String) -> Unit,
     onDescriptionChange: (String) -> Unit,
+    onProtocolChange: ((Protocol) -> Unit)? = null,
+    onBindAddressChange: ((String) -> Unit)? = null,
 ) {
     val colors = Oe3ThemeValues.colors
     Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.sm)) {
@@ -532,8 +633,40 @@ private fun PortForwardingFields(
 
     Spacer(Modifier.height(Oe3Spacing.sm))
     Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
-        Oe3Chip(label = "TCP", selected = true)
-        Oe3Chip(label = "UDP", selected = false, enabled = false)
+        Oe3Chip(
+            label = "TCP",
+            selected = state.protocol == Protocol.TCP,
+            onClick = { onProtocolChange?.invoke(Protocol.TCP) },
+        )
+        Oe3Chip(
+            label = "UDP",
+            selected = state.protocol == Protocol.UDP,
+            enabled = onProtocolChange != null,
+            onClick = { onProtocolChange?.invoke(Protocol.UDP) },
+        )
+    }
+    if (onBindAddressChange != null) {
+        Spacer(Modifier.height(Oe3Spacing.xs))
+        Row(horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs)) {
+            Oe3Chip(
+                label = "仅本机 127.0.0.1",
+                selected = state.bindAddress != PortForwardingRule.LAN_EXPOSED_ADDRESS,
+                onClick = { onBindAddressChange(PortForwardingRule.LOOPBACK_ADDRESS) },
+            )
+            Oe3Chip(
+                label = "局域网 0.0.0.0",
+                selected = state.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS,
+                onClick = { onBindAddressChange(PortForwardingRule.LAN_EXPOSED_ADDRESS) },
+            )
+        }
+        if (state.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS) {
+            Spacer(Modifier.height(Oe3Spacing.xs))
+            Text(
+                text = "注意：0.0.0.0 规则提交前需要二次风险确认",
+                style = Oe3Typography.style(Oe3TextRole.Caption),
+                color = colors.error.oe3Color(),
+            )
+        }
     }
     Spacer(Modifier.height(Oe3Spacing.sm))
     ConnectionsTextField(
@@ -553,8 +686,17 @@ private fun PortForwardingRuleCard(
 ) {
     val colors = Oe3ThemeValues.colors
     Oe3Card {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Oe3Spacing.xs),
+        ) {
             Oe3Chip(label = rule.protocol, selected = true)
+            if (rule.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS) {
+                Oe3Chip(
+                    label = if (rule.lanExposed) "LAN 0.0.0.0" else "LAN 未确认 0.0.0.0",
+                    selected = rule.lanExposed,
+                )
+            }
         }
         Spacer(Modifier.height(Oe3Spacing.xs))
         Text(

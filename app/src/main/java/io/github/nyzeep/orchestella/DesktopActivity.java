@@ -63,6 +63,7 @@ public class DesktopActivity extends ComponentActivity
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ScheduledExecutorService displayEvidence = Executors.newSingleThreadScheduledExecutor();
 
+    private final String interactiveUiToken = "desktop:" + java.util.UUID.randomUUID();
     private String instanceId;
     private String bridgeToken;
     private ExecutionSession session;
@@ -643,6 +644,12 @@ public class DesktopActivity extends ComponentActivity
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        ServerLeaseRegistry.getInstance().enterInteractiveUi(interactiveUiToken);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         String requestedInstance = getIntent() != null
@@ -696,12 +703,14 @@ public class DesktopActivity extends ComponentActivity
 
     @Override
     protected void onStop() {
+        ServerLeaseRegistry.getInstance().exitInteractiveUi(interactiveUiToken);
         surfaceController.onStop();
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        ServerLeaseRegistry.getInstance().exitInteractiveUi(interactiveUiToken);
         // Teardown order mirrors the pre-split activity: coordinator state, renderer
         // observer, HUD loop, peripherals, input, surface last.
         observeDisplayEncoding(null);

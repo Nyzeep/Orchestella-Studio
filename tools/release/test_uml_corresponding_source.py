@@ -201,6 +201,7 @@ class UmlCorrespondingSourceTest(unittest.TestCase):
             "lib/arm64-v8a/libuml_passt.so",
             "lib/arm64-v8a/liborchestella_uml_pty.so",
             "terminal_pty_guest",
+            "udp_relay_guest",
             "lib/arm64-v8a/liborchestella_uml_shm.so",
             "alpine-minirootfs-3.22.2-aarch64.tar.gz",
             "lib/arm64-v8a/libuml_kernel_full.so",

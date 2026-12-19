@@ -441,6 +441,8 @@ class PortForwardRuleData {
     required this.statusLabel,
     required this.enabled,
     required this.canToggle,
+    this.bindAddress = '127.0.0.1',
+    this.lanExposed = false,
   });
 
   String id;
@@ -461,6 +463,10 @@ class PortForwardRuleData {
 
   bool canToggle;
 
+  String bindAddress;
+
+  bool lanExposed;
+
   List<Object?> _toList() {
     return <Object?>[
       id,
@@ -472,6 +478,8 @@ class PortForwardRuleData {
       statusLabel,
       enabled,
       canToggle,
+      bindAddress,
+      lanExposed,
     ];
   }
 
@@ -490,6 +498,8 @@ class PortForwardRuleData {
       statusLabel: result[6]! as String,
       enabled: result[7]! as bool,
       canToggle: result[8]! as bool,
+      bindAddress: result[9]! as String,
+      lanExposed: result[10]! as bool,
     );
   }
 
@@ -520,6 +530,8 @@ class PortForwardMutationRequest {
     required this.hostPort,
     required this.guestPort,
     required this.description,
+    this.bindAddress = '127.0.0.1',
+    this.allowLanExposure = false,
   });
 
   String requestId;
@@ -536,6 +548,10 @@ class PortForwardMutationRequest {
 
   String description;
 
+  String bindAddress;
+
+  bool allowLanExposure;
+
   List<Object?> _toList() {
     return <Object?>[
       requestId,
@@ -545,6 +561,8 @@ class PortForwardMutationRequest {
       hostPort,
       guestPort,
       description,
+      bindAddress,
+      allowLanExposure,
     ];
   }
 
@@ -561,6 +579,8 @@ class PortForwardMutationRequest {
       hostPort: result[4]! as int,
       guestPort: result[5]! as int,
       description: result[6]! as String,
+      bindAddress: result[7]! as String,
+      allowLanExposure: result[8]! as bool,
     );
   }
 
@@ -568,6 +588,143 @@ class PortForwardMutationRequest {
   // ignore: avoid_equals_and_hash_code_on_mutable_classes
   bool operator ==(Object other) {
     if (other is! PortForwardMutationRequest || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList())
+;
+}
+
+class ServerPowerStatusData {
+  ServerPowerStatusData({
+    required this.isIgnoringBatteryOptimizations,
+    required this.wakeLockHeld,
+    required this.wifiLockHeld,
+    required this.activeLeaseCount,
+    required this.activeLeaseSummary,
+  });
+
+  bool isIgnoringBatteryOptimizations;
+
+  bool wakeLockHeld;
+
+  bool wifiLockHeld;
+
+  int activeLeaseCount;
+
+  String activeLeaseSummary;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      isIgnoringBatteryOptimizations,
+      wakeLockHeld,
+      wifiLockHeld,
+      activeLeaseCount,
+      activeLeaseSummary,
+    ];
+  }
+
+  Object encode() {
+    return _toList();  }
+
+  static ServerPowerStatusData decode(Object result) {
+    result as List<Object?>;
+    return ServerPowerStatusData(
+      isIgnoringBatteryOptimizations: result[0]! as bool,
+      wakeLockHeld: result[1]! as bool,
+      wifiLockHeld: result[2]! as bool,
+      activeLeaseCount: result[3]! as int,
+      activeLeaseSummary: result[4]! as String,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! ServerPowerStatusData || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(encode(), other.encode());
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => Object.hashAll(_toList())
+;
+}
+
+class WatchdogStatusData {
+  WatchdogStatusData({
+    required this.instanceId,
+    required this.enabled,
+    required this.bootAutoStart,
+    required this.state,
+    required this.attemptCount,
+    required this.maxAttempts,
+    this.nextRetryAtMillis,
+    this.lastError,
+  });
+
+  String instanceId;
+
+  bool enabled;
+
+  bool bootAutoStart;
+
+  String state;
+
+  int attemptCount;
+
+  int maxAttempts;
+
+  int? nextRetryAtMillis;
+
+  String? lastError;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      instanceId,
+      enabled,
+      bootAutoStart,
+      state,
+      attemptCount,
+      maxAttempts,
+      nextRetryAtMillis,
+      lastError,
+    ];
+  }
+
+  Object encode() {
+    return _toList();  }
+
+  static WatchdogStatusData decode(Object result) {
+    result as List<Object?>;
+    return WatchdogStatusData(
+      instanceId: result[0]! as String,
+      enabled: result[1]! as bool,
+      bootAutoStart: result[2]! as bool,
+      state: result[3]! as String,
+      attemptCount: result[4]! as int,
+      maxAttempts: result[5]! as int,
+      nextRetryAtMillis: result[6] as int?,
+      lastError: result[7] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! WatchdogStatusData || other.runtimeType != runtimeType) {
       return false;
     }
     if (identical(this, other)) {
@@ -2664,80 +2821,86 @@ class _PigeonCodec extends StandardMessageCodec {
     }    else if (value is PortForwardMutationRequest) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    }    else if (value is EngineCapabilityEntry) {
+    }    else if (value is ServerPowerStatusData) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    }    else if (value is HostHardwareInfoData) {
+    }    else if (value is WatchdogStatusData) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    }    else if (value is DistroCatalogEntryData) {
+    }    else if (value is EngineCapabilityEntry) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    }    else if (value is CreateInstanceRequestData) {
+    }    else if (value is HostHardwareInfoData) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    }    else if (value is CreateInstanceResultData) {
+    }    else if (value is DistroCatalogEntryData) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    }    else if (value is AppSettingsData) {
+    }    else if (value is CreateInstanceRequestData) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    }    else if (value is GuestFeatureItemData) {
+    }    else if (value is CreateInstanceResultData) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    }    else if (value is GuestFeaturesSnapshotData) {
+    }    else if (value is AppSettingsData) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    }    else if (value is CompatSectionData) {
+    }    else if (value is GuestFeatureItemData) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    }    else if (value is AppAboutInfoData) {
+    }    else if (value is GuestFeaturesSnapshotData) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    }    else if (value is LogEntryData) {
+    }    else if (value is CompatSectionData) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    }    else if (value is LogSnapshotData) {
+    }    else if (value is AppAboutInfoData) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    }    else if (value is CustomThemeSlotData) {
+    }    else if (value is LogEntryData) {
       buffer.putUint8(154);
       writeValue(buffer, value.encode());
-    }    else if (value is InstanceSummary) {
+    }    else if (value is LogSnapshotData) {
       buffer.putUint8(155);
       writeValue(buffer, value.encode());
-    }    else if (value is TelemetrySnapshot) {
+    }    else if (value is CustomThemeSlotData) {
       buffer.putUint8(156);
       writeValue(buffer, value.encode());
-    }    else if (value is ThemeTokens) {
+    }    else if (value is InstanceSummary) {
       buffer.putUint8(157);
       writeValue(buffer, value.encode());
-    }    else if (value is HostCapabilities) {
+    }    else if (value is TelemetrySnapshot) {
       buffer.putUint8(158);
       writeValue(buffer, value.encode());
-    }    else if (value is BridgeError) {
+    }    else if (value is ThemeTokens) {
       buffer.putUint8(159);
       writeValue(buffer, value.encode());
-    }    else if (value is PendingCommandInfo) {
+    }    else if (value is HostCapabilities) {
       buffer.putUint8(160);
       writeValue(buffer, value.encode());
-    }    else if (value is WorkspaceSnapshot) {
+    }    else if (value is BridgeError) {
       buffer.putUint8(161);
       writeValue(buffer, value.encode());
-    }    else if (value is CommandRequest) {
+    }    else if (value is PendingCommandInfo) {
       buffer.putUint8(162);
       writeValue(buffer, value.encode());
-    }    else if (value is CommandResult) {
+    }    else if (value is WorkspaceSnapshot) {
       buffer.putUint8(163);
       writeValue(buffer, value.encode());
-    }    else if (value is ThemeExportResult) {
+    }    else if (value is CommandRequest) {
       buffer.putUint8(164);
       writeValue(buffer, value.encode());
-    }    else if (value is ThemeImportResult) {
+    }    else if (value is CommandResult) {
       buffer.putUint8(165);
       writeValue(buffer, value.encode());
-    }    else if (value is DockerEngineSnapshot) {
+    }    else if (value is ThemeExportResult) {
       buffer.putUint8(166);
+      writeValue(buffer, value.encode());
+    }    else if (value is ThemeImportResult) {
+      buffer.putUint8(167);
+      writeValue(buffer, value.encode());
+    }    else if (value is DockerEngineSnapshot) {
+      buffer.putUint8(168);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -2781,54 +2944,58 @@ class _PigeonCodec extends StandardMessageCodec {
       case 141: 
         return PortForwardMutationRequest.decode(readValue(buffer)!);
       case 142: 
-        return EngineCapabilityEntry.decode(readValue(buffer)!);
+        return ServerPowerStatusData.decode(readValue(buffer)!);
       case 143: 
-        return HostHardwareInfoData.decode(readValue(buffer)!);
+        return WatchdogStatusData.decode(readValue(buffer)!);
       case 144: 
-        return DistroCatalogEntryData.decode(readValue(buffer)!);
+        return EngineCapabilityEntry.decode(readValue(buffer)!);
       case 145: 
-        return CreateInstanceRequestData.decode(readValue(buffer)!);
+        return HostHardwareInfoData.decode(readValue(buffer)!);
       case 146: 
-        return CreateInstanceResultData.decode(readValue(buffer)!);
+        return DistroCatalogEntryData.decode(readValue(buffer)!);
       case 147: 
-        return AppSettingsData.decode(readValue(buffer)!);
+        return CreateInstanceRequestData.decode(readValue(buffer)!);
       case 148: 
-        return GuestFeatureItemData.decode(readValue(buffer)!);
+        return CreateInstanceResultData.decode(readValue(buffer)!);
       case 149: 
-        return GuestFeaturesSnapshotData.decode(readValue(buffer)!);
+        return AppSettingsData.decode(readValue(buffer)!);
       case 150: 
-        return CompatSectionData.decode(readValue(buffer)!);
+        return GuestFeatureItemData.decode(readValue(buffer)!);
       case 151: 
-        return AppAboutInfoData.decode(readValue(buffer)!);
+        return GuestFeaturesSnapshotData.decode(readValue(buffer)!);
       case 152: 
-        return LogEntryData.decode(readValue(buffer)!);
+        return CompatSectionData.decode(readValue(buffer)!);
       case 153: 
-        return LogSnapshotData.decode(readValue(buffer)!);
+        return AppAboutInfoData.decode(readValue(buffer)!);
       case 154: 
-        return CustomThemeSlotData.decode(readValue(buffer)!);
+        return LogEntryData.decode(readValue(buffer)!);
       case 155: 
-        return InstanceSummary.decode(readValue(buffer)!);
+        return LogSnapshotData.decode(readValue(buffer)!);
       case 156: 
-        return TelemetrySnapshot.decode(readValue(buffer)!);
+        return CustomThemeSlotData.decode(readValue(buffer)!);
       case 157: 
-        return ThemeTokens.decode(readValue(buffer)!);
+        return InstanceSummary.decode(readValue(buffer)!);
       case 158: 
-        return HostCapabilities.decode(readValue(buffer)!);
+        return TelemetrySnapshot.decode(readValue(buffer)!);
       case 159: 
-        return BridgeError.decode(readValue(buffer)!);
+        return ThemeTokens.decode(readValue(buffer)!);
       case 160: 
-        return PendingCommandInfo.decode(readValue(buffer)!);
+        return HostCapabilities.decode(readValue(buffer)!);
       case 161: 
-        return WorkspaceSnapshot.decode(readValue(buffer)!);
+        return BridgeError.decode(readValue(buffer)!);
       case 162: 
-        return CommandRequest.decode(readValue(buffer)!);
+        return PendingCommandInfo.decode(readValue(buffer)!);
       case 163: 
-        return CommandResult.decode(readValue(buffer)!);
+        return WorkspaceSnapshot.decode(readValue(buffer)!);
       case 164: 
-        return ThemeExportResult.decode(readValue(buffer)!);
+        return CommandRequest.decode(readValue(buffer)!);
       case 165: 
-        return ThemeImportResult.decode(readValue(buffer)!);
+        return CommandResult.decode(readValue(buffer)!);
       case 166: 
+        return ThemeExportResult.decode(readValue(buffer)!);
+      case 167: 
+        return ThemeImportResult.decode(readValue(buffer)!);
+      case 168: 
         return DockerEngineSnapshot.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -4448,6 +4615,146 @@ class OrchestellaHostApi {
       binaryMessenger: pigeonVar_binaryMessenger,
     );
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[kind, instanceId]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<ServerPowerStatusData> getServerPowerStatus() async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getServerPowerStatus$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as ServerPowerStatusData?)!;
+    }
+  }
+
+  Future<CommandResult> openBatteryOptimizationSettings() async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.openBatteryOptimizationSettings$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<WatchdogStatusData> getWatchdogStatus(String instanceId) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.getWatchdogStatus$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as WatchdogStatusData?)!;
+    }
+  }
+
+  Future<CommandResult> setInstanceBootAutoStart(String instanceId, bool enabled) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setInstanceBootAutoStart$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId, enabled]);
+    final List<Object?>? pigeonVar_replyList =
+        await pigeonVar_sendFuture as List<Object?>?;
+    if (pigeonVar_replyList == null) {
+      throw _createConnectionError(pigeonVar_channelName);
+    } else if (pigeonVar_replyList.length > 1) {
+      throw PlatformException(
+        code: pigeonVar_replyList[0]! as String,
+        message: pigeonVar_replyList[1] as String?,
+        details: pigeonVar_replyList[2],
+      );
+    } else if (pigeonVar_replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    } else {
+      return (pigeonVar_replyList[0] as CommandResult?)!;
+    }
+  }
+
+  Future<CommandResult> setInstanceCrashWatchdog(String instanceId, bool enabled) async {
+    final String pigeonVar_channelName = 'dev.flutter.pigeon.orchestella_flutter.OrchestellaHostApi.setInstanceCrashWatchdog$pigeonVar_messageChannelSuffix';
+    final BasicMessageChannel<Object?> pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[instanceId, enabled]);
     final List<Object?>? pigeonVar_replyList =
         await pigeonVar_sendFuture as List<Object?>?;
     if (pigeonVar_replyList == null) {

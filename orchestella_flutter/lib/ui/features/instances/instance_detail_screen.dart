@@ -9,6 +9,7 @@ import '../../../data/repositories/workspace_repository.dart'
     show CommandFeedbackPhase;
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/prism_controls.dart';
+import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
@@ -73,6 +74,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   final TextEditingController _hostPortCtrl = TextEditingController();
   final TextEditingController _guestPortCtrl = TextEditingController();
   final TextEditingController _pfDescCtrl = TextEditingController();
+  PortProtocolValue _pfProtocol = PortProtocolValue.tcp;
+  String _pfBindAddress = '127.0.0.1';
 
   @override
   void initState() {
@@ -268,12 +271,27 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     final guestPort = int.tryParse(_guestPortCtrl.text.trim()) ?? -1;
     final vm = widget.viewModel;
     final id = widget.instanceId;
+    final isLan = _pfBindAddress == '0.0.0.0';
+    if (isLan) {
+      final confirmed = await OpticalConfirmDialog.show(
+        context,
+        title: '确认开启局域网 0.0.0.0 暴露？',
+        message:
+            '绑定 0.0.0.0:${hostPort > 0 ? hostPort : '?'} (${_pfProtocol.name.toUpperCase()}) '
+            '后，同一局域网下的任意设备均可直接访问该实例的 ${guestPort > 0 ? guestPort : '?'} 端口。',
+        confirmLabel: '确认暴露到局域网',
+        destructive: true,
+      );
+      if (!mounted || !_isViewing(vm, id) || confirmed == null) return;
+    }
     final res = await vm.addPortForward(
       instanceId: id,
-      protocol: PortProtocolValue.tcp,
+      protocol: _pfProtocol,
       hostPort: hostPort,
       guestPort: guestPort,
       description: _pfDescCtrl.text.trim(),
+      bindAddress: _pfBindAddress,
+      allowLanExposure: isLan,
     );
     if (!_isViewing(vm, id)) return;
     _setFeedback(
@@ -1067,7 +1085,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${rule.canToggle ? '127.0.0.1' : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
+                                '${rule.canToggle ? rule.bindAddress : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
                                 style: Theme.of(context).textTheme.labelLarge
                                     ?.copyWith(
                                       color: theme.text,
@@ -1076,9 +1094,14 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${rule.description.isEmpty ? '自定义转发' : rule.description} · ${rule.statusLabel}',
-                                style: Theme.of(context).textTheme.bodySmall
-                                    ?.copyWith(color: theme.textDim),
+                                '${rule.description.isEmpty ? '自定义转发' : rule.description}'
+                                '${rule.lanExposed || rule.bindAddress == '0.0.0.0' ? ' · 局域网暴露' : ''}'
+                                ' · ${rule.statusLabel}',
+                                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                  color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
+                                      ? theme.statusError
+                                      : theme.textDim,
+                                ),
                               ),
                             ],
                           ),
@@ -1140,6 +1163,34 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     ),
                   ),
                 ],
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  GlassChoices<PortProtocolValue>(
+                    keyPrefix: 'detail_pf_protocol_',
+                    items: const [
+                      (PortProtocolValue.tcp, 'TCP'),
+                      (PortProtocolValue.udp, 'UDP'),
+                    ],
+                    value: _pfProtocol,
+                    onChanged: (next) => setState(() => _pfProtocol = next),
+                  ),
+                  GlassChoices<String>(
+                    keyPrefix: 'detail_pf_bind_',
+                    items: const [
+                      ('127.0.0.1', '127.0.0.1 本机'),
+                      ('0.0.0.0', '0.0.0.0 局域网'),
+                    ],
+                    value: _pfBindAddress == '0.0.0.0'
+                        ? '0.0.0.0'
+                        : '127.0.0.1',
+                    onChanged: (next) => setState(() => _pfBindAddress = next),
+                  ),
+                ],
+              ),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,

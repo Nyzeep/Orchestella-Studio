@@ -9,19 +9,65 @@ refuse() {
     printf '\nORCHSSH:ERROR:%s\n' "$1"
     exit 1
 }
-[ "$#" = 5 ] || refuse request
+[ "$#" = 5 ] || [ "$#" = 6 ] || [ "$#" = 7 ] || [ "$#" = 8 ] || refuse request
 account=$1
 key=$2
 address=$3
 port=$4
 marker=$5
+allow_fwd=no
+permit_open=
+idle_sec=600
+if [ "$#" = 6 ]; then
+    idle_sec=$6
+elif [ "$#" = 7 ]; then
+    allow_fwd=$6
+    permit_open=$7
+elif [ "$#" = 8 ]; then
+    allow_fwd=$6
+    permit_open=$7
+    idle_sec=$8
+fi
 case "$account" in ''|root|[!a-z_]*|*[!a-z0-9_-]*) refuse account ;; esac
 case "$key" in ''|*[!0-9A-Za-z+/]*) refuse key ;; esac
 case "$address" in 127.0.0.1|192.168.127.15) ;; *) refuse address ;; esac
 case "$port" in ''|*[!0-9]*) refuse port ;; esac
 case "$marker" in ''|*[!0-9a-f]*) refuse request ;; esac
+case "$allow_fwd" in yes|no) ;; *) refuse request ;; esac
+case "$idle_sec" in ''|0*|*[!0-9]*) refuse request ;; esac
 [ "$port" -ge 20000 ] && [ "$port" -le 59999 ] || refuse port
 [ "${#key}" = 68 ] && [ "${#marker}" = 32 ] || refuse request
+[ "$idle_sec" -ge 60 ] && [ "$idle_sec" -le 3600 ] || refuse request
+permit_lines=
+if [ "$allow_fwd" = yes ]; then
+    [ -n "$permit_open" ] || refuse request
+    old_ifs=$IFS
+    IFS=,
+    set -f
+    count=0
+    for target in $permit_open; do
+        count=$((count + 1))
+        [ "$count" -le 16 ] || { IFS=$old_ifs; set +f; refuse request; }
+        case "$target" in
+            127.0.0.1:[0-9]*)
+                tport=${target#127.0.0.1:}
+                case "$tport" in ''|*[!0-9]*) IFS=$old_ifs; set +f; refuse request ;; esac
+                [ "$tport" -ge 1 ] && [ "$tport" -le 65535 ] || { IFS=$old_ifs; set +f; refuse request; }
+                [ "$tport" -ne 3632 ] && [ "$tport" -ne 3633 ] || { IFS=$old_ifs; set +f; refuse request; }
+                permit_lines="${permit_lines}PermitOpen 127.0.0.1:${tport}
+"
+                ;;
+            *)
+                IFS=$old_ifs
+                set +f
+                refuse request
+                ;;
+        esac
+    done
+    IFS=$old_ifs
+    set +f
+    [ "$count" -ge 1 ] || refuse request
+fi
 [ "$(id -u)" = 0 ] || refuse service
 sshd=$(command -v sshd) || refuse server
 command -v ssh-keygen >/dev/null || refuse service
@@ -51,7 +97,7 @@ cleanup() {
     trap - EXIT
     trap '' HUP INT TERM
     # Revoke first, even if a hangup reaches sshd and triggers a reload.
-    rm -f "$dir/key" "$dir/config"
+    rm -f "$dir/key" "$dir/config" "$dir/config.probe" "$dir/config.compat"
     if [ -n "$child" ] && [ -r "/proc/$child/status" ] &&
         awk -v p="$$" '$1=="PPid:" && $2==p {ok=1} END{exit !ok}' "/proc/$child/status"; then
         kill -TERM "$child" 2>/dev/null || :
@@ -86,17 +132,44 @@ AuthenticationMethods publickey
 AuthorizedKeysFile $dir/key
 PermitUserEnvironment no
 PermitUserRC no
-DisableForwarding yes
+AllowAgentForwarding no
+GatewayPorts no
 X11Forwarding no
 PermitTunnel no
 LoginGraceTime 30
 MaxAuthTries 3
-MaxStartups 6
-MaxSessions 6
+MaxStartups 16:30:32
+MaxSessions 16
 ClientAliveInterval 20
 ClientAliveCountMax 3
 Subsystem sftp internal-sftp
 CONFIG
+if [ "$allow_fwd" = yes ]; then
+    printf 'AllowTcpForwarding local\n%s' "$permit_lines" >> "$dir/config"
+else
+    cat >> "$dir/config" <<'CONFIG'
+DisableForwarding yes
+CONFIG
+fi
+if [ -L /run/sshd ]; then
+    refuse service
+fi
+if [ ! -d /run/sshd ]; then
+    mkdir -p /run/sshd || refuse service
+    chmod 0755 /run/sshd || refuse service
+fi
+cp "$dir/config" "$dir/config.probe"
+printf 'ChannelTimeout *=%s\nUnusedConnectionTimeout %s\n' "$idle_sec" "$idle_sec" >> "$dir/config.probe"
+if "$sshd" -t -f "$dir/config.probe" >/dev/null 2>&1; then
+    mv "$dir/config.probe" "$dir/config"
+else
+    rm -f "$dir/config.probe"
+    # Older OpenSSH (< 9.2) lacks ChannelTimeout/UnusedConnectionTimeout: disable periodic
+    # ClientAlive probes so Android's relay idle reaper enforces idle_sec cleanly.
+    awk '!/^ClientAliveInterval / && !/^ClientAliveCountMax /' "$dir/config" > "$dir/config.compat"
+    printf 'ClientAliveInterval 0\nTCPKeepAlive yes\n' >> "$dir/config.compat"
+    mv "$dir/config.compat" "$dir/config"
+fi
 "$sshd" -t -f "$dir/config" || refuse config
 "$sshd" -D -e -f "$dir/config" </dev/null &
 child=$!

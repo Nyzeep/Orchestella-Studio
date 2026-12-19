@@ -8,8 +8,10 @@ import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/prism_controls.dart';
 import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/overlays/optical_overlays.dart';
+import '../../core/surfaces/catalog_view.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
+import '../instances/instance_catalog.dart';
 import '../workstation/dashboard_layout.dart';
 import '../workstation/workstation_view_model.dart';
 
@@ -43,10 +45,16 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
   int _probe = 0;
   String? _statusMessage;
   bool _statusError = false;
+  ServerPowerStatusData? _powerStatus;
+  WatchdogStatusData? _watchdogStatus;
+  String? _selectedInstanceId;
+  int _serverProbe = 0;
+  final Set<String> _savingInstances = {};
 
   @override
   void initState() {
     super.initState();
+    _selectedInstanceId = widget.viewModel.activeInstance?.id;
     _load();
   }
 
@@ -60,6 +68,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
         _loading = false;
       });
       if (data.acceleratorLaneEnabled) _refreshAccelerator();
+      await _refreshServerBase();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -67,6 +76,60 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
         _statusMessage = '读取系统设置失败：$e';
         _statusError = true;
       });
+    }
+  }
+
+  Future<void> _refreshServerBase() async {
+    final probe = ++_serverProbe;
+    try {
+      final power = await widget.viewModel.getServerPowerStatus();
+      if (!mounted || probe != _serverProbe) return;
+      final instances =
+          widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[];
+      final targetId =
+          _selectedInstanceId ??
+          widget.viewModel.activeInstance?.id ??
+          (instances.isNotEmpty ? instances.first.id : null);
+      final watchdog = targetId != null
+          ? await widget.viewModel.getWatchdogStatus(targetId)
+          : null;
+      if (!mounted || probe != _serverProbe || watchdog?.instanceId != targetId) {
+        return;
+      }
+      setState(() {
+        _powerStatus = power;
+        _selectedInstanceId = targetId;
+        _watchdogStatus = watchdog;
+      });
+    } catch (_) {
+      // Optional in minimal mocks.
+    }
+  }
+
+  Future<void> _saveAutomation(
+    String id,
+    Future<CommandResult> Function() save,
+  ) async {
+    if (id != _selectedInstanceId || !_savingInstances.add(id)) return;
+    setState(() {});
+    try {
+      final result = await save();
+      if (!mounted || _selectedInstanceId != id) return;
+      setState(() {
+        _statusError =
+            result.status == CommandStatus.failed ||
+            result.status == CommandStatus.rejected;
+        _statusMessage = result.message ?? (_statusError ? '保存失败' : '已更新实例设置');
+      });
+      await _refreshServerBase();
+    } catch (_) {
+      if (!mounted || _selectedInstanceId != id) return;
+      setState(() {
+        _statusMessage = '无法确认实例设置，请稍后重试';
+        _statusError = true;
+      });
+    } finally {
+      if (mounted) setState(() => _savingInstances.remove(id));
     }
   }
 
@@ -478,6 +541,8 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                   const SizedBox(height: 12),
 
                                   _dashboardLayout(s),
+                                  const SizedBox(height: 12),
+                                  _serverBaseSection(),
                                 ],
                               ),
                             ),
@@ -642,4 +707,147 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
     'Recent' => '最近切换实例',
     _ => id,
   };
+
+  Widget _serverBaseSection() {
+    final power = _powerStatus;
+    final watchdog = _watchdogStatus;
+    final instances =
+        widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[];
+    final targetId = _selectedInstanceId;
+    final canEdit = watchdog != null &&
+        watchdog.instanceId == targetId &&
+        !_savingInstances.contains(targetId);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        OpticalSurfaceCard(
+          key: const ValueKey('settings_power_status_card'),
+          padding: _cardPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const OpticalSectionHeading(
+                icon: Icons.bolt_rounded,
+                title: '服务器底座与电源治理',
+              ),
+              const SizedBox(height: 8),
+              Text(
+                power == null
+                    ? '正在读取电源与网络租约状态…'
+                    : '系统电池优化：${power.isIgnoringBatteryOptimizations ? '已豁免（不受后台省电限制）' : '未豁免（建议设为不受限制）'}',
+                key: const ValueKey('settings_battery_exemption_status'),
+              ),
+              if (power != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'WakeLock：${power.wakeLockHeld ? '持有中（自动续期）' : '未持有'}',
+                  key: const ValueKey('settings_wakelock_status'),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'WifiLock：${power.wifiLockHeld ? '持有中（低延迟/高性能）' : '未持有'} · 活跃租约 ${power.activeLeaseCount}',
+                  key: const ValueKey('settings_wifilock_status'),
+                ),
+                if (power.activeLeaseSummary.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text('活跃服务：${power.activeLeaseSummary}'),
+                ],
+              ],
+              const SizedBox(height: 10),
+              OutlinedButton(
+                key: const ValueKey('settings_battery_exemption_btn'),
+                onPressed: () async {
+                  final res = await widget.viewModel
+                      .openBatteryOptimizationSettings();
+                  if (!mounted) return;
+                  setState(() {
+                    _statusMessage = res.message ?? '已打开系统电池优化设置';
+                    _statusError =
+                        res.status == CommandStatus.failed ||
+                        res.status == CommandStatus.rejected;
+                  });
+                  await _refreshServerBase();
+                },
+                child: const Text('打开系统电池优化设置'),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        OpticalSurfaceCard(
+          key: const ValueKey('settings_instance_automation_card'),
+          flat: true,
+          padding: _cardPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const OpticalSectionHeading(
+                icon: Icons.autorenew_rounded,
+                title: '实例自启与崩溃看门狗',
+              ),
+              const SizedBox(height: 8),
+              if (instances.isEmpty)
+                const Text('创建实例后可单独配置开机自启与崩溃看门狗恢复。')
+              else ...[
+                if (instances.length > 1) ...[
+                  CatalogFilterBar(
+                    children: [
+                      for (final inst in instances)
+                        CatalogFilter(
+                          key: ValueKey('settings_auto_inst_${inst.id}'),
+                          label: disambiguatedInstanceLabel(inst, instances),
+                          selected: inst.id == targetId,
+                          onTap: () async {
+                            setState(() {
+                              _selectedInstanceId = inst.id;
+                              _watchdogStatus = null;
+                            });
+                            await _refreshServerBase();
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                PreferenceSwitch(
+                  key: const ValueKey('settings_switch_instance_boot_auto'),
+                  title: const Text('此实例随开机自启'),
+                  subtitle: const Text('需同时开启上方全局开机冷恢复开关'),
+                  value: watchdog?.bootAutoStart ?? false,
+                  onChanged: targetId == null || !canEdit
+                      ? null
+                      : (v) => _saveAutomation(
+                          targetId,
+                          () => widget.viewModel.setInstanceBootAutoStart(targetId, v),
+                        ),
+                ),
+                PreferenceSwitch(
+                  key: const ValueKey('settings_switch_instance_watchdog'),
+                  title: const Text('崩溃看门狗自动重启'),
+                  subtitle: const Text(
+                    '仅在非用户主动停止时按指数退避重启（10 分钟最多 3 次）',
+                  ),
+                  value: watchdog?.enabled ?? false,
+                  onChanged: targetId == null || !canEdit
+                      ? null
+                      : (v) => _saveAutomation(
+                          targetId,
+                          () => widget.viewModel.setInstanceCrashWatchdog(targetId, v),
+                        ),
+                ),
+                if (watchdog != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    '看门狗状态：${watchdog.state} · 重试 ${watchdog.attemptCount}/${watchdog.maxAttempts}'
+                    '${watchdog.lastError != null ? ' · ${watchdog.lastError}' : ''}',
+                    key: const ValueKey('settings_watchdog_status_text'),
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 }

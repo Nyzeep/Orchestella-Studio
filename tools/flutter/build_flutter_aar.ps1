@@ -16,11 +16,32 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
 
 # Windows impellerc crashes on non-ASCII paths (e.g. Chinese workspace directories).
-# Transparently mount an ASCII NTFS junction pointing to the exact same worktree.
+# Transparently mount a per-worktree ASCII NTFS junction pointing to the exact $repoRoot.
 $localRoot = if ($env:ORCHESTELLA_LOCAL_ROOT) { $env:ORCHESTELLA_LOCAL_ROOT } else { Join-Path ([System.IO.Path]::GetPathRoot($scriptDir)) "orchestella-local" }
-$asciiJunction = Join-Path $localRoot "wt-flutter"
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $repoBytes = [System.Text.Encoding]::UTF8.GetBytes($repoRoot.TrimEnd('\', '/').ToLowerInvariant())
+    $repoHash = ([System.BitConverter]::ToString($sha256.ComputeHash($repoBytes)) -replace '-', '').Substring(0, 8).ToLowerInvariant()
+} finally {
+    $sha256.Dispose()
+}
+$asciiJunction = Join-Path $localRoot "wt-flutter-$repoHash"
 if ($repoRoot -match "[^\x00-\x7F]") {
-    if (-not (Test-Path $asciiJunction)) {
+    $normalizedRepoRoot = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+    if (Test-Path -LiteralPath $asciiJunction) {
+        $existingItem = Get-Item -LiteralPath $asciiJunction -Force
+        $existingTarget = $existingItem.Target
+        if ($existingTarget -is [array]) { $existingTarget = $existingTarget[0] }
+        $normalizedTarget = if ($existingTarget) { [System.IO.Path]::GetFullPath($existingTarget).TrimEnd('\', '/') } else { "" }
+        if ($normalizedTarget -ne $normalizedRepoRoot) {
+            Write-Host "[orchestella-flutter] Updating stale junction $asciiJunction ($normalizedTarget -> $normalizedRepoRoot)"
+            cmd /c "rmdir `"$asciiJunction`"" | Out-Null
+            if (Test-Path -LiteralPath $asciiJunction) {
+                throw "Failed to remove mismatched junction at $asciiJunction"
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $asciiJunction)) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $asciiJunction) | Out-Null
         cmd /c "mklink /J `"$asciiJunction`" `"$repoRoot`"" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Failed to create ASCII junction at $asciiJunction" }
