@@ -723,4 +723,290 @@ public final class UmlDisplaySessionTest {
             }
         }
     }
+
+    @Test(timeout = 10_000)
+    public void requireShmRefusesSilentRfbFallbackAndTracksPolicyDiagnostics() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    DataInputStream in = new DataInputStream(client.getInputStream());
+                    DataOutputStream out = new DataOutputStream(client.getOutputStream());
+                    readAsciiLine(in);
+                    out.write("ORCHESTELLA/DISPLAY ERROR shm-unavailable\n"
+                            .getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            }, "mock-require-shm-fail");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            RfbDisplayChannel.StreamConnector connector = () -> openLoopback(port);
+            UmlDisplaySession session = new UmlDisplaySession(
+                    new RfbDisplaySession(connector, TOKEN, () -> null, 0L, true, true, 60),
+                    gen -> new UmlShmDisplayChannel(
+                            connector,
+                            () -> new UmlShmDisplayChannel.ByteBufferShmRegion(createTestRing(2, 2), 0),
+                            TOKEN,
+                            gen),
+                    () -> false,
+                    true);
+            try {
+                assertTrue(session.isRequireShm());
+                assertFalse(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                assertEquals(UmlDisplaySession.ActiveTransport.NONE, session.activeTransport());
+                assertFalse(session.wasShmFallbackTriggered());
+                assertEquals(
+                        HostCompositePolicy.ReasonCode.SHM_UNAVAILABLE,
+                        session.presentationReasonCode());
+
+                session.updatePresentationPolicy(
+                        new HostCompositePolicy.Decision(
+                                HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE,
+                                HostCompositePolicy.ReasonCode.HOST_COMPOSITE_ACTIVE,
+                                "active"));
+                HostCompositePolicy.Decision downgraded = session.downgradeHostComposite(
+                        HostCompositePolicy.ReasonCode.HOST_COMPOSITE_SOCKET_DISCONNECTED);
+                assertEquals(HostCompositePolicy.PresentationTier.FALLBACK_ZRLE, downgraded.tier());
+                assertEquals(
+                        HostCompositePolicy.ReasonCode.HOST_COMPOSITE_SOCKET_DISCONNECTED,
+                        downgraded.reasonCode());
+
+                java.util.List<HostCompositorBridge.SceneLayer> captured =
+                        new java.util.ArrayList<>();
+                HostCompositorBridge bridge =
+                        new HostCompositorBridge(new HostCompositorBridge.NativeAdapter() {
+                            @Override public boolean available() { return true; }
+                            @Override public long create() { return 11L; }
+                            @Override public void destroy(long handle) {}
+                            @Override public boolean startSocket(long h, String s, String t) { return true; }
+                            @Override public void stopSocket(long h) {}
+                            @Override public boolean onSurfaceCreated(long h, android.view.Surface s) { return true; }
+                            @Override public void onSurfaceChanged(long h, int w, int hPx) {}
+                            @Override public void onSurfaceDestroyed(long h) {}
+                            @Override public void updateSceneLayer(long h, long surfaceId, int zOrder,
+                                    int x, int y, int w, int hPx, int cropX, int cropY, int cropW,
+                                    int cropH, int transform, float alpha, boolean visible) {
+                                captured.add(new HostCompositorBridge.SceneLayer(
+                                        surfaceId, zOrder, x, y, w, hPx, cropX, cropY, cropW, cropH,
+                                        transform, alpha, visible));
+                            }
+                            @Override public void clearSceneLayers(long h) { captured.clear(); }
+                            @Override public int renderCompositeFrame(long h, long s, int vw, int vh) { return 1; }
+                            @Override public long[] getStats(long h) { return new long[5]; }
+                        });
+                session.setHostCompositorBridge(bridge);
+                session.onSceneLayersUpdated(new UmlShmDisplayChannel.SceneLayersFrame(
+                        3L,
+                        java.util.List.of(new UmlShmDisplayChannel.LayerMetadata(
+                                101L, 1, 12, 24, 500, 400, 0, 0, 500, 400, 0, 0.85f, true))));
+                assertEquals(1, captured.size());
+                assertEquals(101L, captured.get(0).surfaceId());
+                assertEquals(12, captured.get(0).x());
+                assertEquals(24, captured.get(0).y());
+                bridge.close();
+            } finally {
+                session.close();
+                mockRelay.interrupt();
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void setHostCompositorBridgeAfterConnectStartsAndCyclesLayersClient() throws Exception {
+        ByteBuffer ring = createTestRing(2, 2);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
+        UmlShmDisplayChannel.ByteBufferShmRegion region =
+                new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0);
+
+        AtomicInteger layersConnections = new AtomicInteger(0);
+        CountDownLatch firstLayersClosed = new CountDownLatch(1);
+        CountDownLatch secondLayersClosed = new CountDownLatch(1);
+        CountDownLatch handshakeStarted = new CountDownLatch(1);
+        CountDownLatch handshakeClosed = new CountDownLatch(1);
+
+        try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            Thread mockRelay = new Thread(() -> {
+                while (!Thread.currentThread().isInterrupted() && !server.isClosed()) {
+                    final Socket client;
+                    try {
+                        client = server.accept();
+                    } catch (IOException e) {
+                        break;
+                    }
+                    Thread handler = new Thread(() -> {
+                        try (Socket sock = client) {
+                            sock.setSoTimeout(5_000);
+                            DataInputStream in = new DataInputStream(sock.getInputStream());
+                            DataOutputStream out = new DataOutputStream(sock.getOutputStream());
+                            String preamble = readAsciiLine(in);
+                            if (preamble.equals("ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + "\n")) {
+                                out.write("ORCHESTELLA/DISPLAY-SHM READY 1\n"
+                                        .getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                                sendShmNotify(out, 0, 1L);
+                                while (in.read() >= 0) {
+                                    // Keep SHM session alive until teardown.
+                                }
+                            } else if (preamble.equals("ORCHESTELLA/LAYERS 1 " + TOKEN + "\n")) {
+                                int connNo = layersConnections.incrementAndGet();
+                                if (connNo == 3) {
+                                    // This peer reads the preamble but never sends READY. Interrupt
+                                    // alone does not wake the client's blocking socket read.
+                                    handshakeStarted.countDown();
+                                    if (in.read() < 0) handshakeClosed.countDown();
+                                    return;
+                                }
+                                out.write("ORCHESTELLA/LAYERS READY 1\n"
+                                        .getBytes(StandardCharsets.US_ASCII));
+                                String frameLine = "ORCHESTELLA/LAYERS FRAME {\"generation\":"
+                                        + connNo + ",\"layers\":[{\"surface_id\":" + (1000L + connNo)
+                                        + ",\"z_order\":1,\"x\":10,\"y\":20,\"w\":640,\"h\":480,"
+                                        + "\"crop_x\":0,\"crop_y\":0,\"crop_w\":640,\"crop_h\":480,"
+                                        + "\"transform\":0,\"alpha\":1.0,\"visible\":true}]}\n";
+                                out.write(frameLine.getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                                while (in.read() >= 0) {
+                                    // Hold open until client cycles/closes the layers stream.
+                                }
+                                if (connNo == 1) {
+                                    firstLayersClosed.countDown();
+                                } else if (connNo == 2) {
+                                    secondLayersClosed.countDown();
+                                }
+                            }
+                        } catch (Exception ignored) {
+                            // Closed by test teardown or cycling.
+                        }
+                    }, "mock-layers-conn");
+                    handler.setDaemon(true);
+                    handler.start();
+                }
+            }, "mock-layers-late-attach");
+            mockRelay.setDaemon(true);
+            mockRelay.start();
+
+            RfbDisplayChannel.StreamConnector connector = () -> openLoopback(port);
+            UmlDisplaySession session = new UmlDisplaySession(
+                    connector, TOKEN, () -> null, () -> region, () -> true);
+            BlockingQueue<Long> bridge1Surfaces = new LinkedBlockingQueue<>();
+            BlockingQueue<Long> bridge2Surfaces = new LinkedBlockingQueue<>();
+            HostCompositorBridge bridge1 = new HostCompositorBridge(
+                    recordingLayersAdapter(bridge1Surfaces));
+            HostCompositorBridge bridge2 = new HostCompositorBridge(
+                    recordingLayersAdapter(bridge2Surfaces));
+            try {
+                session.onGenerationObserved(GENERATION);
+                assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+                assertTrue(session.isShmActive());
+                assertEquals("no LAYERS connection before bridge attached", 0, layersConnections.get());
+
+                // Late attach after connect() MUST launch ORCHESTELLA/LAYERS 1 and deliver scene layers.
+                session.setHostCompositorBridge(bridge1);
+                Long s1 = bridge1Surfaces.poll(5, TimeUnit.SECONDS);
+                assertNotNull("late-attached bridge must receive LAYERS frame", s1);
+                assertEquals(1001L, s1.longValue());
+                assertEquals(1, layersConnections.get());
+                assertEquals(HostCompositePolicy.PresentationTier.FALLBACK_SHM,
+                        session.presentationPolicyDecision().tier());
+                assertEquals(1, bridge1.renderCompositeFrame(1L, 640, 480));
+                assertEquals(HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE,
+                        session.presentationPolicyDecision().tier());
+
+                // Replacing bridge MUST cleanly close old LAYERS stream and reconnect for bridge2.
+                session.setHostCompositorBridge(bridge2);
+                assertTrue("previous LAYERS stream must close on bridge replacement",
+                        firstLayersClosed.await(5, TimeUnit.SECONDS));
+                Long s2 = bridge2Surfaces.poll(5, TimeUnit.SECONDS);
+                assertNotNull("replacement bridge must receive fresh LAYERS frame", s2);
+                assertEquals(1002L, s2.longValue());
+                assertEquals(2, layersConnections.get());
+                assertTrue("old bridge must not receive replacement frame", bridge1Surfaces.isEmpty());
+                bridge1.renderCompositeFrame(1L, 640, 480);
+                assertEquals(HostCompositePolicy.PresentationTier.FALLBACK_SHM,
+                        session.presentationPolicyDecision().tier());
+                bridge2.renderCompositeFrame(1L, 640, 480);
+                assertEquals(HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE,
+                        session.presentationPolicyDecision().tier());
+
+                // Detaching bridge closes the active LAYERS stream cleanly.
+                session.setHostCompositorBridge(null);
+                assertTrue("LAYERS stream must close when bridge detached",
+                        secondLayersClosed.await(5, TimeUnit.SECONDS));
+                session.downgradeHostComposite(HostCompositePolicy.ReasonCode.HOST_COMPOSITE_EGL_IMAGE_FAILED);
+                assertEquals(HostCompositePolicy.PresentationTier.FALLBACK_SHM,
+                        session.presentationPolicyDecision().tier());
+                session.setHostCompositorBridge(bridge1);
+                assertTrue(handshakeStarted.await(2, TimeUnit.SECONDS));
+                session.setHostCompositorBridge(null);
+                assertTrue("detach must close the socket even before READY",
+                        handshakeClosed.await(2, TimeUnit.SECONDS));
+                assertTrue(bridge1Surfaces.isEmpty());
+                assertTrue(bridge2Surfaces.isEmpty());
+                assertTrue(session.isShmActive());
+            } finally {
+                bridge1.close();
+                bridge2.close();
+                session.close();
+                mockRelay.interrupt();
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void setHostCompositorBridgeDoesNotStartLayersWhenSessionNotConnected() throws Exception {
+        AtomicInteger connectAttempts = new AtomicInteger(0);
+        RfbDisplayChannel.StreamConnector failingConnector = () -> {
+            connectAttempts.incrementAndGet();
+            throw new IOException("connection refused");
+        };
+        UmlDisplaySession session = new UmlDisplaySession(
+                failingConnector, TOKEN, () -> null, null, () -> false);
+        BlockingQueue<Long> received = new LinkedBlockingQueue<>();
+        HostCompositorBridge bridge = new HostCompositorBridge(recordingLayersAdapter(received));
+        try {
+            assertTrue(session.connect(new RfbDisplayChannel.InputCapabilities(true, true, true), true));
+            long deadline = System.currentTimeMillis() + 3_000L;
+            while (session.state() != DisplayChannel.ConnectionState.ERROR
+                    && System.currentTimeMillis() < deadline) {
+                Thread.sleep(15L);
+            }
+            assertEquals(DisplayChannel.ConnectionState.ERROR, session.state());
+            assertFalse(session.isConnected());
+            int attemptsAfterFailedConnect = connectAttempts.get();
+
+            // Even though connectRfbLocked set activeTransport=RFB, isConnected() is false so
+            // late-attaching a bridge MUST NOT spawn an unnecessary LAYERS connection attempt.
+            session.setHostCompositorBridge(bridge);
+            Thread.sleep(150L);
+            assertEquals(attemptsAfterFailedConnect, connectAttempts.get());
+        } finally {
+            bridge.close();
+            session.close();
+        }
+    }
+
+    private static HostCompositorBridge.NativeAdapter recordingLayersAdapter(
+            BlockingQueue<Long> receivedSurfaceIds) {
+        return new HostCompositorBridge.NativeAdapter() {
+            @Override public boolean available() { return true; }
+            @Override public long create() { return 21L; }
+            @Override public void destroy(long handle) {}
+            @Override public boolean startSocket(long h, String s, String t) { return true; }
+            @Override public void stopSocket(long h) {}
+            @Override public boolean onSurfaceCreated(long h, android.view.Surface s) { return true; }
+            @Override public void onSurfaceChanged(long h, int w, int hPx) {}
+            @Override public void onSurfaceDestroyed(long h) {}
+            @Override public void updateSceneLayer(long h, long surfaceId, int zOrder,
+                    int x, int y, int w, int hPx, int cropX, int cropY, int cropW,
+                    int cropH, int transform, float alpha, boolean visible) {
+                receivedSurfaceIds.offer(surfaceId);
+            }
+            @Override public void clearSceneLayers(long h) {}
+            @Override public int renderCompositeFrame(long h, long s, int vw, int vh) { return 1; }
+            @Override public long[] getStats(long h) { return new long[5]; }
+        };
+    }
 }

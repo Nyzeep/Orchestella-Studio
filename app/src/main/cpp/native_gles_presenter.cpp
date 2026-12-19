@@ -173,6 +173,25 @@ Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativePresentRgbaDi
 }
 
 JNIEXPORT void JNICALL
+Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativeSetDeferSwap(
+    JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jboolean defer) {
+    if (handle != 0) {
+        auto* presenter = reinterpret_cast<orchestella::NativeGlesPresenter*>(handle);
+        presenter->setDeferSwap(defer == JNI_TRUE);
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativeFlushDeferredSwap(
+    JNIEnv* /*env*/, jclass /*clazz*/, jlong handle) {
+    if (handle != 0) {
+        auto* presenter = reinterpret_cast<orchestella::NativeGlesPresenter*>(handle);
+        return presenter->flushDeferredSwap() ? JNI_TRUE : JNI_FALSE;
+    }
+    return JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
 Java_io_github_nyzeep_orchestella_NativeGlesSurfacePresenter_nativeClear(
     JNIEnv* /*env*/, jclass /*clazz*/, jlong handle, jint argbColor) {
     if (handle != 0) {

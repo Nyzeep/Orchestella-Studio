@@ -461,4 +461,28 @@ public final class WaylandSurfaceViewLifecycleTest {
         surfaceController.onActivityDestroyed();
         assertTrue(controller.getResizeDebounce().isClosed());
     }
+
+    @Test
+    public void textEditorCheckAndInputConnectionRenewalFollowChannelState() {
+        TestPresenter presenter = new TestPresenter();
+        WaylandSurfaceController controller = new WaylandSurfaceController(
+                new DoubleBufferedRenderer(presenter, Runnable::run), new TestScheduler());
+        WaylandSurfaceView view = new WaylandSurfaceView(null, controller);
+        assertFalse(view.onCheckIsTextEditor());
+
+        FakeDisplayChannel channel = new FakeDisplayChannel();
+        view.bind(new FakeDisplayControl(), channel);
+        assertTrue(view.onCheckIsTextEditor());
+
+        ImeBridgeInputConnection first = view.getImeBridgeInputConnection();
+        ImeBridgeInputConnection renewed =
+                (ImeBridgeInputConnection) view.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
+        assertNotNull(renewed);
+        assertFalse(first.commitText("stale", 1));
+        assertTrue(renewed.commitText("active", 1));
+
+        channel.state = DisplayChannel.ConnectionState.DISCONNECTED;
+        assertFalse(view.onCheckIsTextEditor());
+        view.onDestroy();
+    }
 }

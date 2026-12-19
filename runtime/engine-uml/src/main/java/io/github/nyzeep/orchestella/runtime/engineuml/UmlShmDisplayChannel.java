@@ -10,6 +10,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Lock-free 3-slot Mailbox SHM {@link DisplayChannel} for UML guests.
@@ -30,6 +32,11 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     public static final String PREAMBLE_PREFIX = "ORCHESTELLA/DISPLAY-SHM 1 ";
     public static final String READY_LINE = "ORCHESTELLA/DISPLAY-SHM READY 1";
     public static final String ERROR_PREFIX = "ORCHESTELLA/DISPLAY ERROR ";
+    public static final String LAYERS_PREAMBLE_PREFIX = "ORCHESTELLA/LAYERS 1 ";
+    public static final String LAYERS_READY_LINE = "ORCHESTELLA/LAYERS READY 1";
+    public static final String LAYERS_FRAME_PREFIX = "ORCHESTELLA/LAYERS FRAME ";
+    public static final int MAX_LAYERS_PER_FRAME = 32;
+    public static final int MAX_LAYERS_LINE_BYTES = 16384;
 
     public static final int NOTIFY_FRAME = 0x01;
     public static final int NOTIFY_FRAME_BYTES = 16;
@@ -45,6 +52,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     public static final int MAX_TEXT_UTF8_BYTES = 4096;
     private static final int MAX_HANDSHAKE_LINE_BYTES = 256;
     private static final int MAX_SEQLOCK_RETRIES = 3;
+    private static final int READER_POLL_TIMEOUT_MS = 20;
     private static final long READER_JOIN_TIMEOUT_MS = 500L;
     private static final int MAX_PENDING_WRITES = 512;
     // API-1 full memory barrier: AtomicInteger.getAndAdd(0) executes an acquire+release atomic
@@ -249,6 +257,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     private long statFullFrames;
     private long statInvalidFrames;
     private long statTornRetries;
+    private final AtomicLong statTimeoutRecoveryFrames = new AtomicLong();
     private long statFirstFrameNanos;
     private long statLastFrameNanos;
     private int statSharedUnmapErrno;
@@ -348,6 +357,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 return false;
             }
 
+            opened.setReadTimeoutMillis(READER_POLL_TIMEOUT_MS);
             transitionLocked(ConnectionState.CONNECTED, "display-shm connected");
             writeQueue.clear();
             Thread writer = new Thread(() -> runWriter(opened), "uml-shm-display-writer");
@@ -643,16 +653,38 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         }
     }
 
+    /** Number of frames recovered by polling the mapped ring after a notify read timeout. */
+    public long timeoutRecoveryFrames() {
+        return statTimeoutRecoveryFrames.get();
+    }
+
     private void runReader(RfbDisplayChannel.Streams sessionStreams, MappedRegion sessionMapping) {
         byte[] notifyBuf = new byte[NOTIFY_FRAME_BYTES];
+        int offset = 0;
         InputStream in = sessionStreams.input();
         try {
             while (!closing && streams == sessionStreams && state == ConnectionState.CONNECTED) {
-                readFully(in, notifyBuf, NOTIFY_FRAME_BYTES);
-                int type = notifyBuf[0] & 0xFF;
-                int slotIndex = notifyBuf[1] & 0xFF;
-                if (type == NOTIFY_FRAME) {
-                    pollLatestFrameInternal(sessionMapping, slotIndex);
+                try {
+                    int read = in.read(notifyBuf, offset, NOTIFY_FRAME_BYTES - offset);
+                    if (read < 0) {
+                        throw new EOFException("unexpected EOF on display-shm stream");
+                    }
+                    offset += read;
+                    if (offset == NOTIFY_FRAME_BYTES) {
+                        offset = 0;
+                        int type = notifyBuf[0] & 0xFF;
+                        int slotIndex = notifyBuf[1] & 0xFF;
+                        if (type == NOTIFY_FRAME) {
+                            pollLatestFrameInternal(sessionMapping, slotIndex);
+                        }
+                    }
+                } catch (SocketTimeoutException idle) {
+                    // display.shm is locally mmap()'d: checking latestFrameSeq on read timeout
+                    // prevents permanent display freezes if a TCP wakeup stalls in busybox nc/passt.
+                    // Partial notify bytes stay buffered in notifyBuf[0..offset).
+                    if (pollLatestFrameInternal(sessionMapping, -1)) {
+                        statTimeoutRecoveryFrames.incrementAndGet();
+                    }
                 }
             }
         } catch (IOException ended) {
@@ -1079,7 +1111,10 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     }
 
     private static String readBoundedAsciiLine(InputStream in, int maxBytes) throws IOException {
-        byte[] buf = new byte[maxBytes];
+        return readBoundedAsciiLine(in, new byte[maxBytes]);
+    }
+
+    private static String readBoundedAsciiLine(InputStream in, byte[] buf) throws IOException {
         int count = 0;
         while (true) {
             int b = in.read();
@@ -1090,7 +1125,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 int len = count > 0 && buf[count - 1] == '\r' ? count - 1 : count;
                 return new String(buf, 0, len, StandardCharsets.US_ASCII);
             }
-            if (count >= maxBytes) {
+            if (count >= buf.length) {
                 return null;
             }
             buf[count++] = (byte) b;
@@ -1109,4 +1144,409 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     }
 
     private record CandidateSlot(int slotIndex, long writeSeq) {}
+
+    /** Scene layer metadata emitted by {@code display-relay.py} over {@code ORCHESTELLA/LAYERS 1}. */
+    public record LayerMetadata(
+            long surfaceId,
+            int zOrder,
+            int x,
+            int y,
+            int width,
+            int height,
+            int cropX,
+            int cropY,
+            int cropWidth,
+            int cropHeight,
+            int transform,
+            float alpha,
+            boolean visible) {}
+
+    /** Parsed {@code ORCHESTELLA/LAYERS FRAME} payload. */
+    public record SceneLayersFrame(long generation, java.util.List<LayerMetadata> layers) {
+        public SceneLayersFrame {
+            layers = layers != null ? java.util.Collections.unmodifiableList(new java.util.ArrayList<>(layers))
+                    : java.util.Collections.emptyList();
+        }
+    }
+
+    @FunctionalInterface
+    public interface LayersListener {
+        void onLayersUpdated(SceneLayersFrame frame);
+    }
+
+    /**
+     * Parses a single {@code ORCHESTELLA/LAYERS FRAME {...}} line without external JSON
+     * dependencies (API-26 / pure-JVM safe, bounded to {@value #MAX_LAYERS_PER_FRAME} layers).
+     */
+    public static SceneLayersFrame parseLayersFrameLine(String line) {
+        if (line == null) {
+            throw new IllegalArgumentException("layers line must not be null");
+        }
+        String trimmed = line.trim();
+        if (!trimmed.startsWith(LAYERS_FRAME_PREFIX)) {
+            throw new IllegalArgumentException("missing ORCHESTELLA/LAYERS FRAME prefix");
+        }
+        String json = trimmed.substring(LAYERS_FRAME_PREFIX.length()).trim();
+        if (json.length() > MAX_LAYERS_LINE_BYTES) {
+            throw new IllegalArgumentException("layers JSON exceeds max line size");
+        }
+        MiniJsonParser parser = new MiniJsonParser(json);
+        java.util.Map<String, Object> root = parser.parseObject();
+        parser.expectEnd();
+        long generation = toLong(root.get("generation"), 0L);
+        Object rawLayers = root.get("layers");
+        if (rawLayers == null) {
+            return new SceneLayersFrame(generation, java.util.Collections.emptyList());
+        }
+        if (!(rawLayers instanceof java.util.List<?> list)) {
+            throw new IllegalArgumentException("layers field must be an array");
+        }
+        if (list.size() > MAX_LAYERS_PER_FRAME) {
+            throw new IllegalArgumentException("layers count exceeds max " + MAX_LAYERS_PER_FRAME);
+        }
+        java.util.List<LayerMetadata> parsed = new java.util.ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof java.util.Map<?, ?> obj)) {
+                throw new IllegalArgumentException("layer entry must be an object");
+            }
+            long surfaceId = toLong(obj.get("surface_id"), -1L);
+            if (surfaceId <= 0L) {
+                throw new IllegalArgumentException("layer missing valid surface_id");
+            }
+            int zOrder = toInt(obj.get("z_order"), 1);
+            int x = toInt(obj.get("x"), 0);
+            int y = toInt(obj.get("y"), 0);
+            int w = Math.max(0, toInt(obj.get("w"), 0));
+            int h = Math.max(0, toInt(obj.get("h"), 0));
+            int cropX = Math.max(0, toInt(obj.get("crop_x"), 0));
+            int cropY = Math.max(0, toInt(obj.get("crop_y"), 0));
+            int cropW = Math.max(0, toInt(obj.get("crop_w"), 0));
+            int cropH = Math.max(0, toInt(obj.get("crop_h"), 0));
+            int transform = Math.max(0, Math.min(7, toInt(obj.get("transform"), 0)));
+            float alpha = clampAlpha(toFloat(obj.get("alpha"), 1.0f));
+            boolean visible = toBoolean(obj.get("visible"), true);
+            parsed.add(new LayerMetadata(
+                    surfaceId, zOrder, x, y, w, h, cropX, cropY, cropW, cropH,
+                    transform, alpha, visible));
+        }
+        return new SceneLayersFrame(generation, parsed);
+    }
+
+    /** Authenticated stream client consuming {@code ORCHESTELLA/LAYERS 1} scene metadata frames. */
+    public static final class LayersClient implements AutoCloseable {
+        private final RfbDisplayChannel.StreamConnector connector;
+        private final String token;
+        private final LayersListener listener;
+        private final Object lifecycleLock = new Object();
+        private volatile boolean closing;
+        private volatile RfbDisplayChannel.Streams streams;
+        private volatile Thread readerThread;
+        private boolean connecting;
+
+        public LayersClient(
+                RfbDisplayChannel.StreamConnector connector,
+                String token,
+                LayersListener listener) {
+            this.connector = Objects.requireNonNull(connector, "connector");
+            this.token = Objects.requireNonNull(token, "token");
+            if (!UmlGpuEndpointLayout.isValidHexToken(token)) {
+                throw new IllegalArgumentException("layers token must be 64 lowercase hex characters");
+            }
+            this.listener = Objects.requireNonNull(listener, "listener");
+        }
+
+        public boolean connect() {
+            synchronized (lifecycleLock) {
+                if (closing || connecting || readerThread != null) return false;
+                connecting = true;
+            }
+            RfbDisplayChannel.Streams candidate = null;
+            boolean connected = false;
+            try {
+                final RfbDisplayChannel.Streams opened = Objects.requireNonNull(connector.open());
+                candidate = opened;
+                synchronized (lifecycleLock) {
+                    if (closing) return false;
+                    // close() must own the socket before any potentially blocking handshake I/O.
+                    streams = opened;
+                }
+                InputStream input = new java.io.BufferedInputStream(opened.input());
+                OutputStream out = opened.output();
+                out.write((LAYERS_PREAMBLE_PREFIX + token + "\n").getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                if (!LAYERS_READY_LINE.equals(readBoundedAsciiLine(input, MAX_HANDSHAKE_LINE_BYTES))) {
+                    return false;
+                }
+                synchronized (lifecycleLock) {
+                    if (closing || streams != opened) return false;
+                    Thread t = new Thread(() -> readLoop(opened, input), "uml-layers-reader");
+                    t.setDaemon(true);
+                    readerThread = t;
+                    t.start();
+                    connected = true;
+                    return true;
+                }
+            } catch (IOException | RuntimeException failed) {
+                return false;
+            } finally {
+                synchronized (lifecycleLock) {
+                    connecting = false;
+                    if (!connected) streams = null;
+                }
+                if (!connected && candidate != null) candidate.close();
+            }
+        }
+
+        private void readLoop(RfbDisplayChannel.Streams opened, InputStream in) {
+            try {
+                byte[] lineBuffer = new byte[MAX_LAYERS_LINE_BYTES];
+                while (!closing && streams == opened) {
+                    String line = readBoundedAsciiLine(in, lineBuffer);
+                    if (line == null) {
+                        break;
+                    }
+                    if (!line.startsWith(LAYERS_FRAME_PREFIX)) {
+                        continue;
+                    }
+                    try {
+                        SceneLayersFrame frame = parseLayersFrameLine(line);
+                        if (!closing && streams == opened) listener.onLayersUpdated(frame);
+                    } catch (IllegalArgumentException ignored) {
+                        // Ignore malformed layer frame without crashing session.
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                opened.close();
+            }
+        }
+
+        @Override
+        public void close() {
+            RfbDisplayChannel.Streams toClose;
+            Thread toJoin;
+            synchronized (lifecycleLock) {
+                closing = true;
+                toClose = streams;
+                streams = null;
+                toJoin = readerThread;
+                readerThread = null;
+            }
+            if (toClose != null) {
+                toClose.close();
+            }
+            if (toJoin != null && toJoin != Thread.currentThread()) {
+                toJoin.interrupt();
+                try {
+                    toJoin.join(READER_JOIN_TIMEOUT_MS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    private static int toInt(Object val, int fallback) {
+        if (val instanceof Number n) {
+            return n.intValue();
+        }
+        return fallback;
+    }
+
+    private static long toLong(Object val, long fallback) {
+        if (val instanceof Number n) {
+            return n.longValue();
+        }
+        return fallback;
+    }
+
+    private static float toFloat(Object val, float fallback) {
+        if (val instanceof Number n) {
+            return n.floatValue();
+        }
+        return fallback;
+    }
+
+    private static float clampAlpha(float alpha) {
+        if (!Float.isFinite(alpha)) {
+            throw new IllegalArgumentException("layer alpha must be finite");
+        }
+        return Math.max(0.0f, Math.min(1.0f, alpha));
+    }
+
+    private static boolean toBoolean(Object val, boolean fallback) {
+        if (val instanceof Boolean b) {
+            return b;
+        }
+        return fallback;
+    }
+
+    private static final class MiniJsonParser {
+        private final String s;
+        private int pos;
+
+        MiniJsonParser(String s) {
+            this.s = s;
+        }
+
+        void expectEnd() {
+            skipWs();
+            if (pos != s.length()) {
+                throw new IllegalArgumentException("unexpected trailing JSON characters");
+            }
+        }
+
+        java.util.Map<String, Object> parseObject() {
+            skipWs();
+            expect('{');
+            java.util.Map<String, Object> map = new java.util.LinkedHashMap<>();
+            skipWs();
+            if (peek('}')) {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWs();
+                String key = parseString();
+                skipWs();
+                expect(':');
+                Object value = parseValue();
+                map.put(key, value);
+                skipWs();
+                if (peek(',')) {
+                    pos++;
+                } else if (peek('}')) {
+                    pos++;
+                    return map;
+                } else {
+                    throw new IllegalArgumentException("expected ',' or '}' in JSON object");
+                }
+            }
+        }
+
+        private java.util.List<Object> parseArray() {
+            expect('[');
+            java.util.List<Object> list = new java.util.ArrayList<>();
+            skipWs();
+            if (peek(']')) {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(parseValue());
+                skipWs();
+                if (peek(',')) {
+                    pos++;
+                } else if (peek(']')) {
+                    pos++;
+                    return list;
+                } else {
+                    throw new IllegalArgumentException("expected ',' or ']' in JSON array");
+                }
+            }
+        }
+
+        private Object parseValue() {
+            skipWs();
+            if (pos >= s.length()) {
+                throw new IllegalArgumentException("unexpected end of JSON");
+            }
+            char c = s.charAt(pos);
+            if (c == '{') return parseObject();
+            if (c == '[') return parseArray();
+            if (c == '"') return parseString();
+            if (c == 't' && s.startsWith("true", pos)) {
+                pos += 4;
+                return Boolean.TRUE;
+            }
+            if (c == 'f' && s.startsWith("false", pos)) {
+                pos += 5;
+                return Boolean.FALSE;
+            }
+            if (c == 'n' && s.startsWith("null", pos)) {
+                pos += 4;
+                return null;
+            }
+            return parseNumber();
+        }
+
+        private String parseString() {
+            expect('"');
+            StringBuilder out = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') {
+                    return out.toString();
+                }
+                if (c == '\\') {
+                    if (pos >= s.length()) {
+                        throw new IllegalArgumentException("unterminated escape");
+                    }
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"', '\\', '/' -> out.append(esc);
+                        case 'b' -> out.append('\b');
+                        case 'f' -> out.append('\f');
+                        case 'n' -> out.append('\n');
+                        case 'r' -> out.append('\r');
+                        case 't' -> out.append('\t');
+                        case 'u' -> {
+                            if (pos + 4 > s.length()) {
+                                throw new IllegalArgumentException("invalid unicode escape");
+                            }
+                            out.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                            pos += 4;
+                        }
+                        default -> throw new IllegalArgumentException("unknown escape: " + esc);
+                    }
+                } else {
+                    out.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated JSON string");
+        }
+
+        private Number parseNumber() {
+            int start = pos;
+            if (pos < s.length() && s.charAt(pos) == '-') pos++;
+            boolean isFloat = false;
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if (c >= '0' && c <= '9') {
+                    pos++;
+                } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+                    if (c == '.' || c == 'e' || c == 'E') isFloat = true;
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+            if (pos == start) {
+                throw new IllegalArgumentException("expected JSON number");
+            }
+            String token = s.substring(start, pos);
+            try {
+                return isFloat ? Double.parseDouble(token) : Long.parseLong(token);
+            } catch (NumberFormatException bad) {
+                throw new IllegalArgumentException("invalid JSON number: " + token, bad);
+            }
+        }
+
+        private void skipWs() {
+            while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) {
+                pos++;
+            }
+        }
+
+        private boolean peek(char expected) {
+            return pos < s.length() && s.charAt(pos) == expected;
+        }
+
+        private void expect(char expected) {
+            if (pos >= s.length() || s.charAt(pos) != expected) {
+                throw new IllegalArgumentException("expected '" + expected + "'");
+            }
+            pos++;
+        }
+    }
 }

@@ -7,11 +7,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(orchestella_gles SHARED
     native_gles_presenter.cpp
     graphics/native_gles_presenter.cpp
+    graphics/host_compositor.cpp
+    uml_ahb_compositor_jni.cpp
 )
 
 target_include_directories(orchestella_gles PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/graphics
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/uml-vk-host
 )
 
 target_link_options(orchestella_gles PRIVATE

@@ -17,6 +17,14 @@
 #define VKREM_FLAG_HOSTFS    (1u << 0)
 /* Negotiated in VkRemAuthResp and scoped to OP_CREATE_GRAPHICS_PIPELINES. */
 #define VKREM_FLAG_PIPELINE_RENDERING (1u << 1)
+/* Reserved for W04 single-window QA probe compatibility. */
+#define VKREM_FLAG_QA_PRESENT (1u << 2)
+/* Multi-surface triple-buffered AHB host compositor (zero guest readback). */
+#define VKREM_FLAG_HOST_COMPOSITE (1u << 3)
+/* Batched RPC envelope (OP_BATCH_RPC) for async mutation coalescing. */
+#define VKREM_FLAG_BATCH_RPC (1u << 4)
+/* Async present with piggybacked retired_slot_mask in VkRemRespHdr.reserved. */
+#define VKREM_FLAG_ASYNC_PRESENT (1u << 5)
 
 #define VKREM_AUTH_OK        0u
 #define VKREM_AUTH_FAILED    1u
@@ -45,8 +53,53 @@ typedef struct {
     int32_t  vk_result;
     uint32_t flags;
     uint32_t payload_len;
-    uint32_t reserved;
+    uint32_t reserved; /* Piggybacked retired_slot_mask for swapchain slot reuse */
 } VkRemRespHdr;
+
+/* Response flags for OP_QUEUE_PRESENT_COMPOSITE */
+#define VKREM_RESP_FLAG_SEMAPHORES_CONSUMED (1u << 1)
+
+/* Composite socket IPC frame header (Host Vulkan Daemon -> Android HostCompositor) */
+#define VKREM_COMP_FRAME_FLAG_BGRA        (1u << 0)
+#define VKREM_COMP_FRAME_FLAG_OPAQUE      (1u << 1)
+#define VKREM_COMP_FRAME_FLAG_PREMULT     (1u << 2)
+#define VKREM_COMP_FRAME_FLAG_DESTROY     (1u << 3)
+
+typedef struct {
+    uint32_t magic;           /* VKREM_COMP_MAGIC (0x4F434D50u) */
+    uint32_t version;         /* VKREM_COMP_PROTO_VERSION (1u) */
+    uint64_t surface_id;
+    uint32_t slot_idx;        /* 0 .. VKREM_COMP_SLOTS_PER_SURFACE - 1 */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;          /* VkFormat or AHardwareBuffer format */
+    uint32_t flags;           /* VKREM_COMP_FRAME_FLAG_* */
+    uint64_t generation;
+    int32_t  crop[4];         /* x, y, w, h */
+    int32_t  dst[4];          /* x, y, w, h */
+    int32_t  z_order;
+    uint32_t transform;
+    uint32_t alpha_milli;     /* 0..1000 */
+    uint8_t  sync_fd_present; /* 1 if SCM_RIGHTS acquire_sync_fd follows */
+    uint8_t  ahb_sent;        /* 1 if AHardwareBuffer_sendHandleToUnixSocket follows */
+    uint8_t  reserved[2];
+} VkCompFrameMsg;
+
+/* Composite socket retire ACK (Android HostCompositor -> Host Vulkan Daemon) */
+typedef struct {
+    uint32_t magic;           /* VKREM_COMP_RETIRE_MAGIC (0x4F434D52u) */
+    uint32_t version;         /* VKREM_COMP_PROTO_VERSION (1u) */
+    uint64_t surface_id;
+    uint32_t slot_idx;
+    uint32_t has_retire_fd;   /* 1 if SCM_RIGHTS release_sync_fd follows */
+    uint64_t generation;
+} VkCompRetireMsg;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(VkCompFrameMsg) == 96u, "VkCompFrameMsg ABI size");
+_Static_assert(sizeof(VkCompRetireMsg) == 32u, "VkCompRetireMsg ABI size");
+#endif
 
 enum VkRemOpcode {
     OP_ENUMERATE_INSTANCE_VERSION = 1,
@@ -175,6 +228,21 @@ enum VkRemOpcode {
     OP_QUEUE_SUBMIT = 170,
     OP_QUEUE_SUBMIT2,
     OP_QUEUE_BIND_SPARSE,
+
+    /* Reserved for W04 QA present probe compatibility */
+    OP_QA_PRESENT = 180,
+
+    /* Batched RPC & zero-readback multi-surface host compositor opcodes */
+    OP_BATCH_RPC = 190,
+    OP_COMPOSITOR_SURFACE_CTRL = 191,
+    OP_QUEUE_PRESENT_COMPOSITE = 192,
+};
+
+/* Surface control sub-actions for OP_COMPOSITOR_SURFACE_CTRL */
+enum VkCompSurfaceCtrlOp {
+    VKREM_COMP_CTRL_CREATE = 1,
+    VKREM_COMP_CTRL_UPDATE = 2,
+    VKREM_COMP_CTRL_DESTROY = 3,
 };
 
 /* Sub-opcodes inside OP_SUBMIT_COMMAND_STREAM */

@@ -78,6 +78,22 @@ public final class RfbDisplayChannel implements DisplayChannel {
         public InputStream input() { return input; }
         public OutputStream output() { return output; }
 
+        /**
+         * Configures a socket read timeout when {@code transport} is a {@link java.net.Socket}.
+         * Returns {@code true} if applied.
+         */
+        public boolean setReadTimeoutMillis(int timeoutMs) {
+            if (timeoutMs >= 0 && transport instanceof java.net.Socket socket) {
+                try {
+                    socket.setSoTimeout(timeoutMs);
+                    return true;
+                } catch (java.net.SocketException ignored) {
+                    return false;
+                }
+            }
+            return false;
+        }
+
         @Override
         public void close() {
             if (!closed.compareAndSet(false, true)) {

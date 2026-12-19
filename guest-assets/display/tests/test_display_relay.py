@@ -1695,6 +1695,232 @@ class ShmDisplayHandoffTests(unittest.TestCase):
                 server_thread.join(timeout=2)
 
 
+class LayersProtocolTests(unittest.TestCase):
+    def test_authorize_mode_layers_and_backward_compat(self):
+        host, server = socket.socketpair()
+        try:
+            host.sendall(relay.LAYERS_PREAMBLE + TOKEN + b"\n")
+            mode = relay.authorize_mode(server.fileno(), server.fileno(), TOKEN, allow_layers=True)
+            self.assertEqual("layers", mode)
+
+            host.sendall(relay.LAYERS_PREAMBLE + TOKEN + b"\n")
+            host.sendall(relay.PREAMBLE + TOKEN + b"\n")
+            mode_legacy = relay.authorize_mode(server.fileno(), server.fileno(), TOKEN, allow_layers=False)
+            self.assertEqual("rfb", mode_legacy)
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR protocol\n", read_line(host.fileno()))
+
+            bad_token = b"0" * 64
+            host.sendall(relay.LAYERS_PREAMBLE + bad_token + b"\n")
+            host.sendall(relay.LAYERS_PREAMBLE + TOKEN + b"\n")
+            mode_retry = relay.authorize_mode(
+                server.fileno(), server.fileno(), TOKEN, max_attempts=2, allow_layers=True
+            )
+            self.assertEqual("layers", mode_retry)
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR auth\n", read_line(host.fileno()))
+        finally:
+            host.close()
+            server.close()
+
+    def test_sanitize_bounds_clamping_sort_and_rejections(self):
+        raw = {
+            "generation": 42,
+            "layers": [
+                {
+                    "surface_id": 20,
+                    "z_order": 50000,
+                    "x": -99999,
+                    "y": 99999,
+                    "w": 8192,
+                    "h": -10,
+                    "crop_x": -5,
+                    "crop_y": 9999,
+                    "crop_w": 5000,
+                    "crop_h": 120,
+                    "transform": 12,
+                    "alpha": 1.8,
+                    "visible": True,
+                },
+                {
+                    "surface_id": 10,
+                    "z_order": 2,
+                    "x": 100,
+                    "y": 200,
+                    "w": 800,
+                    "h": 600,
+                    "alpha": -0.5,
+                    "visible": False,
+                },
+            ],
+        }
+        frame = relay.encode_layers_frame(raw)
+        decoded = relay.decode_layers_frame(frame)
+        self.assertEqual(42, decoded["generation"])
+        self.assertEqual([10, 20], [layer["surface_id"] for layer in decoded["layers"]])
+        l0, l1 = decoded["layers"]
+        self.assertEqual(0.0, l0["alpha"])
+        self.assertFalse(l0["visible"])
+        self.assertEqual(32768, l1["z_order"])
+        self.assertEqual(-32768, l1["x"])
+        self.assertEqual(32768, l1["y"])
+        self.assertEqual(4096, l1["w"])
+        self.assertEqual(0, l1["h"])
+        self.assertEqual(0, l1["crop_x"])
+        self.assertEqual(4096, l1["crop_y"])
+        self.assertEqual(4096, l1["crop_w"])
+        self.assertEqual(7, l1["transform"])
+        self.assertEqual(1.0, l1["alpha"])
+
+        with self.assertRaises(relay.Rejected):
+            relay.decode_layers_frame(b'ORCHESTELLA/LAYERS FRAME {"generation":1,"layers":[{"surface_id":1,"alpha":NaN}]}\n')
+        with self.assertRaises(relay.Rejected):
+            relay.sanitize_layers_payload({"generation": 1, "layers": [{"surface_id": 0}]})
+        with self.assertRaises(relay.Rejected):
+            relay.sanitize_layers_payload({"generation": 1, "layers": [{"surface_id": 1 << 63}]})
+        # 64-bit (pid << 32) | seq surface IDs from uml_vk_wsi_wayland.inc must be accepted.
+        pid_surface_id = (4321 << 32) | 7
+        sanitized_64 = relay.sanitize_layers_payload(
+            {"generation": 3, "layers": [{"surface_id": pid_surface_id, "z_order": 1, "w": 640, "h": 480}]}
+        )
+        self.assertEqual(pid_surface_id, sanitized_64["layers"][0]["surface_id"])
+        with self.assertRaises(relay.Rejected):
+            relay.sanitize_layers_payload({"generation": 1, "layers": [{"surface_id": 1}, {"surface_id": 1}]})
+        with self.assertRaises(relay.Rejected):
+            relay.sanitize_layers_payload({"generation": 1, "layers": [{"surface_id": i + 1} for i in range(33)]})
+
+    def test_serve_layers_session_streams_sanitized_frames_and_unavailable(self):
+        host, server = socket.socketpair()
+        try:
+            def fail_connect():
+                raise relay.Rejected("socket-permissions")
+
+            ok = relay.serve_layers_session(server.fileno(), server.fileno(), fail_connect)
+            self.assertFalse(ok)
+            self.assertEqual(b"ORCHESTELLA/DISPLAY ERROR layers-unavailable\n", read_line(host.fileno()))
+        finally:
+            host.close()
+            server.close()
+
+        host, server = socket.socketpair()
+        backend_relay, backend_peer = socket.socketpair()
+        backend_relay.setblocking(False)
+        try:
+            done = []
+
+            def run_session():
+                done.append(relay.serve_layers_session(server.fileno(), server.fileno(), lambda: backend_relay))
+
+            t = threading.Thread(target=run_session, daemon=True)
+            t.start()
+            self.assertEqual(relay.LAYERS_READY, read_line(host.fileno()))
+            backend_peer.sendall(b'{"generation":7,"layers":[{"surface_id":9,"z_order":3,"x":10,"y":20,"w":9000,"h":300,"alpha":0.75}]}\n')
+            line = read_line(host.fileno())
+            parsed = relay.decode_layers_frame(line)
+            self.assertEqual(7, parsed["generation"])
+            self.assertEqual(1, len(parsed["layers"]))
+            self.assertEqual(4096, parsed["layers"][0]["w"])
+            self.assertEqual(0.75, parsed["layers"][0]["alpha"])
+            backend_peer.close()
+            t.join(timeout=3)
+            self.assertEqual([True], done)
+        finally:
+            host.close()
+            server.close()
+            backend_peer.close()
+
+    def test_uml_loopback_dispatches_layers_alongside_shm_and_rfb(self):
+        user = SimpleNamespace(pw_name="orchestella", pw_uid=1234, pw_gid=1234, pw_dir="/tmp/orchestella-home")
+        listener = relay.create_uml_loopback_listener(port=0)
+        port = listener.getsockname()[1]
+        modes = []
+
+        def fake_layers(_u, _rfd, wfd):
+            modes.append("layers")
+            relay.write_all(wfd, relay.LAYERS_READY)
+            return 0
+
+        def fake_shm(_u, _rfd, wfd):
+            modes.append("shm")
+            relay.write_all(wfd, b"ORCHESTELLA/DISPLAY-SHM READY 1\n")
+            return 0
+
+        def fake_rfb(_u, _rfd, wfd):
+            modes.append("rfb")
+            relay.write_all(wfd, relay.READY)
+            return 0
+
+        supervisor = relay.create_supervisor("uml-loopback", user, TOKEN)
+        with patch.object(relay, "launch_layers_worker", side_effect=fake_layers), \
+             patch.object(relay, "launch_shm_worker", side_effect=fake_shm), \
+             patch.object(relay, "launch_worker", side_effect=fake_rfb):
+            server_thread = threading.Thread(
+                target=relay.serve_uml_loopback,
+                args=(listener, supervisor),
+                kwargs={"max_connections": 3},
+                daemon=True,
+            )
+            server_thread.start()
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c1:
+                    c1.sendall(relay.LAYERS_PREAMBLE + TOKEN + b"\n")
+                    self.assertEqual(relay.LAYERS_READY, read_line(c1.fileno()))
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c2:
+                    c2.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                    self.assertEqual(b"ORCHESTELLA/DISPLAY-SHM READY 1\n", read_line(c2.fileno()))
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c3:
+                    c3.sendall(relay.PREAMBLE + TOKEN + b"\n")
+                    self.assertEqual(relay.READY, read_line(c3.fileno()))
+                server_thread.join(timeout=3)
+                self.assertFalse(server_thread.is_alive())
+                self.assertEqual(["layers", "shm", "rfb"], modes)
+            finally:
+                listener.close()
+                server_thread.join(timeout=2)
+
+    def test_uml_loopback_accepts_concurrent_layers_while_shm_is_open(self):
+        user = SimpleNamespace(pw_name="orchestella", pw_uid=1234, pw_gid=1234, pw_dir="/tmp/orchestella-home")
+        listener = relay.create_uml_loopback_listener(port=0)
+        port = listener.getsockname()[1]
+        shm_release = threading.Event()
+        shm_started = threading.Event()
+
+        def fake_shm(_u, _rfd, wfd):
+            relay.write_all(wfd, b"ORCHESTELLA/DISPLAY-SHM READY 1\n")
+            shm_started.set()
+            shm_release.wait(timeout=3.0)
+            return 0
+
+        def fake_layers(_u, _rfd, wfd):
+            relay.write_all(wfd, relay.LAYERS_READY)
+            return 0
+
+        supervisor = relay.create_supervisor("uml-loopback", user, TOKEN)
+        with patch.object(relay, "launch_shm_worker", side_effect=fake_shm), \
+             patch.object(relay, "launch_layers_worker", side_effect=fake_layers):
+            server_thread = threading.Thread(
+                target=relay.serve_uml_loopback,
+                args=(listener, supervisor),
+                kwargs={"max_connections": 2},
+                daemon=True,
+            )
+            server_thread.start()
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as c_shm:
+                    c_shm.sendall(b"ORCHESTELLA/DISPLAY-SHM 1 " + TOKEN + b"\n")
+                    self.assertEqual(b"ORCHESTELLA/DISPLAY-SHM READY 1\n", read_line(c_shm.fileno()))
+                    self.assertTrue(shm_started.wait(timeout=2.0))
+                    # While c_shm stays open, a second connection for ORCHESTELLA/LAYERS 1 must NOT deadlock.
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as c_layers:
+                        c_layers.sendall(relay.LAYERS_PREAMBLE + TOKEN + b"\n")
+                        self.assertEqual(relay.LAYERS_READY, read_line(c_layers.fileno()))
+                    shm_release.set()
+                server_thread.join(timeout=3)
+                self.assertFalse(server_thread.is_alive())
+            finally:
+                shm_release.set()
+                listener.close()
+                server_thread.join(timeout=2)
+
+
 if __name__ == "__main__" and "--wire-peer" in sys.argv:
     backend = socket.socket(fileno=int(sys.argv[2]))
     def start_session():

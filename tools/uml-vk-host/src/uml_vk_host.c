@@ -6,6 +6,9 @@
  * driverName, driverInfo, pipelineCacheUUID, deviceUUID, or host personal paths. */
 #define _GNU_SOURCE
 #define VK_NO_PROTOTYPES
+#ifdef __ANDROID__
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -188,6 +191,7 @@ typedef struct {
     PFN_vkResetQueryPoolEXT                   vkResetQueryPoolEXT;
     PFN_vkQueueSubmit                         vkQueueSubmit;
     PFN_vkQueueSubmit2KHR                     vkQueueSubmit2KHR;
+    PFN_vkGetFenceFdKHR                       vkGetFenceFdKHR;
     /* Command buffer recording fns */
     PFN_vkCmdBeginRenderPass                  vkCmdBeginRenderPass;
     PFN_vkCmdBeginRenderPass2KHR              vkCmdBeginRenderPass2KHR;
@@ -278,6 +282,7 @@ typedef struct {
 typedef struct HostQueue {
     pthread_mutex_t queue_lock;
     VkQueue         queue;
+    uint32_t        family;
 } HostQueue;
 
 typedef struct HostDevice {
@@ -287,6 +292,8 @@ typedef struct HostDevice {
     VkPhysicalDeviceMemoryProperties mem_props;
     uint64_t                         non_coherent_atom_size;
     bool                             pack_fragment_split_inputs;
+    bool                             composite_enabled;
+    bool                             has_external_fence_fd;
     HostDevFns                       fn;
     uint32_t                         in_flight_ops;
     bool                             destroying;
@@ -648,6 +655,7 @@ static void load_dev_fns(HostInstFns *ifn, VkDevice dev, HostDevFns *f) {
     LD2(vkResetQueryPoolEXT, vkResetQueryPool, vkResetQueryPoolEXT);
     LD(vkQueueSubmit);
     LD2(vkQueueSubmit2KHR, vkQueueSubmit2, vkQueueSubmit2KHR);
+    LD(vkGetFenceFdKHR);
     /* Command buffer recording */
     LD(vkCmdBeginRenderPass);
     LD2(vkCmdBeginRenderPass2KHR, vkCmdBeginRenderPass2, vkCmdBeginRenderPass2KHR);
@@ -876,6 +884,7 @@ static void destroy_child_pass_cb(uint64_t id, UmlVkHandleType type,
         if (fn->vkDestroyBufferView && native_handle) fn->vkDestroyBufferView(hd->dev, (VkBufferView)native_handle, NULL);
         break;
     case UML_VK_HT_IMAGE:
+        free(aux_ptr);
         if (fn->vkDestroyImage && native_handle) fn->vkDestroyImage(hd->dev, (VkImage)native_handle, NULL);
         break;
     case UML_VK_HT_BUFFER:
@@ -930,6 +939,8 @@ static void destroy_child_pass_cb(uint64_t id, UmlVkHandleType type,
     session_ht_remove(ctx->s, id, type, NULL, NULL);
 }
 
+#include "uml_vk_host_composite.inc"
+
 static void destroy_host_device_locked(HostSession *s, HostDevice *hd) {
     if (!hd) return;
     hd->destroying = true;
@@ -940,6 +951,8 @@ static void destroy_host_device_locked(HostSession *s, HostDevice *hd) {
     if (hd->fn.vkDeviceWaitIdle) {
         hd->fn.vkDeviceWaitIdle(hd->dev);
     }
+
+    comp_destroy_device_surfaces(&g_comp_table, hd);
 
     static const UmlVkHandleType DESTROY_ORDER[] = {
         UML_VK_HT_FRAMEBUFFER,
@@ -1011,13 +1024,84 @@ static void reset_shared_session_locked(HostSession *s) {
  * RPC handler (called with s->lock HELD; temporarily releases s->lock
  * around blocking waits and queue submissions!)
  * ------------------------------------------------------------------------- */
-static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
-                           const uint8_t *req_data, size_t req_len, RemBuf *resp, uint32_t *resp_flags) {
+static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flags,
+                              const uint8_t *req_data, size_t req_len,
+                              RemBuf *resp, uint32_t *resp_flags, uint32_t *retired_mask_out) {
     RemReader r;
     rr_init(&r, req_data, req_len);
     *resp_flags = 0u;
+    if (retired_mask_out) *retired_mask_out = 0u;
 
     switch (opcode) {
+    case OP_BATCH_RPC: {
+        if (req_len > VKREM_MAX_BATCH_BYTES) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        uint32_t count = rr_u32(&r);
+        if (r.err || count > VKREM_MAX_BATCH_OPS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        size_t resp_base = resp->len;
+        int32_t first_failed_index = -1;
+        uint32_t executed_count = 0u;
+        VkResult first_failed_vr = VK_SUCCESS;
+        uint32_t total_retired = 0u;
+        rb_i32(resp, first_failed_index);
+        rb_u32(resp, executed_count);
+        if (resp->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+        RemBuf sub_resp;
+        rb_init(&sub_resp, 256u);
+        if (sub_resp.oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint32_t sub_op = rr_u32(&r);
+            uint32_t sub_flags = rr_u32(&r);
+            uint32_t sub_len = rr_u32(&r);
+            const uint8_t *sub_data = rr_view(&r, sub_len);
+            if (r.err || (!sub_data && sub_len > 0u)) {
+                first_failed_index = (int32_t)i;
+                first_failed_vr = VK_ERROR_UNKNOWN;
+                break;
+            }
+            if (sub_op == OP_BATCH_RPC) {
+                first_failed_index = (int32_t)i;
+                first_failed_vr = VK_ERROR_FEATURE_NOT_PRESENT;
+                rb_i32(resp, (int32_t)first_failed_vr);
+                rb_u32(resp, 0u);
+                rb_u32(resp, 0u);
+                executed_count++;
+                break;
+            }
+            rb_reset(&sub_resp);
+            uint32_t sub_rflags = 0u;
+            uint32_t sub_retired = 0u;
+            VkResult sub_vr = handle_rpc_ex(s, sub_op, sub_flags, sub_data, sub_len,
+                                            &sub_resp, &sub_rflags, &sub_retired);
+            total_retired |= sub_retired;
+            if (sub_resp.oom || resp->len + 12u + sub_resp.len > VKREM_MAX_PAYLOAD_BYTES) {
+                first_failed_index = (int32_t)i;
+                first_failed_vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
+            rb_i32(resp, (int32_t)sub_vr);
+            rb_u32(resp, sub_rflags);
+            rb_u32(resp, (uint32_t)sub_resp.len);
+            if (sub_resp.len > 0u) rb_write(resp, sub_resp.data, sub_resp.len);
+            executed_count++;
+            if (sub_vr != VK_SUCCESS) {
+                first_failed_index = (int32_t)i;
+                first_failed_vr = sub_vr;
+                break;
+            }
+        }
+        rb_free(&sub_resp);
+        if (resp->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        memcpy(resp->data + resp_base, &first_failed_index, sizeof(first_failed_index));
+        memcpy(resp->data + resp_base + sizeof(first_failed_index), &executed_count, sizeof(executed_count));
+        if (retired_mask_out) *retired_mask_out = total_retired;
+        return (first_failed_index == -1) ? VK_SUCCESS : first_failed_vr;
+    }
+    case OP_COMPOSITOR_SURFACE_CTRL:
+        return comp_handle_surface_ctrl(s, &r, resp);
+    case OP_QUEUE_PRESENT_COMPOSITE:
+        return comp_handle_queue_present(s, &r, resp, resp_flags, retired_mask_out);
     case OP_ENUMERATE_INSTANCE_VERSION: {
         uint32_t ver = VK_API_VERSION_1_0;
         if (g_vkEnumerateInstanceVersion) (void)g_vkEnumerateInstanceVersion(&ver);
@@ -1563,8 +1647,41 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
                 pnodes[built++] = mem;
             }
         }
+        bool comp_requested = (req_flags & VKREM_FLAG_HOST_COMPOSITE) != 0u;
+        bool comp_ahb_ok = false, comp_fence_fd_ok = false;
+        uint32_t base_kept = kept;
+        if (!r.err && comp_requested) {
+            pthread_mutex_lock(&g_comp_table.lock);
+            bool comp_ready = g_comp_table.connected;
+            pthread_mutex_unlock(&g_comp_table.lock);
+            if (comp_ready && comp_probe_device_extensions(s, pd, &comp_ahb_ok, &comp_fence_fd_ok) && comp_ahb_ok) {
+                uint32_t need = comp_fence_fd_ok ? 3u : 2u;
+                if (kept <= VKREM_MAX_EXTENSIONS - need) {
+#ifdef __ANDROID__
+                    exts[kept++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+                    exts[kept++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+                    if (comp_fence_fd_ok) {
+                        exts[kept++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
+                    }
+                    dci.enabledExtensionCount = kept;
+                    dci.ppEnabledExtensionNames = exts;
+#endif
+                } else {
+                    comp_ahb_ok = false;
+                }
+            } else {
+                comp_ahb_ok = false;
+            }
+        }
         VkDevice dev = VK_NULL_HANDLE;
         VkResult vr = r.err ? VK_ERROR_OUT_OF_HOST_MEMORY : s->ifn.vkCreateDevice(pd, &dci, NULL, &dev);
+        if (comp_ahb_ok && vr != VK_SUCCESS) {
+            comp_ahb_ok = false;
+            comp_fence_fd_ok = false;
+            dci.enabledExtensionCount = base_kept;
+            dci.ppEnabledExtensionNames = base_kept ? exts : NULL;
+            vr = s->ifn.vkCreateDevice(pd, &dci, NULL, &dev);
+        }
         for (uint32_t i = 0u; i < built; ++i) free(pnodes[i]);
         for (uint32_t i = 0u; i < ecnt; ++i) free(ext_strs[i]);
         if (vr == VK_SUCCESS) {
@@ -1577,6 +1694,8 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
             hd->dev = dev;
             hd->phys = pd;
             hd->non_coherent_atom_size = 1u;
+            hd->composite_enabled = comp_ahb_ok;
+            hd->has_external_fence_fd = comp_fence_fd_ok;
             pthread_cond_init(&hd->drain_cond, NULL);
             if (s->ifn.vkGetPhysicalDeviceProperties) {
                 VkPhysicalDeviceProperties props;
@@ -1602,6 +1721,10 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
             }
             hd->next = s->devs;
             s->devs = hd;
+            if (hd->composite_enabled) {
+                *resp_flags |= VKREM_FLAG_HOST_COMPOSITE;
+            }
+            *resp_flags |= (req_flags & (VKREM_FLAG_BATCH_RPC | VKREM_FLAG_ASYNC_PRESENT));
             rb_u64(resp, hd->id);
         }
         return vr;
@@ -1624,6 +1747,7 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         if (!hq) return VK_ERROR_OUT_OF_HOST_MEMORY;
         pthread_mutex_init(&hq->queue_lock, NULL);
         hq->queue = q;
+        hq->family = qf;
         uint64_t qid = session_ht_insert(s, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)q, hq);
         if (qid == 0u) {
             pthread_mutex_destroy(&hq->queue_lock);
@@ -1653,6 +1777,7 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         if (!hq) return VK_ERROR_OUT_OF_HOST_MEMORY;
         pthread_mutex_init(&hq->queue_lock, NULL);
         hq->queue = q;
+        hq->family = qf;
         uint64_t qid = session_ht_insert(s, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)q, hq);
         if (qid == 0u) {
             pthread_mutex_destroy(&hq->queue_lock);
@@ -2138,8 +2263,10 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         VkImage img = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateImage(hd->dev, &ici, NULL, &img);
         if (vr == VK_SUCCESS) {
-            uint64_t id = session_ht_insert(s, UML_VK_HT_IMAGE, hd->id, (uint64_t)img, NULL);
+            CompImageMeta *cmeta = hd->composite_enabled ? comp_create_image_meta(&ici) : NULL;
+            uint64_t id = session_ht_insert(s, UML_VK_HT_IMAGE, hd->id, (uint64_t)img, cmeta);
             if (id == 0u) {
+                free(cmeta);
                 if (hd->fn.vkDestroyImage) hd->fn.vkDestroyImage(hd->dev, img, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
@@ -2151,7 +2278,9 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
         uint64_t id = rr_u64(&r);
         uint64_t raw = 0u;
-        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_IMAGE, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyImage) {
+        void *cmeta = NULL;
+        if (hd && session_ht_remove_owned(s, id, UML_VK_HT_IMAGE, hd->id, &raw, &cmeta) && raw && hd->fn.vkDestroyImage) {
+            free(cmeta);
             hd->fn.vkDestroyImage(hd->dev, (VkImage)raw, NULL);
         }
         return VK_SUCCESS;
@@ -2243,24 +2372,29 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
     case OP_BIND_IMAGE_MEM: {
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
         uint64_t img_raw = 0u, mem_raw = 0u;
+        void *cmeta = NULL;
         if (!hd || !hd->fn.vkBindImageMemory ||
-            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL) ||
+            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, &cmeta) ||
             !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
             return VK_ERROR_DEVICE_LOST;
         }
         uint64_t off = rr_u64(&r);
         if (r.err) return VK_ERROR_UNKNOWN;
-        return hd->fn.vkBindImageMemory(hd->dev, (VkImage)img_raw, (VkDeviceMemory)mem_raw, off);
+        VkResult vr = hd->fn.vkBindImageMemory(hd->dev, (VkImage)img_raw, (VkDeviceMemory)mem_raw, off);
+        if (vr == VK_SUCCESS && cmeta) ((CompImageMeta *)cmeta)->bound = true;
+        return vr;
     }
     case OP_BIND_IMAGE_MEMORY2: {
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
         uint32_t cnt = rr_u32(&r);
         if (r.err || !hd || cnt > VKREM_MAX_BIND_INFOS) return VK_ERROR_OUT_OF_HOST_MEMORY;
         VkBindImageMemoryInfo infos[VKREM_MAX_BIND_INFOS];
+        void *cmetas[VKREM_MAX_BIND_INFOS];
         memset(infos, 0, sizeof(infos));
+        memset(cmetas, 0, sizeof(cmetas));
         for (uint32_t i = 0u; i < cnt; ++i) {
             uint64_t img_raw = 0u, mem_raw = 0u;
-            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, NULL) ||
+            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, &cmetas[i]) ||
                 !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -2271,15 +2405,23 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
         }
         if (r.err) return VK_ERROR_UNKNOWN;
         if (cnt == 0u) return VK_SUCCESS;
+        VkResult vr = VK_SUCCESS;
         if (hd->fn.vkBindImageMemory2) {
-            return hd->fn.vkBindImageMemory2(hd->dev, cnt, infos);
+            vr = hd->fn.vkBindImageMemory2(hd->dev, cnt, infos);
+        } else if (hd->fn.vkBindImageMemory) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                vr = hd->fn.vkBindImageMemory(hd->dev, infos[i].image, infos[i].memory, infos[i].memoryOffset);
+                if (vr != VK_SUCCESS) break;
+            }
+        } else {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        if (!hd->fn.vkBindImageMemory) return VK_ERROR_EXTENSION_NOT_PRESENT;
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            VkResult vr = hd->fn.vkBindImageMemory(hd->dev, infos[i].image, infos[i].memory, infos[i].memoryOffset);
-            if (vr != VK_SUCCESS) return vr;
+        if (vr == VK_SUCCESS) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (cmetas[i]) ((CompImageMeta *)cmetas[i])->bound = true;
+            }
         }
-        return VK_SUCCESS;
+        return vr;
     }
     case OP_GET_IMAGE_SUBRESOURCE_LAYOUT: {
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
@@ -4303,6 +4445,13 @@ static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
     }
 }
 
+#ifdef UML_VK_HOST_TEST
+static VkResult handle_rpc(HostSession *s, uint32_t opcode, uint32_t req_flags,
+                           const uint8_t *req_data, size_t req_len, RemBuf *resp, uint32_t *resp_flags) {
+    return handle_rpc_ex(s, opcode, req_flags, req_data, req_len, resp, resp_flags, NULL);
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * Client connection thread (fail-closed auth + SO_RCVTIMEO + joinable shutdown)
  * ------------------------------------------------------------------------- */
@@ -4383,7 +4532,14 @@ static void *client_thread(void *arg) {
         return NULL;
     }
     aresp.status = VKREM_AUTH_OK;
-    if (areq.version >= 2u) aresp.flags |= VKREM_FLAG_PIPELINE_RENDERING;
+    if (areq.version >= 2u) {
+        aresp.flags |= VKREM_FLAG_PIPELINE_RENDERING | VKREM_FLAG_BATCH_RPC;
+        pthread_mutex_lock(&g_comp_table.lock);
+        if (g_comp_table.connected) {
+            aresp.flags |= VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT;
+        }
+        pthread_mutex_unlock(&g_comp_table.lock);
+    }
     if (!sock_send_all(cfd, &aresp, sizeof(aresp))) {
         close(cfd);
         mark_client_slot_exited(slot_idx);
@@ -4417,8 +4573,10 @@ static void *client_thread(void *arg) {
 
         rb_reset(&resp);
         uint32_t rflags = 0u;
+        uint32_t retired_mask = 0u;
         pthread_mutex_lock(&g_session.lock);
-        VkResult vr = handle_rpc(&g_session, hdr.opcode, hdr.flags, req_buf, hdr.payload_len, &resp, &rflags);
+        VkResult vr = handle_rpc_ex(&g_session, hdr.opcode, hdr.flags, req_buf, hdr.payload_len,
+                                    &resp, &rflags, &retired_mask);
         pthread_mutex_unlock(&g_session.lock);
 
         if (resp.oom) {
@@ -4429,7 +4587,7 @@ static void *client_thread(void *arg) {
             .vk_result = (int32_t)vr,
             .flags = rflags,
             .payload_len = (uint32_t)resp.len,
-            .reserved = 0u,
+            .reserved = retired_mask,
         };
         if (!sock_send_all(cfd, &rhdr, sizeof(rhdr))) break;
         if (resp.len > 0u && !sock_send_all(cfd, resp.data, resp.len)) break;
@@ -4495,6 +4653,7 @@ int main(int argc, char **argv) {
 
     int port = 0;
     const char *token_file = NULL;
+    const char *composite_sock = NULL;
     bool run_probe = false;
     const char *probe_out = NULL;
     bool single_alloc_set = false;
@@ -4504,6 +4663,8 @@ int main(int argc, char **argv) {
             port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) {
             token_file = argv[++i];
+        } else if (strcmp(argv[i], "--composite-sock") == 0 && i + 1 < argc) {
+            composite_sock = argv[++i];
         } else if (strcmp(argv[i], "--quota-bytes") == 0 && i + 1 < argc) {
             g_quota_cfg.quota_bytes = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-single-alloc-bytes") == 0 && i + 1 < argc) {
@@ -4546,6 +4707,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "uml_vk_host: invalid --port or --token-file\n");
         return 2;
     }
+    if (composite_sock && (composite_sock[0] == '\0' || strlen(composite_sock) > 107u)) {
+        fprintf(stderr, "uml_vk_host: invalid --composite-sock length\n");
+        return 2;
+    }
     if (!uml_vk_quota_init(&g_quota, &g_quota_cfg)) {
         fprintf(stderr, "uml_vk_host: quota init failed\n");
         return 3;
@@ -4553,6 +4718,11 @@ int main(int argc, char **argv) {
     if (!load_host_vulkan()) {
         uml_vk_quota_destroy(&g_quota);
         return 3;
+    }
+    if (composite_sock) {
+        if (!comp_connect_socket(composite_sock)) {
+            fprintf(stderr, "uml_vk_host: composite socket connect failed; continuing in fallback mode\n");
+        }
     }
 
     memset(&g_session, 0, sizeof(g_session));
@@ -4665,6 +4835,13 @@ int main(int argc, char **argv) {
     reset_shared_session_locked(&g_session);
     uml_vk_ht_destroy(&g_session.ht);
     pthread_mutex_unlock(&g_session.lock);
+    pthread_mutex_lock(&g_comp_table.lock);
+    comp_disconnect_locked(&g_comp_table);
+    if (g_comp_table.libandroid) {
+        dlclose(g_comp_table.libandroid);
+        g_comp_table.libandroid = NULL;
+    }
+    pthread_mutex_unlock(&g_comp_table.lock);
     pthread_mutex_destroy(&g_session.lock);
     uml_vk_quota_destroy(&g_quota);
     if (g_vk_lib) dlclose(g_vk_lib);

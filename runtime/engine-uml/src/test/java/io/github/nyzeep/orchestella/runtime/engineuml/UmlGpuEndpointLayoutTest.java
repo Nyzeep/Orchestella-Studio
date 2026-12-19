@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.EnumSet;
 import java.util.Set;
@@ -192,5 +193,64 @@ public final class UmlGpuEndpointLayoutTest {
         assertFalse(UmlGpuEndpointLayout.isOwnerOnlyPosixPermissions(dir0700, false));
         assertFalse(UmlGpuEndpointLayout.isOwnerOnlyPosixPermissions(groupReadable, false));
         assertFalse(UmlGpuEndpointLayout.isOwnerOnlyPosixPermissions(worldReadable, false));
+    }
+
+    @Test
+    public void compositeSocketEnforces107ByteLimitUsesCacheFallbackAndLegacy8ArgConstructor()
+            throws Exception {
+        Path runtimeDir = tempFolder.newFolder("rt").toPath();
+        UmlGpuEndpointLayout.EndpointPaths shortPaths =
+                UmlGpuEndpointLayout.resolve(runtimeDir, "inst-1", "gen-1");
+        UmlGpuEndpointLayout.EndpointPaths legacyPaths =
+                new UmlGpuEndpointLayout.EndpointPaths(
+                        shortPaths.instanceId(),
+                        shortPaths.launchGeneration(),
+                        shortPaths.safeGeneration(),
+                        shortPaths.endpointDir(),
+                        shortPaths.tokenFile(),
+                        shortPaths.readyFile(),
+                        shortPaths.hostfsDir(),
+                        shortPaths.probeOutFile());
+        assertEquals(null, legacyPaths.compositeSocketFile());
+
+        Path shortCache = Paths.get("/tmp/c");
+        Path deepSyntheticRuntime =
+                Paths.get("/tmp/rt-deep/seg-1234567890/another-very-long-segment-1234567890/"
+                        + "pad-segment-1234567890");
+        UmlGpuEndpointLayout.EndpointPaths fallback =
+                UmlGpuEndpointLayout.resolve(
+                        deepSyntheticRuntime,
+                        shortCache,
+                        "inst-very-long-name-1234567890",
+                        "gen-99");
+        assertTrue(fallback.compositeSocketFile() != null);
+        assertTrue(UmlGpuEndpointLayout.isValidUnixSocketPath(fallback.compositeSocketFile()));
+        assertTrue(fallback.compositeSocketFile().startsWith(shortCache));
+
+        Path tempCache = tempFolder.newFolder("c").toPath();
+        if (UmlGpuEndpointLayout.isValidUnixSocketPath(tempCache.resolve("ug-0123456789ab/c.sock"))) {
+            Path deepRuntime =
+                    runtimeDir.resolve("deep-segment-1234567890")
+                            .resolve("another-very-long-segment-1234567890");
+            Files.createDirectories(deepRuntime);
+            UmlGpuEndpointLayout.EndpointPaths prepared =
+                    UmlGpuEndpointLayout.prepare(
+                            deepRuntime,
+                            tempCache,
+                            "inst-very-long-name-1234567890",
+                            "gen-99",
+                            VALID_TOKEN);
+            assertTrue(UmlGpuEndpointLayout.hasOwnerOnlyPermissions(
+                    prepared.compositeSocketFile().getParent()));
+            assertTrue(UmlGpuEndpointLayout.cleanup(prepared));
+            assertFalse(Files.exists(prepared.compositeSocketFile().getParent()));
+        }
+
+        Path overlongCache =
+                deepSyntheticRuntime.resolve("still-far-too-long-for-sun-path-12345678901234567890");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> UmlGpuEndpointLayout.resolve(
+                        deepSyntheticRuntime, overlongCache, "inst-1", "gen-1"));
     }
 }

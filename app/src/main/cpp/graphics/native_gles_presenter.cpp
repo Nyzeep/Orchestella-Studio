@@ -252,6 +252,7 @@ void NativeGlesPresenter::deleteGlResources() {
     textureHeight_ = 0;
     pboIndex_ = 0;
     firstFrame_ = true;
+    needGlErrorCheck_ = true;
 }
 
 bool NativeGlesPresenter::onSurfaceCreated(ANativeWindow* window) {
@@ -312,6 +313,7 @@ bool NativeGlesPresenter::onSurfaceCreated(ANativeWindow* window) {
 
     isReady_ = true;
     firstFrame_ = true;
+    needGlErrorCheck_ = true;
     LOGI("NativeGlesPresenter::onSurfaceCreated completed successfully");
     return true;
 }
@@ -377,6 +379,7 @@ bool NativeGlesPresenter::ensurePboAndTexture(int width, int height, size_t requ
         pboCapacityBytes_ = requiredBytes;
         pboIndex_ = 0;
         firstFrame_ = true;
+        needGlErrorCheck_ = true;
         LOGI("Reallocated GLES3 texture and dual PBOs for %dx%d (%zu bytes)", width, height, requiredBytes);
     }
     return true;
@@ -397,6 +400,20 @@ bool NativeGlesPresenter::uploadAndRenderPbo(int pboSlot,
 
     // Toggle ping-pong PBO index
     pboIndex_ = 1 - pboIndex_;
+
+    lastViewport_ = ViewportRect{destX, destY, destWidth, destHeight, viewportWidth, viewportHeight};
+
+    if (deferSwap_) {
+        if (needGlErrorCheck_) {
+            if (glGetError() != GL_NO_ERROR) {
+                isReady_ = false;
+                lastPresentTimeMs_ = -1.0f;
+                return false;
+            }
+            needGlErrorCheck_ = false;
+        }
+        return true;
+    }
 
     // 3. Render texture to surface viewport
     if (surfaceWidth_ <= 0 || surfaceHeight_ <= 0) {
@@ -421,6 +438,7 @@ bool NativeGlesPresenter::uploadAndRenderPbo(int pboSlot,
     }
     glViewport(destX, glY, destWidth, destHeight);
 
+    glDisable(GL_BLEND);
     glUseProgram(program_);
 
     glActiveTexture(GL_TEXTURE0);
@@ -443,7 +461,14 @@ bool NativeGlesPresenter::uploadAndRenderPbo(int pboSlot,
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    if (glGetError() != GL_NO_ERROR || !eglSwapBuffers(eglDisplay_, eglSurface_)) {
+    bool errBeforeSwap = false;
+    if (needGlErrorCheck_) {
+        errBeforeSwap = (glGetError() != GL_NO_ERROR);
+        if (!errBeforeSwap) {
+            needGlErrorCheck_ = false;
+        }
+    }
+    if (errBeforeSwap || !eglSwapBuffers(eglDisplay_, eglSurface_)) {
         isReady_ = false;
         lastPresentTimeMs_ = -1.0f;
         return false;
@@ -787,6 +812,82 @@ void NativeGlesPresenter::clear(int32_t argbColor) {
     glClearColor(r, g, b, a);
     glClear(GL_COLOR_BUFFER_BIT);
     eglSwapBuffers(eglDisplay_, eglSurface_);
+}
+
+bool NativeGlesPresenter::drawBaseLayerInCurrentContext(int viewportWidth, int viewportHeight) {
+    if (!isReady_ || targetTexture_ == 0 || program_ == 0 || vbo_ == 0) {
+        return false;
+    }
+    int vw = viewportWidth > 0 ? viewportWidth : surfaceWidth_;
+    int vh = viewportHeight > 0 ? viewportHeight : surfaceHeight_;
+    if (vw <= 0 || vh <= 0) {
+        return false;
+    }
+    int dx = lastViewport_.destWidth > 0 ? lastViewport_.destX : 0;
+    int dy = lastViewport_.destHeight > 0 ? lastViewport_.destY : 0;
+    int dw = lastViewport_.destWidth > 0 ? lastViewport_.destWidth : vw;
+    int dh = lastViewport_.destHeight > 0 ? lastViewport_.destHeight : vh;
+
+    bool coversViewport = (dx <= 0 && dy <= 0
+            && (static_cast<int64_t>(dx) + dw) >= vw
+            && (static_cast<int64_t>(dy) + dh) >= vh);
+    if (!coversViewport) {
+        glViewport(0, 0, vw, vh);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    int glY = vh - (dy + dh);
+    if (glY < 0) glY = 0;
+    glViewport(dx, glY, dw, dh);
+
+    glDisable(GL_BLEND);
+    glUseProgram(program_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, targetTexture_);
+    glUniform1i(samplerLoc_, 0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glEnableVertexAttribArray(static_cast<GLuint>(posLoc_));
+    glVertexAttribPointer(static_cast<GLuint>(posLoc_), 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(static_cast<GLuint>(texCoordLoc_));
+    glVertexAttribPointer(static_cast<GLuint>(texCoordLoc_), 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), reinterpret_cast<const void*>(2 * sizeof(float)));
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glDisableVertexAttribArray(static_cast<GLuint>(posLoc_));
+    glDisableVertexAttribArray(static_cast<GLuint>(texCoordLoc_));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (needGlErrorCheck_) {
+        if (glGetError() != GL_NO_ERROR) {
+            return false;
+        }
+        needGlErrorCheck_ = false;
+    }
+    return true;
+}
+
+bool NativeGlesPresenter::flushDeferredSwap() {
+    if (!isReady_ || eglDisplay_ == EGL_NO_DISPLAY || eglSurface_ == EGL_NO_SURFACE
+        || eglContext_ == EGL_NO_CONTEXT || targetTexture_ == 0) {
+        return false;
+    }
+    if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
+        isReady_ = false;
+        return false;
+    }
+    if (!drawBaseLayerInCurrentContext(surfaceWidth_, surfaceHeight_)) {
+        isReady_ = false;
+        return false;
+    }
+    if (glGetError() != GL_NO_ERROR || !eglSwapBuffers(eglDisplay_, eglSurface_)) {
+        isReady_ = false;
+        return false;
+    }
+    return true;
 }
 
 } // namespace orchestella

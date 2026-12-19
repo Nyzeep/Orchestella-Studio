@@ -91,7 +91,34 @@ public final class UmlGpuBackendSupervisor {
             UmlGpuQuotaPolicy quotaPolicy,
             boolean enableHostfsBulk,
             long readyTimeoutMs,
-            long preflightTimeoutMs) {}
+            long preflightTimeoutMs,
+            Path compositeSocketPath) {
+        /** Legacy 10-argument constructor preserving binary/source compatibility. */
+        public StartRequest(
+                String instanceId,
+                String launchGeneration,
+                Path runtimeDir,
+                Path hostBinaryPath,
+                int listenPort,
+                String authTokenHex,
+                UmlGpuQuotaPolicy quotaPolicy,
+                boolean enableHostfsBulk,
+                long readyTimeoutMs,
+                long preflightTimeoutMs) {
+            this(
+                    instanceId,
+                    launchGeneration,
+                    runtimeDir,
+                    hostBinaryPath,
+                    listenPort,
+                    authTokenHex,
+                    quotaPolicy,
+                    enableHostfsBulk,
+                    readyTimeoutMs,
+                    preflightTimeoutMs,
+                    null);
+        }
+    }
 
     public record StartOutcome(
             State state,
@@ -844,12 +871,23 @@ public final class UmlGpuBackendSupervisor {
         } catch (IllegalArgumentException invalidLayout) {
             return invalidLayout.getMessage();
         }
+        if (request.compositeSocketPath() != null) {
+            String rawSock = request.compositeSocketPath().toString();
+            if (rawSock.contains("..") || rawSock.indexOf('\0') >= 0) {
+                return "Composite socket path contains disallowed characters";
+            }
+            if (!UmlGpuEndpointLayout.isValidUnixSocketPath(request.compositeSocketPath())) {
+                return "Composite socket path exceeds "
+                        + UmlGpuEndpointLayout.MAX_UNIX_SUN_PATH_BYTES
+                        + "-byte sun_path limit";
+            }
+        }
         return null;
     }
 
     private static List<String> buildDaemonArgv(
             StartRequest request, UmlGpuEndpointLayout.EndpointPaths paths) {
-        List<String> argv = new ArrayList<>(16);
+        List<String> argv = new ArrayList<>(18);
         argv.add(request.hostBinaryPath().toString());
         argv.add("--port");
         argv.add(Integer.toString(request.listenPort()));
@@ -859,6 +897,10 @@ public final class UmlGpuBackendSupervisor {
         if (request.enableHostfsBulk()) {
             argv.add("--hostfs-dir");
             argv.add(paths.hostfsDir().toString());
+        }
+        if (request.compositeSocketPath() != null) {
+            argv.add("--composite-sock");
+            argv.add(request.compositeSocketPath().toAbsolutePath().normalize().toString());
         }
         argv.add("--ready-file");
         argv.add(paths.readyFile().toString());

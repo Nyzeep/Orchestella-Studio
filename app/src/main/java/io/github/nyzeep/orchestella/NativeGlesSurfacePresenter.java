@@ -12,6 +12,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongConsumer;
 
 /**
  * High-performance native OpenGL ES 3.0 presenter using ANativeWindow and dual-PBO ping-pong streaming.
@@ -190,6 +191,8 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                     dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping) ? RESULT_PRESENTED : RESULT_FAILED;
         }
         void clear(long handle, int color);
+        default void setDeferSwap(long handle, boolean defer) {}
+        default boolean flushDeferredSwap(long handle) { return false; }
         float lastPresentTimeMs(long handle);
     }
 
@@ -234,6 +237,8 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                     shmBaseAddress, seqByteOffset, expectedWriteSeq);
         }
         @Override public void clear(long handle, int color) { nativeClear(handle, color); }
+        @Override public void setDeferSwap(long handle, boolean defer) { nativeSetDeferSwap(handle, defer); }
+        @Override public boolean flushDeferredSwap(long handle) { return nativeFlushDeferredSwap(handle); }
         @Override public float lastPresentTimeMs(long handle) { return nativeGetLastPresentTimeMs(handle); }
     };
 
@@ -255,6 +260,10 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
     private volatile boolean released = false;
     private volatile long nextRecoveryNs;
     private volatile boolean lastSuccess;
+    private volatile HostCompositorBridge hostCompositorBridge;
+    private volatile LongConsumer presentationTimestampListener;
+    private final AtomicBoolean compositeFrameScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean compositeFrameDirty = new AtomicBoolean(false);
     private ByteBuffer stagingDirectBuffer = null;
     private boolean stagingValidForCurrentFrame = false;
     private int stagingWidth = 0;
@@ -264,6 +273,120 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
     @Override
     public boolean lastPresentationSucceeded() {
         return lastSuccess;
+    }
+
+    public void setHostCompositorBridge(HostCompositorBridge bridge) {
+        HostCompositorBridge previous = this.hostCompositorBridge;
+        if (previous != null && previous != bridge) {
+            previous.setFrameAvailableListener(null);
+        }
+        this.hostCompositorBridge = bridge;
+        if (bridge != null && !released) {
+            bridge.setFrameAvailableListener(() -> scheduleCompositeFrame(bridge));
+        }
+    }
+
+    public HostCompositorBridge getHostCompositorBridge() {
+        return hostCompositorBridge;
+    }
+
+    /** Registers a lightweight listener receiving {@link System#nanoTime()} after each completed EGL swap. */
+    public void setPresentationTimestampListener(LongConsumer listener) {
+        this.presentationTimestampListener = listener;
+    }
+
+    private void notifyPresentationTimestamp() {
+        LongConsumer listener = presentationTimestampListener;
+        if (listener != null && !released) {
+            try {
+                listener.accept(System.nanoTime());
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void scheduleCompositeFrame(HostCompositorBridge bridge) {
+        if (released || hostCompositorBridge != bridge || bridge.isOwnSurfaceAttached()) {
+            return;
+        }
+        compositeFrameDirty.set(true);
+        if (!compositeFrameScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        boolean posted = renderExecutor.post(() -> {
+            HostCompositorBridge rescheduleTarget = null;
+            try {
+                compositeFrameDirty.set(false);
+                if (released || hostCompositorBridge != bridge || bridge.isOwnSurfaceAttached()) {
+                    return;
+                }
+                int vw = surfaceWidth;
+                int vh = surfaceHeight;
+                if (!isReady() || nativeHandle == 0L || vw <= 0 || vh <= 0) {
+                    return;
+                }
+                int outcome = bridge.renderCompositeFrame(nativeHandle, vw, vh);
+                if (outcome >= 1) {
+                    lastSuccess = true;
+                    presentCallCount++;
+                    notifyPresentationTimestamp();
+                } else if (outcome < 0) {
+                    markPresentationFailed();
+                }
+            } finally {
+                compositeFrameScheduled.set(false);
+                HostCompositorBridge current = hostCompositorBridge;
+                if (compositeFrameDirty.get()
+                        && !released
+                        && current != null
+                        && !current.isOwnSurfaceAttached()) {
+                    rescheduleTarget = current;
+                }
+            }
+            if (rescheduleTarget != null) {
+                scheduleCompositeFrame(rescheduleTarget);
+            }
+        });
+        if (!posted) {
+            compositeFrameDirty.set(false);
+            compositeFrameScheduled.set(false);
+        }
+    }
+
+    private HostCompositorBridge activeDesktopCompositor() {
+        HostCompositorBridge bridge = hostCompositorBridge;
+        if (bridge != null && !bridge.isOwnSurfaceAttached() && bridge.hasActiveLayers()) {
+            return bridge;
+        }
+        return null;
+    }
+
+    /**
+     * Composites active Vulkan AHB layers (if any) atop the current base texture on the
+     * dedicated {@code orchestella-gles} EGL thread. Returns {@code true} if a composite frame
+     * was drawn.
+     */
+    public boolean renderCompositeFrame(int viewportWidth, int viewportHeight) {
+        HostCompositorBridge bridge = hostCompositorBridge;
+        if (bridge == null || released || viewportWidth <= 0 || viewportHeight <= 0) {
+            return false;
+        }
+        final boolean[] drawn = { false };
+        renderExecutor.runSync(() -> {
+            if (!isReady() || nativeHandle == 0L) {
+                return;
+            }
+            int outcome = bridge.renderCompositeFrame(nativeHandle, viewportWidth, viewportHeight);
+            if (outcome >= 1) {
+                lastSuccess = true;
+                presentCallCount++;
+                notifyPresentationTimestamp();
+                drawn[0] = true;
+            } else if (outcome < 0) {
+                markPresentationFailed();
+            }
+        });
+        return drawn[0];
     }
 
     public NativeGlesSurfacePresenter() {
@@ -414,6 +537,10 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         lastSuccess = false;
         lastPresentTimeMs = Float.NaN;
         invalidateStaging();
+        HostCompositorBridge bridge = hostCompositorBridge;
+        if (bridge != null && !bridge.isOwnSurfaceAttached()) {
+            bridge.onSharedGlContextLost();
+        }
         if (!released && surface != null && nativeAdapter.available() && nativeHandle != 0) {
             try {
                 nativeAdapter.surfaceDestroyed(nativeHandle);
@@ -450,10 +577,37 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         }
         invalidateStaging();
         lastPresentTimeMs = Float.NaN;
+        HostCompositorBridge compositeBridge = activeDesktopCompositor();
         try {
-            if (nativeAdapter.present(nativeHandle, pixels, width, height, mapping)) {
-                recordSuccessfulPresent();
-                return;
+            if (compositeBridge != null) {
+                nativeAdapter.setDeferSwap(nativeHandle, true);
+            }
+            boolean uploaded;
+            try {
+                uploaded = nativeAdapter.present(nativeHandle, pixels, width, height, mapping);
+            } finally {
+                if (compositeBridge != null) {
+                    nativeAdapter.setDeferSwap(nativeHandle, false);
+                }
+            }
+            if (uploaded) {
+                if (compositeBridge != null) {
+                    int compOutcome = compositeBridge.renderCompositeFrame(
+                            nativeHandle, mapping.viewportWidth(), mapping.viewportHeight());
+                    if (compOutcome >= 1) {
+                        recordSuccessfulPresent();
+                        return;
+                    }
+                    // Fallback to swapping the already-uploaded base texture if compositor failed or was idle.
+                    if (nativeAdapter.flushDeferredSwap(nativeHandle)
+                            || nativeAdapter.present(nativeHandle, pixels, width, height, mapping)) {
+                        recordSuccessfulPresent();
+                        return;
+                    }
+                } else {
+                    recordSuccessfulPresent();
+                    return;
+                }
             }
         } catch (RuntimeException | LinkageError ignored) {
             // A failed JNI call has no presentation evidence.
@@ -526,12 +680,36 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                 return;
             }
             lastPresentTimeMs = Float.NaN;
+            HostCompositorBridge compositeBridge = activeDesktopCompositor();
             try {
-                int outcome = nativeAdapter.presentRgbaDirtySeqlock(
-                        nativeHandle, directRgbaPixels, directRgbaPixels.position(),
-                        width, height, strideBytes,
-                        dirtyX, dirtyY, dirtyWidth, dirtyHeight,
-                        mapping, shmBaseAddress, seqByteOffset, expectedWriteSeq);
+                if (compositeBridge != null) {
+                    nativeAdapter.setDeferSwap(nativeHandle, true);
+                }
+                int outcome;
+                try {
+                    outcome = nativeAdapter.presentRgbaDirtySeqlock(
+                            nativeHandle, directRgbaPixels, directRgbaPixels.position(),
+                            width, height, strideBytes,
+                            dirtyX, dirtyY, dirtyWidth, dirtyHeight,
+                            mapping, shmBaseAddress, seqByteOffset, expectedWriteSeq);
+                } finally {
+                    if (compositeBridge != null) {
+                        nativeAdapter.setDeferSwap(nativeHandle, false);
+                    }
+                }
+                if (outcome == RESULT_PRESENTED && compositeBridge != null) {
+                    int compOutcome = compositeBridge.renderCompositeFrame(
+                            nativeHandle, mapping.viewportWidth(), mapping.viewportHeight());
+                    if (compOutcome <= 0) {
+                        if (!nativeAdapter.flushDeferredSwap(nativeHandle)) {
+                            outcome = nativeAdapter.presentRgbaDirtySeqlock(
+                                    nativeHandle, directRgbaPixels, directRgbaPixels.position(),
+                                    width, height, strideBytes,
+                                    dirtyX, dirtyY, dirtyWidth, dirtyHeight,
+                                    mapping, shmBaseAddress, seqByteOffset, expectedWriteSeq);
+                        }
+                    }
+                }
                 resultHolder[0] = outcome;
                 if (outcome == RESULT_PRESENTED) {
                     recordSuccessfulPresent();
@@ -630,12 +808,40 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             offsetBytes = 0;
         }
 
+        HostCompositorBridge compositeBridge = activeDesktopCompositor();
         try {
-            if (nativeAdapter.presentRgbaDirty(
-                    nativeHandle, directBuffer, offsetBytes, width, height, strideBytes,
-                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping)) {
-                recordSuccessfulPresent();
-                return;
+            if (compositeBridge != null) {
+                nativeAdapter.setDeferSwap(nativeHandle, true);
+            }
+            boolean uploaded;
+            try {
+                uploaded = nativeAdapter.presentRgbaDirty(
+                        nativeHandle, directBuffer, offsetBytes, width, height, strideBytes,
+                        dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping);
+            } finally {
+                if (compositeBridge != null) {
+                    nativeAdapter.setDeferSwap(nativeHandle, false);
+                }
+            }
+            if (uploaded) {
+                if (compositeBridge != null) {
+                    int compOutcome = compositeBridge.renderCompositeFrame(
+                            nativeHandle, mapping.viewportWidth(), mapping.viewportHeight());
+                    if (compOutcome >= 1) {
+                        recordSuccessfulPresent();
+                        return;
+                    }
+                    if (nativeAdapter.flushDeferredSwap(nativeHandle)
+                            || nativeAdapter.presentRgbaDirty(
+                                    nativeHandle, directBuffer, offsetBytes, width, height, strideBytes,
+                                    dirtyX, dirtyY, dirtyWidth, dirtyHeight, mapping)) {
+                        recordSuccessfulPresent();
+                        return;
+                    }
+                } else {
+                    recordSuccessfulPresent();
+                    return;
+                }
             }
         } catch (RuntimeException | LinkageError ignored) {
             // A failed JNI call has no presentation evidence.
@@ -671,6 +877,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         } catch (RuntimeException | LinkageError ignored) {
             // Missing metrics do not undo a real swap.
         }
+        notifyPresentationTimestamp();
     }
 
     @Override
@@ -705,6 +912,15 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             this.lastSuccess = false;
             this.lastPresentTimeMs = Float.NaN;
             this.released = true;
+            HostCompositorBridge bridge = this.hostCompositorBridge;
+            this.hostCompositorBridge = null;
+            this.presentationTimestampListener = null;
+            if (bridge != null) {
+                bridge.setFrameAvailableListener(null);
+                if (!bridge.isOwnSurfaceAttached()) {
+                    bridge.onSharedGlContextLost();
+                }
+            }
             this.holder = null;
             this.stagingDirectBuffer = null;
             invalidateStaging();
@@ -840,6 +1056,8 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             int seqByteOffset,
             long expectedWriteSeq);
     private static native void nativeClear(long handle, int argbColor);
+    private static native void nativeSetDeferSwap(long handle, boolean defer);
+    private static native boolean nativeFlushDeferredSwap(long handle);
     private static native float nativeGetLastPresentTimeMs(long handle);
     private static native String nativeGetVersion();
 }
