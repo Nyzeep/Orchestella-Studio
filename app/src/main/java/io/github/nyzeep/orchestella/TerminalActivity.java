@@ -351,6 +351,17 @@ public class TerminalActivity extends ComponentActivity {
             }
 
             @Override
+            public void onDesktopSetupRequested(ExecutionSession expected) {
+                if (instanceId == null || expected == null || ExecutionSessionRegistry.get(instanceId) != expected) {
+                    drawerPanel.refresh();
+                    return;
+                }
+                drawerLayout.closeDrawer(GravityCompat.END);
+                startActivity(new Intent(TerminalActivity.this, GuestFeaturesActivity.class)
+                        .putExtra("instanceId", instanceId).putExtra("bridgeToken", bridgeToken));
+            }
+
+            @Override
             public void onSessionSelected(TerminalSessionInstance targetSession) {
                 selectSession(targetSession);
             }

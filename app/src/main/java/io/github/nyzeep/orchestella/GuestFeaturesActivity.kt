@@ -383,8 +383,8 @@ internal object GuestFeaturesRecoveryPolicy {
             when (state) {
                 "planned" -> "等待安装"
                 "installing" -> "正在安装桌面组件"
-                "installed" -> "桌面已安装，可以打开"
-                "starting" -> "正在启动桌面"
+                "installed" -> if (phase == "stopped") "桌面已停止，可重新启动" else "桌面已安装，请先启动"
+                "starting" -> if (phase == "stop") "正在停止桌面" else "正在启动桌面"
                 "awaiting-frame" -> "等待手机显示首帧"
                 "ready" -> "首帧已确认"
                 "failed" -> "桌面任务失败"
@@ -398,6 +398,8 @@ internal object GuestFeaturesRecoveryPolicy {
                 "package-index" -> "正在同步签名软件源"
                 "packages" -> "下载并安装软件包"
                 "guest-capture" -> "检查桌面捕获"
+                "stop" -> "停止桌面服务"
+                "stopped" -> "桌面服务已停止"
                 "host-frame-confirmation" -> "等待主机确认首帧"
                 "recovery-required" -> "需要重试安装"
                 else -> phase

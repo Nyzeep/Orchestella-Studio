@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella
 
 import androidx.annotation.StringRes
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 
 /**
  * G-04（2026-11-19 轮）：Terminal↔Desktop 双向入口的 enabled 单一来源。
@@ -52,6 +53,24 @@ object DesktopEntryPolicy {
      */
     @JvmStatic
     fun supportsDesktop(): Boolean = false
+
+    /** Access to setup alone. GuestFeaturesActivity rechecks the instance and requires opt-in. */
+    @JvmStatic
+    fun offersWaylandSetup(
+        running: Boolean,
+        strategy: ExecutionStrategy?,
+        distro: String?,
+        kernel: String?,
+    ): Boolean = canConfigureWayland(
+        BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.APPLICATION_ID == "io.github.nyzeep.orchestella.qa.w04",
+        BuildConfig.UML_BUNDLED_FULL_PROFILE, running, strategy, distro, kernel,
+    )
+
+    internal fun canConfigureWayland(
+        w04: Boolean, fullProfileBundled: Boolean, running: Boolean,
+        strategy: ExecutionStrategy?, distro: String?, kernel: String?,
+    ): Boolean = w04 && fullProfileBundled && running && strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+        "desktop-labwc" in GuestFeatureSessionPolicy.supportedProfilesFor(strategy, distro, kernel, true)
 
     /**
      * 仅隔离 QA 构建允许切换桌面入口实验开关；非 QA 构建强制保持 false。
