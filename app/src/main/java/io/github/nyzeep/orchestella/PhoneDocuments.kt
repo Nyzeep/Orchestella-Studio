@@ -28,6 +28,8 @@ object PhoneDocuments {
     class Document(@JvmField val name: String, @JvmField val data: ByteArray)
     class TooLarge : IOException("文件超过大小上限")
     class AccessDenied : IOException("请重新选择文件并授权访问")
+    class Incomplete : IOException("文件长度与提供方声明不一致")
+    class Occupied : IOException("目标文件已有内容")
 
     @JvmStatic
     fun show(activity: ComponentActivity, detail: String, onImport: Runnable, onExport: Runnable) {
@@ -99,25 +101,40 @@ object PhoneDocuments {
     @Throws(IOException::class)
     fun read(context: Context, uri: Uri, limit: Int): Document = fromProvider {
         val resolver = grantedResolver(context, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val column = OpenableColumns.DISPLAY_NAME
-        val label = try {
-            resolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
-                val index = cursor.getColumnIndex(column)
-                if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
-            }
-        } catch (_: RuntimeException) {
-            null // A provider can serve the file without offering metadata.
-        }
+        val info = metadata(resolver, uri)
+        if (info.size != null && info.size > limit) throw TooLarge()
         val stream = resolver.openInputStream(uri) ?: throw IOException("无法读取文件")
-        Document(safeName(label), stream.use { boundedBytes(it, limit) })
+        Document(safeName(info.name), stream.use { boundedBytes(it, limit, info.size) })
     }
 
     @JvmStatic
     @Throws(IOException::class)
     fun write(context: Context, uri: Uri, data: ByteArray) = fromProvider {
         val resolver = grantedResolver(context, uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        // ACTION_CREATE_DOCUMENT should return a new file. Never truncate a
+        // nonempty target reported by a third-party picker.
+        if ((metadata(resolver, uri).size ?: 0) > 0) throw Occupied()
         val stream = resolver.openOutputStream(uri, "wt") ?: throw IOException("无法写入文件")
         stream.use { it.write(data) }
+    }
+
+    private data class Metadata(val name: String? = null, val size: Long? = null)
+
+    private fun metadata(resolver: ContentResolver, uri: Uri): Metadata {
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        return try {
+            resolver.query(uri, columns, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return Metadata()
+                val name = cursor.getColumnIndex(columns[0])
+                val size = cursor.getColumnIndex(columns[1])
+                Metadata(
+                    if (name >= 0) cursor.getString(name) else null,
+                    if (size >= 0 && !cursor.isNull(size)) cursor.getLong(size).takeIf { it >= 0 } else null,
+                )
+            } ?: Metadata()
+        } catch (_: UnsupportedOperationException) {
+            Metadata() // A stream-only provider may have no length or name.
+        }
     }
 
     private fun grantedResolver(context: Context, uri: Uri, mode: Int): ContentResolver {
@@ -145,7 +162,7 @@ object PhoneDocuments {
         return "import-" + UUID.randomUUID().toString().take(12) + "." + extension
     }
 
-    internal fun boundedBytes(input: InputStream, limit: Int): ByteArray {
+    internal fun boundedBytes(input: InputStream, limit: Int, expected: Long? = null): ByteArray {
         require(limit in 1..(16 * 1024 * 1024))
         val buffer = ByteArray(8192)
         val output = ByteArrayOutputStream()
@@ -153,7 +170,10 @@ object PhoneDocuments {
             if (Thread.currentThread().isInterrupted) throw IOException("操作已取消")
             val remaining = limit - output.size()
             val size = input.read(buffer, 0, minOf(buffer.size, remaining + 1))
-            if (size == -1) return output.toByteArray()
+            if (size == -1) {
+                if (expected != null && expected != output.size().toLong()) throw Incomplete()
+                return output.toByteArray()
+            }
             if (size == 0) throw IOException("读取中断，请重试")
             if (size > remaining) throw TooLarge()
             output.write(buffer, 0, size)
