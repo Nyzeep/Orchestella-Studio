@@ -2185,6 +2185,7 @@ abstract class StageUmlGpuBackendTask : DefaultTask() {
                 }
                 val staged = launcher.copyTo(File(displayOut, launcher.name), overwrite = true)
                 check(sha256Of(staged) == checksum.readText().substringBefore(' '))
+                checksum.copyTo(File(displayOut, checksum.name), overwrite = true)
             }
         }
         logger.lifecycle(
