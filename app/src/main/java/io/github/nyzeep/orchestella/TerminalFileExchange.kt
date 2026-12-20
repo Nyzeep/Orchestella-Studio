@@ -184,9 +184,9 @@ internal class TerminalFileTransfers(private val app: Application) : AndroidView
                 FileStep.Notice("没有文件访问权限，请重新选择并授权。")
             } catch (e: IOException) {
                 // Provider and transport exceptions may contain private names or guest data.
-                FileStep.Notice(when (e.message) {
-                    "文件超过大小上限" -> failureMessage(Reason.SIZE)
-                    "请重新选择文件并授权访问" -> "没有文件访问权限，请重新选择并授权。"
+                FileStep.Notice(when (e) {
+                    is PhoneDocuments.TooLarge -> failureMessage(Reason.SIZE)
+                    is PhoneDocuments.AccessDenied -> "没有文件访问权限，请重新选择并授权。"
                     else -> "无法完成文件交换。请检查文件授权、可用空间和独立终端通道，再核对目标位置。"
                 })
             }
