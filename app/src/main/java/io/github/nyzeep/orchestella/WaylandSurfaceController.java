@@ -12,6 +12,8 @@ import io.github.nyzeep.orchestella.runtime.contract.DisplayControl;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Controller and presentation coordinator decoupling Android view lifecycle, SurfaceHolder state,
@@ -254,28 +256,43 @@ public final class WaylandSurfaceController {
      * Default Android VSYNC scheduler delegating to Choreographer frame callbacks.
      */
     public static final class ChoreographerVsyncScheduler implements DoubleBufferedRenderer.VsyncScheduler {
-        private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
-        private Choreographer.FrameCallback currentCallback;
-        private final java.util.concurrent.atomic.AtomicLong generation = new java.util.concurrent.atomic.AtomicLong();
+        private final Consumer<Choreographer.FrameCallback> post;
+        private final Consumer<Choreographer.FrameCallback> remove;
+        private volatile Tick tick = new Tick();
+
+        // Constructed with the SurfaceView on its UI looper. Choreographer accepts
+        // posts from the SHM reader and EGL worker directly, without a Handler hop.
+        public ChoreographerVsyncScheduler() {
+            Choreographer ui = Choreographer.getInstance();
+            post = ui::postFrameCallback;
+            remove = ui::removeFrameCallback;
+        }
+
+        ChoreographerVsyncScheduler(Consumer<Choreographer.FrameCallback> post,
+                Consumer<Choreographer.FrameCallback> remove) {
+            this.post = post;
+            this.remove = remove;
+        }
+
+        private final class Tick implements Choreographer.FrameCallback {
+            final AtomicReference<Runnable> pending = new AtomicReference<>();
+
+            @Override public void doFrame(long frameTimeNanos) {
+                Runnable callback = pending.getAndSet(null);
+                if (tick == this && callback != null) callback.run();
+            }
+        }
 
         @Override public void requestVsync(Runnable callback) {
-            long expected = generation.get();
-            main.post(() -> {
-                if (generation.get() != expected || currentCallback != null) return;
-                currentCallback = frameTimeNanos -> {
-                    currentCallback = null;
-                    if (generation.get() == expected) callback.run();
-                };
-                Choreographer.getInstance().postFrameCallback(currentCallback);
-            });
+            Tick current = tick;
+            if (current.pending.compareAndSet(null, callback)) post.accept(current);
         }
 
         @Override public void cancel() {
-            generation.incrementAndGet();
-            main.post(() -> {
-                if (currentCallback != null) Choreographer.getInstance().removeFrameCallback(currentCallback);
-                currentCallback = null;
-            });
+            // A callback already dequeued by the UI looper may still run after removal.
+            Tick retired = tick;
+            tick = new Tick();
+            if (retired.pending.getAndSet(null) != null) remove.accept(retired);
         }
     }
 
