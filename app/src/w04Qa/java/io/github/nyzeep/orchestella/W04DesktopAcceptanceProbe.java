@@ -391,8 +391,14 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                     .putExtra("qa_enable_desktop_entry", true)
                     .putExtra("qa_enable_experimental_zrle", true)
                     .putExtra("action_launch_instance_id", instanceId);
+            if ("server".equals(phase) && Boolean.parseBoolean(arguments.getString("service_reboot", "false"))) {
+                // NEW_TASK alone can simply foreground the stopped terminal without
+                // delivering the next launch request to MainActivity.
+                launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            }
             target.startActivity(launch);
-            await(() -> ExecutionSessionRegistry.get(instanceId) != null, BOOT_TIMEOUT_MS, "uml_boot");
+            await(() -> ExecutionSessionRegistry.get(instanceId) != null,
+                    "server".equals(phase) ? 90_000L : BOOT_TIMEOUT_MS, "uml_boot");
             existing = ExecutionSessionRegistry.get(instanceId);
         } else {
             Intent enableQa = new Intent(target, MainActivity.class)

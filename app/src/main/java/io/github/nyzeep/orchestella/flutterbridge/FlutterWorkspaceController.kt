@@ -453,6 +453,18 @@ class FlutterWorkspaceController(
         }
     }
 
+    internal fun stopRequestId(id: String): String? = pendingCommand?.takeIf {
+        it.instanceId == id && (it.action == "stop" || it.action == "force_stop")
+    }?.requestId
+
+    internal fun failStop(id: String, requestId: String?, message: String): CommandResult? =
+        synchronized(snapshotLock) {
+            if (requestId == null || stopRequestId(id) != requestId) return null
+            pendingCommand = null
+            lastError = BridgeError("STOP_FAILED", message, true, id)
+            CommandResult(requestId, CommandStatus.FAILED, versionCounter.get(), "STOP_FAILED", message, true)
+        }
+
     override fun stopInstance(request: CommandRequest): CommandResult {
         if (!recordRequestId(request.requestId)) {
             return deduplicatedResult(request.requestId)
@@ -464,17 +476,18 @@ class FlutterWorkspaceController(
             return rejectedResult(request.requestId, "START_IN_PROGRESS", "实例正在启动，终端就绪后可关机")
         }
         inFlightStarts.remove(record.id)
-        val outcome = hostPort.requestStopInstance(record.id, request.force)
+        pendingCommand = PendingCommandInfo(
+            requestId = request.requestId,
+            instanceId = record.id,
+            action = if (request.force) "force_stop" else "stop",
+        )
+        val outcome = try {
+            hostPort.requestStopInstance(record.id, request.force)
+        } catch (_: Exception) {
+            HostActionOutcome(false, errorCode = "STOP_FAILED", message = "停止实例失败", retryable = true)
+        }
         return if (outcome.accepted || outcome.completed) {
-            pendingCommand = if (outcome.completed) {
-                null
-            } else {
-                PendingCommandInfo(
-                    requestId = request.requestId,
-                    instanceId = record.id,
-                    action = if (request.force) "force_stop" else "stop",
-                )
-            }
+            if (outcome.completed) pendingCommand = null
             lastError = null
             val snap = buildAndPublishSnapshot()
             CommandResult(

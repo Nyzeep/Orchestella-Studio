@@ -77,6 +77,15 @@ jobs:
           python3 -B tools/ci/test_check_socket_naming.py
           python3 tools/ci/check_socket_naming.py
 
+      - name: Verify W04 service receipts, Wayland control and Linux sources
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_w04_server.py'
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_gfx_*.py'
+          python3 -B tools/device-validation/test_compat_native.py CompatSourceTest
+          cc -std=c11 -Wall -Wextra -Werror tools/uml-vk-guest-icd/test_qa_window.c -o "$RUNNER_TEMP/qa-window"
+          "$RUNNER_TEMP/qa-window"
+
       # The harness has two test families: the avf_* unit tests and the dv_*
       # PVM/probe tests. A single 'test_avf*.py' pattern silently skipped the
       # latter. test_terminal_keyboard.py is a device-only script, not a unit
@@ -300,6 +309,15 @@ jobs:
           python3 -B tools/release/check_busybox_uml_notice.py \
             --standard "$RUNNER_TEMP/standard-debug.apk" \
             --qa "$audit/target.apk"
+          python3 -B - "$RUNNER_TEMP/standard-debug.apk" "$audit/target.apk" <<'PY'
+          import sys
+          import zipfile
+          binaries = {f"lib/arm64-v8a/liborchestella_{tool}.so" for tool in ("compat", "wc", "lua")}
+          for path, expected in zip(sys.argv[1:], (set(), binaries)):
+              with zipfile.ZipFile(path) as apk:
+                  if binaries.intersection(apk.namelist()) != expected:
+                      raise SystemExit("Linux userspace payload isolation failed")
+          PY
           if [ -x "$ANDROID_HOME/build-tools/36.1.0/apksigner" ] && [ -x "$ANDROID_HOME/build-tools/36.1.0/zipalign" ]; then
             bt_dir="$ANDROID_HOME/build-tools/36.1.0"
           else

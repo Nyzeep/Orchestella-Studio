@@ -19,6 +19,7 @@ import org.json.JSONArray
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.HeadlessGuestControl
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LanSshServer
@@ -748,7 +749,10 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 return when (val outcome = bindings.coordinator(feedback).launch(instance)) {
                     InstanceLaunchCoordinator.LaunchOutcome.Attached ->
                         if (restartFrom == null) null else "运行会话已变化，已取消本次重启。"
-                    is InstanceLaunchCoordinator.LaunchOutcome.Launched -> null
+                    is InstanceLaunchCoordinator.LaunchOutcome.Launched -> {
+                        if (restartFrom == null || HeadlessGuestControl.start(outcome)?.awaitReady() == true) null
+                        else "实例已重新引导，尚未确认控制通道就绪。请续接终端检查状态。"
+                    }
                     InstanceLaunchCoordinator.LaunchOutcome.Busy -> "实例正在启动，请稍后再试"
                     is InstanceLaunchCoordinator.LaunchOutcome.Failed -> ErrorCopy.detailMessage(app, outcome.failure)
                 }
@@ -840,6 +844,9 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
         val session = ExecutionSessionRegistry.get(instanceId) ?: return reconcileOfflineStop(instanceId)
+        val controller = bridgeController
+            ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
+        val request = controller.stopRequestId(instanceId)
         backgroundExecutor.execute {
             try {
                 val intent = if (force) {
@@ -857,16 +864,10 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 bridgeController?.buildAndPublishSnapshot()
             } catch (ex: Exception) {
                 mainHandler.post {
-                    flutterApi?.onCommandEvent(
-                        CommandResult(
-                            requestId = "stop:$instanceId",
-                            status = CommandStatus.FAILED,
-                            resultingVersion = 0L,
-                            errorCode = "STOP_FAILED",
-                            message = ex.message ?: "停止实例失败",
-                            retryable = true,
-                        ),
-                    ) { }
+                    if (isFinishing || isDestroyed || bridgeController !== controller) return@post
+                    val failed = controller.failStop(instanceId, request, ex.message ?: "停止实例失败") ?: return@post
+                    flutterApi?.onCommandEvent(failed) { }
+                    scheduleBackgroundRefresh()
                 }
             }
         }

@@ -653,6 +653,29 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun stopFailureUnlocksTerminalAndOnlyClearsItsOwnRequest() {
+        val port = FakeHostPort().apply { asyncStop = true }
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = "inst-ubuntu"
+        val stop = CommandRequest("stop-1", id, controller.getWorkspaceSnapshot().version, false)
+        assertEquals(CommandStatus.ACCEPTED, controller.stopInstance(stop).status)
+        assertNull(controller.failStop(id, "stale", "旧请求"))
+        assertEquals("stop-1", controller.refreshWorkspace().pendingCommand?.requestId)
+        val failed = controller.failStop(id, stop.requestId, "控制通道仍在初始化")
+        assertEquals(CommandStatus.FAILED, failed?.status)
+        val snap = controller.refreshWorkspace()
+        assertNull(snap.pendingCommand)
+        assertTrue(snap.instances.first().canOpenTerminal)
+        assertEquals("STOP_FAILED", snap.lastError?.code)
+        assertEquals(CommandStatus.COMPLETED, controller.openTerminal(
+            CommandRequest("resume", id, snap.version, false),
+        ).status)
+        assertEquals(id, port.launchedTerminals.single().id)
+    }
+
+    @Test
     fun restartRemainsPendingAcrossOldBootAndStoppedUntilItsOwnLaunchReturns() {
         val port = FakeHostPort()
         val restarts = mutableListOf<String>()

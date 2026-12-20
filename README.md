@@ -98,9 +98,11 @@ flowchart LR
 
 上文描述已发布的 v0.7.1。当前源码新增以下实验能力，均不要求 Android Root。
 
-- **轻量 Linux**。在 ARM64 的 dev 或 QA 调试包打开「配置与系统 → 轻量 Linux · 实验版」。它直接使用 Android 内核，启动常驻命令进程，支持 `help`、`ls /`、`wc /etc/os-release` 和 `bench` 等命令。`wc` 是单独编译的 Linux 程序。文件保存在应用私有目录，清除数据会删除这些文件。当前只能运行随包程序，不提供完整发行版、独立内核或第三方代码隔离。需要 systemd 或 Docker 时请选择虚拟机。
-- **服务器**。当前分支的通用 TCP 和 UDP 规则默认限本机。显式确认后可在受信任的 Wi-Fi 或有线 IPv4 私网使用，连接来源限当前子网。切换网络或重启后，已保存的局域网规则需再次确认。只向可信设备开放已有认证的服务。隔离 QA 的 Debian 13 UML 完整档在 Docker Hub 连接超时时可校验并导入固定的 Alpine 根文件系统做容器自检。此结果不能证明 Docker Hub 可达。
-- **Wayland**。W04 隔离包可测试 Vulkan 图层与桌面底图在 Android 上合成，保留软件回退。双图层测试使用专门的布局数据，普通 Wayland 窗口尚不能自动提供这些信息。
+- **轻量 Linux**。在 ARM64 的 dev 或 QA 调试包打开「配置与系统 → 轻量 Linux · 实验版 → Lua 脚本」。可编辑并运行多行脚本，也可在命令行试用 `lua -e 'for n=1,5 do print(n) end' | wc -l`。输入重定向 `<` 将文件内容交给 `input()`，`>` 将结果写入文件。共享 Android 内核，文件保存在应用私有目录，清除数据会删除这些文件。
+  运行时随包提供独立的 ARM64 Linux `wc` 和基于 musl 的 Lua 5.4.9。用 `lua --license` 查看许可。编辑器上限为 1,900 个 UTF-8 字节。解释器只接受文本脚本，限制时间、内存与输出，未开放系统命令和任意模块加载。只运行可信代码。此实验不提供通用发行版、第三方二进制隔离或独立内核。
+- **服务器**。实例重启会等待旧会话退出并核验新会话控制连接。TCP 和 UDP 转发默认限本机。显式确认后可在受信任的 Wi-Fi 或有线 IPv4 私网使用，来源限当前子网。切换网络或重启后，保存的局域网规则需重新确认。只向可信设备开放有认证的服务。
+  隔离 QA 的 Debian 13 UML 完整档支持用固定 Alpine 根文件系统验证 Docker，成功不代表 Docker Hub 可达。为已有专用实例执行过受管 Docker 自检后，可用 [W04 服务器测试工具](tools/device-validation/run_w04_server.py) 的 `--service-reboot` 验证一个只读 HTTP 容器及其卷跨冷启动恢复。该测试会关闭并重新启动指定实例，只有加上 `--verify-lan` 才会临时开放测试端口。
+- **Wayland**。[W04 单应用测试](tools/device-validation/gfx-host-composite-design-and-ab-signoff.md) 可向 labwc 请求全屏，根据真实的窗口配置、确认和缓冲区提交来决定是否启用宿主合成，失去激活状态时回退到共享内存。仅覆盖受控单窗口，双图层测试仍使用专门的布局数据。
 
 ## 安装与校验
 
