@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """从 UML 的 foot 启动一个 Wayland 应用，默认运行 Vulkan 立方体。"""
 import argparse
+import concurrent.futures
 import contextlib
 import errno
 import json
@@ -82,15 +83,34 @@ def cube(size):
     return cmd
 
 
-class StopControl:
-    """Only same-user, explicit STOP. No PID files or arbitrary commands."""
+class UserControl:
+    """Monitor a bounded output check and a same-user stop request."""
 
     def __init__(self, stack, path):
+        self.worker = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+        self.probe = None
+        self.retry = 0
         self.socket = window.listen(stack, path)
         self.socket.settimeout(.2)
 
     def fileno(self):
         return self.socket.fileno()
+
+    def verify_output(self, sid, extent, now):
+        # wlr-randr does its own round trips. Do not block the client's Wayland
+        # socket or the stop command. Discard replies for replaced swapchains.
+        if self.probe is not None:
+            previous_id, result = self.probe
+            if not result.done():
+                return False
+            self.probe = None
+            if previous_id == sid:
+                if result.result() == extent:
+                    return True
+                self.retry = now + 1
+        if now >= self.retry:
+            self.probe = sid, self.worker.submit(current_output)
+        return False
 
     def requested(self):
         try:
@@ -181,7 +201,7 @@ def main():
     if not shutil.which(args.command[0]):
         sys.exit("未找到可执行的应用。请在桌面终端确认程序名。")
     with contextlib.ExitStack() as stack:
-        control = StopControl(stack, path)
+        control = UserControl(stack, path)
         if args.shm or not eligible:
             return desktop(args.command, control)
         temp = stack.enter_context(tempfile.TemporaryDirectory(prefix="wl-vk-", dir=directory))
