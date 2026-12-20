@@ -64,6 +64,7 @@ class WorkspaceRepository extends ChangeNotifier {
   CommandFeedback get commandFeedback => _commandFeedback;
 
   int _requestSequence = 0;
+  int? _restartSnapshotVersion;
   final Set<String> _inFlightActionKeys = <String>{};
   bool _attached = false;
 
@@ -662,6 +663,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
     _inFlightActionKeys.add(actionKey);
     final reqId = 'req-${++_requestSequence}-$action-$instanceId';
+    if (action == 'restart') _restartSnapshotVersion = null;
     _commandFeedback = CommandFeedback(
       phase: CommandFeedbackPhase.pending,
       instanceId: instanceId,
@@ -679,6 +681,13 @@ class WorkspaceRepository extends ChangeNotifier {
           force: force,
         ),
       );
+      if (action == 'restart') {
+        // The guest can still be running on its old boot until shutdown.
+        // Ignore callbacks from before the host accepted this restart.
+        _restartSnapshotVersion = result.resultingVersion > currentVersion
+            ? result.resultingVersion
+            : currentVersion + 1;
+      }
       _handleCommandEvent(result, instanceId: instanceId, action: action);
       if (result.status == CommandStatus.accepted ||
           result.status == CommandStatus.completed) {
@@ -787,21 +796,39 @@ class WorkspaceRepository extends ChangeNotifier {
         );
       }
     } else if (action == 'restart') {
-      if (target.status == InstanceStatus.running &&
-          incoming.pendingCommand == null) {
+      final minimum = _restartSnapshotVersion;
+      if (minimum == null ||
+          incoming.version < minimum ||
+          incoming.pendingCommand?.instanceId == targetId) {
+        return;
+      }
+      final error = incoming.lastError;
+      if (error != null &&
+          error.instanceId == targetId &&
+          error.code == 'RESTART_FAILED') {
+        _commandFeedback = CommandFeedback(
+          phase: CommandFeedbackPhase.failure,
+          instanceId: targetId,
+          action: action,
+          message: error.message,
+          errorCode: error.code,
+        );
+      } else if (target.status == InstanceStatus.running) {
         _commandFeedback = CommandFeedback(
           phase: CommandFeedbackPhase.success,
           instanceId: targetId,
           action: action,
           message: '实例已重新启动',
         );
-      } else if (target.status == InstanceStatus.stopped &&
-          incoming.pendingCommand == null) {
+      } else if (target.status == InstanceStatus.stopped ||
+          target.status == InstanceStatus.disconnected ||
+          target.status == InstanceStatus.suspended) {
         _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.success,
+          phase: CommandFeedbackPhase.failure,
           instanceId: targetId,
           action: action,
-          message: '实例已关机，请点击启动',
+          message: target.statusDetail ?? '重启后实例未能进入运行态，请检查日志后重试。',
+          errorCode: 'RESTART_NOT_RUNNING',
         );
       } else if (target.status == InstanceStatus.error ||
           target.status == InstanceStatus.unavailable) {
@@ -856,6 +883,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
   String _pendingCopy(String action) => switch (action) {
     'start' => '已向宿主提交启动请求，等待实例启动…',
+    'restart' => '正在重启实例…',
     'stop' || 'force_stop' => '已向宿主提交停止请求…',
     'open_terminal' => '正在连接原生终端…',
     'open_desktop' => '正在检查桌面入口策略…',

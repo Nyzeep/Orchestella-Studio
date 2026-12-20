@@ -15,12 +15,14 @@ import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/capacity_row.dart';
+import '../shared/lan_port_forward.dart';
 import '../shared/storage_distribution.dart';
 import '../shared/session_commands.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../hardware/lan_ssh_card.dart';
+import '../settings/docker_engine_card.dart';
 import '../workstation/workstation_view_model.dart';
 
 enum _DetailSection { overview, hardware, network, diagnostics }
@@ -34,6 +36,7 @@ class InstanceDetailScreen extends StatefulWidget {
     required this.instanceId,
     required this.viewModel,
     required this.onClose,
+    this.openOnServices = false,
     this.onOpenLogs,
     this.onOpenGuestFeatures,
     this.onOpenCompat,
@@ -42,6 +45,7 @@ class InstanceDetailScreen extends StatefulWidget {
   final String instanceId;
   final WorkstationViewModel viewModel;
   final VoidCallback onClose;
+  final bool openOnServices;
   final VoidCallback? onOpenLogs;
   final VoidCallback? onOpenGuestFeatures;
   final VoidCallback? onOpenCompat;
@@ -52,7 +56,9 @@ class InstanceDetailScreen extends StatefulWidget {
 
 class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     with WidgetsBindingObserver {
-  _DetailSection _section = _DetailSection.overview;
+  late _DetailSection _section = widget.openOnServices
+      ? _DetailSection.network
+      : _DetailSection.overview;
   InstanceDetailData? _detail;
   HostHardwareInfoData? _hostInfo;
   List<PortForwardRuleData> _portRules = const <PortForwardRuleData>[];
@@ -170,7 +176,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
               _draftDiskGb != oldDetail.summary.diskGb ||
               _draftGpu != oldDetail.gpuAccelerationEnabled);
       setState(() {
-        _detail = detail;
+        _detail = detail?.summary.id == id ? detail : null;
         _hostInfo = hostInfo;
         _portRules = rules;
         if (detail != null && (!background || !editedHardware)) {
@@ -271,18 +277,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     final guestPort = int.tryParse(_guestPortCtrl.text.trim()) ?? -1;
     final vm = widget.viewModel;
     final id = widget.instanceId;
-    final isLan = _pfBindAddress == '0.0.0.0';
+    final isLan = _pfBindAddress == lanPortScope;
     if (isLan) {
-      final confirmed = await OpticalConfirmDialog.show(
-        context,
-        title: '确认开启局域网 0.0.0.0 暴露？',
-        message:
-            '绑定 0.0.0.0:${hostPort > 0 ? hostPort : '?'} (${_pfProtocol.name.toUpperCase()}) '
-            '后，同一局域网下的任意设备均可直接访问该实例的 ${guestPort > 0 ? guestPort : '?'} 端口。',
-        confirmLabel: '确认暴露到局域网',
-        destructive: true,
-      );
-      if (!mounted || !_isViewing(vm, id) || confirmed == null) return;
+      final confirmed = await confirmLanForward(context, _pfProtocol, hostPort, guestPort);
+      if (!_isViewing(vm, id) || !confirmed) return;
     }
     final res = await vm.addPortForward(
       instanceId: id,
@@ -302,6 +300,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       _hostPortCtrl.clear();
       _guestPortCtrl.clear();
       _pfDescCtrl.clear();
+      _pfBindAddress = '127.0.0.1';
       await _loadAll();
     }
   }
@@ -370,7 +369,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   backKey: const ValueKey('instance_detail_back_btn'),
                   onBack: widget.onClose,
                   title: detail?.summary.name ?? '实例详情',
-                  backLabel: '返回实例列表',
+                  backLabel: widget.openOnServices ? '返回工作站' : '返回实例列表',
                   subtitle: detail == null
                       ? null
                       : '${detail.summary.hostname} · ${detail.summary.engineLabel}',
@@ -387,7 +386,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                       for (final tab in const [
                         (_DetailSection.overview, '概览', 'overview'),
                         (_DetailSection.hardware, '配额', 'hardware'),
-                        (_DetailSection.network, 'SSH 与端口', 'network'),
+                        (_DetailSection.network, '服务与端口', 'network'),
                         (_DetailSection.diagnostics, '诊断', 'diagnostics'),
                       ])
                         CatalogFilter(
@@ -961,9 +960,22 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     OpticalThemeData theme,
   ) {
     final sshCmd = detail.sshCommand;
+    final instance = detail.summary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (instance.distroId == 'debian' &&
+            instance.status == InstanceStatus.running) ...[
+          DockerEngineCard(
+            key: ValueKey(instance.id),
+            viewModel: widget.viewModel,
+            instanceId: instance.id,
+            instanceName: '${instance.name} · ${instance.hostname}',
+            hideUnsupported: true,
+            showServiceContainers: instance.engineId == 'user_mode_kernel',
+          ),
+          const SizedBox(height: 12),
+        ],
         LanSshCard(instances: [detail.summary], preferredId: detail.summary.id),
         const SizedBox(height: 12),
         OpticalSurfaceCard(
@@ -1085,7 +1097,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${rule.canToggle ? rule.bindAddress : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
+                                '${rule.canToggle || rule.usesLan ? rule.endpointLabel : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
                                 style: Theme.of(context).textTheme.labelLarge
                                     ?.copyWith(
                                       color: theme.text,
@@ -1095,10 +1107,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                               const SizedBox(height: 2),
                               Text(
                                 '${rule.description.isEmpty ? '自定义转发' : rule.description}'
-                                '${rule.lanExposed || rule.bindAddress == '0.0.0.0' ? ' · 局域网暴露' : ''}'
+                                '${rule.usesLan && rule.enabled ? ' · 局域网可访问' : ''}'
                                 ' · ${rule.statusLabel}',
                                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                  color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
+                                  color: rule.usesLan && rule.enabled
                                       ? theme.statusError
                                       : theme.textDim,
                                 ),
@@ -1116,6 +1128,15 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                                 ? (v) async {
                                     final vm = widget.viewModel;
                                     final id = widget.instanceId;
+                                    if (v && rule.usesLan) {
+                                      final confirmed = await confirmLanForward(
+                                        context,
+                                        rule.protocol,
+                                        rule.hostPort,
+                                        rule.guestPort,
+                                      );
+                                      if (!_isViewing(vm, id) || !confirmed) return;
+                                    }
                                     final res = await vm.togglePortForward(
                                       id,
                                       rule.id,
@@ -1182,7 +1203,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     keyPrefix: 'detail_pf_bind_',
                     items: const [
                       ('127.0.0.1', '127.0.0.1 本机'),
-                      ('0.0.0.0', '0.0.0.0 局域网'),
+                      (lanPortScope, '当前局域网'),
                     ],
                     value: _pfBindAddress == '0.0.0.0'
                         ? '0.0.0.0'

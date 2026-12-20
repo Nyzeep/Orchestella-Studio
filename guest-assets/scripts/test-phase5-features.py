@@ -1976,6 +1976,54 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("vfs", failed["docker_storage"])
         self.assertNotEqual("ready", failed["state"])
 
+    def test_docker_engine_registry_outage_uses_verified_rootfs_and_removes_import(self):
+        sample = b"synthetic Alpine input"
+        inputs = json.loads((FEATURES / "inputs.json").read_text())
+        pin = inputs["docker_engine"]["probe_rootfs"]
+        pin.update(size=len(sample), sha256=hashlib.sha256(sample).hexdigest())
+        (self.root / "inputs.json").write_text(json.dumps(inputs))
+        archive = self.root / "probe.tgz"
+        archive.write_bytes(sample)
+        self.fixture(archive=archive.name, docker_pull_error="dial tcp: i/o timeout", docker_warning=True)
+        self.ctl("install", "docker-engine")
+        self.wait("docker-engine", {"installed"}, require_inactive=True)
+        self.ctl("start", "docker-engine")
+        ready = self.wait("docker-engine", {"ready", "failed"}, require_inactive=True)
+        self.assertEqual("ready", ready["state"], ready)
+        self.assertEqual("alpine-rootfs", ready["docker_probe_source"])
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        image = "sha256:" + "b" * 64
+        runs = [c for c in commands if c[:2] == ["docker", "run"]]
+        self.assertEqual(5, len(runs))
+        self.assertTrue(all(image in c for c in runs))
+        self.assertIn(["docker", "image", "rm", image], commands)
+        self.ctl("stop", "docker-engine")
+        self.wait("docker-engine", {"installed"}, require_inactive=True)
+        archive.unlink()
+        self.fixture(docker_limits="max\n32")
+        self.ctl("start", "docker-engine")
+        failed = self.wait("docker-engine", {"failed", "ready"}, require_inactive=True)
+        self.assertEqual("container-limits-failed", failed["reason"])
+        self.assertEqual("unverified", failed["container_run"])
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertEqual(2, commands.count(["docker", "image", "rm", image]))
+
+    def test_docker_engine_bad_registry_or_archive_never_runs_a_container(self):
+        self.ctl("install", "docker-engine")
+        self.wait("docker-engine", {"installed"}, require_inactive=True)
+        self.fixture(docker_pull_error="x509 certificate verification timeout")
+        self.ctl("start", "docker-engine")
+        failed = self.wait("docker-engine", {"failed", "ready"}, require_inactive=True)
+        self.assertEqual("container-image-failed", failed["reason"])
+        (self.root / "probe.tgz").write_bytes(b"truncated")
+        self.fixture(archive="probe.tgz", docker_pull_error="context deadline exceeded")
+        self.ctl("start", "docker-engine")
+        failed = self.wait("docker-engine", {"failed", "ready"}, require_inactive=True)
+        self.assertEqual("input-size-mismatch", failed["reason"])
+        commands = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertFalse(any(c[:3] == ["docker", "image", "import"] or c[:2] == ["docker", "run"]
+                             for c in commands))
+
     def test_docker_engine_network_failure_classifies_and_cleans_probes(self):
         self.ctl("install", "docker-engine")
         self.wait("docker-engine", {"installed"}, require_inactive=True)

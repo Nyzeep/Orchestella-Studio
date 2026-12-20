@@ -390,6 +390,7 @@ fun PortForwardingContent(
     val colors = Oe3ThemeValues.colors
     var pendingDelete by remember { mutableStateOf<PortForwardingRuleRow?>(null) }
     var pendingLanConfirm by remember { mutableStateOf(false) }
+    var pendingLanToggle by remember { mutableStateOf<PortForwardingRuleRow?>(null) }
     val scrollState = rememberScrollState()
     val submitWithLanGuard = {
         if (state.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS && onConfirmLanRule != null) {
@@ -439,7 +440,10 @@ fun PortForwardingContent(
                 state.rules.forEach { rule ->
                     PortForwardingRuleCard(
                         rule = rule,
-                        onToggle = { enabled -> onToggleRule(rule.id, enabled) },
+                        onToggle = { enabled ->
+                            if (enabled && rule.lanExposed) pendingLanToggle = rule
+                            else onToggleRule(rule.id, enabled)
+                        },
                         onEdit = { onEditRule(rule) },
                         onDelete = { pendingDelete = rule },
                     )
@@ -509,10 +513,18 @@ fun PortForwardingContent(
         }
     }
 
-    if (pendingLanConfirm) {
+    if (pendingLanConfirm || pendingLanToggle != null) {
+        val toggle = pendingLanToggle
+        val host = toggle?.hostPort?.toString() ?: state.hostPort.ifBlank { "?" }
+        val guest = toggle?.guestPort?.toString() ?: state.guestPort.ifBlank { "?" }
+        val protocol = toggle?.protocol ?: state.protocol.name
+        val dismiss = {
+            pendingLanToggle = null
+            pendingLanConfirm = false
+        }
         Oe3DialogEnterMotion {
             AlertDialog(
-                onDismissRequest = { pendingLanConfirm = false },
+                onDismissRequest = dismiss,
                 shape = RoundedCornerShape(OeShape.alert),
                 title = {
                     Text(
@@ -522,15 +534,16 @@ fun PortForwardingContent(
                 },
                 text = {
                     Text(
-                        text = "监听 0.0.0.0 将允许同一局域网下的其他设备直接访问宿主机端口 ${state.hostPort.ifBlank { "?" }} (${state.protocol.name})，且无额外密码鉴权。请仅在可信网络中开启。",
+                        text = "手机 $protocol 端口 $host 将转发到实例端口 $guest。同一私网子网内的其他设备都可连接，请确保服务已启用身份验证。切换网络或重启实例后需重新确认。",
                     )
                 },
                 confirmButton = {
                     Oe3DialogButton(
-                        text = "确认开放 0.0.0.0",
+                        text = "允许访问",
                         onClick = {
-                            pendingLanConfirm = false
-                            onConfirmLanRule?.invoke()
+                            dismiss()
+                            if (toggle == null) onConfirmLanRule?.invoke()
+                            else if (state.rules.contains(toggle)) onToggleRule(toggle.id, true)
                         },
                         modifier = Modifier.testTag("connections:pf:lan-confirm"),
                         destructive = true,
@@ -539,7 +552,7 @@ fun PortForwardingContent(
                 dismissButton = {
                     Oe3DialogButton(
                         text = stringResource(R.string.connections_cancel),
-                        onClick = { pendingLanConfirm = false },
+                        onClick = dismiss,
                     )
                 },
             )
@@ -654,7 +667,7 @@ private fun PortForwardingFields(
                 onClick = { onBindAddressChange(PortForwardingRule.LOOPBACK_ADDRESS) },
             )
             Oe3Chip(
-                label = "局域网 0.0.0.0",
+                label = "当前局域网",
                 selected = state.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS,
                 onClick = { onBindAddressChange(PortForwardingRule.LAN_EXPOSED_ADDRESS) },
             )
@@ -662,7 +675,7 @@ private fun PortForwardingFields(
         if (state.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS) {
             Spacer(Modifier.height(Oe3Spacing.xs))
             Text(
-                text = "注意：0.0.0.0 规则提交前需要二次风险确认",
+                text = "仅限当前 Wi-Fi 或有线私网，切换网络或重启实例后需重新确认。",
                 style = Oe3Typography.style(Oe3TextRole.Caption),
                 color = colors.error.oe3Color(),
             )
@@ -693,8 +706,8 @@ private fun PortForwardingRuleCard(
             Oe3Chip(label = rule.protocol, selected = true)
             if (rule.bindAddress == PortForwardingRule.LAN_EXPOSED_ADDRESS) {
                 Oe3Chip(
-                    label = if (rule.lanExposed) "LAN 0.0.0.0" else "LAN 未确认 0.0.0.0",
-                    selected = rule.lanExposed,
+                    label = if (rule.enabled) "局域网可访问" else "局域网已关闭",
+                    selected = rule.enabled,
                 )
             }
         }

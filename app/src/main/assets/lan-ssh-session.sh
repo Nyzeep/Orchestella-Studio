@@ -28,6 +28,7 @@ elif [ "$#" = 8 ]; then
     permit_open=$7
     idle_sec=$8
 fi
+# ORCHSSH_STAGE
 case "$account" in ''|root|[!a-z_]*|*[!a-z0-9_-]*) refuse account ;; esac
 case "$key" in ''|*[!0-9A-Za-z+/]*) refuse key ;; esac
 case "$address" in 127.0.0.1|192.168.127.15) ;; *) refuse address ;; esac
@@ -68,6 +69,7 @@ if [ "$allow_fwd" = yes ]; then
     set +f
     [ "$count" -ge 1 ] || refuse request
 fi
+# ORCHSSH_STAGE
 [ "$(id -u)" = 0 ] || refuse service
 sshd=$(command -v sshd) || refuse server
 command -v ssh-keygen >/dev/null || refuse service
@@ -87,6 +89,19 @@ if command -v sudo >/dev/null; then
     fi
     unset policy
 fi
+# ORCHSSH_STAGE
+# Docker's system socket grants guest administrator privileges even without
+# sudo. Check as the target identity, including supplementary groups and ACLs.
+# A permission test never connects to or socket-activates the daemon.
+groups=$(id -Gn "$account") || refuse docker
+case " $groups " in *" docker "*) refuse docker ;; esac
+for endpoint in /run/docker.sock /var/run/docker.sock; do
+    [ -S "$endpoint" ] || continue
+    gid=$(id -g "$account") || refuse docker
+    setpriv --reuid="$account" --regid="$gid" --init-groups --no-new-privs \
+        /usr/bin/test ! -w "$endpoint" >/dev/null 2>&1 || refuse docker
+done
+# ORCHSSH_STAGE
 host=/etc/ssh/ssh_host_ed25519_key
 [ -f "$host" ] || refuse hostkey
 fp=$(ssh-keygen -y -P '' -f "$host" | ssh-keygen -l -E sha256 -f - | awk 'NR==1 {print $2}')
@@ -95,6 +110,7 @@ dir=$(mktemp -d /run/orch-ssh.XXXXXXXX) || refuse service
 child=
 cleanup() {
     trap - EXIT
+    trap - CHLD
     trap '' HUP INT TERM
     # Revoke first, even if a hangup reaches sshd and triggers a reload.
     rm -f "$dir/key" "$dir/config" "$dir/config.probe" "$dir/config.compat"
@@ -113,6 +129,7 @@ printf 'ssh-ed25519 %s\n' "$key" > "$dir/key"
 chmod 0644 "$dir/key"
 chmod 0711 "$dir"
 ssh-keygen -l -f "$dir/key" >/dev/null || refuse key
+# ORCHSSH_STAGE
 cat > "$dir/config" <<CONFIG
 AddressFamily inet
 Port $port
@@ -121,6 +138,8 @@ HostKey $host
 PidFile $dir/pid
 VersionAddendum orch-$marker
 AllowUsers $account
+DenyGroups docker
+AllowStreamLocalForwarding no
 StrictModes yes
 PermitRootLogin no
 PermitEmptyPasswords no
@@ -158,6 +177,7 @@ if [ ! -d /run/sshd ]; then
     mkdir -p /run/sshd || refuse service
     chmod 0755 /run/sshd || refuse service
 fi
+# ORCHSSH_STAGE
 cp "$dir/config" "$dir/config.probe"
 printf 'ChannelTimeout *=%s\nUnusedConnectionTimeout %s\n' "$idle_sec" "$idle_sec" >> "$dir/config.probe"
 if "$sshd" -t -f "$dir/config.probe" >/dev/null 2>&1; then
@@ -171,11 +191,33 @@ else
     mv "$dir/config.compat" "$dir/config"
 fi
 "$sshd" -t -f "$dir/config" || refuse config
-"$sshd" -D -e -f "$dir/config" </dev/null &
-child=$!
-# Only advertise to Android. Android independently checks the live version
-# marker before binding and on every new connection, never falls back to :22.
-printf '\nORCHSSH:HOST:%s\n' "$fp"
-wait "$child" || :
-child=
-refuse stopped
+# ORCHSSH_STAGE
+supervise() {
+    # The shell is fed through a private PTY. Some UML kernels leave a
+    # foreground wait running on Ctrl-C and hangup. Use a line-oriented stop
+    # request and never execute the contents of a control line.
+    if [ -t 0 ]; then
+        # The Android watchdog renews every 2 s. Revoke locally after 15 s
+        # of silence even when both the final frame and PTY hangup are lost.
+        # These settings only affect the private control PTY.
+        stty -echo -icanon min 0 time 150 || refuse service
+        trap 'exit 1' CHLD
+    fi
+    "$sshd" -D -e -f "$dir/config" </dev/null &
+    child=$!
+    printf '\nORCHSSH:HOST:%s\n' "$fp"
+    if [ -t 0 ]; then
+        while IFS= read -r control; do
+            case "$control" in
+                ''|ORCHSSH:ALIVE) continue ;;
+                ORCHSSH:STOP) exit 0 ;;
+                *) exit 1 ;;
+            esac
+        done
+        exit 1
+    fi
+    wait "$child" || :
+    child=
+    refuse stopped
+}
+supervise

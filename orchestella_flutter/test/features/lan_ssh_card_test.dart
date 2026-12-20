@@ -155,7 +155,7 @@ void main() {
     expect(server.count('start'), 0);
   });
 
-  for (final reason in ['server', 'hostkey', 'service', 'unknown']) {
+  for (final reason in ['server', 'hostkey', 'service', 'docker', 'unknown']) {
     testWidgets('prerequisite $reason remains truthful after status refresh', (
       tester,
     ) async {
@@ -170,6 +170,10 @@ void main() {
       final notice = tester.widget<Text>(workspaceTarget('lan_ssh_notice'));
       if (reason == 'hostkey') {
         expect(notice.data, contains('ssh-keygen -A'));
+        expect(notice.data, isNot(contains('apt install')));
+      } else if (reason == 'docker') {
+        expect(notice.data, contains('docker group'));
+        expect(notice.data, contains('setpriv'));
         expect(notice.data, isNot(contains('apt install')));
       } else if (reason == 'unknown') {
         expect(notice.data, 'Guest session ended');

@@ -88,8 +88,12 @@ public class LanSshGuestTest {
     }
 
     private FutureTask<LanSshGuest> begin() throws Exception {
+        return begin("# synthetic script");
+    }
+
+    private FutureTask<LanSshGuest> begin(String asset) throws Exception {
         var pending = new FutureTask<>(() -> LanSshGuest.open(
-                session, engine, access, "# synthetic script", disconnected::countDown));
+                session, engine, access, asset, disconnected::countDown));
         Thread thread = new Thread(pending, "synthetic-guest");
         thread.setDaemon(true);
         thread.start();
@@ -105,27 +109,37 @@ public class LanSshGuestTest {
         assertTrue(script.startsWith("set -- visitor " + access.encodedKey + " "
                 + NetworkGatewayDaemon.GUEST_IP + " "));
         assertFalse(script.contains("comment-not-sent"));
+        if (asset.contains("# ORCHSSH_STAGE")) {
+            assertTrue(script.contains("ORCHSSH:STAGED:0"));
+            assertFalse(script.contains("# synthetic script"));
+            assertTrue(host.isEmpty());
+            receive(encodeDataFrame(id, "ORCHSSH:STAGED:0\r\n"));
+            script = next(FRAME_TYPE_DATA).payloadAsString();
+        }
         assertTrue(script.endsWith("# synthetic script\n"));
         assertNull(engine.added);
         return pending;
     }
 
     @Test(timeout=10000) public void stopRevokesOnlyThisEphemeralForwardAndDoesNotTouchPrimary() throws Exception {
-        var pending = begin();
+        var pending = begin("# first\n# ORCHSSH_STAGE\n# synthetic script");
         receive(encodeDataFrame(id, "ORCHSSH:HOST:" + HOST + "\r\n"));
         var guest = pending.get(3, TimeUnit.SECONDS);
         assertTrue(guest.alive());
+        assertTrue(guest.renew());
+        assertEquals("ORCHSSH:ALIVE\n", next(FRAME_TYPE_DATA).payloadAsString());
         assertEquals(HOST, guest.fingerprint());
         assertEquals(PortForwardingRule.LOOPBACK_ADDRESS, engine.added.bindAddress());
         assertEquals(guest.localPort(), engine.added.hostPort());
         assertTrue(engine.added.guestPort() >= 20000 && engine.added.guestPort() < 60000);
         var stopping = new FutureTask<Void>(() -> { guest.close(); return null; });
         new Thread(stopping).start();
-        assertEquals("\003", next(FRAME_TYPE_DATA).payloadAsString());
+        assertEquals("ORCHSSH:STOP\n", next(FRAME_TYPE_DATA).payloadAsString());
         receive(encodeCloseFrame(id));
         stopping.get(3, TimeUnit.SECONDS);
         guest.close();
         assertFalse(guest.alive());
+        assertFalse(guest.renew());
         assertNull(engine.added);
         assertEquals(1, engine.removals);
         assertEquals(1, disconnected.getCount());
@@ -156,6 +170,10 @@ public class LanSshGuestTest {
         prerequisiteDoesNotGrantForward("server");
     }
 
+    @Test(timeout=10000) public void dockerAdminCannotReceiveAnSshForward() throws Exception {
+        prerequisiteDoesNotGrantForward("docker");
+    }
+
     @Test(timeout=10000) public void missingHostKeyKeepsItsReasonWithoutGranting() throws Exception {
         prerequisiteDoesNotGrantForward("hostkey");
     }
@@ -168,7 +186,7 @@ public class LanSshGuestTest {
         engine.collision = true;
         var pending = begin();
         receive(encodeDataFrame(id, "ORCHSSH:HOST:" + HOST + "\r\n"));
-        assertEquals("\003", next(FRAME_TYPE_DATA).payloadAsString());
+        assertEquals("ORCHSSH:STOP\n", next(FRAME_TYPE_DATA).payloadAsString());
         receive(encodeCloseFrame(id));
         var failed = assertThrows(ExecutionException.class, () -> pending.get(3, TimeUnit.SECONDS));
         assertTrue(failed.getCause().getMessage().contains("端口冲突"));

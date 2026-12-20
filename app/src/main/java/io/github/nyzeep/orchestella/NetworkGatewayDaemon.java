@@ -18,6 +18,7 @@ import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotArbiter;
 import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotLease;
 import io.github.nyzeep.orchestella.runtime.network.FilePortForwardingStore;
+import io.github.nyzeep.orchestella.runtime.network.SocketPortForwarder;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -111,6 +112,7 @@ public final class NetworkGatewayDaemon {
         public boolean stop(long graceMs) {
             synchronized (stopLock) {
                 if (stopConfirmed) return true;
+                if (forwarding != null) forwarding.close();
                 if (!terminateProcess(process, graceMs, FORCE_WAIT_MS)) return false;
                 try {
                     if (frameSocket != null) {
@@ -131,7 +133,6 @@ public final class NetworkGatewayDaemon {
                     return false;
                 }
                 LIVE.remove(instanceId, this);
-                ServerLeaseRegistry.getInstance().unregisterLanForwardingForInstance(instanceId);
                 stopConfirmed = true;
                 return true;
             }
@@ -281,7 +282,7 @@ public final class NetworkGatewayDaemon {
             ForwardingEngine engine = new ForwardingEngine(
                     instanceId,
                     (method, endpoint, body) -> unixRequest(apiSocket, peer, method, endpoint, body),
-                    gateway::isAlive);
+                    gateway::isAlive, LanForwardingScope.android(context.getSystemService(ConnectivityManager.class)));
             running = new Running(config.toString(), port, process, instanceId, apiSocket, engine, lease, frameSocket);
             drainGatewayOutput(process);
             awaitReady(running, stored);
@@ -373,13 +374,9 @@ public final class NetworkGatewayDaemon {
                         if (listening && running.isAlive()) {
                             stage = "configured-forwards";
                             for (PortForwardingRule rule : stored) {
-                                if (isSupported(rule)) {
+                                if (isSupported(rule) && !rule.isLanExposed()) {
                                     if (!engine.isApplied(rule)) {
                                         throw new IOException("configured forward was not installed");
-                                    }
-                                    if (rule.isLanExposed()) {
-                                        ServerLeaseRegistry.getInstance().registerLanForwarding(
-                                                rule.id(), running.instanceId);
                                     }
                                 }
                             }
@@ -457,7 +454,9 @@ public final class NetworkGatewayDaemon {
                 .append("  deviceIP: ").append(GUEST_IP).append("\n  hostIP: 192.168.127.254\n")
                 .append("  gatewayMacAddress: 5a:94:ef:e4:0c:dd\n  forwards:");
         List<PortForwardingRule> supported = new ArrayList<>();
-        for (PortForwardingRule rule : rules) if (isSupported(rule)) supported.add(rule);
+        for (PortForwardingRule rule : rules) {
+            if (isSupported(rule) && !rule.isLanExposed()) supported.add(rule);
+        }
         if (supported.isEmpty()) return yaml.append(" {}\n").toString();
         if (supported.size() > 128) throw new IOException("too many forwarding rules");
         List<PortForwardingRule> accepted = new ArrayList<>(supported.size());
@@ -487,30 +486,46 @@ public final class NetworkGatewayDaemon {
     }
 
     static String forwardMapKey(PortForwardingRule rule) {
-        String addrPort = rule.bindAddress() + ":" + rule.hostPort();
+        String addrPort = PortForwardingRule.LOOPBACK_ADDRESS + ":" + rule.hostPort();
         return rule.protocol() == Protocol.UDP ? "udp:" + addrPort : addrPort;
     }
 
     interface Api { String request(String method, String endpoint, String body) throws IOException; }
 
     static final class ForwardingEngine implements PortForwardingEngine.Live {
-        private final String instanceId;
         private final Api api;
         private final java.util.function.BooleanSupplier alive;
         private final Map<String, String> confirmed = new HashMap<>();
+        private final LanForwardingScope lan;
+        private final SocketPortForwarder relay;
         ForwardingEngine(Api api, java.util.function.BooleanSupplier alive) {
-            this(null, api, alive);
+            this(null, api, alive, null);
         }
-        ForwardingEngine(String instanceId, Api api, java.util.function.BooleanSupplier alive) {
-            this.instanceId = instanceId;
+        ForwardingEngine(String instanceId, Api api, java.util.function.BooleanSupplier alive,
+                LanForwardingScope.Monitor monitor) {
             this.api = api;
             this.alive = alive;
+            this.relay = SocketPortForwarder.gatewayRelay(alive,
+                    NetworkLimitPolicy.DEFAULT_UML_MAX_CONNECTIONS,
+                    NetworkLimitPolicy.DEFAULT_UML_TCP_IDLE_TIMEOUT_MS);
+            this.lan = new LanForwardingScope(this, instanceId, monitor, this::revokeLan);
         }
-        @Override public boolean isRunning() { return alive.getAsBoolean(); }
+        synchronized void close() {
+            lan.close();
+            relay.close();
+        }
+        @Override public boolean isRunning() { return relay.isRunning() && alive.getAsBoolean(); }
         @Override public boolean supportsRule(PortForwardingRule rule) { return isSupported(rule); }
         synchronized int appliedCount() { return confirmed.size(); }
         @Override public synchronized boolean isApplied(PortForwardingRule rule) {
-            return isSupported(rule) && remote(rule).equals(confirmed.get(forwardMapKey(rule)));
+            return isRunning() && isSupported(rule) && mapped(rule)
+                    && (!rule.isLanExposed() || relay.isApplied(rule) && lan.address(rule) != null);
+        }
+        @Override public synchronized String boundAddress(PortForwardingRule rule) {
+            return rule.isLanExposed() ? lan.address(rule) : rule.bindAddress();
+        }
+        private boolean mapped(PortForwardingRule rule) {
+            return remote(rule).equals(confirmed.get(forwardMapKey(rule)));
         }
         @Override public synchronized void refresh() throws IOException {
             confirmed.clear();
@@ -536,27 +551,40 @@ public final class NetworkGatewayDaemon {
         }
         @Override public synchronized void addRule(PortForwardingRule rule) throws IOException {
             requireSupported(rule);
-            refresh();
-            if (isApplied(rule)) {
-                if (rule.isLanExposed()) {
-                    ServerLeaseRegistry.getInstance().registerLanForwarding(rule.id(), instanceId);
-                }
+            if (!rule.isLanExposed()) {
+                exposeLocal(rule);
                 return;
             }
+            // gvproxy cannot filter peers. Keep it on loopback, and bind a revocable,
+            // source-filtered socket to the approved private interface only.
+            lan.apply(rule, binding -> {
+                boolean created = exposeLocal(rule);
+                try {
+                    relay.addRule(rule, binding);
+                } catch (IOException | RuntimeException failure) {
+                    if (created) {
+                        try { unexposeLocal(rule); }
+                        catch (IOException rollback) { failure.addSuppressed(rollback); }
+                    }
+                    throw failure;
+                }
+            });
+        }
+        private boolean exposeLocal(PortForwardingRule rule) throws IOException {
+            refresh();
+            if (mapped(rule)) return false;
             if (conflictsConfirmed(rule)) throw new IOException("gateway forward conflicts");
             boolean accepted = false;
             try {
                 api.request("POST", "/services/forwarder/expose", payload(rule));
                 accepted = true;
                 refresh();
-                if (!isApplied(rule)) throw new IOException("gateway forward was not confirmed");
-                if (rule.isLanExposed()) {
-                    ServerLeaseRegistry.getInstance().registerLanForwarding(rule.id(), instanceId);
-                }
+                if (!mapped(rule)) throw new IOException("gateway forward was not confirmed");
+                return true;
             } catch (IOException failure) {
                 try {
                     if (!accepted) refresh();
-                    if (accepted || isApplied(rule)) api.request("POST", "/services/forwarder/unexpose", payload(rule));
+                    if (accepted || mapped(rule)) api.request("POST", "/services/forwarder/unexpose", payload(rule));
                     refresh();
                 } catch (IOException rollback) { failure.addSuppressed(rollback); confirmed.clear(); }
                 throw failure;
@@ -564,17 +592,40 @@ public final class NetworkGatewayDaemon {
         }
         @Override public synchronized void removeRule(PortForwardingRule rule) throws IOException {
             requireSupported(rule);
-            refresh();
-            if (!isApplied(rule)) {
-                ServerLeaseRegistry.getInstance().unregisterLanForwarding(rule.id());
+            if (rule.isLanExposed()) {
+                relay.removeRule(rule);
+                if (lan.address(rule) != null) lan.remove(rule.id());
+            }
+            unexposeLocal(rule);
+        }
+        @Override public synchronized void replaceRule(PortForwardingRule previous, PortForwardingRule next)
+                throws IOException {
+            requireSupported(next);
+            if (previous.protocol() == next.protocol() && previous.hostPort() == next.hostPort()) {
+                if (previous.guestPort() != next.guestPort()) throw new PortForwardingEngine.ListenerRetargetUnsupported();
+                if (next.isLanExposed()) addRule(next);
+                else if (previous.isLanExposed()) {
+                    relay.removeRule(previous);
+                    lan.remove(previous.id());
+                }
                 return;
             }
+            PortForwardingEngine.Live.super.replaceRule(previous, next);
+        }
+        private void revokeLan(PortForwardingRule rule) {
+            relay.removeRule(rule);
+            try { unexposeLocal(rule); }
+            catch (IOException ignored) { Log.w(TAG, "gateway-local-forward-cleanup-unconfirmed"); }
+        }
+        private void unexposeLocal(PortForwardingRule rule) throws IOException {
+            refresh();
+            if (!mapped(rule)) return;
             try {
                 api.request("POST", "/services/forwarder/unexpose", payload(rule));
                 refresh();
-                if (isApplied(rule)) throw new IOException("gateway removal was not confirmed");
-                ServerLeaseRegistry.getInstance().unregisterLanForwarding(rule.id());
+                if (mapped(rule)) throw new IOException("gateway removal was not confirmed");
             } catch (IOException failure) {
+                if (rule.isLanExposed()) throw failure;
                 try { api.request("POST", "/services/forwarder/expose", payload(rule)); refresh(); }
                 catch (IOException rollback) { failure.addSuppressed(rollback); confirmed.clear(); }
                 throw failure;
@@ -601,7 +652,9 @@ public final class NetworkGatewayDaemon {
                 throw new IOException("only 127.0.0.1 or confirmed 0.0.0.0 TCP/UDP forwards are supported");
             }
         }
-        private static String local(PortForwardingRule rule) { return rule.bindAddress() + ":" + rule.hostPort(); }
+        private static String local(PortForwardingRule rule) {
+            return PortForwardingRule.LOOPBACK_ADDRESS + ":" + rule.hostPort();
+        }
         private static String remote(PortForwardingRule rule) { return GUEST_IP + ":" + rule.guestPort(); }
         private static String payload(PortForwardingRule rule) {
             return "{\"local\":\"" + local(rule) + "\",\"remote\":\"" + remote(rule)

@@ -89,7 +89,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     private static final long DEFAULT_DEBIAN_DESKTOP_DISK_BYTES = 6L * 1024L * 1024L * 1024L;
     private static final Set<String> VALID_PHASES = Set.of(
             "full", "boot_desktop", "interactive", "resize", "static_resize",
-            "dual_hop", "audio", "bench", "network", "stop");
+            "dual_hop", "audio", "bench", "network", "stop", "server");
 
     private Bundle arguments;
     private Context target;
@@ -167,7 +167,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             result.putString("w04_desktop_result", payload.toString());
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
-            String errorLabel = failure instanceof ProbeFailure
+            String errorLabel = failure instanceof ProbeFailure || failure instanceof W04ServiceContinuity.Failure
                     ? failure.getMessage()
                     : failure.getClass().getSimpleName();
             Log.w(TAG, "probe failed stage=" + stage + " error=" + errorLabel);
@@ -211,6 +211,37 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
             if ("stop".equals(phase)) {
                 results.put("stop", runStopOnlyPhase());
+                return;
+            }
+            if ("server".equals(phase)) {
+                require(!requestedInstanceId.isEmpty(), "explicit_server_instance_required");
+                boolean reboot = Boolean.parseBoolean(arguments.getString("service_reboot", "false"));
+                boolean verifyLan = Boolean.parseBoolean(arguments.getString("verify_lan", "false"));
+                if (reboot) {
+                    require(!skipStop && !Boolean.parseBoolean(arguments.getString("forward_only", "false")),
+                            "service_reboot_incompatible_options");
+                }
+                results.put("boot", ensureDesktopReady());
+                stage = "server_relay";
+                results.put("legacy_relay_refreshed", W04ServerForwarding.refreshLegacyRelay(guestShell));
+                if (reboot) {
+                    verifyServiceReboot(results, verifyLan);
+                    return;
+                }
+                // A minimal Debian root may not have Python until the managed
+                // feature bootstrap completes. Do not install a second stack.
+                var python = guestShell.run("command -v python3", 5_000L);
+                if (!python.completed() || python.exitCode() != 0) prepareDocker();
+                stage = "server_forwarding";
+                JSONObject forwarding = new JSONObject();
+                results.put("forwarding", forwarding);
+                W04ServerForwarding.verify(session, guestShell, forwarding);
+                if (verifyLan) {
+                    stage = "server_lan";
+                    W04ServerForwarding.verifyLan(session, guestShell, target.getCacheDir().toPath(), runToken);
+                    forwarding.put("lan_tcp_udp", true);
+                }
+                if (!Boolean.parseBoolean(arguments.getString("forward_only", "false"))) verifyDocker(results);
                 return;
             }
 
@@ -268,7 +299,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             settings.setTerminalKeepScreenOn(previousKeepScreenOn);
             settings.setDesktopClipboardSyncEnabled(previousClipboardSync);
             settings.setUmlDisplayShmEnabled(previousDisplayShm);
-            if (!skipStop && ("full".equals(phase) || "network".equals(phase) || "static_resize".equals(phase))
+            if (!skipStop && ("full".equals(phase) || "network".equals(phase) || "static_resize".equals(phase)
+                    || "server".equals(phase))
                     && session != null
                     && ExecutionSessionRegistry.get(instanceId) == session) {
                 String failedStage = stage;
@@ -321,6 +353,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
         ExecutionSession existing = ExecutionSessionRegistry.get(instanceId);
         boolean reusedRunningSession = existing != null;
+        require(!"server".equals(phase) || !reusedRunningSession, "server_instance_in_use");
         if (existing == null) {
             stage = "boot_uml";
             Intent launch = new Intent(target, MainActivity.class)
@@ -328,8 +361,14 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                     .putExtra("qa_enable_desktop_entry", true)
                     .putExtra("qa_enable_experimental_zrle", true)
                     .putExtra("action_launch_instance_id", instanceId);
+            if ("server".equals(phase) && Boolean.parseBoolean(arguments.getString("service_reboot", "false"))) {
+                // NEW_TASK alone can simply foreground the stopped terminal without
+                // delivering the next launch request to MainActivity.
+                launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            }
             target.startActivity(launch);
-            await(() -> ExecutionSessionRegistry.get(instanceId) != null, BOOT_TIMEOUT_MS, "uml_boot");
+            await(() -> ExecutionSessionRegistry.get(instanceId) != null,
+                    "server".equals(phase) ? 90_000L : BOOT_TIMEOUT_MS, "uml_boot");
             existing = ExecutionSessionRegistry.get(instanceId);
         } else {
             Intent enableQa = new Intent(target, MainActivity.class)
@@ -354,6 +393,11 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         long guestReadyMs = SystemClock.elapsedRealtime() - bootStartMs;
         guestShell = new W04GuestShell(holder, runToken);
 
+        if ("server".equals(phase)) {
+            require("debian".equals(activeDistroId), "server_requires_debian");
+            return new JSONObject().put("ready_ms", guestReadyMs)
+                    .put("synced_files", syncPackagedGuestFeatureBundleIfStale());
+        }
         configureSignedDistroMirror(activeDistroId);
 
         // Clear stale interrupted bootstrap state left by any prior killed VM boot if no bootstrap worker is alive.
@@ -1831,6 +1875,107 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     }
 
     // ------------------------------------------------------------------ Helpers
+
+    private void verifyServiceReboot(JSONObject results, boolean verifyLan) throws Exception {
+        Path files = target.getFilesDir().toPath();
+        var store = new InstanceLifecycle.FileStore(files.resolve("instances"));
+        Path root = store.load(instanceId).rootVolume();
+        var status = new JSONObject();
+        results.put("service", status);
+        try (var service = new W04ServiceContinuity(instanceId, files, runToken, status)) {
+            stage = "service_deploy";
+            service.deploy(session, guestShell);
+            if (verifyLan) {
+                stage = "service_lan";
+                service.verifyLan(target.getCacheDir().toPath(), runToken);
+            }
+            stage = "service_controls";
+            service.verifyControls();
+            stage = "service_background";
+            require(device.pressHome(), "home_failed");
+            BooleanSupplier background = () -> {
+                String visible = device.getCurrentPackageName();
+                return visible != null && !visible.isBlank() && !target.getPackageName().equals(visible);
+            };
+            await(background, UI_TIMEOUT_MS, "did_not_background");
+            service.backgroundChecks(background);
+            var previous = session;
+            var stopped = stopInstanceCleanly();
+            results.put("first_stop", stopped);
+            require(!stopped.getBoolean("forced"), "service_forced_stop");
+            stage = "service_release";
+            await(() -> {
+                try {
+                    return store.load(instanceId).state() == InstanceLifecycle.State.STOPPED
+                            && !previous.isRuntimeAlive() && !InstanceLaunchGuard.isInFlight(instanceId)
+                            && UmlInstanceLauncher.areLeasesReleased(instanceId, root);
+                } catch (IOException transientError) {
+                    return false;
+                }
+            }, 30_000L, "service_release_timeout");
+            session = null;
+            holder = null;
+            guestShell = null;
+            results.put("second_boot", ensureDesktopReady());
+            stage = "service_recovery";
+            require(session != previous, "same_runtime");
+            service.verifyColdBoot(session, guestShell);
+            stage = "service_cleanup";
+        }
+    }
+
+    private void prepareDocker() throws Exception {
+        BridgeClient bridge = session.bridgeClient();
+        stage = "docker_status";
+        JSONObject status = dockerStatus(bridge);
+        require(!status.optBoolean("job_active") && !"ready".equals(status.optString("state")),
+                "docker_already_in_use");
+        if (!status.optBoolean("installed")) {
+            stage = "docker_install";
+            dockerAction(bridge, "INSTALL", "installed", INSTALL_TIMEOUT_MS);
+        }
+    }
+
+    private void verifyDocker(JSONObject results) throws Exception {
+        prepareDocker();
+        BridgeClient bridge = session.bridgeClient();
+        stage = "docker_start";
+        JSONObject status = dockerAction(bridge, "START", "ready", 480_000L);
+        JSONObject evidence = new JSONObject();
+        for (String key : List.of("docker_daemon", "docker_seccomp", "container_info", "container_run",
+                "container_dns", "container_tls", "container_volume", "container_port")) {
+            require("verified".equals(status.optString(key)), "missing_" + key);
+            evidence.put(key, true);
+        }
+        evidence.put("source", status.optString("docker_probe_source", "unknown"))
+                .put("storage", status.optString("docker_storage")).put("cgroup", status.optString("docker_cgroup"));
+        results.put("docker", evidence);
+        stage = "docker_stop";
+        dockerAction(bridge, "STOP", "installed", 120_000L);
+    }
+
+    private JSONObject dockerAction(BridgeClient bridge, String action, String expected, long timeoutMs) throws Exception {
+        var response = bridge.feature(action, "docker-engine");
+        require(response.accepted(), "docker_rejected_" + response.responseKind());
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            SystemClock.sleep(1500);
+            JSONObject status = dockerStatus(bridge);
+            String state = status.optString("state");
+            if (status.optBoolean("job_active")) continue;
+            if (expected.equals(state)) return status;
+            if ("failed".equals(state) || "cancelled".equals(state)) {
+                throw new ProbeFailure("docker_" + status.optString("phase") + "_" + status.optString("reason"));
+            }
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new ProbeFailure("docker_timeout");
+    }
+
+    private JSONObject dockerStatus(BridgeClient bridge) throws Exception {
+        var response = bridge.feature("STATUS", "docker-engine");
+        require(response.accepted(), "docker_status_" + response.responseKind());
+        return new JSONObject(response.payload());
+    }
 
     private JSONObject queryDesktopStatus(BridgeClient bridge) throws IOException, JSONException, ProbeFailure {
         BridgeClient.Result res = bridge.feature("STATUS", "desktop-labwc");

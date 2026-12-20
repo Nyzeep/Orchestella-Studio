@@ -653,6 +653,82 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun stopFailureUnlocksTerminalAndOnlyClearsItsOwnRequest() {
+        val port = FakeHostPort().apply { asyncStop = true }
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = "inst-ubuntu"
+        val stop = CommandRequest("stop-1", id, controller.getWorkspaceSnapshot().version, false)
+        assertEquals(CommandStatus.ACCEPTED, controller.stopInstance(stop).status)
+        assertNull(controller.failStop(id, "stale", "旧请求"))
+        assertEquals("stop-1", controller.refreshWorkspace().pendingCommand?.requestId)
+        val failed = controller.failStop(id, stop.requestId, "控制通道仍在初始化")
+        assertEquals(CommandStatus.FAILED, failed?.status)
+        val snap = controller.refreshWorkspace()
+        assertNull(snap.pendingCommand)
+        assertTrue(snap.instances.first().canOpenTerminal)
+        assertEquals("STOP_FAILED", snap.lastError?.code)
+        assertEquals(CommandStatus.COMPLETED, controller.openTerminal(
+            CommandRequest("resume", id, snap.version, false),
+        ).status)
+        assertEquals(id, port.launchedTerminals.single().id)
+    }
+
+    @Test
+    fun restartRemainsPendingAcrossOldBootAndStoppedUntilItsOwnLaunchReturns() {
+        val port = FakeHostPort()
+        val restarts = mutableListOf<String>()
+        val controller = FlutterWorkspaceController(
+            object : WorkspaceHostPort by port {
+                override fun requestRestartInstance(instanceId: String): HostActionOutcome {
+                    restarts.add(instanceId)
+                    return HostActionOutcome(accepted = true)
+                }
+            },
+            SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = "inst-ubuntu"
+        fun restart(request: String) = controller.restartInstance(
+            CommandRequest(request, id, controller.getWorkspaceSnapshot().version, false),
+        )
+        fun checkPending() {
+            val snap = controller.refreshWorkspace()
+            assertEquals("restart", snap.pendingCommand?.action)
+            assertEquals("first", snap.pendingCommand?.requestId)
+            val target = snap.instances.first { it.id == id }
+            assertEquals(InstanceStatus.PREPARING, target.status)
+            assertFalse(target.canLaunch || target.canStop || target.canOpenTerminal)
+        }
+        assertEquals(CommandStatus.ACCEPTED, restart("first").status)
+        checkPending()
+        assertEquals(CommandStatus.DEDUPLICATED, restart("second").status)
+        controller.reconcilePendingOnHostResume()
+        controller.finishStart(id, "stale", "old failure")
+        val old = port.records.first()
+        port.records[0] = old.copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
+        checkPending()
+        assertEquals(CommandStatus.DEDUPLICATED, controller.startInstance(
+            CommandRequest("start", id, controller.getWorkspaceSnapshot().version, false),
+        ).status)
+        port.records[0] = old
+        controller.finishStart(id, "first", null)
+        val completed = controller.refreshWorkspace()
+        assertEquals(InstanceStatus.RUNNING, completed.instances.first().status)
+        assertNull(completed.pendingCommand)
+        assertEquals(listOf(id), restarts)
+        assertTrue(port.startedInstances.isEmpty())
+
+        assertEquals(CommandStatus.ACCEPTED, restart("third").status)
+        controller.finishStart(id, "third", "停止未确认")
+        val failed = controller.refreshWorkspace()
+        assertEquals("RESTART_FAILED", failed.lastError?.code)
+        assertEquals("停止未确认", failed.lastError?.message)
+        assertEquals(InstanceStatus.RUNNING, failed.instances.first().status)
+        assertNull(failed.pendingCommand)
+    }
+
+    @Test
     fun failedGuestLaunchReleasesOnlyTheMatchingRequestAndAllowsRetry() {
         val controller = FlutterWorkspaceController(
             FakeHostPort().apply { deferStartStatusTransition = true },
@@ -1094,11 +1170,11 @@ class FlutterHostBridgeTest {
     }
 
     @Test
-    fun delegateRestartLaunchesImmediatelyAfterSynchronousOfflineResetAndPropagatesRefusal() {
+    fun restartOfflineLaunchesImmediatelyAfterSynchronousResetAndPropagatesRefusal() {
         var starts = 0
 
         // Disconnected instance reset completes synchronously -> restart MUST launch immediately.
-        val disconnectedRestart = FlutterLifecycleDelegation.delegateRestart(
+        val disconnectedRestart = FlutterLifecycleDelegation.restartOffline(
             stopAction = { HostActionOutcome(accepted = true, completed = true, message = "已复位") },
             startAction = {
                 starts++
@@ -1110,7 +1186,7 @@ class FlutterHostBridgeTest {
         assertEquals(1, starts)
 
         // Failed/refused stop (e.g. LAUNCH_IN_FLIGHT) must propagate error without starting.
-        val refusedRestart = FlutterLifecycleDelegation.delegateRestart(
+        val refusedRestart = FlutterLifecycleDelegation.restartOffline(
             stopAction = {
                 HostActionOutcome(accepted = false, errorCode = "LAUNCH_IN_FLIGHT", message = "正在启动中")
             },
@@ -1123,17 +1199,6 @@ class FlutterHostBridgeTest {
         assertEquals("LAUNCH_IN_FLIGHT", refusedRestart.errorCode)
         assertEquals(1, starts)
 
-        // Live async shutdown returns accepted wait outcome without double-starting prematurely.
-        val liveRestart = FlutterLifecycleDelegation.delegateRestart(
-            stopAction = { HostActionOutcome(accepted = true, completed = false, message = "关机中") },
-            startAction = {
-                starts++
-                HostActionOutcome(accepted = true, completed = false)
-            },
-        )
-        assertTrue(liveRestart.accepted)
-        assertFalse(liveRestart.completed)
-        assertEquals(1, starts)
     }
 
     @Test

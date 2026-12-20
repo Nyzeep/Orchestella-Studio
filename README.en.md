@@ -94,6 +94,13 @@ flowchart LR
 
 General host port forwarding still binds only to `127.0.0.1`. LAN SSH is a separate, opt-in feature available for both **QEMU and UML** instances, off by default. Confirm it for a running instance and use it only on the same private IPv4 subnet over trusted Wi-Fi or Ethernet. The guest needs OpenSSH server and a regular Linux account; if the server is missing in Debian or Ubuntu, the app shows actionable guidance without opening a listener so you can install `openssh-server` from official distribution repositories in the guest terminal. Only Ed25519 public-key authentication is permitted: provide only the `.pub` file, keep the private key on the client, and verify the host fingerprint shown by the app. Closing access, switching networks, or stopping the instance revokes the session and never reopens automatically on boot. Public internet access, password or root login, and general LAN port forwarding remain outside scope.
 
+### Server Features in Development and Isolated QA Builds
+
+The preceding sections describe v0.7.1. Current source adds three experiments that work without Android root.
+
+- **Servers**. Open 服务 on the running workstation instance to manage Docker, SSH and ports. Restart waits for the old session to exit and checks the new control connection. TCP and UDP default to loopback. Explicit approval allows same-subnet clients on a trusted private IPv4 network over Wi-Fi or Ethernet. Reapprove LAN rules after network changes or restarts. Expose only authenticated services to trusted devices. LAN SSH rejects Docker administrators.
+  Isolated Debian 13 full UML QA builds support managed Docker. Test restricted containers labeled `io.orchestella.service=true` with the [offline two-service tool](tools/device-validation/run_w04_service_pair.py) and its [configuration](tools/device-validation/server-compose.yaml). Controls recheck eligibility before starting or stopping a container. After the Docker checks on a disposable instance, run the [W04 server tool](tools/device-validation/run_w04_server.py) with `--service-reboot` to verify front-end controls, internal networking, the volume and both containers across a cold boot. This restarts the instance. Only `--verify-lan` opens a temporary LAN port. The verified Alpine root filesystem test does not establish Docker Hub access.
+
 ## Installation and Verification
 
 - **Requirements**: ARM64 (`arm64-v8a`) device running Android 8.0 (API 26) or later (standalone UML requires 4 KB host pages and Android 11+).

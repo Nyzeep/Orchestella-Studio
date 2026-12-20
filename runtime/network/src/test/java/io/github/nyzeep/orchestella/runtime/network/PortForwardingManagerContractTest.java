@@ -53,7 +53,40 @@ public final class PortForwardingManagerContractTest {
         Path tempDir = args.length > 0 ? Paths.get(args[0]) : Files.createTempDirectory("pf-test");
         runAllScenarios(tempDir, guestServicePort -> new SocketPortForwarder());
         runUdpAndLanSocketForwarderScenarios(tempDir);
+        revokedTcpGrantStopsExistingConnectionsBeforeUnbind();
         replacingUdpRuleDiscardsLateHandshakesAndReplies();
+    }
+
+    private static void revokedTcpGrantStopsExistingConnectionsBeforeUnbind() throws Exception {
+        var loopback = (java.net.Inet4Address) InetAddress.getByName("127.0.0.1");
+        for (boolean upload : new boolean[] {true, false}) {
+            try (ServerSocket guest = new ServerSocket(0, 1, loopback);
+                    SocketPortForwarder forwarder = new SocketPortForwarder()) {
+                guest.setSoTimeout(3_000);
+                int hostPort;
+                try (ServerSocket probe = new ServerSocket(0, 1, loopback)) {
+                    hostPort = probe.getLocalPort();
+                }
+                var allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+                var rule = PortForwardingRule.builder().hostPort(hostPort).guestPort(guest.getLocalPort())
+                        .bindAddress("0.0.0.0").allowLanExposure(true).build();
+                forwarder.addRule(rule, new SocketPortForwarder.LanBinding(loopback, peer -> allowed.get()));
+                try (Socket client = new Socket(loopback, hostPort); Socket service = guest.accept()) {
+                    Socket sender = upload ? client : service;
+                    Socket receiver = upload ? service : client;
+                    receiver.setSoTimeout(3_000);
+                    sender.getOutputStream().write(1);
+                    assertEquals(1, receiver.getInputStream().read(), "established connection forwards");
+                    allowed.set(false);
+                    sender.getOutputStream().write(2);
+                    try {
+                        assertEquals(-1, receiver.getInputStream().read(), "no bytes after revocation");
+                    } catch (java.net.SocketException reset) {
+                        // A closed peer can report reset instead of EOF, depending on the OS.
+                    }
+                }
+            }
+        }
     }
 
     private static void replacingUdpRuleDiscardsLateHandshakesAndReplies() throws Exception {
@@ -193,14 +226,29 @@ public final class PortForwardingManagerContractTest {
                 PortForwardingRule udpRule = PortForwardingRule.builder()
                         .id("coexist-udp").protocol(Protocol.UDP).hostPort(hostPort).guestPort(guestUdpPort)
                         .bindAddress("0.0.0.0").allowLanExposure(true).build();
-                forwarder.addRule(tcpRule);
-                forwarder.addRule(udpRule);
-                assertTrue(forwarder.isApplied(tcpRule), "0.0.0.0 TCP rule must be applied");
-                assertTrue(forwarder.isApplied(udpRule), "0.0.0.0 UDP rule must coexist on same hostPort");
+                assertThrows(IOException.class, () -> forwarder.addRule(tcpRule),
+                        "a saved wildcard cannot bind without a live network grant");
+                var allowPeer = new java.util.concurrent.atomic.AtomicBoolean(false);
+                var binding = new SocketPortForwarder.LanBinding(
+                        (java.net.Inet4Address) InetAddress.getByName("127.0.0.1"),
+                        peer -> allowPeer.get() && peer.isLoopbackAddress());
+                forwarder.addRule(tcpRule, binding);
+                forwarder.addRule(udpRule, binding);
+                assertTrue(forwarder.isApplied(tcpRule), "scoped TCP rule must be applied");
+                assertTrue(forwarder.isApplied(udpRule), "scoped UDP rule must coexist on same hostPort");
 
                 try (java.net.DatagramSocket client = new java.net.DatagramSocket()) {
-                    client.setSoTimeout(3_000);
                     byte[] msg = "hello-udp".getBytes(StandardCharsets.UTF_8);
+                    client.setSoTimeout(250);
+                    client.send(new java.net.DatagramPacket(
+                            msg, msg.length, InetAddress.getByName("127.0.0.1"), hostPort));
+                    assertThrows(java.net.SocketTimeoutException.class,
+                            () -> client.receive(new DatagramPacket(new byte[64], 64)),
+                            "a denied peer must not receive a UDP reply");
+                    assertEquals(0, forwarder.activeUdpSessionCount(udpRule.id()),
+                            "denied traffic cannot allocate a guest relay");
+                    allowPeer.set(true);
+                    client.setSoTimeout(3_000);
                     client.send(new java.net.DatagramPacket(
                             msg, msg.length, InetAddress.getByName("127.0.0.1"), hostPort));
                     byte[] recv = new byte[1024];
@@ -424,11 +472,15 @@ public final class PortForwardingManagerContractTest {
         manager.addRule(PortForwardingRule.defaultRule("r-pre-1", Protocol.TCP, 6001, 80));
         manager.addRule(PortForwardingRule.defaultRule("r-pre-2", Protocol.TCP, 6002, 80));
 
-        // Now attach a newly booted engine: it must receive both pre-configured rules
+        manager.addRule(PortForwardingRule.builder().id("lan").hostPort(6003).guestPort(80)
+                .bindAddress("0.0.0.0").allowLanExposure(true).build());
+        // A new engine receives local rules only. A saved LAN template is not consent.
         MockEngine engine = new MockEngine();
         manager.attachEngine(engine);
 
         assertEquals(2, engine.addedRules.size(), "engine replayed rules on attach");
+        assertTrue(engine.addedRules.stream().noneMatch(PortForwardingRule::isLanExposed),
+                "restarting must not restore network access");
     }
 
     private static void removesRuleAndUpdatesStore(Path dir) throws IOException {
@@ -524,6 +576,26 @@ public final class PortForwardingManagerContractTest {
         assertFalse(engine.isApplied(moved), "manually stopped before applyRule");
         manager.applyRule("r1", engine);
         assertTrue(engine.isApplied(moved), "applyRule re-activates saved rule under lock");
+
+        // A watchdog may hold an old loopback snapshot while the user edits the same ID.
+        PortForwardingRule lan = PortForwardingRule.builder(moved)
+                .bindAddress("0.0.0.0").allowLanExposure(true).build();
+        manager.updateRule(lan, engine);
+        manager.setListening(lan.id(), engine, false);
+        manager.applyRule(moved.id(), engine);
+        assertFalse(engine.isApplied(lan), "watchdog cannot apply a LAN template by stale ID");
+        manager.setListening(lan.id(), engine, true);
+        assertTrue(engine.isApplied(lan), "explicit re-enable still works");
+        store.failNextSave = true;
+        assertThrows(IOException.class, () -> manager.updateRule(moved, engine),
+                "failed LAN-to-local save must be reported");
+        assertFalse(engine.isApplied(lan) || engine.isApplied(moved),
+                "a failed switch to loopback must not restore a LAN grant");
+        manager.setListening(lan.id(), engine, true);
+        store.failNextSave = true;
+        assertThrows(IOException.class, () -> manager.removeRule(lan.id(), engine),
+                "failed template deletion must be reported");
+        assertFalse(engine.isApplied(lan), "rollback never grants LAN access after a revocation");
     }
 
     private static final class FailingSaveStore implements PortForwardingStore {

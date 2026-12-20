@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -40,6 +41,10 @@ class LanSshSessionScriptTests(unittest.TestCase):
         modern_sshd: bool = True,
         fail_all_sshd_t: bool = False,
         privsep_symlink: bool = False,
+        pty_stop: bool = False,
+        lose_stop: bool = False,
+        docker_group: bool = False,
+        socket_check: int | None = None,
     ) -> tuple[int, str, str, str, list[str], int | None]:
         with tempfile.TemporaryDirectory(prefix="lan-ssh-test-") as td:
             root = Path(td)
@@ -58,6 +63,17 @@ class LanSshSessionScriptTests(unittest.TestCase):
             (etc_dir / "shadow").write_text("devuser:$6$hash:19000:0:99999:7:::\n", encoding="utf-8")
             (etc_dir / "ssh/ssh_host_ed25519_key").write_text("PRIVATE\n", encoding="utf-8")
             captured_cfg = root / "captured.conf"
+            docker_socket = root / "docker.sock"
+            if socket_check is not None:
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.bind(str(docker_socket))
+                _write_exec(
+                    fake_bin / "setpriv",
+                    "#!/bin/sh\n"
+                    '[ "$*" = "--reuid=devuser --regid=1000 --init-groups --no-new-privs '
+                    f'/usr/bin/test ! -w {docker_socket}" ] || exit 42\n'
+                    f"exit {socket_check}\n",
+                )
 
             # Symlink standard utilities except mocked id / sudo / sshd / ssh-keygen
             for tool in ("awk", "cat", "chmod", "cp", "kill", "mkdir", "mktemp", "mv", "printf", "rm", "rmdir", "sh"):
@@ -65,11 +81,14 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 if found:
                     (fake_bin / tool).symlink_to(found)
 
+            groups = "devuser docker staff" if docker_group else "devuser staff"
             _write_exec(
                 fake_bin / "id",
                 "#!/bin/sh\n"
                 "if [ \"$#\" = 1 ] && [ \"$1\" = -u ]; then echo 0; exit 0; fi\n"
                 "if [ \"$#\" = 2 ] && [ \"$1\" = -u ] && [ \"$2\" = devuser ]; then echo 1000; exit 0; fi\n"
+                'if [ "$*" = "-g devuser" ]; then echo 1000; exit 0; fi\n'
+                f'if [ "$*" = "-Gn devuser" ]; then echo "{groups}"; exit 0; fi\n'
                 "exit 1\n",
             )
             _write_exec(
@@ -108,6 +127,8 @@ class LanSshSessionScriptTests(unittest.TestCase):
             else:
                 sshd_body.append("if [ \"$mode\" = test ]; then exit 0; fi")
             sshd_body.append(f"cp \"$cfg\" '{captured_cfg}'")
+            if pty_stop:
+                sshd_body.append("exec sleep 12")
             sshd_body.append("exit 0")
             _write_exec(fake_bin / "sshd", "\n".join(sshd_body) + "\n")
 
@@ -121,16 +142,53 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 .replace("/etc/ssh/ssh_host_ed25519_key", str(etc_dir / "ssh/ssh_host_ed25519_key"))
                 .replace("/run/orch-ssh.XXXXXXXX", str(run_dir / "orch-ssh.XXXXXXXX"))
                 .replace("/run/sshd", str(privsep_dir))
+                .replace("/var/run/docker.sock", str(root / "absent.sock"))
+                .replace("/run/docker.sock", str(docker_socket))
             )
             isolated_script = root / "lan-ssh-session.sh"
+            if lose_stop:
+                isolated = isolated.replace("min 0 time 150", "min 0 time 6")
             isolated_script.write_text(isolated, encoding="utf-8", newline="\n")
 
-            res = subprocess.run(
-                ["/bin/sh", str(isolated_script), *args],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            if pty_stop:
+                import pty
+                import select
+                import time
+                master, slave = pty.openpty()
+                try:
+                    with subprocess.Popen(["/bin/sh", "-s", "--", *args], stdin=slave, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) as child:
+                        try:
+                            os.write(master, isolated.encode("ascii") + b"\n")
+                            self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                            self.assertEqual("\n", child.stdout.readline())
+                            self.assertIn("ORCHSSH:HOST:", child.stdout.readline())
+                            deadline = time.monotonic() + 3
+                            while not captured_cfg.exists() and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            self.assertTrue(captured_cfg.exists())
+                            if lose_stop:
+                                for _ in range(4):
+                                    time.sleep(0.25)
+                                    os.write(master, b"ORCHSSH:ALIVE\n")
+                                    self.assertIsNone(child.poll())
+                            else:
+                                os.write(master, b"ORCHSSH:STOP\n")
+                            out, err = child.communicate(timeout=3)
+                            res = subprocess.CompletedProcess(child.args, child.returncode, out, err)
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                finally:
+                    os.close(master)
+                    os.close(slave)
+            else:
+                res = subprocess.run(
+                    ["/bin/sh", str(isolated_script), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
             cfg_text = captured_cfg.read_text(encoding="utf-8") if captured_cfg.exists() else ""
             leftovers = [p.name for p in run_dir.rglob("*")]
             privsep_mode = (
@@ -139,6 +197,39 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 else None
             )
             return res.returncode, res.stdout, res.stderr, cfg_text, leftovers, privsep_mode
+
+    def test_pty_stop_reaps_live_server_and_deletes_its_key(self) -> None:
+        rc, _, err, _, leftovers, _ = self._run_harness(
+            ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER], pty_stop=True)
+        self.assertEqual(0, rc, err)
+        self.assertEqual([], leftovers)
+
+    def test_docker_admin_and_unknown_socket_permissions_fail_before_key_staging(self) -> None:
+        args = ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER]
+        for group, result in ((True, None), (False, 1), (False, 127)):
+            with self.subTest(group=group, permission_check=result):
+                rc, out, _, config, leftovers, _ = self._run_harness(
+                    args, docker_group=group, socket_check=result)
+                self.assertEqual(1, rc)
+                self.assertIn("ORCHSSH:ERROR:docker", out)
+                self.assertEqual("", config)
+                self.assertEqual([], leftovers)
+
+    def test_ordinary_account_with_docker_keeps_socket_forwarding_disabled(self) -> None:
+        _, out, _, config, leftovers, _ = self._run_harness(
+            ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER, "yes", "127.0.0.1:18080"],
+            socket_check=0)
+        self.assertIn("ORCHSSH:HOST:", out)
+        self.assertIn("DenyGroups docker\n", config)
+        self.assertIn("AllowStreamLocalForwarding no\n", config)
+        self.assertIn("PermitOpen 127.0.0.1:18080\n", config)
+        self.assertEqual([], leftovers)
+
+    def test_lost_stop_expires_after_last_heartbeat_with_pty_still_open(self) -> None:
+        rc, _, err, _, leftovers, _ = self._run_harness(
+            ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER], pty_stop=True, lose_stop=True)
+        self.assertEqual(1, rc, err)
+        self.assertEqual([], leftovers)
 
     def test_modern_openssh_enables_channel_timeout_and_unused_connection_timeout(self) -> None:
         # 5-arg default (600s, DisableForwarding yes)

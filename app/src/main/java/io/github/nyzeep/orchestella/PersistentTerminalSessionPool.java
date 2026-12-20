@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import android.os.SystemClock;
+import io.github.nyzeep.orchestella.runtime.contract.BridgeControl;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -18,6 +19,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
@@ -140,6 +142,7 @@ public final class PersistentTerminalSessionPool {
         private final ExecutionSession session;
         private final String generation;
         private volatile StopIntent stopIntent = StopIntent.NONE;
+        private final AtomicReference<BridgeControl.Seams> terminalActions = new AtomicReference<>();
         private final TerminalRingBuffer ringBuffer;
         private final io.github.nyzeep.orchestella.terminal.TerminalScreenModel screenModel =
                 new io.github.nyzeep.orchestella.terminal.TerminalScreenModel(80, 24);
@@ -636,6 +639,19 @@ public final class PersistentTerminalSessionPool {
 
         public String generation() { return generation; }
 
+        /** Remains readable by the original caller after confirmed exit removes this holder. */
+        public StopIntent stopIntent() { return stopIntent; }
+
+        /** A headless reader may forward UI actions only while this terminal is attached. */
+        Runnable bindTerminalActions(BridgeControl.Seams actions) {
+            terminalActions.set(actions);
+            return () -> terminalActions.compareAndSet(actions, null);
+        }
+
+        BridgeControl.Seams terminalActions() {
+            return hasOwner() ? terminalActions.get() : null;
+        }
+
         public String instanceId() {
             return instanceId;
         }
@@ -696,6 +712,7 @@ public final class PersistentTerminalSessionPool {
 
         public void close() {
             if (closed.compareAndSet(false, true)) {
+                terminalActions.set(null);
                 synchronized (this) {
                     if (terminalWorkspace != null) terminalWorkspace.close();
                 }

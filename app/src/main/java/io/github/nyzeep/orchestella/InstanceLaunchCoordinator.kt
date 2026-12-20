@@ -263,6 +263,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
             val hardwareAccelerated: Boolean,
             val degradationReason: String?,
             val capabilityMatrix: FullLinuxContract.CapabilityMatrix? = null,
+            val sessionGeneration: String? = null,
         ) : LaunchOutcome
 
         /** Launch failed; cleanup, metadata and failure UI were handled. */
@@ -575,6 +576,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 outcome.hardwareAccelerated(),
                 outcome.degradationReason,
                 capabilityMatrix,
+                sessionGeneration,
             )
         } catch (failure: Throwable) {
             val failedGeneration = launchGeneration

@@ -249,6 +249,62 @@ public final class BootCompletedReceiverTest {
     }
 
     @Test
+    public void explicitRestartKeepsOnlyTheExistingServiceUntilHandoffOrExpiry() throws Exception {
+        ServerLeaseRegistry registry = ServerLeaseRegistry.getInstance();
+        registry.clear();
+        String id = "vm-restart";
+        String generation = InstanceLaunchGuard.begin(id);
+        ServiceController<RecordingForegroundService> controller =
+                Robolectric.buildService(RecordingForegroundService.class).create();
+        RecordingForegroundService service = controller.get();
+        try {
+            assertNull(OrchestellaForegroundService.retainForRestart(id, generation));
+            Intent start = new Intent(app, RecordingForegroundService.class)
+                    .setAction(OrchestellaForegroundService.ACTION_START)
+                    .putExtra(OrchestellaForegroundService.EXTRA_INSTANCE_ID, id)
+                    .putExtra(OrchestellaForegroundService.EXTRA_SESSION_GENERATION, generation);
+            Intent stop = new Intent(start).setAction(OrchestellaForegroundService.ACTION_STOP);
+            service.onStartCommand(start, 0, 1);
+            assertNull(OrchestellaForegroundService.retainForRestart(id, "stale"));
+            AutoCloseable hold = OrchestellaForegroundService.retainForRestart(id, generation);
+            assertNotNull(hold);
+            assertNull(OrchestellaForegroundService.retainForRestart(id, generation));
+            service.onStartCommand(stop, 0, 2);
+            assertEquals(0, registry.vmLeaseCount());
+            assertEquals(1, registry.activeLeaseCount());
+            assertFalse(registry.hasNetworkServingLease());
+            assertFalse(registry.hasWatchdogRecoveryLease());
+            assertTrue(OrchestellaForegroundService.leaseSnapshot().serviceRunning());
+            assertTrue(OrchestellaForegroundService.leaseSnapshot().wakeLockHeld());
+            assertFalse(OrchestellaForegroundService.leaseSnapshot().wifiLockHeld());
+            assertEquals(1, service.startForegroundCalls);
+
+            InstanceLaunchGuard.end(id, generation);
+            generation = InstanceLaunchGuard.begin(id);
+            start.putExtra(OrchestellaForegroundService.EXTRA_SESSION_GENERATION, generation);
+            stop.putExtra(OrchestellaForegroundService.EXTRA_SESSION_GENERATION, generation);
+            service.onStartCommand(start, 0, 3);
+            hold.close();
+            assertEquals(1, registry.activeLeaseCount());
+            assertTrue(OrchestellaForegroundService.leaseSnapshot().serviceRunning());
+            AutoCloseable abandoned = OrchestellaForegroundService.retainForRestart(id, generation);
+            assertNotNull(abandoned);
+            hold.close(); // Late cleanup must not release another operation's hold.
+            service.onStartCommand(stop, 0, 4);
+            assertEquals(1, registry.activeLeaseCount());
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(2, java.util.concurrent.TimeUnit.MINUTES);
+            assertFalse(registry.hasAnyActiveLease());
+            assertFalse(OrchestellaForegroundService.leaseSnapshot().serviceRunning());
+            assertFalse(OrchestellaForegroundService.leaseSnapshot().wakeLockHeld());
+            abandoned.close();
+        } finally {
+            controller.destroy();
+            InstanceLaunchGuard.end(id);
+            registry.clear();
+        }
+    }
+
+    @Test
     public void legacyNullStopDoesNotUnregisterActiveNonLegacyVmLeases() {
         ServerLeaseRegistry.getInstance().clear();
         String activeGen = InstanceLaunchGuard.begin("vm-active");

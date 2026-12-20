@@ -316,6 +316,25 @@ public class OrchestellaForegroundService extends Service {
         return lastStartBlockReason;
     }
 
+    /** Never starts a service. Keep an existing foreground VM protected across an explicit restart. */
+    public static AutoCloseable retainForRestart(String instanceId, String generation) {
+        LeaseSnapshot snapshot = lastSnapshot;
+        if (!snapshot.serviceRunning() || generation == null
+                || !generation.equals(snapshot.generationByInstance().get(instanceId))) return null;
+        Handler timer = new Handler(Looper.getMainLooper());
+        Runnable release = ServerLeaseRegistry.getInstance().retainForRestart(instanceId, generation);
+        if (release == null) return null;
+        // The worker normally closes this in finally. Bound even a stuck control request or launch.
+        if (!timer.postDelayed(release, TimeUnit.MINUTES.toMillis(2))) {
+            release.run();
+            return null;
+        }
+        return () -> {
+            timer.removeCallbacks(release);
+            release.run();
+        };
+    }
+
     private final ForegroundSessionBinding binding = new ForegroundSessionBinding();
     private PowerCoordinator powerCoordinator;
     private BroadcastReceiver powerReceiver;
@@ -845,6 +864,9 @@ public class OrchestellaForegroundService extends Service {
             ForegroundSessionBinding leases, ForegroundSessionBinding.Lease primary) {
         if (primary == null) {
             ServerLeaseRegistry registry = ServerLeaseRegistry.getInstance();
+            if (registry.hasRestartHold()) {
+                return buildStatusNotification("正在重启 Linux 实例", registry.activeLeaseSummary());
+            }
             if (registry.hasWatchdogRecoveryLease()) {
                 return buildStatusNotification(
                         "正在自动恢复 Linux 实例",

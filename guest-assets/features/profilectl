@@ -533,6 +533,7 @@ fast_docker_engine_status() {
             if (!(k in seen)) set_kv(k, raw)
         }
         function docker_reset() {
+            set_kv("docker_probe_source", q("none"))
             set_kv("docker_daemon", q("unverified"))
             set_kv("docker_seccomp", q("unverified"))
             set_kv("docker_storage", q("unverified"))

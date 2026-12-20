@@ -734,7 +734,7 @@ void main() {
     );
 
     testWidgets(
-      'hardware ports support UDP and two-step confirmed 0.0.0.0 LAN exposure',
+      'LAN UDP shows a dialable address and requires consent again after pause',
       (tester) async {
         final bridge = await openPorts(tester);
         await tap(tester, workspaceTarget('hw_pf_protocol_udp'));
@@ -746,20 +746,33 @@ void main() {
         await tester.enterText(workspaceTarget('hw_pf_desc_input'), 'mDNS UDP');
         await tap(tester, workspaceTarget('hw_pf_add_btn'));
 
-        // Cancelling the confirmation dialog must NOT create the 0.0.0.0 rule.
-        expect(find.textContaining('0.0.0.0:5353'), findsOneWidget);
+        expect(find.textContaining('手机 UDP 端口 5353'), findsOneWidget);
+        expect(find.textContaining('切换网络或重启实例会关闭访问'), findsOneWidget);
         await tap(tester, workspaceTarget('confirm_dialog_cancel_btn'));
         expect(bridge.portForwards['inst-ubuntu'], isEmpty);
 
-        // Confirming creates the 0.0.0.0 UDP rule cleanly.
         await tap(tester, workspaceTarget('hw_pf_add_btn'));
         await tap(tester, workspaceTarget('confirm_dialog_confirm_btn'));
         final added = bridge.portForwards['inst-ubuntu']!.single;
         expect(added.protocol, PortProtocolValue.udp);
-        expect(added.bindAddress, '0.0.0.0');
+        expect(added.bindAddress, '192.0.2.5');
         expect(added.lanExposed, isTrue);
-        expect(find.text('0.0.0.0:5353 → 5353/UDP'), findsOneWidget);
-        expect(find.textContaining('局域网暴露'), findsOneWidget);
+        expect(find.text('192.0.2.5:5353 → 5353/UDP'), findsOneWidget);
+        expect(find.textContaining('局域网可访问'), findsOneWidget);
+        expect(workspaceTarget('hw_pf_lan_warning'), findsNothing);
+
+        final toggle = workspaceTarget('hw_pf_toggle_${added.id}');
+        await tap(tester, toggle);
+        expect(bridge.portForwards['inst-ubuntu']!.single.enabled, isFalse);
+        expect(find.textContaining('局域网可访问'), findsNothing);
+        expect(find.textContaining('0.0.0.0'), findsNothing);
+        await tap(tester, toggle);
+        await tap(tester, workspaceTarget('confirm_dialog_cancel_btn'));
+        expect(bridge.portForwards['inst-ubuntu']!.single.enabled, isFalse);
+        await tap(tester, toggle);
+        await tap(tester, workspaceTarget('confirm_dialog_confirm_btn'));
+        expect(bridge.portForwards['inst-ubuntu']!.single.enabled, isTrue);
+        expect(find.text('192.0.2.5:5353 → 5353/UDP'), findsOneWidget);
       },
     );
   });

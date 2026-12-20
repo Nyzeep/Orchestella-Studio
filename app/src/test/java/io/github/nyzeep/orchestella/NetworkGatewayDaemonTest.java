@@ -333,7 +333,7 @@ public final class NetworkGatewayDaemonTest {
         assertTrue(yaml.contains("gatewayIP: 192.168.127.1"));
         assertFalse(yaml.contains("services: \"tcp:"));
     }
-    @Test public void controlledUdpAndConfirmedLanRulesEmitGvproxyForwardsAndKeepReservedBlocked() throws Exception {
+    @Test public void gatewayStartupRestoresLocalUdpButNeverReplaysLanOrReservedPorts() throws Exception {
         String yaml = NetworkGatewayDaemon.configuration(24101, "/data/private/api.sock", List.of(
                 rule("udp", Protocol.UDP, 2222, 22, false),
                 rule("lan-tcp", Protocol.TCP, 3333, 22, true),
@@ -341,8 +341,8 @@ public final class NetworkGatewayDaemonTest {
                 rule("compiler", Protocol.TCP, 3632, 22, false),
                 rule("submitter", Protocol.TCP, 3633, 22, false)));
         assertTrue(yaml.contains("    \"udp:127.0.0.1:2222\": \"192.168.127.15:22\""));
-        assertTrue(yaml.contains("    \"0.0.0.0:3333\": \"192.168.127.15:22\""));
-        assertTrue(yaml.contains("    \"udp:0.0.0.0:3333\": \"192.168.127.15:5353\""));
+        assertFalse(yaml.contains("0.0.0.0"));
+        assertFalse(yaml.contains("3333"));
         assertFalse(yaml.contains("3632"));
         assertFalse(yaml.contains("3633"));
     }
@@ -392,22 +392,34 @@ public final class NetworkGatewayDaemonTest {
     }
     @Test public void controlledUdpAndConfirmedLanReachApiWhileReservedAndNonStandardRulesStayBlocked() throws Exception {
         FakeApi api = new FakeApi();
-        NetworkGatewayDaemon.ForwardingEngine engine = new NetworkGatewayDaemon.ForwardingEngine("gw-inst", api, () -> true);
+        TestLanMonitor monitor = new TestLanMonitor("first", "127.0.0.2");
+        NetworkGatewayDaemon.ForwardingEngine engine =
+                new NetworkGatewayDaemon.ForwardingEngine("gw-inst", api, () -> true, monitor);
         ServerLeaseRegistry.getInstance().clear();
         try {
-            PortForwardingRule lanTcp = rule("lan", Protocol.TCP, 2222, 22, true);
-            PortForwardingRule udpLoop = rule("udp", Protocol.UDP, 2222, 5353, false);
+            int port;
+            try (java.net.ServerSocket probe = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.2"))) {
+                port = probe.getLocalPort();
+            }
+            PortForwardingRule lanTcp = rule("lan", Protocol.TCP, port, 22, true);
+            PortForwardingRule udpLoop = rule("udp", Protocol.UDP, port, 5353, false);
             engine.addRule(lanTcp);
             engine.addRule(udpLoop);
             assertTrue(engine.isApplied(lanTcp));
             assertTrue(engine.isApplied(udpLoop));
-            assertEquals("192.168.127.15:22", api.mappings.get("0.0.0.0:2222"));
-            assertEquals("192.168.127.15:5353", api.mappings.get("udp:127.0.0.1:2222"));
+            assertEquals("127.0.0.2", engine.boundAddress(lanTcp));
+            assertEquals("192.168.127.15:22", api.mappings.get("127.0.0.1:" + port));
+            assertEquals("192.168.127.15:5353", api.mappings.get("udp:127.0.0.1:" + port));
             assertTrue(ServerLeaseRegistry.getInstance().hasNetworkServingLease());
-            engine.removeRule(lanTcp);
+            monitor.switchLink(null);
+            assertTrue(monitor.unregistered.await(3, TimeUnit.SECONDS));
+            assertFalse(engine.isApplied(lanTcp));
+            assertTrue(engine.isApplied(udpLoop));
+            assertFalse(api.mappings.containsKey("127.0.0.1:" + port));
             assertFalse(ServerLeaseRegistry.getInstance().hasNetworkServingLease());
 
             int beforeCalls = api.calls;
+            reject(() -> engine.addRule(lanTcp));
             reject(() -> engine.addRule(rule("compiler", Protocol.TCP, 3632, 22, false)));
             reject(() -> engine.addRule(rule("submitter", Protocol.TCP, 3633, 22, false)));
             PortForwardingRule customIp = PortForwardingRule.builder()
@@ -416,6 +428,7 @@ public final class NetworkGatewayDaemonTest {
             reject(() -> engine.addRule(customIp));
             assertEquals(beforeCalls, api.calls);
         } finally {
+            engine.close();
             ServerLeaseRegistry.getInstance().clear();
         }
     }

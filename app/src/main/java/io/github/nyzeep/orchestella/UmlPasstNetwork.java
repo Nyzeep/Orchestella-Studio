@@ -37,7 +37,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
-/** Per-session passt owner and authenticated transport for loopback TCP rules. */
+/** Per-session passt owner and authenticated transport for local and scoped LAN TCP/UDP rules. */
 final class UmlPasstNetwork implements PortForwardingEngine.Live {
     enum Status {
         WAITING_FOR_SHELL, STARTING, OFFLINE, NO_IPV4_DNS, READY,
@@ -65,6 +65,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     interface RouteMonitor {
         HostRoute snapshot();
         AutoCloseable observe(Runnable onChange);
+        default LanForwardingScope.Monitor lanMonitor() { return null; }
     }
 
     record HostRoute(Object networkKey, String dns) {
@@ -124,6 +125,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private final SecureRandom random = new SecureRandom();
     private final NetworkLimitPolicy limitPolicy;
     private final SocketPortForwarder forwarding;
+    private final LanForwardingScope lan;
     private volatile Status status = Status.WAITING_FOR_SHELL;
     private String executable;
     private HostRoute route;
@@ -253,6 +255,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         this.endpointRegistry = Objects.requireNonNull(endpointRegistry, "endpointRegistry");
         this.allowHostLoopbackForGpu = allowHostLoopbackForGpu;
         this.limitPolicy = limitPolicy != null ? limitPolicy : NetworkLimitPolicy.defaults();
+        this.lan = new LanForwardingScope(lock, instanceId, routeMonitor.lanMonitor(), this::unbindLocked);
         this.forwarding = new SocketPortForwarder(
                 this::connectGuest,
                 this::connectUdpGuest,
@@ -616,7 +619,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private void restoreRules() {
         try {
             for (PortForwardingRule rule : store.loadRules(instanceId)) {
-                if (!supportsRule(rule)) continue;
+                if (rule.isLanExposed() || !supportsRule(rule)) continue;
                 try {
                     applyRuleWithLeaseLocked(rule, null);
                 } catch (IOException refused) {
@@ -791,7 +794,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private void finishClose() {
         loopbackReadyListener = null;
         forwarding.close();
-        ServerLeaseRegistry.getInstance().unregisterLanForwardingForInstance(instanceId);
+        lan.close();
         for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
             endpointRegistry.release(lease);
         }
@@ -846,46 +849,43 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     private void applyRuleWithLeaseLocked(PortForwardingRule target, PortForwardingRule previous)
             throws IOException {
-        LoopbackEndpointRegistry.EndpointLease existing = ownedEndpoints.get(target.id());
-        LoopbackEndpointRegistry.EndpointLease acquired = endpointRegistry.acquire(
-                target.protocol(), target.bindAddress(), target.hostPort(), instanceId, generation, target.id());
-        try {
-            if (previous != null) {
-                forwarding.replaceRule(previous, target);
-            } else {
-                forwarding.addRule(target);
+        lan.apply(target, binding -> {
+            LoopbackEndpointRegistry.EndpointLease existing = ownedEndpoints.get(target.id());
+            LoopbackEndpointRegistry.EndpointLease acquired = endpointRegistry.acquire(
+                    target.protocol(), target.bindAddress(), target.hostPort(), instanceId, generation, target.id());
+            try {
+                if (previous != null) {
+                    forwarding.replaceRule(previous, target, binding);
+                } else {
+                    forwarding.addRule(target, binding);
+                }
+            } catch (IOException | RuntimeException failure) {
+                if (acquired != existing) endpointRegistry.release(acquired);
+                throw failure;
             }
-        } catch (IOException | RuntimeException failure) {
-            if (acquired != existing) {
-                endpointRegistry.release(acquired);
-            }
-            throw failure;
-        }
-        ownedEndpoints.put(target.id(), acquired);
-        if (previous != null && previous.isLanExposed() && !target.isLanExposed()) {
-            ServerLeaseRegistry.getInstance().unregisterLanForwarding(previous.id());
-        }
-        if (target.isLanExposed()) {
-            ServerLeaseRegistry.getInstance().registerLanForwarding(target.id(), instanceId);
-        }
-        if (existing != null && existing != acquired) {
-            endpointRegistry.release(existing);
-        }
+            ownedEndpoints.put(target.id(), acquired);
+            if (existing != null && existing != acquired) endpointRegistry.release(existing);
+        });
     }
 
     @Override
     public void removeRule(PortForwardingRule rule) throws IOException {
         synchronized (lock) {
-            forwarding.removeRule(rule);
-            ServerLeaseRegistry.getInstance().unregisterLanForwarding(rule.id());
-            LoopbackEndpointRegistry.EndpointLease lease = ownedEndpoints.get(rule.id());
-            if (lease != null
-                    && lease.protocol() == rule.protocol()
-                    && lease.hostPort() == rule.hostPort()
-                    && Objects.equals(lease.bindAddress(), rule.bindAddress())) {
-                ownedEndpoints.remove(rule.id());
-                endpointRegistry.release(lease);
-            }
+            if (!forwarding.isApplied(rule)) return;
+            unbindLocked(rule);
+            lan.remove(rule.id());
+        }
+    }
+
+    private void unbindLocked(PortForwardingRule rule) {
+        forwarding.removeRule(rule);
+        LoopbackEndpointRegistry.EndpointLease lease = ownedEndpoints.get(rule.id());
+        if (lease != null
+                && lease.protocol() == rule.protocol()
+                && lease.hostPort() == rule.hostPort()
+                && Objects.equals(lease.bindAddress(), rule.bindAddress())) {
+            ownedEndpoints.remove(rule.id());
+            endpointRegistry.release(lease);
         }
     }
 
@@ -903,7 +903,16 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     @Override
     public boolean isApplied(PortForwardingRule rule) {
-        return isRunning() && forwarding.isApplied(rule);
+        synchronized (lock) {
+            return isRunning() && forwarding.isApplied(rule) && boundAddress(rule) != null;
+        }
+    }
+
+    @Override
+    public String boundAddress(PortForwardingRule rule) {
+        synchronized (lock) {
+            return rule.isLanExposed() ? lan.address(rule) : rule.bindAddress();
+        }
     }
 
     private static long monotonicMillis() {
@@ -949,6 +958,11 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
         AndroidRouteMonitor(ConnectivityManager connectivity) {
             this.connectivity = connectivity;
+        }
+
+        @Override
+        public LanForwardingScope.Monitor lanMonitor() {
+            return LanForwardingScope.android(connectivity);
         }
 
         @Override

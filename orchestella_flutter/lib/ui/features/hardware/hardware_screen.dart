@@ -9,6 +9,7 @@ import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/capacity_row.dart';
+import '../shared/lan_port_forward.dart';
 import '../shared/storage_distribution.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
@@ -172,19 +173,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
     }
     final hostPort = int.tryParse(_pfHostCtrl.text.trim()) ?? -1;
     final guestPort = int.tryParse(_pfGuestCtrl.text.trim()) ?? -1;
-    final isLan = _pfBindAddress == '0.0.0.0';
+    final isLan = _pfBindAddress == lanPortScope;
     if (isLan) {
-      final confirmed = await OpticalConfirmDialog.show(
-        context,
-        title: '确认开启局域网 0.0.0.0 暴露？',
-        message:
-            '绑定 0.0.0.0:${hostPort > 0 ? hostPort : '?'} (${_pfProtocol.name.toUpperCase()}) '
-            '后，同一局域网下的任意设备均可直接访问该实例的 ${guestPort > 0 ? guestPort : '?'} 端口。\n\n'
-            '仅在信任当前局域网且目标服务已做好认证时确认。',
-        confirmLabel: '确认暴露到局域网',
-        destructive: true,
-      );
-      if (!mounted || confirmed == null) return;
+      final confirmed = await confirmLanForward(context, _pfProtocol, hostPort, guestPort);
+      if (!mounted || !confirmed || _selectedInstanceId != targetId) return;
     }
     await _applyPortChange(
       widget.viewModel.addPortForward(
@@ -197,6 +189,16 @@ class _HardwareScreenState extends State<HardwareScreen> {
         allowLanExposure: isLan,
       ),
       adding: true,
+    );
+  }
+
+  Future<void> _toggleForward(PortForwardRuleData rule, bool enable) async {
+    if (enable && rule.usesLan) {
+      final confirmed = await confirmLanForward(context, rule.protocol, rule.hostPort, rule.guestPort);
+      if (!mounted || !confirmed || rule.instanceId != _selectedInstanceId) return;
+    }
+    await _applyPortChange(
+      widget.viewModel.togglePortForward(rule.instanceId, rule.id, enable),
     );
   }
 
@@ -221,6 +223,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
       _pfHostCtrl.clear();
       _pfGuestCtrl.clear();
       _pfDescCtrl.clear();
+      _pfBindAddress = '127.0.0.1';
     }
     await _loadData();
   }
@@ -849,7 +852,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '${rule.bindAddress}:${rule.hostPort} → ${rule.guestPort}/${rule.protocol.name.toUpperCase()}',
+                            '${rule.endpointLabel}:${rule.hostPort} → ${rule.guestPort}/${rule.protocol.name.toUpperCase()}',
                             style: Theme.of(context).textTheme.labelLarge
                                 ?.copyWith(
                                   color: theme.text,
@@ -858,10 +861,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           ),
                           Text(
                             '${rule.description.isEmpty ? '${rule.protocol.name.toUpperCase()} 转发' : rule.description}'
-                            '${rule.lanExposed || rule.bindAddress == '0.0.0.0' ? ' · 局域网暴露' : ''}'
+                            '${rule.usesLan && rule.enabled ? ' · 局域网可访问' : ''}'
                             ' · ${rule.statusLabel}',
                             style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
+                              color: rule.usesLan && rule.enabled
                                   ? theme.statusError
                                   : theme.textDim,
                             ),
@@ -872,17 +875,12 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     Semantics(
                       label: '启用或停用端口转发 ${rule.hostPort} 到 ${rule.guestPort}',
                       child: prism.Switch(
+                        key: ValueKey('hw_pf_toggle_${rule.id}'),
                         value: rule.enabled,
                         onChanged:
                             rule.canToggle &&
                                 rule.instanceId == _selectedInstanceId
-                            ? (v) => _applyPortChange(
-                                widget.viewModel.togglePortForward(
-                                  rule.instanceId,
-                                  rule.id,
-                                  v,
-                                ),
-                              )
+                            ? (v) => _toggleForward(rule, v)
                             : null,
                       ),
                     ),
@@ -929,7 +927,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 keyPrefix: 'hw_pf_bind_',
                 items: const [
                   ('127.0.0.1', '127.0.0.1 本机'),
-                  ('0.0.0.0', '0.0.0.0 局域网'),
+                  (lanPortScope, '当前局域网'),
                 ],
                 value: _pfBindAddress == '0.0.0.0' ? '0.0.0.0' : '127.0.0.1',
                 onChanged: (next) => setState(() => _pfBindAddress = next),
@@ -939,7 +937,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
           if (_pfBindAddress == '0.0.0.0') ...[
             const SizedBox(height: 6),
             Text(
-              '警告：0.0.0.0 将在添加前弹出二次安全确认，同一局域网设备将可访问该端口。',
+              '仅允许当前 Wi-Fi 或有线私网的同一子网访问。切换网络或重启实例后需重新确认。',
               key: const ValueKey('hw_pf_lan_warning'),
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: theme.statusError,

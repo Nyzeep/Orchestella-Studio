@@ -103,13 +103,15 @@ internal fun projectPortForwardRule(
     val validProtocol = rule.protocol() == Protocol.TCP || rule.protocol() == Protocol.UDP
     val supported = !PortForwardingRule.isReservedHostPort(rule.hostPort()) &&
         validBind && validProtocol && (engine == null || engine.supportsRule(rule))
-    val applied = engine != null && supported && engine.isApplied(rule)
+    val listeningAddress = engine?.takeIf { supported && it.isApplied(rule) }?.boundAddress(rule)
+    val applied = listeningAddress != null
     val statusLabel = when {
         PortForwardingRule.isReservedHostPort(rule.hostPort()) -> "宿主编译通道保留端口"
         !validBind -> "仅支持 127.0.0.1 或已确认的 0.0.0.0"
         !validProtocol -> "不支持的协议"
         !supported -> "当前运行时不支持此规则"
         applied -> "已在当前会话生效"
+        rule.isLanExposed() -> if (engine == null) "已保存，启动后需确认开启" else "已关闭，开启前需确认当前网络"
         // Pausing the listener is session-only; its saved rule is not removed.
         engine != null -> "当前会话未启用"
         else -> "已保存，启动会话后应用"
@@ -124,7 +126,7 @@ internal fun projectPortForwardRule(
         statusLabel = statusLabel,
         enabled = applied,
         canToggle = engine != null && supported,
-        bindAddress = rule.bindAddress(),
+        bindAddress = listeningAddress ?: rule.bindAddress(),
         lanExposed = rule.isLanExposed(),
     )
 }
@@ -856,7 +858,11 @@ class AndroidWorkspaceHostPort(
             HostActionOutcome(
                 accepted = true,
                 completed = true,
-                message = if (applied) "转发规则已应用，尚未验证目标服务" else "规则已保存，将在会话启动时生效",
+                message = when {
+                    applied -> "转发规则已应用，尚未验证目标服务"
+                    rule.isLanExposed() -> "局域网规则已保存，启动实例后需确认开启"
+                    else -> "规则已保存，将在会话启动时生效"
+                },
             )
         } catch (ex: Exception) {
             HostActionOutcome(
@@ -882,13 +888,7 @@ class AndroidWorkspaceHostPort(
                     message = "实例未在运行中，仅运行态会话可实时开关监听",
                     retryable = false,
                 )
-            if (enabled) {
-                manager.applyRule(ruleId, engine)
-            } else {
-                val rule = manager.getRule(ruleId).orElse(null)
-                    ?: return HostActionOutcome(false, errorCode = "RULE_NOT_FOUND", message = "规则不存在")
-                engine.removeRule(rule)
-            }
+            manager.setListening(ruleId, engine, enabled)
             HostActionOutcome(
                 accepted = true,
                 completed = true,

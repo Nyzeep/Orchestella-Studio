@@ -99,6 +99,7 @@ public class TerminalActivity extends ComponentActivity {
             };
     private volatile PersistentTerminalSessionPool.SessionHolder attachedHolder;
     private PersistentTerminalSessionPool.SessionHolder ownerHolder;
+    private Runnable detachBridgeActions;
     private TerminalWorkspace workspace;
     private boolean openingTerminal;
     private Consumer<String> terminalOutputListener;
@@ -1257,6 +1258,10 @@ public class TerminalActivity extends ComponentActivity {
     }
 
     private void detachTerminalListener() {
+        if (detachBridgeActions != null) {
+            detachBridgeActions.run();
+            detachBridgeActions = null;
+        }
         if (pasteConfirmation != null) pasteConfirmation.dismiss();
         if (terminalView != null) terminalView.setBellForeground(false);
         bindingGeneration++;
@@ -1983,6 +1988,11 @@ public class TerminalActivity extends ComponentActivity {
         if (!s.markBridgeServing()) {
             io.github.nyzeep.orchestella.runtime.contract.BridgeClient current = s.bridgeClient();
             if (s == session && foregroundActive && current != null) {
+                if (ownerHolder != null && ownerHolder.rawSession() == s) {
+                    detachBridgeActions = ownerHolder.bindTerminalActions(BridgeControl.Seams.of(
+                            new AndroidNotificationAdapter(getApplicationContext()),
+                            new AndroidUrlOpenerAdapter(getApplicationContext())));
+                }
                 activeBridgeClient = current;
                 BridgeConnector.Events events = eventsForBridge(s, current);
                 if (current.isReady()) {

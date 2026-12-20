@@ -72,6 +72,11 @@ jobs:
           python3 -B tools/ci/test_check_readme_assets.py
           python3 tools/ci/check_readme_assets.py
 
+      - name: Verify W04 server receipts
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_w04_server.py'
+
       - name: Verify abstract socket naming consistency
         run: |
           python3 -B tools/ci/test_check_socket_naming.py

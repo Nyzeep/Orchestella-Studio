@@ -284,7 +284,7 @@ class FlutterWorkspaceController(
     private val snapshotLock = Any()
     private val seenRequestLock = Any()
     private val seenRequestIds = LinkedHashSet<String>()
-    private val inFlightStarts = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightStarts = ConcurrentHashMap<String, PendingCommandInfo>()
     private val startTransitionStates = setOf(
         InstanceStatus.STOPPED, InstanceStatus.SUSPENDED, InstanceStatus.RUNNING, InstanceStatus.DISCONNECTED,
     )
@@ -312,24 +312,27 @@ class FlutterWorkspaceController(
 
     // An accepted cold start can still be STOPPED on disk or RUNNING before
     // its terminal socket is published. Only its own result may release it.
-    internal fun startRequestId(id: String): String? =
-        pendingCommand?.takeIf { it.instanceId == id && it.action == "start" }?.requestId
+    internal fun startRequestId(id: String): String? = inFlightStarts[id]?.requestId
 
     internal fun finishStart(id: String, requestId: String?, failure: String?) {
         synchronized(snapshotLock) {
-            if (requestId == null || startRequestId(id) != requestId) return
-            inFlightStarts.remove(id)
-            pendingCommand = null
+            val launch = inFlightStarts[id] ?: return
+            if (launch.requestId != requestId || !inFlightStarts.remove(id, launch)) return
+            if (pendingCommand == launch) pendingCommand = null
             if (failure != null) {
-                lastError = BridgeError("START_FAILED", failure, true, id)
+                val code = if (launch.action == "restart") "RESTART_FAILED" else "START_FAILED"
+                lastError = BridgeError(code, failure, true, id)
             }
         }
     }
 
     fun reconcilePendingOnHostResume() {
-        val current = pendingCommand ?: return
-        if (current.action != "start" || current.instanceId in inFlightStarts) return
-        finishStart(current.instanceId, current.requestId, null)
+        synchronized(snapshotLock) {
+            val current = pendingCommand ?: return
+            if (current.action == "start" && !inFlightStarts.containsKey(current.instanceId)) {
+                pendingCommand = null
+            }
+        }
     }
 
     override fun getWorkspaceSnapshot(): WorkspaceSnapshot {
@@ -370,6 +373,7 @@ class FlutterWorkspaceController(
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
 
+        if (inFlightStarts.containsKey(record.id)) return deduplicatedResult(request.requestId)
         if (record.status == InstanceStatus.RUNNING && record.liveSessionAlive) {
             return CommandResult(
                 requestId = request.requestId,
@@ -387,37 +391,34 @@ class FlutterWorkspaceController(
                 record.statusDetail ?: "实例当前不可启动",
             )
         }
-        val existingPending = pendingCommand
-        if ((existingPending != null &&
-                existingPending.action == "start" &&
-                existingPending.instanceId == record.id) ||
-            !inFlightStarts.add(record.id)
-        ) {
+        return submitLaunch(request, record, restart = false)
+    }
+
+    private fun submitLaunch(request: CommandRequest, record: HostInstanceRecord, restart: Boolean): CommandResult {
+        val launch = PendingCommandInfo(
+            requestId = request.requestId,
+            instanceId = record.id,
+            action = if (restart) "restart" else "start",
+        )
+        if (inFlightStarts.putIfAbsent(record.id, launch) != null) {
             return deduplicatedResult(request.requestId)
         }
 
-        pendingCommand = PendingCommandInfo(
-            requestId = request.requestId,
-            instanceId = record.id,
-            action = "start",
-        )
+        pendingCommand = launch
         val outcome = try {
-            hostPort.requestStartInstance(record.id)
+            if (restart) hostPort.requestRestartInstance(record.id) else hostPort.requestStartInstance(record.id)
         } catch (ex: Exception) {
-            inFlightStarts.remove(record.id)
-            pendingCommand = null
             HostActionOutcome(
                 accepted = false,
-                errorCode = "START_EXCEPTION",
-                message = ex.message ?: "启动实例异常",
+                errorCode = if (restart) "RESTART_EXCEPTION" else "START_EXCEPTION",
+                message = ex.message ?: if (restart) "重启实例异常" else "启动实例异常",
                 retryable = true,
             )
         }
 
         return if (outcome.accepted || outcome.completed) {
             if (outcome.completed) {
-                inFlightStarts.remove(record.id)
-                pendingCommand = null
+                finishStart(record.id, request.requestId, null)
             }
             lastError = null
             settingsManager.lastActiveInstanceId = record.id
@@ -428,15 +429,14 @@ class FlutterWorkspaceController(
                 status = if (outcome.completed) CommandStatus.COMPLETED else CommandStatus.ACCEPTED,
                 resultingVersion = snap.version,
                 errorCode = null,
-                message = outcome.message ?: "启动请求已提交",
+                message = outcome.message ?: if (restart) "重启请求已提交" else "启动请求已提交",
                 retryable = false,
             )
         } else {
-            inFlightStarts.remove(record.id)
-            pendingCommand = null
+            finishStart(record.id, request.requestId, null)
             val err = BridgeError(
-                code = outcome.errorCode ?: "START_FAILED",
-                message = outcome.message ?: "实例启动失败",
+                code = outcome.errorCode ?: if (restart) "RESTART_FAILED" else "START_FAILED",
+                message = outcome.message ?: if (restart) "实例重启失败" else "实例启动失败",
                 retryable = outcome.retryable,
                 instanceId = record.id,
             )
@@ -453,6 +453,18 @@ class FlutterWorkspaceController(
         }
     }
 
+    internal fun stopRequestId(id: String): String? = pendingCommand?.takeIf {
+        it.instanceId == id && (it.action == "stop" || it.action == "force_stop")
+    }?.requestId
+
+    internal fun failStop(id: String, requestId: String?, message: String): CommandResult? =
+        synchronized(snapshotLock) {
+            if (requestId == null || stopRequestId(id) != requestId) return null
+            pendingCommand = null
+            lastError = BridgeError("STOP_FAILED", message, true, id)
+            CommandResult(requestId, CommandStatus.FAILED, versionCounter.get(), "STOP_FAILED", message, true)
+        }
+
     override fun stopInstance(request: CommandRequest): CommandResult {
         if (!recordRequestId(request.requestId)) {
             return deduplicatedResult(request.requestId)
@@ -460,21 +472,22 @@ class FlutterWorkspaceController(
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
 
-        if (record.id in inFlightStarts && !record.liveSessionAlive) {
+        if (inFlightStarts.containsKey(record.id) && !record.liveSessionAlive) {
             return rejectedResult(request.requestId, "START_IN_PROGRESS", "实例正在启动，终端就绪后可关机")
         }
         inFlightStarts.remove(record.id)
-        val outcome = hostPort.requestStopInstance(record.id, request.force)
+        pendingCommand = PendingCommandInfo(
+            requestId = request.requestId,
+            instanceId = record.id,
+            action = if (request.force) "force_stop" else "stop",
+        )
+        val outcome = try {
+            hostPort.requestStopInstance(record.id, request.force)
+        } catch (_: Exception) {
+            HostActionOutcome(false, errorCode = "STOP_FAILED", message = "停止实例失败", retryable = true)
+        }
         return if (outcome.accepted || outcome.completed) {
-            pendingCommand = if (outcome.completed) {
-                null
-            } else {
-                PendingCommandInfo(
-                    requestId = request.requestId,
-                    instanceId = record.id,
-                    action = if (request.force) "force_stop" else "stop",
-                )
-            }
+            if (outcome.completed) pendingCommand = null
             lastError = null
             val snap = buildAndPublishSnapshot()
             CommandResult(
@@ -757,11 +770,11 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        if (inFlightStarts.containsKey(record.id)) return deduplicatedResult(request.requestId)
         if (record.status != InstanceStatus.RUNNING && record.status != InstanceStatus.DISCONNECTED) {
             return rejectedResult(request.requestId, "INSTANCE_NOT_RUNNING", "仅运行中或会话断开的实例支持重启")
         }
-        val outcome = hostPort.requestRestartInstance(record.id)
-        return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "RESTART_FAILED")
+        return submitLaunch(request, record, restart = true)
     }
 
     override fun cloneInstance(request: CommandRequest): CommandResult {
@@ -1202,8 +1215,13 @@ class FlutterWorkspaceController(
         val theme = buildThemeTokens(capabilities)
 
         val summaries = records.map { rec ->
-            val starting = rec.id in inFlightStarts && !rec.liveSessionAlive
+            val launch = inFlightStarts[rec.id]
+            val restarting = launch?.action == "restart"
+            // The previous boot may still be RUNNING or have reached STOPPED.
+            // Neither is the result of the replacement launch.
+            val starting = restarting || (launch != null && !rec.liveSessionAlive)
             val effectiveStatus = when {
+                restarting -> InstanceStatus.PREPARING
                 rec.blocked -> InstanceStatus.UNAVAILABLE
                 starting && rec.status in startTransitionStates -> InstanceStatus.PREPARING
                 rec.status == InstanceStatus.RUNNING && !rec.liveSessionAlive -> InstanceStatus.DISCONNECTED
@@ -1231,9 +1249,11 @@ class FlutterWorkspaceController(
                 canStop = effectiveStatus == InstanceStatus.RUNNING ||
                     (effectiveStatus == InstanceStatus.PREPARING && !starting) ||
                     effectiveStatus == InstanceStatus.DISCONNECTED,
-                statusDetail = if (starting && effectiveStatus == InstanceStatus.PREPARING) {
-                    "正在启动 Linux，终端就绪后可连接"
-                } else rec.statusDetail,
+                statusDetail = when {
+                    restarting -> "正在重启 Linux，终端就绪后可连接"
+                    starting && effectiveStatus == InstanceStatus.PREPARING -> "正在启动 Linux，终端就绪后可连接"
+                    else -> rec.statusDetail
+                },
             )
         }
 
@@ -1244,6 +1264,7 @@ class FlutterWorkspaceController(
         if (currentPending != null) {
             val pendingTarget = summaries.firstOrNull { it.id == currentPending.instanceId }
             val shouldClear = when {
+                currentPending.action == "restart" -> false // finishStart owns the whole handoff.
                 pendingTarget == null -> true
                 currentPending.action == "start" ->
                     pendingTarget.status == InstanceStatus.RUNNING ||
@@ -1258,7 +1279,7 @@ class FlutterWorkspaceController(
             }
             if (shouldClear) {
                 pendingCommand = null
-                inFlightStarts.remove(currentPending.instanceId)
+                inFlightStarts.remove(currentPending.instanceId, currentPending)
             }
         }
 

@@ -305,10 +305,12 @@ class Controller:
                     raise
                 break
             except FileExistsError:
-                if lock.is_symlink() or (lock.exists() and not lock.is_dir()):
-                    raise Failure("unsafe-state-directory")
                 try:
-                    pre_stat = lock.stat()
+                    # A concurrent status poll can release the directory between
+                    # exists() and is_dir(). Inspect one non-following snapshot.
+                    pre_stat = lock.lstat()
+                    if not stat.S_ISDIR(pre_stat.st_mode):
+                        raise Failure("unsafe-state-directory")
                     owner = read_json(lock / "owner.json", {})
                 except FileNotFoundError:
                     continue
@@ -323,7 +325,7 @@ class Controller:
                 if stale:
                     try:
                         # Re-verify lock directory identity before removing so another waiter's fresh lock is untouched.
-                        cur_stat = lock.stat()
+                        cur_stat = lock.lstat()
                         if (cur_stat.st_dev, cur_stat.st_ino) == (pre_stat.st_dev, pre_stat.st_ino):
                             self._remove_lock_dir(lock)
                     except OSError:
@@ -1452,13 +1454,10 @@ class Controller:
             raise Failure("weak-service-credential")
         return password
 
-    def install_code(self):
+    def verified_archive(self, pin, filename, redirect_hosts, deadline_seconds=600):
         import hashlib
-        import shutil
-        pin = self.code_pin()
-        self.save(phase="verified-download")
         cache = self.private_dir("/var/cache/orchestella/features")
-        archive = cache / ("code-server-" + pin["version"] + ".tar.gz")
+        archive = cache / filename
         if archive.is_symlink():
             raise Failure("unsafe-input-cache")
         if archive.exists():
@@ -1474,7 +1473,7 @@ class Controller:
             import urllib.parse
             import urllib.request
 
-            part = cache / (".code-server-" + self.job + ".part")
+            part = cache / ("." + self.profile + "-" + self.job + ".part")
             try:
                 if self.testing:
                     source_path = self.root / self.fixture.get("archive", "missing-archive")
@@ -1485,14 +1484,14 @@ class Controller:
                     class FixedRedirect(urllib.request.HTTPRedirectHandler):
                         def redirect_request(self, request, fp, code, message, headers, newurl):
                             endpoint = urllib.parse.urlsplit(newurl)
-                            if endpoint.scheme != "https" or endpoint.hostname not in ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com") or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443):
+                            if endpoint.scheme != "https" or endpoint.hostname not in redirect_hosts or endpoint.username or endpoint.password or endpoint.fragment or endpoint.port not in (None, 443):
                                 raise Failure("download-endpoint-refused")
                             return super().redirect_request(request, fp, code, message, headers, newurl)
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), FixedRedirect())
                     source = opener.open(urllib.request.Request(pin["url"], headers={"User-Agent": "Orchestella-profilectl/1"}), timeout=15)
                 digest = hashlib.sha256()
                 size = 0
-                deadline = time.monotonic() + 600
+                deadline = time.monotonic() + deadline_seconds
                 with source, part.open("xb") as output:
                     os.chmod(part, 0o600)
                     while chunk := source.read(1 << 20):
@@ -1515,6 +1514,15 @@ class Controller:
                 raise Failure("input-download-failed") from None
             finally:
                 part.unlink(missing_ok=True)
+        return archive
+
+    def install_code(self):
+        import hashlib
+        import shutil
+        pin = self.code_pin()
+        self.save(phase="verified-download")
+        archive = self.verified_archive(pin, "code-server-" + pin["version"] + ".tar.gz",
+                                        ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"))
         self.save(phase="verified-extract")
         base = self.path("/opt/orchestella/code-server")
         for parent in (self.path("/opt/orchestella"), base):
@@ -2183,6 +2191,45 @@ class Controller:
                 raise Failure(failure_reason)
             time.sleep(0.1)
 
+    def docker_probe_image(self, pin, image):
+        """Resolve the pinned OCI reference first. Never substitute a failed container."""
+        self.save(phase="container-image")
+        status, _ = self.run(["docker", "image", "inspect", image], timeout=15, required=False)
+        if status == 0:
+            return image, "oci-cache"
+        try:
+            status, output = self.run(["docker", "pull", image], timeout=60, required=False)
+        except Failure as error:
+            if error.reason != "command-timeout":
+                raise
+        else:
+            if status == 0:
+                return image, "oci-pull"
+            # A different registry, a mutable tag, or ignoring failed integrity
+            # checks would invalidate this probe. Only handle transport outages.
+            detail = output.lower()
+            if (any(word in detail for word in ("certificate", "x509", "digest mismatch", "signature", "unauthorized"))
+                    or not any(word in detail for word in ("timeout", "timed out", "connection refused",
+                                                           "network is unreachable", "no such host",
+                                                           "context deadline exceeded", "connection reset"))):
+                raise Failure("container-image-failed")
+        fallback = pin.get("probe_rootfs")
+        if (not isinstance(fallback, dict)
+                or fallback.get("url") != "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz"
+                or not isinstance(fallback.get("size"), int) or not 1 <= fallback["size"] <= 8 << 20
+                or not re.fullmatch("[0-9a-f]{64}", str(fallback.get("sha256", "")))):
+            raise Failure("missing-container-pin")
+        self.save(phase="container-rootfs")
+        archive = self.verified_archive(fallback, "alpine-" + fallback["sha256"] + ".tar.gz", (), 90)
+        # No tag is assigned, and only this job's transient import is removed.
+        _, output = self.run(["docker", "image", "import", "--platform=linux/arm64",
+                              "--message=orchestella-probe-" + self.job, str(archive)],
+                             timeout=60, reason="container-import-failed", merge_stderr=False)
+        imported = output.strip()
+        if not re.fullmatch("sha256:[0-9a-f]{64}", imported):
+            raise Failure("container-import-failed")
+        return imported, "alpine-rootfs"
+
     def start_docker_engine(self):
         import socket
         self.run(["docker", "--version"], reason="docker-cli-unavailable")
@@ -2221,10 +2268,14 @@ class Controller:
             raise Failure("missing-container-pin")
         names = ["orchestella-docker-accept-" + self.job + suffix for suffix in ("-run", "-net", "-vol-w", "-vol-r", "-port")]
         vol_name = "orchestella-docker-vol-" + self.job
+        image, source = self.docker_probe_image(pin, image)
         try:
-            self.run(["docker", "run", "--rm", "--name", names[0], "--memory=64m", "--pids-limit=32",
+            self.save(phase="container-run", docker_probe_source=source)
+            _, limits = self.run(["docker", "run", "--rm", "--pull=never", "--name", names[0], "--memory=64m", "--pids-limit=32",
                       image, "sh", "-ec", "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max"],
-                     timeout=300, reason="container-run-failed")
+                     timeout=300, reason="container-run-failed", merge_stderr=False)
+            if limits.split() != ["67108864", "32"]:
+                raise Failure("container-limits-failed")
             self.save(phase="container-dns-tls", container_run="verified")
             # Separate DNS and HTTPS/TLS inside the default-bridge container so a
             # failed probe records which layer failed before cleanup stops dockerd.
@@ -2265,7 +2316,8 @@ class Controller:
                       image, "sh", "-ec", "printf orchestella-docker-volume-acceptance\\\\n >/probe/probe.txt"],
                      timeout=60, reason="container-volume-failed")
             _, content = self.run(["docker", "run", "--rm", "--name", names[3], "--network", "none", "-v", vol_name + ":/probe:ro",
-                                   image, "cat", "/probe/probe.txt"], timeout=60, reason="container-volume-failed")
+                                   image, "cat", "/probe/probe.txt"], timeout=60, reason="container-volume-failed",
+                                  merge_stderr=False)
             if content != "orchestella-docker-volume-acceptance\n":
                 raise Failure("container-volume-failed")
             self.save(container_volume="verified", phase="container-port")
@@ -2279,9 +2331,22 @@ class Controller:
             self._wait_local_http_acceptance(port, "container-port-failed")
             self.save(container_port="verified")
         finally:
-            for name in names:
-                self.run(["docker", "rm", "--force", name], timeout=10, required=False, cancellable=False)
-            self.run(["docker", "volume", "rm", "--force", vol_name], timeout=10, required=False, cancellable=False)
+            # A timed-out CLI still raises even with required=False. Attempt all
+            # cleanups and preserve the original probe or cancellation failure.
+            cleanup = [["docker", "rm", "--force", name] for name in names]
+            cleanup.append(["docker", "volume", "rm", "--force", vol_name])
+            if source == "alpine-rootfs":
+                cleanup.append(["docker", "image", "rm", image])
+            cleanup_failure = None
+            for command in cleanup:
+                try:
+                    rc, _ = self.run(command, timeout=10, required=False, cancellable=False)
+                    if rc and command[1] == "image":
+                        cleanup_failure = cleanup_failure or Failure("container-cleanup-failed")
+                except (Failure, OSError) as error:
+                    cleanup_failure = cleanup_failure or error
+            if cleanup_failure and sys.exc_info()[0] is None:
+                raise cleanup_failure
         self.check_cancel()
         self.save(state="ready", phase="docker-engine-verified", reason="none")
 
@@ -2292,6 +2357,7 @@ class Controller:
 
     def docker_runtime_reset(self):
         return {
+            "docker_probe_source": "none",
             "docker_daemon": "unverified",
             "docker_seccomp": "unverified",
             "docker_storage": "unverified",

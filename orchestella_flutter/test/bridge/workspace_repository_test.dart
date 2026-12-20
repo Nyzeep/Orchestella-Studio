@@ -217,6 +217,51 @@ void main() {
       errRepo.dispose();
     });
 
+    test('restart needs a new snapshot and a confirmed running guest', () async {
+      final bridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(
+          version: 10,
+          primaryStatus: InstanceStatus.running,
+        ),
+      );
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+
+      await repo.restartInstance('inst-ubuntu');
+      // An immediate refresh can still return the old boot.
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+      bridge.pushHostSnapshot(
+        copySnapshot(bridge.currentSnapshot)
+          ..pendingCommand = PendingCommandInfo(
+            requestId: 'restart',
+            instanceId: 'inst-ubuntu',
+            action: 'restart',
+          ),
+      );
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+      bridge.pushHostSnapshot(
+        copySnapshot(
+          bridge.currentSnapshot,
+          lastError: BridgeError(
+            instanceId: 'inst-ubuntu',
+            code: 'RESTART_FAILED',
+            message: '停止未确认',
+            retryable: true,
+          ),
+        ),
+      );
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.failure);
+      expect(repo.commandFeedback.message, '停止未确认');
+
+      await repo.restartInstance('inst-ubuntu');
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 13, primaryStatus: InstanceStatus.stopped),
+      );
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.failure);
+      expect(repo.commandFeedback.errorCode, 'RESTART_NOT_RUNNING');
+    });
+
     test('pending restart reconciles to success/failure when host snapshot settles (never stays stuck in pending)', () async {
       final bridge = FakeWorkspaceBridgeService(
         initialSnapshot: buildSampleSnapshot(

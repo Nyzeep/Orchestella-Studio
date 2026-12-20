@@ -11,8 +11,9 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>The default bind address is strictly loopback ({@value #LOOPBACK_ADDRESS}),
  *       providing access only to the local device.</li>
- *   <li>Binding to all interfaces / LAN exposure ({@value #LAN_EXPOSED_ADDRESS}) must be explicitly
- *       confirmed via {@link Builder#allowLanExposure(boolean)}. Creating a LAN-exposed rule
+ *   <li>LAN exposure ({@value #LAN_EXPOSED_ADDRESS} in stored rules) must be explicitly
+ *       confirmed via {@link Builder#allowLanExposure(boolean)}. Engines resolve this scope to
+ *       the approved private network at runtime. Creating a LAN-exposed rule
  *       without this flag triggers a {@link SecurityException} and surfaces {@value #SECURITY_LAN_WARNING}.</li>
  *   <li>Rules are immutable and strategy-neutral, consumed equally by QEMU SLIRP and AVF tunnels.</li>
  * </ul>
@@ -24,7 +25,7 @@ public final class PortForwardingRule {
     public static final int COMPILE_SUBMITTER_HOST_PORT = 3633;
 
     public static final String SECURITY_LAN_WARNING =
-            "LAN exposure binds to 0.0.0.0, allowing any device on your local network to access this guest service. "
+            "LAN exposure allows other devices on the approved private subnet to access this guest service. "
                     + "This expands your attack surface (ADR-0008, ADR-0010).";
 
     private static final String IPV4_OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])";

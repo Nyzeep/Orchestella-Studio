@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -37,11 +38,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /**
  * JVM-level live TCP & UDP socket port forwarder implementing {@link PortForwardingEngine}.
  *
- * <p>Serves dynamic port forwarding rules on {@code 127.0.0.1} or confirmed {@code 0.0.0.0}
+ * <p>Serves dynamic port forwarding rules on {@code 127.0.0.1} or a specific approved LAN address
  * by opening host-side {@link ServerSocket} (TCP) or {@link DatagramSocket} (UDP) listeners
  * and relaying traffic to target guest endpoints. Hot-removal immediately unbinds and closes
  * the host port (Ticket 29 AC-1, AC-2).
@@ -50,6 +53,16 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     public static final int MAX_UDP_SESSIONS_PER_RULE = 64;
     public static final long DEFAULT_UDP_IDLE_TIMEOUT_MS = 60_000L;
     public static final int MAX_UDP_PACKET = 65_507;
+
+    /** Session-only, supplied by the host after network validation. Never bind the stored wildcard. */
+    public record LanBinding(Inet4Address address, Predicate<InetAddress> permits) {
+        public LanBinding {
+            Objects.requireNonNull(permits, "permits");
+            if (address == null || !(address.isSiteLocalAddress() || address.isLoopbackAddress())) {
+                throw new IllegalArgumentException("a specific LAN address is required");
+            }
+        }
+    }
 
     @FunctionalInterface
     public interface GuestConnector {
@@ -226,6 +239,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     private static final class ActiveListener {
         final ServerSocket serverSocket;
         final DatagramSocket datagramSocket;
+        final LanBinding binding;
         final Set<Socket> clients = ConcurrentHashMap.newKeySet();
         final ConcurrentHashMap<InetSocketAddress, UdpNatEntry> udpSessions = new ConcurrentHashMap<>();
         // Guarded by this listener. Even switching A -> B -> A invalidates a pending handshake.
@@ -235,16 +249,22 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         volatile Future<?> acceptFuture;
         volatile Thread acceptThread;
 
-        ActiveListener(ServerSocket serverSocket, PortForwardingRule rule) {
+        ActiveListener(ServerSocket serverSocket, PortForwardingRule rule, LanBinding binding) {
             this.serverSocket = serverSocket;
             this.datagramSocket = null;
             this.rule = rule;
+            this.binding = binding;
         }
 
-        ActiveListener(DatagramSocket datagramSocket, PortForwardingRule rule) {
+        ActiveListener(DatagramSocket datagramSocket, PortForwardingRule rule, LanBinding binding) {
             this.serverSocket = null;
             this.datagramSocket = datagramSocket;
             this.rule = rule;
+            this.binding = binding;
+        }
+
+        boolean permits(InetAddress peer) {
+            return !closed.get() && (binding == null || binding.permits().test(peer));
         }
 
         boolean isClosed() {
@@ -325,6 +345,21 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 PortForwardingObserver.NOOP);
     }
 
+    /** Route an approved LAN endpoint to the gateway's private listener on the same host port. */
+    public static SocketPortForwarder gatewayRelay(
+            BooleanSupplier gatewayAlive, int maxConnections, int idleTimeoutMillis) {
+        return new SocketPortForwarder(
+                rule -> {
+                    if (!gatewayAlive.getAsBoolean()) throw new IOException("gateway is not running");
+                    return new Socket(PortForwardingRule.LOOPBACK_ADDRESS, rule.hostPort());
+                },
+                rule -> {
+                    if (!gatewayAlive.getAsBoolean()) throw new IOException("gateway is not running");
+                    return new DirectLoopbackUdpSession(rule.hostPort(), (int) DEFAULT_UDP_IDLE_TIMEOUT_MS);
+                },
+                maxConnections, idleTimeoutMillis);
+    }
+
     public SocketPortForwarder(GuestConnector connector, int maxConnections, int idleTimeoutMillis) {
         this(connector, null, maxConnections, idleTimeoutMillis, DEFAULT_UDP_IDLE_TIMEOUT_MS,
                 PortForwardingObserver.NOOP);
@@ -356,8 +391,12 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     @Override
     public void addRule(PortForwardingRule rule) throws IOException {
+        addRule(rule, null);
+    }
+
+    public void addRule(PortForwardingRule rule, LanBinding binding) throws IOException {
         Objects.requireNonNull(rule, "rule");
-        validateRule(rule);
+        validateRule(rule, binding);
         Set<ActiveListener> alreadyAwaited = new HashSet<>();
         ActiveListener replaced;
         while (true) {
@@ -374,7 +413,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 }
                 pending = drainingForListener(rule, alreadyAwaited);
                 if (pending == null) {
-                    replaced = addRuleLocked(rule);
+                    replaced = addRuleLocked(rule, binding);
                     break;
                 }
             }
@@ -386,21 +425,21 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    private ActiveListener addRuleLocked(PortForwardingRule rule) throws IOException {
-        Objects.requireNonNull(rule, "rule");
-        validateRule(rule);
+    private ActiveListener addRuleLocked(PortForwardingRule rule, LanBinding binding) throws IOException {
         if (!running) {
             throw new IOException("SocketPortForwarder is closed");
         }
 
         ActiveListener previous = listeners.get(rule.id());
         if (previous != null && !previous.isClosed() && previous.rule.hasSameListener(rule)) {
+            if (previous.binding != binding) throw new IOException("LAN authorization changed");
             previous.replaceTarget(rule);
             notify(() -> observer.onListenerReplaced(rule.id(), rule.hostPort()));
             return null;
         }
 
-        InetAddress bindAddr = InetAddress.getByName(rule.bindAddress());
+        InetAddress bindAddr = binding != null ? binding.address()
+                : InetAddress.getByName(PortForwardingRule.LOOPBACK_ADDRESS);
         ActiveListener listener;
         if (rule.protocol() == Protocol.TCP) {
             ServerSocket serverSocket = new ServerSocket();
@@ -411,11 +450,11 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 closeQuietly(serverSocket);
                 throw failure;
             }
-            listener = new ActiveListener(serverSocket, rule);
+            listener = new ActiveListener(serverSocket, rule, binding);
         } else {
             DatagramSocket datagramSocket = new DatagramSocket(null);
             try {
-                datagramSocket.setReuseAddress(true);
+                datagramSocket.setReuseAddress(false);
                 datagramSocket.bind(new InetSocketAddress(bindAddr, rule.hostPort()));
                 int sliceMs = (int) Math.min(UDP_POLL_SLICE_MS, udpIdleTimeoutMillis);
                 datagramSocket.setSoTimeout(Math.max(100, sliceMs));
@@ -423,7 +462,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 datagramSocket.close();
                 throw failure;
             }
-            listener = new ActiveListener(datagramSocket, rule);
+            listener = new ActiveListener(datagramSocket, rule, binding);
         }
 
         listeners.put(rule.id(), listener);
@@ -465,9 +504,14 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     public void replaceRule(PortForwardingRule previous, PortForwardingRule replacement)
             throws IOException {
+        replaceRule(previous, replacement, null);
+    }
+
+    public void replaceRule(PortForwardingRule previous, PortForwardingRule replacement, LanBinding binding)
+            throws IOException {
         Objects.requireNonNull(previous, "previous");
         Objects.requireNonNull(replacement, "replacement");
-        validateRule(replacement);
+        validateRule(replacement, binding);
         ActiveListener overlappingPrevious = null;
         synchronized (this) {
             if (!previous.id().equals(replacement.id()) || !isApplied(previous)) {
@@ -489,11 +533,11 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         if (overlappingPrevious != null) {
             awaitDraining(List.of(overlappingPrevious));
             try {
-                addRule(replacement);
+                addRule(replacement, binding);
                 return;
             } catch (IOException | RuntimeException failure) {
                 try {
-                    addRule(previous);
+                    addRule(previous, overlappingPrevious.binding);
                 } catch (IOException | RuntimeException ignored) {
                 }
                 throw failure;
@@ -509,7 +553,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 }
                 pending = drainingForListener(replacement, alreadyAwaited);
                 if (pending == null) {
-                    replaced = addRuleLocked(replacement);
+                    replaced = addRuleLocked(replacement, binding);
                     break;
                 }
             }
@@ -564,7 +608,10 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    private void validateRule(PortForwardingRule rule) throws IOException {
+    private void validateRule(PortForwardingRule rule, LanBinding binding) throws IOException {
+        if (rule.isLanExposed() != (binding != null)) {
+            throw new IOException("LAN forwarding requires a current, approved network");
+        }
         if (rule.protocol() != Protocol.TCP && rule.protocol() != Protocol.UDP) {
             throw new IOException("SocketPortForwarder supports TCP and UDP rules only");
         }
@@ -644,7 +691,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                     Socket clientSocket = listener.serverSocket.accept();
                     consecutiveFailures = 0;
                     backoffMillis = INITIAL_BACKOFF_MILLIS;
-                    if (!connectionSlots.tryAcquire()) {
+                    if (!listener.permits(clientSocket.getInetAddress()) || !connectionSlots.tryAcquire()) {
                         closeQuietly(clientSocket);
                         continue;
                     }
@@ -706,11 +753,12 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                         lastSweep = now;
                     }
 
+                    if (!listener.permits(packet.getAddress())) continue;
                     InetSocketAddress clientAddr = new InetSocketAddress(
                             packet.getAddress(), packet.getPort());
                     PortForwardingRule rule = listener.rule;
                     UdpNatEntry entry = getOrCreateUdpSession(listener, clientAddr, rule, now);
-                    if (entry != null && listener.owns(entry)) {
+                    if (entry != null && listener.owns(entry) && listener.permits(packet.getAddress())) {
                         entry.touch(monotonicMillis());
                         try {
                             entry.upstream.sendDatagram(
@@ -801,7 +849,8 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         try {
             while (running && listener.owns(entry)) {
                 byte[] payload = entry.upstream.receiveDatagram();
-                if (payload == null || !listener.owns(entry)) {
+                if (payload == null || !listener.owns(entry)
+                        || !listener.permits(entry.clientAddress.getAddress())) {
                     break;
                 }
                 entry.touch(monotonicMillis());
@@ -867,16 +916,20 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
     private void handleClient(Socket clientSocket, ActiveListener listener, PortForwardingRule rule) {
         try (clientSocket) {
+            InetAddress peer = clientSocket.getInetAddress();
+            BooleanSupplier authorized = () -> listener.permits(peer);
+            if (!authorized.getAsBoolean()) return;
             try (Socket targetSocket = connector.connect(rule)) {
+                if (!authorized.getAsBoolean()) return;
                 clientSocket.setSoTimeout(idleTimeoutMillis);
                 targetSocket.setSoTimeout(idleTimeoutMillis);
                 clientSocket.setTcpNoDelay(true);
                 targetSocket.setTcpNoDelay(true);
                 Thread upload = new Thread(
-                        () -> relay(clientSocket, targetSocket, rule, "c2s"), "forward-c2s");
+                        () -> relay(clientSocket, targetSocket, rule, "c2s", authorized), "forward-c2s");
                 upload.setDaemon(true);
                 upload.start();
-                relay(targetSocket, clientSocket, rule, "s2c");
+                relay(targetSocket, clientSocket, rule, "s2c", authorized);
                 upload.join();
             }
         } catch (IOException failure) {
@@ -913,13 +966,20 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    private void relay(Socket source, Socket dest, PortForwardingRule rule, String direction) {
+    private void relay(Socket source, Socket dest, PortForwardingRule rule, String direction,
+            BooleanSupplier authorized) {
         try {
             InputStream in = source.getInputStream();
             OutputStream out = dest.getOutputStream();
             byte[] buf = new byte[RELAY_BUFFER_BYTES];
             int n;
             while ((n = in.read(buf)) != -1) {
+                // Reads may outlive the grant while another rule is waiting for gateway cleanup.
+                if (!authorized.getAsBoolean()) {
+                    closeQuietly(source);
+                    closeQuietly(dest);
+                    return;
+                }
                 out.write(buf, 0, n);
                 out.flush();
             }

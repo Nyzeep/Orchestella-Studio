@@ -1,0 +1,36 @@
+# Disposable server fixture. Use a private project name and a local, verified
+# Alpine/BusyBox tag with sh, printf and BusyBox nc -ll -e. Never pull or build.
+x-service: &service
+  image: "${OE_TEST_IMAGE:?set the local test image}"
+  pull_policy: never
+  labels:
+    io.orchestella.service: "true"
+  user: "65534:65534"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 64m
+  pids_limit: 32
+  restart: unless-stopped
+  stop_grace_period: 2s
+
+services:
+  backend:
+    <<: *service
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        exec nc -ll -p 8080 -e /bin/busybox sh -ec '
+          while IFS= read -r line; do [ "$${#line}" -gt 1 ] || break; done
+          printf "HTTP/1.0 200 OK\r\nContent-Length: 32\r\n\r\n%s" "$$PROOF"
+        '
+    environment:
+      PROOF: "${OE_TEST_PROOF:?set a fresh 32-hex nonce}"
+  frontend:
+    <<: *service
+    # The backend has no published port. A response traverses Docker DNS
+    # and the project's bridge on every new request, including after recovery.
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["exec nc -ll -p 8080 -e /bin/busybox sh -ec 'exec nc -w 4 backend 8080'"]
+    ports:
+      - "127.0.0.1:${OE_TEST_PORT:?choose a free loopback port}:8080"
