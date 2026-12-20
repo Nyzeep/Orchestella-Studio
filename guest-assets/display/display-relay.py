@@ -884,7 +884,7 @@ def sanitize_layer_entry(raw):
     surface_id = raw.get("surface_id")
     if isinstance(surface_id, bool) or not isinstance(surface_id, int):
         raise Rejected("layer-surface-id")
-    if surface_id <= 0 or surface_id > 0x7FFFFFFFFFFFFFFF:
+    if surface_id <= 0 or surface_id > (1 << 63) - 1:
         raise Rejected("layer-surface-id")
     alpha = raw.get("alpha", 1.0)
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):

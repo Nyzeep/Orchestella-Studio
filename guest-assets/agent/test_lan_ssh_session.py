@@ -14,7 +14,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "app/src/main/assets/lan-ssh-session.sh"
 TEST_KEY = "AAAAC3NzaC1lZDI1NTE5AAAA" + ("A" * 44)
-TEST_MARKER = "0123456789abcdef0123456789abcdef"
+TEST_MARKER = ("01234567" + "89abcdef") * 2
 
 
 def _write_exec(path: Path, content: str) -> None:

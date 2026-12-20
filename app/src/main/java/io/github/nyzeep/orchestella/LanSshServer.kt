@@ -499,6 +499,11 @@ internal object LanSshServer {
                 if (!ended.compareAndSet(false, true)) return
                 // Capture stop intent synchronously before the session can be unregistered.
                 val observedStopIntent = runtimeLookup.currentStopIntent(grant.id)
+                if (intentional || stopRequested ||
+                    observedStopIntent != PersistentTerminalSessionPool.StopIntent.NONE
+                ) {
+                    resumeProfiles.remove(grant.id, grant.access)
+                }
                 // Close accepted peers synchronously, without blocking a connectivity
                 // callback on a guest command or on gateway IPC.
                 relay?.close()
