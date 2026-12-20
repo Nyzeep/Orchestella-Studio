@@ -423,6 +423,41 @@ public final class HostCompositorBridgeTest {
     }
 
     @Test
+    public void renderDuringNativeClearCannotProveTheNextScene() throws Exception {
+        var clearing = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        FakeBridgeAdapter adapter = new FakeBridgeAdapter() {
+            @Override public void clearSceneLayers(long handle) {
+                clearing.countDown();
+                try {
+                    release.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                super.clearSceneLayers(handle);
+            }
+        };
+        try (var bridge = new HostCompositorBridge(adapter)) {
+            bridge.renderCompositeFrame(1, 640, 480);
+            assertTrue(bridge.lastCompositeNs() > 0);
+            Thread reset = new Thread(bridge::clearSceneLayers);
+            reset.start();
+            try {
+                assertTrue(clearing.await(2, java.util.concurrent.TimeUnit.SECONDS));
+                bridge.renderCompositeFrame(1, 640, 480);
+                assertEquals(0L, bridge.lastCompositeNs());
+            } finally {
+                release.countDown();
+                reset.join(2000);
+            }
+            assertFalse(reset.isAlive());
+            assertEquals(0L, bridge.lastCompositeNs());
+            bridge.renderCompositeFrame(1, 640, 480);
+            assertTrue(bridge.lastCompositeNs() > 0);
+        }
+    }
+
+    @Test
     public void hasActiveLayersUsesFastPathAndApplySceneLayersIsBatched() {
         java.util.concurrent.atomic.AtomicInteger getStatsCalls = new java.util.concurrent.atomic.AtomicInteger(0);
         java.util.concurrent.atomic.AtomicInteger hasActiveCalls = new java.util.concurrent.atomic.AtomicInteger(0);

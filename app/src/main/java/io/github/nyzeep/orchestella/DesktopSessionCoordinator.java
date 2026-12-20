@@ -130,6 +130,8 @@ public final class DesktopSessionCoordinator {
     private volatile LostStream lostStream;
     private volatile HudObservation observation;
     private volatile Presented locallyPresented;
+    private record HudResize(Presented scope, long generation) {}
+    private volatile HudResize hudResize;
     private record HudStream(Presented scope, long sinceNs) {}
     private volatile HudStream hudStream;
 
@@ -140,6 +142,7 @@ public final class DesktopSessionCoordinator {
         lostStream = null;
         observation = null;
         locallyPresented = null;
+        hudResize = null;
         hudStream = null;
     }
 
@@ -166,6 +169,8 @@ public final class DesktopSessionCoordinator {
     boolean needsNewDisplayBinding() {
         return session != null && session.displayChannel() != waylandChannel;
     }
+
+    long currentStreamRevision() { return streamRevision.get(); }
 
     /** Local display evidence for the control pill (not an input or runtime authorization). */
     boolean hasCurrentPresentationEvidence() { return hasConfirmedPresentation() || currentProof(locallyPresented); }
@@ -525,6 +530,16 @@ public final class DesktopSessionCoordinator {
         }
     }
 
+    /** Only the HUD may show these pixels before CONFIRM-FRAME completes the resize telemetry. */
+    boolean hasDisplayedPendingResize() {
+        HudResize local = hudResize;
+        if (local == null || local.scope() != locallyPresented || !currentProof(local.scope())) return false;
+        synchronized (resizeTelemetryLock) {
+            return local.generation() == activeResizeGeneration && !activeResizeRejected
+                    && tGenerationFirstFramePresentedNs == 0 && hudResize == local;
+        }
+    }
+
     private boolean protectActiveResize() {
         synchronized (resizeTelemetryLock) {
             return isWaitingForResizeFrame() && (tCompositorAppliedNs == 0
@@ -766,7 +781,10 @@ public final class DesktopSessionCoordinator {
         if (verifiedCaptureRequired && lostStream == null && stream != null
                 && currentProof(stream.scope()) && presentationGate.isCurrent(ticket)) {
             Presented local = new Presented(lifecycle, transportAtFrame, revisionAtFrame, client, waylandChannel);
-            if (currentProof(local)) locallyPresented = local;
+            if (currentProof(local)) {
+                locallyPresented = local;
+                if (boundResizeGen > 0L) hudResize = new HudResize(local, boundResizeGen);
+            }
         }
         try {
             displayEvidence.execute(() -> {

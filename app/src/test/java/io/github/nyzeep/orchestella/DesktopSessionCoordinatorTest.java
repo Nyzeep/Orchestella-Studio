@@ -958,6 +958,38 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void coldResizeShowsOnlyMatchingSwappedPixelsWhileGuestConfirmationIsDelayed() throws Exception {
+        FakeSession s = registeredSession();
+        FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
+        s.requiresVerifiedCaptureGeneration = true;
+        s.desktopTransportEpoch = 3;
+        String status = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "awaiting-frame");
+        ScriptedClient wire = new ScriptedClient(status, status);
+        s.client = wire.client;
+        assertTrue(wire.client.handshake(TOKEN).accepted());
+        DirectExecutor executor = new DirectExecutor();
+        executor.deferExecutions = true;
+        var c = coordinator(s, new FakeHost(), new RecordingFailureSink(), executor);
+        c.onForeground();
+        long resize = c.enqueueResize(1920, 1080, 1);
+        assertTrue(c.onResizeCompositorApplied(resize, true));
+        c.pollOnce();
+        c.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_B));
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertFalse(c.hasDisplayedPendingResize());
+        c.confirmFrame(frameOf(1920, 1080).withCaptureGeneration(GENERATION_A));
+        assertTrue(c.hasDisplayedPendingResize());
+        assertTrue(c.isWaitingForResizeFrame());
+        assertFalse(c.hasConfirmedPresentation());
+        assertFalse(c.latestResizeTelemetry().isFirstFramePresented());
+        c.enqueueResize(1280, 720, 1);
+        assertFalse(c.hasDisplayedPendingResize());
+        executor.deferredCommands.remove(0).run();
+        assertTrue(c.isWaitingForResizeFrame());
+        assertFalse(c.hasDisplayedPendingResize());
+    }
+
+    @Test
     public void verifiedUmlCannotUseZeroEpochEvenWhenItNeverChanges() throws Exception {
         FakeSession s = registeredSession();
         FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
