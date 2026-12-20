@@ -20,6 +20,7 @@ import io.github.nyzeep.orchestella.ColdBackupGuard
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
+import io.github.nyzeep.orchestella.OfflineInstanceStopReset
 import io.github.nyzeep.orchestella.LanSshServer
 import io.github.nyzeep.orchestella.AndroidLaunchBindings
 import io.github.nyzeep.orchestella.AvfHostFactsProbe
@@ -64,6 +65,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private lateinit var settingsManager: SettingsManager
     private lateinit var themeStore: ThemeStore
     private lateinit var instanceStore: InstanceLifecycle.FileStore
+    @Volatile
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
     private var entryChannel: MethodChannel? = null
@@ -805,22 +807,13 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         override fun surfaceLaunchFailure(message: String) = Unit
     }
 
+    private fun reconcileOfflineStop(instanceId: String): HostActionOutcome =
+        FlutterLifecycleDelegation.reconcileOfflineStop(
+            instanceStore, instanceId, OfflineInstanceStopReset.androidProbe(filesDir),
+        )
+
     private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
-        val session = ExecutionSessionRegistry.get(instanceId)
-        if (session == null) {
-            val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
-            return FlutterLifecycleDelegation.reconcileOfflineStop(
-                loadState = { instanceStore.load(instanceId)?.state() },
-                isLaunchInFlight = { InstanceLaunchGuard.isInFlight(instanceId) },
-                reconcileRunningOrSuspended = {
-                    controller.reconcileAfterHostDeath(instanceId, InstanceLifecycle.State.STOPPED)
-                },
-                resetInterruptedOrCrashed = {
-                    controller.resetToStopped(instanceId)
-                },
-                onStateReset = { scheduleBackgroundRefresh() },
-            )
-        }
+        val session = ExecutionSessionRegistry.get(instanceId) ?: return reconcileOfflineStop(instanceId)
         backgroundExecutor.execute {
             try {
                 val intent = if (force) {
@@ -875,78 +868,39 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 }
 
 /**
- * Pure-JVM testable delegation rules for offline stop reconciliation and restart
- * handoff in [OrchestellaFlutterActivity]. Preserves the Wave 04 DW-09 invariant
- * that offline metadata is never reset while a launch is in flight.
+ * Stop, restart and explicit reset share a background Pigeon queue. A restart
+ * may proceed only after DW-09 confirms the original guest has released its resources.
  */
 internal object FlutterLifecycleDelegation {
     fun reconcileOfflineStop(
-        loadState: () -> InstanceLifecycle.State?,
-        isLaunchInFlight: () -> Boolean,
-        reconcileRunningOrSuspended: () -> Unit,
-        resetInterruptedOrCrashed: () -> Unit,
-        onStateReset: () -> Unit,
+        store: InstanceLifecycle.Store,
+        instanceId: String,
+        probe: OfflineInstanceStopReset.RuntimeLivenessProbe,
     ): HostActionOutcome {
-        if (isLaunchInFlight()) {
-            return HostActionOutcome(
-                accepted = false,
-                errorCode = "LAUNCH_IN_FLIGHT",
-                message = "实例正在启动引导中，请稍候后再停止或复位",
-                retryable = true,
-            )
+        if (InstanceLaunchGuard.isInFlight(instanceId)) {
+            return HostActionOutcome(false, errorCode = "LAUNCH_IN_FLIGHT",
+                message = "实例正在启动，请稍后再停止或复位", retryable = true)
         }
         return try {
-            val state = loadState()
-                ?: return HostActionOutcome(
-                    accepted = false,
-                    errorCode = "INSTANCE_NOT_FOUND",
-                    message = "未找到目标实例元数据",
-                    retryable = false,
-                )
-            when (state) {
-                InstanceLifecycle.State.STOPPED,
-                InstanceLifecycle.State.CREATED,
-                -> HostActionOutcome(
-                    accepted = true,
-                    completed = true,
-                    message = "实例已处于停止状态",
-                )
-                InstanceLifecycle.State.RUNNING,
-                InstanceLifecycle.State.SUSPENDED,
-                -> {
-                    reconcileRunningOrSuspended()
-                    onStateReset()
-                    HostActionOutcome(
-                        accepted = true,
-                        completed = true,
-                        message = "已将中断会话安全复位为已停止",
-                    )
-                }
-                InstanceLifecycle.State.INTERRUPTED,
-                InstanceLifecycle.State.CRASHED,
-                -> {
-                    resetInterruptedOrCrashed()
-                    onStateReset()
-                    HostActionOutcome(
-                        accepted = true,
-                        completed = true,
-                        message = "已将异常实例安全复位为已停止",
-                    )
-                }
-                else -> HostActionOutcome(
-                    accepted = false,
-                    errorCode = "NO_LIVE_SESSION",
-                    message = "未检测到运行中的实例会话",
-                    retryable = false,
-                )
-            }
-        } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "RESET_STOPPED_FAILED",
-                message = ex.message ?: "无法复位离线实例状态",
-                retryable = true,
+            val result = OfflineInstanceStopReset.tryResetOffline(
+                store, InstanceLifecycle.Controller(store, Clock.systemUTC()), instanceId,
+                runtimeProbe = probe, reconcileDisconnected = true,
             )
+            when (result) {
+                OfflineInstanceStopReset.Outcome.RESET_TO_STOPPED ->
+                    HostActionOutcome(true, completed = true, message = "实例已复位为已停止")
+                OfflineInstanceStopReset.Outcome.ALREADY_STOPPED ->
+                    HostActionOutcome(true, completed = true, message = "实例已处于停止状态")
+                OfflineInstanceStopReset.Outcome.NOT_FOUND ->
+                    HostActionOutcome(false, errorCode = "INSTANCE_NOT_FOUND", message = "未找到目标实例")
+                OfflineInstanceStopReset.Outcome.REJECTED_UNCONFIRMED ->
+                    HostActionOutcome(false, errorCode = "STOP_UNCONFIRMED",
+                        message = "尚未确认运行资源已释放，已保留实例状态。请稍后重试。", retryable = true)
+                OfflineInstanceStopReset.Outcome.REJECTED_INVALID_STATE ->
+                    HostActionOutcome(false, errorCode = "NO_LIVE_SESSION", message = "当前实例状态不支持复位")
+            }
+        } catch (_: Exception) {
+            HostActionOutcome(false, errorCode = "RESET_STOPPED_FAILED", message = "无法复位离线实例状态", retryable = true)
         }
     }
 
