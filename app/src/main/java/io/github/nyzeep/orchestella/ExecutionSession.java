@@ -21,6 +21,12 @@ public interface ExecutionSession {
     /** Optional, launch-scoped guest PTY mux. Absence is never a shared-console tab. */
     default TerminalPtyHub secondaryTerminals() { return null; }
 
+    /** Snapshot for the workstation. Each operation must still open its own channel. */
+    default boolean hasAvailableSecondaryTerminal() {
+        TerminalPtyHub hub = secondaryTerminals();
+        return hub != null && hub.available();
+    }
+
     /** Optional strategy-owned launch generation token associated with this session. */
     default String launchGeneration() {
         return null;

@@ -1138,6 +1138,7 @@ class AndroidWorkspaceHostPort(
         val distroId = target?.distro()?.id() ?: "ubuntu"
         val session = target?.id()?.let { ExecutionSessionRegistry.get(it) }
         val running = session != null
+        val fileChannel = session?.hasAvailableSecondaryTerminal() == true
         val supportsRfb = session?.capabilityMatrix()?.supportsRfbDisplay() == true
         val desktopAllowed = DesktopEntryPolicy.effectiveCanLaunchDesktop(running, supportsRfb)
         val toolchain = when (distroId) {
@@ -1164,11 +1165,23 @@ class AndroidWorkspaceHostPort(
                 recommendedCommand = "sudo systemctl enable --now ssh || sudo service ssh start",
             ),
             GuestFeatureItemData(
-                profileId = "shared-dir",
-                title = "宿主共享目录与原生本地编辑器",
-                description = "在 Android 原生 LocalEditorActivity 中安全查看并编辑实例工作区文件。",
-                statusLabel = "原生引擎直连",
-                available = target != null,
+                profileId = "file-exchange",
+                title = "手机与 Linux 交换文件",
+                description = "在实例终端选择「文件」，把手机或 U 盘里的单个文件复制到 /mnt/exchange，也可导出该目录里的文件。修改后需重新导出。",
+                statusLabel = when {
+                    !running -> "需启动实例"
+                    fileChannel -> "终端通道可用"
+                    else -> "终端通道暂不可用"
+                },
+                available = fileChannel,
+                recommendedCommand = null,
+            ),
+            GuestFeatureItemData(
+                profileId = "code-server",
+                title = "实例内代码编辑器",
+                description = "用「本地编辑器」连接实例中的 code-server。请先启动服务并配置认证，打开时会检查连接。",
+                statusLabel = if (running) "打开时检查" else "需启动实例",
+                available = running,
                 recommendedCommand = null,
             ),
             GuestFeatureItemData(
