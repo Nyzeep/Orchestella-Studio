@@ -105,7 +105,16 @@ final class LanSshGuest implements Closeable {
         // Only the fixed APK asset and validated, strictly alphanumeric fields
         // are sent to this guest shell. No user-provided script or key options.
         String argsHeader = buildLaunchArgs(access, address, rule.guestPort(), marker);
-        send(argsHeader + "\n" + script.replace("\r\n", "\n") + "\n");
+        // Keep the UML serial input below its throttle threshold. Markers
+        // only occur between complete shell statements in the packaged asset.
+        String[] stages = (argsHeader + "\n" + script.replace("\r\n", "\n"))
+                .split("\n# ORCHSSH_STAGE\n", -1);
+        for (int i = 0; i < stages.length - 1; i++) {
+            String ack = "STAGED:" + i;
+            send(stages[i] + "\nprintf '\\nORCHSSH:" + ack + "\\n'\n");
+            if (!ack.equals(awaitEvent())) throw new IOException("独立终端未确认 SSH 配置");
+        }
+        send(stages[stages.length - 1] + "\n");
         String event = awaitEvent();
         if (!event.matches("HOST:SHA256:[a-zA-Z0-9+/]{43}")) {
             throw new IOException("实例未返回有效的 SSH 主机指纹");
@@ -153,6 +162,8 @@ final class LanSshGuest implements Closeable {
                     throw new PrerequisiteException(reason, "实例缺少可用的 Ed25519 主机密钥");
                 case "service":
                     throw new PrerequisiteException(reason, "实例内 OpenSSH 未就绪，请检查服务端与主机密钥");
+                case "docker":
+                    throw new PrerequisiteException(reason, "无法排除该账号的 Docker 管理权限，请换用受限账号");
                 default:
                     break;
             }
@@ -198,6 +209,16 @@ final class LanSshGuest implements Closeable {
     int localPort() { return rule.hostPort(); }
     String fingerprint() { return hostFingerprint; }
 
+    boolean renew() {
+        if (closed.get() || exited.getCount() == 0) return false;
+        try {
+            send("ORCHSSH:ALIVE\n");
+            return true;
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
     boolean alive() {
         return !closed.get() && exited.getCount() != 0 && owned
                 && engine.isRunning() && engine.isApplied(rule);
@@ -206,11 +227,11 @@ final class LanSshGuest implements Closeable {
     @Override public void close() throws IOException {
         if (!closed.compareAndSet(false, true)) return;
         try {
-            // Interrupt the supervising shell, not any PID from untrusted
-            // output. Its EXIT trap revokes the key and terminates the child.
+            // Give the dedicated supervisor time to revoke its key and reap
+            // its own child. A control character alone can leave wait blocked.
             if (hostFingerprint != null && exited.getCount() != 0) {
                 try {
-                    send("\003");
+                    send("ORCHSSH:STOP\n");
                     exited.await(1200, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();

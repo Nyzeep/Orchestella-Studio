@@ -170,6 +170,11 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
       View.of(context).platformDispatcher.locale.languageCode == 'zh';
 
   String _guestPrerequisite(InstanceSummary instance, {String? reason}) {
+    if (reason == 'docker') {
+      return _chinese
+          ? '无法确认账号与 Docker 管理权限隔离，SSH 未开启。请使用不在 docker 组且不能写入 Docker 套接字的普通账号。实例内有 Docker 套接字时，还需提供 setpriv。'
+          : 'SSH stayed off because Docker access could not be ruled out. Use an account outside the docker group without write access to the Docker socket. The guest needs setpriv when that socket exists.';
+    }
     final apt = instance.distroId == 'debian' || instance.distroId == 'ubuntu';
     final prefix = switch (reason) {
       'server' =>
@@ -312,8 +317,12 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
         final reason = e.code == 'SSH_UNAVAILABLE' && details is Map
             ? details['reason']
             : null;
-        final known =
-            reason == 'server' || reason == 'hostkey' || reason == 'service';
+        final known = const {
+          'server',
+          'hostkey',
+          'service',
+          'docker',
+        }.contains(reason);
         await _refresh(
           onFailure: known
               ? _guestPrerequisite(instance, reason: reason as String)
@@ -682,7 +691,7 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 8),
               const Text(
-                '需要已有的普通 Linux 账号，不能是 root、锁定账号或免密 sudo 用户。只有 root 时，可先在 Debian / Ubuntu 终端用 adduser 创建普通账号。',
+                '请选择未锁定的普通 Linux 账号，不能是 root、免密 sudo 用户或拥有 Docker 管理权限的账号。只有 root 时，可先在 Debian / Ubuntu 终端用 adduser 创建普通账号。',
               ),
               const SizedBox(height: 12),
               TextField(

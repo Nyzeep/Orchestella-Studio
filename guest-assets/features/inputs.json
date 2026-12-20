@@ -41,6 +41,11 @@
       "runc": "1.1.15"
     },
     "alpine": "docker.io/library/alpine@sha256:24bb3511a0db7b5114a4aee033c65a8a4148f39b7b80a398e548546db967a36f",
+    "probe_rootfs": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz",
+      "size": 3981043,
+      "sha256": "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489"
+    },
     "dns_name": "example.com",
     "tls_url": "https://example.com/",
     "evidence": "Debian 13 trixie arm64 signed package baseline and pinned linux/arm64 OCI digest"

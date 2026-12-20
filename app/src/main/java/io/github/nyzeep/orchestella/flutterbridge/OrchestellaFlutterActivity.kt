@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -17,7 +18,9 @@ import io.flutter.plugin.common.StandardMethodCodec
 import org.json.JSONArray
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
+import io.github.nyzeep.orchestella.DockerServiceChannel
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.HeadlessGuestControl
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LanSshServer
@@ -68,6 +71,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var flutterApi: OrchestellaFlutterApi? = null
     private var recentChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
+    private var dockerServices: DockerServiceChannel? = null
     private var aboutChannel: AboutChannel? = null
     @Volatile
     private var pendingExportInstanceId: String? = null
@@ -480,6 +484,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         aboutChannel = AboutChannel(this, messenger)
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
+        dockerServices = DockerServiceChannel.attach(messenger, instanceStore)
         InstanceCrashWatchdog.getInstance().configureAndroid(applicationContext)
         // Separate private storage, separate serial IO queue. There is no
         // instance controller or filesystem mutation on this channel.
@@ -554,6 +559,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         recentChannel = null
         lanSshChannel?.detach()
         lanSshChannel = null
+        dockerServices?.detach()
+        dockerServices = null
         aboutChannel?.detach()
         aboutChannel = null
         installHandoff.detachChannel()
@@ -694,32 +701,55 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     private fun delegateInstanceRestart(instanceId: String): HostActionOutcome {
-        return FlutterLifecycleDelegation.delegateRestart(
-            stopAction = { delegateInstanceStop(instanceId, force = false) },
+        val source = ExecutionSessionRegistry.getLiveSession(instanceId)
+        if (source != null) return enqueueLaunch(instanceId, source)
+        return FlutterLifecycleDelegation.restartOffline(
+            stopAction = { reconcileOfflineStop(instanceId) },
             startAction = { delegateInstanceStart(instanceId) },
         )
     }
 
-    private fun delegateInstanceStart(instanceId: String): HostActionOutcome {
+    private fun delegateInstanceStart(instanceId: String): HostActionOutcome = enqueueLaunch(instanceId, null)
+
+    private fun enqueueLaunch(
+        instanceId: String,
+        restartFrom: ExecutionSessionRegistry.LiveSession?,
+    ): HostActionOutcome {
         settingsManager.lastActiveInstanceId = instanceId
         val controller = bridgeController
             ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
         val request = controller.startRequestId(instanceId)
+            ?: return HostActionOutcome(false, errorCode = "LAUNCH_CANCELLED", message = "启动请求已取消")
         val app = applicationContext
         val store = instanceStore
         val settings = settingsManager
-        val feedback = TerminalLaunchUi(this)
+        val feedback = TerminalLaunchUi(this, openTerminal = restartFrom == null)
         launchExecutor.execute {
-            val failure = try {
-                val instance = store.load(instanceId) ?: throw IOException("实例已不存在")
+            fun launch(instance: InstanceLifecycle.Instance): String? {
                 val bindings = AndroidLaunchBindings(app, store, settings) {
                     AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(app))
                 }
-                when (val outcome = bindings.coordinator(feedback).launch(instance)) {
-                    InstanceLaunchCoordinator.LaunchOutcome.Attached,
-                    is InstanceLaunchCoordinator.LaunchOutcome.Launched -> null
+                return when (val outcome = bindings.coordinator(feedback).launch(instance)) {
+                    InstanceLaunchCoordinator.LaunchOutcome.Attached ->
+                        if (restartFrom == null) null else "运行会话已变化，已取消本次重启。"
+                    is InstanceLaunchCoordinator.LaunchOutcome.Launched -> {
+                        if (restartFrom == null || HeadlessGuestControl.start(outcome)?.awaitReady() == true) null
+                        else "实例已重新引导，尚未确认控制通道就绪。请续接终端检查状态。"
+                    }
                     InstanceLaunchCoordinator.LaunchOutcome.Busy -> "实例正在启动，请稍后再试"
                     is InstanceLaunchCoordinator.LaunchOutcome.Failed -> ErrorCopy.detailMessage(app, outcome.failure)
+                }
+            }
+            val failure = try {
+                if (restartFrom == null) {
+                    launch(store.load(instanceId) ?: throw IOException("实例已不存在"))
+                } else {
+                    FlutterRestartHandoff.run(
+                        instanceId, restartFrom, store,
+                        requested = { controller.startRequestId(instanceId) == request },
+                        elapsedMillis = SystemClock::elapsedRealtime,
+                        start = ::launch,
+                    )
                 }
             } catch (failure: Exception) {
                 ErrorCopy.detailMessage(app, failure)
@@ -730,12 +760,18 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 scheduleBackgroundRefresh()
             }
         }
-        return HostActionOutcome(accepted = true, message = "正在启动实例…")
+        return HostActionOutcome(
+            accepted = true,
+            message = if (restartFrom == null) "正在启动实例…" else "正在正常关机，确认退出后将重新启动…",
+        )
     }
 
     // The exit watcher may outlive this Activity. Never keep a Flutter engine
     // alive through a session callback or open the terminal over another app.
-    private class TerminalLaunchUi(activity: OrchestellaFlutterActivity) : InstanceLaunchCoordinator.LaunchUi {
+    private class TerminalLaunchUi(
+        activity: OrchestellaFlutterActivity,
+        private val openTerminal: Boolean,
+    ) : InstanceLaunchCoordinator.LaunchUi {
         private val owner = WeakReference(activity)
 
         override fun runOnUi(update: Runnable) {
@@ -752,6 +788,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
 
         override fun showLaunchSuccess(navigation: InstanceLaunchCoordinator.LaunchNavigation) {
+            if (!openTerminal) return
             val host = owner.get() ?: return
             if (!host.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) ||
                 host.settingsManager.lastActiveInstanceId != navigation.instanceId
@@ -771,22 +808,28 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         override fun surfaceLaunchFailure(message: String) = Unit
     }
 
+    private fun reconcileOfflineStop(instanceId: String): HostActionOutcome {
+        val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
+        return FlutterLifecycleDelegation.reconcileOfflineStop(
+            loadState = { instanceStore.load(instanceId)?.state() },
+            isLaunchInFlight = {
+                InstanceLaunchGuard.isInFlight(instanceId) || ExecutionSessionRegistry.get(instanceId) != null
+            },
+            reconcileRunningOrSuspended = {
+                controller.reconcileAfterHostDeath(instanceId, InstanceLifecycle.State.STOPPED)
+            },
+            resetInterruptedOrCrashed = {
+                controller.resetToStopped(instanceId)
+            },
+            onStateReset = { scheduleBackgroundRefresh() },
+        )
+    }
+
     private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
-        val session = ExecutionSessionRegistry.get(instanceId)
-        if (session == null) {
-            val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
-            return FlutterLifecycleDelegation.reconcileOfflineStop(
-                loadState = { instanceStore.load(instanceId)?.state() },
-                isLaunchInFlight = { InstanceLaunchGuard.isInFlight(instanceId) },
-                reconcileRunningOrSuspended = {
-                    controller.reconcileAfterHostDeath(instanceId, InstanceLifecycle.State.STOPPED)
-                },
-                resetInterruptedOrCrashed = {
-                    controller.resetToStopped(instanceId)
-                },
-                onStateReset = { scheduleBackgroundRefresh() },
-            )
-        }
+        val session = ExecutionSessionRegistry.get(instanceId) ?: return reconcileOfflineStop(instanceId)
+        val controller = bridgeController
+            ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
+        val request = controller.stopRequestId(instanceId)
         backgroundExecutor.execute {
             try {
                 val intent = if (force) {
@@ -798,28 +841,16 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                     if (force) {
                         session.terminate()
                     } else {
-                        val client = session.bridgeClient()
-                            ?: throw IOException("控制通道尚未就绪")
-                        if (!client.isReady) throw IOException("控制通道仍在初始化")
-                        val res = client.power(
-                            io.github.nyzeep.orchestella.runtime.contract.BridgeControl.PowerAction.SHUTDOWN,
-                        )
-                        if (!res.accepted()) throw IOException("Linux 拒绝关机请求")
+                        FlutterRestartHandoff.requestShutdown(session)
                     }
                 }
                 bridgeController?.buildAndPublishSnapshot()
             } catch (ex: Exception) {
                 mainHandler.post {
-                    flutterApi?.onCommandEvent(
-                        CommandResult(
-                            requestId = "stop:$instanceId",
-                            status = CommandStatus.FAILED,
-                            resultingVersion = 0L,
-                            errorCode = "STOP_FAILED",
-                            message = ex.message ?: "停止实例失败",
-                            retryable = true,
-                        ),
-                    ) { }
+                    if (isFinishing || isDestroyed || bridgeController !== controller) return@post
+                    val failed = controller.failStop(instanceId, request, ex.message ?: "停止实例失败") ?: return@post
+                    flutterApi?.onCommandEvent(failed) { }
+                    scheduleBackgroundRefresh()
                 }
             }
         }
@@ -916,21 +947,11 @@ internal object FlutterLifecycleDelegation {
         }
     }
 
-    fun delegateRestart(
+    fun restartOffline(
         stopAction: () -> HostActionOutcome,
         startAction: () -> HostActionOutcome,
     ): HostActionOutcome {
         val stopOutcome = stopAction()
-        if (!stopOutcome.accepted && !stopOutcome.completed) {
-            return stopOutcome
-        }
-        if (stopOutcome.completed) {
-            return startAction()
-        }
-        return HostActionOutcome(
-            accepted = true,
-            completed = false,
-            message = "已发送重启请求，请待关机完成后自动或手动引导",
-        )
+        return if (stopOutcome.completed) startAction() else stopOutcome
     }
 }

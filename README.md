@@ -94,6 +94,13 @@ flowchart LR
 
 本机通用端口转发仍只绑定 `127.0.0.1`。局域网 SSH 是单独的入口，覆盖 **QEMU 与 UML** 实例且默认关闭；联网后在实例页或硬件页显式确认开启，只在可信 Wi-Fi 或有线私网的同一 IPv4 子网使用。可用实例须已有 OpenSSH 服务端和普通用户；Debian / Ubuntu 若缺少服务端，应用会给出指引且不会开启监听，请先在来宾终端从发行版官方软件源安装 `openssh-server`。仅允许 Ed25519 公钥认证：只向应用提供 `.pub` 公钥，私钥留在客户端；登录前核对应用显示的主机指纹。关闭入口、切换网络或停止实例会撤销本次接入，不会在下次开机自动恢复。此入口不提供公网访问、密码或 root 登录，也不扩展通用局域网端口转发。
 
+### 开发版与隔离验证版的服务器功能
+
+上文描述已发布的 v0.7.1。当前源码新增以下实验能力，均不要求 Android Root。
+
+- **服务器**。在工作站运行中的实例点「服务」管理 Docker、SSH 与端口。实例重启会等旧会话退出并核验新控制连接。TCP 和 UDP 默认只监听本机。显式确认后可在受信任的 Wi-Fi 或有线 IPv4 私网使用，来源限当前子网。换网或重启后需重新确认。仅向可信设备开放有认证的服务。局域网 SSH 拒绝 Docker 管理员账号。
+  隔离 QA 的 Debian 13 UML 完整档支持受管 Docker。可用[离线双服务示例](tools/device-validation/run_w04_service_pair.py)和[配置](tools/device-validation/server-compose.yaml)验证带 `io.orchestella.service=true` 标签的受限容器。服务页仅允许启停通过复核的容器。先在专用实例完成 Docker 自检，再用 [W04 服务器工具](tools/device-validation/run_w04_server.py) 的 `--service-reboot` 验证前端启停、内部网络、数据卷及双容器跨冷启动恢复。测试会关机并重启实例，只有 `--verify-lan` 临时开放测试端口。使用校验过的 Alpine 根文件系统不代表 Docker Hub 可达。
+
 ## 安装与校验
 
 - **系统要求**：ARM64（`arm64-v8a`）架构，Android 8.0（API 26）及以上（使用独立 UML 需 4 KB 宿主页且 Android 11+）。

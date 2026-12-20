@@ -18,6 +18,8 @@ class PortForwardRuleProjectionTest {
     ) : PortForwardingEngine.Live {
         override fun isRunning() = true
         override fun isApplied(rule: PortForwardingRule) = applied
+        override fun boundAddress(rule: PortForwardingRule) =
+            if (rule.isLanExposed) "192.0.2.5" else rule.bindAddress()
         override fun supportsRule(rule: PortForwardingRule): Boolean {
             if (!supported || PortForwardingRule.isReservedHostPort(rule.hostPort())) return false
             if (!allowUdpAndLan) {
@@ -63,13 +65,19 @@ class PortForwardRuleProjectionTest {
 
         for (candidate in listOf(udpLoopback, lanTcp, lanUdp)) {
             val offline = projectPortForwardRule("fixture", candidate, null)
-            assertEquals("已保存，启动会话后应用", offline.statusLabel)
+            assertEquals(
+                if (candidate.isLanExposed) "已保存，启动后需确认开启" else "已保存，启动会话后应用",
+                offline.statusLabel,
+            )
             assertFalse(offline.enabled || offline.canToggle)
 
             val liveSupported = projectPortForwardRule("fixture", candidate, Engine(applied = true))
             assertEquals("已在当前会话生效", liveSupported.statusLabel)
             assertTrue(liveSupported.enabled && liveSupported.canToggle)
-            assertEquals(candidate.bindAddress(), liveSupported.bindAddress)
+            assertEquals(
+                if (candidate.isLanExposed) "192.0.2.5" else candidate.bindAddress(),
+                liveSupported.bindAddress,
+            )
             assertEquals(candidate.isLanExposed(), liveSupported.lanExposed)
 
             val liveUnsupported = projectPortForwardRule(

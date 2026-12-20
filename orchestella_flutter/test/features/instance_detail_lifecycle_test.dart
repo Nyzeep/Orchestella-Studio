@@ -153,6 +153,24 @@ void main() {
     });
   }
 
+  testWidgets('restart waits for the replacement guest before success', (
+    tester,
+  ) async {
+    final bridge = await open(tester, 'uml');
+    bridge.move(InstanceStatus.running);
+    await tester.pumpAndSettle();
+    await tap(tester, 'detail_restart_btn');
+    expect(find.text('已发送重启请求'), findsOneWidget);
+    expect(find.text('实例已重新启动'), findsNothing);
+    bridge.move(InstanceStatus.preparing);
+    await tester.pumpAndSettle();
+    expect(find.text('实例已重新启动'), findsNothing);
+    bridge.move(InstanceStatus.running);
+    await tester.pumpAndSettle();
+    expect(find.text('实例已重新启动'), findsOneWidget);
+    expect(bridge.openTerminalCalls, isEmpty);
+  });
+
   testWidgets(
     'late reads cannot replace the latest detail or reload it after leaving',
     (tester) async {

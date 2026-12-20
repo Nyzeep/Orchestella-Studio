@@ -138,6 +138,10 @@ public final class PortForwardingPresenter {
                 status = "当前运行时保留的 Guest 端口";
             } else if (!supported) {
                 status = "仅支持 127.0.0.1 或已确认的 0.0.0.0";
+            } else if (rule.isLanExposed()) {
+                String address = applied ? engine.boundAddress(rule) : null;
+                status = address == null ? "已保存，开启前需确认当前网络"
+                        : "当前局域网地址 " + address + ":" + rule.hostPort();
             } else {
                 status = applied ? "已应用到当前会话" : "已保存配置，当前未确认生效";
             }
@@ -203,6 +207,7 @@ public final class PortForwardingPresenter {
             if (attached != null) {
                 attached.clearInputForm();
                 attached.showSuccess(engine != null && engine.isApplied(rule) ? "规则已启用"
+                        : rule.isLanExposed() ? "局域网规则已保存，启动实例后需确认开启"
                         : "规则已保存，将在支持端口转发的会话中应用");
             }
         } catch (IOException | PortConflictException failure) {
@@ -224,7 +229,7 @@ public final class PortForwardingPresenter {
             return;
         }
         updateRule(ruleId, hostText, guestText, previous.protocol(),
-                previous.bindAddress(), previous.isLanExposed(), description);
+                previous.bindAddress(), false, description);
     }
 
     public synchronized void updateRule(
@@ -320,11 +325,13 @@ public final class PortForwardingPresenter {
         try {
             if (enabled) {
                 if (manager.getRule(ruleId).isPresent()) {
-                    manager.applyRule(ruleId, engine);
+                    manager.setListening(ruleId, engine, true);
                 } else {
                     manager.addRule(rule, engine);
                 }
                 disabled.remove(ruleId);
+            } else if (rule.isLanExposed()) {
+                manager.setListening(ruleId, engine, false);
             } else {
                 manager.removeRule(ruleId, engine);
                 disabled.put(ruleId, rule);

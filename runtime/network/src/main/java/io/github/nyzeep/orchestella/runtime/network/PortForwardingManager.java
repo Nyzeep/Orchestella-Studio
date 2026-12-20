@@ -112,8 +112,17 @@ public final class PortForwardingManager {
         }
     }
 
-    /** Applies an already-saved rule on the caller's live session engine under the manager lock. */
+    /** Automatic recovery may replay only loopback rules, including after a concurrent edit. */
     public void applyRule(String ruleId, PortForwardingEngine.Live candidate) throws IOException {
+        synchronized (lock) {
+            PortForwardingRule rule = getRule(ruleId).orElse(null);
+            if (rule == null || !PortForwardingRule.LOOPBACK_ADDRESS.equals(rule.bindAddress())) return;
+            setListening(ruleId, candidate, true);
+        }
+    }
+
+    /** Explicit user action. Serialize toggles with updates and deletion, retaining the saved template. */
+    public void setListening(String ruleId, PortForwardingEngine.Live candidate, boolean enabled) throws IOException {
         Objects.requireNonNull(ruleId, "ruleId");
         Objects.requireNonNull(candidate, "candidate");
         synchronized (lock) {
@@ -124,7 +133,8 @@ public final class PortForwardingManager {
                     () -> new IOException("forwarding rule no longer exists"));
             requireUserEndpoint(rule);
             requireSupported(candidate, rule);
-            candidate.addRule(rule);
+            if (enabled) candidate.addRule(rule);
+            else candidate.removeRule(rule);
         }
     }
 
@@ -148,7 +158,9 @@ public final class PortForwardingManager {
                     commit(updated, () -> candidate.removeRule(replacement));
                 } else {
                     candidate.replaceRule(previous, replacement);
-                    commit(updated, () -> candidate.replaceRule(replacement, previous));
+                    commit(updated, previous.isLanExposed()
+                            ? () -> candidate.removeRule(replacement)
+                            : () -> candidate.replaceRule(replacement, previous));
                 }
             }
             return true;
@@ -180,9 +192,11 @@ public final class PortForwardingManager {
             updated.remove(target);
 
             PortForwardingEngine running = runningEngine(candidate);
-            if (running != null && isApplied(running, target)) {
+            if (running != null && (target.isLanExposed() && canApply(running, target)
+                    || isApplied(running, target))) {
                 running.removeRule(target);
-                commit(updated, () -> running.addRule(target));
+                // A failed file write must never grant network access again after revocation.
+                commit(updated, target.isLanExposed() ? null : () -> running.addRule(target));
             } else {
                 commit(updated, null);
             }
@@ -216,7 +230,8 @@ public final class PortForwardingManager {
             this.engine = engine;
             if (engine != null && engine.isRunning()) {
                 for (PortForwardingRule rule : activeRules) {
-                    if (canApply(engine, rule)) engine.addRule(rule);
+                    // Stored LAN rules are templates. Only an explicit live request can open one.
+                    if (!rule.isLanExposed() && canApply(engine, rule)) engine.addRule(rule);
                 }
             }
         }

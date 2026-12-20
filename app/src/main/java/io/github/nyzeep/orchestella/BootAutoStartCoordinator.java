@@ -88,6 +88,9 @@ public final class BootAutoStartCoordinator {
                 bindings::reconcileOrphanInstances,
                 instance -> {
                     InstanceLaunchCoordinator.LaunchOutcome outcome = coordinator.launch(instance);
+                    if (outcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched launched) {
+                        HeadlessGuestControl.start(launched);
+                    }
                     return outcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched
                             || outcome == InstanceLaunchCoordinator.LaunchOutcome.Attached.INSTANCE;
                 },

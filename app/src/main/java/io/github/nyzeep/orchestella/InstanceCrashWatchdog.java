@@ -773,6 +773,9 @@ public final class InstanceCrashWatchdog {
                 appContext, store, settings, () -> null);
         InstanceLaunchCoordinator coordinator = bindings.coordinator(new HeadlessWatchdogLaunchUi());
         InstanceLaunchCoordinator.LaunchOutcome outcome = coordinator.launch(instance);
+        if (outcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched launched) {
+            HeadlessGuestControl.start(launched);
+        }
         return outcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Launched
                 || outcome == InstanceLaunchCoordinator.LaunchOutcome.Attached.INSTANCE;
     }
@@ -804,7 +807,9 @@ public final class InstanceCrashWatchdog {
                 if (ExecutionSessionRegistry.get(instanceId) != session ||
                         ExecutionSessionRegistry.stopIntent(instanceId, session)
                                 != PersistentTerminalSessionPool.StopIntent.NONE) return true;
-                if (engine.supportsRule(rule) && !engine.isApplied(rule)) {
+                // A reboot never carries the user's current-network grant across sessions.
+                // applyRule checks the scope again under the manager lock after concurrent edits.
+                if (!rule.isLanExposed() && engine.supportsRule(rule) && !engine.isApplied(rule)) {
                     try {
                         manager.applyRule(rule.id(), engine);
                     } catch (IOException ignored) {

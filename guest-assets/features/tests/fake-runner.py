@@ -262,6 +262,14 @@ elif command == "docker":
             "SecurityOptions": sec_opts,
             "DefaultRuntime": "runc",
         }))
+    elif sub == "image":
+        if args[2] == "inspect" and fixture.get("docker_pull_error"):
+            sys.exit(1)
+        if args[2] == "import":
+            print(fixture.get("docker_import_result", "sha256:" + "b" * 64))
+    elif sub == "pull" and fixture.get("docker_pull_error"):
+        print(fixture["docker_pull_error"])
+        sys.exit(1)
     elif sub == "volume":
         op = args[2] if len(args) > 2 else ""
         vol = args[-1]
@@ -275,6 +283,8 @@ elif command == "docker":
             fixture.get("docker_volumes", {}).pop(vol, None)
             store(root / "fixture.json", fixture)
     elif sub == "run":
+        if fixture.get("docker_warning"):
+            print("WARNING: synthetic CLI diagnostic", file=sys.stderr)
         if "--publish" in args:
             if fixture.get("docker_port_fail"):
                 print("synthetic docker port failed")
@@ -311,7 +321,7 @@ elif command == "docker":
             print("ORCHESTELLA_CONTAINER_DNS=verified")
             print("docker-net-tls-ok")
         else:
-            print("memory_max=67108864 pids_max=32")
+            print(fixture.get("docker_limits", "67108864\n32"))
     elif sub == "rm":
         name = args[-1]
         pid = fixture.get("docker_containers", {}).pop(name, None)
