@@ -65,9 +65,55 @@ def exercise(runtime, env, command, recover):
             assert not any(scenes)
 
 
+def desktop_app(runtime, env, app, client):
+    """Run the actual zipapp, substituting only the test client's Vulkan host."""
+    directory = runtime / "orchestella"
+    path = directory / "orchestella-layers.sock"
+    done = runtime / "rpc-recovered"
+    done.unlink()
+    # The client brings its own in-process loopback fixture and never reads a real token.
+    marker = runtime / "mock-ready"
+    marker.touch(mode=0o600)
+    env = dict(env, ORCHESTELLA_VK_TOKEN_FILE=str(marker))
+    cli = [sys.executable, "-IB", str(app.resolve())]
+
+    def invoke(*args, success=True):
+        result = subprocess.run([*cli, *args], cwd=runtime, env=env, timeout=6, capture_output=True)
+        assert (result.returncode == 0) == success
+
+    def attach(stack):
+        relay = stack.enter_context(socket.socket(socket.AF_UNIX))
+        relay.settimeout(6)
+        relay.connect(str(path))
+        stream = stack.enter_context(relay.makefile("r"))
+        assert json.loads(stream.readline())["layers"] == []
+        return json.loads(stream.readline())["layers"][0]["surface_id"]
+
+    invoke("--check")
+    with contextlib.ExitStack() as stack:
+        child = subprocess.Popen([*cli, str(client.resolve())], cwd=runtime, env=env)
+        stack.callback(stop, child)
+        wait_for(path, child)
+        invoke("--shm", "/bin/true", success=False)  # cannot replace the session
+        with contextlib.ExitStack() as first:
+            sid = attach(first)
+            time.sleep(.4)
+        time.sleep(.6)
+        assert attach(stack) != sid
+        wait_for(done, child)
+        invoke("--stop")
+        assert child.wait(timeout=5) == 0
+        assert not path.exists() and not (directory / "wl-vk-stop.sock").exists()
+        assert not list(directory.glob("wl-vk-*"))
+    invoke("--stop", success=False)
+    invoke("--shm", "/bin/true")
+    print("WAYLAND_APP_OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client", type=Path, help="test_qa_wayland executable")
+    parser.add_argument("--app", type=Path, help="also exercise the installable wl-vk zipapp")
     parser.add_argument("--lavapipe", type=Path, help="also run unmodified vkcube-wayland on this CPU ICD")
     args = parser.parse_args()
     if os.geteuid() == 0:
@@ -87,6 +133,8 @@ def main():
             cpu = dict(env, VK_DRIVER_FILES=str(args.lavapipe.resolve()))
             exercise(runtime, cpu, ["vkcube-wayland", "--width", "1280", "--height", "720", "--c", "24"], False)
         exercise(runtime, env, [str(args.client.resolve())], True)
+        if args.app:
+            desktop_app(runtime, env, args.app, args.client)
         print("WAYLAND_SESSION_OK")
 
 

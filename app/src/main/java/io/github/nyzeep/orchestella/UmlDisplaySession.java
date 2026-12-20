@@ -58,6 +58,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private volatile UmlShmDisplayChannel.LayersClient activeLayersClient;
     private volatile Thread layersConnectThread;
     private volatile long layersGeneration;
+    private boolean layersPaused;
     private volatile HostCompositorBridge hostCompositorBridge;
     private volatile FrameData latestFrame;
     private volatile long shmDimensions;
@@ -721,11 +722,35 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         return hostCompositorBridge;
     }
 
+    /** Only the optional metadata stream changes. Call off the UI thread, since
+     * closing a reader may join it. Preserve a user's pause across display refresh. */
+    boolean setWindowComposition(boolean enabled) {
+        UmlShmDisplayChannel.LayersClient previous;
+        synchronized (this) {
+            if (closed) return false;
+            if (enabled) {
+                if (!isShmActive() || hostCompositorBridge == null) return false;
+                layersPaused = false;
+                connectLayersClientIfEligibleLocked();
+                return activeLayersClient != null;
+            }
+            layersPaused = true;
+            previous = detachLayersLocked(hostCompositorBridge);
+        }
+        if (previous != null) previous.close();
+        return true;
+    }
+
+    boolean hasSceneStream() {
+        return !closed && layersConnectThread == null && activeLayersClient != null;
+    }
+
     /** A late producer can join without dropping the SHM stream or resetting GPU diagnostics. */
     void reconnectSceneLayers() {
         UmlShmDisplayChannel.LayersClient previous;
         synchronized (this) {
             if (closed || !isConnected() || hostCompositorBridge == null) return;
+            layersPaused = false;
             previous = detachLayersLocked(hostCompositorBridge);
         }
         if (previous != null) previous.close();
@@ -787,7 +812,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     private void connectLayersClientIfEligibleLocked() {
-        if (closed || activeLayersClient != null || layersConnectThread != null
+        if (closed || layersPaused || activeLayersClient != null || layersConnectThread != null
                 || hostCompositorBridge == null
                 || layersConnector == null || layersToken == null) {
             return;

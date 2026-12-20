@@ -124,7 +124,7 @@ adb shell run-as "$qa" rm -f cache/gfx-wayland-scene
 
 交换链通过本次启动私有的 Unix socketpair 提供表面编号和尺寸。两端核对进程与用户，启动器还核对 Wayland 连接 inode、表面对象 ID、首个缓冲区的提交和销毁事件。这样可以区分同尺寸配置后重建的交换链。只有已匹配的图层会经原有的 `LAYERS 1` 中继发给宿主。图层的默认透明度为零，元数据掉线后不会自动铺满桌面。激活状态丢失、窗口关闭、第二角色、尺寸不符或数据通道失效时撤销授权。ICD 在下一次提交时检查授权，超时上限 750 ms，已直呈的交换链降回 SHM。Wayland 连接本身断开仍可能导致应用退出。
 
-从仓库根目录运行下列 Bash 命令。沿用 §3.4 的隔离 QA 环境、专用实例和 `INSTANCE_ID`。Guest 须有 `python3`、`gzip`、`foot`，以及 `vkcube-wayland` 或支持 `--wsi wayland` 的 `vkcube`。启动器与测试 ICD 必须来自同一次构建。仅本次运行使用临时 ICD 配置，已安装的 ICD 保持原样。
+从仓库根目录运行下列 Bash 命令。沿用 §3.4 的匹配 W04 隔离 QA 主包、测试包和 `INSTANCE_ID`。新阶段 `host_composite_recovery` 与 `host_composite_app` 只接收已正常关机、开启 GPU 且已安装桌面的专用 Debian UML 实例，不自动调整内存、换源、安装桌面、覆盖实例脚本或开启剪贴板同步。实例须已有支持 `ORCHESTELLA/LAYERS 1` 的 display-relay.py，能启动 SHM 桌面及宿主 GPU 服务。Guest 须有 `python3`、`gzip`、`foot`，以及 `vkcube-wayland` 或支持 `--wsi wayland` 的 `vkcube`。启动器与测试 ICD 必须来自同一次构建。仅本次运行使用临时 ICD 配置，已安装的 ICD 保持原样。
 
 ```bash
 set -euo pipefail
@@ -174,6 +174,36 @@ cc -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -DORCHESTELLA_QA_WINDOW \
     -lwayland-client -pthread -ldl -o "$out/test_qa_wayland"
 timeout -k 5 50 python3 -B tools/device-validation/check_gfx_wayland_session.py "$out/test_qa_wayland"
 ```
+
+### 3.6 W04 桌面用户入口
+
+完成 §3.5 的构建后，`build/wayland2/r3/wl-vk` 可独立部署。它只需要 Python 标准库、现有的 Wayland 桌面、Vulkan 加载器和 `wlr-randr`。追加 `--app "$out/wl-vk"` 到 §3.5.1 的主机测试，可检查应用先启动、稍后接入、切回桌面合成、重新接入、重复启动保护和退出清理。主机测试客户端直接使用本地编译的 ICD，包内 ARM64 驱动留给真机验证。
+
+以下步骤仅供真机总验收会话执行。使用匹配的新 W04 主包和测试包，在专用实例上运行。先确认 §3.5 停机成功。此项会在测试成功后把一个可执行文件装到普通桌面用户的 `~/wl-vk`。已有同名文件只接受相同摘要，不跟随符号链接。需要更新时，先由该用户自行保留或移走原文件。卸载仅需删除自己安装的 `~/wl-vk`。
+
+```bash
+set -euo pipefail
+qa=io.github.nyzeep.orchestella.qa.w04
+out=build/wayland2/r3
+(
+  trap 'adb shell run-as "$qa" rm -f cache/gfx-window-app.pyz' EXIT
+  adb exec-in run-as "$qa" dd of=cache/gfx-window-app.pyz bs=65536 < "$out/wl-vk"
+  adb shell am instrument -w -r -e phase host_composite_app \
+      -e instance_id "${INSTANCE_ID:?set the QA desktop instance ID}" \
+      -e run_token "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" \
+      -e window_app_sha256 "$(sha256sum "$out/wl-vk" | cut -d' ' -f1)" \
+      "$qa.test/io.github.nyzeep.orchestella.W04GpuBlenderAcceptanceProbe"
+)
+```
+
+核对本轮运行标识、`status=ok`、`installed=true`、初次和重连后的 `pixel_changes` 与 `resumed_pixel_changes` 均至少 2、`final_layers=0`、`ahb_errors=0`、`stop.stopped=true`、`stop.forced=false`、`gpu_residual_process_count=0`。该阶段使用与工具栏相同的接入和断开逻辑，读取屏幕变化只用于验收。还需手动确认以下体验。
+
+1. 重新启动该 UML 实例，在 Guest 功能中选择「启用并打开 QA 桌面」或「打开桌面」。保留「UML 共享内存低延迟呈现」。在桌面里的 **foot** 运行 `~/wl-vk --check`，然后输入 `~/wl-vk`。也能用 `~/wl-vk -- 程序名 参数` 启动其他单进程 Wayland 客户端，参数按原样传递。程序本身须支持原生 Wayland 与该 ICD 实现的 Vulkan 功能。
+2. 首先可以在桌面合成路径操作应用。展开 Android 控制条，横向滑动找到「全屏 Vulkan」，选择「接入当前应用」。只有收到新合成帧才会提示已呈现。试用虚拟左右键、空格暂停和继续。切换到其他窗口再回来，验证全屏恢复。
+3. 选择「切回桌面合成」后确认应用仍能操作。再次接入，无需重启客户端。立方体用虚拟 Esc 退出。其他程序优先正常退出，必要时在同用户的另一个桌面终端运行 `~/wl-vk --stop`，该命令只请求启动器结束自己的子进程，未保存的工作会丢失。
+4. `~/wl-vk --shm -- 程序名 参数` 绕过图层通道并沿用现有驱动。无法确认单屏、常规方向、缩放 1、有效输出尺寸或 GPU 凭据时也使用此路径。应用启动失败不会自动重跑用户命令。
+
+启动器只为本次应用在私有运行目录展开匹配的 ICD，并使用 [Vulkan Loader 的驱动覆盖变量](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md#overriding-the-default-driver-discovery)。不修改桌面配置、普通系统 ICD、发布包或终端。合成授权有时限，静止画面不会不断积压续期。恢复呈现时若已过期，将用新的表面编号再次申请。多屏、非等比缩放、复杂窗口角色和无法判断遮挡的场景请使用桌面合成。
 
 ## 四、物理真机成对 A/B 签收实验方案（Paired A/B Sign-Off Protocol）
 

@@ -105,8 +105,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     private static final Set<String> VALID_PHASES = Set.of(
             "all", "driver_truth", "paired_bench", "blender", "stress_fault",
             "host_present", "host_composite_ab", "host_composite_soak", "host_composite_scene",
-            "host_composite_window",
-            "host_composite_recovery");
+            "host_composite_window", "host_composite_recovery", "host_composite_app");
 
     private static final String[] UML_PROC_MARKERS = {
         "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt"
@@ -242,7 +241,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         try {
             wakeAndUnlock();
             settings.setTerminalKeepScreenOn(true);
-            settings.setDesktopClipboardSyncEnabled(true);
+            if (!usesPreparedWaylandInstance()) settings.setDesktopClipboardSyncEnabled(true);
 
             boolean runAll = "all".equals(phase);
             if (hostCompositePhase) {
@@ -267,6 +266,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 results.put(phase, runHostCompositeScene());
             } else if ("host_composite_window".equals(phase) || "host_composite_recovery".equals(phase)) {
                 results.put(phase, runHostCompositeWindow("host_composite_recovery".equals(phase)));
+            } else if ("host_composite_app".equals(phase)) {
+                results.put(phase, runWaylandApp());
             } else if ("host_composite_ab".equals(phase)) {
                 runHostCompositeAb(results, payload);
             } else if ("host_composite_soak".equals(phase)) {
@@ -328,13 +329,20 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     // ------------------------------------------------------------------ 2. Instance Prep & Boot
 
+    private boolean usesPreparedWaylandInstance() {
+        return "host_composite_app".equals(phase) || "host_composite_recovery".equals(phase);
+    }
+
     private JSONObject ensureDesktopReady(boolean requireGpuEnabled) throws Exception {
         stage = "ensure_instance";
         long bootStartMs = SystemClock.elapsedRealtime();
         Path filesDir = target.getFilesDir().toPath();
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(filesDir.resolve("instances"));
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
-        InstanceLifecycle.Instance instance = findOrCreateDebianDesktopInstance(store, controller, filesDir);
+        boolean preparedOnly = usesPreparedWaylandInstance();
+        if (preparedOnly) require(!requestedInstanceId.isEmpty() && !skipStop, "app_explicit_instance");
+        InstanceLifecycle.Instance instance = preparedOnly ? store.load(requestedInstanceId)
+                : findOrCreateDebianDesktopInstance(store, controller, filesDir);
         instanceId = instance.id();
 
         VmHardwareConfig currentHw = instance.hardwareConfig();
@@ -344,6 +352,12 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         boolean needsGpuToggle = gpuBefore != requireGpuEnabled;
 
         ExecutionSession existing = ExecutionSessionRegistry.get(instanceId);
+        if (preparedOnly) {
+            require(existing == null && instance.state() == InstanceLifecycle.State.STOPPED
+                    && instance.executionIdentity().strategy().strategy()
+                            == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                    && "debian".equals(instance.distro().id()) && gpuBefore, "app_requires_stopped_gpu_uml");
+        }
         if (existing != null && (needsRamUpgrade || needsGpuToggle)) {
             if (existing instanceof UmlInstanceLauncher.Session uml) {
                 session = uml;
@@ -365,7 +379,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             }
         }
         boolean hardwareUpdated = false;
-        if (existing == null && (currentHw.ramMegabytes() < MIN_BLENDER_RAM_MB
+        if (!preparedOnly && existing == null && (currentHw.ramMegabytes() < MIN_BLENDER_RAM_MB
                 || currentHw.gpuAccelerationEnabled() != requireGpuEnabled)) {
             VmHardwareConfig upgraded = currentHw
                     .withRamMegabytes(Math.max(MIN_BLENDER_RAM_MB, currentHw.ramMegabytes()))
@@ -418,19 +432,21 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         await(() -> holder.getScreenModel().hasObservedShellPrompt(), BOOT_TIMEOUT_MS, "shell_prompt");
         guestShell = new W04GuestShell(holder, runToken);
 
-        configureOfficialSignedDebianMirror();
-
-        // Clear stale interrupted bootstrap state if no bootstrap worker is alive.
-        guestShell.run(
-                "if [ -f /var/lib/orchestella/features/bootstrap-desktop-labwc.json ] && [ ! -f /var/lib/orchestella/features/desktop-labwc.json ]; then "
-                        + "pid=$(cat /var/lib/orchestella/features/python-bootstrap.lock/pid 2>/dev/null || echo 0); "
-                        + "if [ \"$pid\" -le 0 ] 2>/dev/null || ! kill -0 \"$pid\" 2>/dev/null; then "
-                        + "rm -rf /var/lib/orchestella/features/python-bootstrap.lock /var/lib/orchestella/features/bootstrap-desktop-labwc.json; "
-                        + "fi; fi",
-                10_000L);
-
-        int syncedGuestScripts = syncPackagedGuestFeatureBundleIfStale();
-        boolean syncedGraphicsScript = syncPackagedGraphicsProfileIfStale();
+        int syncedGuestScripts = 0;
+        boolean syncedGraphicsScript = false;
+        if (!preparedOnly) {
+            configureOfficialSignedDebianMirror();
+            // Clear stale interrupted bootstrap state if no bootstrap worker is alive.
+            guestShell.run(
+                    "if [ -f /var/lib/orchestella/features/bootstrap-desktop-labwc.json ] && [ ! -f /var/lib/orchestella/features/desktop-labwc.json ]; then "
+                            + "pid=$(cat /var/lib/orchestella/features/python-bootstrap.lock/pid 2>/dev/null || echo 0); "
+                            + "if [ \"$pid\" -le 0 ] 2>/dev/null || ! kill -0 \"$pid\" 2>/dev/null; then "
+                            + "rm -rf /var/lib/orchestella/features/python-bootstrap.lock /var/lib/orchestella/features/bootstrap-desktop-labwc.json; "
+                            + "fi; fi",
+                    10_000L);
+            syncedGuestScripts = syncPackagedGuestFeatureBundleIfStale();
+            syncedGraphicsScript = syncPackagedGraphicsProfileIfStale();
+        }
         Log.i(TAG, "guest_sync updated_files=" + syncedGuestScripts
                 + " graphics_script_updated=" + syncedGraphicsScript);
 
@@ -444,6 +460,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         if (!wasAlreadyInstalled || "planned".equals(statusJson.optString("state"))
                 || "failed".equals(statusJson.optString("state"))
                 || "cancelled".equals(statusJson.optString("state"))) {
+            require(!preparedOnly, "app_requires_installed_desktop");
             stage = "desktop_feature_install";
             guestShell.run("DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true", 120_000L);
             long installStart = SystemClock.elapsedRealtime();
@@ -899,12 +916,102 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     private void stageWindowArtifact(String dir, String name) throws Exception {
         String digest = arguments.getString("window_" + name + "_sha256", "");
-        Path cache = target.getCacheDir().toPath().resolve("gfx-window-" + name + ".gz");
+        Path cache = target.getCacheDir().toPath().resolve(
+                "app".equals(name) ? "gfx-window-app.pyz" : "gfx-window-" + name + ".gz");
         require(digest.matches("[0-9a-f]{64}") && Files.isRegularFile(cache)
                 && !Files.isSymbolicLink(cache) && Files.size(cache) <= 131072, "window_" + name);
         byte[] bytes = Files.readAllBytes(cache);
         require(W04ProcSampler.sha256Hex(bytes).equals(digest), "window_digest_" + name);
-        stageGuestBinaryFile(dir + "/" + name + ".gz", bytes, "0644", digest);
+        stageGuestBinaryFile(dir + "/" + ("app".equals(name) ? "wl-vk" : name + ".gz"), bytes, "0644", digest,
+                dir + "/stage.b64");
+    }
+
+    /** Opt-in only. Exercise the exact zipapp as the desktop user before installing
+     * it in that user's home. Never replace a different file, system ICD or profile. */
+    private JSONObject runWaylandApp() throws Exception {
+        stage = "app_preflight";
+        long daemon = session.getGpuDaemonPid();
+        HostCompositorBridge bridge = session.hostCompositorBridge();
+        require(daemon > 0 && bridge != null && bridge.isSocketListening(), "app_gpu");
+        require(session.displayChannel() instanceof UmlDisplaySession, "app_display");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && !display.wasShmFallbackTriggered(), "app_requires_shm");
+        DesktopActivity owner = activities.desktop;
+        WaylandSurfaceView view = owner.surfaceControllerForQa().view();
+        ViewportAspectCalculator.ViewportMapping mapping = onUi(() ->
+                view.getController().getRenderer().presentedViewport(view.getWidth(), view.getHeight()));
+        require(mapping != null, "app_viewport");
+        String dir = "/run/orchestella/w04-window-" + runToken;
+        String file = dir + "/wl-vk";
+        String exe = "python3 -IB " + file;
+        String socket = "$XDG_RUNTIME_DIR/orchestella/orchestella-layers.sock";
+        String stop = "$XDG_RUNTIME_DIR/orchestella/wl-vk-stop.sock";
+        String hash = arguments.getString("window_app_sha256", "");
+        require(hash.matches("[0-9a-f]{64}"), "app_digest");
+        W04GuestShell.CommandResult prepared = guestShell.run(
+                "grep -q 'ORCHESTELLA/LAYERS 1' /usr/local/lib/orchestella/display-relay.py "
+                        + "&& command -v wlr-randr && command -v python3 && command -v timeout "
+                        + "&& (command -v vkcube-wayland || command -v vkcube) && mkdir -m 0755 " + dir, 5000);
+        require(prepared.completed() && prepared.exitCode() == 0, "app_dependencies");
+        boolean launched = false;
+        try {
+            stage = "app_stage";
+            stageWindowArtifact(dir, "app");
+            HostCompositorBridge.Stats before = bridge.getStats();
+            require(before.activeLayers() == 0 && display.setWindowComposition(false), "app_existing_scene");
+            stage = "app_start";
+            W04GuestShell.CommandResult started = guestShell.run(W04GuestShell.asDesktopUser(
+                    "umask 077; unset DISPLAY WAYLAND_SOCKET; test ! -e " + socket + " && test ! -e " + stop
+                            + " && " + exe + " --check || exit 1; "
+                            + "setsid -f timeout -k 3 75 " + exe + " </dev/null >/dev/null 2>&1; "
+                            + "i=0; while [ $i -lt 100 ]; do test -S " + socket + " && exit 0; "
+                            + "i=$((i+1)); sleep .1; done; exit 1"), 16_000);
+            require(started.completed() && started.exitCode() == 0, "app_start");
+            launched = true;
+            stage = "app_attach";
+            require(display.setWindowComposition(true), "app_connect");
+            int changes = new W04WindowSamples(view, mapping).observe(bridge, before.compositeFrames());
+            require(changes >= 2 && bridge.getStats().activeLayers() == 1, "app_motion");
+            stage = "app_detach";
+            require(display.setWindowComposition(false), "app_disconnect");
+            await(() -> bridge.getStats().activeLayers() == 0, 4000, "app_stale_layer");
+            long received = display.totalReceivedFrames();
+            long paused = bridge.getStats().compositeFrames();
+            await(() -> display.totalReceivedFrames() >= received + 3, 6000, "app_desktop_stalled");
+            require(bridge.getStats().compositeFrames() == paused, "app_not_paused");
+            stage = "app_reattach";
+            require(display.setWindowComposition(true), "app_reconnect");
+            int resumed = new W04WindowSamples(view, mapping).observe(bridge, paused);
+            require(resumed >= 2 && bridge.getStats().activeLayers() == 1, "app_reconnect_motion");
+            stage = "app_exit";
+            W04GuestShell.CommandResult exited = guestShell.run(W04GuestShell.asDesktopUser(
+                    exe + " --stop || exit 1; i=0; while [ $i -lt 50 ]; do test ! -e " + socket
+                            + " && test ! -e " + stop + " && exit 0; i=$((i+1)); sleep .1; done; exit 1"), 10_000);
+            require(exited.completed() && exited.exitCode() == 0, "app_stop");
+            launched = false;
+            await(() -> !display.hasSceneStream() && bridge.getStats().activeLayers() == 0, 4000, "app_exit_layers");
+            HostCompositorBridge.Stats finished = bridge.getStats();
+            require(finished.ahbErrors() == before.ahbErrors() && finished.ahbCacheHits() > before.ahbCacheHits()
+                    && session.getGpuDaemonPid() == daemon && activities.desktop == owner && !activities.desktopPaused
+                    && session.hostCompositorBridge() == bridge && display.isShmActive()
+                    && !display.wasShmFallbackTriggered(), "app_generation");
+            stage = "app_install";
+            W04GuestShell.CommandResult installed = guestShell.run(W04GuestShell.asDesktopUser(
+                    "umask 077; cd \"$HOME\" || exit 1; test ! -L wl-vk || exit 1; "
+                            + "if [ ! -e wl-vk ]; then tmp=$(mktemp .wl-vk.XXXXXXXX) || exit 1; "
+                            + "trap 'rm -f \"$tmp\"' EXIT; cp " + file + " \"$tmp\" && chmod 0700 \"$tmp\" "
+                            + "&& ln -T \"$tmp\" wl-vk || exit 1; fi; "
+                            + "test -f wl-vk && test -x wl-vk && test \"$(sha256sum wl-vk | cut -d' ' -f1)\" = "
+                            + hash + " && ./wl-vk --check"), 8000);
+            require(installed.completed() && installed.exitCode() == 0, "app_install_conflict_or_unavailable");
+            return new JSONObject().put("installed", true).put("pixel_changes", changes)
+                    .put("resumed_pixel_changes", resumed).put("final_layers", finished.activeLayers())
+                    .put("composite_frames", finished.compositeFrames() - before.compositeFrames())
+                    .put("ahb_errors", finished.ahbErrors() - before.ahbErrors());
+        } finally {
+            if (launched) guestShell.run(W04GuestShell.asDesktopUser(exe + " --stop"), 5000);
+            guestShell.run("rm -f " + file + " " + file + ".next " + dir + "/stage.b64; rmdir " + dir, 5000);
+        }
     }
 
     /** One unmodified application. labwc supplies the fullscreen configure and focus changes.
@@ -1041,7 +1148,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                     .put("ahb_errors", finished.ahbErrors() - before.ahbErrors());
         } finally {
             bridge.clearSceneLayers();
-            guestShell.run("rm -f " + dir + "/icd.gz " + dir + "/launcher.gz " + dir + "/icd.so "
+            guestShell.run("rm -f " + dir + "/stage.b64 " + dir + "/icd.gz.next " + dir + "/launcher.gz.next "
+                    + dir + "/icd.gz " + dir + "/launcher.gz " + dir + "/icd.so "
                     + dir + "/window.py " + dir + "/icd.json; rmdir " + dir + "; "
                     + W04GuestShell.asDesktopUser("rm -f " + output + " " + ack), 5000);
         }
@@ -2823,26 +2931,32 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     private void stageGuestBinaryFile(String destPath, byte[] bytes, String modeOctal, String expectedSha)
             throws Exception {
+        stageGuestBinaryFile(destPath, bytes, modeOctal, expectedSha, "/tmp/.w0409_stage.b64");
+    }
+
+    private void stageGuestBinaryFile(String destPath, byte[] bytes, String modeOctal, String expectedSha,
+            String stagingPath) throws Exception {
+        String staging = W04GuestShell.shellQuote(stagingPath);
         String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
         String parentDir = destPath.substring(0, Math.max(1, destPath.lastIndexOf('/')));
         W04GuestShell.CommandResult initTmp = guestShell.run(
                 "mkdir -p " + W04GuestShell.shellQuote(parentDir)
-                        + " && rm -f /tmp/.w0409_stage.b64 && : > /tmp/.w0409_stage.b64",
+                        + " && rm -f " + staging + " && : > " + staging,
                 10_000L);
         require(initTmp.completed() && initTmp.exitCode() == 0, "stage_init_failed");
         final int chunkSize = 1500;
         for (int off = 0; off < b64.length(); off += chunkSize) {
             String chunk = b64.substring(off, Math.min(b64.length(), off + chunkSize));
             W04GuestShell.CommandResult appendRes = guestShell.run(
-                    "printf '%s' '" + chunk + "' >> /tmp/.w0409_stage.b64", 10_000L);
+                    "printf '%s' '" + chunk + "' >> " + staging, 10_000L);
             require(appendRes.completed() && appendRes.exitCode() == 0, "stage_chunk_failed");
         }
         String next = destPath + ".next";
         W04GuestShell.CommandResult installRes = guestShell.run(
-                "base64 -d /tmp/.w0409_stage.b64 > " + W04GuestShell.shellQuote(next)
+                "base64 -d " + staging + " > " + W04GuestShell.shellQuote(next)
                         + " && chmod " + modeOctal + " " + W04GuestShell.shellQuote(next)
                         + " && mv -f " + W04GuestShell.shellQuote(next) + " " + W04GuestShell.shellQuote(destPath)
-                        + " && rm -f /tmp/.w0409_stage.b64"
+                        + " && rm -f " + staging
                         + " && sha256sum " + W04GuestShell.shellQuote(destPath) + " | awk '{print $1}'",
                 15_000L);
         require(installRes.completed() && installRes.exitCode() == 0, "stage_install_failed");

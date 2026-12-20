@@ -10,9 +10,11 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gfx_wayland_window as launch  # noqa: E402
+import gfx_wayland_app as app  # noqa: E402
 
 
 def words(*values):
@@ -49,6 +51,49 @@ def mapped():
     win.request(7, 1, words(12, 0, 0))
     win.request(7, 6, b"")
     return win
+
+
+class AppTests(unittest.TestCase):
+    output = """HEADLESS-1 "Desktop"
+  Enabled: yes
+  Modes:
+    640x480 px, 60.000000 Hz
+    1280x720 px (preferred, current)
+  Position: 0,0
+  Transform: normal
+  Scale: 1.000000
+"""
+
+    def test_output_requires_one_unscaled_verified_mode(self):
+        self.assertEqual((1280, 720), app.output_size(self.output))
+        for description in (self.output * 2, self.output.replace("1.000000", "1.250000"),
+                            self.output.replace("normal", "90"), self.output.replace("1280", "4097"),
+                            self.output.replace("current", "available"), self.output.replace("yes", "no")):
+            self.assertIsNone(app.output_size(description))
+
+    def test_wayland_only_and_explicit_gpu_disable(self):
+        env = {"DISPLAY": "ignored", "WAYLAND_SOCKET": "42", "ORCHESTELLA_VK_TOKEN": "unused",
+               "ORCHESTELLA_QA_WINDOW_FD": "44", "QT_QPA_PLATFORM": "auto"}
+        app.prepare_environment(env)
+        for key in ("DISPLAY", "WAYLAND_SOCKET", "ORCHESTELLA_VK_TOKEN", "ORCHESTELLA_QA_WINDOW_FD"):
+            self.assertNotIn(key, env)
+        for key in ("QT_QPA_PLATFORM", "SDL_VIDEODRIVER", "GDK_BACKEND", "XDG_SESSION_TYPE"):
+            self.assertEqual("wayland", env[key])
+        self.assertEqual("0", env["ORCHESTELLA_VK_HOST_COMPOSITE"])
+        with patch.object(Path, "read_bytes", return_value=b"console=tty0"), \
+                patch.object(os.path, "isfile", return_value=True), patch.object(os, "access", return_value=True):
+            self.assertTrue(app.enabled(env))
+            self.assertFalse(app.enabled(dict(env, ORCHESTELLA_GPU_DISABLED="1")))
+            self.assertFalse(app.enabled(dict(env, ORCHESTELLA_GPU_HARDWARE_ACCELERATED="0")))
+            with patch.object(Path, "read_bytes", return_value=b"console=tty0 nomodeset"):
+                self.assertFalse(app.enabled(env))
+
+    def test_native_cube_selection(self):
+        with patch.object(app.shutil, "which", side_effect=lambda name: name == "vkcube"):
+            self.assertEqual(["vkcube", "--wsi", "wayland", "--width", "800", "--height", "600"],
+                             app.cube((800, 600)))
+        with patch.object(app.shutil, "which", return_value="found"):
+            self.assertEqual(["vkcube-wayland"], app.cube(None))
 
 
 class StateTests(unittest.TestCase):
@@ -236,6 +281,40 @@ class LocalSocketTests(unittest.TestCase):
         self.win.request(7, 1, words(12, 0, 0))
         self.win.request(7, 6, b"")
         self.assertEqual(2, self.win.frames)
+
+    def test_interactive_relay_disconnect_hides_without_destroying_control(self):
+        self.start()
+        self.relay.close()
+        self.overlay.update(self.win, self.pid, [self.layers], 11, listener=object())
+        self.assertFalse(self.overlay.direct)
+        self.assertIsNone(self.overlay.layers)
+        self.assertFalse(self.overlay.closed)
+        self.assertEqual((self.sid, 0), struct.unpack("=QQ", self.icd.recv(16)))
+        self.icd.send(self.offer(sid=self.sid + 1))
+        self.overlay.update(self.win, self.pid, [self.control], 12, listener=object())
+        self.assertFalse(self.overlay.direct)
+
+    def test_stop_socket_rejects_unknown_message_and_preserves_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stop")
+            with contextlib.ExitStack() as stack:
+                control = app.StopControl(stack, path)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(path)
+                    client.sendall(b"INVALID\n")
+                    self.assertFalse(control.requested())
+                os.unlink(path)
+                Path(path).touch(mode=0o600)
+            self.assertTrue(Path(path).is_file())
+
+    def test_idle_window_does_not_fill_the_driver_queue(self):
+        self.start()
+        for n in range(1, 33):
+            self.overlay.update(self.win, self.pid, [], 10 + n)
+        self.assertFalse(launch.select.select([self.icd], [], [], 0)[0])
+        self.win.request(7, 6, b"")
+        self.overlay.update(self.win, self.pid, [], 44)
+        self.assertEqual(self.sid, struct.unpack("=QQ", self.icd.recv(16))[0])
 
     def test_fragmented_rights_and_invalid_metadata(self):
         pipe = launch.Pipe(self.win.event, self.win.revoke)
