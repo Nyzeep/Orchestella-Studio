@@ -176,7 +176,7 @@ internal class CompatTerminalPane(
         if (script.text != label) script.text = label
         script.contentDescription = "$label，长按打开轻量终端菜单"
         script.isEnabled = !model.busy
-        terminal.setCursorEnabled(model.ready)
+        if (terminal.isCursorEnabled != model.ready) terminal.setCursorEnabled(model.ready)
         if (initialFocus && model.ready) {
             initialFocus = false
             terminal.post { if (isAttachedToWindow) terminal.requestTerminalFocus() }

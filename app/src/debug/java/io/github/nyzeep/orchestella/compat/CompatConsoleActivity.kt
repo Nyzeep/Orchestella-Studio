@@ -168,7 +168,9 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 if (saved) lastLoaded = draft
                 if (command == null) buffer.connected() else {
                     if (write != null && !saved) buffer.notice("脚本保存失败，未执行。")
-                    buffer.finish(result)
+                    buffer.finish(if (command.trim() == "help" && result.exitCode == 0) {
+                        result.copy(output = result.output + "\nedit 编辑 Lua 脚本 · clear 清屏 · exit 关闭会话")
+                    } else result)
                     lastCommand = result
                 }
             } catch (_: IOException) {

@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.compat
 
 import io.github.nyzeep.orchestella.terminal.TerminalGraphemeLayout
 import io.github.nyzeep.orchestella.terminal.TerminalScreenModel
+import java.util.Base64
 
 /** The shared screen owns scrollback and OSC 133 command blocks, including across rotation. */
 internal class CompatTerminalBuffer {
@@ -9,6 +10,7 @@ internal class CompatTerminalBuffer {
     private var cwd = "/home"
 
     fun connected() {
+        cwd = "/home"
         screen.append("\u001b[5 q轻量 Linux · ARM64\r\n输入 help 查看命令\r\n\r\n")
     }
 
@@ -61,8 +63,11 @@ internal class CompatTerminalBuffer {
     }
 
     fun begin(command: String) {
+        // The native renderer uses the submitted text for the command rail,
+        // jump targets and copy-output action, not the echo in the active row.
+        val encoded = Base64.getEncoder().encodeToString(command.toByteArray(Charsets.UTF_8))
         screen.append(ERASE + "\u001b]133;A;orchestella=1\u0007" + prompt(false) +
-            "\u001b]133;B\u0007" + plain(command) + "\r\n\u001b]133;C\u0007")
+            "\u001b]133;B\u0007" + plain(command) + "\r\n\u001b]133;C;cmd=$encoded\u0007")
     }
 
     fun finish(result: CompatResult) {
@@ -73,7 +78,7 @@ internal class CompatTerminalBuffer {
     }
 
     fun notice(text: String) {
-        screen.append(ERASE + plain(text) + "\r\n")
+        screen.append(ERASE + plain(text) + "\r\n\u001b]133;D\u0007")
     }
 
     // Never let script output or file contents send terminal controls, links or forged OSC markers.

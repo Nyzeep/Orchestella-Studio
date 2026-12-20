@@ -163,6 +163,7 @@ internal class CompatLineEditor {
         const val INVALID_TEXT = "请输入单行 UTF-8 文本，不能包含控制字符"
         const val PASTE_START = "\u001b[200~"
         const val PASTE_END = "\u001b[201~"
-        val COMMANDS = listOf("help", "pwd", "cd", "ls", "mkdir", "cat", "echo", "wc", "id", "uname", "bench", "lua")
+        val COMMANDS = listOf("help", "pwd", "cd", "ls", "mkdir", "cat", "echo", "wc", "id", "uname",
+            "bench", "lua", "edit", "exit", "clear")
     }
 }

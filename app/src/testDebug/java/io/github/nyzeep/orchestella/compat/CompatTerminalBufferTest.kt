@@ -25,6 +25,10 @@ class CompatTerminalBufferTest {
         assertTrue(text.contains("/home"))
         assertTrue(text.contains("app@lite:~$"))
         assertTrue(buffer.screen.isCursorVisible)
+        val display = buffer.screen.displaySnapshot()
+        val block = display.commandBlockSpans().single()
+        assertEquals("/home", display.commandOutputText(block).trim())
+        assertEquals(1, "pwd".toRegex().findAll(display.text()).count())
     }
 
     @Test fun pasteAndRedrawKeepTheCursorOnTheSameRowAtNarrowWidths() {
