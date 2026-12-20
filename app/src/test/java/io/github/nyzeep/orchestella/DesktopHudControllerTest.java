@@ -24,6 +24,29 @@ import org.junit.Test;
 public final class DesktopHudControllerTest {
 
     @Test
+    public void liveHostFramesAnswerInputEvenWhenTheDesktopIsStaticAndRetireWithTheLayer() {
+        var tracker = new DesktopHudController.RecoveryTracker();
+        var frame = new WaylandSurfaceController.HudBadgeInfo(0, DisplayChannel.ConnectionState.CONNECTED,
+                640, 480, 640, 480, 1, 0);
+        var waiting = new DesktopHudController.Signals(false, true, 4, null, false, null, 0, false, null, 0, true);
+        var visible = new DesktopHudController.Signals(false, true, 4, null, false, null, 0, false, null, 10, true);
+        var input = new DesktopHudController.Signals(false, true, 4, null, false, null, 1, false, null, 10, true);
+        var next = new DesktopHudController.Signals(false, true, 4, null, false, null, 1, false, null, 20, true);
+        assertEquals("CONNECTING", tracker.observe(waiting, frame, 0, false).name());
+        assertEquals("LIVE", tracker.observe(visible, frame, 1, false).name());
+        tracker.observe(input, frame, 2, false);
+        assertEquals("LIVE", tracker.observe(next, frame, 4000, false).name());
+        assertEquals("CONNECTING", tracker.observe(waiting, frame, 5000, false).name());
+        var fallback = new DesktopHudController.Signals(true, true, 4, null, true, null, 1, false, null, 0, true);
+        assertEquals("FALLBACK", tracker.observe(fallback, frame, 6000, false).name());
+        var resizing = new DesktopHudController.Signals(true, true, 4, null, false, null, 1, true, null, 30, true);
+        assertEquals("CONNECTING", tracker.observe(resizing, frame, 7000, false).name());
+        var lost = new DesktopHudController.Signals(false, true, 0, null, false, null, 1, false, null, 30, true);
+        assertEquals("RECONNECTING", tracker.observe(lost, frame, 8000, false).name());
+        assertEquals("RECONNECTING", tracker.observe(lost, frame, 9000, false).name());
+    }
+
+    @Test
     public void relayAndAcceptedInputAreDifferentFromOfflineInternetAndAnIdleStaticFrame() {
         var tracker = new DesktopHudController.RecoveryTracker();
         var connected = io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.ConnectionState.CONNECTED;

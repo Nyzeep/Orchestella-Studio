@@ -130,6 +130,8 @@ public final class DesktopSessionCoordinator {
     private volatile LostStream lostStream;
     private volatile HudObservation observation;
     private volatile Presented locallyPresented;
+    private record HudStream(Presented scope, long sinceNs) {}
+    private volatile HudStream hudStream;
 
     /** Channel transition callback, including a disconnect/reconnect between two HUD samples. */
     void forgetPresentation() {
@@ -138,6 +140,7 @@ public final class DesktopSessionCoordinator {
         lostStream = null;
         observation = null;
         locallyPresented = null;
+        hudStream = null;
     }
 
     boolean hasConfirmedPresentation() {
@@ -152,6 +155,8 @@ public final class DesktopSessionCoordinator {
         if (!valid && p != null) {
             if (presented == p) presented = null;
             if (locallyPresented == p) locallyPresented = null;
+            HudStream stream = hudStream;
+            if (stream != null && stream.scope() == p) hudStream = null;
             HudObservation o = observation;
             if (o != null && o.scope() == p) observation = null;
         }
@@ -164,6 +169,12 @@ public final class DesktopSessionCoordinator {
 
     /** Local display evidence for the control pill (not an input or runtime authorization). */
     boolean hasCurrentPresentationEvidence() { return hasConfirmedPresentation() || currentProof(locallyPresented); }
+
+    /** AHB frames have no capture tag. Only count swaps after this stream's verified STATUS. */
+    boolean isCurrentComposite(long timestampNs) {
+        HudStream stream = hudStream;
+        return stream != null && timestampNs > stream.sinceNs() && currentProof(stream.scope());
+    }
 
     void onStreamDiscontinuity() {
         String generation = presentationGate.observedGenerationForTest();
@@ -748,6 +759,15 @@ public final class DesktopSessionCoordinator {
         final int boundWidth = frame.width();
         final int boundHeight = frame.height();
         final long boundTimestampNs = frame.timestampNs();
+        // The renderer has already swapped a fresh, non-uniform frame checked by begin().
+        // The HUD can acknowledge those pixels while the separate guest receipt is pending.
+        // Recovered streams still require their own READY observation and fresh pixel check.
+        HudStream stream = hudStream;
+        if (verifiedCaptureRequired && lostStream == null && stream != null
+                && currentProof(stream.scope()) && presentationGate.isCurrent(ticket)) {
+            Presented local = new Presented(lifecycle, transportAtFrame, revisionAtFrame, client, waylandChannel);
+            if (currentProof(local)) locallyPresented = local;
+        }
         try {
             displayEvidence.execute(() -> {
                 boolean accepted = false;
@@ -1102,13 +1122,19 @@ public final class DesktopSessionCoordinator {
         }
         boolean restoreQuiesced = forceReconnect
                 || (rfbQuiescedForResize && (postResizeStatus || !displayModePending));
-        if (!changed && !relayReplaced && !restoreQuiesced) return target.displayChannel() != null;
-
         if ((relayReplaced || restoreQuiesced) && !changed) {
             forgetPresentation();
             presentationGate.invalidate();
             presentationGate.observe(generation, captureGeneration, width, height, System.nanoTime());
         }
+        if (target.requiresVerifiedCaptureGeneration() && epoch > 0 && client.isReady()) {
+            HudStream prior = hudStream;
+            if (prior == null || !currentProof(prior.scope())) {
+                hudStream = new HudStream(new Presented(lifecycle, epoch, streamRevision.get(), client, waylandChannel),
+                        System.nanoTime());
+            }
+        }
+        if (!changed && !relayReplaced && !restoreQuiesced) return target.displayChannel() != null;
         target.onDisplayGenerationObserved(generation);
         if (changed && !relayReplaced && !restoreQuiesced && target.canUpdateCaptureOnLiveStream()) {
             if (epoch != 0L) lastAttemptedTransportEpoch = epoch;

@@ -79,11 +79,21 @@ public final class DesktopHudController {
     private boolean isHudUpdating;
     private long framesBeforeReconnect;
     private long framesAtNegotiationFailure;
+    private long compositeAtNegotiationFailure;
     private boolean hasPresentedFrame;
     private String negotiationFailure;
     private String lastConnectionGuidance;
     record Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
-            boolean fallback, String reason, long inputs, boolean resizing, String errorCode) {}
+            boolean fallback, String reason, long inputs, boolean resizing, String errorCode,
+            long compositeNs, boolean shm) {
+        Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
+                boolean fallback, String reason, long inputs, boolean resizing, String errorCode) {
+            this(confirmed, alive, epoch, diagnostic, fallback, reason, inputs, resizing, errorCode, 0, false);
+        }
+
+        boolean compositing() { return shm && epoch > 0 && compositeNs > 0; }
+        boolean presented() { return !resizing && (confirmed || compositing()); }
+    }
     private Supplier<Signals> signals;
     private Consumer<Boolean> stableLayer;
     private final RecoveryTracker tracker = new RecoveryTracker();
@@ -112,11 +122,11 @@ public final class DesktopHudController {
     boolean needsRecovery() { return recovery != Recovery.LIVE && recovery != Recovery.FALLBACK; }
 
     static final class RecoveryTracker {
-        private long lastEpoch, reconnectSince = -1, unansweredSince = -1, previousInputs, previousFrames;
+        private long lastEpoch, reconnectSince = -1, unansweredSince = -1, previousInputs, previousFrames, previousComposite;
         private boolean wasVerified;
 
         void reset() {
-            lastEpoch = previousInputs = previousFrames = 0;
+            lastEpoch = previousInputs = previousFrames = previousComposite = 0;
             reconnectSince = unansweredSince = -1;
             wasVerified = false;
         }
@@ -133,16 +143,18 @@ public final class DesktopHudController {
         if (lastEpoch > 0 && (lostRelay || (transientNetwork && displayDown)) && reconnectSince < 0)
             reconnectSince = now;
         if (s.epoch() > 0) lastEpoch = s.epoch();
-        if (reconnectSince >= 0 && s.epoch() > 0 && s.confirmed() && !displayDown && !lostRelay)
+        boolean fresh = s.presented();
+        if (reconnectSince >= 0 && s.epoch() > 0 && fresh && !displayDown && !lostRelay)
             reconnectSince = -1;
-        boolean fresh = s.confirmed() && !s.resizing();
-        if (!fresh || info.renderedFrames() != previousFrames || s.inputs() < previousInputs) {
+        if (!fresh || lostRelay || info.renderedFrames() != previousFrames
+                || s.compositeNs() != previousComposite || s.inputs() < previousInputs) {
             unansweredSince = -1;
         } else if (s.inputs() > previousInputs && unansweredSince < 0) {
             unansweredSince = now;
         }
         previousInputs = s.inputs();
         previousFrames = info.renderedFrames();
+        previousComposite = s.compositeNs();
         Recovery result = DesktopHudFormatter.project(info.connectionState(), fresh, wasVerified,
                 reconnectSince < 0 ? -1 : now - reconnectSince, unansweredSince < 0 ? -1 : now - unansweredSince,
                 s.fallback(), failed || networkFailed);
@@ -154,7 +166,8 @@ public final class DesktopHudController {
     private void renderRecovery(WaylandSurfaceController.HudBadgeInfo info) {
         Signals s = signals.get();
         long now = android.os.SystemClock.elapsedRealtime();
-        if (s.confirmed() && info.renderedFrames() > framesAtNegotiationFailure) negotiationFailure = null;
+        if (s.presented() && ((s.confirmed() && info.renderedFrames() > framesAtNegotiationFailure)
+                || (s.compositing() && s.compositeNs() > compositeAtNegotiationFailure))) negotiationFailure = null;
         Recovery previous = recovery;
         recovery = tracker.observe(s, info, now, negotiationFailure != null);
         if (previous != recovery || phaseStarted < 0) phaseStarted = now;
@@ -162,8 +175,9 @@ public final class DesktopHudController {
             case CONNECTING -> s.resizing() ? "◷ 分辨率协商中，等待新尺寸首帧" :
                     info.connectionState() == DisplayChannel.ConnectionState.CONNECTED
                     ? "◷ 等待已确认的桌面首帧" : "◷ 正在连接桌面";
-            case LIVE -> "● 已呈现";
-            case FALLBACK -> "▽ 已切换至兼容传输";
+            case LIVE -> s.compositing() ? "● 全屏应用已呈现 · Android 合成"
+                    : s.shm() ? "● 桌面已呈现 · 共享内存" : "● 已呈现";
+            case FALLBACK -> s.shm() ? "▽ 已回退至共享内存桌面" : "▽ 已切换至兼容传输";
             case STALE -> "△ 输入后画面暂未更新";
             case RECONNECTING -> String.format(java.util.Locale.ROOT, "↻ 网络通道重连中（%.1f 秒）",
                     (now - tracker.reconnectSince) / 1000.0);
@@ -404,6 +418,7 @@ public final class DesktopHudController {
     /** Keep the failure visible until the next foreground entry or a successfully presented frame. */
     public void showNegotiationFailure(String message) {
         negotiationFailure = message;
+        compositeAtNegotiationFailure = System.nanoTime();
         framesAtNegotiationFailure = surfaceView != null ? surfaceView.getHudBadgeInfo().renderedFrames() : 0L;
         textPlane.invalidate();
         if (hudTextView != null) {
