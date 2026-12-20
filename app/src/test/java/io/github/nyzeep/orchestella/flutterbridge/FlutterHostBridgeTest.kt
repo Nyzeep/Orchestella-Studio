@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.SettingsManager
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -441,102 +442,47 @@ class FlutterHostBridgeTest {
         settings.lastActiveInstanceId = "inst-ubuntu"
         settings.isTerminalKeepScreenOn = true
 
-        // Phase 3 default on ui/flutter-migration: Flutter shell is enabled by default.
         assertTrue(FlutterShellConfig.isEnabled(prefs))
-        assertTrue(
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                prefs = prefs,
-                forceLegacy = false,
-                hasLegacyRoute = false,
-                isRobolectric = false,
-            ),
-        )
-        // Robolectric unit tests instantiating MainActivity directly stay on legacy Compose unless opted in.
-        assertFalse(
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                prefs = prefs,
-                forceLegacy = false,
-                hasLegacyRoute = false,
-                isRobolectric = true,
-            ),
-        )
-        // Retired legacy extras and persisted opt-outs cannot replace the workstation.
-        assertTrue(
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                prefs = prefs,
-                forceLegacy = true,
-                hasLegacyRoute = false,
-                isRobolectric = false,
-            ),
-        )
-        assertTrue(
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                prefs = prefs,
-                forceLegacy = false,
-                hasLegacyRoute = true,
-                isRobolectric = false,
-            ),
-        )
+        val staleShortcut = Intent(Intent.ACTION_MAIN)
+            .putExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE, "config")
+            .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
+        for (enabled in listOf(false, true)) {
+            FlutterShellConfig.setEnabled(prefs, enabled)
+            assertEquals(enabled, FlutterShellConfig.isEnabled(prefs))
+            assertNull(FlutterShellConfig.consume(staleShortcut))
+            assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+            assertTrue(settings.isTerminalKeepScreenOn)
+        }
 
-        FlutterShellConfig.setEnabled(prefs, false)
-        assertFalse(FlutterShellConfig.isEnabled(prefs))
-        assertTrue(
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                prefs = prefs,
-                forceLegacy = false,
-                hasLegacyRoute = false,
-                isRobolectric = false,
-            ),
-        )
-        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
-        assertTrue(settings.isTerminalKeepScreenOn)
-
-        FlutterShellConfig.setEnabled(prefs, true)
-        assertTrue(FlutterShellConfig.isEnabled(prefs))
-        assertTrue(
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                prefs = prefs,
-                forceLegacy = false,
-                hasLegacyRoute = false,
-                isRobolectric = true,
-            ),
-        )
-        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        FlutterShellConfig.setEnabled(context, false)
+        FlutterShellConfig.retireOptOut(context)
+        assertTrue(FlutterShellConfig.isEnabled(context))
     }
 
     @Test
-    fun shouldRedirectFromMainActivityBypassesDirectLaunchAndQaExtrasButRedirectsPlainMain() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        FlutterShellConfig.setEnabled(context, true)
+    fun namedLaunchAndSpecializedRoutesRemainDistinctFromWorkspaceEntries() {
+        val main = Intent(Intent.ACTION_MAIN)
+        assertNull(FlutterShellConfig.consume(main))
+        assertNull(FlutterShellConfig.consume(Intent(main).putExtra("action_launch_instance_id", "  ")))
+        val named = Intent(main).putExtra("action_launch_instance_id", "inst-123")
+        val direct = FlutterShellConfig.Launch(FlutterShellConfig.Kind.INSTANCE, "inst-123")
+        assertEquals(direct, FlutterShellConfig.consume(named))
 
-        assertTrue(
-            "Plain ACTION_MAIN with no launch/QA extras must still redirect to Flutter",
-            FlutterShellConfig.shouldRedirectFromMainActivity(context, Intent(Intent.ACTION_MAIN)),
+        val routes = listOf(
+            Intent(named).putExtra("qa_open_desktop_instance_id", "other") to
+                FlutterShellConfig.Launch(FlutterShellConfig.Kind.DESKTOP, "other"),
+            Intent(named).putExtra("qa_launch_standalone_uml_alpine", true) to
+                FlutterShellConfig.Launch(FlutterShellConfig.Kind.ALPINE, "inst-123"),
+            Intent(named).putExtra("qa_launch_standalone_uml_debian", true) to
+                FlutterShellConfig.Launch(FlutterShellConfig.Kind.DEBIAN, "inst-123"),
         )
-        assertTrue(
-            "Blank action_launch_instance_id must not suppress Flutter redirect",
-            FlutterShellConfig.shouldRedirectFromMainActivity(
-                context,
-                Intent(Intent.ACTION_MAIN).putExtra("action_launch_instance_id", "   "),
-            ),
-        )
-
-        val directLaunchIntents = listOf(
-            "action_launch_instance_id" to Intent(Intent.ACTION_MAIN).putExtra("action_launch_instance_id", "inst-123"),
-            "qa_enable_desktop_entry=true" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_desktop_entry", true),
-            "qa_enable_desktop_entry=false" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_desktop_entry", false),
-            "qa_enable_experimental_zrle" to Intent(Intent.ACTION_MAIN).putExtra("qa_enable_experimental_zrle", true),
-            "qa_force_raw_fallback" to Intent(Intent.ACTION_MAIN).putExtra("qa_force_raw_fallback", true),
-            "qa_open_desktop_instance_id" to Intent(Intent.ACTION_MAIN).putExtra("qa_open_desktop_instance_id", "inst-123"),
-            "qa_launch_standalone_uml_alpine" to Intent(Intent.ACTION_MAIN).putExtra("qa_launch_standalone_uml_alpine", true),
-            "qa_launch_standalone_uml_debian" to Intent(Intent.ACTION_MAIN).putExtra("qa_launch_standalone_uml_debian", true),
-        )
-        for ((label, intent) in directLaunchIntents) {
-            assertEquals(label, label.startsWith("qa_"), FlutterShellConfig.hasQaAction(intent))
-            assertFalse(
-                "Direct launch/QA extra '$label' must bypass Flutter redirect",
-                FlutterShellConfig.shouldRedirectFromMainActivity(context, intent),
-            )
+        for ((intent, specialized) in routes) {
+            val expected = if (BuildConfig.IS_ISOLATED_QA_BUILD) specialized else direct
+            assertEquals(expected, FlutterShellConfig.consume(intent))
+            assertEquals(expected, FlutterShellConfig.restore(FlutterShellConfig.save(expected)))
+            intent.removeExtra("action_launch_instance_id")
+            if (!BuildConfig.IS_ISOLATED_QA_BUILD) assertNull(FlutterShellConfig.consume(intent))
         }
     }
 

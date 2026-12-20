@@ -1,5 +1,8 @@
 package io.github.nyzeep.orchestella
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.ActivityInfo
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Text
@@ -15,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.ui.screens.theme.CursorBlinkPort
 import io.github.nyzeep.orchestella.ui.screens.theme.ThemePresetScreen
@@ -32,8 +36,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+
+// Only the JVM test APK has a concrete host for the archived screens.
+// Retain the original rotation and viewport regressions until acceptance.
+internal class ArchivedShellFixture : ArchivedWorkspaceActivity()
+
+internal fun launchArchivedShell(): ActivityScenario<ArchivedShellFixture> {
+    val app = ApplicationProvider.getApplicationContext<Context>()
+    val manager = app.packageManager
+    val launcher = manager.getActivityInfo(ComponentName(app, MainActivity::class.java), 0)
+    shadowOf(manager).addOrUpdateActivity(ActivityInfo(launcher).apply {
+        name = ArchivedShellFixture::class.java.name
+        exported = false
+    })
+    return ActivityScenario.launch(ArchivedShellFixture::class.java)
+}
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "w412dp-h915dp-mdpi")
@@ -59,8 +79,8 @@ class MainActivityShellStabilityTest {
     }
 
     @Test
-    fun recreatingMainActivityRestoresTheOpenThemeDestinationAndItsParent() {
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+    fun recreatingArchivedShellRestoresTheOpenThemeDestinationAndItsParent() {
+        launchArchivedShell().use { scenario ->
             compose.onNodeWithText(Oe3Tab.Config.label).performClick()
             compose.onNodeWithTag("config:route:appearance.theme_studio").performClick()
             compose.onNodeWithTag("theme-entry:presets").performClick()
