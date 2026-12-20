@@ -64,6 +64,7 @@ public class TerminalActivity extends ComponentActivity {
      */
     public static final String EXTRA_COMMAND_DRAFT = "commandDraft";
     private static final String STATE_INSTANCE_ID = "terminalInstanceId";
+    private static final String STATE_FILE_PENDING = "terminalFilePending";
 
     /**
      * W1-05 (T-14): single-batch budget for the coalescing UI buffer. A stalled
@@ -130,6 +131,8 @@ public class TerminalActivity extends ComponentActivity {
     private TerminalDrawerPanel drawerPanel;
     private Button drawerSettingsButton;
     private Button drawerPowerButton;
+    private Button drawerFilesButton;
+    private TerminalFileExchange fileExchange;
     private final java.util.concurrent.ExecutorService powerExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread thread = new Thread(r, "terminal-power");
@@ -191,6 +194,8 @@ public class TerminalActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        fileExchange = new TerminalFileExchange(this,
+                savedInstanceState != null && savedInstanceState.getBoolean(STATE_FILE_PENDING));
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         String requestedId = getIntent().getStringExtra("instanceId");
         String restoredId = savedInstanceState != null ? savedInstanceState.getString(STATE_INSTANCE_ID) : null;
@@ -425,6 +430,20 @@ public class TerminalActivity extends ComponentActivity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         topActionsLp.bottomMargin = dpToPx(4);
         drawerPanel.addView(drawerTopActions, 0, topActionsLp);
+
+        // Keep the two existing actions at full width when text is scaled or the IME is open.
+        drawerFilesButton = new Button(this);
+        drawerFilesButton.setText(R.string.terminal_files);
+        drawerFilesButton.setContentDescription(getString(R.string.terminal_files_description));
+        OeLegacyViewStyle.action(drawerFilesButton, ButtonSize.COMPACT);
+        drawerFilesButton.setOnClickListener(v -> {
+            drawerLayout.closeDrawer(GravityCompat.END, false);
+            WindowCompat.getInsetsController(getWindow(), drawerFilesButton).hide(WindowInsetsCompat.Type.ime());
+            fileExchange.show(ownerHolder, attachedHolder);
+        });
+        drawerPanel.addView(drawerFilesButton, 1, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         LinearLayout formatRow = new LinearLayout(this);
         railPinButton = new Button(this);
         chromeModeButton = new Button(this);
@@ -742,6 +761,10 @@ public class TerminalActivity extends ComponentActivity {
         if (drawerPowerButton != null) {
             OeLegacyViewStyle.terminalAction(drawerPowerButton, chrome,
                     colors.getSurfaceRaised(), colors.getOnSurface(), R.drawable.ic_sym_power_settings_new);
+        }
+        if (drawerFilesButton != null) {
+            OeLegacyViewStyle.terminalAction(drawerFilesButton, chrome,
+                    colors.getSurfaceRaised(), colors.getOnSurface(), R.drawable.ic_sym_storage);
         }
         if (railPinButton != null) applyRailPinColors();
         if (chromeModeButton != null) {
@@ -1281,6 +1304,7 @@ public class TerminalActivity extends ComponentActivity {
         if (intent != null) {
             String newInstanceId = intent.getStringExtra("instanceId");
             if (newInstanceId != null && !newInstanceId.isEmpty() && !newInstanceId.equals(this.instanceId)) {
+                fileExchange.changedInstance();
                 // G-10 重入：显式 instanceId 使在途直启解析失效（generation 防护）。
                 if (directLaunchCoordinator != null) directLaunchCoordinator.cancel();
                 detachTerminalListener();
@@ -1333,6 +1357,7 @@ public class TerminalActivity extends ComponentActivity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putString(STATE_INSTANCE_ID, instanceId);
+        outState.putBoolean(STATE_FILE_PENDING, fileExchange.pending());
     }
 
     @Override
