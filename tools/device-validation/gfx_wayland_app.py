@@ -209,7 +209,7 @@ def main():
         os.environ.update(VK_DRIVER_FILES=manifest, VK_ICD_FILENAMES=manifest)
         args.width, args.height = size
         args.exercise = None
-        print("在 Android 桌面工具栏选择「全屏 Vulkan」接入。可在另一桌面终端用 ~/wl-vk --stop 退出。", flush=True)
+        print("在 Android 桌面工具栏选择「全屏 Vulkan」接入。可在另一桌面终端用 wl-vk --stop 退出。", flush=True)
         result = window.run(args, user_control=control)
         if result:
             print("应用退出时报告错误。可加 --shm 使用桌面合成重试。", file=sys.stderr)
