@@ -11,19 +11,20 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 typedef struct {
-    uint64_t id;
-    uint32_t wl_id, width, height, reserved;
+    uint64_t id, display_inode;
+    uint32_t wl_id, width, height, first_buffer;
 } QaWindowOffer;
 
 typedef struct {
     uint64_t id, granted_ns;
 } QaWindowLease;
 
-_Static_assert(sizeof(QaWindowOffer) == 24 && sizeof(QaWindowLease) == 16, "QA window ABI");
+_Static_assert(sizeof(QaWindowOffer) == 32 && sizeof(QaWindowLease) == 16, "QA window ABI");
 
 typedef struct {
     int fd;
@@ -51,9 +52,14 @@ static int qa_window_fd(void) {
     return (int)fd;
 }
 
-static bool qa_window_offer(QaWindow *window, uint64_t id, uint32_t wl_id, uint32_t w, uint32_t h) {
-    const QaWindowOffer msg = {id, wl_id, w, h, 0};
-    window->offered = wl_id && send(window->fd, &msg, sizeof(msg),
+static bool qa_window_offer(QaWindow *window, uint64_t id, int display_fd,
+                            uint32_t wl_id, uint32_t w, uint32_t h, uint32_t first_buffer) {
+    /* wl_proxy IDs are only unique within a connection. Bind the offer to
+     * the actual WAYLAND_SOCKET inherited by the unmodified client. */
+    struct stat st;
+    if (fstat(display_fd, &st) || !S_ISSOCK(st.st_mode) || !st.st_ino) return false;
+    const QaWindowOffer msg = {id, (uint64_t)st.st_ino, wl_id, w, h, first_buffer};
+    window->offered = wl_id && first_buffer && send(window->fd, &msg, sizeof(msg),
                                     MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof(msg);
     return window->offered;
 }

@@ -118,6 +118,41 @@ adb shell run-as "$qa" rm -f cache/gfx-wayland-scene
 
 检查 `status=ok`、`matched_stages=5`、`ahb_errors=0`、非零的 `composite_frames` 和 `ahb_cache_hits`，并核对本轮运行标识和停机结果。该场景的位置和层级由测试客户端提供，没有从 labwc 提取任意应用的窗口树。采样包含主动限速和读像素，不能作为实际屏幕刷新率、输入延迟或完整 A/B 签收依据。
 
+### 3.5 W04 单应用自动全屏与回退
+
+此项单独运行。启动器通过 [WAYLAND_SOCKET](https://wayland.freedesktop.org/docs/html/apb.html) 把未改造的 `vkcube` 连接转发给 labwc，向该客户端创建的 `xdg_toplevel` 请求全屏。测试 ICD 先在原 `wl_surface` 上提交真实 `wl_shm` 帧。启动器核对单输出、[xdg-shell 的 fullscreen 与 activated 状态](https://wayland.app/protocols/xdg-shell)、配置序号、客户端确认和后续提交，要求配置尺寸、已提交的 SHM 缓冲区、交换链与桌面像素一致。此时全屏窗口左上角为输出原点。应用无需自行填报图层。
+
+交换链通过本次启动私有的 Unix socketpair 提供表面编号和尺寸。两端核对进程与用户，启动器还核对 Wayland 连接 inode、表面对象 ID、首个缓冲区的提交和销毁事件。这样可以区分同尺寸配置后重建的交换链。只有已匹配的图层会经原有的 `LAYERS 1` 中继发给宿主。图层的默认透明度为零，元数据掉线后不会自动铺满桌面。激活状态丢失、窗口关闭、第二角色、尺寸不符或数据通道失效时撤销授权。ICD 在下一次提交时检查授权，超时上限 750 ms，已直呈的交换链降回 SHM。Wayland 连接本身断开仍可能导致应用退出。
+
+从仓库根目录运行下列 Bash 命令。沿用 §3.4 的隔离 QA 环境、专用实例和 `INSTANCE_ID`。Guest 须有 `python3`、`gzip`、`foot`，以及 `vkcube-wayland` 或支持 `--wsi wayland` 的 `vkcube`。启动器与测试 ICD 必须来自同一次构建。仅本次运行使用临时 ICD 配置，已安装的 ICD 保持原样。
+
+```bash
+set -euo pipefail
+bash tools/device-validation/build_gfx_wayland_window.sh
+out=build/wayland2
+python3 -B -m unittest discover -s tools/device-validation -p test_gfx_wayland_window.py
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tools/uml-vk-guest-icd/test_qa_window.c -o "$out/test_qa_window"
+"$out/test_qa_window"
+qa=io.github.nyzeep.orchestella.qa.w04
+trap 'adb shell run-as "$qa" rm -f cache/gfx-window-icd.gz cache/gfx-window-launcher.gz' EXIT
+for name in gfx-window-icd.gz gfx-window-launcher.gz; do
+    adb exec-in run-as "$qa" dd "of=cache/$name" bs=65536 < "$out/$name"
+done
+adb shell am instrument -w -r -e phase host_composite_window \
+    -e instance_id "${INSTANCE_ID:?set the QA desktop instance ID}" \
+    -e run_token "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" \
+    -e window_icd_sha256 "$(sha256sum "$out/gfx-window-icd.gz" | cut -d' ' -f1)" \
+    -e window_launcher_sha256 "$(sha256sum "$out/gfx-window-launcher.gz" | cut -d' ' -f1)" \
+    "$qa.test/io.github.nyzeep.orchestella.W04GpuBlenderAcceptanceProbe"
+```
+
+通过条件包括 `status=ok`、`initial_shm_commits>0`、`composite_frames>=4`、`pixel_changes>=2`、`ahb_errors=0`。像素变化只在内存中检查。
+
+启动器随后启动真实 `foot`，等待 labwc 取消激活并观察至少 3 次新的 SHM 缓冲区提交。两个客户端持续运行。Android 必须观测到零活动图层、SHM 接收和桌面呈现继续增长、AHB 合成帧数不再增长，才写入本轮专属确认文件。启动器最多等待 15 秒，并在收到确认后再观察一次 SHM 提交。核对 `live_fallback_confirmed=true`、`live_desktop_frames>0`、`unfocused_shm_commits>=4` 和 `final_layers=0`。
+
+此路径限单进程、单输出、单个不透明顶层窗口、缩放 1。协议中的 activated 不能证明键盘焦点或无遮挡。未触发状态变化的菜单、指针和系统叠层仍可能被盖住。该项不验证自由窗口位置、多窗口层级或物理显示延迟。
+
 ## 四、物理真机成对 A/B 签收实验方案（Paired A/B Sign-Off Protocol）
 
 ### 4.1 实验脚本与运行约束

@@ -636,6 +636,9 @@ public final class PersistentTerminalSessionPool {
 
         public String generation() { return generation; }
 
+        /** Remains readable by the original caller after confirmed exit removes this holder. */
+        public StopIntent stopIntent() { return stopIntent; }
+
         public String instanceId() {
             return instanceId;
         }

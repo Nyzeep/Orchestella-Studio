@@ -45,6 +45,31 @@ class CompatProtocolTest {
     }
 
     @Test
+    fun scriptRoundTripPreservesLineEndingsWhileTerminalRemovesOneNewline() {
+        for (ending in listOf("", "\n", "\n\n", "\r\n")) {
+            val source = "print('中文')\nprint(42)" + ending
+            val bytes = source.toByteArray()
+            val frames = ByteArrayOutputStream()
+            DataOutputStream(frames).use { stream ->
+                repeat(2) {
+                    stream.writeInt(0x4f435331)
+                    stream.writeInt(0)
+                    stream.writeInt(1)
+                    stream.writeInt(bytes.size)
+                    stream.writeByte('/'.code)
+                    stream.write(bytes)
+                }
+            }
+            val input = DataInputStream(frames.toByteArray().inputStream())
+            val draft = CompatProtocol.read(input, System.nanoTime(), preserveOutput = true).output
+            assertEquals(source, draft)
+            assertEquals(CompatScript.writeCommand(source), CompatScript.writeCommand(draft))
+            assertEquals(source.removeSuffix("\n"), CompatProtocol.read(input, System.nanoTime()).output)
+            assertEquals(0, input.available())
+        }
+    }
+
+    @Test
     fun malformedFramesFailClosed() {
         fun malformed(
             magic: Int = 0x4f435331,

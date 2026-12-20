@@ -1915,9 +1915,12 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             }
             stage = "service_background";
             require(device.pressHome(), "home_failed");
-            await(() -> !target.getPackageName().equals(device.getCurrentPackageName()), UI_TIMEOUT_MS,
-                    "did_not_background");
-            service.backgroundChecks();
+            BooleanSupplier background = () -> {
+                String visible = device.getCurrentPackageName();
+                return visible != null && !visible.isBlank() && !target.getPackageName().equals(visible);
+            };
+            await(background, UI_TIMEOUT_MS, "did_not_background");
+            service.backgroundChecks(background);
             var previous = session;
             var stopped = stopInstanceCleanly();
             results.put("first_stop", stopped);

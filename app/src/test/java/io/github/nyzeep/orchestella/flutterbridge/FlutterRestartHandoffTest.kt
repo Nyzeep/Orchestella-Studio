@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.InstanceLaunchSequence
+import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
 import io.github.nyzeep.orchestella.RuntimeOwnedSession
 import io.github.nyzeep.orchestella.RuntimeProcessSupervisor.StopResult
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient
@@ -67,6 +68,7 @@ class FlutterRestartHandoffTest {
         var time = 0L
         var requested = true
         var starts = 0
+        var holds = 0
 
         init {
             InstanceLaunchGuard.begin(id)
@@ -78,8 +80,19 @@ class FlutterRestartHandoffTest {
 
         fun restart(onWait: () -> Unit): String? = FlutterRestartHandoff.run(
             id, source, store, { requested }, { time },
-            pause = { time += it; onWait() },
+            pause = {
+                assertEquals(1, holds)
+                time += it
+                onWait()
+            },
+            retainForeground = { target, generation ->
+                assertEquals(id, target)
+                assertEquals(source.holder().generation(), generation)
+                holds++
+                AutoCloseable { holds-- }
+            },
         ) { stopped ->
+            assertEquals(1, holds)
             assertEquals(id, stopped.id())
             assertEquals(InstanceLifecycle.State.STOPPED, stopped.state())
             assertFalse(InstanceLaunchGuard.isInFlight(id))
@@ -96,6 +109,7 @@ class FlutterRestartHandoffTest {
         val boot = Boot(reply)
         try {
             boot.test()
+            assertEquals("No restart hold survives a terminal outcome", 0, boot.holds)
         } finally {
             boot.guest.stopResult = StopResult.CONFIRMED
             ExecutionSessionRegistry.unregister(boot.id)
@@ -146,6 +160,17 @@ class FlutterRestartHandoffTest {
         assertEquals(0, starts)
     }
 
+    @Test fun forceStopAndConfirmedExitBetweenPollsCancelRestart() = fixture {
+        assertNotNull(restart {
+            ExecutionSessionRegistry.requestStop(id, guest, StopIntent.FORCE) {}
+            guest.exitCode = 137
+            assertEquals(InstanceLaunchSequence.ExitStatus.NORMAL, exit().status())
+            assertNull(ExecutionSessionRegistry.get(id))
+        })
+        assertEquals(0, starts)
+        assertEquals(InstanceLifecycle.State.STOPPED, store.load(id).state())
+    }
+
     @Test fun crashDoesNotBecomeANormalRestart() = fixture {
         guest.exitCode = 1
         assertNotNull(restart { exit() })
@@ -158,5 +183,25 @@ class FlutterRestartHandoffTest {
         assertEquals(0, starts)
         assertEquals(InstanceLifecycle.State.RUNNING, store.load(id).state())
         assertSame(guest, ExecutionSessionRegistry.get(id))
+    }
+
+    @Test fun interruptedWaitReleasesForegroundAndLeavesExitToItsOwner() = fixture {
+        assertThrows(InterruptedException::class.java) {
+            restart { throw InterruptedException() }
+        }
+        assertEquals(0, starts)
+        assertSame(guest, ExecutionSessionRegistry.get(id))
+        exit()
+        assertEquals(0, starts)
+        assertEquals(InstanceLifecycle.State.STOPPED, store.load(id).state())
+    }
+
+    @Test fun evenConfirmedLateExitCannotStartBeyondDeadline() = fixture {
+        assertNotNull(restart {
+            time = 60_001
+            exit()
+        })
+        assertEquals(0, starts)
+        assertEquals(InstanceLifecycle.State.STOPPED, store.load(id).state())
     }
 }

@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 import io.github.nyzeep.orchestella.ExecutionSession
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
+import io.github.nyzeep.orchestella.OrchestellaForegroundService
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
 import io.github.nyzeep.orchestella.runtime.contract.BridgeControl
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -26,41 +27,52 @@ internal object FlutterRestartHandoff {
         requested: () -> Boolean,
         elapsedMillis: () -> Long,
         pause: (Long) -> Unit = Thread::sleep,
+        retainForeground: (String, String) -> AutoCloseable? = OrchestellaForegroundService::retainForRestart,
         start: (InstanceLifecycle.Instance) -> String?,
     ): String? {
         val session = source.rawSession()
-        val generation = source.holder().generation()
-        fun current() = requested() && !InstanceLaunchGuard.isSuperseded(instanceId, generation)
+        val holder = source.holder()
+        val generation = holder.generation()
+        // A force-stop and completeExit can both occur between two polls. The
+        // original holder keeps that intent even after disappearing from the registry.
+        fun current() = requested() && holder.stopIntent() != StopIntent.FORCE &&
+            !InstanceLaunchGuard.isSuperseded(instanceId, generation)
         if (!current() || ExecutionSessionRegistry.generation(instanceId, session) != generation ||
-            ExecutionSessionRegistry.stopIntent(instanceId, session) != StopIntent.NONE
+            holder.stopIntent() != StopIntent.NONE
         ) return REPLACED
-        try {
-            ExecutionSessionRegistry.requestStop(instanceId, session, StopIntent.GRACEFUL) {
-                requestShutdown(session)
-            }
-        } catch (_: IOException) {
-            return "未能确认 Linux 接受关机请求，已取消重启。请检查控制连接。"
-        }
-
-        val deadline = elapsedMillis() + EXIT_TIMEOUT_MS
-        while (current()) {
-            if (elapsedMillis() >= deadline) return "停止未确认：60 秒内未能确认实例退出，已取消重启。"
-            val owner = ExecutionSessionRegistry.get(instanceId)
-            if (owner != null && owner !== session) return REPLACED
-            if (ExecutionSessionRegistry.stopIntent(instanceId, session) == StopIntent.FORCE) return REPLACED
-            if (owner == null && !InstanceLaunchGuard.isInFlight(instanceId)) {
-                val instance = store.load(instanceId)
-                if (instance?.state() != InstanceLifecycle.State.STOPPED) {
-                    return "实例未正常关机，已取消重启。请检查运行日志。"
+        retainForeground(instanceId, generation).use {
+            var sent = false
+            try {
+                ExecutionSessionRegistry.requestStop(instanceId, session, StopIntent.GRACEFUL) {
+                    if (!current()) throw IOException(REPLACED)
+                    requestShutdown(session)
+                    sent = true
                 }
-                // Reading metadata can race a new owner, even one that has already exited.
-                if (!current() || ExecutionSessionRegistry.get(instanceId) != null ||
-                    InstanceLaunchGuard.isInFlight(instanceId)
-                ) return REPLACED
-                return start(instance)
+            } catch (_: IOException) {
+                return "未能确认 Linux 接受关机请求，已取消重启。请检查控制连接。"
             }
-            pause(250L)
+            // An overlapping explicit stop can own the intent without running our action.
+            if (!sent) return REPLACED
+
+            val deadline = elapsedMillis() + EXIT_TIMEOUT_MS
+            while (current()) {
+                if (elapsedMillis() >= deadline) return "停止未确认：60 秒内未能确认实例退出，已取消重启。"
+                val owner = ExecutionSessionRegistry.get(instanceId)
+                if (owner != null && owner !== session) return REPLACED
+                if (owner == null && !InstanceLaunchGuard.isInFlight(instanceId)) {
+                    val instance = store.load(instanceId)
+                    if (instance?.state() != InstanceLifecycle.State.STOPPED) {
+                        return "实例未正常关机，已取消重启。请检查运行日志。"
+                    }
+                    // Reading metadata can race a new owner, even one that has already exited.
+                    if (!current() || ExecutionSessionRegistry.get(instanceId) != null ||
+                        InstanceLaunchGuard.isInFlight(instanceId)
+                    ) return REPLACED
+                    return start(instance)
+                }
+                pause(250L)
+            }
+            return REPLACED
         }
-        return REPLACED
     }
 }

@@ -71,7 +71,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         busy = true
         viewModelScope.launch {
             try {
-                val file = withContext(Dispatchers.IO) { session.execute("cat ${CompatScript.PATH}") }
+                val file = withContext(Dispatchers.IO) { session.readScript() }
                 draft = if (file.exitCode == 0) file.output else CompatScript.EXAMPLE
                 lastLoaded = draft
                 editing = true

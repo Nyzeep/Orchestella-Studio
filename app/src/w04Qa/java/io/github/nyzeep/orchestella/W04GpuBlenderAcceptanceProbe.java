@@ -925,6 +925,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         int w = mapping.contentWidth(), h = mapping.contentHeight();
         String dir = "/run/orchestella/w04-window-" + runToken;
         String output = "$XDG_RUNTIME_DIR/orchestella/w04-window-" + runToken + ".log";
+        String ack = "$XDG_RUNTIME_DIR/orchestella/w04-window-" + runToken + ".ack";
         W04GuestShell.CommandResult check = guestShell.run(
                 "grep -q 'ORCHESTELLA/LAYERS 1' /usr/local/lib/orchestella/display-relay.py "
                         + "&& command -v foot && command -v gzip && command -v python3 "
@@ -948,7 +949,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             require(before.activeLayers() == 0, "window_existing_layers");
             String launch = "umask 077; export VK_ICD_FILENAMES=" + dir + "/icd.json "
                     + "VK_DRIVER_FILES=" + dir + "/icd.json; "
-                    + "setsid -f timeout -k 3 45 python3 -IB " + dir + "/window.py --exercise "
+                    + "setsid -f timeout -k 3 55 python3 -IB " + dir + "/window.py --exercise "
+                    + "w04-window-" + runToken + ".ack "
                     + w + " " + h + " " + cube + " --width " + w + " --height " + h
                     + " </dev/null >" + output + " 2>&1; "
                     + "i=0; while [ $i -lt 100 ]; do grep -q '^GFX_READY' " + output + " && exit 0; "
@@ -961,28 +963,49 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             display.reconnectSceneLayers();
             int changes = new W04WindowSamples(view, mapping).observe(bridge, before.compositeFrames());
             stage = "window_revoke";
-            W04GuestShell.CommandResult done = guestShell.run(W04GuestShell.asDesktopUser(
-                    "i=0; while [ $i -lt 120 ]; do grep -Eq '^GFX_(WINDOW_OK|FAIL)' " + output
-                            + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 18_000);
-            Matcher active = Pattern.compile("GFX_ACTIVE (\\d+) (\\d+) (\\d+)").matcher(done.output());
-            Matcher ok = Pattern.compile("GFX_REVOKED\\s+GFX_WINDOW_OK (\\d+)").matcher(done.output());
-            require(done.completed() && active.find(), "window_map_" + sceneFailureCode(done.output()));
+            W04GuestShell.CommandResult live = guestShell.run(W04GuestShell.asDesktopUser(
+                    "i=0; while [ $i -lt 150 ]; do grep -Eq '^GFX_(SHM_LIVE|FAIL)' " + output
+                            + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 20_000);
+            Matcher active = Pattern.compile("GFX_ACTIVE (\\d+) (\\d+) (\\d+)").matcher(live.output());
+            Matcher resumed = Pattern.compile("GFX_REVOKED\\s+GFX_SHM_LIVE (\\d+)").matcher(live.output());
+            require(live.completed() && active.find(), "window_map_" + sceneFailureCode(live.output()));
             require(Integer.parseInt(active.group(1)) == w && Integer.parseInt(active.group(2)) == h
                     && Integer.parseInt(active.group(3)) > 0, "window_extent");
-            require(ok.find() && Integer.parseInt(ok.group(1)) >= 3,
-                    "window_revoke_" + sceneFailureCode(done.output()));
-            await(() -> bridge.getStats().activeLayers() == 0, 5000, "window_stale_layer");
+            require(resumed.find() && Integer.parseInt(resumed.group(1)) >= 3,
+                    "window_revoke_" + sceneFailureCode(live.output()));
+            stage = "window_live_fallback";
+            // The guest keeps both clients alive until the host has actually seen SHM
+            // advance without any AHB layer. A premature exit can never produce the ack.
+            await(() -> bridge.getStats().activeLayers() == 0, 3000, "window_stale_layer");
+            long received = display.totalReceivedFrames();
+            int drawn = renderer.getRenderedFrameCount();
+            long lastComposite = bridge.getStats().compositeFrames();
+            await(() -> display.totalReceivedFrames() > received && renderer.getRenderedFrameCount() > drawn,
+                    5000, "window_no_live_desktop");
             HostCompositorBridge.Stats after = bridge.getStats();
+            long liveFrames = display.totalReceivedFrames() - received;
+            require(after.activeLayers() == 0 && after.compositeFrames() == lastComposite,
+                    "window_layer_reappeared");
             require(session.getGpuDaemonPid() == daemon && activities.desktop == owner
                     && session.hostCompositorBridge() == bridge && !activities.desktopPaused
                     && display.isShmActive() && !display.wasShmFallbackTriggered(), "window_generation");
             require(after.ahbErrors() == before.ahbErrors() && after.ahbCacheHits() > before.ahbCacheHits()
                     && after.compositeFrames() >= before.compositeFrames() + 4, "window_ahb");
             require(changes >= 2, "window_pixels");
+            stage = "window_ack";
+            W04GuestShell.CommandResult done = guestShell.run(W04GuestShell.asDesktopUser(
+                    "umask 077; (set -C; : > " + ack + ") || exit 1; "
+                            + "i=0; while [ $i -lt 65 ]; do grep -Eq '^GFX_(WINDOW_OK|FAIL)' " + output
+                            + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 10_000);
+            Matcher ok = Pattern.compile("GFX_WINDOW_OK (\\d+)").matcher(done.output());
+            require(done.completed() && done.exitCode() == 0 && ok.find()
+                            && Integer.parseInt(ok.group(1)) > Integer.parseInt(resumed.group(1)),
+                    "window_ack_" + sceneFailureCode(done.output()));
             return new JSONObject().put("scene_source", "labwc_xdg_fullscreen").put("client", cube)
                     .put("width", w).put("height", h).put("pixel_changes", changes)
                     .put("initial_shm_commits", Integer.parseInt(active.group(3)))
                     .put("unfocused_shm_commits", Integer.parseInt(ok.group(1)))
+                    .put("live_desktop_frames", liveFrames).put("live_fallback_confirmed", true)
                     .put("final_layers", after.activeLayers())
                     .put("composite_frames", after.compositeFrames() - before.compositeFrames())
                     .put("ahb_cache_hits", after.ahbCacheHits() - before.ahbCacheHits())
@@ -991,7 +1014,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             bridge.clearSceneLayers();
             guestShell.run("rm -f " + dir + "/icd.gz " + dir + "/launcher.gz " + dir + "/icd.so "
                     + dir + "/window.py " + dir + "/icd.json; rmdir " + dir + "; "
-                    + W04GuestShell.asDesktopUser("rm -f " + output), 5000);
+                    + W04GuestShell.asDesktopUser("rm -f " + output + " " + ack), 5000);
         }
     }
 

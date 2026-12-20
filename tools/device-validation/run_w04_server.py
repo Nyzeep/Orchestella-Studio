@@ -97,7 +97,8 @@ def valid_receipt(phases, service_reboot, verify_lan, forward_only):
     if service_reboot:
         service = phases.get("service", {})
         return (stopped("first_stop")
-                and all(service.get(k) is True for k in ("initial_http", "new_kernel", "same_container",
+                and service.get("cleanup_pending") is False
+                and all(service.get(k) is True for k in ("guest_http", "initial_http", "new_kernel", "same_container",
                                                          "same_volume", "recovered_http", "cleaned"))
                 and service.get("background_checks") == 6 and service.get("background_ms", 0) >= 15000
                 and (not verify_lan or (service.get("lan_http") is True and service.get("lan_stayed_closed") is True)))

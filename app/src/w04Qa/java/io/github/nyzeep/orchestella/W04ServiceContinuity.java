@@ -8,15 +8,19 @@ import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog;
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.DataInputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 import org.json.JSONObject;
 
@@ -27,12 +31,12 @@ final class W04ServiceContinuity implements AutoCloseable {
     private final PortForwardingManager forwarding;
     private final String proof;
     private final JSONObject evidence;
+    private final Path pending;
+    private UmlInstanceLauncher.Session owner;
     private W04GuestShell shell;
     private PortForwardingEngine.Live engine;
-    private String imported;
     private String container;
     private String boot;
-    private boolean volumeCreated;
     private PortForwardingRule local;
     private PortForwardingRule lan;
 
@@ -41,6 +45,7 @@ final class W04ServiceContinuity implements AutoCloseable {
         this.proof = "w04-" + token;
         this.evidence = evidence;
         forwarding = PortForwardingManager.forInstance(instance, files.resolve("network"));
+        pending = files.resolve("w04-pending-service-" + instance);
     }
 
     private static void check(boolean success, String step) throws Failure {
@@ -59,6 +64,7 @@ final class W04ServiceContinuity implements AutoCloseable {
 
     private String connect(UmlInstanceLauncher.Session session, W04GuestShell current) throws Exception {
         shell = current;
+        owner = session;
         engine = session.portForwardingEngine();
         check(engine instanceof UmlPasstNetwork network && network.awaitReady(15_000), "relay_not_ready");
         // Calling the Docker CLI first could socket-activate an otherwise stopped daemon.
@@ -82,14 +88,26 @@ final class W04ServiceContinuity implements AutoCloseable {
                 + " && test \"$(stat -c %s " + archive + ")\" = " + alpine.sizeBytes()
                 + " && test \"$(sha256sum " + archive + " | cut -d' ' -f1)\" = " + alpine.sha256(),
                 "run_managed_docker_check_first");
-        String id = run("docker image import --message=" + name + " " + archive, "image_import");
+        String id = run("docker image import --change 'LABEL orchestella.qa=" + name + "' --message="
+                + name + " " + archive, "image_import");
         check(id.matches("sha256:[a-f0-9]{64}"), "image_receipt");
-        imported = id;
         return id;
     }
 
     void deploy(UmlInstanceLauncher.Session session, W04GuestShell current) throws Exception {
         boot = connect(session, current);
+        // A failed second boot cannot clean up through the first boot's dead PTY.
+        // Keep a private marker until the next successful cleanup on this disk.
+        if (Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) {
+            check(Files.isRegularFile(pending, LinkOption.NOFOLLOW_LINKS) && Files.size(pending) < 80,
+                    "invalid_service_marker");
+            String old = new String(Files.readAllBytes(pending), StandardCharsets.US_ASCII);
+            check(old.matches("oe-continuity-[a-f0-9-]{36}"), "invalid_service_marker");
+            clean(old);
+            evidence.put("recovered_cleanup", true);
+        }
+        Files.write(pending, name.getBytes(StandardCharsets.US_ASCII), StandardOpenOption.CREATE_NEW);
+        evidence.put("cleanup_pending", true);
         String image = image();
         String port = run("python3 -c 'import socket;s=socket.socket();s.bind((\"127.0.0.1\",0));"
                 + "print(s.getsockname()[1])'", "guest_port");
@@ -97,19 +115,26 @@ final class W04ServiceContinuity implements AutoCloseable {
         int guestPort = Integer.parseInt(port);
         check(guestPort <= 65535, "guest_port_range");
         run("docker volume create --label orchestella.qa=" + name + " " + volume, "create_volume");
-        volumeCreated = true;
         // The nonce is written once by a short-lived container. The server has a read-only mount.
-        String handler = "printf '%s\\n' '#!/bin/sh' 'IFS= read -r req || exit 1' "
+        String handler = "chmod 755 /srv && printf '%s\\n' '#!/bin/sh' "
+                + "'while IFS= read -r line; do [ \"${#line}\" -gt 1 ] || break; done' "
                 + "'printf \"HTTP/1.0 200 OK\\r\\nContent-Length: 36\\r\\n\\r\\n\"; cat /srv/body' "
                 + ">/srv/http && chmod 755 /srv/http && printf %s " + proof + " >/srv/body && chmod 644 /srv/body";
-        run("docker run --pull=never --rm --network none -v " + volume + ":/srv " + image
+        run("docker run --label orchestella.qa=" + name + " --pull=never --rm --network none -v " + volume + ":/srv " + image
                 + " sh -ec " + W04GuestShell.shellQuote(handler), "seed_volume");
-        String id = run("docker run -d --pull=never --restart=unless-stopped --name " + name
+        String id = run("docker run -d --label orchestella.qa=" + name + " --pull=never --restart=unless-stopped --name " + name
                 + " --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534"
                 + " --memory=64m --pids-limit=32 -v " + volume + ":/srv:ro -p 127.0.0.1:" + port
                 + ":8080 " + image + " nc -ll -p 8080 -e /srv/http 2>/dev/null", "start_container");
         check(id.matches("[a-f0-9]{64}"), "container_receipt");
         container = id;
+        // Isolate container/bridge failures from Android forwarding failures.
+        String request = "import http.client;c=http.client.HTTPConnection(\"127.0.0.1\"," + port
+                + ",timeout=3);c.request(\"GET\",\"/\");r=c.getresponse();"
+                + "assert r.status==200 and r.read(37)==b\"" + proof + "\"";
+        run("(i=0; until python3 -c " + W04GuestShell.shellQuote(request)
+                + " 2>/dev/null; do i=$((i+1)); test $i -lt 6 || exit 1; sleep .5; done)", "guest_http");
+        evidence.put("guest_http", true);
         try (var reservation = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             local = PortForwardingRule.defaultRule(name, Protocol.TCP, reservation.getLocalPort(), guestPort);
         }
@@ -118,11 +143,13 @@ final class W04ServiceContinuity implements AutoCloseable {
         evidence.put("initial_http", true);
     }
 
-    void backgroundChecks() throws Exception {
+    void backgroundChecks(BooleanSupplier background) throws Exception {
         long start = SystemClock.elapsedRealtime();
         for (int i = 0; i < 6; i++) {
             SystemClock.sleep(2500);
+            check(background.getAsBoolean(), "not_background");
             expectHttp(0);
+            check(background.getAsBoolean(), "not_background");
         }
         evidence.put("background_checks", 6).put("background_ms", SystemClock.elapsedRealtime() - start);
     }
@@ -161,15 +188,18 @@ final class W04ServiceContinuity implements AutoCloseable {
     }
 
     private void expectHttp(long waitMs) throws Exception {
+        byte[] expected = ("HTTP/1.0 200 OK\r\nContent-Length: 36\r\n\r\n" + proof)
+                .getBytes(StandardCharsets.US_ASCII);
+        byte[] received = new byte[expected.length];
         long deadline = SystemClock.elapsedRealtime() + waitMs;
         do {
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", local.hostPort()), 2000);
                 s.setSoTimeout(3500);
                 s.getOutputStream().write("GET / HTTP/1.0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-                var input = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
-                if ("HTTP/1.0 200 OK".equals(input.readLine()) && "Content-Length: 36".equals(input.readLine())
-                        && "".equals(input.readLine()) && proof.equals(input.readLine())) return;
+                // Read exactly the known response. No trailing newline or EOF is required.
+                new DataInputStream(s.getInputStream()).readFully(received);
+                if (Arrays.equals(expected, received)) return;
             } catch (java.io.IOException unavailable) {
                 // Docker may still be restoring its bridge. Do not start the container here.
             }
@@ -178,23 +208,31 @@ final class W04ServiceContinuity implements AutoCloseable {
         } while (true);
     }
 
-    @Override public void close() throws Exception {
-        // Do not touch unrelated containers or use a global prune on a shared QA disk.
+    private void clean(String ownerName) throws Exception {
+        // Scope every operation to the saved random ID. Never prune the guest.
         try {
-            if (lan != null) forwarding.removeRule(lan.id(), engine);
+            forwarding.removeRule(ownerName + "-lan", engine);
         } finally {
             try {
-                if (local != null) forwarding.removeRule(local.id(), engine);
+                forwarding.removeRule(ownerName, engine);
             } finally {
-                String cleanup = "rc=0";
-                if (container != null) cleanup += "; docker rm -f " + container + " >/dev/null || rc=1";
-                if (volumeCreated) cleanup += "; docker volume rm " + volume + " >/dev/null || rc=1";
-                if (imported != null) cleanup += "; docker image rm " + imported + " >/dev/null || rc=1";
-                if (shell != null && (volumeCreated || imported != null)) {
-                    run("(" + cleanup + "; exit $rc)", "cleanup_service");
-                }
+                check(owner != null && owner.isRuntimeAlive(), "cleanup_requires_next_boot");
+                String filter = " --filter label=orchestella.qa=" + ownerName;
+                run("(set -e; c=$(docker ps -aq" + filter + "); "
+                        + "if [ -n \"$c\" ]; then docker rm -f $c >/dev/null; fi; "
+                        + "v=$(docker volume ls -q" + filter + "); "
+                        + "if [ -n \"$v\" ]; then test \"$v\" = " + ownerName + "-data && docker volume rm \"$v\" >/dev/null || exit 1; fi; "
+                        + "im=$(docker image ls -aq" + filter + "); "
+                        + "if [ -n \"$im\" ]; then docker image rm $im >/dev/null; fi)", "cleanup_service");
             }
         }
-        evidence.put("cleaned", true);
+        Files.delete(pending);
+    }
+
+    @Override public void close() throws Exception {
+        if (evidence.optBoolean("cleanup_pending")) {
+            clean(name);
+            evidence.put("cleanup_pending", false).put("cleaned", true);
+        }
     }
 }

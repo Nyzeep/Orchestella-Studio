@@ -6,7 +6,8 @@ from run_w04_server import valid_receipt
 
 class ServiceReceiptTest(unittest.TestCase):
     def setUp(self):
-        self.service = dict(initial_http=True, new_kernel=True, same_container=True,
+        self.service = dict(guest_http=True, initial_http=True, new_kernel=True, same_container=True,
+                            cleanup_pending=False,
                             same_volume=True, recovered_http=True, cleaned=True,
                             background_checks=6, background_ms=15100, lan_http=True,
                             lan_stayed_closed=True)

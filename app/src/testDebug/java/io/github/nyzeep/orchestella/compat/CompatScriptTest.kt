@@ -12,7 +12,7 @@ class CompatScriptTest {
         val prefix = "writehex ${CompatScript.PATH} "
         assertTrue(encoded.startsWith(prefix))
         val payload = encoded.removePrefix(prefix)
-        assertTrue(payload.matches(Regex("[a-f0-9]+")))
+        assertTrue(payload.matches(Regex("[0-9A-Fa-f]+")))
         assertArrayEquals(sample.toByteArray(), payload.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
     }
 

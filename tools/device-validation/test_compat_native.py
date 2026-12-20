@@ -5,11 +5,13 @@ trusted CMake output directory. An x86 Linux host with arm64 binfmt support
 can also check behavior. Timings on an emulator are not device evidence.
 """
 
+import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -19,6 +21,29 @@ BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
 
 def request(data):
     return struct.pack(">I", len(data)) + data
+
+
+class CompatSourceTest(unittest.TestCase):
+    def test_pinned_source_archives(self):
+        cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
+        cmake = (cpp / "userland.cmake").read_text(encoding="utf-8")
+        archives = {
+            "lua-5.4.9": "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6",
+            "musl-1.2.6": "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a",
+        }
+        for name, digest in archives.items():
+            path = cpp / "third_party" / (name + ".tar.gz")
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            self.assertIn(f"compat_unpack({name} {digest})", cmake)
+            with tarfile.open(path, "r|gz") as archive:
+                for member in archive:
+                    parts = PurePosixPath(member.name).parts
+                    self.assertEqual(parts[0], name)
+                    self.assertNotIn("..", parts)
+                    self.assertTrue(member.isfile() or member.isdir())
+                    if member.isfile():
+                        header = archive.extractfile(member).read(4)
+                        self.assertFalse(header.startswith((b"\x7fELF", b"MZ")))
 
 
 @unittest.skipUnless(BIN_DIR and sys.platform == "linux", "needs local arm64 debug ELF targets on Linux")
@@ -64,8 +89,8 @@ class CompatNativeTest(unittest.TestCase):
             entry, offset = struct.unpack_from("<QQ", elf, 24)
             self.assertNotEqual(entry, 0)
             stride, count = struct.unpack_from("<HH", elf, 54)
-            for index in range(count):
-                segment = struct.unpack_from("<IIQQQQQQ", elf, offset + index * stride)
+            segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
+            for segment in segments:
                 self.assertNotEqual(segment[0], 3)  # no PT_INTERP
                 if segment[0] == 1:  # PT_LOAD
                     self.assertGreaterEqual(segment[7], 16384)
@@ -80,8 +105,14 @@ class CompatNativeTest(unittest.TestCase):
                     # musl rcrt1 handles only local relative relocations here.
                     self.assertEqual(tags[9], 24)
                     self.assertEqual(tags[8], tags[0x6ffffff9] * 24)
-                    for _, info, _ in struct.iter_unpack("<QQq", elf[tags[7]:tags[7] + tags[8]]):
+                    # DT_RELA contains a virtual address, not a file offset.
+                    load = next(p for p in segments if p[0] == 1 and
+                                p[3] <= tags[7] and tags[7] + tags[8] <= p[3] + p[5])
+                    start = load[2] + tags[7] - load[3]
+                    for dest, info, _ in struct.iter_unpack("<QQq", elf[start:start + tags[8]]):
                         self.assertEqual(info, 1027)  # R_AARCH64_RELATIVE
+                        self.assertTrue(any(p[0] == 1 and p[1] & 2 and
+                                            p[3] <= dest and dest + 8 <= p[3] + p[6] for p in segments))
 
     def test_lua_standalone_and_notices(self):
         self.assertIn(b"Lua 5.4.9", self.run_binary(self.lua, "-v"))
@@ -123,6 +154,25 @@ class CompatNativeTest(unittest.TestCase):
         self.assertIn(b"script", results[5][2])
         self.assertEqual(results[6][2], b"preserve\n")
         self.assertEqual(results[7][2], b"/home")
+
+    def test_wall_timer_interrupts_native_library_and_reaps_child(self):
+        # A long pattern search spends time inside one C call, outside Lua's
+        # instruction hook. The session must report the limit and stay usable.
+        results = self.session(
+            "lua -e 'print(string.match(string.rep(\"a\",4096),\"a*a*a*a*a*b\"))'",
+            "lua -e 'print(42)'",
+        )
+        self.assertEqual(results[0][0], 124)
+        self.assertEqual(results[1], (0, "/home", b"42\n"))
+
+    def test_invalid_operators_do_not_change_session_or_files(self):
+        invalid = ["echo hi >", "echo hi > keep > keep", "cd / | wc", "mkdir bad > keep",
+                   "echo hi |", "echo hi | wc | wc", "lua -e 'print(1)' < > keep",
+                   "cat keep < keep", "lua -e 'print(1)' | wc < keep", "echo hi >> keep"]
+        replies = self.session("echo original > keep", *invalid, "cat keep", "pwd")
+        self.assertEqual([r[0] for r in replies[1:-2]], [2] * len(invalid))
+        self.assertEqual(replies[-2], (0, "/home", b"original\n"))
+        self.assertFalse((self.root / "home" / "bad").exists())
 
     def test_lua_has_no_shell_modules_file_api_or_binary_loading(self):
         self.session()

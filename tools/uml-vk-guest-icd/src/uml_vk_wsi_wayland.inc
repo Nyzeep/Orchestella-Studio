@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #ifdef ORCHESTELLA_QA_WINDOW
+#include <poll.h>
 #include "uml_vk_qa_window.h"
 #endif
 
@@ -78,6 +79,13 @@ typedef struct WlClientApi {
     PFN_wl_display_roundtrip_queue             display_roundtrip_queue;
     PFN_wl_display_dispatch_queue_pending      display_dispatch_queue_pending;
     PFN_wl_display_flush                       display_flush;
+#ifdef ORCHESTELLA_QA_WINDOW
+    int (*display_get_fd)(struct wl_display *);
+    int (*prepare_read_queue)(struct wl_display *, struct wl_event_queue *);
+    int (*read_events)(struct wl_display *);
+    void (*cancel_read)(struct wl_display *);
+    uint32_t (*proxy_id)(struct wl_proxy *);
+#endif
     const struct wl_interface                 *registry_interface;
     const struct wl_interface                 *shm_interface;
     const struct wl_interface                 *shm_pool_interface;
@@ -121,6 +129,13 @@ static bool wl_api_ensure_loaded(void) {
     WL_SYM(display_roundtrip_queue, wl_display_roundtrip_queue);
     WL_SYM(display_dispatch_queue_pending, wl_display_dispatch_queue_pending);
     WL_SYM(display_flush, wl_display_flush);
+#ifdef ORCHESTELLA_QA_WINDOW
+    WL_SYM(display_get_fd, wl_display_get_fd);
+    WL_SYM(prepare_read_queue, wl_display_prepare_read_queue);
+    WL_SYM(read_events, wl_display_read_events);
+    WL_SYM(cancel_read, wl_display_cancel_read);
+    WL_SYM(proxy_id, wl_proxy_get_id);
+#endif
     WL_SYM(registry_interface, wl_registry_interface);
     WL_SYM(shm_interface, wl_shm_interface);
     WL_SYM(shm_pool_interface, wl_shm_pool_interface);
@@ -985,6 +1000,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
     pthread_mutex_lock(&sc->lock);
     if (sc->wl_active && sc->wl.wl_queue && g_wl.loaded) {
         (void)g_wl.display_dispatch_queue_pending(sc->wl.display, sc->wl.wl_queue);
+#ifdef ORCHESTELLA_QA_WINDOW
+        /* Some Vulkan clients only dispatch already-queued Wayland events.
+         * Let libwayland read configure and buffer-release messages, but
+         * leave callbacks on the application's own queue to its event loop. */
+        if (g_wl.prepare_read_queue(sc->wl.display, sc->wl.wl_queue) == 0) {
+            struct pollfd pfd = {.fd = g_wl.display_get_fd(sc->wl.display), .events = POLLIN};
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                (void)g_wl.read_events(sc->wl.display);
+                (void)g_wl.display_dispatch_queue_pending(sc->wl.display, sc->wl.wl_queue);
+            } else {
+                g_wl.cancel_read(sc->wl.display);
+            }
+        }
+#endif
     }
     uint32_t chosen = sc->next_acquire_idx;
     if (sc->comp_present) {
@@ -1330,9 +1359,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             (void)g_wl.display_flush(sc->wl.display);
 #ifdef ORCHESTELLA_QA_WINDOW
             if (sc->comp_present && !sc->window.offered) {
-                uint32_t (*proxy_id)(struct wl_proxy *) = dlsym(g_wl.lib, "wl_proxy_get_id");
-                if (!proxy_id || !qa_window_offer(&sc->window, sc->surface_id, proxy_id(ws),
-                                                   sc->width, sc->height)) {
+                if (!qa_window_offer(&sc->window, sc->surface_id, g_wl.display_get_fd(sc->wl.display),
+                                     g_wl.proxy_id(ws), sc->width, sc->height,
+                                     g_wl.proxy_id((struct wl_proxy *)im->wl_buffer))) {
                     (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
                     sc->surface_id = 0u;
                     sc->comp_present = false;

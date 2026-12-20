@@ -60,17 +60,27 @@ class CompatSession(context: Context) : Closeable {
         return result
     }
 
-    @Synchronized
     @Throws(IOException::class)
-    fun execute(command: String): CompatResult {
+    fun execute(command: String): CompatResult = execute(command, preserveOutput = false)
+
+    @Throws(IOException::class)
+    internal fun readScript(): CompatResult = execute("cat ${CompatScript.PATH}", preserveOutput = true)
+
+    @Synchronized
+    private fun execute(command: String, preserveOutput: Boolean): CompatResult {
         val child = process.get() ?: throw IOException("No active session")
         val startNs = System.nanoTime()
         val bytes = CompatProtocol.encode(command)
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
-        return exchange(child, bytes, startNs)
+        return exchange(child, bytes, startNs, preserveOutput)
     }
 
-    private fun exchange(child: Process, bytes: ByteArray?, startNs: Long): CompatResult {
+    private fun exchange(
+        child: Process,
+        bytes: ByteArray?,
+        startNs: Long,
+        preserveOutput: Boolean = false,
+    ): CompatResult {
         val done = AtomicBoolean()
         val timeout = watchdog.schedule({
             if (done.compareAndSet(false, true)) close()
@@ -83,7 +93,7 @@ class CompatSession(context: Context) : Closeable {
                     flush()
                 }
             }
-            val result = CompatProtocol.read(DataInputStream(child.inputStream), startNs)
+            val result = CompatProtocol.read(DataInputStream(child.inputStream), startNs, preserveOutput)
             if (!done.compareAndSet(false, true)) throw IOException("Session timed out")
             cwd = result.cwd
             return result
@@ -122,7 +132,7 @@ internal object CompatProtocol {
         return command.toByteArray(Charsets.UTF_8).takeIf { it.size <= 4096 }
     }
 
-    fun read(input: DataInputStream, startNs: Long): CompatResult {
+    fun read(input: DataInputStream, startNs: Long, preserveOutput: Boolean = false): CompatResult {
         if (input.readInt() != MAGIC) throw IOException("Unknown session protocol")
         val code = input.readInt()
         val cwdSize = input.readInt()
@@ -133,6 +143,8 @@ internal object CompatProtocol {
         val cwd = ByteArray(cwdSize).also { input.readFully(it) }.toString(Charsets.UTF_8)
         if (!cwd.startsWith('/') || cwd.any { it < ' ' }) throw IOException("Invalid session path")
         val output = ByteArray(size).also { input.readFully(it) }.toString(Charsets.UTF_8)
-        return CompatResult(code, output.removeSuffix("\n"), (System.nanoTime() - startNs) / 1000, cwd)
+        // The terminal supplies its own line break. In source files every newline is data.
+        val text = if (preserveOutput) output else output.removeSuffix("\n")
+        return CompatResult(code, text, (System.nanoTime() - startNs) / 1000, cwd)
     }
 }

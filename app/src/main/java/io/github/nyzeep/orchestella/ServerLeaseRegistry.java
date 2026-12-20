@@ -31,6 +31,7 @@ public final class ServerLeaseRegistry {
     private static final ServerLeaseRegistry INSTANCE = new ServerLeaseRegistry();
 
     private final Map<String, VmLease> vmLeases = new ConcurrentHashMap<>();
+    private final Map<String, Object> restartHolds = new ConcurrentHashMap<>();
     private final Map<String, LanSshLease> lanSshLeases = new ConcurrentHashMap<>();
     private final Map<String, LanForwardingLease> lanForwardingLeases = new ConcurrentHashMap<>();
     private final Set<String> watchdogRecoveryLeases = ConcurrentHashMap.newKeySet();
@@ -51,6 +52,27 @@ public final class ServerLeaseRegistry {
         BatteryPolicy effectivePolicy = batteryPolicy != null ? batteryPolicy : BatteryPolicy.BALANCED;
         vmLeases.put(instanceId, new VmLease(instanceId, generation, effectivePolicy));
         notifyListeners();
+    }
+
+    /** A restart can bridge an existing VM lease only. The token owns no VM or network resources. */
+    Runnable retainForRestart(String instanceId, String generation) {
+        VmLease existing = vmLeases.get(instanceId);
+        if (existing == null || generation == null || !generation.equals(existing.generation())) return null;
+        Object token = new Object();
+        if (restartHolds.putIfAbsent(instanceId, token) != null) return null;
+        Runnable release = () -> {
+            if (restartHolds.remove(instanceId, token)) notifyListeners();
+        };
+        if (vmLeases.get(instanceId) != existing) {
+            release.run();
+            return null;
+        }
+        notifyListeners();
+        return release;
+    }
+
+    boolean hasRestartHold() {
+        return !restartHolds.isEmpty();
     }
 
     public void unregisterVmInstance(String instanceId) {
@@ -169,6 +191,7 @@ public final class ServerLeaseRegistry {
 
     public boolean hasAnyActiveLease() {
         return !vmLeases.isEmpty()
+                || hasRestartHold()
                 || !lanSshLeases.isEmpty()
                 || !lanForwardingLeases.isEmpty()
                 || !watchdogRecoveryLeases.isEmpty();
@@ -218,6 +241,7 @@ public final class ServerLeaseRegistry {
 
     public int activeLeaseCount() {
         return vmLeases.size()
+                + restartHolds.size()
                 + lanSshLeases.size()
                 + lanForwardingLeases.size()
                 + watchdogRecoveryLeases.size();
@@ -261,7 +285,8 @@ public final class ServerLeaseRegistry {
         int ssh = lanSshLeases.size();
         int fwd = lanForwardingLeases.size();
         int recovery = watchdogRecoveryLeases.size();
-        if (vm == 0 && ssh == 0 && fwd == 0 && recovery == 0) {
+        int restarting = restartHolds.size();
+        if (vm == 0 && ssh == 0 && fwd == 0 && recovery == 0 && restarting == 0) {
             return "空闲 (0)";
         }
         List<String> parts = new ArrayList<>(4);
@@ -277,6 +302,9 @@ public final class ServerLeaseRegistry {
         }
         if (recovery > 0) {
             parts.add("恢复中: " + recovery);
+        }
+        if (restarting > 0) {
+            parts.add("重启中: " + restarting);
         }
         return String.join(" · ", parts);
     }
@@ -298,6 +326,7 @@ public final class ServerLeaseRegistry {
         synchronized (interactiveUiLock) {
             hadAny = hasAnyActiveLease() || isInteractiveUiActive();
             vmLeases.clear();
+            restartHolds.clear();
             lanSshLeases.clear();
             lanForwardingLeases.clear();
             watchdogRecoveryLeases.clear();
