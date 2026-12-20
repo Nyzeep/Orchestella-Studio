@@ -155,7 +155,10 @@ public class DesktopActivity extends ComponentActivity
                 keys.setVisibility(!collapsed && (!compact || showKeys) && !tiny ? VISIBLE : GONE);
             }
             if (!compact) {
-                super.onMeasure(MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST), height);
+                // The MATCH_PARENT action strip otherwise inherits the width of the HUD/key
+                // row, clipping the third W04 action even when the viewport has room.
+                int mode = waylandMenu != null && !collapsed ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST;
+                super.onMeasure(MeasureSpec.makeMeasureSpec(limit, mode), height);
                 return;
             }
             int usable = Math.max(0, limit - getPaddingLeft() - getPaddingRight());
@@ -370,7 +373,7 @@ public class DesktopActivity extends ComponentActivity
                 LinearLayout.LayoutParams.WRAP_CONTENT, actionHeight);
         LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, actionHeight);
-        gapParams.leftMargin = gap;
+        gapParams.setMarginStart(gap);
         if (supportsWaylandActions()) {
             cubeAction = addAction(controlsRow, "启动立方体", () -> runWaylandAction(WindowAction.CUBE));
             cubeAction.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -386,6 +389,15 @@ public class DesktopActivity extends ComponentActivity
         addAction(controlsRow, "刷新 / 重连", this::requestRecovery);
         addAction(controlsRow, "更多设置", this::showMore);
         addAction(controlsRow, "安全离开", this::leaveDesktop);
+        if (waylandMenu != null) {
+            for (int i = 1; i < controlsRow.getChildCount(); i++) {
+                var params = (LinearLayout.LayoutParams) controlsRow.getChildAt(i).getLayoutParams();
+                params.setMarginStart(gap);
+            }
+            for (Button button : new Button[]{cubeAction, waylandMenu, btnSwitchTerminal}) {
+                button.setPaddingRelative(gap, button.getPaddingTop(), gap, button.getPaddingBottom());
+            }
+        }
 
         HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
         controlsScroll.setHorizontalScrollBarEnabled(waylandMenu != null);
